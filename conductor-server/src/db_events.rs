@@ -311,10 +311,11 @@ mod tests {
     use crate::test_helpers::seeded_state_with_agent_run;
     use conductor_core::notify::{FEEDBACK_REQUESTED_EVENT_TYPE, GATE_WAITING_EVENT_TYPE};
     use conductor_core::queue::runner;
+    use conductor_core::test_helpers::TestDb;
     use conductor_core::workflow::{GateType, WorkflowStepStatus};
 
-    fn open() -> (tempfile::NamedTempFile, Connection) {
-        let (state, tmp) = seeded_state_with_agent_run();
+    fn open() -> (TestDb, Connection) {
+        let (tmp, state) = seeded_state_with_agent_run();
         drop(state);
         let conn = conductor_core::db::open_database(tmp.path()).unwrap();
         (tmp, conn)

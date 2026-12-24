@@ -569,6 +569,7 @@ pub(super) fn tool_get_review(
 mod tests {
     use super::super::test_helpers::{create_list_run, err_text, make_test_conductor};
     use super::*;
+    use conductor_core::test_helpers::TestDb;
     use serde_json::Value;
 
     #[test]
@@ -1607,7 +1608,7 @@ mod tests {
 
     /// Open a connection to the conductor's database with
     /// foreign keys off, so tests can plant dangling references and break tables.
-    fn lenient_conn(file: &tempfile::NamedTempFile) -> rusqlite::Connection {
+    fn lenient_conn(file: &TestDb) -> rusqlite::Connection {
         let conn = conductor_core::db::open_database(file.path()).expect("open db");
         conn.execute_batch("PRAGMA foreign_keys = OFF;")
             .expect("fk off");

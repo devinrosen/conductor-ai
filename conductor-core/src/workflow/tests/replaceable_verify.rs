@@ -15,7 +15,7 @@ use crate::workflow::{smoke_run_workflow, SmokeResult};
 use std::os::unix::fs::PermissionsExt;
 
 pub(super) struct Env {
-    pub(super) _tmp: tempfile::NamedTempFile,
+    pub(super) _tmp: TestDb,
     pub(super) db_path: std::path::PathBuf,
     pub(super) ws: tempfile::TempDir,
 }

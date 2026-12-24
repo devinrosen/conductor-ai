@@ -68,7 +68,7 @@ pub(super) fn tool_reject_gate(
 mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
-    use conductor_core::test_helpers::{self as th, GateIn};
+    use conductor_core::test_helpers::{self as th, GateIn, TestDb};
     use serde_json::Value;
 
     fn empty_args() -> serde_json::Map<String, Value> {
@@ -321,7 +321,7 @@ mod tests {
 
     /// A conductor with the repo `alpha`, whose ticket 1 waits at the gate `gate-1` in `place`.
     /// Returns the run that holds the gate too.
-    fn item_at_gate(place: GateIn) -> (tempfile::NamedTempFile, Conductor, String) {
+    fn item_at_gate(place: GateIn) -> (TestDb, Conductor, String) {
         let (f, c) = make_test_conductor();
         th::insert_test_repo(&c.conn, "r1", "alpha", "/tmp/mcp-gates-alpha");
         let run_id = th::seed_item_at_gate(&c.conn, "r1", "1", place);

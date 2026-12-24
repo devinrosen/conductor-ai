@@ -2342,8 +2342,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         crate::test_support::isolate_conductor_home();
-        let dir = tempfile::tempdir().unwrap();
-        let conn = conductor_core::test_helpers::open_test_db_file(&dir.path().join("test.db"));
+        let (_db, conn) = conductor_core::test_helpers::TestDb::open();
         conductor_core::test_helpers::insert_test_wf_run(
             &conn,
             "run1",
@@ -2481,8 +2480,7 @@ mod tests {
         use conductor_core::workflow::{approve_gate, get_workflow_steps, is_waiting_gate};
 
         crate::test_support::isolate_conductor_home();
-        let dir = tempfile::tempdir().unwrap();
-        let conn = conductor_core::test_helpers::open_test_db_file(&dir.path().join("test.db"));
+        let (_db, conn) = conductor_core::test_helpers::TestDb::open();
         insert_test_wf_run(&conn, "run1", "iterate-pr", "waiting", None);
         let add_gate = |conn: &rusqlite::Connection, id: &str, position: i64| {
             insert_test_wf_step(

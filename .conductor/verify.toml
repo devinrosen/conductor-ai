@@ -70,3 +70,10 @@ paths = [
 ]
 run = "scripts/check-query-plans.sh"
 reader = "cargo"
+
+# The leftovers check (#4357) runs the whole suite a second time with an empty TMPDIR, so verify
+# runs it only when the check itself changes. CI scans the temp folder for every PR that runs tests.
+[[test_when]]
+paths = ["scripts/check-test-leftovers.sh"]
+run = "scripts/check-test-leftovers.sh"
+reader = "cargo"

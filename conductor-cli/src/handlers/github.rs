@@ -112,9 +112,10 @@ fn cwd_target(conductor: &Conductor) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use conductor_core::private_names::FixedVisibility;
+    use conductor_core::test_helpers::TestDb;
 
-    fn setup() -> (tempfile::NamedTempFile, Conductor, FixedVisibility) {
-        let f = tempfile::NamedTempFile::new().unwrap();
+    fn setup() -> (TestDb, Conductor, FixedVisibility) {
+        let f = TestDb::new();
         let conductor = Conductor {
             conn: conductor_core::db::open_database(f.path()).unwrap(),
             config: conductor_core::config::Config::default(),

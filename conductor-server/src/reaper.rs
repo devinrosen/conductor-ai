@@ -339,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_api_answers_while_the_cleanup_is_blocked() {
-        let (state, _db_file) = seeded_state();
+        let (_db_file, state) = seeded_state();
         let blocked = BlockedTick::start(&state).await;
 
         let request = Request::builder()
@@ -360,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_connection_can_write_while_the_cleanup_is_blocked() {
-        let (state, _db_file) = seeded_state();
+        let (_db_file, state) = seeded_state();
         let blocked = BlockedTick::start(&state).await;
 
         let other = Connection::open(&state.db_path).unwrap();
@@ -375,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tick_never_takes_the_shared_connection() {
-        let (state, _db_file) = seeded_state();
+        let (_db_file, state) = seeded_state();
         let _shared = state.db.lock().await;
         let seen = tokio::time::timeout(
             PATIENCE,
@@ -418,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_tick_keeps_the_seen_statuses() {
-        let (mut state, _db_file) = seeded_state();
+        let (_db_file, mut state) = seeded_state();
         let dir = tempfile::tempdir().unwrap();
         // A directory can't be opened as a database.
         state.db_path = dir.path().to_path_buf();

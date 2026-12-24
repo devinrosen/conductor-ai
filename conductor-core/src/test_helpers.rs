@@ -170,6 +170,69 @@ pub fn open_test_db_file(path: &Path) -> Connection {
     db::open_database(path).unwrap()
 }
 
+/// A test's database file, in a temp folder of its own.
+///
+/// SQLite keeps two more files beside a database, `-wal` and `-shm`, and doesn't delete them when
+/// the database file is gone before its last connection closes. So a `NamedTempFile` leaves them
+/// in the temp folder for good (#4357), while dropping a `TestDb` removes the folder with
+/// everything in it. An open after that fails and makes no new file, because SQLite doesn't
+/// create folders.
+///
+/// Keep the `TestDb` for as long as anything uses the database. A helper that returns one with
+/// something that holds a connection puts the `TestDb` first: locals drop in reverse order, so
+/// `let (_db, state) = …` drops `state` before it. A struct's fields drop in the order they are
+/// declared, so there it goes after them.
+pub struct TestDb {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl TestDb {
+    /// A new folder with an empty file for the database.
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create a folder for the test database");
+        let path = dir.path().join("test.db");
+        std::fs::File::create(&path).expect("create the test database file");
+        Self { dir, path }
+    }
+
+    /// A new database with migrations applied, and a connection to it ([`open_test_db_file`]).
+    pub fn open() -> (Self, Connection) {
+        let db = Self::new();
+        let conn = open_test_db_file(db.path());
+        (db, conn)
+    }
+
+    /// The path of the database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Default for TestDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        remove_test_dir(self.dir.path());
+    }
+}
+
+/// Remove `dir` with everything in it. A thread that still uses a database there can make a file
+/// during the removal, which then fails, so it is tried again for up to half a second. Never
+/// panics, because it runs in destructors.
+fn remove_test_dir(dir: &Path) {
+    for _ in 0..50 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Make the new file at `path` a database of conductor 0.35.0, with five queue items, and return
 /// the connection that made it. Nothing has migrated it yet.
 pub fn database_of_0_35(path: &Path) -> Connection {
@@ -955,22 +1018,15 @@ pub fn ensure_agent_log_dir() -> std::path::PathBuf {
     dir
 }
 
-/// Create a file-based test database with migrations applied.
-/// Returns the path to the database file. The file is created in a temporary directory.
-/// Use with `CONDUCTOR_TEST_DB` environment variable to make fire_* functions use it.
-pub fn create_file_test_db() -> (Connection, String) {
-    let tmpdir = std::env::temp_dir();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let db_path = tmpdir.join(format!("conductor_test_{}.db", nonce));
-    let path_str = db_path.to_string_lossy().to_string();
-    seed_test_db_file(&db_path);
-    let mut conn = Connection::open(&db_path).unwrap();
+/// A file-based test database with migrations applied and foreign keys on. Unlike
+/// [`TestDb::open`], its connection doesn't come from [`db::open_database`].
+pub fn create_file_test_db() -> (TestDb, Connection) {
+    let test_db = TestDb::new();
+    seed_test_db_file(test_db.path());
+    let mut conn = Connection::open(test_db.path()).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     db::install_profilers(&mut conn);
-    (conn, path_str)
+    (test_db, conn)
 }
 
 /// Create `<home>/conductor.db` with repo `r1`/`hook-repo` and an active
@@ -1033,7 +1089,7 @@ pub fn isolate_conductor_home() {
 /// Call from a `#[ctor::dtor]` in every test binary.
 pub fn cleanup_isolated_conductor_home() {
     if let Some(dir) = ISOLATED_HOME.get() {
-        let _ = std::fs::remove_dir_all(dir);
+        remove_test_dir(dir);
     }
 }
 
@@ -1200,7 +1256,7 @@ mod template_tests {
 
     #[test]
     fn open_test_db_file_on_empty_tempfile() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let conn = open_test_db_file(tmp.path());
         let mode: String = conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -1217,9 +1273,50 @@ mod template_tests {
     #[test]
     #[should_panic(expected = "refuses a populated database")]
     fn seed_test_db_file_refuses_populated_db() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         seed_test_db_file(tmp.path());
         seed_test_db_file(tmp.path());
+    }
+}
+
+#[cfg(test)]
+mod test_db_tests {
+    use super::*;
+
+    #[test]
+    fn a_test_db_has_a_folder_of_its_own() {
+        let test_db = TestDb::new();
+        assert_eq!(std::fs::metadata(test_db.path()).unwrap().len(), 0);
+        let folder = test_db.path().parent().unwrap();
+        assert_ne!(
+            folder.canonicalize().unwrap(),
+            std::env::temp_dir().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn dropping_a_test_db_removes_the_side_files_of_an_open_connection() {
+        let (test_db, conn) = TestDb::open();
+        insert_test_repo(&conn, "r1", "a", "/tmp/a");
+        let path = test_db.path().to_path_buf();
+        let folder = path.parent().unwrap().to_path_buf();
+        assert!(folder.join("test.db-wal").exists());
+        assert!(folder.join("test.db-shm").exists());
+
+        drop(test_db);
+        assert!(!folder.exists());
+        drop(conn);
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn opening_a_dropped_test_db_fails_and_creates_nothing() {
+        let test_db = TestDb::new();
+        let path = test_db.path().to_path_buf();
+        drop(test_db);
+        assert!(Connection::open(&path).is_err());
+        assert!(db::open_database(&path).is_err());
+        assert!(!path.parent().unwrap().exists());
     }
 }
 

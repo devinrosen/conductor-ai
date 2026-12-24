@@ -75,6 +75,8 @@ exclude = [
   "tests/test-prune-cargo-target.sh",
   # Tests conductor-ai's root scripts/check-private-names.sh (no private names in tracked files, #4195).
   "tests/test-private-names.sh",
+  # Tests conductor-ai's root scripts/check-test-leftovers.sh (no database side files left by the tests, #4357).
+  "tests/test-check-test-leftovers.sh",
   # Tests conductor-ai's own .config/nextest.toml with the real nextest (#4131).
   "tests/test-nextest-limit.sh",
   # Builds a cargo fixture to show verify-acceptance's warm probe ([acceptance] probe_copy,

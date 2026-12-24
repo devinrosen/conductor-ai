@@ -3140,6 +3140,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_helpers::TestDb;
     use runkon_flow::dsl::{InputDecl, InputType, WorkflowDef, WorkflowTrigger};
     use std::collections::HashMap;
 
@@ -3903,7 +3904,7 @@ mod tests {
         // workflow_runs.ticket_id has a FK constraint — providing a nonexistent ticket
         // causes the run-creation INSERT to fail, which is surfaced as an error from
         // execute_workflow_standalone before any agent work begins.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
             crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp/repo");
@@ -3943,8 +3944,8 @@ mod tests {
     /// A database with repo `r1` (a non-GitHub remote, so no `gh` call), worktree
     /// `w1` (linked to the ticket when `linked`) and GitHub ticket #42. A second repo,
     /// `other-repo`, has its own #42 ([`FOREIGN_ULID`]).
-    fn seed_ticket_db(linked: bool) -> tempfile::NamedTempFile {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+    fn seed_ticket_db(linked: bool) -> TestDb {
+        let db_file = TestDb::new();
         let conn = crate::test_helpers::open_test_db_file(db_file.path());
         crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp");
         conn.execute(
@@ -4259,7 +4260,7 @@ mod tests {
     const NEXT_ULID: &str = "01TESTTICKET0000000000000C";
 
     /// [`seed_ticket_db`] plus a second ticket of `test-repo`, #43 ([`NEXT_ULID`]).
-    fn seed_two_ticket_db(linked: bool) -> tempfile::NamedTempFile {
+    fn seed_two_ticket_db(linked: bool) -> TestDb {
         let db = seed_ticket_db(linked);
         crate::db::open_database(db.path())
             .unwrap()
@@ -4426,8 +4427,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_from_step_not_found_returns_err() {
-        use tempfile::NamedTempFile;
-        let db_file = NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
             crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp/repo");
@@ -4469,8 +4469,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_ephemeral_pr_run_returns_err() {
-        use tempfile::NamedTempFile;
-        let db_file = NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
             // Ephemeral runs have no worktree/repo/ticket — only an agent parent.
@@ -4506,7 +4505,7 @@ mod tests {
         // With no worktree/ticket/repo IDs, the function runs an empty workflow trivially
         // (no steps → immediate success). This documents that run_id_notify is populated
         // immediately after the workflow run record is created, before any engine work.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
 
         let notify: crate::workflow::types::RunIdSlot =
@@ -4535,7 +4534,7 @@ mod tests {
         // An empty workflow (no steps, no targets) completes immediately.
         // Verifies: validation passes, DB run record is created and reaches
         // "completed" state, and the engine returns all_succeeded=true.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
 
         let params = make_standalone_params(db_file.path().to_path_buf(), None, None);
@@ -4561,7 +4560,7 @@ mod tests {
         // Verify that caller-supplied inputs are written to the DB before the
         // engine executes, so restarts and resumes can read them back.
         // Defaults are also applied at run start; this test supplies a value directly.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
 
         let mut params = make_standalone_params(db_file.path().to_path_buf(), None, None);
@@ -4594,7 +4593,7 @@ mod tests {
 
     #[test]
     fn execute_workflow_standalone_applies_and_stores_defaults() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
         let mut params = make_standalone_params(db_file.path().to_path_buf(), None, None);
         params.workflow = make_wf(vec![
@@ -4612,7 +4611,7 @@ mod tests {
 
     #[test]
     fn execute_workflow_standalone_missing_required_input_creates_no_run() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
         let mut params = make_standalone_params(db_file.path().to_path_buf(), None, None);
         params.workflow = make_wf(vec![input_decl("must", true, InputType::String, None)]);
@@ -4678,7 +4677,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_standalone_missing_run_returns_err() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         crate::test_helpers::seed_test_db_file(db_file.path());
 
         let params =
@@ -4692,7 +4691,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_standalone_missing_snapshot_returns_err() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
             insert_failed_run_with_repo(&conn, None) // no definition_snapshot
@@ -4711,7 +4710,7 @@ mod tests {
         // A failed run whose snapshot encodes an empty workflow (no steps) resumes
         // immediately to completion. Validates the full setup → FlowEngine.resume()
         // path without any external subprocess or agent.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4729,7 +4728,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_standalone_fills_missing_defaults_and_stores_them() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![input_decl(
             "auto_rereview",
             false,
@@ -4752,7 +4751,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_standalone_refuses_a_dismissed_run() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4797,7 +4796,7 @@ mod tests {
 
     #[test]
     fn resume_workflow_standalone_with_restart_true_succeeds() {
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4822,7 +4821,7 @@ mod tests {
         // Verifies the full resume_workflow flow: DB resets, FlowEngine.resume()
         // call, and final completed status. Uses a repo-based run (worktree_id=None)
         // so no worktree filesystem access is required.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4856,7 +4855,7 @@ mod tests {
         // Verifies resume when the run has a worktree_id. The worktree path
         // `/tmp` exists so no fallback to repo root is needed, and the empty
         // workflow completes without any step execution.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4898,7 +4897,7 @@ mod tests {
         // With restart=true, resume_workflow clears all steps, then runs the
         // engine from scratch. For an empty workflow this is a no-op, but the
         // function must still return Ok.
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
         let run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -4932,7 +4931,7 @@ mod tests {
     fn lease_lost_cleanup_terminate_subprocesses_tolerate_esrch() {
         use std::sync::{Arc, Mutex};
 
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let wf_run_id = {
             let conn = crate::test_helpers::open_test_db_file(db_file.path());
             let agent_mgr = crate::agent::AgentManager::new(&conn);
@@ -4971,7 +4970,7 @@ mod tests {
     fn lease_lost_cleanup_poisoned_mutex_returns_err() {
         use std::sync::{Arc, Mutex};
 
-        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let db_file = TestDb::new();
         let conn = crate::test_helpers::open_test_db_file(db_file.path());
         let shared: Arc<Mutex<rusqlite::Connection>> = Arc::new(Mutex::new(conn));
 
