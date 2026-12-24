@@ -106,12 +106,12 @@ pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
 };
 pub use manager::lifecycle::{
-    cancel_run, claim_pending_run, CancelOutcome, create_workflow_run, create_workflow_run_with_targets,
+    cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets,
     dismiss_run, fail_workflow_run, get_workflow_run_pipeline, is_ended_for_dismissal,
     mark_run_resuming, persist_workflow_metrics, record_followed_workflow_run_pipeline,
     set_dismissed, set_waiting_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
-    update_workflow_status_guarded, FailedRunWrite, RecordedPipeline,
+    update_workflow_status_guarded, CancelOutcome, FailedRunWrite, RecordedPipeline,
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub(crate) use manager::queries::queue_root_runs;
