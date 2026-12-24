@@ -30,10 +30,12 @@ pub fn handle_server(command: ServerCommands) -> Result<()> {
             host,
             port,
             allow_plain_http,
+            path,
         } => install(InstallOptions {
             host,
             port,
             allow_plain_http,
+            path,
         }),
         ServerCommands::Uninstall => uninstall(),
         ServerCommands::Status { json } => status(json),
@@ -49,7 +51,8 @@ fn service(command: &str) -> Result<Service> {
 
 fn install(options: InstallOptions) -> Result<()> {
     let service = service("install")?;
-    let (spec, warnings) = Caller::current()?.spec(options)?;
+    let replaced_path = service.installed_path()?;
+    let (spec, warnings) = Caller::current()?.spec(options, replaced_path.as_deref())?;
     let plan = service.plan_install(spec, &list_live())?;
     // The server makes the same check when it starts. Making it here keeps a configuration it
     // refuses from being started over and over.

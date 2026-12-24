@@ -90,6 +90,11 @@ pub struct Installed {
     /// It is as [`ServiceManager::install`] writes it.
     pub by_conductor: bool,
     pub conductor_home: Option<PathBuf>,
+    /// The `PATH` in its environment.
+    pub path: Option<String>,
+    /// The names of the variables in its environment that a new definition doesn't get. Never
+    /// their values: they may be secrets.
+    pub left_out: Vec<String>,
     pub log: Option<PathBuf>,
     /// Why the definition can't be read.
     pub problem: Option<String>,
@@ -126,6 +131,8 @@ pub trait ServiceManager {
     fn remove(&self) -> Result<()>;
     /// Start the service in a new process, stopping the running one.
     fn restart(&self) -> Result<()>;
+    /// The shell commands, in order, with which a person loads an edited definition.
+    fn reload_commands(&self) -> [String; 2];
     /// The service that `pid` is the process of, described for a person.
     fn job_of(&self, pid: u32) -> Option<String>;
 }
@@ -154,6 +161,8 @@ pub struct InstallPlan {
     pub has_token: bool,
     /// A token that only the replaced definition holds.
     new_token: Option<Secret>,
+    /// The names of the variables of the replaced definition that the new one doesn't have.
+    left_out: Vec<String>,
     old_pid: Option<u32>,
     keep_old: bool,
 }
@@ -224,6 +233,11 @@ impl Service {
         self.manager.definition_path()
     }
 
+    /// The `PATH` of the installed service, which a new installation keeps.
+    pub fn installed_path(&self) -> Result<Option<String>> {
+        Ok(self.manager.installed()?.and_then(|old| old.path))
+    }
+
     /// Check that `spec` can be installed while `servers` are running, and say what it changes.
     /// Everything that can refuse an installation is here, before anything is stopped or written.
     pub fn plan_install(
@@ -265,7 +279,8 @@ impl Service {
             has_token,
             new_token,
             old_pid: state.pid,
-            keep_old: installed.is_some_and(|old| !old.by_conductor),
+            keep_old: installed.as_ref().is_some_and(|old| !old.by_conductor),
+            left_out: installed.map_or_else(Vec::new, |old| old.left_out),
         })
     }
 
@@ -289,16 +304,22 @@ impl Service {
         }
         let before = log::mark(&plan.spec.log);
         if let Some(kept) = self.manager.install(&plan.spec, plan.keep_old)? {
-            notes.push(format!("kept the replaced agent as {}", kept.display()));
+            notes.push(if plan.left_out.is_empty() {
+                format!("kept the replaced agent as {}", kept.display())
+            } else {
+                self.left_out_note(&plan.left_out, &kept)
+            });
         }
         let address = plan.spec.address();
         let pid = self
             .wait_until_healthy(plan.old_pid, address, &plan.spec.log, before)
             .map_err(|e| {
+                // A variable that was left out may be the cause.
+                let notes: String = notes.iter().map(|n| format!("\nnote: {n}")).collect();
                 service_error(format!(
                     "{e}\nThe agent stays installed, and launchd keeps starting it. Once the \
                      cause is fixed, check it with `conductor server status`; `conductor server \
-                     uninstall` removes it"
+                     uninstall` removes it{notes}"
                 ))
             })?;
         Ok(Started {
@@ -306,6 +327,24 @@ impl Service {
             address,
             notes,
         })
+    }
+
+    /// What a person should know about the variables `names` of the replaced definition, which is
+    /// now `kept`: that the new one doesn't have them, and how to set one again.
+    fn left_out_note(&self, names: &[String], kept: &Path) -> String {
+        let [unload, load] = self.manager.reload_commands();
+        format!(
+            "the new agent doesn't have these variables of the replaced one: {}\n  \
+             The replaced agent, with their values, is kept as {}\n  \
+             To set one again, add it to EnvironmentVariables in {}, then load that file again:\n    \
+             {unload}\n    \
+             {load}\n  \
+             `conductor server restart` doesn't reload an edited file, and the next `conductor \
+             server install` leaves the variable out again",
+            names.join(", "),
+            kept.display(),
+            self.definition_path().display()
+        )
     }
 
     /// Stop and remove the service. `false` when there was none.
@@ -529,7 +568,8 @@ fn changes(old: &Installed, spec: &ServiceSpec) -> Vec<String> {
     if !old.by_conductor {
         let program = old.program.as_deref().unwrap_or("nothing");
         changes.push(format!(
-            "replaces an agent that conductor didn't write, which ran {program}"
+            "replaces an agent that conductor didn't write, or that was changed since, which ran \
+             {program}"
         ));
     }
     if old.address() != spec.address() {

@@ -288,9 +288,11 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
         PoolCommands::Run {
             pool,
             max_wait,
+            label,
             command,
         } => {
-            let code = crate::pool_run::run(conn, config, &pool, max_wait.as_deref(), &command)?;
+            let (max_wait, label) = (max_wait.as_deref(), label.as_deref());
+            let code = crate::pool_run::run(conn, config, &pool, max_wait, label, &command)?;
             std::process::exit(code);
         }
     };
