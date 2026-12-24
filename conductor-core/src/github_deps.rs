@@ -7,16 +7,21 @@
 //! 2. `Depends on` / `Blocked by` clauses in the issue body, where `part k` resolves
 //!    through the sibling sub-ticket whose header reads `Part k/M of #U`.
 //!
+//! Both also give the state of the issues they name (#4324), which the sync stores for a blocker
+//! it can't resolve to a synced ticket: a repo needn't be registered for that, only readable.
+//!
 //! This module parses and fetches. Resolving a reference to a ticket row needs the
 //! database, so that lives in `tickets::syncer`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
 use crate::error::{ConductorError, Result};
-use crate::github::run_gh_with_token;
+use crate::github::run_gh_graphql;
 use crate::tickets::TicketInput;
 
 /// Issues per GraphQL query.
@@ -43,6 +48,129 @@ pub struct PartHeader {
     pub of: u32,
 }
 
+/// An issue anywhere on GitHub: the lowercase owner and name of its repo, and its number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IssueKey {
+    pub owner: String,
+    pub name: String,
+    pub number: u64,
+}
+
+impl IssueKey {
+    pub fn new(owner: &str, name: &str, number: u64) -> Self {
+        IssueKey {
+            owner: owner.to_ascii_lowercase(),
+            name: name.to_ascii_lowercase(),
+            number,
+        }
+    }
+}
+
+/// `owner/name#N`
+impl fmt::Display for IssueKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}#{}", self.owner, self.name, self.number)
+    }
+}
+
+/// The state of an issue on GitHub, as a blocker needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueState {
+    Open,
+    /// Closed as completed: the only state in which a blocker is done.
+    Completed,
+    /// Closed for any other reason, such as `NOT_PLANNED` or `DUPLICATE`.
+    NotPlanned,
+    /// GitHub knows no such issue: a wrong number, a PR, or a repo that can't be read. It gives
+    /// the same answer for all of them.
+    NotAnIssue,
+    /// It couldn't be read.
+    Unknown,
+}
+
+impl IssueState {
+    const ALL: [IssueState; 5] = [
+        IssueState::Open,
+        IssueState::Completed,
+        IssueState::NotPlanned,
+        IssueState::NotAnIssue,
+        IssueState::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssueState::Open => "open",
+            IssueState::Completed => "completed",
+            IssueState::NotPlanned => "not_planned",
+            IssueState::NotAnIssue => "not_an_issue",
+            IssueState::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for IssueState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for IssueState {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        IssueState::ALL
+            .into_iter()
+            .find(|state| state.as_str() == s)
+            .ok_or_else(|| format!("unknown issue state: {s}"))
+    }
+}
+
+crate::impl_sql_enum!(IssueState);
+
+/// What GitHub says about an issue that blocks another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub state: IssueState,
+    /// Why the state is [`IssueState::Unknown`].
+    pub error: Option<String>,
+    pub title: Option<String>,
+}
+
+impl IssueInfo {
+    pub fn unknown(error: impl Into<String>) -> Self {
+        IssueInfo {
+            state: IssueState::Unknown,
+            error: Some(error.into()),
+            title: None,
+        }
+    }
+
+    fn not_an_issue() -> Self {
+        IssueInfo {
+            state: IssueState::NotAnIssue,
+            error: None,
+            title: None,
+        }
+    }
+
+    /// From a GraphQL `Issue` with `state stateReason title`.
+    fn from_node(node: &serde_json::Value) -> Self {
+        let state = match (node["state"].as_str(), node["stateReason"].as_str()) {
+            (Some("OPEN"), _) => IssueState::Open,
+            (Some("CLOSED"), Some("COMPLETED")) => IssueState::Completed,
+            (Some("CLOSED"), _) => IssueState::NotPlanned,
+            _ => return IssueInfo::unknown(NO_STATE),
+        };
+        IssueInfo {
+            state,
+            error: None,
+            title: node["title"].as_str().map(str::to_string),
+        }
+    }
+}
+
+const NO_STATE: &str = "GitHub gave no state for it";
+
 /// Dependencies collected for one GitHub issue, resolved during upsert.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GithubDeps {
@@ -52,6 +180,14 @@ pub struct GithubDeps {
     /// Refs from GitHub's `blockedBy`. `None` means the fetch failed, so the sync keeps
     /// the `github_relation` edges stored before; `Some(vec![])` means there are none.
     pub relation: Option<Vec<DepRef>>,
+    /// The repo the issue is in, which a ref with no repo means. `None` is the remote of the
+    /// repo being synced.
+    pub own_repo: Option<RepoRef>,
+    /// What GitHub said about the issues the refs name. One in the same sync has none, because
+    /// it resolves to its ticket.
+    pub issues: HashMap<IssueKey, IssueInfo>,
+    /// `blockedBy` has an entry that GitHub gives no issue for: the token can't read it.
+    pub unreadable_link: bool,
 }
 
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -290,24 +426,36 @@ pub fn build_blocked_by_query(owner: &str, repo: &str, numbers: &[u64]) -> Strin
         .iter()
         .map(|n| {
             format!(
-                "i{n}: issue(number:{n}) {{ blockedBy(first:50) {{ pageInfo {{ hasNextPage }} nodes {{ number repository {{ owner {{ login }} name }} }} }} }} "
+                "i{n}: issue(number:{n}) {{ blockedBy(first:50) {{ totalCount pageInfo {{ hasNextPage }} nodes {{ number state stateReason title repository {{ owner {{ login }} name }} }} }} }} "
             )
         })
         .collect();
     format!("query {{ repository(owner:{owner:?}, name:{repo:?}) {{ {fields}}} }}")
 }
 
+/// What the `blockedBy` lists of some issues say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockedBy {
+    /// The blockers per issue number. `None` when the list couldn't be read whole.
+    pub relations: HashMap<u64, Option<Vec<DepRef>>>,
+    /// The state of every blocker in the lists.
+    pub issues: HashMap<IssueKey, IssueInfo>,
+    /// The issues whose list has an entry that GitHub gives no issue for.
+    pub unreadable: HashSet<u64>,
+}
+
 /// Parse the response to [`build_blocked_by_query`] into blockers per issue number. A
 /// issue that is null or lacks `blockedBy.nodes` (a partial response), or whose list has
 /// more pages than the query fetched, maps to `None`, so the caller keeps the stored
 /// edges instead of treating it as "no blockers". `Some(vec![])` means a present, empty
-/// list. A node in the same repo maps to `repo: None`.
+/// list. A node in the same repo maps to `repo: None`. A null node, or fewer nodes than
+/// `totalCount`, marks the issue in `unreadable`.
 pub fn parse_blocked_by_response(
     json: &serde_json::Value,
     owner: &str,
     repo: &str,
     numbers: &[u64],
-) -> Result<HashMap<u64, Option<Vec<DepRef>>>> {
+) -> Result<BlockedBy> {
     let repo_obj = json
         .pointer("/data/repository")
         .filter(|v| v.is_object())
@@ -322,7 +470,7 @@ pub fn parse_blocked_by_response(
         .get("errors")
         .filter(|e| e.as_array().is_none_or(|a| !a.is_empty()))
         .map(|e| e.to_string());
-    let mut out = HashMap::new();
+    let mut out = BlockedBy::default();
     for &n in numbers {
         let blocked_by = repo_obj
             .get(format!("i{n}"))
@@ -338,7 +486,7 @@ pub fn parse_blocked_by_response(
                     .map(|e| format!(": {e}"))
                     .unwrap_or_default()
             );
-            out.insert(n, None);
+            out.relations.insert(n, None);
             continue;
         };
         if blocked_by
@@ -349,32 +497,46 @@ pub fn parse_blocked_by_response(
             tracing::warn!(
                 "{owner}/{repo}#{n} has more than 50 blockers; keeping stored relation edges"
             );
-            out.insert(n, None);
+            out.relations.insert(n, None);
             continue;
         }
-        let refs = nodes
-            .iter()
-            .filter_map(|node| {
-                let number = node.get("number")?.as_u64()?;
-                let n_owner = node
-                    .pointer("/repository/owner/login")
-                    .and_then(|v| v.as_str());
-                let n_repo = node.pointer("/repository/name").and_then(|v| v.as_str());
-                let repo_ref = match (n_owner, n_repo) {
-                    (Some(o), Some(r))
-                        if !(o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)) =>
-                    {
-                        Some((o.to_string(), r.to_string()))
-                    }
-                    _ => None,
-                };
-                Some(DepRef::Issue {
-                    repo: repo_ref,
-                    number,
-                })
-            })
-            .collect();
-        out.insert(n, Some(refs));
+        let mut refs = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let Some(number) = node.get("number").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let n_owner = node
+                .pointer("/repository/owner/login")
+                .and_then(|v| v.as_str());
+            let n_repo = node.pointer("/repository/name").and_then(|v| v.as_str());
+            let other_repo = match (n_owner, n_repo) {
+                (Some(o), Some(r))
+                    if !(o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)) =>
+                {
+                    Some((o.to_string(), r.to_string()))
+                }
+                _ => None,
+            };
+            let (key_owner, key_repo) = other_repo
+                .as_ref()
+                .map_or((owner, repo), |(o, r)| (o.as_str(), r.as_str()));
+            out.issues.insert(
+                IssueKey::new(key_owner, key_repo, number),
+                IssueInfo::from_node(node),
+            );
+            refs.push(DepRef::Issue {
+                repo: other_repo,
+                number,
+            });
+        }
+        let total = blocked_by
+            .and_then(|b| b.get("totalCount"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if refs.len() < nodes.len() || (refs.len() as u64) < total {
+            out.unreadable.insert(n);
+        }
+        out.relations.insert(n, Some(refs));
     }
     Ok(out)
 }
@@ -387,33 +549,131 @@ pub fn fetch_blocked_by(
     repo: &str,
     numbers: &[u64],
     token: Option<&str>,
-) -> HashMap<u64, Option<Vec<DepRef>>> {
-    let mut out = HashMap::new();
+) -> BlockedBy {
+    let mut out = BlockedBy::default();
     for chunk in numbers.chunks(GRAPHQL_CHUNK) {
         let query = build_blocked_by_query(owner, repo, chunk);
-        let result = run_gh_with_token(&["api", "graphql", "-f", &format!("query={query}")], token)
-            .and_then(|output| {
-                serde_json::from_slice::<serde_json::Value>(&output.stdout).map_err(|e| {
-                    ConductorError::TicketSync(format!("failed to parse GraphQL output: {e}"))
-                })
-            })
+        let result = run_gh_graphql(&query, token)
             .and_then(|json| parse_blocked_by_response(&json, owner, repo, chunk));
         match result {
-            Ok(map) => out.extend(map),
+            Ok(found) => {
+                out.relations.extend(found.relations);
+                out.issues.extend(found.issues);
+                out.unreadable.extend(found.unreadable);
+            }
             Err(e) => {
                 tracing::warn!(
                     "could not fetch blockedBy for {owner}/{repo} ({} issues); keeping stored relation edges: {e}",
                     chunk.len()
                 );
-                out.extend(chunk.iter().map(|n| (*n, None)));
+                out.relations.extend(chunk.iter().map(|n| (*n, None)));
             }
         }
     }
     out
 }
 
-/// Parse every ticket's body, fetch the relation in one batch, and set
-/// `github_deps` on each ticket.
+/// Build one GraphQL query for the state of each issue, as aliased `repository` fields (`r<i>`,
+/// by its place in `keys`).
+fn build_issue_states_query(keys: &[IssueKey]) -> String {
+    let fields: String = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            format!(
+                "r{i}: repository(owner:{:?}, name:{:?}) {{ issue(number:{}) {{ state stateReason title }} }} ",
+                key.owner, key.name, key.number
+            )
+        })
+        .collect();
+    format!("query {{ {fields}}}")
+}
+
+/// Parse the response to [`build_issue_states_query`]. `NOT_FOUND` for a repo or its issue is
+/// [`IssueState::NotAnIssue`]; any other error leaves the state unknown.
+fn parse_issue_states_response(
+    json: &serde_json::Value,
+    keys: &[IssueKey],
+) -> HashMap<IssueKey, IssueInfo> {
+    let errors = json["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let alias = format!("r{i}");
+            let node = &json["data"][&alias]["issue"];
+            let info = if node.is_object() {
+                IssueInfo::from_node(node)
+            } else {
+                match errors.iter().find(|e| e["path"][0] == alias.as_str()) {
+                    Some(e) if e["type"] == "NOT_FOUND" => IssueInfo::not_an_issue(),
+                    Some(e) => IssueInfo::unknown(e["message"].as_str().unwrap_or(NO_STATE)),
+                    None => IssueInfo::unknown(NO_STATE),
+                }
+            };
+            (key.clone(), info)
+        })
+        .collect()
+}
+
+/// Ask GitHub for the state of each issue, 50 per `gh api graphql` call. Every key gets an
+/// answer: a failed call leaves the states of its issues unknown, with the message.
+fn fetch_issue_states(keys: &[IssueKey], token: Option<&str>) -> HashMap<IssueKey, IssueInfo> {
+    // GraphQL's `Int` has 32 bits, and one number over it fails the whole query.
+    let (keys, too_big): (Vec<IssueKey>, Vec<IssueKey>) = keys
+        .iter()
+        .cloned()
+        .partition(|key| i32::try_from(key.number).is_ok());
+    let mut out: HashMap<IssueKey, IssueInfo> = too_big
+        .into_iter()
+        .map(|key| (key, IssueInfo::not_an_issue()))
+        .collect();
+    for chunk in keys.chunks(GRAPHQL_CHUNK) {
+        match run_gh_graphql(&build_issue_states_query(chunk), token) {
+            Ok(json) => out.extend(parse_issue_states_response(&json, chunk)),
+            Err(e) => {
+                tracing::warn!("could not look up {} blockers: {e}", chunk.len());
+                let message = match e {
+                    ConductorError::TicketSync(message) => message,
+                    other => other.to_string(),
+                };
+                let info = IssueInfo::unknown(message.lines().next().unwrap_or(NO_STATE));
+                out.extend(chunk.iter().map(|key| (key.clone(), info.clone())));
+            }
+        }
+    }
+    out
+}
+
+/// The state of one issue on GitHub, never [`IssueState::Unknown`]: that is an error.
+pub fn issue_state(owner: &str, name: &str, number: u64) -> Result<IssueState> {
+    let key = IssueKey::new(owner, name, number);
+    let info = fetch_issue_states(std::slice::from_ref(&key), None)
+        .remove(&key)
+        .unwrap_or_else(|| IssueInfo::unknown(NO_STATE));
+    match info.state {
+        IssueState::Unknown => Err(ConductorError::TicketSync(
+            info.error.unwrap_or_else(|| NO_STATE.to_string()),
+        )),
+        state => Ok(state),
+    }
+}
+
+/// The issue that `dep`, in a ticket of `own_repo`, names. `None` for a `part k`.
+pub fn dep_issue_key(dep: &DepRef, own_repo: (&str, &str)) -> Option<IssueKey> {
+    let DepRef::Issue { repo, number } = dep else {
+        return None;
+    };
+    let (owner, name) = repo
+        .as_ref()
+        .map_or(own_repo, |(o, n)| (o.as_str(), n.as_str()));
+    Some(IssueKey::new(owner, name, *number))
+}
+
+/// Parse every ticket's body, fetch the relation in one batch and the state of the issues the
+/// bodies name outside this batch, and set `github_deps` on each ticket.
 pub fn attach_github_deps(
     owner: &str,
     repo: &str,
@@ -427,16 +687,50 @@ pub fn attach_github_deps(
     if numbers.is_empty() {
         return;
     }
-    let mut relations = fetch_blocked_by(owner, repo, &numbers, token);
-    for t in tickets.iter_mut() {
+    let BlockedBy {
+        mut relations,
+        mut issues,
+        unreadable,
+    } = fetch_blocked_by(owner, repo, &numbers, token);
+
+    let own = (owner, repo);
+    let bodies: Vec<(Option<PartHeader>, Vec<DepRef>)> = tickets
+        .iter()
+        .map(|t| parse_body_in(&t.body, Some(own)))
+        .collect();
+    let in_batch: HashSet<IssueKey> = numbers
+        .iter()
+        .map(|n| IssueKey::new(owner, repo, *n))
+        .collect();
+    let mut outside: Vec<IssueKey> = Vec::new();
+    for dep in bodies.iter().flat_map(|(_, refs)| refs) {
+        if let Some(key) = dep_issue_key(dep, own) {
+            if !in_batch.contains(&key) && !issues.contains_key(&key) && !outside.contains(&key) {
+                outside.push(key);
+            }
+        }
+    }
+    issues.extend(fetch_issue_states(&outside, token));
+
+    for (t, (header, body)) in tickets.iter_mut().zip(bodies) {
         let Ok(n) = t.source_id.parse::<u64>() else {
             continue;
         };
-        let (header, body) = parse_body_in(&t.body, Some((owner, repo)));
+        let relation = relations.remove(&n).flatten();
+        let named = relation
+            .iter()
+            .flatten()
+            .chain(&body)
+            .filter_map(|dep| dep_issue_key(dep, own))
+            .filter_map(|key| issues.get(&key).cloned().map(|info| (key, info)))
+            .collect();
         t.github_deps = Some(GithubDeps {
             header,
             body,
-            relation: relations.remove(&n).flatten(),
+            relation,
+            own_repo: Some((owner.to_string(), repo.to_string())),
+            issues: named,
+            unreadable_link: unreadable.contains(&n),
         });
     }
 }
@@ -642,6 +936,15 @@ mod tests {
         assert!(q.starts_with("query { repository(owner:\"o\", name:\"r\") {"));
         assert!(q.contains("i1: issue(number:1) { blockedBy(first:50)"));
         assert!(q.contains("i22: issue(number:22)"));
+        assert!(q.contains("totalCount"));
+        assert!(q.contains("nodes { number state stateReason title repository"));
+
+        let q = build_issue_states_query(&[IssueKey::new("O", "R", 1), IssueKey::new("x", "y", 2)]);
+        assert_eq!(
+            q,
+            "query { r0: repository(owner:\"o\", name:\"r\") { issue(number:1) { state stateReason title } } \
+             r1: repository(owner:\"x\", name:\"y\") { issue(number:2) { state stateReason title } } }"
+        );
     }
 
     #[test]
@@ -654,7 +957,9 @@ mod tests {
             "i2": null,
             "i3": {}
         }}});
-        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
+        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3])
+            .unwrap()
+            .relations;
         assert_eq!(
             m[&1],
             Some(vec![
@@ -680,10 +985,89 @@ mod tests {
                 {"number": 5, "repository": {"owner": {"login": "o"}, "name": "r"}}
             ]}}
         }}, "errors": [{"message": "partial"}]});
-        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
+        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3])
+            .unwrap()
+            .relations;
         assert_eq!(m[&1], Some(vec![]), "present empty list means no blockers");
         assert_eq!(m[&2], None, "a second page keeps stored edges");
         assert_eq!(m[&3], None, "an absent issue keeps stored edges");
+    }
+
+    #[test]
+    fn blockers_carry_their_state_and_a_hidden_one_marks_its_issue() {
+        let node = |n: u64, state: &str, reason: serde_json::Value| {
+            serde_json::json!({"number": n, "state": state, "stateReason": reason, "title": "T",
+                "repository": {"owner": {"login": "X"}, "name": "Y"}})
+        };
+        let list = |total: u64, nodes: Vec<serde_json::Value>| {
+            serde_json::json!({"blockedBy": {"totalCount": total,
+                "pageInfo": {"hasNextPage": false}, "nodes": nodes}})
+        };
+        let json = serde_json::json!({"data": {"repository": {
+            "i1": list(4, vec![
+                node(1, "OPEN", serde_json::Value::Null),
+                node(2, "CLOSED", "COMPLETED".into()),
+                node(3, "CLOSED", "NOT_PLANNED".into()),
+                node(4, "CLOSED", "DUPLICATE".into()),
+            ]),
+            "i2": list(1, vec![serde_json::Value::Null]),
+            "i3": list(2, vec![serde_json::json!({"number": 5})]),
+        }}});
+        let found = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
+        let state = |n| found.issues[&IssueKey::new("x", "y", n)].state;
+        assert_eq!(
+            [1, 2, 3, 4].map(state),
+            [
+                IssueState::Open,
+                IssueState::Completed,
+                IssueState::NotPlanned,
+                IssueState::NotPlanned
+            ]
+        );
+        assert_eq!(found.unreadable, HashSet::from([2, 3]));
+        assert_eq!(found.relations[&2], Some(vec![]));
+        let stateless = &found.issues[&IssueKey::new("o", "r", 5)];
+        assert_eq!(stateless.state, IssueState::Unknown);
+        assert!(stateless.error.is_some());
+    }
+
+    #[test]
+    fn issue_states_tell_a_missing_issue_from_a_failed_lookup() {
+        let keys = [1, 2, 3, 4, 5].map(|n| IssueKey::new("o", "r", n));
+        let json = serde_json::json!({
+            "data": {
+                "r0": {"issue": {"state": "OPEN", "stateReason": null, "title": "One"}},
+                "r1": {"issue": null},
+                "r2": null,
+                "r3": {"issue": null},
+                "r4": {"issue": null},
+            },
+            "errors": [
+                {"type": "NOT_FOUND", "path": ["r1", "issue"], "message": "no issue"},
+                {"type": "NOT_FOUND", "path": ["r2"], "message": "no repo"},
+                {"type": "FORBIDDEN", "path": ["r3", "issue"], "message": "SSO needed"},
+            ],
+        });
+        let found = parse_issue_states_response(&json, &keys);
+        assert_eq!(
+            keys.each_ref().map(|key| found[key].state),
+            [
+                IssueState::Open,
+                IssueState::NotAnIssue,
+                IssueState::NotAnIssue,
+                IssueState::Unknown,
+                IssueState::Unknown,
+            ]
+        );
+        assert_eq!(found[&keys[0]].title.as_deref(), Some("One"));
+        assert_eq!(found[&keys[3]].error.as_deref(), Some("SSO needed"));
+    }
+
+    #[test]
+    fn a_number_graphql_cannot_hold_is_no_issue_and_is_not_asked() {
+        let key = IssueKey::new("o", "r", u64::from(u32::MAX));
+        let found = fetch_issue_states(std::slice::from_ref(&key), None);
+        assert_eq!(found[&key].state, IssueState::NotAnIssue);
     }
 
     /// A `gh` that exits non-zero (stubbed on PATH, no network) must yield `None` for every
@@ -708,6 +1092,7 @@ mod tests {
         let out = fetch_blocked_by("o", "r", &[1, 2, 3], None);
         std::env::set_var("PATH", old_path);
 
+        let out = out.relations;
         assert_eq!(out.len(), 3);
         assert!(out.values().all(|v| v.is_none()), "{out:?}");
     }

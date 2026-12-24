@@ -213,7 +213,10 @@ already fixed is `closed`: finished, with no PR merged.
   and where the time went (see [How long a milestone took](#how-long-a-milestone-took)).
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
   Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
-  the answer to that gate is the sign-off (see [Sign-off](#sign-off)).
+  the answer to that gate is the sign-off (see [Sign-off](#sign-off)). It also starts a ticket that
+  its check held (see [Checking tickets before they start](#checking-tickets-before-they-start)),
+  and a `pending` one that waits only for blockers that aren't synced tickets (see
+  [When a blocker counts as done](#when-a-blocker-counts-as-done)).
 - `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]
   [--after <ticket>]` re-queues a failed item, or closes one whose run found it already fixed (see
   [Failures and retry](#failures-and-retry)). For a failed or already-fixed item, WAITS ON in
@@ -1541,15 +1544,6 @@ the gate of the `prepare-merge` run as the merge's sign-off or check. The queue 
 moved) stops, and `conductor queue retry` runs it again from the start; a step that `--from-step`
 names is one of verify-and-merge's own, `workflow:prepare-merge` or `workflow:merge-prepared`. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
-**When a blocker counts as done.** A dependent becomes `ready` when each ticket that blocks it
-is done: its queue item is `merged` (or `closed` as already fixed), a PR that closes it merged
-into the base (GitHub), its own PR merged into the base (any tracker, #3880), or it is closed
-(as completed, for GitHub). Its own PR is its queue item's `pr_number`, else the PR from its
-item's worktree branch, else from the newest worktree conductor made for the ticket. So a Jira
-blocker whose PR a person merged outside the queue counts as done without anyone closing it in
-conductor. A blocker repo with no GitHub remote is never looked up this way. Each runner poll
-asks GitHub afresh (at most once a minute), so such a merge shows up within a minute or so.
-
 **Dependents start from the updated base.** `merged` is what the readiness rule waits for, and
 the runner creates an item's worktree by fetching `origin` and cutting it from `origin/<base>`,
 so a dependent that starts after a merge through `verify-and-merge` starts from a base that
@@ -1567,6 +1561,47 @@ prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778)
 asked in the same gate. The
 `gate.waiting` notification is sent by the TUI and the API server, not by the queue runner, so
 one of them must be running for it to arrive.
+
+### When a blocker counts as done
+
+A dependent becomes `ready` when each ticket that blocks it is done: its queue item is `merged` (or `closed` as already fixed), a PR that closes it merged
+into the base (GitHub), its own PR merged into the base (any tracker, #3880), or it is closed
+(as completed, for GitHub). Its own PR is its queue item's `pr_number`, else the PR from its
+item's worktree branch, else from the newest worktree conductor made for the ticket. So a Jira
+blocker whose PR a person merged outside the queue counts as done without anyone closing it in
+conductor. A blocker repo with no GitHub remote is never looked up this way. Each runner poll
+asks GitHub afresh (at most once a minute), so such a merge shows up within a minute or so.
+
+**A blocker that isn't a synced ticket (#4324).** GitHub's "blocked by" links and the `Depends on`
+and `Blocked by` lines of a ticket's text can name an issue that conductor has no ticket for: its
+repo isn't registered (`conductor repo register`), or it was never synced. The ticket sync stores
+it with its state on GitHub, and the queue goes by that state:
+
+| The blocker | The dependent |
+|---|---|
+| closed as completed | isn't held by it |
+| open | waits: `o/r#1 is open; that repo isn't registered`, or `...; it was never synced` |
+| closed for another reason (not planned, duplicate) | waits: `o/r#1 was closed as not planned; ...` |
+| in a registered repo, with a PR that closes it merged into the base | isn't held by it |
+| its state can't be read, or a link names an issue this account can't see | waits: `lookup_failed: ...` |
+| a reference in the text that is no issue (or in a repo this account can't see) | starts, with a warning |
+| a `part k` in the text that matches no synced ticket | starts, with a warning |
+
+- **Where it shows.** `queue status` has the reason in WAITS ON and each warning on a line under the
+  item. In the JSON the blocker is in `waiting_on` with `ticket_id` `null`, and the warnings are in
+  `blocker_warnings`. `queue add` prints both for the tickets it adds, and its report has them in
+  `held_by` and `blocker_warnings`.
+- **It clears by itself.** The runner asks GitHub for the state at each poll, as for other blockers.
+  Each ticket sync, of any repo, also tries every stored blocker again. Once the blocker's repo is
+  registered and synced, it is an ordinary blocker, whichever repo was synced first.
+- **Starting without it.** `conductor queue approve <ticket>` starts a `pending` ticket that waits
+  only for such blockers, and names them. The answer is for exactly those: later syncs keep it, and
+  a blocker added later holds the ticket again. When one of the ticket's blockers is a synced
+  ticket, the approve is refused with its name and changes nothing. For a ticket held as not ready,
+  one approve covers the check and these blockers, unless a synced one holds it too. A blocker you
+  approved past that becomes a synced ticket holds again, as an ordinary one.
+- **After an upgrade** to 0.44.0 the blockers are known once the ticket's repo has been synced.
+  A ticket that started too early before may wait from then on.
 
 ### Sign-off
 
@@ -1606,7 +1641,9 @@ That records the sign-off (`sign_off` = `given`), moves the item back to `approv
 runner reruns v&m with `sign_off=true`: `check-pr-ready` accepts the COMMENT review, with no
 `human_review` gate for it (a person has just decided). A criterion that needs a person still
 opens the gate. Every other check still applies. `approve`
-refuses an item that isn't waiting for a sign-off, and a repo whose `verify-and-merge` has no
+refuses an item that waits for neither a sign-off nor one of the other two things it answers
+([a not-ready ticket](#checking-tickets-before-they-start),
+[a blocker that isn't a synced ticket](#when-a-blocker-counts-as-done)), and a repo whose `verify-and-merge` has no
 `sign_off` input (a copy older than template 1.5.0): update it from the template.
 
 **When the old way can go.** `queue approve`, `conductor_queue_approve`, the `sign_off` input and the
@@ -1987,7 +2024,9 @@ verdict.
   names it and judges the rest of the ticket as if it had merged. These still hold it: a
   dependency written only in the ticket's text, a blocker that isn't queued, one closed as not
   planned, and questions that can't be answered until the blocker's code exists (each names the
-  blocker). Other open questions hold the ticket for themselves, not for its blocker. A repo
+  blocker). The input also lists the blockers that aren't synced tickets, with their state (#4324),
+  the ones a person started the ticket without, which don't hold it, and the references that are
+  probably a typo. Other open questions hold the ticket for themselves, not for its blocker. A repo
   whose `qualify-ticket-comment` predates the input isn't given it and gets the old rule: any
   open blocker holds the ticket, and the runner logs that once per repo, naming the base. A held ticket isn't checked again by itself when its blocker
   merges; edit or comment on it, or approve it.
@@ -2024,7 +2063,9 @@ verdict.
   for it (#4220). If the re-check holds the ticket as not ready, it is an ordinary not-ready item
   from then on. `queue approve` and `queue retry` work on it as on a not-ready item.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
-  goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
+  goes back to `pending`, its check shows as `overridden`, and it isn't checked again. When it
+  waits only for [blockers that aren't synced tickets](#when-a-blocker-counts-as-done), it starts
+  without them, and the command names them.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`
   `check_again` in MCP, `POST /api/queue/{item_id}/retry` with `{}`). It forgets the verdict and checks
   the ticket once more, at once: it doesn't wait for `recheck_after_seconds`, also while a

@@ -180,25 +180,37 @@ pub fn move_tickets(
 }
 
 /// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT, or
-/// start an item its check held as not ready anyway (the checks live in
-/// [`queue::approve_item`]). The one path the CLI and `conductor_queue_approve` share. Returns
-/// the message to print.
+/// start an item its check held as not ready anyway, or one held only by blockers that aren't
+/// synced tickets (the checks live in [`queue::approve_item`]). The one path the CLI and
+/// `conductor_queue_approve` share. Returns the message to print.
 pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
-    let approved = queue::approve_item(conn, config, spec)?;
+    let lookup = queue::GhMergeLookup::new();
+    let queue::Approval {
+        item: approved,
+        check_overridden,
+        passed_over,
+    } = queue::approve_item(conn, config, spec, &lookup)?;
     let runner = runner::runner_status(conn)?;
-    if approved.check_state() == Some(queue::CheckState::Overridden)
-        && approved.state != queue::QueueState::Approved
-    {
-        let next = if runner.running {
+    if check_overridden || !passed_over.is_empty() {
+        let mut message = format!("Starting {} anyway", approved.label());
+        if check_overridden {
+            message.push_str(": its check found it not ready, and it won't be checked again");
+        }
+        message.push_str(". ");
+        if !passed_over.is_empty() {
+            message.push_str(&format!(
+                "It doesn't wait for: {}. A blocker added later holds it again. ",
+                passed_over.join(", ")
+            ));
+        }
+        message.push_str(if !runner.running {
+            "The queue runner isn't running; start it with `conductor queue run`."
+        } else if passed_over.is_empty() {
             "The queue runner starts it once its blockers are done."
         } else {
-            "The queue runner isn't running; start it with `conductor queue run`."
-        };
-        return Ok(format!(
-            "Starting {} anyway: its check found it not ready, and it won't be checked again. \
-             {next}",
-            approved.label()
-        ));
+            "The queue runner starts it when it is its turn."
+        });
+        return Ok(message);
     }
     let next = if runner.running {
         "The queue runner will verify and merge it at its next poll."

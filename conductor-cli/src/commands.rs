@@ -500,7 +500,9 @@ pub enum QueueCommands {
     /// 0.31.0). The queue runner then reruns it with the sign-off and merges the PR.
     /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`.
     /// On an item shown as `not-ready` (its check found the ticket not ready), it starts the item
-    /// anyway, without checking it again
+    /// anyway, without checking it again. On a `pending` item that waits only for blockers that
+    /// aren't synced tickets (their repo isn't registered, or they were never synced), it starts
+    /// the item without them and prints them; a blocker added later holds it again
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,

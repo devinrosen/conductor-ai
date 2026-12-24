@@ -9,7 +9,8 @@ use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};
 use super::{
-    clear_park, get_item, item_workflow_def, readiness, runner, QueueItem, QueueState, SignOff,
+    clear_park, get_item, item_workflow_def, readiness, runner, MergeLookup, QueueItem, QueueState,
+    SignOff, WaitingOn,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -137,6 +138,17 @@ pub(super) fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
     Ok(ended.is_none_or(|ended| ended < claim.since))
 }
 
+/// What [`approve_item`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    /// The item, as it is now.
+    pub item: QueueItem,
+    /// Its check had held it as not ready, and it starts anyway.
+    pub check_overridden: bool,
+    /// The blockers it starts without, each with why it held the item (#4324).
+    pub passed_over: Vec<String>,
+}
+
 /// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
 /// runner reruns `prepare-merge` (#4217), or `verify-and-merge` in a repo without the split, with
 /// the sign-off. Refused unless the item is parked waiting for sign-off, and when that workflow
@@ -149,19 +161,60 @@ pub(super) fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
 /// An item its check held as not ready (#3872) is started anyway instead: its check becomes
 /// `overridden`, it goes back to `pending` and its dependents are released. The returned item is
 /// then `pending`, not `approved`. So is one settling after an edit during its check (#4220).
-pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
+///
+/// A `pending` item held only by blockers that aren't synced tickets (#4324) is started without
+/// them: the answer is stored for exactly those, so one added later holds the item again. The same
+/// goes for a not-ready item with only such blockers, in one call. A blocker that is a synced
+/// ticket is never passed over: it refuses a `pending` item. `lookup` says which blockers are done.
+pub fn approve_item(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    lookup: &dyn MergeLookup,
+) -> Result<Approval> {
     let item = super::resolve_item(conn, spec)?;
     if matches!(
         park_kind(&item),
         Some(ParkKind::NotReady | ParkKind::Settling)
     ) {
+        let blockers = readiness::evaluate(conn, config, &item, lookup)?.waiting_on;
         if !check::override_hold(conn, &item.id)? {
+            return Err(changed_meanwhile(&item));
+        }
+        // With a synced blocker among them the item waits anyway, so nothing is passed over.
+        let only_unresolved = blockers.iter().all(WaitingOn::is_unresolved);
+        let passed = only_unresolved && pass_over_all(conn, &item, &blockers)?;
+        return Ok(Approval {
+            item: get_item(conn, &item.id)?,
+            check_overridden: true,
+            passed_over: if passed { described(&blockers) } else { vec![] },
+        });
+    }
+    if item.state == QueueState::Pending && item.after.is_none() && !check::awaits_check(&item) {
+        let blockers = readiness::evaluate(conn, config, &item, lookup)?.waiting_on;
+        let synced: Vec<String> = blockers
+            .iter()
+            .filter(|w| !w.is_unresolved())
+            .map(WaitingOn::label)
+            .collect();
+        if !synced.is_empty() {
             return Err(ConductorError::InvalidInput(format!(
-                "{} changed while it was being approved; check `conductor queue status`",
-                item.label()
+                "{} can't be approved: it waits for {}, and only a blocker that isn't a synced \
+                 ticket can be passed over; it starts once its blockers are done",
+                item.label(),
+                synced.join(", ")
             )));
         }
-        return get_item(conn, &item.id);
+        if !blockers.is_empty() {
+            if !pass_over_all(conn, &item, &blockers)? {
+                return Err(changed_meanwhile(&item));
+            }
+            return Ok(Approval {
+                item: get_item(conn, &item.id)?,
+                check_overridden: false,
+                passed_over: described(&blockers),
+            });
+        }
     }
     if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
         let reason = item.parked_reason.as_deref().unwrap_or("no reason given");
@@ -223,14 +276,33 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
         Ok(true)
     })?;
     if !approved {
-        return Err(ConductorError::InvalidInput(format!(
-            "{} changed while it was being approved; check `conductor queue status`",
-            item.label()
-        )));
+        return Err(changed_meanwhile(&item));
     }
     // Its dependents were parked behind the sign-off; they wait on the merge now.
     parking::reconcile_parked(conn)?;
-    get_item(conn, &item.id)
+    Ok(Approval {
+        item: get_item(conn, &item.id)?,
+        check_overridden: false,
+        passed_over: vec![],
+    })
+}
+
+fn changed_meanwhile(item: &QueueItem) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "{} changed while it was being approved; check `conductor queue status`",
+        item.label()
+    ))
+}
+
+/// Store that `item`'s ticket starts without `blockers`, none of which is a synced ticket. False,
+/// with nothing stored, when a sync resolved or removed one meanwhile.
+fn pass_over_all(conn: &Connection, item: &QueueItem, blockers: &[WaitingOn]) -> Result<bool> {
+    let references: Vec<String> = blockers.iter().map(WaitingOn::label).collect();
+    crate::tickets::pass_over(conn, &item.ticket_id, &references, &Utc::now().to_rfc3339())
+}
+
+fn described(blockers: &[WaitingOn]) -> Vec<String> {
+    blockers.iter().map(WaitingOn::describe).collect()
 }
 
 #[cfg(test)]
