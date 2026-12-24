@@ -11,9 +11,9 @@ use crate::queue::ops::{shown_pool, StoredPayload};
 use crate::queue::runkon::item::RUN_PHASE;
 use crate::queue::{move_items_to, pause_queue, resume_queue, PauseRequest, QueuePlace};
 use crate::test_helpers::{
-    insert_test_acceptance_record, insert_test_agent_run_with, insert_test_approval_gate,
-    insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop,
-    insert_test_review_stop, test_review_stop_output, TestAgentRun,
+    insert_test_acceptance_record, insert_test_approval_gate, insert_test_pushback_gate,
+    insert_test_pushback_record, insert_test_pushback_stop, insert_test_review_stop,
+    test_review_stop_output,
 };
 use crate::workflow::{resume_run_in_pools, WorkflowResumeStandalone};
 
@@ -372,36 +372,7 @@ fn a_fresh_usage_limit_failure_with_no_resume_recorded_yet_stays_running_briefly
     let f = Fixture::new(1);
     f.settle();
     let run = f.run_of(1);
-    let (parent, started): (String, String) = f
-        .conn
-        .query_row(
-            "SELECT parent_run_id, started_at FROM workflow_runs WHERE id = ?1",
-            [&run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    // The failed agent run that carries the limit text, with a reset an hour away.
-    let reset = (Utc::now() + Duration::hours(1)).timestamp();
-    let at = DateTime::parse_from_rfc3339(&started).unwrap() + Duration::seconds(1);
-    insert_test_agent_run_with(
-        &f.conn,
-        &TestAgentRun {
-            id: "limit-agent",
-            worktree_id: None,
-            session_id: None,
-            status: "failed",
-            runtime: "claude",
-            parent_run_id: Some(&parent),
-            started_at: &at.to_rfc3339(),
-        },
-    );
-    f.conn
-        .execute(
-            "UPDATE agent_runs SET result_text = ?1 WHERE id = 'limit-agent'",
-            [format!("Claude AI usage limit reached|{reset}")],
-        )
-        .unwrap();
-
+    f.agent_hits_a_usage_limit(&run);
     f.fail_step(&run, "implement", "usage limit", 5);
     f.settle();
     assert_eq!(f.state(1), QueueState::Running);

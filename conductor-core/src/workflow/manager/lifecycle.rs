@@ -457,30 +457,23 @@ pub fn set_waiting_on(
     Ok(())
 }
 
-/// Stop a pending usage-limit resume: kill its waiter (if it is a live registered
-/// waiter, so a recycled PID is never signalled) and mark the failed run cancelled.
-/// Even if the signal misses, the waiter exits at its next re-check because the run
-/// is no longer `failed`.
+/// Stop a pending usage-limit resume: kill its waiter and mark the failed run cancelled. Even if
+/// the signal misses, the waiter exits at its next re-check because the run is no longer `failed`.
+///
+/// The current ticket run of a queue item stays `failed` instead, so that a retry of the item can
+/// resume it (#4361): see [`end_usage_wait`].
 fn cancel_pending_usage_resume(
     conn: &Connection,
     run_id: &str,
     waiter_pid: Option<i64>,
     reason: &str,
 ) -> Result<()> {
-    if let Some(pid) = waiter_pid.and_then(|p| u32::try_from(p).ok()) {
-        let live_waiter = crate::process_registry::list_live()
-            .iter()
-            .any(|r| r.pid == pid && r.kind == crate::process_registry::ProcessKind::Waiter);
-        #[cfg(unix)]
-        if live_waiter {
-            // SAFETY: plain signal to a PID verified against the process registry.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = live_waiter;
+    if crate::queue::is_current_ticket_run(conn, run_id)? {
+        end_usage_wait(conn, run_id)?;
+        stop_usage_waiter(waiter_pid);
+        return Ok(());
     }
+    stop_usage_waiter(waiter_pid);
     let now = Utc::now().to_rfc3339();
     crate::db::with_savepoint(conn, "cancel_pending_usage_resume", || {
         let changed = conn.execute(
@@ -502,6 +495,52 @@ fn cancel_pending_usage_resume(
     Ok(())
 }
 
+/// End the usage wait of the failed run `run_id`, which stays as it failed: its status, error and
+/// end. Its waiter exits at its next re-check, because the run no longer has its pid.
+///
+/// An error, with nothing changed, when the run doesn't wait any more: its waiter is resuming it.
+fn end_usage_wait(conn: &Connection, run_id: &str) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    crate::db::with_savepoint(conn, "end_usage_wait", || {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE workflow_runs SET {CLEAR_USAGE_LIMIT_SET} \
+                 WHERE id = :id AND status = 'failed' AND resume_after IS NOT NULL"
+            ),
+            named_params![":id": run_id],
+        )?;
+        if changed == 0 {
+            return Err(ConductorError::Workflow(format!(
+                "Run {run_id} no longer waits for a usage reset: it was resumed meanwhile"
+            )));
+        }
+        // The closed pause also tells `classify_run` that no resume is coming.
+        close_usage_waits(conn, run_id, &now)?;
+        close_pool_waits(conn, run_id, &now)?;
+        // The queue item can move on.
+        crate::db::raise_wake(conn)
+    })
+}
+
+/// Stop the waiter `pid`, if it is a live registered one, so a recycled PID is never signalled.
+fn stop_usage_waiter(pid: Option<i64>) {
+    let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) else {
+        return;
+    };
+    let live_waiter = crate::process_registry::list_live()
+        .iter()
+        .any(|r| r.pid == pid && r.kind == crate::process_registry::ProcessKind::Waiter);
+    #[cfg(unix)]
+    if live_waiter {
+        // SAFETY: plain signal to a PID verified against the process registry.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = live_waiter;
+}
+
 /// Cancel a run: stop its agents, fail its open steps, cancel its child runs and end it
 /// `cancelled` with `reason`.
 ///
@@ -517,6 +556,10 @@ fn cancel_pending_usage_resume(
 ///
 /// A run that is `cancelling` already is only given to runkon-ops again, which ends it if nothing
 /// is left to do that.
+///
+/// A failed run that waits for a usage reset has nothing to stop but that wait. It ends `cancelled`
+/// too, except the current ticket run of a queue item, which stays `failed` so that a retry of the
+/// item can resume it (#4361).
 ///
 /// `conn` must not be in a transaction.
 ///
@@ -794,4 +837,24 @@ pub fn fail_workflow_run(
         status,
         written,
     })
+}
+
+#[cfg(test)]
+mod usage_wait_tests {
+    use super::*;
+    use crate::test_helpers::{create_test_conn, insert_test_wf_run, wake_count};
+
+    #[test]
+    fn a_run_resumed_meanwhile_is_left_alone() {
+        let conn = create_test_conn();
+        insert_test_wf_run(&conn, "r1", "wf", "running", None);
+        let before = wake_count(&conn);
+        let error = end_usage_wait(&conn, "r1").unwrap_err().to_string();
+        assert!(error.contains("resumed meanwhile"), "{error}");
+        let run = crate::workflow::get_workflow_run(&conn, "r1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, WorkflowRunStatus::Running);
+        assert_eq!(wake_count(&conn), before);
+    }
 }

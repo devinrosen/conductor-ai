@@ -1874,9 +1874,8 @@ pub fn handle_workflow(
                 .is_some_and(|r| r.usage_limit.is_some());
             match conductor_core::workflow::cancel_run(conn, &id, "Cancelled by user") {
                 Ok(()) if pending_waiter => {
-                    println!(
-                        "Workflow run {id} cancelled; its pending usage-limit waiter was stopped."
-                    )
+                    let what = conductor_core::usage::limit::cancelled_wait_message(conn, &id);
+                    println!("Workflow run {id} {what}")
                 }
                 Ok(()) => println!("Workflow run {id} cancelled."),
                 Err(e) => {

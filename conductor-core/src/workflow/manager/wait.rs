@@ -44,6 +44,7 @@ use crate::workflow::{ConductorWorkflowRun, OpenGate, WorkflowRunStatus, Workflo
 
 use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
 use crate::workflow::helpers::{gate_type_or_name, parse_gate_options, waits_for_person_sql};
+use crate::workflow::run_figures::usage_wait_is_over;
 
 use super::failure_chain::{
     chain_or_empty, failed_call_step_chain, first_nonempty, format_failure_cause,
@@ -788,6 +789,7 @@ pub enum RunClass {
     /// live pid stays until the run is `running` again); and the run just failed on a usage
     /// limit and the engine hasn't recorded `resume_after` yet ([`USAGE_RECORD_SETTLE_SECS`]).
     /// It is also true for a moment after a process claimed the run because its engine died.
+    /// It is false as soon as a person cancelled the wait of a queue item's ticket run (#4361).
     Failed {
         pending_resume: bool,
         reason: String,
@@ -825,10 +827,17 @@ fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool>
     }
     let parse = crate::usage::parse_time;
     let now = chrono::Utc::now();
-    let Some(ended) = run.ended_at.as_deref().and_then(parse) else {
+    let Some(ended_at) = run.ended_at.as_deref() else {
+        return Ok(false);
+    };
+    let Some(ended) = parse(ended_at) else {
         return Ok(false);
     };
     if (now - ended).num_seconds() >= USAGE_RECORD_SETTLE_SECS {
+        return Ok(false);
+    }
+    // Not "no open pause": the engine opens it just before it records `resume_after`.
+    if usage_wait_is_over(conn, &run.id, ended_at)? {
         return Ok(false);
     }
     let since = parse(&run.started_at).unwrap_or(ended - chrono::Duration::days(1));
