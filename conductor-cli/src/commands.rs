@@ -737,8 +737,14 @@ pub enum PoolCommands {
         /// doesn't run, and the exit code is 75. Without it, it waits as long as it takes
         #[arg(long, value_name = "DURATION")]
         max_wait: Option<String>,
-        /// The command and its arguments, after `--`. The pool list shows the program's
-        /// name only
+        /// What the command is for, such as "Test the parser". The pool list and `queue status`
+        /// show it in front of the program's name, cut to 80 characters. Everyone who can see the
+        /// pool list sees it, so it must not hold a secret. Without it, a command started outside
+        /// a run in a registered worktree shows that worktree
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// The command and its arguments, after `--`. The pool list shows the program's name and
+        /// none of the arguments
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
@@ -2087,9 +2093,12 @@ mod tests {
             "simulator",
             "--max-wait",
             "10m",
+            "--label",
+            "Test the parser",
             "--",
             "sh",
             "--max-wait",
+            "--label",
         ];
         match queue_command(&argv) {
             QueueCommands::Pool {
@@ -2097,12 +2106,14 @@ mod tests {
                     PoolCommands::Run {
                         pool,
                         max_wait,
+                        label,
                         command,
                     },
             } => {
                 assert_eq!(pool, "simulator");
                 assert_eq!(max_wait.as_deref(), Some("10m"));
-                assert_eq!(command, ["sh", "--max-wait"]);
+                assert_eq!(label.as_deref(), Some("Test the parser"));
+                assert_eq!(command, ["sh", "--max-wait", "--label"]);
             }
             _ => panic!("expected pool run"),
         }
