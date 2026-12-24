@@ -662,6 +662,18 @@ pub struct QueueResumed {
     pub pause: Option<QueuePause>,
     /// The runs `--in-flight` had paused that this resumed, before anything new starts.
     pub resumed_runs: Vec<String>,
+    /// The runs that couldn't be resumed, which stay paused. They are kept for the next
+    /// `queue resume`, which tries them again.
+    pub failed_runs: Vec<FailedResume>,
+}
+
+/// A run `queue resume` couldn't resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FailedResume {
+    pub run_id: String,
+    /// Why, as the resume said.
+    pub error: String,
 }
 
 /// Pause the queue at `now`, replacing any pause already in force (its reason, length and
@@ -730,14 +742,7 @@ pub fn pause_queue_reporting(
         own.since = Some(now.to_rfc3339());
         own.until = runkon_request.until.map(|u| u.to_rfc3339());
         own.let_merges_finish = request.let_merges_finish;
-        QueuePause {
-            reason: own.reason.clone(),
-            since: now.to_rfc3339(),
-            until: own.until.clone(),
-            let_merges_finish: own.let_merges_finish,
-            except: except.clone(),
-            paused_runs: Vec::new(),
-        }
+        own.to_queue_pause(&now.to_rfc3339())
     };
     let items = super::store::list_live_items(conn)?;
     let unknown_except = except
@@ -795,6 +800,24 @@ pub fn pause_queue_reporting(
     })
 }
 
+/// Put runkon's pause back as `before` (what [`read_pause_at`](super::pause::read_pause_at) read
+/// before a change), after a pause that runkon's own route stored couldn't be completed (the API's
+/// `PUT /api/queue/pause` with `in_flight` or `except`). Without it, runkon's blanket pause would
+/// stay in force for a request that failed. A pause that was conductor's own (`except`) isn't
+/// runkon's, so runkon's is cleared for it.
+pub fn restore_pause(
+    conn: &Connection,
+    before: Option<&QueuePause>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let ops = on_queue(conn)?;
+    match before.filter(|p| p.except.is_empty()) {
+        Some(pause) => ops.pause(&pause.to_runkon_request()?, now).map(drop),
+        None => ops.resume(now).map(drop),
+    }
+    .map_err(in_words)
+}
+
 /// Forget the tickets an earlier `--except` pause left out, after a pause of the whole queue was
 /// stored by runkon alone (the API's plain `PUT /api/queue/pause`), as [`pause_queue_reporting`]
 /// does. Otherwise the old pause would hold again once the new one runs out. The record of the
@@ -825,12 +848,23 @@ pub fn resume_queue_reporting(conn: &Connection, now: DateTime<Utc>) -> Result<Q
     let in_force = super::pause::read_pause_at(conn, now)?;
     let own = super::pause::read_own_pause(conn)?;
     let mut resumed_runs = Vec::new();
+    let mut failed_runs = Vec::new();
     for run_id in &own.paused_runs {
-        if super::run_ops::take_back_queue_pause(conn, run_id)? {
-            resumed_runs.push(run_id.clone());
+        match super::run_ops::take_back_queue_pause(conn, run_id)? {
+            super::run_ops::TakenBack::Resumed => resumed_runs.push(run_id.clone()),
+            super::run_ops::TakenBack::NotOurs => {}
+            super::run_ops::TakenBack::Failed(error) => failed_runs.push(FailedResume {
+                run_id: run_id.clone(),
+                error,
+            }),
         }
     }
-    super::pause::write_own_pause(conn, &super::pause::OwnPause::default())?;
+    // A run that couldn't be resumed stays recorded, so the next resume tries it again.
+    let kept = super::pause::OwnPause {
+        paused_runs: failed_runs.iter().map(|f| f.run_id.clone()).collect(),
+        ..Default::default()
+    };
+    super::pause::write_own_pause(conn, &kept)?;
     let resumed = on_queue(conn)?.resume(now).map_err(in_words)?;
     let pause = resumed
         .cleared
@@ -844,6 +878,7 @@ pub fn resume_queue_reporting(conn: &Connection, now: DateTime<Utc>) -> Result<Q
     Ok(QueueResumed {
         pause,
         resumed_runs,
+        failed_runs,
     })
 }
 

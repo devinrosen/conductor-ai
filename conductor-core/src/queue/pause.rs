@@ -74,7 +74,6 @@ impl QueuePause {
     }
 
     /// This pause as runkon stores it.
-    #[cfg(test)]
     pub(super) fn to_runkon(&self) -> Result<Pause> {
         let time = |text: &str| {
             crate::usage::parse_time(text).ok_or_else(|| {
@@ -89,6 +88,23 @@ impl QueuePause {
         Ok(match &self.until {
             Some(until) => pause.until(time(until)?),
             None => pause,
+        })
+    }
+
+    /// This pause as runkon's API shows it (`cleared`, in the answer to a resume).
+    pub fn to_wire(&self) -> Result<serde_json::Value> {
+        serde_json::to_value(self.to_runkon()?)
+            .map_err(|e| ConductorError::Workflow(format!("the pause can't be shown: {e}")))
+    }
+
+    /// The request that stores this pause in runkon, as it was before (`since` starts again). Used
+    /// to put a pause back after a change that stored it failed to go on.
+    pub(super) fn to_runkon_request(&self) -> Result<runkon_ops::PauseRequest> {
+        let pause = self.to_runkon()?;
+        Ok(runkon_ops::PauseRequest {
+            reason: pause.reason,
+            until: pause.until,
+            allow: pause.allow,
         })
     }
 
@@ -138,26 +154,40 @@ impl OwnPause {
         if self.except.is_empty() {
             return None;
         }
-        let since = self.since.clone()?;
+        let since = self.since.as_deref()?;
         let over = self
             .until
             .as_deref()
             .and_then(crate::usage::parse_time)
             .is_some_and(|until| until <= now);
-        (!over).then(|| QueuePause {
+        (!over).then(|| self.to_queue_pause(since))
+    }
+
+    /// This as the pause that `since` started: the one place that builds a [`QueuePause`] from
+    /// conductor's own record.
+    pub(super) fn to_queue_pause(&self, since: &str) -> QueuePause {
+        QueuePause {
             reason: self.reason.clone(),
-            since,
+            since: since.to_string(),
             until: self.until.clone(),
             let_merges_finish: self.let_merges_finish,
             except: self.except.clone(),
             paused_runs: self.paused_runs.clone(),
-        })
+        }
     }
 }
 
-fn json_list(text: Option<String>) -> Vec<String> {
-    text.and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+/// The list stored in `column` of `conductor_queue_pause`. A value that isn't a JSON list of
+/// strings is an error, never an empty list: `queue resume` would skip the runs it paused.
+fn json_list(column: &str, text: Option<String>) -> Result<Vec<String>> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&text).map_err(|e| {
+        ConductorError::Workflow(format!(
+            "conductor_queue_pause.{column} is not a JSON list ({text:?}): {e}"
+        ))
+    })
 }
 
 /// Conductor's parts of the queue pause. Nothing stored reads as the default. A database without
@@ -179,18 +209,28 @@ pub(super) fn read_own_pause(conn: &Connection) -> Result<OwnPause> {
              FROM conductor_queue_pause WHERE id = 1",
             [],
             |r| {
-                Ok(OwnPause {
-                    except: json_list(r.get(0)?),
-                    paused_runs: json_list(r.get(1)?),
-                    reason: r.get(2)?,
-                    since: r.get(3)?,
-                    until: r.get(4)?,
-                    let_merges_finish: r.get::<_, i64>(5)? != 0,
-                })
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    OwnPause {
+                        reason: r.get(2)?,
+                        since: r.get(3)?,
+                        until: r.get(4)?,
+                        let_merges_finish: r.get::<_, i64>(5)? != 0,
+                        ..Default::default()
+                    },
+                ))
             },
         )
         .optional()?;
-    Ok(row.unwrap_or_default())
+    let Some((except, paused_runs, own)) = row else {
+        return Ok(OwnPause::default());
+    };
+    Ok(OwnPause {
+        except: json_list("except_tickets", except)?,
+        paused_runs: json_list("paused_runs", paused_runs)?,
+        ..own
+    })
 }
 
 /// Store conductor's parts of the queue pause, or delete them when there are none.
@@ -315,6 +355,30 @@ pub fn read_pause(conn: &Connection) -> Result<Option<QueuePause>> {
 }
 
 impl PauseRequest {
+    /// The request that runkon's `PUT /api/queue/pause` body `wire` (reason, until, allow) makes
+    /// at `now`, with the options of conductor's own. `None` when `wire` isn't a pause of
+    /// runkon's: it is no request of ours then. The reverse of [`PauseRequest::to_runkon`].
+    pub fn from_wire(
+        wire: serde_json::Value,
+        now: DateTime<Utc>,
+        in_flight: bool,
+        except: Vec<String>,
+    ) -> Option<Self> {
+        let body: runkon_ops::PauseRequest = serde_json::from_value(wire).ok()?;
+        Some(PauseRequest {
+            reason: Some(body.reason).filter(|r| r != NO_REASON),
+            for_: body
+                .until
+                .map(|until| (until - now).num_seconds().max(1).to_string()),
+            let_merges_finish: matches!(
+                body.allow,
+                PauseAllow::FinishPhases | PauseAllow::StartedRunsAndFinishPhases
+            ),
+            in_flight,
+            except,
+        })
+    }
+
     /// This request at `now` as runkon-ops takes it.
     pub(super) fn to_runkon(&self, now: DateTime<Utc>) -> Result<runkon_ops::PauseRequest> {
         let reason = self.reason.as_deref().map(str::trim);
@@ -511,6 +575,67 @@ mod tests {
             let message = parse_pause_for(length).unwrap_err().to_string();
             assert!(message.contains(words), "{words:?} in {message}");
         }
+    }
+
+    #[test]
+    fn a_corrupt_own_pause_is_an_error_not_an_empty_list() {
+        let conn = create_test_conn();
+        conn.execute(
+            "INSERT INTO conductor_queue_pause (id, except_tickets, paused_runs, let_merges_finish) \
+             VALUES (1, '[\"12\"]', 'not json', 0)",
+            [],
+        )
+        .unwrap();
+        let err = read_own_pause(&conn).unwrap_err().to_string();
+        assert!(err.contains("paused_runs"), "{err}");
+        assert!(err.contains("not json"), "{err}");
+    }
+
+    #[test]
+    fn a_runkon_pause_body_makes_the_request_to_runkon_reads_back() {
+        let now = at("2026-12-17T10:00:00Z");
+        let wire = serde_json::json!({
+            "reason": "cutting 0.34.2",
+            "until": "2026-12-17T12:00:00Z",
+            "allow": "started_runs_and_finish_phases",
+        });
+        let request =
+            PauseRequest::from_wire(wire, now, true, vec!["12".to_string()]).unwrap();
+        assert_eq!(request.reason.as_deref(), Some("cutting 0.34.2"));
+        assert_eq!(request.for_.as_deref(), Some("7200"));
+        assert!(request.let_merges_finish && request.in_flight);
+        assert_eq!(request.except, ["12"]);
+        let again = request.to_runkon(now).unwrap();
+        assert_eq!(again.until, Some(at("2026-12-17T12:00:00Z")));
+
+        let plain = serde_json::json!({"reason": NO_REASON, "allow": "started_runs"});
+        let request = PauseRequest::from_wire(plain, now, false, Vec::new()).unwrap();
+        assert_eq!(request.reason, None);
+        assert!(!request.let_merges_finish);
+        assert!(PauseRequest::from_wire(serde_json::json!({"x": 1}), now, false, vec![]).is_none());
+    }
+
+    #[test]
+    fn restoring_a_pause_puts_runkons_pause_back_or_clears_it() {
+        let conn = create_test_conn();
+        let now = at("2026-12-17T10:00:00Z");
+        let before = pause_queue(
+            &conn,
+            &PauseRequest {
+                reason: Some("one".into()),
+                for_: Some("2h".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        pause_queue(&conn, &PauseRequest::default(), now).unwrap();
+        crate::queue::restore_pause(&conn, Some(&before), now).unwrap();
+        let back = read_pause_at(&conn, now).unwrap().unwrap();
+        assert_eq!(back.reason.as_deref(), Some("one"));
+        assert_eq!(back.until, before.until);
+        crate::queue::restore_pause(&conn, None, now).unwrap();
+        assert_eq!(read_pause_at(&conn, now).unwrap(), None);
     }
 
     #[test]

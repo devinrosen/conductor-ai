@@ -408,6 +408,18 @@ pub fn resume(conn: &Connection) -> anyhow::Result<String> {
             resumed.resumed_runs.join(", ")
         ));
     }
+    if !resumed.failed_runs.is_empty() {
+        let failed: Vec<String> = resumed
+            .failed_runs
+            .iter()
+            .map(|f| format!("{} ({})", f.run_id, f.error))
+            .collect();
+        message.push_str(&format!(
+            " Couldn't resume these runs, which stay paused; run `conductor queue resume` again \
+             to retry them: {}.",
+            failed.join(", ")
+        ));
+    }
     Ok(message)
 }
 

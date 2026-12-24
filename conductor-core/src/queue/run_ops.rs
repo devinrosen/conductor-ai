@@ -267,31 +267,40 @@ pub(crate) fn pause_run_at(
 /// (#3911), through runkon's resume: a request that hasn't taken effect is taken back, and a
 /// queue item's paused run is resumed by the queue runner where it paused. Returns whether it was
 /// taken back. A run whose request is someone else's, that has none any more, or that ended is
-/// left alone, and so is a paused run that is no queue item's any more, which only
-/// `conductor workflow resume` resumes (logged).
-pub(crate) fn take_back_queue_pause(conn: &Connection, root: &str) -> Result<bool> {
+/// left alone ([`TakenBack::NotOurs`]). One that couldn't be resumed stays paused and is reported
+/// ([`TakenBack::Failed`]), for the queue to try again.
+pub(crate) fn take_back_queue_pause(conn: &Connection, root: &str) -> Result<TakenBack> {
     let Some(run) = get_workflow_run(conn, root)? else {
-        return Ok(false);
+        return Ok(TakenBack::NotOurs);
     };
     let ours = run
         .pause
         .as_ref()
         .is_some_and(|p| p.by == super::change::QUEUE_PAUSE_BY);
     if !ours || run.status.is_terminal() {
-        return Ok(false);
+        return Ok(TakenBack::NotOurs);
     }
     let person = person_ops(conn)?;
     match person.ops.resume(root, &ResumeRun::default(), Utc::now()) {
-        Ok(RunResumed::PauseTakenBack { .. } | RunResumed::Unpaused { .. }) => Ok(true),
-        Ok(_) => Ok(false),
+        Ok(RunResumed::PauseTakenBack { .. } | RunResumed::Unpaused { .. }) => {
+            Ok(TakenBack::Resumed)
+        }
+        Ok(_) => Ok(TakenBack::NotOurs),
         Err(e) => {
-            tracing::warn!(
-                "queue resume: run {root} stays paused ({e}); `conductor workflow resume {root}` \
-                 resumes it"
-            );
-            Ok(false)
+            tracing::warn!("queue resume: run {root} stays paused: {e}");
+            Ok(TakenBack::Failed(e.to_string()))
         }
     }
+}
+
+/// What [`take_back_queue_pause`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TakenBack {
+    Resumed,
+    /// The run isn't paused by the queue pause (any more).
+    NotOurs,
+    /// The resume failed; the run stays paused.
+    Failed(String),
 }
 
 /// The step that runs in the tree of `root`, the one that started first. `None` when none runs.

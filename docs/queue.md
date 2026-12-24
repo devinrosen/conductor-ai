@@ -325,7 +325,9 @@ going, unless `--in-flight` pauses them too; the queue stops starting new work.
   [`workflow pause`](#pausing-a-run). The pause is asked for by `queue pause`. A run someone had
   paused before is left as it is, and the answer says so. The pause records only the runs it
   paused itself. `queue resume` resumes exactly those, before anything new starts, then lifts the
-  pause. A run a person paused stays paused.
+  pause. A run a person paused stays paused. A run that can't be resumed stays paused and
+  recorded: the answer lists it (`failed_runs` in JSON and over HTTP, with the reason), and the
+  next `queue resume` tries it again.
 - **`--except <ticket>...`** (#3911) leaves the named tickets out, as `N` or `repo#N`. They start,
   go on and merge as usual, and go first in a pool's line. Every other item is held by the
   host's start check. A ticket no item has yet is left out once it is added. Under such a pause,

@@ -835,14 +835,19 @@ fn read_with(
 /// The wait of an item whose run is paused, from runkon's `pause`, with the step the run goes on
 /// with read from the run that paused (runkon's wait doesn't have it).
 fn paused_item_wait(conn: &Connection, pause: &runkon_queue::RunPause) -> ResourceWait {
-    let step = crate::workflow::get_workflow_run(conn, &pause.run_id)
-        .ok()
-        .flatten()
+    let run = match crate::workflow::get_workflow_run(conn, &pause.run_id) {
+        Ok(run) => run,
+        Err(e) => {
+            tracing::warn!("reading the paused run {}: {e}", pause.run_id);
+            None
+        }
+    };
+    let step = run
         .and_then(|run| match crate::queue::paused_wait(&run) {
             Some(ResourceWait::Paused { step, .. }) => Some(step),
             _ => None,
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| "(unknown)".to_string());
     ResourceWait::Paused {
         by: pause.by.clone(),
         reason: pause.reason.clone(),

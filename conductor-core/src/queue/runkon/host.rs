@@ -720,8 +720,12 @@ impl ConductorQueueHost {
     /// Whether a queue pause with `--except` (#3911) is in force at `now` and names `item`. A
     /// failed read is logged and counts as no.
     fn excepted_by_pause(&self, item: &RunkonItem, now: DateTime<Utc>) -> bool {
-        let Ok(conn) = self.conn() else {
-            return false;
+        let conn = match self.conn() {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!("opening the database for a pool ranking failed: {e}");
+                return false;
+            }
         };
         let pause = match crate::queue::read_pause_at(&conn, now) {
             Ok(Some(pause)) if !pause.except.is_empty() => pause,
@@ -2468,8 +2472,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
 /// Why a queue pause with `--except` (#3911) holds the start of `item`'s `phase` at `now`, or
 /// `None` when it doesn't: there is no such pause, it names the item, or the phase finishes the
 /// item (a preparation or a merge) and the pause lets merges finish. Such a pause is
-/// conductor's, so this start check is what holds the queue. A failed read is logged and holds
-/// nothing.
+/// conductor's, so this start check is what holds the queue. A failed read is logged and holds the
+/// item: the queue never starts what a pause it couldn't read may be holding.
 fn held_by_except_pause(
     conn: &Connection,
     item: &QueueItem,
@@ -2480,7 +2484,7 @@ fn held_by_except_pause(
         Ok(pause) => pause?,
         Err(e) => {
             tracing::warn!("reading the queue pause failed: {e}");
-            return None;
+            return Some(format!("could not read the queue pause: {e}"));
         }
     };
     if pause.except.is_empty() || pause.excepts(item) {
