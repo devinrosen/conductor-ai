@@ -94,6 +94,9 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::pool_assignments::list_assignments,
         crate::pool_assignments::assign,
         crate::pool_assignments::unassign,
+        // Open milestones
+        crate::routes::milestones::list_milestones,
+        crate::routes::milestones::get_milestone_ticket,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
         // Workflows
