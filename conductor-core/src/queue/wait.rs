@@ -2440,7 +2440,7 @@ mod tests {
         let ignored = ("alpha#1".to_string(), cause, true);
         let s = wait_ignoring(f, &["alpha#1"]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
-        assert_eq!(listed(&s), [ignored.clone()]);
+        assert_eq!(listed(&s), vec![ignored.clone()]);
         assert_eq!(s.remaining, 3, "the ignored item isn't left to run");
         assert!(s.nothing_to_ignore.is_empty());
 
@@ -2484,7 +2484,7 @@ mod tests {
         let ignored = ("alpha#1".to_string(), QueueWaitCause::Parked, true);
         let s = wait_ignoring(&f, &["alpha#1"]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
-        assert_eq!(listed(&s), [ignored.clone()]);
+        assert_eq!(listed(&s), vec![ignored.clone()]);
 
         f.park("alpha#2", ParkedFrom::Run, None);
         let s = wait_ignoring(&f, &["alpha#1"]);
@@ -2607,7 +2607,8 @@ mod tests {
                 match remaining.len() {
                     1 => {
                         let last = crate::queue::QueuePlace::Last;
-                        crate::queue::move_items_to(&f.conn, &[id.clone()], &last).unwrap();
+                        crate::queue::move_items_to(&f.conn, std::slice::from_ref(&id), &last)
+                            .unwrap();
                     }
                     2 => {
                         crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, Utc::now())
