@@ -69,10 +69,25 @@ The runkon crates, all versioned together:
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
 | `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are in it: the ticket checks, the agent steps of ticket runs (`max_concurrent`), and the merges into each repo and base |
-| `runkon-ops` | What a person can do with the pools (list them, set a size live, reset it), with refusals by code, and a watcher that finds changes. `conductor-core/src/queue/pools.rs` opens it for the CLI, the MCP tools and the web routes. Also the queue's reads: its items, each with what it waits for. `conductor-core/src/queue/ops.rs` is conductor's `OpsHost` for them and has the one reader of the queue ([who decides a wait](queue.md#how-it-is-built)). And its changes: add, move, remove, retry, pause, stop. `conductor-core/src/queue/change.rs` makes them for the CLI and the MCP tools, and `ops_store.rs` adds conductor's part of a retry to runkon's write |
+| `runkon-ops` | What a person can do with the pools (list them, set a size live, reset it), with refusals by code, and a watcher that finds changes. `conductor-core/src/queue/pools.rs` opens it for the CLI, the MCP tools and the web routes. Also the queue's reads: its items, each with what it waits for. `conductor-core/src/queue/ops.rs` is conductor's `OpsHost` for them and has the one reader of the queue ([who decides a wait](queue.md#how-it-is-built)). And its changes: add, move, remove, retry, pause, stop. `conductor-core/src/queue/change.rs` makes them for the CLI and the MCP tools, and `ops_store.rs` adds conductor's part of a retry to runkon's write. And a person's actions on a run: answer a gate, cancel, resume (`run_ops.rs` there; [which part is whose](#what-goes-through-runkon-ops)) |
 | `runkon-http` | Those operations as axum routes. `conductor-server/src/pools.rs` mounts them under `/api/pools`, and `conductor-server/src/queue_routes.rs` the queue's under `/api/queue` |
 | `runkon-stats` | Figures from the run history: the running, waiting and working time of a set of runs that overlap, and interval arithmetic. `conductor-core/src/queue/report.rs` builds the [milestone report](queue.md#how-long-a-milestone-took) on it, through `workflow/stats_history.rs`. Conductor also uses its arithmetic for usual times and ranks ([below](#usual-times-ranks-and-slow-steps)) |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
+
+### What goes through runkon-ops
+
+The CLI, the MCP tools, the TUI and the API server do these through `runkon-ops`, so all four follow the same rules: list and size the pools, read and change the queue, answer a gate, cancel a run and resume a run. Conductor adds its own checks and its own words to them.
+
+These stay conductor's own:
+
+- **Run lists and run details,** and what needs you across runs, tickets and agents.
+- **Dismissing a run.**
+- **Usage limits:** the check before a run starts or resumes, and the wait for a window's reset. Cancelling a run that waits for one is conductor's too, because to runkon that run has ended (runkon/runkon#446).
+- **Stopping the agents** of a cancelled run and of its child runs.
+- **A person's answer to a gate that a resolver decides,** such as `pr_checks`: runkon takes none, so conductor writes that one itself (runkon/runkon#445).
+- **Resumes that nobody asked for:** the usage waiter's and the queue runner's.
+
+A resume by hand (`resume_run` in `conductor-core/src/queue/run_ops.rs`) goes to the root run of the tree. runkon refuses a run that is final, that is being cancelled or that an engine still holds, and a step the run doesn't have. Conductor then refuses a dismissed run, one that was just started, one without a worktree or a saved definition, and one that doesn't fit in the usage window. The caller starts the engine. The run of a queue item is the queue runner's to resume ([Resuming a queue item's run](queue.md#resuming-a-queue-items-run)).
 
 ### Usual times, ranks and slow steps
 
@@ -105,7 +120,7 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 2. `conductor-core::workflow::coordinator` loads the definition, applies input defaults and hands the run to `runkon-flow`.
 3. The engine walks the steps. Agent steps go through `RkActionExecutorAdapter` (`runkon_bridge/action_executor_adapter.rs`), which launches a headless `claude` subprocess. Script steps run `.conductor/scripts/*` with the run's variables in their env. Gates wait for a person.
 4. `SqliteWorkflowPersistence` records `workflow_runs` and `workflow_run_steps`. Agent output goes to `agent_runs` and `agent_run_events`.
-5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process: the [queue runner](queue.md#after-a-restart) does it by itself, also for a run outside the queue, and `conductor workflow resume` or `conductor_resume_run` by hand. A run that needs a place in a full pool ends its process and is `waiting` until it is resumed with its place: by the queue runner, or, for a run started outside the queue while no runner is live, by `conductor queue serve-outside`, which conductor starts for it ([Runs outside the queue in a pool](queue.md#runs-outside-the-queue-in-a-pool)).
+5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process: the [queue runner](queue.md#after-a-restart) does it by itself, also for a run outside the queue, and `conductor workflow resume` or `conductor_resume_run` by hand for a run outside the queue. A run that needs a place in a full pool ends its process and is `waiting` until it is resumed with its place: by the queue runner, or, for a run started outside the queue while no runner is live, by `conductor queue serve-outside`, which conductor starts for it ([Runs outside the queue in a pool](queue.md#runs-outside-the-queue-in-a-pool)).
 6. Surfaces show progress by reading the database. Notification hooks fire on run, gate, agent-run and worktree events ([notification-hooks.md](notification-hooks.md)).
 
 ## Database

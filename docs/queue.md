@@ -1209,12 +1209,26 @@ give_back_slot_after = "2m"
 - It needs **conductor 0.37.0** or later: older binaries refuse a `pipeline.toml` with this key, so
   upgrade every installed binary before committing it. No base script reads it.
 
+## Resuming a queue item's run
+
+`conductor workflow resume`, `conductor_resume_run`, the TUI and the API resume a run that isn't in
+the queue themselves. The current run of a queue item is the queue runner's (#4149): asking to resume
+it, or a child run of it, is the same as `conductor queue retry <ticket>` with a resume.
+
+- **The item has to be failed and offer a resume.** Then the runner resumes the run in its turn, from
+  the step given or else the one that failed. Without a runner it waits until one starts.
+- **Otherwise it is refused,** and so is a model, `--restart` or `--force`. The refusal names the
+  item. `conductor queue status` shows what it waits for, and `conductor queue retry` what it offers.
+- **A run that waits for a usage reset** can't be resumed early by hand while its item isn't failed.
+
 ## After a restart
 
 A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing
 else: the TUI and the API server don't resume runs any more (#4021). Start the runner after a reboot
 (`conductor queue run`). Until then a dead run stays as it is, `running` or `waiting`;
-`conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand.
+`conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand
+once its lease has run out, unless it is a queue item's run
+([Resuming a queue item's run](#resuming-a-queue-items-run)).
 
 - **Runs started outside the queue** are resumed too, while the runner runs. They take places only in
   the pool they started with, if any. After a reboot the API server and `conductor workflow wait`

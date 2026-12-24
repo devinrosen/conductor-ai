@@ -2213,21 +2213,35 @@ fn test_cancel_run_idempotent_when_cancelling() {
     )
     .unwrap();
 
-    // Second cancel while already Cancelling must succeed without mutating state.
-    let result = crate::workflow::cancel_run(&conn, &run.id, "duplicate cancel");
-    assert!(
-        result.is_ok(),
-        "cancel_run on a Cancelling run should be a no-op Ok(())"
-    );
+    // No engine holds the run, so nothing else would ever end it.
+    crate::workflow::cancel_run(&conn, &run.id, "duplicate cancel").unwrap();
 
     let updated = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        updated.status,
-        WorkflowRunStatus::Cancelling,
-        "status should remain Cancelling"
-    );
+    assert_eq!(updated.status, WorkflowRunStatus::Cancelled);
+}
+
+#[test]
+fn test_cancel_run_leaves_a_cancelling_run_to_its_live_engine() {
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    crate::workflow::insert_step(&conn, &run.id, "build", "actor", false, 0, 0).unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'cancelling', owner_token = 'engine', \
+             lease_until = datetime('now', '+60 seconds') WHERE id = ?1",
+        [&run.id],
+    )
+    .unwrap();
+
+    crate::workflow::cancel_run(&conn, &run.id, "duplicate cancel").unwrap();
+
+    let updated = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.status, WorkflowRunStatus::Cancelling);
+    let steps = crate::workflow::get_workflow_steps(&conn, &run.id).unwrap();
+    assert_eq!(steps[0].status, WorkflowStepStatus::Pending);
 }
 
 #[test]

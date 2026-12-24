@@ -5213,6 +5213,88 @@ fn workflow_gate_commands_refuse_an_answer_that_names_no_waiting_gate() {
     }
 }
 
+/// The step has to be one of the run that is named.
+#[test]
+fn workflow_gate_commands_refuse_the_step_of_another_run() {
+    use conductor_core::test_helpers::{self as th, GateIn};
+    for command in ["gate-approve", "gate-reject"] {
+        let (home, conn, run_id) = home_with_item_at_gate(GateIn::TicketRun);
+        th::insert_test_wf_run(&conn, "other", "wf", "failed", None);
+        let owner = format!("it belongs to run {run_id}");
+        gate_command(home.path(), command, &["other", "--step-id", "gate-1"])
+            .failure()
+            .stderr(predicate::str::contains(owner));
+        assert_eq!(step_status(&conn, "gate-1"), "waiting", "{command}");
+    }
+}
+
+/// `workflow resume` refuses a run that can't be resumed as asked, and says why.
+#[cfg(unix)]
+#[test]
+fn workflow_resume_refuses_or_runs_in_the_foreground() {
+    let home = tempfile::tempdir().unwrap();
+    let (_fx, marker, run_id) = failed_usage_limit_run(home.path(), None);
+    let resume = |args: &[&str]| {
+        conductor_cmd(home.path())
+            .args(["workflow", "resume", &run_id])
+            .args(args)
+            .assert()
+    };
+    resume(&["--from-step", "nope"])
+        .code(1)
+        .stderr(predicate::str::contains("Step 'nope' not found"));
+    assert_eq!(run_cols(home.path(), &run_id).0, "failed");
+
+    std::fs::write(&marker, "").unwrap();
+    let done = "Workflow resumed and completed successfully.";
+    resume(&[]).success().stdout(predicate::str::contains(done));
+    assert_eq!(run_cols(home.path(), &run_id).0, "completed");
+
+    resume(&["--restart"])
+        .code(1)
+        .stderr(predicate::str::contains("Cannot resume a completed"));
+}
+
+/// A queue item's run is the queue runner's to resume, and only when the item failed.
+#[cfg(unix)]
+#[test]
+fn workflow_resume_leaves_a_queued_run_to_the_queue_runner() {
+    use conductor_core::queue::{self, ParkedFrom, QueueState};
+    let home = tempfile::tempdir().unwrap();
+    let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), None);
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let (repo_id, wt_id): (String, String) = conn
+        .query_row("SELECT repo_id, id FROM worktrees", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let item_id = queue::insert_item(&conn, &repo_id, "1");
+    queue::edit_item(&conn, &item_id, |item| {
+        item.state = QueueState::Running;
+        item.workflow_run_id = Some(run_id.clone());
+        item.worktree_id = Some(wt_id.clone());
+    })
+    .unwrap();
+    let resume = || {
+        conductor_cmd(home.path())
+            .args(["workflow", "resume", &run_id])
+            .assert()
+    };
+    resume()
+        .code(1)
+        .stderr(predicate::str::contains("conductor queue retry"));
+
+    let from = ParkedFrom::Run;
+    queue::park_item(&conn, &item_id, "it failed", from, None, None, None).unwrap();
+    resume()
+        .success()
+        .stdout(predicate::str::contains("the queue runner resumes it"))
+        .stdout(predicate::str::contains("conductor queue run"));
+    let item = queue::get_item(&conn, &item_id).unwrap();
+    assert!(item.resume_from_step.is_some());
+    assert_eq!(run_cols(home.path(), &run_id).0, "failed");
+}
+
 /// `conductor workflow <command> <args>`, with a note when it rejects.
 fn gate_command(
     home: &std::path::Path,

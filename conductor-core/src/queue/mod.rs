@@ -61,7 +61,8 @@
 //!
 //! [`ops`] lists the queue: it is runkon-ops' host (#4147), and has the one reader,
 //! [`read_queue`], behind `queue status`, the MCP tools and the API server. The changes of all
-//! three go through the same operations (#4148), over the store in [`ops_store`].
+//! three go through the same operations (#4148), over the store in [`ops_store`]. [`run_ops`]
+//! does the same for a person's actions on a run: a gate's answer, a cancel and a resume (#4149).
 //!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
@@ -113,6 +114,7 @@ pub mod priority;
 pub mod readiness;
 pub mod report;
 pub mod retry;
+pub(crate) mod run_ops;
 pub mod run_wait;
 pub mod runkon;
 pub mod runner;
@@ -163,6 +165,10 @@ pub use report::{
 pub use retry::{
     retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption, RetryOutcome, RetryPlan,
     RetryRefusal, RetryRefusalReason, RetryRequest,
+};
+pub use run_ops::{
+    resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart,
+    ResumedRun,
 };
 pub use run_wait::{run_wait_for, RunWaits};
 pub use runner::RunnerStatus;

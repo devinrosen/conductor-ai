@@ -710,7 +710,8 @@ fn all_tools() -> Vec<Tool> {
             "Cancel a workflow run that is pending, running, or waiting. \
              In-progress steps and child agent runs are best-effort cancelled before \
              the run is marked cancelled. A run that failed on a usage limit and is waiting \
-             to resume (it has a resume time) can be cancelled too: its waiter is stopped.",
+             to resume (it has a resume time) can be cancelled too: its waiter is stopped. \
+             Cancelling a run that is stuck cancelling ends it when no process runs it any more.",
             schema(&[("run_id", "Workflow run ID to cancel", true)]),
         ),
         Tool::new(
@@ -1551,14 +1552,16 @@ fn all_tools() -> Vec<Tool> {
             "Resume a failed or paused workflow run from its last failed step, in its own process on the installed conductor. \
              Use conductor_get_run to check the run status before resuming. A run waiting at a \
              gate whose engine is still alive resumes itself after approval, so don't resume it. \
-             The queue runner resumes a run whose engine died while it is still marked running; \
-             this refuses it. \
+             A run that is still marked running is resumed only when its engine died. \
+             A child run is resumed through the root run of its tree. A queue item's current run is \
+             resumed by the queue runner, only while the item is failed and offers a resume, and \
+             takes no model or force; see conductor_queue_status and conductor_queue_retry. \
              Refused like conductor_run_workflow when it would not fit in the usage window; pass force: true to override.",
             with_force(schema(&[
                 ("run_id", "Workflow run ID to resume", true),
                 (
                     "from_step",
-                    "Optional: resume from this specific named step instead of the last failed step. Use `conductor_get_run` to list step names for this run before specifying a value.",
+                    "Optional: resume from this specific named step (of the root run, for a child run) instead of the last failed step. Use `conductor_get_run` to list step names for this run before specifying a value.",
                     false,
                 ),
                 (
