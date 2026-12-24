@@ -158,6 +158,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         park,
         claim: None,
         attempts: Vec::new(),
+        send_backs: Vec::new(),
         max_attempts: MAX_ATTEMPTS,
         claim_generation: 0,
         revision: 0,

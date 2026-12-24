@@ -1,5 +1,5 @@
 pub mod migrations;
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(feature = "test-helpers")]
 pub mod query_plan;
 pub(crate) mod record;
 pub mod seed;
@@ -47,16 +47,10 @@ pub fn connection_db_path(conn: &Connection) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Open `path` for append with owner-only permissions, refusing symlinks. Shared by the trace log
-/// and the query plan recorder.
-pub(crate) fn open_owner_only(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+/// Open `path` for append with owner-only permissions, refusing symlinks. For the trace log.
+pub(crate) fn open_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.append(true);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true);
-    }
+    opts.append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -68,8 +62,9 @@ pub(crate) fn open_owner_only(path: &Path, create_new: bool) -> std::io::Result<
 /// Install both SQL profile hooks (the slow-statement trace and the query plan recorder) on a
 /// connection that needs no migrations, such as a test connection from a template. rusqlite has
 /// one profile slot per connection, so the recorder, installed last, chains to the trace's
-/// callback. The open paths below install the trace right after opening, so that it sees the
-/// migrations, and only the recorder after them, so that their SQL isn't recorded.
+/// callback; it does nothing in a build without `test-helpers`. The open paths below install the
+/// trace right after opening, so that it sees the migrations, and only the recorder after them, so
+/// that their SQL isn't recorded.
 pub(crate) fn install_profilers(conn: &mut Connection) {
     trace::install(conn);
     record::install(conn);

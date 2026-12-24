@@ -308,6 +308,7 @@ pub(super) fn remap(
         max_attempts: item.max_attempts,
         // A person moved it on, so the failed starts before that no longer count.
         attempts: Vec::new(),
+        send_backs: item.send_backs.clone(),
         ..mapped
     })
 }
