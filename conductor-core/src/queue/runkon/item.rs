@@ -148,6 +148,11 @@ pub fn run_kind(phase: &PhaseName) -> RunKind {
 /// How many failed or expired claims park an item for a person.
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// How many times an item may be sent back to [`PREPARE_PHASE`], by a `merge-prepared` run (#4217)
+/// or a failed base check (#4218), before the next send-back parks it for a person: each
+/// preparation runs agents. runkon counts them since a person last retried the item (#4351).
+pub const MAX_SEND_BACKS_TO_PREPARE: u32 = 3;
+
 /// The kind of the [`ticket_blockers`] reference.
 pub const TICKET_BLOCKERS: &str = "ticket_blockers";
 
@@ -252,10 +257,6 @@ pub struct ConductorItem {
     /// that, so a reader that may not wait for it goes by this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unblocked: bool,
-    /// How many times in a row a `merge-prepared` run sent the PR back to `prepare-merge`
-    /// (#4217). A new ticket run starts it over.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub prepared_again: u32,
     /// The PR's conflict with its base is its own `prepare-merge` run's to resolve (#4218): a base
     /// check or `merge-prepared` sent it back to prepare, or a person retried it from a park in
     /// the merge lane. No base check runs on it, or parks it, until that run completes.
@@ -307,7 +308,6 @@ impl ConductorItem {
             hold_ended: None,
             resume_from_step: None,
             unblocked: false,
-            prepared_again: 0,
             base_to_prepare: false,
             transient_retries: 0,
             transient_retry_at: None,
@@ -341,9 +341,11 @@ pub fn phases() -> Phases {
         phase(RUN_PHASE, DEFAULT_WORKFLOW),
         // Optional: an item stored before it has a plan without it, and so does one whose repo
         // has no `merge-prepared` (#4217). Finishing: it is approved work, as the merge is.
+        // The only phase an item is sent back to.
         phase(PREPARE_PHASE, PREPARE_WORKFLOW)
             .optional()
-            .finishing(),
+            .finishing()
+            .with_max_send_backs(MAX_SEND_BACKS_TO_PREPARE),
         // It has its place for the whole run. A `verify-and-merge` run gives it up while a
         // person is asked something: other merges pass it then (#3855). A `merge-prepared` run
         // asks no person.

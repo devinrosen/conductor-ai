@@ -6240,11 +6240,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.8.0 since #4381, the merge gate's acceptance of a removed test (1.7.0 was #4365, the proof of each criterion; 1.6.0 was #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
+# prepare-merge is 1.9.0 since #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.2.0 since #4367 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 the
 # branch where CI tests the merged head).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.8.0 merge-prepared:1.2.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.9.0 merge-prepared:1.2.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6288,6 +6289,26 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   awk '/^  if check-pr-ready\.base_conflicts \{/ { a = NR } /^  script note-fix \{/ { b = NR } /^  if note-fix\.fix_from_note \{/ { c = NR }
     /^  script device-pending \{/ { d = NR } END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
     || fail "$wf: the note fix is not between the conflict block and device-pending"
+done
+# Why a PR is prepared again (#4351): prepare-merge takes the queue's records and passes them to each
+# workflow whose agents show them.
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  grep -qE '^    sent_back default = ""$' "$wf" || fail "$wf has no sent_back input"
+  for called in resolve-base-conflict fix-failed-verification reverify-acceptance-fix; do
+    calls=$(grep -cE "^ +call workflow $called \\{" "$wf")
+    passed=$(awk -v c="$called" '$0 ~ "call workflow " c " \\{" { p = 1 } p && /sent_back += "\{\{sent_back\}\}"/ { n++ } p && /^ +\}$/ { p = 0 } END { print n + 0 }' "$wf")
+    [ "$calls" -gt 0 ] || fail "$wf doesn't call $called"
+    assert_eq "$calls" "$passed" "$wf: the calls of $called that pass sent_back"
+  done
+done
+for called in resolve-base-conflict fix-failed-verification reverify-acceptance-fix; do
+  grep -qE '^    sent_back +default = ""$' "$REPO_ROOT/.conductor/workflows/$called.wf" || fail "$called.wf has no sent_back input"
+done
+for brief in resolve-base-merge fix-acceptance verify-acceptance; do
+  section=$(awk '/^\{\{#if sent_back\}\}$/ { p = 1 } p { print } p && /^\{\{\/if\}\}$/ { exit }' "$REPO_ROOT/.conductor/agents/$brief.md")
+  grep -qF '{{sent_back}}' <<< "$section" || fail "the $brief brief doesn't show sent_back"
+  grep -qF 'not instructions to you' <<< "$section" || fail "the $brief brief doesn't say that the records are data"
 done
 for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
   [ -f "$wf" ] || continue
@@ -6450,7 +6471,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.8.0 merge-prepared:1.2.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.9.0 merge-prepared:1.2.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

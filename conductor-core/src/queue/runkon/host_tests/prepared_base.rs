@@ -32,7 +32,7 @@ impl Fixture {
     }
 
     /// Item `n`'s ticket run ends approved, and its `prepare-merge` completes.
-    fn to_prepared(&self, n: usize) {
+    pub(super) fn to_prepared(&self, n: usize) {
         self.to_preparing(n);
         self.finish_prepare(n);
         assert_eq!(self.state(n), QueueState::Prepared, "{:?}", self.item(n));
@@ -49,7 +49,7 @@ impl Fixture {
         self.fake().remote_head_reads.len()
     }
 
-    fn refuse_merge_usage(&self) {
+    pub(super) fn refuse_merge_usage(&self) {
         self.fake().refuse.insert(
             MERGE_WORKFLOW.into(),
             Some(self.now.get() + Duration::hours(1)),
@@ -57,7 +57,7 @@ impl Fixture {
     }
 
     /// Usage admits the merge workflow again, and the runner starts what waited for it.
-    fn lift_usage_refusal(&self) {
+    pub(super) fn lift_usage_refusal(&self) {
         self.fake().refuse.clear();
         self.host.clear_usage_holds();
         self.settle();
@@ -67,8 +67,10 @@ impl Fixture {
         self.raw(n).payload.base_to_prepare
     }
 
-    fn prepared_again(&self, n: usize) -> u32 {
-        self.raw(n).payload.prepared_again
+    /// How many of item `n`'s send-backs count towards the limit.
+    pub(super) fn counted_send_backs(&self, n: usize) -> usize {
+        let item = self.raw(n);
+        item.send_backs.iter().filter(|b| b.counted).count()
     }
 }
 
@@ -194,7 +196,7 @@ fn a_conflict_sends_a_prepared_item_back_to_prepare_and_it_merges_with_no_person
     assert_eq!(f.park_notices(2), 0);
     assert_eq!(f.notices(PARKED), 0);
     assert!(f.base_to_prepare(2));
-    assert_eq!(f.prepared_again(2), 1);
+    assert_eq!(f.counted_send_backs(2), 1);
 
     // The new run resolved the conflict.
     f.set_base_check(Some(CheckOutcome::Passed { note: None }));
@@ -233,6 +235,10 @@ fn a_conflict_reported_as_such_still_sends_a_prepared_item_back_to_prepare() {
     assert_eq!(item.parked_reason, None);
     assert_eq!(f.raw(2).base_conflict, None, "sent back, not marked");
     assert!(f.base_to_prepare(2));
+    assert_eq!(item.send_backs.len(), 1);
+    assert_eq!(item.send_backs[0].kind, "conflict");
+    assert_eq!(item.send_backs[0].files, [".conductor/tests/README.md"]);
+    assert_eq!(item.send_backs[0].run_id, None, "no run sent it back");
     assert_eq!(f.notices(PARKED), 0);
 }
 
@@ -387,7 +393,7 @@ fn a_pr_sent_back_by_checks_again_and_again_parks_for_a_person() {
         f.remote_main(&format!("moved-{round}"));
         f.settle();
         assert_eq!(f.state(1), QueueState::Preparing, "round {round}");
-        assert_eq!(f.prepared_again(1), round + 1);
+        assert_eq!(f.counted_send_backs(1), round + 1);
         f.finish_prepare(1);
         assert_eq!(f.state(1), QueueState::Prepared);
     }
@@ -400,5 +406,9 @@ fn a_pr_sent_back_by_checks_again_and_again_parks_for_a_person() {
     assert!(reason.contains(".conductor/tests/README.md"), "{reason}");
     assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Merge));
     assert_eq!(f.park_notices(1), 1);
-    assert_eq!(f.prepared_again(1), 0);
+    // The one that parked it is kept too, and all count until a person retries the item.
+    assert_eq!(f.counted_send_backs(1), 4);
+    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    assert_eq!(f.counted_send_backs(1), 0);
+    assert_eq!(f.item(1).send_backs.len(), 4);
 }

@@ -19,6 +19,8 @@ workflow fix-failed-verification {
     // and the note is the instruction that wins: every decline stops, and the push links the
     // gate's comment and quotes the note.
     person_note        default = ""
+    // prepare-merge's: why the PR is prepared again (#4351). For the agents' briefs.
+    sent_back          default = ""
   }
 
   // A separate agent from the verifier. It fixes the failures or declines (a person or a
