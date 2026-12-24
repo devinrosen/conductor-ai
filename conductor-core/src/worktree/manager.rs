@@ -3130,12 +3130,7 @@ mod tests {
         let reason = local_work_at_risk("/nonexistent/repo", wt_path, "feat/x", "")
             .expect("missing repo path with a worktree on disk must keep the worktree");
         assert!(reason.contains("/nonexistent/repo"), "{reason}");
-        assert!(skip_for_local_work(
-            "/nonexistent/repo",
-            wt_path,
-            "feat/x",
-            ""
-        ));
+        assert!(skip_for_local_work("/nonexistent/repo", wt_path, "feat/x", "").is_some());
         // Nothing on disk at all: nothing to lose.
         assert_eq!(
             local_work_at_risk("/nonexistent/repo", "/nonexistent/wt", "feat/x", ""),
