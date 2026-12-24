@@ -8,6 +8,7 @@
           "check": null,
           "delayed_step": null,
           "id": "<item beta#1>",
+          "ignored": false,
           "merge_run_id": null,
           "parked_from": "run",
           "parked_reason": "failed at plan: boom",
@@ -39,6 +40,7 @@
         }
       ],
       "note": "timeout_secs was capped at 1500s because the client sent no progress token and clients abort silent calls after 30 minutes. If the outcome is timeout, call conductor_queue_wait again.",
+      "nothing_to_ignore": [],
       "outcome": "parked",
       "remaining": 0,
       "repos": [

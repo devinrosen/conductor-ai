@@ -902,31 +902,41 @@ fn github_done(
     lookup.closed_as_completed(repo, source_id)
 }
 
-/// The oldest gate in the run of a `gated` or `merging` item that waits for a person. Gates
-/// conductor decides itself (`pr_checks`, `quality_gate`) don't count.
+/// The oldest gate in the run of a `gated` or `merging` item that waits for a person
+/// ([`waiting_person_gates`]).
 pub(super) fn try_waiting_gate(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Option<WaitGateSummary>> {
+    Ok(waiting_person_gates(conn, item)?.into_iter().next())
+}
+
+/// Every gate in the run of a `gated` or `merging` item that waits for a person, oldest first.
+/// Gates conductor decides itself (`pr_checks`, `quality_gate`) don't count.
+pub(super) fn waiting_person_gates(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Result<Vec<WaitGateSummary>> {
     let run_id = match item.state {
         QueueState::Merging | QueueState::Gated | QueueState::Preparing => item.own_run_id(),
         _ => None,
     };
     let Some(run_id) = run_id else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let gates = waiting_gates_in_tree(conn, run_id).map_err(|e| {
+    let mut gates = waiting_gates_in_tree(conn, run_id).map_err(|e| {
         ConductorError::Workflow(format!(
             "waiting gate lookup failed for queue item {} (run {run_id}): {e}",
             item.label()
         ))
     })?;
-    Ok(gates.into_iter().find(|g| {
+    gates.retain(|g| {
         !matches!(
             GateType::from(g.gate_type.as_str()),
             GateType::PrChecks | GateType::QualityGate
         )
-    }))
+    });
+    Ok(gates)
 }
 
 /// [`try_waiting_gate`] for `queue status`, which a failed lookup must not fail: it is logged

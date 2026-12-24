@@ -41,10 +41,17 @@
 //! to run: a paused queue with nothing in flight returns `nothing_to_run`, listing them with the
 //! cause `paused`.
 //!
+//! A wait can ignore what an item needs a person for when the wait starts (`--ignore`, #4302; see
+//! the `ignore` submodule). Such an item doesn't end the wait and isn't left to run, but every
+//! outcome lists it after its own items, with its usual cause. It ends the wait again once it
+//! needs a person for something else. Its slow and stalled steps still end the wait.
+//!
 //! Each item carries `run_status`, the status of its own run (#3951), read the same way as for
 //! `queue status`. The outcomes don't use it: only the runner writes item states, so with the
 //! runner stopped an item whose run ended still counts as left to run and the wait returns
 //! `runner_gone`, whose text then lists the items whose runs ended.
+
+mod ignore;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -54,6 +61,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use self::ignore::{Ignored, Ignores};
 use super::after::waiting_after;
 use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, park_kind_at, ParkKind};
@@ -230,6 +238,9 @@ pub struct QueueWaitOptions {
     pub silent_grace: Duration,
     /// The events that end the wait (#4174). Every one by default; a timeout always ends it.
     pub exit_on: Vec<QueueWaitEvent>,
+    /// Tickets, in the forms [`resolve_item`](super::resolve_item) takes, whose present need of a
+    /// person doesn't end the wait (#4302).
+    pub ignore: Vec<String>,
 }
 
 impl Default for QueueWaitOptions {
@@ -241,6 +252,7 @@ impl Default for QueueWaitOptions {
             progress_interval: crate::workflow::DEFAULT_PROGRESS_INTERVAL,
             silent_grace: SILENT_RUNNER_GRACE,
             exit_on: QueueWaitEvent::ALL.to_vec(),
+            ignore: Vec::new(),
         }
     }
 }
@@ -330,6 +342,9 @@ pub struct QueueWaitItem {
     pub waiting_for_slot: Option<WaitingForSlot>,
     /// The reported step, for [`QueueWaitCause::Delayed`].
     pub delayed_step: Option<StepDelay>,
+    /// It still needs a person only for what the wait was told to ignore (#4302), so it isn't
+    /// behind the outcome.
+    pub ignored: bool,
 }
 
 impl QueueWaitItem {
@@ -344,28 +359,31 @@ impl QueueWaitItem {
         )
     }
 
-    /// The run to look at or act on: the one with the gate or the delayed step (a child's,
+    /// The run to look at or act on: the one with the delayed step or the gate (a child's,
     /// maybe), the merge run of an item that is merging or was parked by its merge, the
     /// `prepare-merge` run of one that is preparing, gated during prepare or parked by its
     /// preparation (#4217), else the ticket run.
     pub fn run_id(&self) -> Option<&str> {
-        if let Some(gate) = &self.waiting_gate {
-            return Some(&gate.run_id);
-        }
+        // An ignored item (#4302) can have both, and is then listed for its step.
         if let Some(delay) = &self.delayed_step {
             return Some(&delay.run_id);
         }
+        if let Some(gate) = &self.waiting_gate {
+            return Some(&gate.run_id);
+        }
         let item = &self.item;
-        if let Some(own) = item.own_run_id() {
-            return Some(own);
-        }
-        if item.parked_from == Some(ParkedFrom::Merge) {
-            item.merge_run_id
-                .as_deref()
-                .or(item.prepare_run_id.as_deref())
-        } else {
-            item.workflow_run_id.as_deref()
-        }
+        item.own_run_id().or_else(|| parked_run_id(item))
+    }
+}
+
+/// The run behind a parked item: the one of the lane that parked it.
+fn parked_run_id(item: &QueueItem) -> Option<&str> {
+    if item.parked_from == Some(ParkedFrom::Merge) {
+        item.merge_run_id
+            .as_deref()
+            .or(item.prepare_run_id.as_deref())
+    } else {
+        item.workflow_run_id.as_deref()
     }
 }
 
@@ -376,14 +394,18 @@ pub struct QueueWaitSummary {
     /// The repos the wait was limited to. Empty means every repo.
     pub repos: Vec<String>,
     /// How many items are left to run in those repos. The items the queue pause holds don't
-    /// count (#4040).
+    /// count (#4040), nor do the ignored ones (#4302).
     pub remaining: usize,
     pub runner: RunnerStatus,
     /// The items behind the outcome, in queue order: every gated, failed and sign-off one, the ones
     /// with a delayed step (the stalled before the slow), or the stranded ones when the runner is
     /// gone. With nothing left to run, the items parked
-    /// behind another repo's item and the ones the queue pause holds. Empty after a timeout.
+    /// behind another repo's item and the ones the queue pause holds. None after a timeout.
+    /// Then, for every outcome, the ignored items that still wait for a person (#4302).
     pub items: Vec<QueueWaitItem>,
+    /// The labels of the items named in [`QueueWaitOptions::ignore`] that needed nobody when the
+    /// wait started, so nothing was ignored for them.
+    pub nothing_to_ignore: Vec<String>,
 }
 
 /// Snapshot passed to the progress callback while a wait is in flight.
@@ -397,6 +419,8 @@ pub struct QueueWaitProgress {
 struct Evaluation {
     outcome: Option<QueueWaitOutcome>,
     items: Vec<QueueWaitItem>,
+    /// The items that need a person only for what the wait ignores (#4302), whatever `outcome`.
+    ignored: Vec<QueueWaitItem>,
     remaining: usize,
     /// The items with steps past their limit, each with those steps, the worst first. They go
     /// before `outcome` when one of them can still be reported ([`claim_delays`]). Empty when a
@@ -407,23 +431,20 @@ struct Evaluation {
 /// How long the machine has been awake ([`crate::process_utils::awake_for`]).
 type AwakeFor<'a> = &'a dyn Fn() -> Option<Duration>;
 
-/// Classify the queue's `items`, over the ones of `scope` (repo ids; `None` is every repo).
+/// Classify the queue's `items`, leaving out what `ignores` covers (#4302).
 /// Only the events of `exit_on` give an outcome or a delayed step (#4174). An item that needs a
 /// person for an event left out is dropped, and a delayed step of a level left out isn't kept,
 /// so it isn't claimed and its report stays for a watcher that asks for it.
 fn evaluate(
     conn: &Connection,
-    mut items: Vec<QueueItem>,
-    scope: Option<&HashSet<String>>,
+    items: Vec<QueueItem>,
+    ignores: &mut Ignores,
     runner: &RunnerStatus,
     delays: &mut StepDelays<'_>,
     awake: AwakeFor<'_>,
     exit_on: &[QueueWaitEvent],
 ) -> Result<Evaluation> {
     let on = |event: QueueWaitEvent| exit_on.contains(&event);
-    if let Some(ids) = scope {
-        items.retain(|i| ids.contains(&i.repo_id));
-    }
     let now = Utc::now();
     // An item the queue pause holds (#4040) isn't left to run while the pause lasts: a paused
     // queue with nothing in flight has nothing to run. That includes an `approved` item whose
@@ -435,30 +456,42 @@ fn evaluate(
             .as_ref()
             .is_some_and(|p| idle_while_paused(i, p) || is_settling(i, now))
     };
-    // An item being fixed is left to run, but not for the runner (#3877). A settling one is
-    // left to run for the runner, which checks it again (#4220), and so is one whose merge the
-    // runner retries (#4265).
-    let remaining = items
-        .iter()
-        .filter(|i| item_left_to_run(i, now) && !held(i))
-        .count();
-    let for_runner = items
-        .iter()
-        .filter(|i| (i.state.is_left_to_run() || owed_by_runner(i, now)) && !held(i))
-        .count();
-
+    let mut remaining = 0;
+    let mut for_runner = 0;
     let mut need_person = Vec::new();
+    let mut ignored_items = Vec::new();
     let mut others = Vec::new();
     for item in items {
         let ItemFacts {
-            waiting_gate,
+            mut waiting_gate,
             waiting_for_slot,
             retry,
             person_request: request,
             run_status,
         } = item_facts(conn, &item, GateLookup::Strict, now)?;
-        let Some(cause) = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
-        else {
+        let cause = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now);
+        let needs_person = matches!(
+            cause,
+            Some(QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady)
+        );
+        let ignored = match ignores.check(conn, &item, waiting_gate.as_ref(), now)? {
+            Ignored::No => false,
+            // An ignored failure that is being fixed needs nobody: it is as any other.
+            Ignored::Yes => needs_person,
+            Ignored::ButGate(gate) if on(QueueWaitEvent::Gate) => {
+                waiting_gate = Some(*gate);
+                false
+            }
+            Ignored::ButGate(_) => true,
+        };
+        if !ignored && !held(&item) {
+            remaining += usize::from(item_left_to_run(&item, now));
+            // An item being fixed is left to run, but not for the runner (#3877). A settling one
+            // is left to run for the runner, which checks it again (#4220), and so is one whose
+            // merge the runner retries (#4265).
+            for_runner += usize::from(item.state.is_left_to_run() || owed_by_runner(&item, now));
+        }
+        let Some(cause) = cause else {
             continue;
         };
         let cause = if cause == QueueWaitCause::LeftToRun && held(&item) {
@@ -467,6 +500,7 @@ fn evaluate(
             cause
         };
         let list = match cause {
+            _ if ignored => &mut ignored_items,
             QueueWaitCause::Gate if !on(QueueWaitEvent::Gate) => continue,
             QueueWaitCause::Parked | QueueWaitCause::NotReady if !on(QueueWaitEvent::Parked) => {
                 continue
@@ -490,16 +524,20 @@ fn evaluate(
             run_status,
             waiting_for_slot,
             delayed_step: None,
+            ignored,
         });
     }
 
     let mut delayed = Vec::new();
-    if need_person.is_empty() && remaining > 0 {
+    // The steps of an ignored item count too: one can run beside its gate.
+    let at_work: Vec<&QueueWaitItem> = others
+        .iter()
+        .filter(|w| w.cause == QueueWaitCause::LeftToRun)
+        .chain(&ignored_items)
+        .collect();
+    if need_person.is_empty() && !at_work.is_empty() {
         let awake = awake();
-        for w in &others {
-            if w.cause != QueueWaitCause::LeftToRun {
-                continue;
-            }
+        for w in at_work {
             let mut steps = delayed_steps(conn, &w.item, delays, now, awake);
             steps.retain(|step| on(QueueWaitEvent::of_delay(step.level)));
             if !steps.is_empty() {
@@ -532,6 +570,7 @@ fn evaluate(
     Ok(Evaluation {
         outcome,
         items,
+        ignored: ignored_items,
         remaining,
         delayed,
     })
@@ -561,6 +600,7 @@ fn claim_delays(
         let Some(step) = step else { continue };
         item.cause = QueueWaitCause::Delayed(step.level);
         item.delayed_step = Some(step);
+        item.ignored = false;
         reported.push(item);
     }
     reported.sort_by_key(|item| item.cause != QueueWaitCause::Delayed(DelayLevel::Stalled));
@@ -576,7 +616,12 @@ fn claim_delays(
 /// leaves out `slow` or `stalled` doesn't use up the report of such a step, and one that leaves
 /// out `done` with no timeout goes on after the queue empties.
 ///
-/// Returns `RepoNotFound` for an unknown slug, and an error when an item's gate can't be read:
+/// What the items of `opts.ignore` need a person for when the wait starts doesn't end it (#4302);
+/// anything else they need later does. The summary lists the ones that still wait, and names the
+/// ones that needed nobody.
+///
+/// Returns `RepoNotFound` for an unknown slug, an error for a ticket to ignore that isn't queued
+/// in `opts.repos`, and an error when an item's gate can't be read:
 /// the wait must not pass over a gate that may need a person.
 pub fn wait_for_queue(
     conn: &Connection,
@@ -613,6 +658,7 @@ fn wait_with(
         }
     }
     let scope = (!scope.is_empty()).then_some(scope);
+    let mut ignores = Ignores::resolve(conn, scope.as_ref(), &opts.ignore, Utc::now())?;
 
     let started = Instant::now();
     let mut last_progress = started;
@@ -624,12 +670,15 @@ fn wait_with(
     loop {
         // The items are read before the runner. A runner that ends between the two reads leaves
         // them as they are here, or the next poll sees them.
-        let items = list_live_items(conn)?;
+        let mut items = list_live_items(conn)?;
+        if let Some(ids) = &scope {
+            items.retain(|i| ids.contains(&i.repo_id));
+        }
         let runner = runner_status_with(conn, Utc::now(), alive)?;
         let evaluation = evaluate(
             conn,
             items,
-            scope.as_ref(),
+            &mut ignores,
             &runner,
             &mut delays,
             awake,
@@ -644,7 +693,7 @@ fn wait_with(
             false
         };
         let timed_out = opts.timeout.is_some_and(|t| started.elapsed() >= t);
-        let (outcome, items) = match evaluation.outcome {
+        let (outcome, mut items) = match evaluation.outcome {
             _ if !reported.is_empty() => {
                 let level = reported[0].delayed_step.as_ref().map(|d| d.level);
                 (level.map(QueueWaitOutcome::Delayed), reported)
@@ -655,6 +704,10 @@ fn wait_with(
             _ => (timed_out.then_some(QueueWaitOutcome::Timeout), Vec::new()),
         };
         if let Some(outcome) = outcome {
+            // One listed for its delayed step isn't listed again.
+            let mut ignored = evaluation.ignored;
+            ignored.retain(|w| items.iter().all(|i| i.item.id != w.item.id));
+            items.extend(ignored);
             return Ok(QueueWaitSummary {
                 outcome,
                 waited_secs: started.elapsed().as_secs(),
@@ -662,6 +715,7 @@ fn wait_with(
                 remaining: evaluation.remaining,
                 runner,
                 items,
+                nothing_to_ignore: ignores.nothing_to_ignore,
             });
         }
         if last_progress.elapsed() >= opts.progress_interval {
@@ -707,6 +761,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "url": i.ticket_url,
                 "state": i.state,
                 "cause": w.cause,
+                "ignored": w.ignored,
                 "pr_number": i.pr_number,
                 "parked_reason": i.parked_reason,
                 "parked_from": i.parked_from,
@@ -732,6 +787,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "remaining": s.remaining,
         "runner": s.runner,
         "items": items,
+        "nothing_to_ignore": s.nothing_to_ignore,
     })
 }
 
@@ -746,7 +802,13 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         "waited: {}s\nleft to run: {}\n",
         s.waited_secs, s.remaining
     ));
+    let mut in_ignored = false;
     for w in &s.items {
+        // They come last.
+        if w.ignored && !in_ignored {
+            in_ignored = true;
+            out.push_str("ignored, still waiting for a person:\n");
+        }
         let label = w.item.label();
         let reason = w.item.parked_reason.as_deref().unwrap_or("no reason given");
         let run = w
@@ -837,6 +899,11 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 out.push_str(&format!("  next: {command}\n"));
             }
         }
+    }
+    for label in &s.nothing_to_ignore {
+        out.push_str(&format!(
+            "nothing to ignore: {label} needed nobody when the wait started\n"
+        ));
     }
     if s.outcome == QueueWaitOutcome::NothingToRun {
         if let Some(pause) = &s.runner.pause {
@@ -2276,6 +2343,455 @@ mod tests {
         assert_eq!(
             json["items"][0]["check"]["questions"],
             "1. Which API?\n2. Which version?"
+        );
+    }
+
+    /// [`options`] that ignore `specs` (#4302).
+    fn ignoring(specs: &[&str]) -> QueueWaitOptions {
+        QueueWaitOptions {
+            ignore: specs.iter().map(|s| s.to_string()).collect(),
+            ..options(&[])
+        }
+    }
+
+    fn wait_ignoring(f: &Fixture, specs: &[&str]) -> QueueWaitSummary {
+        f.try_wait(&ignoring(specs), &mut |_| {}).unwrap()
+    }
+
+    /// [`wait_ignoring`], where `change` happens after the first poll. The wait must return for
+    /// it: its timeout is long.
+    fn wait_ignoring_through(f: &Fixture, specs: &[&str], change: impl Fn()) -> QueueWaitSummary {
+        let opts = QueueWaitOptions {
+            timeout: Some(Duration::from_secs(30)),
+            progress_interval: Duration::ZERO,
+            ..ignoring(specs)
+        };
+        let mut polls = 0;
+        let s = f
+            .try_wait(&opts, &mut |_| {
+                polls += 1;
+                if polls == 1 {
+                    change();
+                }
+            })
+            .unwrap();
+        assert!(polls > 0, "the ignored item ended the wait: {:?}", s.items);
+        s
+    }
+
+    /// `(label, cause, ignored)` of every item in the summary.
+    fn listed(s: &QueueWaitSummary) -> Vec<(String, QueueWaitCause, bool)> {
+        s.items
+            .iter()
+            .map(|i| (i.item.label(), i.cause, i.ignored))
+            .collect()
+    }
+
+    /// Open another person gate, the step `step`, in `run`.
+    fn open_gate(f: &Fixture, run: &str, step: &str) {
+        insert_test_wf_step(
+            &f.conn,
+            step,
+            run,
+            "another-gate",
+            "gate",
+            "waiting",
+            1,
+            "2026-01-01T00:02:00Z",
+            None,
+            None,
+        );
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_type = 'human_approval' WHERE id = ?1",
+                [step],
+            )
+            .unwrap();
+    }
+
+    fn run_ended_at(f: &Fixture, run: &str, at: &str) {
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET ended_at = ?1 WHERE id = ?2",
+                [at, run],
+            )
+            .unwrap();
+    }
+
+    /// Park `spec` as failed by its ticket run `run`, which ended at `at`.
+    fn fail_run(f: &Fixture, spec: &str, run: &str, at: &str) {
+        run_item(f, spec, run, "failed");
+        run_ended_at(f, run, at);
+        f.park(spec, ParkedFrom::Run, None);
+    }
+
+    /// Hold `spec` as not ready.
+    fn hold_not_ready(f: &Fixture, spec: &str) {
+        f.park(spec, ParkedFrom::Run, None);
+        edit_item(&f.conn, &f.id(spec), |item| {
+            item.check = Some(check(CheckState::Held));
+        })
+        .unwrap();
+    }
+
+    /// The wait goes on past the ignored alpha#1, which waits with `cause`, and returns for
+    /// another item's gate.
+    fn goes_on_past_the_ignored_item(f: &Fixture, cause: QueueWaitCause) {
+        let ignored = ("alpha#1".to_string(), cause, true);
+        let s = wait_ignoring(f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(listed(&s), vec![ignored.clone()]);
+        assert_eq!(s.remaining, 3, "the ignored item isn't left to run");
+        assert!(s.nothing_to_ignore.is_empty());
+
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let s = wait_ignoring(f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [
+                ("alpha#2".to_string(), QueueWaitCause::Gate, false),
+                ignored
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ignored_gate_doesnt_end_the_wait_but_another_items_gate_does() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        goes_on_past_the_ignored_item(&f, QueueWaitCause::Gate);
+    }
+
+    #[test]
+    fn an_ignored_failure_doesnt_end_the_wait_but_another_items_gate_does() {
+        let f = Fixture::new();
+        f.park("alpha#1", ParkedFrom::Run, None);
+        goes_on_past_the_ignored_item(&f, QueueWaitCause::Parked);
+    }
+
+    #[test]
+    fn an_ignored_not_ready_ticket_doesnt_end_the_wait_but_another_items_gate_does() {
+        let f = Fixture::new();
+        hold_not_ready(&f, "alpha#1");
+        goes_on_past_the_ignored_item(&f, QueueWaitCause::NotReady);
+    }
+
+    #[test]
+    fn an_ignored_sign_off_doesnt_end_the_wait_but_another_items_failure_does() {
+        let f = Fixture::new();
+        f.park("alpha#1", ParkedFrom::Merge, Some(SignOff::Needed));
+        let ignored = ("alpha#1".to_string(), QueueWaitCause::Parked, true);
+        let s = wait_ignoring(&f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(listed(&s), vec![ignored.clone()]);
+
+        f.park("alpha#2", ParkedFrom::Run, None);
+        let s = wait_ignoring(&f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            listed(&s),
+            [
+                ("alpha#2".to_string(), QueueWaitCause::Parked, false),
+                ignored
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ignored_item_that_opens_another_gate_ends_the_wait() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            answer(&f, "run1");
+            open_gate(&f, "run1", "run1-gate2");
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
+        );
+        assert_eq!(
+            s.items[0].waiting_gate.as_ref().unwrap().step_id,
+            "run1-gate2"
+        );
+    }
+
+    #[test]
+    fn an_ignored_gated_item_that_then_fails_ends_the_wait() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            answer(&f, "run1");
+            f.park("alpha#1", ParkedFrom::Run, None);
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked, false)]
+        );
+    }
+
+    /// The ignored gate is the older one, which `queue status` shows, and must not hide the other.
+    #[test]
+    fn a_second_gate_beside_the_ignored_one_ends_the_wait() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let s = wait_ignoring_through(&f, &["alpha#1"], || open_gate(&f, "run1", "run1-gate2"));
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
+        );
+        assert_eq!(
+            s.items[0].waiting_gate.as_ref().unwrap().step_id,
+            "run1-gate2"
+        );
+
+        // A wait without gates goes on, and lists the item for the gate it ignores.
+        let opts = QueueWaitOptions {
+            exit_on: vec![QueueWaitEvent::Parked],
+            ..ignoring(&["alpha#1"])
+        };
+        let s = f.try_wait(&opts, &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, true)]
+        );
+        assert_eq!(
+            s.items[0].waiting_gate.as_ref().unwrap().step_id,
+            "run1-gate"
+        );
+    }
+
+    #[test]
+    fn an_ignored_failure_that_runs_again_and_fails_the_same_way_ends_the_wait() {
+        let parked = [("alpha#1".to_string(), QueueWaitCause::Parked, false)];
+
+        // Started over, in a new run.
+        let f = Fixture::new();
+        fail_run(&f, "alpha#1", "run1", "2026-01-01T01:00:00Z");
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            fail_run(&f, "alpha#1", "run2", "2026-01-01T02:00:00Z");
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(listed(&s), parked);
+
+        // Resumed, in the same run.
+        let f = Fixture::new();
+        fail_run(&f, "alpha#1", "run1", "2026-01-01T01:00:00Z");
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            run_ended_at(&f, "run1", "2026-01-01T02:00:00Z");
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(listed(&s), parked);
+    }
+
+    #[test]
+    fn an_ignored_failure_stays_ignored_through_a_move_and_a_being_fixed_mark() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#3", "beta#9"]);
+        f.park("alpha#1", ParkedFrom::Run, None);
+        let id = f.id("alpha#1");
+        // The gate opens last, and ends the wait.
+        let opts = QueueWaitOptions {
+            timeout: Some(Duration::from_secs(30)),
+            progress_interval: Duration::ZERO,
+            ..ignoring(&["alpha#1"])
+        };
+        let mut remaining = Vec::new();
+        let s = f
+            .try_wait(&opts, &mut |p| {
+                remaining.push(p.remaining);
+                match remaining.len() {
+                    1 => {
+                        let last = crate::queue::QueuePlace::Last;
+                        crate::queue::move_items_to(&f.conn, std::slice::from_ref(&id), &last)
+                            .unwrap();
+                    }
+                    2 => {
+                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, Utc::now())
+                            .unwrap();
+                    }
+                    3 => edit_item(&f.conn, &id, |item| {
+                        let mark = item.being_fixed.as_mut().unwrap();
+                        mark.until = "2000-01-01T00:00:00Z".into();
+                    })
+                    .unwrap(),
+                    4 => f.gate("alpha#2", "run2", "human_approval", false),
+                    _ => {}
+                }
+            })
+            .unwrap();
+        // While the mark lasts the item is left to run, as any item being fixed.
+        assert_eq!(remaining, [1, 1, 2, 1]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [
+                ("alpha#2".to_string(), QueueWaitCause::Gate, false),
+                ("alpha#1".to_string(), QueueWaitCause::Parked, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_only_ignored_items_left_there_is_nothing_to_run() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.park("alpha#2", ParkedFrom::Run, None);
+
+        let s = wait_ignoring(&f, &["alpha#1", "alpha#2"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.outcome.exit_code(), 0);
+        assert_eq!(s.remaining, 0);
+        let ignored = [
+            ("alpha#1".to_string(), QueueWaitCause::Gate, true),
+            ("alpha#2".to_string(), QueueWaitCause::Parked, true),
+        ];
+        assert_eq!(listed(&s), ignored);
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "nothing_to_run");
+        for (i, cause) in ["gate", "parked"].iter().enumerate() {
+            assert_eq!(json["items"][i]["cause"], *cause);
+            assert_eq!(json["items"][i]["ignored"], true);
+        }
+        assert_eq!(json["nothing_to_ignore"], json!([]));
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "ignored, still waiting for a person:\ngate: alpha#1 (gated) waits at the-gate"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("failed: alpha#2: the reason\n"), "{text}");
+
+        // Neither is stranded without a runner.
+        f.no_runner();
+        let s = wait_ignoring(&f, &["alpha#1", "alpha#2"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(listed(&s), ignored);
+    }
+
+    #[test]
+    fn an_ignored_item_that_needs_nobody_is_accepted_and_named() {
+        let f = Fixture::new();
+        f.set(QueueState::Running, &["alpha#1"]);
+        f.set(QueueState::Merged, &["beta#9"]);
+        f.park("alpha#2", ParkedFrom::Run, None);
+        crate::queue::mark_fixing(&f.conn, "alpha#2", "on it", None, Utc::now()).unwrap();
+
+        // Each form of a ticket, and one named twice.
+        let s = wait_ignoring(&f, &["alpha#1", "#9", "2", "1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.items.is_empty());
+        assert_eq!(s.nothing_to_ignore, ["alpha#1", "beta#9", "alpha#2"]);
+        assert_eq!(
+            wait_json(&s)["nothing_to_ignore"],
+            json!(["alpha#1", "beta#9", "alpha#2"])
+        );
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains("nothing to ignore: alpha#1 needed nobody when the wait started\n"),
+            "{text}"
+        );
+
+        // Nothing is ignored for it, so what it needs later ends the wait.
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            f.park("alpha#1", ParkedFrom::Run, None);
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked, false)]
+        );
+    }
+
+    #[test]
+    fn ignoring_an_unknown_ticket_or_one_of_another_repo_is_an_error() {
+        let f = Fixture::new();
+        let refused = |opts: QueueWaitOptions| {
+            let err = f.try_wait(&opts, &mut |_| {}).unwrap_err();
+            assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+            err.to_string()
+        };
+        let err = refused(ignoring(&["alpha#1", "alpha#99"]));
+        assert!(err.contains("no queue item matches 'alpha#99'"), "{err}");
+
+        for spec in ["beta#9", "9"] {
+            let err = refused(QueueWaitOptions {
+                repos: vec!["alpha".into()],
+                ..ignoring(&[spec])
+            });
+            assert!(
+                err.contains(&format!("can't ignore '{spec}': beta#9 isn't in a repo")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stalled_step_of_an_ignored_item_still_ends_the_wait() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        // Another step works beside the gate.
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running' WHERE id = 'run1'",
+                [],
+            )
+            .unwrap();
+        insert_test_wf_step(
+            &f.conn,
+            "run1-step",
+            "run1",
+            "implement",
+            "actor",
+            "running",
+            1,
+            &(Utc::now() - chrono::Duration::minutes(600)).to_rfc3339(),
+            None,
+            None,
+        );
+        let s = wait_ignoring(&f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
+        assert_eq!(
+            listed(&s),
+            [(
+                "alpha#1".to_string(),
+                QueueWaitCause::Delayed(DelayLevel::Stalled),
+                false
+            )]
+        );
+
+        // Reported once: the next wait has only the ignored gate left.
+        let s = wait_ignoring(&f, &["alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, true)]
+        );
+    }
+
+    #[test]
+    fn ignoring_an_item_changes_nothing_for_anyone_else() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let before = resolve_item(&f.conn, "alpha#1").unwrap();
+        assert_eq!(
+            wait_ignoring(&f, &["alpha#1"]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+        assert_eq!(resolve_item(&f.conn, "alpha#1").unwrap(), before);
+        assert!(needs(&f, "alpha#1"));
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
         );
     }
 

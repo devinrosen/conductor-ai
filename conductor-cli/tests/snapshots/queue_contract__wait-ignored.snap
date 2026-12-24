@@ -1,0 +1,66 @@
+{
+  "items": [
+    {
+      "being_fixed": null,
+      "cause": "parked",
+      "check": null,
+      "delayed_step": null,
+      "id": "<item beta#1>",
+      "ignored": true,
+      "merge_run_id": null,
+      "parked_from": "run",
+      "parked_reason": "failed at plan: boom",
+      "pr_number": null,
+      "prepare_run_id": null,
+      "repo": "beta",
+      "retry": {
+        "options": [
+          {
+            "action": "start_over",
+            "description": "Starts the ticket over with a new run.",
+            "from_step": null,
+            "option": {
+              "option": "run_phase_again"
+            }
+          }
+        ]
+      },
+      "run_id": "<run beta#1>",
+      "run_status": null,
+      "sign_off": null,
+      "state": "parked",
+      "ticket": "1",
+      "title": "beta ticket 1",
+      "url": "https://example.test/beta/issues/1",
+      "waiting_after": null,
+      "waiting_gate": null,
+      "workflow_run_id": "<run beta#1>"
+    }
+  ],
+  "nothing_to_ignore": [
+    "gamma#1"
+  ],
+  "outcome": "timeout",
+  "remaining": 2,
+  "repos": [
+    "beta",
+    "gamma"
+  ],
+  "runner": {
+    "admission_hold_until": "<time>",
+    "admission_message": "the 5-hour window is at 93%",
+    "build": "test-build",
+    "heartbeat_at": "<time>",
+    "last_error": "could not list merged PRs",
+    "outside_runner": null,
+    "pause": null,
+    "pid": 1,
+    "pool_processes": [],
+    "pools_set_live": [],
+    "queue_stopped_at": null,
+    "running": true,
+    "started_at": "<time>",
+    "stop_requested_at": null
+  },
+  "waited_secs": 0
+}
