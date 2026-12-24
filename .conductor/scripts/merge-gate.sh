@@ -43,8 +43,11 @@
 # findings the prompt lists, as a JSON array in a string, "[]" without any), and the ask_person
 # marker when asking. With sign-off findings it also records what `conductor pipeline
 # review-acceptance` reads when the gate was approved, as iterate-pr's review stop does:
-# review_stop_pr, review_stop_head, review_stop_review_id, review_stop_incomplete and
-# review_stop_findings (lib-findings.sh); their empty values otherwise.
+# review_stop_pr, review_stop_head, review_stop_review_id, review_stop_incomplete,
+# review_stop_findings and review_stop_sign_offs (lib-findings.sh); their empty values otherwise.
+# Here the last two are the same list: every finding asked about is a sign-off one. From
+# review_stop_sign_offs an approval accepts the tests for the rest of the PR (#4381,
+# record-gate-answer.sh).
 # Fails closed: an unreadable report, findings or file list, or a CONFIRM or REVIEW_WITHHELD that isn't
 # true or false, fails the run, which never goes on without a gate it may have needed.
 set -euo pipefail
@@ -188,12 +191,14 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
                    else "conductor couldn\u0027t tell whether the test file changed since." end)) ]
        + [ "",
            "**Approve** accepts \(if $tests == 1 then "this change" else "these changes" end) to the tests at this head, which is recorded on the PR. "
+             + "A test you accept here is not asked about again on this PR while it stays removed or flipped. "
              + "**Reject** with a note, such as \"restore the test\", to have it changed.",
            "" ]
      end) as $test_changes
+  | [ $so.findings[] | finding_key ] as $asked
   | (if $tests == 0 then $norecord else
        {review_stop_pr: $n, review_stop_head: $sha, review_stop_review_id: $so.review_id,
-        review_stop_incomplete: "false", review_stop_findings: [ $so.findings[] | finding_key ]}
+        review_stop_incomplete: "false", review_stop_findings: $asked, review_stop_sign_offs: $asked}
      end) as $record
   | if $withheld or $count > 0 or $unv != null or $tests > 0 then
       { markers: ["ask_person"],
@@ -224,7 +229,9 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
                 "" ]
           + [ "**Approve** to squash-merge. **Reject** to leave the PR open, with your note as the reason. "
               + "Your answer and note are posted on the PR, next to the full verification report."
-              + (if $withheld or $tests > 0 then " A merge of the base branch alone needs no new answer; any other new commit does." else "" end) ]
+              + (if $withheld then " A merge of the base branch alone needs no new answer; any other new commit does."
+                 elif $tests > 0 then " A merge of the base branch alone needs no new answer; other new commits are reviewed again."
+                 else "" end) ]
           | join("\n")) }
     elif $confirm then
       { markers: ["ask_person"],
@@ -237,7 +244,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
     else
       { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
     end
-  | . + {asked_findings: ([ $so.findings[] | finding_key ] | tojson)} + $record
+  | . + {asked_findings: ($asked | tojson)} + $record
 ' <<< "${REPORT}") || fail "could not build the gate prompt; nothing was merged"
 
 printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${OUTPUT}"

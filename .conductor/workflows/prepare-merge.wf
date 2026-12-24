@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.7.0
+// Generated from template: prepare-merge v1.8.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -391,6 +391,8 @@ workflow prepare-merge {
       }
     }
 
+    // An approval that asked about removed or flipped tests also accepts each test for the rest of
+    // the PR (#4381): record-approval's accepted_tests, which conductor reads from its row.
     unless human_review.rejected {
       script record-approval {
         run = ".conductor/scripts/record-gate-answer"

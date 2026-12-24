@@ -108,7 +108,7 @@ trap 'rm -f "${BODY_FILE}"' EXIT
 # The findings and the note are free text: "<!--" is defused so that neither can plant a
 # conductor marker, and both are capped (GitHub refuses a body over 65536 characters).
 MARKER="<!-- conductor-review-acceptance gate=${GATE_ID} -->"
-jq -r --arg marker "${MARKER}" --arg repo "${OWNER_REPO}" --arg anchor "${ANCHOR}" --argjson tests "${TESTS}" "${FINDINGS_JQ_DEFS}"'
+jq -r --arg marker "${MARKER}" --arg repo "${OWNER_REPO}" --arg anchor "${ANCHOR}" --argjson tests "${TESTS}" "${FINDINGS_JQ_DEFS}${REMOVED_TESTS_JQ_DEFS}"'
   def defuse: gsub("\r"; "") | gsub("<!--"; "&lt;!--");
   def cut($n): if length > $n then .[0:$n] + "…" else . end;
   (.findings | length) as $n
@@ -130,12 +130,7 @@ jq -r --arg marker "${MARKER}" --arg repo "${OWNER_REPO}" --arg anchor "${ANCHOR
     "",
     (if ($tests | length) == 0 then empty
      else
-       "**Accepted for the rest of this PR**, while each test stays removed or flipped:",
-       "",
-       ([ $tests[] | "- `\(.file)`: `\(.name)`"
-          + (if .kind == "flipped" then " → `\(.new_name)` (flipped)" else " (removed)" end) | oneline | cut(500) ]
-        | join("\n") | cut(8000) | defuse),
-       "",
+       ($tests | accepted_tests_text),
        "The other findings are accepted at this commit only.",
        ""
      end),

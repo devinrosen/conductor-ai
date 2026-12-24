@@ -716,7 +716,7 @@ fn gate_accepted_tests(history: &pipeline::TestHistory, run_id: &str) -> Result<
     let Some(conn) = open_db_read_only()? else {
         bail!("there is no conductor database");
     };
-    let acceptance = match review_acceptance::acceptance_in_run(&conn, run_id)? {
+    let acceptance = match review_acceptance::gate_acceptance_in_run(&conn, run_id)? {
         AcceptanceLookup::Accepted(acceptance) => acceptance,
         AcceptanceLookup::NotAccepted { reason, .. } => bail!("{reason}"),
     };

@@ -2,7 +2,8 @@
 # accepted-tests.sh (#4312): a removed or flipped test that a person accepted is not asked about
 # again on the PR while it stays that way. End to end on a real git repo, a scratch conductor
 # database, a real conductor (run.sh exports VERIFY_CONFIG_CONDUCTOR) and a stub gh:
-# record-review-acceptance.sh records the gate's answer, detect-removed-tests.sh lists the tests,
+# record-review-acceptance.sh records the review stop's answer and record-gate-answer.sh the merge
+# gate's (#4381, after what merge-gate.sh showed), detect-removed-tests.sh lists the tests,
 # accepted-tests.sh says which are accepted and aggregate-reviews.sh decides. The rules themselves
 # are conductor-core's pipeline::accepted_tests and workflow::review_acceptance unit tests.
 set -uo pipefail
@@ -95,7 +96,7 @@ answered() {
 names() { flow_output | jq -c "[.$1[].name]"; }
 
 # new_pr — a PR that removes asks_first and caches_token from src/gates.rs, reviewed at $reviewed,
-# and a database with an iterate-pr run and a review-pr run. cd's into the repo.
+# and a database with an iterate-pr, a prepare-merge and a review-pr run. cd's into the repo.
 new_pr() {
   REPO=$(scratch_repo)
   cd "$REPO" || die "cd failed"
@@ -112,6 +113,7 @@ new_pr() {
   sql "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at)
     VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/ws', '2026-01-01T00:00:00Z');"
   db_run i1 iterate-pr
+  db_run p1 prepare-merge
   db_run rev review-pr
   printf '## Summary\n\ns\n\n## Risks and open questions\n\n- r\n' > "$GH_DIR/body.md"
   find "$GH_DIR" -maxdepth 1 -type f \( -name edits -o -name comment -o -name calls \) -delete
@@ -133,6 +135,46 @@ accept_at_gate() {
   step record-review-acceptance.sh WORKFLOW_RUN_ID=i1
   RECORD=$(flow_output)
   db_step s3 i1 record-review-acceptance 3 '["acceptance_recorded"]' "$RECORD"
+}
+
+# answer_merge_gate DECISION ROW_JQ [FINDING...] — devin answers prepare-merge's merge gate at
+# $reviewed, with approved or rejected. merge-gate.sh asks about these sign-off findings, or about a
+# withheld review when there are none; ROW_JQ edits the row it leaves. Then record-gate-answer.sh
+# runs, and its output for an approval becomes the step's row.
+answer_merge_gate() {
+  local decision="$1" row_jq="$2" findings ctx asked withheld=false at=NULL
+  shift 2
+  [ "$#" -gt 0 ] || withheld=true
+  [ "$decision" = rejected ] || at="'2026-01-01T00:02:30Z'"
+  findings=$(printf '%s\n' "$@" | jq -cs 'map({reviewer: "Test Coverage", file, line, severity, message, earlier: null})')
+  ctx=$( { entry check-pr-ready "$(jq -nc --argjson f "$findings" --arg sha "$reviewed" \
+      '{sign_off_findings: ($f | tojson), sign_off_review_id: "55", head_sha: $sha}')"
+    entry verify-acceptance '{"verified":true,"criteria":[]}'; } | arr)
+  step merge-gate.sh WORKFLOW_RUN_ID=p1 CONFIRM=false "HEAD_SHA=$reviewed" "PRIOR_CONTEXTS=$ctx" \
+    "REVIEW_WITHHELD=$withheld" 'WITHHELD_FILES=[".conductor/pipeline.toml"]'
+  assert_exit 0
+  assert_marker ask_person
+  asked=$(flow_output)
+  db_step m1 p1 merge-gate 1 '["ask_person"]' "$(jq -c "$row_jq" <<< "$asked")"
+  db_step m2 p1 human_review 2 '[]' '{}' gate
+  sql "UPDATE workflow_run_steps SET gate_type = 'human_review', gate_approved_by = 'devin',
+    gate_approved_at = $at WHERE id = 'm2';"
+  step record-gate-answer.sh WORKFLOW_RUN_ID=p1 "DECISION=$decision" NOTE= "HEAD_SHA=$reviewed" \
+    "ASKED_SIGN_OFF=$(jq -r '.asked_sign_off' <<< "$asked")" "ASKED_FINDINGS=$(jq -r '.asked_findings' <<< "$asked")"
+  [ "$decision" = approved ] || return 0
+  RECORD=$(flow_output)
+  db_step m3 p1 record-approval 3 "$(jq -c '.markers' <<< "$RECORD")" "$RECORD"
+}
+
+# merge_moved_base — the base changes notes.txt, which the PR changed too, and the merge of it into
+# the PR resolves that conflict.
+merge_moved_base() {
+  git checkout -q -b base-moved origin/main
+  commit_file "$REPO" notes.txt "the base's" notes
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q pr
+  git merge -q --no-edit origin/main >/dev/null 2>&1 && die "expected a conflict in notes.txt"
+  commit_file "$REPO" notes.txt "both" "merge the base"
 }
 
 # aggregate ENTRY... — aggregate-reviews.sh over these entries and the last step's output, as
@@ -158,12 +200,7 @@ grep -qF -- "- Removed: \`src/gates.rs\`: \`caches_token\` (accepted by \`devin\
   || fail "the PR body doesn't name who and where: $(cat "$GH_DIR/body.md")"
 
 case_begin "after a merge that resolves another file, the next review doesn't ask about them"
-git checkout -q -b base-moved origin/main
-commit_file "$REPO" notes.txt "the base's" notes
-git update-ref refs/remotes/origin/main HEAD
-git checkout -q pr
-git merge -q --no-edit origin/main >/dev/null 2>&1 && die "expected a conflict in notes.txt"
-commit_file "$REPO" notes.txt "both" "merge the base"
+merge_moved_base
 step detect-removed-tests.sh
 assert_exit 0
 assert_no_marker has_removed_tests
@@ -202,6 +239,82 @@ commit_file "$REPO" src/gates.rs "$(tests groups_owners stays)" "remove it again
 step accepted-tests.sh
 assert_eq '["caches_token"]' "$(names accepted_tests)" "accepted"
 assert_eq '["asks_first"]' "$(names open_tests)" "open"
+
+case_begin "merge gate: an approval records the tests, and the PR body names the gate, who and the commit (#4381)"
+new_pr
+answer_merge_gate approved . "$(sign_off asks_first 2)" "$(sign_off caches_token 5)"
+assert_exit 0
+assert_marker acceptance_recorded
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "recorded tests"
+assert_jq ".accepted_tests | all(.via == \"merge_gate\" and .accepted_by == \"devin\" and .commit == \"$reviewed\")"
+assert_context_contains "2 removed or flipped test(s) are accepted for the rest of the PR"
+grep -qF -- '- `src/gates.rs`: `asks_first` (removed)' "$GH_DIR/comment" || fail "the comment doesn't list the tests: $(cat "$GH_DIR/comment")"
+for name in asks_first caches_token; do
+  grep -qF -- "- Removed: \`src/gates.rs\`: \`$name\` (accepted by \`devin\` at \`${reviewed:0:7}\`, merge gate)" "$GH_DIR/body.md" \
+    || fail "the PR body doesn't name the gate, who and where: $(cat "$GH_DIR/body.md")"
+done
+
+case_begin "merge gate: after a conflict resolved in another file, the review has no sign-off finding about an accepted test (#4381)"
+merge_moved_base
+step detect-removed-tests.sh
+assert_exit 0
+assert_no_marker has_removed_tests
+assert_jq '.removed_tests_count == "0" and .removed_tests_listed == "true"'
+step accepted-tests.sh
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "accepted"
+assert_eq '[]' "$(names open_tests)" "open"
+aggregate "$(coverage "$(sign_off asks_first 2)" "$(sign_off caches_token 5)")"
+assert_exit 0
+assert_marker approved
+assert_jq '(.accepted_sign_offs | length) == 2 and .blocking_findings == []'
+
+case_begin "merge gate: another test removed after that is the only one raised (#4381)"
+commit_file "$REPO" src/gates.rs "$(tests stays)" "remove another"
+step detect-removed-tests.sh
+assert_marker has_removed_tests
+assert_jq '.removed_tests_count == "1"'
+step accepted-tests.sh
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "accepted"
+assert_eq '["groups_owners"]' "$(names open_tests)" "open"
+aggregate "$(coverage "$(sign_off asks_first 2)" "$(sign_off groups_owners 8)")"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("groups_owners"))'
+
+case_begin "merge gate: a performance finding shown at the same gate isn't carried over (#4381)"
+new_pr
+# It names a removed test and is at its line, and still accepts nothing. check-pr-ready.sh never
+# lets such a finding through to the gate, so it is added to the gate's row.
+slow='{"file":"src/gates.rs","line":5,"severity":"critical","message":"`caches_token` was the only check of a slow path"}'
+answer_merge_gate approved ".review_stop_findings += [$slow + {reviewer: \"Performance\"}]" "$(sign_off asks_first 2)"
+assert_marker acceptance_recorded
+assert_eq '["asks_first"]' "$(names accepted_tests)" "recorded tests"
+merge_moved_base
+step accepted-tests.sh
+assert_eq '["asks_first"]' "$(names accepted_tests)" "accepted"
+assert_eq '["caches_token"]' "$(names open_tests)" "open"
+slow_output=$(jq -nc --argjson f "$slow" '{approved: false, findings: [$f], off_diff_findings: [], summary: "s"}')
+aggregate "$(coverage "$(sign_off asks_first 2)")" "$(entry review-performance "$slow_output")"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("slow path"))'
+
+case_begin "merge gate: a rejection, or an approval that asked about no sign-off finding, records no test (#4381)"
+new_pr
+answer_merge_gate rejected . "$(sign_off asks_first 2)" "$(sign_off caches_token 5)"
+assert_exit 1
+assert_eq "" "$STDOUT" "a rejection's output"
+[ ! -e "$GH_DIR/edits" ] || fail "a rejection edited the PR body"
+step accepted-tests.sh
+assert_eq '[]' "$(names accepted_tests)" "accepted after a rejection"
+assert_eq '["asks_first","caches_token"]' "$(names open_tests)" "open after a rejection"
+new_pr
+answer_merge_gate approved .
+assert_exit 0
+assert_no_marker acceptance_recorded
+assert_jq ".signed_off_sha == \"$reviewed\" and .accepted_tests == []"
+[ ! -e "$GH_DIR/edits" ] || fail "a pipeline sign-off edited the PR body"
+step accepted-tests.sh
+assert_eq '[]' "$(names accepted_tests)" "accepted after a pipeline sign-off"
+assert_eq '["asks_first","caches_token"]' "$(names open_tests)" "open after a pipeline sign-off"
 
 case_begin "a reply accepts the file's tests listed at the review, and only its step's row is the record"
 new_pr
