@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
-use conductor_core::queue::{
-    resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart,
-};
+use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
@@ -324,11 +322,12 @@ async fn allowed_resume(
         let Ok(start) = resumed.into_caller() else {
             return Ok(None);
         };
-        let run = conductor_core::workflow::get_workflow_run(&conn, &start.run_id)?.ok_or_else(
-            || ConductorError::WorkflowRunNotFound {
-                id: start.run_id.clone(),
-            },
-        )?;
+        let run =
+            conductor_core::workflow::get_workflow_run(&conn, &start.run_id)?.ok_or_else(|| {
+                ConductorError::WorkflowRunNotFound {
+                    id: start.run_id.clone(),
+                }
+            })?;
         Ok(Some((*start, run)))
     })
     .await?

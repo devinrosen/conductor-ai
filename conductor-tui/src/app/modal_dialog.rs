@@ -1,7 +1,5 @@
 use conductor_core::issue_source::IssueSourceManager;
-use conductor_core::queue::{
-    resume_run, ResumeError, ResumeOptions,
-};
+use conductor_core::queue::{resume_run, ResumeError, ResumeOptions};
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
 use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
@@ -11,7 +9,8 @@ use crate::state::{ConfirmAction, Modal};
 
 use super::App;
 
-const NO_DB_FILE: &str = "This view has no database file, so the action can't run in the background.";
+const NO_DB_FILE: &str =
+    "This view has no database file, so the action can't run in the background.";
 
 /// Resume the run `run_id` on its own connection to `db`, and follow it until it ends or waits.
 /// Returns what to tell the person. Blocks, so call it from a background thread.

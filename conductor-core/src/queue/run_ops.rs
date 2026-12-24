@@ -100,7 +100,9 @@ impl ResumeOptions {
             })
         .then(|| serde_json::to_value(self))
         .transpose()
-        .map_err(|e| ConductorError::Workflow(format!("the resume options can't be stored: {e}")))?;
+        .map_err(|e| {
+            ConductorError::Workflow(format!("the resume options can't be stored: {e}"))
+        })?;
         Ok(ResumeRun {
             step: self.step.clone(),
             host,
