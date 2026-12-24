@@ -37,7 +37,7 @@ statement = """
 UPDATE workflow_runs SET dry_run = ?"""
 
 [[exception]]
-reason = """runkon-flow's SQL (whether a run tree holds a live lease): it can only be fixed there. It walks the tree from one root run."""
+reason = """Whether a run tree holds a live lease (queue/outside.rs, tree_is_live). It walks the tree from one root run."""
 statement = """
 WITH RECURSIVE tree (id) AS (SELECT ? UNION SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id) SELECT EXISTS (SELECT ? FROM workflow_runs r JOIN tree t ON r.id = t.id WHERE r.status NOT IN (?) AND julianday (r.lease_until) > julianday (?))"""
 

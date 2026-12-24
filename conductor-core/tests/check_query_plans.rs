@@ -13,29 +13,28 @@ fn binary() -> PathBuf {
         .into()
 }
 
-/// Run the check over one recorded `sql`, with no exceptions, a crate without SQL as the sources
-/// and `home` as the conductor home.
+/// Run the check over one recorded `sql` from the root of a workspace that has no exceptions and
+/// one crate without SQL, with `home` as the conductor home.
 fn check(dir: &Path, home: &Path, sql: &str) -> Output {
     let records = dir.join("records");
     std::fs::create_dir_all(&records).unwrap();
     let line = serde_json::to_string(sql).unwrap();
     std::fs::write(records.join("1-1.jsonl"), line).unwrap();
-    let exceptions = dir.join("exceptions.toml");
+    let workspace = dir.join("workspace");
+    let exceptions = workspace.join("conductor-core/query-plan-exceptions.toml");
+    std::fs::create_dir_all(exceptions.parent().unwrap()).unwrap();
     std::fs::write(&exceptions, "").unwrap();
-    let krate = dir.join("workspace/krate");
+    let krate = workspace.join("krate");
     std::fs::create_dir_all(krate.join("src")).unwrap();
     std::fs::write(krate.join("Cargo.toml"), "").unwrap();
     std::fs::write(krate.join("src/lib.rs"), "").unwrap();
     Command::new(binary())
         .arg("--records")
         .arg(&records)
-        .arg("--exceptions")
-        .arg(&exceptions)
-        .arg("--sources")
-        .arg(dir.join("workspace"))
         .arg("--full")
         .arg("--report")
         .arg(dir.join("report.txt"))
+        .current_dir(&workspace)
         .env_remove("CONDUCTOR_DB_PATH")
         .env("CONDUCTOR_HOME", home)
         .env("HOME", home)
