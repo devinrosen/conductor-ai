@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
-use runkon_ops::{IdKind, OpError, RefusalCode};
+use runkon_ops::{IdKind, OpError, RefusalCode, SetAfter};
 use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -445,7 +445,11 @@ pub(super) fn retry_loaded(
     let unparked = unparked_labels(conn, item)?;
     let ops = command(conn, Some(item), Some(action))?;
     let retried = match &target {
-        Some(target) => ops.set_after(&item.id, &target.id, Some(option), Utc::now()),
+        Some(target) => ops.set_after(
+            &item.id,
+            &SetAfter::on(&target.id).with_option(option),
+            Utc::now(),
+        ),
         None => ops.retry(&item.id, Some(option), Utc::now()),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;

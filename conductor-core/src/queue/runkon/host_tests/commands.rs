@@ -343,6 +343,65 @@ fn a_run_that_died_without_a_failed_step_resumes_at_its_newest_unfinished_one() 
     );
 }
 
+/// The way to resume a queued run before its usage reset (#4361), as the refusal gives it: cancel
+/// the wait, let the runner poll once, retry from the step that hit the limit.
+#[test]
+fn a_run_that_waits_for_a_usage_reset_is_resumed_early_by_a_cancel_and_a_retry() {
+    // In the first seconds after the failure, the limit is also found in the agent's text.
+    for (case, ago_secs, found_in_text) in [("later", 600, false), ("at once", 0, true)] {
+        let f = Fixture::new(1);
+        f.settle();
+        let run = f.run_of(1);
+        f.ended_step(&run, "plan", "completed", "planned");
+        if found_in_text {
+            f.agent_hits_a_usage_limit(&run);
+        }
+        f.fail_step(&run, "implement", "You've hit your 5-hour limit", ago_secs);
+        f.waits_for_usage_reset(&run);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Running, "{case}");
+        let refused = crate::queue::resume_run(&f.conn, &f.config, &run, &Default::default())
+            .unwrap_err()
+            .to_string();
+        let cancel = format!("`conductor workflow cancel {run}`");
+        assert!(refused.contains(&cancel), "{case}: {refused}");
+        let retry = "`conductor queue retry alpha#1 --from-step implement`";
+        assert!(refused.contains(retry), "{case}: {refused}");
+
+        let outcome = crate::workflow::cancel_run(&f.conn, &run, "Cancelled by user").unwrap();
+        assert_eq!(
+            outcome,
+            crate::workflow::CancelOutcome::UsageWaitEnded,
+            "{case}"
+        );
+        let said = outcome.describe();
+        assert!(said.contains("stays failed"), "{case}: {said}");
+        f.poll();
+        let reason = f.reason(1);
+        assert!(reason.contains("implement"), "{case}: {reason}");
+        assert!(reason.contains("5-hour limit"), "{case}: {reason}");
+        let step = Some("implement".to_string());
+        assert_eq!(
+            retry_options(&f),
+            [
+                (RetryAction::Resume, step.clone()),
+                (RetryAction::StartOver, None),
+            ],
+            "{case}"
+        );
+
+        retry_spec(&f, "alpha#1", Some("implement")).unwrap();
+        f.settle();
+        assert_eq!(f.fake().resumes, [(run.clone(), step)], "{case}");
+        assert_eq!(f.state(1), QueueState::Running, "{case}");
+        assert_eq!(f.run_of(1), run, "{case}");
+        assert_eq!(f.runs(), 1, "{case}: no new run");
+        let steps = crate::workflow::get_workflow_steps(&f.conn, &run).unwrap();
+        let plan = steps.iter().find(|s| s.step_name == "plan").unwrap();
+        assert_eq!(plan.status, WorkflowStepStatus::Completed, "{case}");
+    }
+}
+
 /// A retry that resumes a run goes on in the pool the run started with (#4086).
 #[test]
 fn a_resumed_run_keeps_its_pool_when_another_is_assigned() {

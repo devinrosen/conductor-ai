@@ -41,7 +41,7 @@ use super::after::{check_action, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
 use super::item_wait::item_waits;
-use super::ops_store::{lock, OpsStore};
+use super::ops_store::{lock, MadeRetry, OpsStore};
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
@@ -195,8 +195,17 @@ pub(super) fn changing_stores(
     conn: &Arc<Mutex<Connection>>,
     fix_from_note: bool,
 ) -> Result<RunnerStores> {
+    changing_stores_noting(conn, fix_from_note, MadeRetry::default())
+}
+
+/// [`changing_stores`], which notes in `made` what a retry did.
+fn changing_stores_noting(
+    conn: &Arc<Mutex<Connection>>,
+    fix_from_note: bool,
+    made: MadeRetry,
+) -> Result<RunnerStores> {
     let inner = Arc::new(SqliteQueueStore::open_checked(Arc::clone(conn))?);
-    let store = Arc::new(OpsStore::new(inner, Arc::clone(conn), fix_from_note));
+    let store = Arc::new(OpsStore::new(inner, Arc::clone(conn), fix_from_note, made));
     Ok(RunnerStores {
         queue: store.clone(),
         runner: store,
@@ -594,6 +603,8 @@ pub struct SettledQueue {
     config: Arc<Config>,
     filter: ItemFilter,
     read: Arc<OnceLock<std::result::Result<SettledRead, String>>>,
+    /// The retry this request made.
+    made: MadeRetry,
 }
 
 impl SettledQueue {
@@ -608,12 +619,13 @@ impl SettledQueue {
             config: Arc::new(config),
             filter,
             read: Arc::default(),
+            made: MadeRetry::default(),
         }
     }
 
     /// runkon's operations on the queue.
     pub fn ops(&self) -> Result<QueueOps<StoredPayload, Self>> {
-        let stores = changing_stores(&self.conn, false)?;
+        let stores = changing_stores_noting(&self.conn, false, Arc::clone(&self.made))?;
         Ok(QueueOps::new(stores, phases(), self.clone()))
     }
 
@@ -622,6 +634,28 @@ impl SettledQueue {
     pub fn summary(&self) -> std::result::Result<QueueSummary, String> {
         let read = self.settled().as_ref().map_err(Clone::clone)?;
         Ok(read.summary.clone())
+    }
+
+    /// Whether this request retried an item. False for a retry that waits for another item first.
+    pub fn has_retried(&self) -> bool {
+        lock(&self.made).is_some()
+    }
+
+    /// What the retry of this request does and when the ticket starts, in the words of
+    /// [`RetryOutcome::message`](super::RetryOutcome::message). `None` when it retried nothing.
+    ///
+    /// Like the CLI, it checks the runner's process. `runner_live`, runkon's answer, counts only
+    /// when the queue couldn't be read.
+    pub fn retry_message(&self, runner_live: bool) -> Option<String> {
+        let made = lock(&self.made).clone()?;
+        let running = match self.summary() {
+            Ok(summary) => summary.runner_status.running,
+            Err(e) => {
+                tracing::warn!("queue: reading the runner after a retry: {e}");
+                runner_live
+            }
+        };
+        Some(made.message(running))
     }
 
     fn settled(&self) -> &std::result::Result<SettledRead, String> {
@@ -771,9 +805,18 @@ fn check_change(
             let (action, step) = retry_action(option, &item.phase);
             check_retry(conn, &view, action, step.as_deref())
         }
+        // Conductor's rows can't hold either yet (#4363), so they would be lost at the next write.
+        ItemAction::SetAfter { phase: Some(_), .. } => refuse(
+            "conductor can't hold one phase of an item this way; hold an item's merge with \
+             `conductor queue hold`",
+        ),
+        ItemAction::SetAfter {
+            accept_done: true, ..
+        } => refuse("conductor can't wait for an item that is already done"),
         ItemAction::SetAfter {
             other,
             then: Some(option),
+            ..
         } => {
             let (action, step) = retry_action(option, &item.phase);
             check_action(&view, action)?;
@@ -784,8 +827,8 @@ fn check_change(
             "only a retry of a failed item can wait for another item; hold an item's merge with \
              `conductor queue hold`",
         ),
-        // `may` isn't told the note or the time, so conductor's limits on them can't be applied.
-        ItemAction::MarkBeingFixed => refuse(
+        // Conductor's limits on the note and the time aren't applied here yet (#4363).
+        ItemAction::MarkBeingFixed { .. } => refuse(
             "mark the item with `conductor queue fixing`, which limits the note and the time",
         ),
         ItemAction::ClearBeingFixed => Ok(()),
@@ -1022,7 +1065,10 @@ pub fn queue_to_describe() -> Result<QueueOps<StoredPayload, SettledQueue>> {
 
 #[cfg(test)]
 mod tests {
+    use runkon_ops::SetAfter;
+
     use super::*;
+    use crate::queue::runkon::item::MERGE_PHASE;
     use crate::queue::test_setters::{edit_item, insert_item, park_item, seed_runner, set_state};
     use crate::queue::{snapshot, AlreadyFixed, ItemHold, ParkedFrom, SignOff};
     use crate::repo::Repo;
@@ -1187,6 +1233,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_retry_that_was_made_has_a_message() {
+        let now = Utc::now();
+        let conn = create_test_conn();
+        let failed = insert_item(&conn, "r1", "1");
+        fail(&conn, &failed, None);
+        let other = insert_item(&conn, "r1", "2");
+        let label = get_item(&conn, &failed).unwrap().label();
+        let (queue, ops) = served(conn);
+        assert!(!queue.has_retried());
+
+        ops.retry(&other, None, now).unwrap_err();
+        assert_eq!(queue.retry_message(false), None);
+
+        ops.retry(&failed, None, now).unwrap();
+        assert!(queue.has_retried());
+        // The runner's own state counts, and none is running.
+        let message = queue.retry_message(true).unwrap();
+        let says = format!("Retrying {label}: it starts a new run");
+        assert!(message.starts_with(&says), "{message}");
+        let runner = "The queue runner isn't running";
+        assert!(message.contains(runner), "{message}");
+    }
+
+    #[test]
+    fn a_retry_that_waits_for_another_item_has_no_message() {
+        let conn = create_test_conn();
+        let failed = insert_item(&conn, "r1", "1");
+        fail(&conn, &failed, None);
+        let other = insert_item(&conn, "r1", "2");
+        let (queue, ops) = served(conn);
+        ops.set_after(&failed, &SetAfter::on(&other), Utc::now())
+            .unwrap();
+        assert_eq!(queue.retry_message(true), None);
+    }
+
+    #[test]
     fn a_removal_is_refused_while_the_merge_may_start_or_a_resume_is_due() {
         let now = Utc::now();
         let conn = create_test_conn();
@@ -1246,7 +1328,8 @@ mod tests {
         assert!(!ops.clear_being_fixed(&first, now).unwrap().cleared);
 
         let why = "conductor queue hold";
-        refused(ops.set_after(&second, &first, None, now), not_allowed, why);
+        let plain = SetAfter::on(&first);
+        refused(ops.set_after(&second, &plain, now), not_allowed, why);
         ops.move_items(&[&second], runkon_queue::Placement::First, now)
             .unwrap();
     }
@@ -1261,14 +1344,26 @@ mod tests {
         fail(&conn, &third, Some(SignOff::Needed));
         set_state(&conn, &done, QueueState::Merged, None).unwrap();
         let (queue, ops) = served(conn);
-        let again = || Some(runkon_queue::RetryOption::RunPhaseAgain);
+        let again = || runkon_queue::RetryOption::RunPhaseAgain;
         let not_allowed = RefusalCode::NotAllowed;
 
-        let to = |other: &str| ops.set_after(&first, other, again(), now);
+        let retry_after = |other: &str| SetAfter::on(other).with_option(again());
+        let to = |other: &str| ops.set_after(&first, &retry_after(other), now);
         // `second` is blocked by `first`, which runkon doesn't know.
         refused(to(&second), not_allowed, "can't merge before");
         refused(to(&third), not_allowed, "needs a sign-off");
         refused(to(&done), RefusalCode::InvalidAfter, "");
+        // Conductor's rows can't hold these yet, also when runkon accepts them.
+        let accepting = retry_after(&done).accepting_done();
+        let why = "already done";
+        refused(ops.set_after(&first, &accepting, now), not_allowed, why);
+        let one_phase = retry_after(&third).at_phase(MERGE_PHASE);
+        let why = "conductor queue hold";
+        refused(ops.set_after(&first, &one_phase, now), not_allowed, why);
+        assert!(get_item(&lock(&queue.conn), &first)
+            .unwrap()
+            .after
+            .is_none());
 
         edit_item(&lock(&queue.conn), &first, |item| {
             item.check = Some(check(CheckState::Held));
@@ -1287,7 +1382,7 @@ mod tests {
         let other = insert_item(&conn, "r1", "3");
         fail(&conn, &first, None);
         let (queue, ops) = served(conn);
-        ops.set_after(&first, &other, None, now).unwrap();
+        ops.set_after(&first, &SetAfter::on(&other), now).unwrap();
         let conn = lock(&queue.conn);
         let after = get_item(&conn, &first).unwrap().after.unwrap();
         assert_eq!(after.item_id, other);
