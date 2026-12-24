@@ -25,9 +25,14 @@
 #   device  the device stage, with the evidence the first part gathered (EVIDENCE). It never
 #           waits for CI, so it doesn't hold a pool's place meanwhile.
 #
+# A conductor without the command (older than 0.44.0) that has `pipeline verify` (0.38.0) runs
+# that instead, in part checks: every stage, the device stage too, and nothing is skipped. It
+# doesn't widen the change by MERGED_FROM. This keeps merges going between the merge of a change
+# to these scripts and the release that brings the command.
+#
 # Does nothing (empty outputs, no marker) in a dry run or when the repo has no verify.toml.
 # Refuses a working tree with changes, and fails when HEAD is not HEAD_SHA. A config error, or a
-# conductor without the command, fails the step.
+# conductor with neither command, fails the step.
 #
 # Emits:
 #   markers         suites_failed when a check failed; device_checks_left (part checks)
@@ -113,10 +118,14 @@ fi
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
 [ "${#cmd[@]}" -gt 0 ] || cmd=(conductor)
+OLD=0
 if ! probe=$("${cmd[@]}" pipeline acceptance-checks --help 2>&1); then
   case "${probe}" in
     *"unrecognized subcommand"*)
-      fail "\`${cmd[*]}\` has no \`pipeline acceptance-checks\`: install conductor 0.44.0 or later (./install-cli.sh)" ;;
+      "${cmd[@]}" pipeline verify --help > /dev/null 2>&1 \
+        || fail "\`${cmd[*]}\` has no \`pipeline acceptance-checks\`: install conductor 0.44.0 or later (./install-cli.sh)"
+      OLD=1
+      echo "WARNING: \`${cmd[*]}\` has no \`pipeline acceptance-checks\` (conductor older than 0.44.0); running the whole \`pipeline verify\` instead, with nothing skipped" >&2 ;;
     *) fail "\`${cmd[*]}\` failed probing for \`pipeline acceptance-checks\`: ${probe:0:500}" ;;
   esac
 fi
@@ -132,6 +141,37 @@ run_checks() {
   [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline acceptance-checks exited ${rc}; see the step's log)"
   jq -e '(.checks | type == "array") and (.passed | type == "boolean")' "${out}" > /dev/null 2>&1 \
     || fail "conductor pipeline acceptance-checks printed no readable result"
+}
+
+# run_verify OUT — the same result from an older conductor's `pipeline verify`, all stages.
+run_verify() {
+  local rc=0 script
+  script=$(lib_path verify) || fail "the verify script was not found"
+  # Only the whole run counts: no stage, summary or deferral from the caller's environment.
+  (unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
+    export FEATURE_BASE_BRANCH="${BASE}"
+    lib_run "${script}") > "${work}/verify.out" || rc=$?
+  [ "${rc}" -ne 143 ] || exit 143
+  [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline verify exited ${rc}; see the step's log)"
+  sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' "${work}/verify.out" | sed '1d;$d' \
+    | jq -e --arg head "${HEAD}" '
+      if (.checks | type) != "array" or (.passed | type) != "boolean" then error("no result") else . end
+      | . as $r
+      | {passed, device_left: [], skip: "", ci_base: "",
+         checks: [.checks[] | {name, status, commit: $head, url: "", source: "ran",
+           summary: (.summary // ""), detail: "", tests: [],
+           reason: "this conductor is older than 0.44.0"}]}
+      # verify has one text and one list of failing tests for all checks: the first failed one gets them.
+      | (first(.checks | to_entries[] | select(.value.status == "fail") | .key) // null) as $i
+      | if $i == null then . else
+          .checks[$i].detail = ($r.context // "") | .checks[$i].tests = ($r.failures // []) end
+      # Never a pass without a check, or beside a failed one.
+      | if .passed and any(.checks[]; .status == "fail") then error("passed with a failed check") else . end
+      | if (.passed | not) and all(.checks[]; .status != "fail") then
+          .checks += [{name: "verify", status: "fail", commit: $head, url: "", source: "ran", reason: "",
+            summary: "verify failed", detail: ($r.context // ""), tests: []}] else . end
+      | if .checks == [] then .skip = (($r.context // "") | sub("^PASS: "; "")) else . end' > "$1" \
+    || fail "conductor pipeline verify printed no readable result"
 }
 
 # --- What already ran on this commit ----------------------------------------------------------
@@ -261,7 +301,11 @@ read_ci() { # WANTED
   done
 }
 
-if [ "${PART}" = "device" ]; then
+if [ "${OLD}" -eq 1 ]; then
+  # Part checks ran the device stage too, and never emits device_checks_left.
+  [ "${PART}" = "checks" ] || emit '[]' "The device checks ran with the others (conductor older than 0.44.0)." "" "" ""
+  evidence null "this conductor is older than 0.44.0" null "this conductor is older than 0.44.0"
+elif [ "${PART}" = "device" ]; then
   # The evidence of part checks; without it (an older workflow, a hand run) every check runs.
   if unfilled "${EVIDENCE:-}" || ! jq -e 'type == "object"' <<< "${EVIDENCE:-}" > /dev/null 2>&1; then
     evidence null "nothing says what already ran on this commit" null "nothing says what already ran on this commit"
@@ -288,7 +332,7 @@ fi
 
 # --- Run what is left ---------------------------------------------------------------------------
 
-run_checks "${work}/result.json"
+if [ "${OLD}" -eq 1 ]; then run_verify "${work}/result.json"; else run_checks "${work}/result.json"; fi
 
 REPORT=$(jq -r '
   def cell: gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|") | if length > 300 then .[0:300] + "…" else . end;

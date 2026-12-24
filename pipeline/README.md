@@ -1871,6 +1871,9 @@ the matching suites on the merged head itself (#3980):
 Before `verify-acceptance`, a script runs every check of `verify.toml` that the PR needs, and the
 agent gets the results instead of running suites itself (#4364). The step is `acceptance-checks` in
 `prepare-merge`, and `fixed-checks` after a fix. It needs conductor 0.44.0 or later.
+With an older one that has `pipeline verify` (0.38.0), the step runs that instead, with a warning:
+every stage in one go, the device stage too, with nothing skipped and without the files a base merge
+brought in.
 
 - **Which checks.** Verify's own, with verify's names, readers and limits, for the PR's paths and
   those a base merge brought in. `conductor pipeline acceptance-checks` decides and runs them. The

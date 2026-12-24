@@ -437,7 +437,61 @@ assert_exit 1
 case "$STDERR" in *FLOW_STOP*) fail "a stop marker: $STDERR" ;; esac
 assert_stderr_contains "the checks could not run"
 
-case_begin "a conductor without the command says which version is needed"
+# old_conductor — a conductor with `pipeline verify` but without `pipeline acceptance-checks`.
+old_conductor() {
+  printf '#!/usr/bin/env bash\n[ "$2" != acceptance-checks ] || { echo "error: unrecognized subcommand" >&2; exit 2; }\nexec %s "$@"\n' \
+    "${VERIFY_CONFIG_CONDUCTOR:-conductor}" > "$STUB/bin/old-conductor"
+  chmod +x "$STUB/bin/old-conductor"
+}
+
+case_begin "an older conductor: the whole verify runs, and nothing is skipped"
+new_repo
+old_conductor
+record "$HEAD_SHA" "$NAMES"
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor VERIFY_STAGE=lint VERIFY_SUMMARY=1
+assert_exit 0
+assert_no_markers
+assert_all_ran
+assert_ci_not_read
+assert_stderr_contains "with nothing skipped"
+assert_row "cargo nextest -p core" "| passed | \`${HEAD_SHA:0:7}\` | "
+assert_row "cargo fmt" "ran here: this conductor is older than 0.44.0"
+assert_jq '.suite_report == ""'
+
+case_begin "an older conductor runs the device stage with the others, and the device part runs nothing"
+new_repo
+old_conductor
+change ui/Card.swift
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 0
+assert_no_markers
+assert_ran '^tw-ui'
+: > "$STUB/calls"
+checks device VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 0
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+
+case_begin "an older conductor: a failed check is reported with its tests"
+new_repo
+old_conductor
+touch "$STUB/fail-run"
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 0
+assert_marker suites_failed
+assert_row "cargo nextest -p core" "**failed**"
+assert_jq '.suite_report | fromjson | .verified == false and .suite_failure == true and (.summary | contains("cargo nextest -p core"))'
+assert_jq '.suite_report | fromjson | [.checks[] | select(.result == "fail")][0].excerpt | contains("m::three")'
+
+case_begin "an older conductor whose verify prints no result fails the step"
+new_repo
+printf '#!/bin/sh\n[ "$2" != acceptance-checks ] || { echo "error: unrecognized subcommand" >&2; exit 2; }\n' > "$STUB/bin/old-conductor"
+chmod +x "$STUB/bin/old-conductor"
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 1
+assert_stderr_contains "printed no readable result"
+
+case_begin "a conductor with neither command says which version is needed"
 new_repo
 printf '#!/bin/sh\necho "error: unrecognized subcommand" >&2\nexit 2\n' > "$STUB/bin/old-conductor"
 chmod +x "$STUB/bin/old-conductor"
