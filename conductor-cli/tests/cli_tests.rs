@@ -4569,6 +4569,77 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
 }
 
 #[test]
+fn pipeline_accepted_tests_reads_the_merge_gate() {
+    use conductor_core::test_helpers::{
+        git_fixture, git_rev, insert_test_merge_gate_stop, insert_test_merge_record,
+        insert_test_pushback_gate, insert_test_repo, insert_test_wf_run, open_test_db_file,
+        set_test_accepted_tests, write_fixture,
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    let commit = |text: &str| {
+        write_fixture(dir, "src/gates.rs", text);
+        git_fixture(dir, &["add", "-A"]);
+        git_fixture(dir, &["commit", "-q", "-m", "c"]);
+        git_rev(dir, "HEAD")
+    };
+    git_fixture(dir, &["init", "-q"]);
+    commit("#[test]\nfn caches_the_token() {}\n#[test]\nfn groups_by_owner() {}\n");
+    git_fixture(dir, &["checkout", "-q", "-b", "pr"]);
+    let head = commit("");
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "p1", "prepare-merge", "running", None);
+    insert_test_wf_run(&conn, "rev", "review-pr", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let removed = serde_json::json!({"reviewer": "Test Coverage", "file": "src/gates.rs",
+        "line": 2, "severity": "critical", "message": "`caches_the_token` was removed"});
+    // An ordinary finding that names the other test and is at its line.
+    let slow = serde_json::json!({"reviewer": "Performance", "file": "src/gates.rs", "line": 4,
+        "severity": "warning", "message": "`groups_by_owner` was slow"});
+    let shown = serde_json::json!({"markers": ["ask_person"], "context": "c",
+        "review_stop_pr": "7", "review_stop_head": head, "review_stop_review_id": "55",
+        "review_stop_incomplete": "false", "review_stop_findings": [removed, slow],
+        "review_stop_sign_offs": [removed]});
+    let started = "2026-01-01T00:01:00Z";
+    insert_test_merge_gate_stop(&conn, "s1", "p1", 1, started, &shown.to_string());
+    insert_test_pushback_gate(
+        &conn,
+        "s2",
+        "p1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        None,
+    );
+    let covered = accepted_tests(home.path(), dir, &["--gate-run", "p1"]);
+    let new = covered["new_acceptances"].as_array().unwrap();
+    assert_eq!(new.len(), 1, "{covered}");
+    assert_eq!(new[0]["name"], "caches_the_token");
+    assert_eq!(new[0]["via"], "merge_gate");
+    assert_eq!(new[0]["accepted_by"], "devin");
+    assert_eq!(new[0]["commit"], head);
+    assert_eq!(covered["open_tests"][0]["name"], "groups_by_owner");
+
+    let for_pr = || accepted_tests(home.path(), dir, &["--for-run", "rev", "--pr", "7"]);
+    assert_eq!(for_pr()["accepted_tests"], serde_json::json!([]));
+    insert_test_merge_record(&conn, "s3", "p1", 3, "2026-01-01T00:03:00Z");
+    set_test_accepted_tests(&conn, "s3", new);
+    let state = for_pr();
+    assert_eq!(state["accepted_tests"].as_array().unwrap().len(), 1);
+    assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
+    assert!(state["section"].as_str().unwrap().contains(&format!(
+        "(accepted by `devin` at `{}`, merge gate)",
+        &head[..7]
+    )));
+}
+
+#[test]
 fn pipeline_accepted_tests_never_creates_or_migrates_the_database() {
     use conductor_core::test_helpers::git_fixture;
     let repo = tempfile::tempdir().unwrap();
@@ -5846,6 +5917,45 @@ fn queue_status_color_and_finished_items() {
     let failed = items.iter().find(|i| i["ticket"] == "901").unwrap();
     assert_eq!(failed["state"], "parked");
     assert_eq!(failed["retry"]["options"][0]["action"], "start_over");
+}
+
+/// `queue recheck` makes the check of a ticket that passed due (#4303), says so when it already is,
+/// and refuses a ticket that started.
+#[test]
+fn queue_recheck_checks_a_passed_ticket_again() {
+    use conductor_core::queue::{self, CheckState};
+    use conductor_core::test_helpers::{self as th, queue_fixture};
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-recheck-alpha");
+    let passed = |item: &mut queue::QueueItem| {
+        item.check = Some(queue_fixture::check(CheckState::Passed));
+    };
+    let waiting = queue::insert_item(&conn, "r1", "1");
+    queue::edit_item(&conn, &waiting, passed).unwrap();
+    let running = queue::insert_item(&conn, "r1", "2");
+    queue::edit_item(&conn, &running, passed).unwrap();
+    queue::set_state(&conn, &running, queue::QueueState::Running, None).unwrap();
+    let recheck = |ticket: &str| {
+        conductor_cmd(home.path())
+            .args(["queue", "recheck", ticket])
+            .assert()
+    };
+
+    recheck("alpha#1")
+        .success()
+        .stdout(predicate::str::contains("Checking alpha#1 again"));
+    let item = queue::get_item(&conn, &waiting).unwrap();
+    assert_eq!(item.check_state(), Some(CheckState::Due));
+    recheck("alpha#1")
+        .success()
+        .stdout(predicate::str::contains("already due"));
+
+    recheck("alpha#2")
+        .code(1)
+        .stderr(predicate::str::contains("alpha#2 is running"));
+    let item = queue::get_item(&conn, &running).unwrap();
+    assert_eq!(item.check_state(), Some(CheckState::Passed));
 }
 
 /// `queue report --json` prints what core returns, for `--repo` or the repo of the current

@@ -42,6 +42,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/queue/{item_id}/fix-from-note` | Fix a PR from the note a person rejected its gate with, then run its merge again. | **changes** | **localhost only** without a token |
 | DELETE | `/api/queue/{item_id}/fixing` | Clear a parked item's being-fixed mark | **changes** | **localhost only** without a token |
 | POST | `/api/queue/{item_id}/fixing` | Mark a parked item as being fixed by the caller, until a time | **changes** | **localhost only** without a token |
+| POST | `/api/queue/{item_id}/recheck` | Check a ticket that hasn't started again. | **changes** | **localhost only** without a token |
 | POST | `/api/queue/{item_id}/retry` | Retry a parked item, with an option its park offers or the recommended one | **changes** | **localhost only** without a token |
 | GET | `/api/repos` | List the registered repos. | reads | anyone who can reach the server |
 | POST | `/api/repos/{id}/sessions` | Open, resume or find the Claude session of a repo's main checkout or one of its worktrees. | **changes** | **localhost only** |

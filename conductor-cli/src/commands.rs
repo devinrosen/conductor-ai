@@ -533,7 +533,8 @@ pub enum QueueCommands {
     /// it is closed as fixed). `queue status` shows the recommended command for each item.
     /// With --after, the item waits for another queued ticket to merge first, and the runner
     /// then does the retry; a ticket run gets the new base in its worktree before it runs. On an
-    /// item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway).
+    /// item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue
+    /// approve` starts it anyway).
     /// An item whose merge stopped at a human_review gate a person rejected with a note is fixed
     /// from that note with --fix-from-note
     Retry {
@@ -565,6 +566,17 @@ pub enum QueueCommands {
         /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
+    },
+    /// Check a ticket that hasn't started again, whatever its ready check said: passed, not ready,
+    /// failed to run or overridden. The check is due at once and the ticket doesn't start before
+    /// it ends; it keeps its place in the queue and its blockers. If the check finds it not ready,
+    /// it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket
+    /// shown as `not-ready` again. Refused for a ticket that started or finished, that was added
+    /// with --no-check or whose check was skipped, and in a repo with `queue_check = false`.
+    /// Changes nothing, and says so, when the check is already due or running
+    Recheck {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
     },
     /// Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as
     /// waiting, the runner doesn't start it and the items behind it keep waiting. A retry,
@@ -1947,6 +1959,14 @@ mod tests {
     }
 
     #[test]
+    fn test_queue_recheck_parses() {
+        match queue_command(&["recheck", "alpha#7"]) {
+            QueueCommands::Recheck { ticket } => assert_eq!(ticket, "alpha#7"),
+            _ => panic!("expected recheck"),
+        }
+    }
+
+    #[test]
     fn test_queue_retry_parses() {
         match queue_command(&["retry", "alpha#7"]) {
             QueueCommands::Retry {
@@ -2768,7 +2788,8 @@ pub enum PipelineCommands {
     /// Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also
     /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
     /// `accepted_at`, `note`, `findings`, `sign_offs` (those of the findings about a removed or
-    /// flipped test), `via` (`review_stop` or `pushback`) and `recorded` (posted on the PR).
+    /// flipped test), `via` (`review_stop`, `pushback` or `merge_gate`) and `recorded` (posted
+    /// on the PR).
     ///
     /// Exit status: 0 for either answer, 1 on an error.
     ReviewAcceptance {
@@ -2793,18 +2814,18 @@ pub enum PipelineCommands {
     /// Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of
     /// JSON.
     ///
-    /// A person accepts such a test at one of iterate-pr's review gates, or with a reply on the
-    /// PR that answers the finding and names the test file. The acceptance holds for the rest of
-    /// the PR while the test stays removed or flipped: git history is checked, so a test that was
-    /// restored, or whose kind or new name changed, is asked about again. The records come from
-    /// the script steps' own rows in conductor's database, never from a comment. The rules are
-    /// conductor-core's `pipeline::accepted_tests` and `workflow::review_acceptance`. Opens the
-    /// database read-only and never migrates it.
+    /// A person accepts such a test at one of iterate-pr's review gates, at prepare-merge's merge
+    /// gate (#4381), or with a reply on the PR that answers the finding and names the test file.
+    /// The acceptance holds for the rest of the PR while the test stays removed or flipped: git
+    /// history is checked, so a test that was restored, or whose kind or new name changed, is asked
+    /// about again. The records come from the script steps' own rows in conductor's database, never
+    /// from a comment. The rules are conductor-core's `pipeline::accepted_tests` and
+    /// `workflow::review_acceptance`. Opens the database read-only and never migrates it.
     ///
-    /// `--gate-run` prints what the approved gate of one iterate-pr run accepts, for
-    /// record-review-acceptance.sh, with the state at the commit it was about. `--for-run` with
-    /// `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and
-    /// adds this round's replies from $PRIOR_CONTEXTS when it is set.
+    /// `--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts,
+    /// for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it
+    /// was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh
+    /// and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS when it is set.
     ///
     /// Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`,
     /// `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed
@@ -2814,7 +2835,7 @@ pub enum PipelineCommands {
     ///
     /// Exit status: 0, or 1 on an error, printed on stderr.
     AcceptedTests {
-        /// The iterate-pr run whose gate was approved
+        /// The iterate-pr or prepare-merge run whose gate was approved
         #[arg(
             long,
             value_name = "RUN_ID",

@@ -66,7 +66,7 @@ A milestone's contents change as tickets are checked and split. Keep the version
 - **A gap that belongs in runkon:** file it in runkon's next milestone and make the conductor ticket blocked by it, rather than adding a conductor-only version that would later be removed. The conductor ticket moves to the milestone paired with that runkon release. Until runkon publishes it, conductor can build on runkon's release branch ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon)).
 - **Work that a later milestone replaces:** move it to that milestone, blocked by what replaces it, and narrow it to what is left afterwards.
 - **A follow-up release:** small improvements and fixes that don't need to ship with the milestone's main change go to `X.Y.Z+1`, its own milestone and release branch.
-- **After moving or relinking a queued ticket:** remove the links that no longer apply, run a full ticket sync, and check the ticket again (`conductor queue retry <repo>#<n>`, action `check_again`). A ticket whose blockers aren't queued is held as not ready. Take a ticket out of the queue (`conductor queue remove`) while it waits on something the queue can't see, such as a crate that isn't published yet, and add it again afterwards.
+- **After moving or relinking a queued ticket:** remove the links that no longer apply, run a full ticket sync, and check the ticket again (`conductor queue recheck <repo>#<n>`, which works on any ticket that hasn't started, also one that passed). A ticket whose blockers aren't queued is held as not ready. Take a ticket out of the queue (`conductor queue remove`) while it waits on something the queue can't see, such as a crate that isn't published yet, and add it again afterwards.
 
 ## Per-issue PRs
 

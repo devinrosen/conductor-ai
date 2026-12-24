@@ -501,6 +501,7 @@ conductor queue remove my-repo#101
 conductor queue clear --yes                                            # remove every item not in flight; without --yes it only lists them
 conductor queue retry my-repo#101 --from-step verify                    # a failed item; without --from-step it starts over
 conductor queue retry my-repo#101 --after my-repo#99                    # retry once #99 merges; it needs no person until then
+conductor queue recheck my-repo#101                                     # run the ready check again on a ticket that hasn't started
 conductor queue fixing my-repo#101 --note "fixing it on the PR"         # being fixed for 4 h (--for <hours>, --clear)
 conductor queue run                                                     # start the runner (one per machine)
 conductor queue stop                                                    # stop starting items; started runs keep going

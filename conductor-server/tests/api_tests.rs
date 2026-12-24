@@ -2152,6 +2152,7 @@ async fn contract_queue_retry_from_another_machine_changes_nothing() {
         (format!("/api/queue/{item}/retry"), 403),
         (format!("/api/queue/{item}/fix-from-note"), 403),
         (format!("/api/queue/{item}/close-as-fixed"), 403),
+        (format!("/api/queue/{item}/recheck"), 403),
         ("/api/workflows/runs/nope/gate/reject".to_string(), 400),
     ] {
         let status = status_for_another_machine(&app, "POST", &path, &json!({})).await;
@@ -2592,6 +2593,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/queue/{item_id}/retry"),
     ("post", "/api/queue/{item_id}/close-as-fixed"),
     ("post", "/api/queue/{item_id}/fix-from-note"),
+    ("post", "/api/queue/{item_id}/recheck"),
     ("post", "/api/queue/{item_id}/after"),
     ("delete", "/api/queue/{item_id}/after"),
     ("post", "/api/queue/{item_id}/fixing"),
@@ -2784,6 +2786,7 @@ async fn documented_errors_match_the_server() {
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
     const CLOSE_ITEM: &str = "/api/queue/{item_id}/close-as-fixed";
     const FIX_ITEM: &str = "/api/queue/{item_id}/fix-from-note";
+    const RECHECK_ITEM: &str = "/api/queue/{item_id}/recheck";
     const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
 
@@ -2840,6 +2843,7 @@ async fn documented_errors_match_the_server() {
         (REJECT, &[run], JSON, "{", 422, JSON),
         (CLOSE_ITEM, &["nope"], JSON, "", 404, JSON),
         (FIX_ITEM, &["nope"], JSON, "", 404, JSON),
+        (RECHECK_ITEM, &["nope"], JSON, "", 404, JSON),
     ];
 
     /// `path` with its parameters replaced by `ids`, in order.
@@ -2889,7 +2893,11 @@ async fn documented_errors_match_the_server() {
             let refused_answer = path == APPROVE || path == REJECT;
             if refused_answer && body.get("code").is_some() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if path == CLOSE_ITEM || path == FIX_ITEM || (path == RESUME && status == 409) {
+            } else if path == CLOSE_ITEM
+                || path == FIX_ITEM
+                || path == RECHECK_ITEM
+                || (path == RESUME && status == 409)
+            {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);
