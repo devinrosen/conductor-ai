@@ -4633,10 +4633,10 @@ fn pipeline_accepted_tests_reads_the_merge_gate() {
     let state = for_pr();
     assert_eq!(state["accepted_tests"].as_array().unwrap().len(), 1);
     assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
-    assert!(state["section"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("(accepted by `devin` at `{}`, merge gate)", &head[..7])));
+    assert!(state["section"].as_str().unwrap().contains(&format!(
+        "(accepted by `devin` at `{}`, merge gate)",
+        &head[..7]
+    )));
 }
 
 #[test]
