@@ -2073,7 +2073,10 @@ mod tests {
                 "errors": [{"message": "timed out"}]
             }),
         ] {
-            assert!(parse_branch_prs(&response, &branches).is_err(), "{response}");
+            assert!(
+                parse_branch_prs(&response, &branches).is_err(),
+                "{response}"
+            );
         }
     }
 

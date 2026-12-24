@@ -1810,7 +1810,10 @@ impl<'a> WorktreeManager<'a> {
     ) -> Result<MergedCleanup> {
         let rows = self.active_rows(repo_slug)?;
         let mut outcome = MergedCleanup::default();
-        for (row, done) in rows.iter().zip(self.clean_rows(&rows, merge_check, pull_fn)?) {
+        for (row, done) in rows
+            .iter()
+            .zip(self.clean_rows(&rows, merge_check, pull_fn)?)
+        {
             match done {
                 MergedWorktreeCleanup::Cleaned => outcome.cleaned += 1,
                 MergedWorktreeCleanup::LiveRun(reason) => {

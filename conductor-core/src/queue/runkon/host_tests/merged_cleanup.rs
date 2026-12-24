@@ -26,10 +26,7 @@ impl Fixture {
         git_fixture(&origin, &["init", "-q", "--bare"]);
         git_fixture(repo, &["init", "-q"]);
         git_fixture(repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        git_fixture(
-            repo,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
+        git_fixture(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
         git_fixture(repo, &["worktree", "add", "-q", "-b", BRANCH, folder_arg]);
         git_fixture(&folder, &["commit", "-q", "--allow-empty", "-m", "work"]);
         git_fixture(&folder, &["push", "-q", "origin", BRANCH]);

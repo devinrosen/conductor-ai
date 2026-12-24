@@ -472,7 +472,10 @@ mod tests {
     #[test]
     fn each_reason_has_its_text_and_an_unreadable_value_is_unknown() {
         let mut l = leftover(LeftoverReason::PrClosed);
-        assert_eq!(super::reason_text(&l), "its PR #7 was closed without a merge");
+        assert_eq!(
+            super::reason_text(&l),
+            "its PR #7 was closed without a merge"
+        );
         l.reason = LeftoverReason::TicketClosed;
         assert!(super::reason_text(&l).starts_with("its ticket 42 is closed"));
         l.reason = LeftoverReason::Idle;

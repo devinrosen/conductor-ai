@@ -596,16 +596,26 @@ mod tests {
         std::fs::create_dir(folder.join("new")).unwrap();
         std::fs::write(folder.join("new/one.txt"), "1").unwrap();
         std::fs::write(folder.join("new/two.txt"), "2").unwrap();
-        git_fixture(&folder, &["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+        git_fixture(
+            &folder,
+            &["commit", "-q", "--allow-empty", "-m", "not pushed"],
+        );
 
         let found = f.only();
 
         assert_eq!(found.reason, LeftoverReason::TicketClosed);
-        assert_eq!((found.repo.as_str(), found.worktree.as_str()), ("app", "feat-a"));
+        assert_eq!(
+            (found.repo.as_str(), found.worktree.as_str()),
+            ("app", "feat-a")
+        );
         assert_eq!(found.ticket.as_deref(), Some("42"));
         assert_eq!(found.pr_number, None);
         assert!(found.size_bytes.unwrap() > 0);
-        assert_eq!(found.uncommitted_files, Some(2), "each file in a new folder");
+        assert_eq!(
+            found.uncommitted_files,
+            Some(2),
+            "each file in a new folder"
+        );
         let commit = UnpushedCommit {
             sha: git_rev(&folder, "HEAD"),
             subject: "not pushed".into(),
