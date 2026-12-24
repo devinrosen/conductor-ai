@@ -1,7 +1,9 @@
 //! What a person does with a run, through runkon-ops (#4149): answer a gate, cancel it, resume it.
 //!
 //! runkon decides about the run's status, its lease and its steps. Conductor's own part is here:
-//! the checks before a resume that runkon doesn't know ([`Resumer`]), and the words of a refusal.
+//! the checks before a resume that runkon doesn't know ([`Resumer`]), the plan to resume a run
+//! after a usage limit, which a cancel drops ([`UsageResume`]), and the words of a refusal. A
+//! person may also answer a gate a resolver decides, such as `pr_checks`.
 //! What an answer does next is in [`super::gate_answer`], and stopping a cancelled run's agents in
 //! [`crate::workflow::cancel_run`].
 
@@ -11,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_ops::{
-    AnswerGate, IdKind, OpError, QueueOps, Refusal, RefusalCode, ResumeRun, RunOps, RunResumed,
+    AnswerGate, IdKind, OpError, PlannedResume, QueueOps, Refusal, RefusalCode,
+    ResolverGateAnswers, ResumeRun, RunOps, RunResumed,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::ops::{changing_stores, CommandHost};
-use super::ops_store::lock;
-use super::retry::resume_step;
+use super::ops::{lock, runner_stores, Changes, CommandHost};
+use super::retry::{after_retried, resume_step};
 use super::runkon::item::phases;
 use super::store::Stores;
 use super::{get_item, QueueItem, QueueState};
@@ -28,8 +30,8 @@ use crate::usage::admission::{admit_run_resume, local_time};
 use crate::usage::limit::waiter_is_alive;
 use crate::usage::parse_time;
 use crate::workflow::{
-    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, UsageAdmission,
-    WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
+    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, GateKind,
+    UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
 };
 
 /// runkon's operations on the runs, on the caller's connection.
@@ -38,19 +40,56 @@ use crate::workflow::{
 struct PersonOps<'c> {
     // Dropped before the stores, whose connection it uses.
     ops: RunOps,
+    /// Conductor's part of the retry a resume of a queued run makes.
+    changes: Changes,
     stores: Stores<'c>,
 }
 
 fn person_ops(conn: &Connection) -> Result<PersonOps<'_>> {
     let stores = Stores::on(conn)?;
     let shared = stores.shared();
-    let changing = changing_stores(&shared, false)?;
-    let runs = RunOps::new(Arc::clone(&changing.runs), Arc::clone(&changing.pools));
-    let queue = QueueOps::new(changing, phases(), CommandHost::unchecked(shared));
+    let queue_stores = runner_stores(&shared)?;
+    // A person may overrule the resolver of a `pr_checks` or `pr_approval` gate.
+    let answers = ResolverGateAnswers::only([GateKind::PrChecks, GateKind::PrApproval]);
+    let runs = RunOps::new(
+        Arc::clone(&queue_stores.runs),
+        Arc::clone(&queue_stores.pools),
+    )
+    .with_person_answers(answers)
+    .with_planned_resume(UsageResume {
+        conn: Arc::clone(&shared),
+    });
+    let changes = Changes::new(Arc::clone(&shared), false);
+    let host = CommandHost::unchecked(shared, changes.clone());
+    let queue = QueueOps::new(queue_stores, phases(), host);
     Ok(PersonOps {
         ops: runs.with_queue(queue),
+        changes,
         stores,
     })
+}
+
+/// Conductor's plan to resume a run that failed on a usage limit once the limit resets: a waiter
+/// process, or the queue runner. A cancel of the run drops it.
+struct UsageResume {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl PlannedResume for UsageResume {
+    fn is_planned(
+        &self,
+        run: &WorkflowRun,
+        _: DateTime<Utc>,
+    ) -> std::result::Result<bool, OpError> {
+        let run = get_workflow_run(&lock(&self.conn), &run.id).map_err(OpError::failed)?;
+        Ok(run.is_some_and(|run| {
+            run.status == WorkflowRunStatus::Failed && run.usage_limit.is_some()
+        }))
+    }
+
+    fn drop_plan(&self, run: &WorkflowRun, _: DateTime<Utc>) -> std::result::Result<(), OpError> {
+        crate::workflow::drop_usage_resume(&lock(&self.conn), &run.id).map_err(OpError::failed)
+    }
 }
 
 /// Record `answer` for the gate `step_id` of run `run_id`. The outer error is a store that can't
@@ -232,7 +271,11 @@ pub fn resume_run(
     if options.restart && options.step.is_some() {
         return Err(refuse(ResumeRefusal::RestartWithStep, RESTART_WITH_STEP));
     }
-    let PersonOps { ops, stores } = person_ops(conn)?;
+    let PersonOps {
+        ops,
+        changes,
+        stores,
+    } = person_ops(conn)?;
     let resumer = Resumer {
         conn: stores.shared(),
         config: config.clone(),
@@ -246,10 +289,15 @@ pub fn resume_run(
     });
     let resumed = ops.resume(run_id, &options.request()?, Utc::now());
     match resumed {
-        Ok(RunResumed::Runner { changed }) => Ok(ResumedRun::Runner {
-            item: get_item(conn, &changed.item.id.to_string())?.label(),
-            runner_live: changed.runner_live,
-        }),
+        Ok(RunResumed::Runner { changed }) => {
+            if let Some(made) = changes.made() {
+                after_retried(conn, &made)?;
+            }
+            Ok(ResumedRun::Runner {
+                item: get_item(conn, &changed.item.id.to_string())?.label(),
+                runner_live: changed.runner_live,
+            })
+        }
         Ok(RunResumed::Host { run }) => {
             let start = lock(&allowed).take();
             start.map(ResumedRun::Caller).ok_or_else(|| {

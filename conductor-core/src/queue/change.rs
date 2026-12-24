@@ -3,11 +3,10 @@
 //! [`QueueOps`](runkon_ops::QueueOps), and says what runkon refused in conductor's words.
 //!
 //! runkon's routes of the API server make the same changes with the same operations
-//! ([`super::ops::SettledQueue`]). What conductor adds to a write is in [`super::ops_store`].
+//! ([`super::ops::SettledQueue`]). What conductor adds to a write is in [`super::ops::Changes`].
 //!
-//! Three changes have no operation of runkon's and write to the store themselves: a sign-off
-//! ([`approve_item`](super::approve_item)), a merge hold ([`super::hold`]) and a recheck
-//! ([`super::recheck`]).
+//! A sign-off ([`approve_item`](super::approve_item)) and a recheck ([`super::recheck`]) have no
+//! operation of runkon's and write to the store themselves.
 
 use std::collections::HashSet;
 
@@ -21,12 +20,12 @@ use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, CommandOps, ResolvedAdd};
 use super::retry::{
-    check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels, IssueCloser,
-    RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
+    after_retried, check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels,
+    IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
-use super::runkon::item::phases;
-use super::runkon::mapping::runkon_option;
-use super::runner::{note_stopped, read_notes, runner_status};
+use super::runkon::item::{phases, MERGE_PHASE};
+use super::runkon::mapping::{is_merge_after, runkon_option};
+use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status};
 use super::store::{not_found, Row, Stores};
 use super::{
     find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
@@ -446,20 +445,28 @@ pub(super) fn retry_loaded(
     let unparked = unparked_labels(conn, item)?;
     let ops = command(conn, Some(item), Some(action))?;
     let retried = match &target {
+        // A target that is done already is accepted: the runner makes the retry at its next poll,
+        // after it merged the new base into the worktree.
         Some(target) => ops.set_after(
             &item.id,
-            &SetAfter::on(&target.id).with_option(option),
+            &SetAfter::on(&target.id)
+                .with_option(option)
+                .accepting_done(),
             Utc::now(),
         ),
         None => ops.retry(&item.id, Some(option), Utc::now()),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
+    if let Some(made) = ops.made() {
+        after_retried(conn, &made)?;
+    }
     Ok(RetryOutcome {
         item: get_item(conn, &item.id)?,
         action,
         unparked,
         resume_from_step: step,
         issue_closed,
+        after_done: target.as_ref().is_some_and(|target| target.state.is_done()),
         after: target.map(|target| target.label()),
     })
 }
@@ -497,6 +504,76 @@ fn not_retried(
         }
         _ => in_words(error),
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Merge holds
+// ---------------------------------------------------------------------------------------
+
+/// Hold the merge of `item` until `target` is done (`queue hold --after`): runkon's `after` on the
+/// merge phase, which accepts a `target` that is done already and releases it at the runner's next
+/// poll. Conductor's own refusals are [`super::hold::hold_item`]'s.
+pub(super) fn hold_merge(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
+    let request = SetAfter::on(&target.id)
+        .at_phase(MERGE_PHASE)
+        .accepting_done();
+    let held = command(conn, Some(item), None)?.set_after(&item.id, &request, Utc::now());
+    held.map_err(|e| match e.refusal() {
+        Some(r) if !has_changed(&e) && r.code == RefusalCode::InvalidAfter => {
+            ConductorError::InvalidInput(format!(
+                "{}'s merge can't wait for {}: {}",
+                item.label(),
+                target.label(),
+                r.message
+            ))
+        }
+        _ => held_error(item, e),
+    })?;
+    Ok(())
+}
+
+/// What a refused change of the merge hold of `item` says: that it changed meanwhile, or the
+/// refusal in words.
+fn held_error(item: &QueueItem, error: OpError) -> ConductorError {
+    if has_changed(&error) {
+        changed_while_held(item)
+    } else {
+        in_words(error)
+    }
+}
+
+fn changed_while_held(item: &QueueItem) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "{} changed while it was being held (its merge may have started); check the queue again",
+        item.label()
+    ))
+}
+
+/// Release the merge hold of `item` (`queue hold --clear`): its merge starts at its turn. A hold
+/// stored by 0.43 or 0.44 that the runner hasn't made runkon's yet, or one beside a `retry
+/// --after`, is only in conductor's payload, which runkon doesn't know: that one is cleared there.
+pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
+    let stores = Stores::on(conn)?;
+    let Some(row) = stores.row(conn, &item.id)? else {
+        return Err(not_found(&item.id));
+    };
+    let held = is_merge_after(row.item.after.as_ref());
+    if !held {
+        stores.update(&item.id, Utc::now(), |stored| {
+            stored.payload.hold = None;
+            stored.payload.hold_ended = None;
+            Ok(())
+        })?;
+        // A payload edit doesn't wake the runner by itself, and the merge may start now (#4130).
+        // The hold is cleared already, so a failed raise is no error: the next poll sees it.
+        if let Err(e) = crate::db::raise_wake(conn) {
+            tracing::warn!("queue: waking the runner for {}: {e}", item.label());
+        }
+        return Ok(());
+    }
+    let released = command(conn, Some(item), None)?.release_after(&item.id, Utc::now());
+    released.map_err(|e| held_error(item, e))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -569,7 +646,8 @@ pub fn pause_queue(
     let paused = on_queue(conn)?.pause(&request, now).map_err(|e| {
         let limit = e
             .refusal()
-            .and_then(|r| r.message.strip_prefix("invalid pause: "));
+            .filter(|r| r.code == RefusalCode::InvalidPause)
+            .map(|r| r.message.trim_start_matches("invalid pause: "));
         match limit {
             Some(why) => ConductorError::InvalidInput(why.to_string()),
             None => in_words(e),
@@ -624,7 +702,12 @@ pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
 /// this). It forces nothing: the check still decides. Returns whether a hold was set.
 pub fn clear_holds(conn: &Connection) -> Result<bool> {
     let held = read_notes(conn)?.hold_until.is_some();
-    on_queue(conn)?.drop_holds(Utc::now()).map_err(in_words)?;
+    let dropped = on_queue(conn)?.drop_holds(Utc::now()).map_err(in_words)?;
+    // With no runner live, runkon writes nothing and tells conductor nothing, but the next runner
+    // reads the note.
+    if !dropped.runner_live {
+        clear_noted_hold(conn)?;
+    }
     Ok(held)
 }
 

@@ -887,7 +887,12 @@
       }
     },
     {
-      "after": null,
+      "after": {
+        "item": "<item alpha#8>",
+        "phase": "merge",
+        "since": "<time>",
+        "then": null
+      },
       "attempts": [],
       "base_conflict": null,
       "claim": null,
@@ -986,9 +991,9 @@
       "send_backs": [],
       "updated_at": "<time>",
       "wait": {
-        "reason": "cutting a release",
-        "since": "<time>",
-        "wait": "paused"
+        "item": "<item alpha#8>",
+        "phase": "merge",
+        "wait": "after"
       }
     },
     {
@@ -1771,7 +1776,11 @@
       "send_backs": [],
       "updated_at": "<time>",
       "wait": {
-        "options": [],
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
         "reason": {
           "kind": "sign_off",
           "message": "not merged: the review was a comment",

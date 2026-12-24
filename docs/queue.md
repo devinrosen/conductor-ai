@@ -860,13 +860,20 @@ offer, a cycle. Conductor adds, in `conductor-core/src/queue/`:
   removed, a resume needs a step its run has, a retry can't wait for an item that needs a person.
 - **How a ticket becomes an item** (`new_item` in `ops.rs`): the umbrella rule, the check that its PR
   didn't merge, the milestone's base, and whether it is checked first.
-- **Its part of a retry** (`ops_store.rs`): the runs the item forgets, the step it resumes from, the
-  phase a merge goes back to and the items it releases, in the same write. A parked item's
-  `park.options` are the retries of its `retry` object.
+- **Its part of a retry** (runkon's `change` hook in `ops.rs`): the runs the item forgets, the step
+  it resumes from and the phase a merge goes back to, in the same write. Right after the write, the
+  caller (the CLI, the MCP tools, a resume and the API) releases the items parked behind it and
+  forgets the verdict a `check_again` runs for. A parked item's `park.options` are the retries of
+  its `retry` object (the `retry_options` hook).
+- **The limits of a pause, and its notes about a stop** (the `may_change_queue` and
+  `queue_changed` hooks): a pause's reason and time, the noted stop that wakes the runner, and the
+  noted usage hold that `drop-holds` forgets.
+- **The limits of a being-fixed mark**, also for `POST /api/queue/{item}/fixing`: a note of at most
+  200 characters, at most 24 hours, and only a failed item.
 - **Its words** (`change.rs`), which the CLI and the MCP tools show for a refusal.
 
-Two changes are conductor's alone: `queue hold --after`, because runkon can only hold the phase that
-starts next and not the merge, and `queue approve`.
+`queue hold --after` is runkon's `after` hold on the merge phase, which accepts an item that is
+done already. `queue approve` is conductor's alone.
 
 The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` tables in
 `conductor.db` ([tables](architecture.md#database)).
@@ -2015,8 +2022,9 @@ runner starts it only once `<other>` merged, so the base has that change.
 item itself, a ticket that can't merge before the item (a cycle: it waits on the item through
 other `--after` waits or `blocks` edges, which the message lists), a ticket that needs a person
 now (retry it, approve it or mark it as being fixed first) and together with `--close-as-fixed`.
-A ticket that already merged is refused too (#4148): retry the item without `--after`. The runner
-doesn't merge the new base into its worktree before such a retry. A waiting item can't be retried
+A ticket that already merged is accepted: the retry is made at the runner's next poll, and the
+runner merges the new base into the item's worktree first, as it does when the other ticket merges
+later. A waiting item can't be retried
 again; remove it from the queue to drop the retry.
 
 **`conductor queue fixing <ticket> --note <text> [--for <hours>]`** (MCP: `conductor_queue_fixing`)
@@ -2053,8 +2061,9 @@ item is refused.
 - `queue status` shows it with WAITS ON `merge held until <other> merges`, and the JSON has
   `waiting_after` with `hold: true` and `action: merge_again`. It needs no person while it holds,
   and `queue wait` doesn't return for it.
-- When `<other>` is done, the runner clears the hold at its next poll and the item merges at its
-  turn. `verify-and-merge` brings the new base in itself.
+- When `<other>` is done, the hold no longer keeps the merge back and the item merges at its turn.
+  The runner clears it when the item is next in line for a phase, so it may still show while a
+  ticket run goes on. `verify-and-merge` brings the new base in itself.
 - When `<other>` fails, needs a person (a sign-off, already fixed or not ready) or leaves the
   queue, the hold ends with a reason such as `<other>, which its merge waited on, failed: <its
   reason>`. An `approved` item is then parked as a failed merge at once, with a
@@ -2069,12 +2078,14 @@ item is refused.
 It is refused, like `retry --after`, for a ticket that isn't queued, the item itself, a ticket that
 can't merge before the item (a cycle through `blocks` edges, `retry --after` waits and other
 holds) and a ticket that needs a person now. A ticket that already merged is accepted, and the
-hold is released at the next poll.
+hold doesn't keep the merge back.
 
 How it differs from `queue retry --after`: that one is for a *failed* item, which becomes
 `pending` and has a retry applied once the other ticket merges. A hold changes no state and applies
-nothing; it only keeps the merge from starting. The two are stored apart, so an item may have
-both.
+nothing; it only keeps the merge from starting. runkon holds an item after one other item at a time,
+so an item that waits to be retried after another can't be held until that retry is made. A hold
+stored by 0.43 or 0.44 keeps holding after the upgrade: it is read as a hold, and the runner makes
+it runkon's merge-phase hold at its next poll.
 
 ### Already fixed
 
