@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.4.0
+// Generated from template: prepare-merge v1.5.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -23,8 +23,9 @@ workflow prepare-merge {
     // "true" accepts a review posted as a COMMENT (a withheld approval) without asking at the
     // gate: the milestone queue passes it after `conductor queue approve` (#3496).
     sign_off default = "false"
-    // "true" asks about a withheld approval at the human_review gate instead of refusing. The
-    // milestone queue passes it to every merge when this input exists (#3846).
+    // "true" asks about a withheld approval at the human_review gate instead of refusing, and
+    // about a review blocked only by removed or flipped tests (#4301). The milestone queue passes
+    // it to every merge when this input exists (#3846).
     ask_sign_off default = "false"
     // "false" restores the stop after a failed verification, with no fix attempt (#3876).
     auto_fix default = "true"
@@ -71,6 +72,8 @@ workflow prepare-merge {
   // carries each one over as blocking unless it is fixed or answered (#3587), so one still open
   // keeps the recheck from passing even when the new commits have no findings of their own.
   // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
+  // And it runs for changes after findings a person accepted (#4301). With ask_sign_off, a new
+  // review blocked only by sign-off findings passes the recheck, and the gate asks about them.
   // The recheck has DEFER_BASE on, so a base that moved meanwhile is left to merge-prepared (#4331).
   if check-pr-ready.needs_rereview {
     call workflow review-pr {
@@ -99,7 +102,9 @@ workflow prepare-merge {
   // finding gets one iterate-pr round, below (#4211). The recheck needs an All Clear review on the new
   // head: SIGNED_OFF is "false" and there is no WORKFLOW_RUN_ID, so neither a sign-off nor
   // accepted findings cover the agent's resolution. AUTO_REREVIEW is off and DEFER_BASE on: one
-  // round, and a base that moves again is left to merge-prepared.
+  // round, and a base that moves again is left to merge-prepared. With ask_sign_off, a review
+  // blocked only by removed or flipped tests starts no fix round and passes the recheck: the gate
+  // asks about them (#4301). SHOWN_RUN_ID only finds earlier acceptances for its prompt.
   if check-pr-ready.base_conflicts {
     call workflow resolve-base-conflict {
       inputs {
@@ -109,6 +114,7 @@ workflow prepare-merge {
         conflict_files = "{{conflict_files}}"
         rereview_scope = "{{rereview_scope}}"
         rereview_since = "{{rereview_since}}"
+        ask_sign_off   = "{{ask_sign_off}}"
       }
     }
 
@@ -136,7 +142,7 @@ workflow prepare-merge {
 
     script recheck-after-start-conflicts {
       run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "false" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" POST_CONFLICT = "true" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "false" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" POST_CONFLICT = "true" SHOWN_RUN_ID = "{{workflow_run_id}}" }
     }
   }
 
@@ -333,9 +339,11 @@ workflow prepare-merge {
   }
 
   // One gate before the merge (#3778), when a criterion needs a person, when the review was
-  // withheld because the PR changes the review pipeline (#3846), or with confirm. The script
-  // combines them, because conditions have no `or`, and writes the prompt: the changed pipeline
-  // files, and each criterion with what to check.
+  // withheld because the PR changes the review pipeline (#3846), when the review is blocked only
+  // by removed or flipped tests (#4301), or with confirm. The script combines them, because
+  // conditions have no `or`, and writes the prompt: the changed pipeline files, the tests, and
+  // each criterion with what to check. It reads the tests from the last check-pr-ready result in
+  // PRIOR_CONTEXTS.
   script merge-gate {
     run = ".conductor/scripts/merge-gate"
     env = { PRIOR_CONTEXTS = "{{prior_contexts}}" CONFIRM = "{{confirm}}" PR_NUMBER = "{{pr_number}}" PR_URL = "{{pr_url}}" HEAD_SHA = "{{head_sha}}" REVIEW_WITHHELD = "{{review_withheld}}" WITHHELD_FILES = "{{withheld_files}}" }
@@ -355,7 +363,7 @@ workflow prepare-merge {
       script record-rejection {
         run = ".conductor/scripts/record-gate-answer"
         as  = "reviewer"
-        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
       }
     }
 
@@ -363,7 +371,7 @@ workflow prepare-merge {
       script record-approval {
         run = ".conductor/scripts/record-gate-answer"
         as  = "reviewer"
-        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_FINDINGS = "{{asked_findings}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
       }
     }
   }
@@ -374,6 +382,6 @@ workflow prepare-merge {
   script record-prepared {
     run = ".conductor/scripts/record-prepared"
     as  = "reviewer"
-    env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" LINKED_ISSUES = "{{linked_issues}}" REQUIRED_CHECKS = "{{required_checks}}" REVIEW_WITHHELD = "{{review_withheld}}" SIGNED_OFF_SHA = "{{signed_off_sha}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_PERSON = "{{asked_person}}" PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+    env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" LINKED_ISSUES = "{{linked_issues}}" REQUIRED_CHECKS = "{{required_checks}}" REVIEW_WITHHELD = "{{review_withheld}}" SIGNED_OFF_SHA = "{{signed_off_sha}}" ACCEPTED_FINDINGS_SHA = "{{accepted_findings_sha}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_PERSON = "{{asked_person}}" PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
   }
 }
