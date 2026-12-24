@@ -5,6 +5,9 @@
 //! `review-stop` stopped the loop, and `human_review`, where a re-review after a triage
 //! pushback still blocked and `pushback-disputed` recorded it (#3865).
 //!
+//! A third one counts only in [`acceptance_for_pr`]: `prepare-merge`'s merge gate, also named
+//! `human_review`, when `merge-gate` asked about removed or flipped tests (#4301).
+//!
 //! The proof is the gate's own step row, which only conductor writes. Reviews, PR comments and
 //! agent output are text anyone or any agent can write, so nothing here reads them. The queue
 //! runner and `check-pr-ready.sh` (through `conductor pipeline review-acceptance`) both ask
@@ -12,7 +15,7 @@
 //!
 //! An approval counts when all of this holds:
 //!
-//! - the row is one of those gates of an `iterate-pr` run that isn't a dry run,
+//! - the row is one of those gates of a run of its own workflow that isn't a dry run,
 //!   `completed` with `gate_approved_at` set, and a person answered it (not a gate resolver). A
 //!   rejection with `on_reject = continue` is `completed` too, but has no `gate_approved_at`;
 //! - the nearest row of the gate's own recording step before it, by position, is the script
@@ -20,7 +23,7 @@
 //!   `iteration` values don't match each other, so they can't be used to pair them;
 //! - the review was complete.
 //!
-//! The newest gate of either kind decides: a later rejected or unanswered gate cancels an
+//! The newest gate of any of these kinds decides: a later rejected or unanswered gate cancels an
 //! earlier approval. What it covers is the commit and the findings that step recorded, nothing newer.
 
 use rusqlite::{named_params, Connection, OptionalExtension};
@@ -32,12 +35,16 @@ use crate::usage::parse_time;
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
 
 const ITERATE_WORKFLOW: &str = "iterate-pr";
+const PREPARE_WORKFLOW: &str = "prepare-merge";
 const REVIEW_WORKFLOW: &str = "review-pr";
 
 /// A gate whose approval accepts findings, and the script step that recorded what it showed.
 /// One iteration can have both gates, at the same commit, so a gate is only ever read with its
 /// own step.
 struct StopKind {
+    /// The workflow whose runs have the gate. Two workflows have a `human_review`, so a gate is
+    /// told apart by workflow and name.
+    workflow: &'static str,
     /// The gate's step name, which is also its type.
     gate: &'static str,
     step: &'static str,
@@ -47,18 +54,29 @@ struct StopKind {
     record_step: &'static str,
 }
 
-static STOP_KINDS: [StopKind; 2] = [
+static STOP_KINDS: [StopKind; 3] = [
     StopKind {
+        workflow: ITERATE_WORKFLOW,
         gate: "human_approval",
         step: "review-stop",
         marker: "stop_for_review",
         record_step: "record-review-acceptance",
     },
     StopKind {
+        workflow: ITERATE_WORKFLOW,
         gate: "human_review",
         step: "pushback-disputed",
         marker: "needs_human",
         record_step: "record-pushback-acceptance",
+    },
+    // A merge gate that asked about no findings records an empty `review_stop_pr`, so
+    // `acceptance_for_pr` passes over it.
+    StopKind {
+        workflow: PREPARE_WORKFLOW,
+        gate: "human_review",
+        step: "merge-gate",
+        marker: "ask_person",
+        record_step: "record-approval",
     },
 ];
 
@@ -80,7 +98,7 @@ pub struct AcceptedFinding {
 /// A person's acceptance of one review's blocking findings at one commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewAcceptance {
-    /// The `iterate-pr` run that asked.
+    /// The run that asked: `iterate-pr`'s, or `prepare-merge`'s for its merge gate.
     pub run_id: String,
     pub gate_step_id: String,
     pub pr_number: u64,
@@ -127,7 +145,7 @@ impl AcceptanceLookup {
 
 const NO_GATE: &str = "no review stop was approved";
 
-/// A gate row of an `iterate-pr` run.
+/// A gate row of a run of its kind's workflow.
 struct GateRow {
     kind: &'static StopKind,
     id: String,
@@ -148,8 +166,8 @@ struct StopRow {
     output: Option<String>,
 }
 
-/// The fields `review-stop.sh` and `pushback-disputed.sh` record (`review_record` in
-/// `lib-findings.sh`).
+/// The fields `review-stop.sh`, `pushback-disputed.sh` and `merge-gate.sh` record
+/// (`review_record` in `lib-findings.sh`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct StopOutput {
@@ -165,8 +183,9 @@ pub fn acceptance_in_run(conn: &Connection, run_id: &str) -> Result<AcceptanceLo
     let gates = gates(
         conn,
         "",
+        &[ITERATE_WORKFLOW],
         "r.id = :id",
-        named_params! { ":id": run_id, ":wf": ITERATE_WORKFLOW },
+        named_params! { ":id": run_id },
     )?;
     match gates.first() {
         Some(gate) => judge(conn, gate),
@@ -174,7 +193,8 @@ pub fn acceptance_in_run(conn: &Connection, run_id: &str) -> Result<AcceptanceLo
     }
 }
 
-/// The newest review stop in `repo_id` that was about this PR at this commit.
+/// The newest review stop in `repo_id`, or merge gate that asked about findings, that was about
+/// this PR at this commit.
 pub fn acceptance_for_pr(
     conn: &Connection,
     repo_id: &str,
@@ -184,8 +204,9 @@ pub fn acceptance_for_pr(
     let gates = gates(
         conn,
         "",
+        &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
         "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) = :id",
-        named_params! { ":id": repo_id, ":wf": ITERATE_WORKFLOW },
+        named_params! { ":id": repo_id },
     )?;
     for gate in &gates {
         let Some(stop) = stop_before(conn, gate)? else {
@@ -209,8 +230,9 @@ pub fn acceptance_in_tree(conn: &Connection, root_run_id: &str) -> Result<Accept
     let gates = gates(
         conn,
         RUN_TREE_CTE,
+        &[ITERATE_WORKFLOW],
         "r.id IN (SELECT id FROM tree)",
-        named_params! { ":root": root_run_id, ":wf": ITERATE_WORKFLOW },
+        named_params! { ":root": root_run_id },
     )?;
     let Some(gate) = gates.first() else {
         return Ok(AcceptanceLookup::no(NO_GATE));
@@ -226,31 +248,42 @@ pub fn acceptance_in_tree(conn: &Connection, root_run_id: &str) -> Result<Accept
     Ok(verdict)
 }
 
-/// The review-stop gates that `filter` selects, newest first. `cte` goes before the query.
+/// `names` as a list of SQL string literals. Only for this module's own constants.
+fn quoted<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The gates of [`STOP_KINDS`] in runs of `workflows` that `filter` selects, newest first. `cte`
+/// goes before the query.
 fn gates(
     conn: &Connection,
     cte: &str,
+    workflows: &[&str],
     filter: &str,
     params: &[(&str, &dyn rusqlite::ToSql)],
 ) -> Result<Vec<GateRow>> {
-    let names = STOP_KINDS
-        .iter()
-        .map(|k| format!("'{}'", k.gate))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = quoted(STOP_KINDS.iter().map(|k| k.gate));
+    let workflows = quoted(workflows.iter().copied());
     let mut stmt = conn.prepare(&format!(
         "{cte}
          SELECT s.id, s.workflow_run_id, s.position, s.status, s.started_at, s.gate_approved_by, \
-                s.gate_approved_at, s.gate_feedback, s.step_name \
+                s.gate_approved_at, s.gate_feedback, s.step_name, r.workflow_name \
          FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id \
-         WHERE r.workflow_name = :wf AND r.dry_run = 0 \
+         WHERE r.workflow_name IN ({workflows}) AND r.dry_run = 0 \
            AND s.step_name IN ({names}) AND s.gate_type = s.step_name AND s.role = 'gate' \
            AND {filter} \
          ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC"
     ))?;
     let rows = stmt.query_map(params, |r| {
         let name: String = r.get(8)?;
-        let Some(kind) = STOP_KINDS.iter().find(|k| k.gate == name) else {
+        let workflow: String = r.get(9)?;
+        let Some(kind) = STOP_KINDS
+            .iter()
+            .find(|k| k.workflow == workflow && k.gate == name)
+        else {
             return Ok(None);
         };
         Ok(Some(GateRow {
@@ -432,10 +465,11 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
 mod tests {
     use super::*;
     use crate::test_helpers::{
-        insert_test_acceptance_record, insert_test_approval_gate, insert_test_pushback_gate,
-        insert_test_pushback_record, insert_test_pushback_stop, insert_test_repo,
-        insert_test_review_stop, insert_test_step_output, insert_test_wf_run, insert_test_worktree,
-        setup_db, test_review_stop_output,
+        insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_gate_stop,
+        insert_test_merge_record, insert_test_pushback_gate, insert_test_pushback_record,
+        insert_test_pushback_stop, insert_test_repo, insert_test_review_stop,
+        insert_test_step_output, insert_test_wf_run, insert_test_worktree, setup_db,
+        test_review_stop_output,
     };
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -447,7 +481,11 @@ mod tests {
 
     /// An `iterate-pr` run `id` of repo `r1`.
     fn iterate_run(conn: &Connection, id: &str) {
-        insert_test_wf_run(conn, id, "iterate-pr", "completed", None);
+        repo_run(conn, id, "iterate-pr");
+    }
+
+    fn repo_run(conn: &Connection, id: &str, workflow: &str) {
+        insert_test_wf_run(conn, id, workflow, "completed", None);
         conn.execute(
             "UPDATE workflow_runs SET repo_id = 'r1' WHERE id = ?1",
             [id],
@@ -554,6 +592,31 @@ mod tests {
         pushback_record(&conn, "i1", 6);
         conn
     }
+
+    /// The `merge-gate` step of run `run`, with `output`.
+    fn merge_stop(conn: &Connection, run: &str, position: i64, output: &str) {
+        let (id, started) = at(run, position);
+        insert_test_merge_gate_stop(conn, &id, run, position, &started, output);
+    }
+
+    fn merge_record(conn: &Connection, run: &str, position: i64) {
+        let (id, started) = at(run, position);
+        insert_test_merge_record(conn, &id, run, position, &started);
+    }
+
+    /// The `prepare-merge` run `p1`, whose merge gate asked about the finding of PR #7 at
+    /// [`HEAD`] and was approved and recorded.
+    fn merge_accepted() -> Connection {
+        let conn = setup_db();
+        repo_run(&conn, "p1", "prepare-merge");
+        merge_stop(&conn, "p1", 14, &stop_json(HEAD, "false"));
+        pushback_gate(&conn, "p1", 15, "completed", Some("devin"), true);
+        merge_record(&conn, "p1", 16);
+        conn
+    }
+
+    /// What merge-gate records when it asked about no findings.
+    const NO_FINDINGS: &str = r#"{"markers":["ask_person"],"review_stop_pr":"","review_stop_head":"","review_stop_review_id":"","review_stop_incomplete":"","review_stop_findings":[]}"#;
 
     fn for_pr(conn: &Connection) -> AcceptanceLookup {
         acceptance_for_pr(conn, "r1", 7, HEAD).unwrap()
@@ -1057,6 +1120,87 @@ mod tests {
             );
             is_refused(acceptance_in_tree(&conn, "i1").unwrap(), false);
         }
+    }
+
+    #[test]
+    fn an_approved_merge_gate_accepts_what_it_showed() {
+        let conn = merge_accepted();
+        let a = is_accepted(for_pr(&conn));
+        assert_eq!((a.run_id.as_str(), a.gate_step_id.as_str()), ("p1", "p1-15"));
+        assert_eq!((a.pr_number, a.head_sha.as_str()), (7, HEAD));
+        assert_eq!((a.findings.len(), a.accepted_by.as_str()), (1, "devin"));
+        assert!(a.recorded);
+        is_refused(
+            acceptance_for_pr(&conn, "r1", 7, OTHER_HEAD).unwrap(),
+            false,
+        );
+        // iterate-pr's record step and the queue read review stops only.
+        is_refused(acceptance_in_run(&conn, "p1").unwrap(), false);
+        is_refused(acceptance_in_tree(&conn, "p1").unwrap(), false);
+    }
+
+    #[test]
+    fn a_merge_gate_is_recorded_only_by_its_own_record_step() {
+        let conn = merge_accepted();
+        conn.execute("DELETE FROM workflow_run_steps WHERE id = 'p1-16'", [])
+            .unwrap();
+        assert!(!is_accepted(for_pr(&conn)).recorded);
+        pushback_record(&conn, "p1", 16);
+        assert!(!is_accepted(for_pr(&conn)).recorded);
+    }
+
+    #[test]
+    fn a_rejected_or_forged_merge_gate_is_not_an_acceptance() {
+        let conn = setup_db();
+        repo_run(&conn, "p1", "prepare-merge");
+        merge_stop(&conn, "p1", 14, &stop_json(HEAD, "false"));
+        // on_reject = continue completes the row.
+        pushback_gate(&conn, "p1", 15, "completed", Some("devin"), false);
+        assert!(is_refused(for_pr(&conn), false).contains("was not approved"));
+
+        let conn = merge_accepted();
+        conn.execute(
+            "UPDATE workflow_run_steps SET role = 'actor' WHERE id = 'p1-14'",
+            [],
+        )
+        .unwrap();
+        is_refused(for_pr(&conn), false);
+    }
+
+    #[test]
+    fn a_merge_gate_about_no_findings_cancels_nothing() {
+        let conn = accepted();
+        repo_run(&conn, "p1", "prepare-merge");
+        merge_stop(&conn, "p1", 14, NO_FINDINGS);
+        pushback_gate(&conn, "p1", 15, "completed", Some("devin"), false);
+        assert_eq!(is_accepted(for_pr(&conn)).run_id, "i1");
+    }
+
+    #[test]
+    fn the_newest_of_a_review_stop_and_a_merge_gate_decides() {
+        let conn = accepted();
+        repo_run(&conn, "p1", "prepare-merge");
+        merge_stop(&conn, "p1", 14, &stop_json(HEAD, "false"));
+        pushback_gate(&conn, "p1", 15, "completed", Some("devin"), false);
+        is_refused(for_pr(&conn), false);
+        // The review stop's own answer is unchanged.
+        is_accepted(acceptance_in_run(&conn, "i1").unwrap());
+    }
+
+    #[test]
+    fn a_human_review_gate_is_read_only_with_its_own_workflows_step() {
+        // merge-gate's record in an iterate-pr run, and pushback-disputed's in a prepare-merge run.
+        let conn = setup_db();
+        iterate_run(&conn, "i1");
+        merge_stop(&conn, "i1", 4, &stop_json(HEAD, "false"));
+        pushback_gate(&conn, "i1", 5, "completed", Some("devin"), true);
+        is_refused(for_pr(&conn), false);
+
+        let conn = setup_db();
+        repo_run(&conn, "p1", "prepare-merge");
+        pushback(&conn, "p1", 4, HEAD, "false");
+        pushback_gate(&conn, "p1", 5, "completed", Some("devin"), true);
+        is_refused(for_pr(&conn), false);
     }
 
     #[test]

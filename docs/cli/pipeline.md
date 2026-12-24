@@ -22,7 +22,7 @@ Commands:
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
   removed-tests      List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step
-  review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON
+  review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), or at prepare-merge's merge gate (#4301), as one line of JSON
   schema-versions    Print the database schema versions this conductor supports, one per line (#4110), for lib-branch-home.sh
   help               Print this message or the help of the given subcommand(s)
 
@@ -547,9 +547,9 @@ Options:
 ## conductor pipeline review-acceptance
 
 ```text
-Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON.
+Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), or at prepare-merge's merge gate (#4301), as one line of JSON.
 
-The answer comes from the gate's own row in conductor's database, never from a review, a comment or an agent's output. "Review stop" below and in `reason` means either gate. `--gate-run` reads the newest review stop of one iterate-pr run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh. The rules are conductor-core's `workflow::review_acceptance`. Opens the database read-only and never migrates it.
+The answer comes from the gate's own row in conductor's database, never from a review, a comment or an agent's output. "Review stop" below and in `reason` means any of these gates. `--gate-run` reads the newest review stop of one iterate-pr run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh; only it reads the merge gate, and only one that asked about removed or flipped tests. The rules are conductor-core's `workflow::review_acceptance`. Opens the database read-only and never migrates it.
 
 Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`, `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
 

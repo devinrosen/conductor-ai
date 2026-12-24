@@ -969,14 +969,23 @@ changes). A
 person clears it by citing the decision in the PR description and re-running review-pr (the
 reviewer judges the whole list again every round, and a previous-round sign-off finding it
 doesn't raise again is set aside, but only in a round where the step made a complete list), by
-replying on the PR naming the test file, or at iterate-pr's
-review gate. `review-stop.sh` stops iterate-pr there with reason `sign_off` (joined with `+` to
+replying on the PR naming the test file, at iterate-pr's
+review gate, or in a queued merge at the merge's own gate (#4301). `review-stop.sh` stops iterate-pr there with reason `sign_off` (joined with `+` to
 `repeat` or `cap`) once every blocking finding is a sign-off one: approving accepts the removal,
 and rejecting with feedback such as "restore `X`" sends the developer back. The triage,
 address-reviews, implement, implement-ticket and plan briefs forbid the agents to add or invent a
 citation; they may only restore a test that was deleted or flipped by mistake.
 
-For a PR in the milestone queue, a reply naming each test file followed by a retry of the merge
+**In the milestone queue** the merge asks. When the review of the head is blocked only by sign-off
+findings that each name a file, `check-pr-ready` lets it pass and `prepare-merge`'s `human_review`
+gate lists them, with any earlier acceptance of the same test (#4301,
+[verify-and-merge](../docs/workflow/verify-and-merge.md#removed-or-flipped-tests-at-the-gate)).
+Approving accepts them for that head and posts them on the PR; rejecting with a note such as
+"restore `X`" fails the item, and `conductor queue retry <ticket> --fix-from-note` makes the change.
+It needs `prepare-merge` 1.5.0 with `ask_sign_off`, which the queue passes. A merge run by hand
+without it refuses.
+
+A reply on the PR works too: one naming each test file followed by a retry of the merge
 (`conductor queue retry <ticket>`, action `merge_again`) makes verify-and-merge's `check-pr-ready`
 start a full review-pr, and the merge goes on once that review is All Clear (#4141,
 [verify-and-merge](../docs/workflow/verify-and-merge.md#a-sign-off-finding-a-person-answered)). A
