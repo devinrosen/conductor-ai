@@ -58,7 +58,7 @@ fn config() -> &'static Option<TraceConfig> {
 
 /// Open the log for append with owner-only permissions, refusing symlinks.
 fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
-    match super::open_owner_only(path, false) {
+    match super::open_owner_only(path) {
         Ok(f) => Some(f),
         Err(e) => {
             // Runs once per process (OnceLock initializer), so this warns once.

@@ -73,6 +73,7 @@ The runkon crates, all versioned together:
 | `runkon-http` | Those operations as axum routes. `conductor-server/src/pools.rs` mounts them under `/api/pools`, and `conductor-server/src/queue_routes.rs` the queue's under `/api/queue` |
 | `runkon-stats` | Figures from the run history: the running, waiting and working time of a set of runs that overlap, and interval arithmetic. `conductor-core/src/queue/report.rs` builds the [milestone report](queue.md#how-long-a-milestone-took) on it, through `workflow/stats_history.rs`. Conductor also uses its arithmetic for usual times and ranks ([below](#usual-times-ranks-and-slow-steps)) |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
+| `runkon-sql-check` | The [query plan check](development.md#query-plan-check) of the SQL the tests run. Only builds with conductor-core's `test-helpers` feature have it, so the installed binaries don't. `conductor-core/src/db/query_plan/mod.rs` has conductor's configuration |
 
 ### What goes through runkon-ops
 
