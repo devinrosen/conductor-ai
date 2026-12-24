@@ -5006,7 +5006,1241 @@ assert_refused
 
 case_begin "push-base-merge: conflict markers and uncommitted changes are refused"
 conflict_case
-merge_base "# prepare-merge is 1.9.0 since #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in shared.txt"
+git reset -q --hard "$head"
+merge_base "both"
+echo x > left.txt
+run_push_merge
+assert_refused
+assert_stderr_contains "uncommitted changes"
+assert_stderr_contains '`left.txt` (untracked)'
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a PR head that changed while the conflicts were resolved is refused"
+conflict_case
+git reset -q --hard HEAD~1
+push_head
+rewound=$(git rev-parse HEAD)
+git reset -q --hard "$head"
+merge_base "both"
+run_push_merge
+assert_refused
+assert_stderr_contains "changed while the merge"
+assert_eq "$rewound" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a failing diff-tree pushes nothing"
+conflict_case
+merge_base "both"
+real_git=$(command -v git)
+printf '#!/bin/sh\n[ "$1" != diff-tree ] || exit 128\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge
+assert_exit 1
+assert_stderr_contains "could not list the files"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+rm "$stub/bin/git"
+
+case_begin "push-base-merge at the start: a refusal names the files, pushes nothing and restores the head (#3869)"
+conflict_case
+git fetch -q origin
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the conflicts with $BASE were not resolved (conflicts in: shared.txt)"
+assert_nothing_merged
+git merge -q "origin/$BASE" >/dev/null 2>&1
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the merge of $BASE was left unfinished (conflicts in: shared.txt)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "conflict markers are left in shared.txt (conflicts in: shared.txt)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+merge_base "both"
+commit_file "$repo" extra.txt extra "extra"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "is not one merge"
+assert_nothing_merged
+
+case_begin "push-base-merge: without RESTORE_ON_REFUSE the attempt stays; a bad value is an error (#3869)"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+attempt=$(git rev-parse HEAD)
+run_push_merge CONFLICT_FILES="{{conflict_files}}"
+assert_refused
+last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
+case "$last" in *"conflicts in:"*) fail "an unresolved placeholder was named: $STDERR" ;; esac
+assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+run_push_merge RESTORE_ON_REFUSE=maybe
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "RESTORE_ON_REFUSE must be true or false"
+assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
+
+case_begin "push-base-merge at the start: a failed restore is named in the refusal (#3869)"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+real_git=$(command -v git)
+printf '#!/bin/sh\n[ "$1" != reset ] || { echo "reset boom" >&2; exit 128; }\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the checkout could not be restored to ${head:0:7} (reset failed: reset boom)"
+rm "$stub/bin/git"
+
+case_begin "push-base-merge at the start: a resolved merge is pushed (#3869)"
+conflict_case
+merge_base "both"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_exit 0
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+assert_pushed
+
+# --- acceptance-fix.sh: the one fix after a failed verification (#3876) ---
+
+run_fix() { # STAGE [ENV=VAL...]
+  local stage="$1"
+  shift
+  run_script acceptance-fix.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS= \
+    STAGE="$stage" HEAD_SHA="$head" PR_NUMBER=7 "$@"
+}
+FIXED_OUT='{"fixed":true,"fixes":[{"criterion":"it works","change":"a.txt: keep the button | off the title"}],"test_changes":[{"file":"ui.test","why":"it assumed the old card height"}],"summary":"Moved the button."}'
+# fix_commit [PATH] — what the agent does: one commit on top of the verified head.
+fix_commit() { commit_file "$repo" "${1:-a.txt}" fixed "fix: the button"; }
+# assert_fix_refused — stopped, nothing pushed, the checkout back on $head and clean.
+assert_fix_refused() {
+  assert_refused
+  assert_nothing_merged
+  assert_eq "" "$(git status --porcelain)" "clean tree"
+  assert_stderr_contains "nothing was pushed, PR #7 left open"
+}
+
+case_begin "acceptance-fix check: a declined fix stops, resets and pushes nothing, for each reason (#3876)"
+for reason in needs_person decision not_in_pr unclear; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  run_fix check PRIOR_OUTPUT="{\"fixed\":false,\"reason\":\"$reason\",\"fixes\":[],\"test_changes\":[],\"summary\":\"the test fails at random\"}"
+  assert_fix_refused
+  assert_stderr_contains "verification failed; the fixing agent made no fix ($reason): the test fails at random"
+done
+
+case_begin "acceptance-fix check: an unreadable report stops and resets (#3876)"
+sync_case
+fix_commit
+run_fix check PRIOR_OUTPUT='{{prior_output}}'
+assert_fix_refused
+assert_stderr_contains "could not be read"
+
+case_begin "acceptance-fix check: a fix with no commit stops (#3876)"
+sync_case
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "reported a fix but made no commit"
+
+case_begin "acceptance-fix check: uncommitted changes stop, and the checkout is cleaned (#3876)"
+sync_case
+fix_commit
+echo x > left.txt
+echo y >> shared.txt
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix left uncommitted changes"
+# Named, so the list was taken before refuse cleaned the checkout (#4142).
+assert_stderr_contains '`left.txt` (untracked)'
+assert_stderr_contains '`shared.txt`'
+[ ! -e left.txt ] || fail "an untracked file is left"
+
+case_begin "acceptance-fix check: a merge commit stops (#3876)"
+sync_case
+git checkout -q -b side main && commit_file "$repo" side.txt side "side work" && git checkout -q feature
+fix_commit
+git merge -q --no-edit side >/dev/null
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix includes a merge commit"
+
+case_begin "acceptance-fix check: a review-pipeline file stops; a person must fix it (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" .conductor/scripts/submit-review.sh "echo x" "fix: the review"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix changes pipeline or CI files (.conductor/scripts/submit-review.sh); a person must fix it"
+
+case_begin "acceptance-fix check: a file that verifies or merges the PR stops, also one changed back (#3876)"
+for f in .conductor/verify-recipe.md .conductor/agents/verify-acceptance.md .conductor/schemas/verify-acceptance.yaml \
+  .conductor/scripts/post-verification.sh .conductor/scripts/lib-criteria.sh .conductor/scripts/merge-gate.sh \
+  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf .conductor/workflows/prepare-merge.wf \
+  .conductor/workflows/merge-prepared.wf .conductor/scripts/record-prepared.sh .conductor/verify.toml \
+  .conductor/scripts/lib-path.sh .conductor/scripts/lib-pr-checks.sh .conductor/scripts/lib-ci-rerun.sh .github/workflows/ci.yml; do
+  sync_case
+  commit_file "$repo" "$f" weaker "fix: $f"
+  run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+  assert_fix_refused
+  assert_stderr_contains "the fix changes pipeline or CI files ($f)"
+done
+sync_case
+commit_file "$repo" .conductor/verify-recipe.md weaker "fix: weaken"
+commit_file "$repo" .conductor/verify-recipe.md recipe "fix: restore"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "(.conductor/verify-recipe.md)"
+
+case_begin "acceptance-fix check: an uncommitted or untracked pipeline file stops and is removed (#3876)"
+sync_case
+fix_commit
+mkdir -p .conductor/scripts
+echo 'exit 0' > .conductor/scripts/lib-gh-retry.sh
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "pipeline or CI files (.conductor/scripts/lib-gh-retry.sh)"
+
+case_begin "acceptance-fix check: a rewritten head stops, and says the checkout was not restored (#3876)"
+sync_case
+echo amended >> shared.txt
+git commit -qam "fix: amended" --amend
+amended=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_refused
+assert_stderr_contains "nothing was pushed, PR #7 left open"
+assert_eq "$amended" "$(git rev-parse HEAD)" "the checkout is left as it is"
+assert_stderr_contains "does not descend from ${head:0:7}"
+assert_stderr_contains "the checkout could not be restored to ${head:0:7}"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "acceptance-fix check: an unfinished merge stops and is aborted (#3876)"
+sync_case
+git checkout -q -b side && commit_file "$repo" a.txt theirs "side work" && git checkout -q feature
+fix_commit
+git merge -q --no-edit side >/dev/null 2>&1 && fail "the merge did not conflict"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix left a merge unfinished"
+assert_eq "$head" "$(git rev-parse HEAD)" "restored head"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
+
+case_begin "acceptance-fix check: a good fix emits fix_report and pushes nothing (#3876)"
+sync_case
+fix_commit
+fixed=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_exit 0
+assert_no_markers
+assert_jq '.fix_report | fromjson | .fixes[0].criterion == "it works" and .test_changes[0].why == "it assumed the old card height" and .summary == "Moved the button."'
+assert_eq "$fixed" "$(git rev-parse HEAD)" "the fix is kept"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "acceptance-fix push: pushes, comments with each fix and test reason, and emits the heads; once (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" b.txt more "fix: a fix-verify commit"
+run_fix push FIX_REPORT="$(echo "$FIXED_OUT" | jq -c '{fixes, test_changes, summary}')"
+assert_exit 0
+assert_pushed
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .rereview_since == \"$head\""
+assert_comment_has '<!-- conductor-verification-fix -->'
+assert_comment_has "Head: \`$(git rev-parse --short=7 HEAD)\` (was \`${head:0:7}\`)"
+assert_comment_has '| it works | a.txt: keep the button \| off the title |'
+assert_comment_has '| ui.test | it assumed the old card height |'
+assert_comment_has 'fix: a fix-verify commit'
+jq -n --rawfile b "$stub/comment" '[{author_association: "MEMBER", body: $b}]' > "$stub/comments.json"
+rm "$stub/comment"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comment posted"
+
+case_begin "acceptance-fix push: no fix report still pushes, and says it is unavailable (#3876)"
+sync_case
+fix_commit
+run_fix push FIX_REPORT='{{fix_report}}'
+assert_exit 0
+assert_pushed
+assert_comment_has "report is unavailable"
+assert_comment_lacks 'No test was changed.'
+
+case_begin "acceptance-fix push: a report with double braces is kept, and agent text can't forge a marker (#3876)"
+sync_case
+commit_file "$repo" a.txt fixed "fix: <!-- conductor-review -->"
+run_fix push FIX_REPORT="$(jq -nc '{fixes: [{criterion: "<!-- a", change: "render {{name}}"}],
+  test_changes: [{file: "ui.test", why: "it expected {{title}} <!-- b"}], summary: "<!-- conductor-review -->"}')"
+assert_exit 0
+assert_comment_has 'render {{name}}'
+assert_comment_has '| ui.test | it expected {{title}} &lt;!-- b |'
+assert_comment_has '&lt;!-- conductor-review -->'
+assert_comment_lacks '<!-- conductor-review'
+assert_comment_lacks '<!-- a'
+
+case_begin "acceptance-fix push: an untrusted author's marker comment doesn't suppress the fix comment (#3876)"
+sync_case
+fix_commit
+jq -n --arg b "<!-- conductor-verification-fix -->
+Head: \`$(git rev-parse --short=7 HEAD)\`" '[{author_association: "NONE", user: {login: "stranger", type: "User"}, body: $b}]' > "$stub/comments.json"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "acceptance-fix push: a PR head that moved stops before the push (#3876)"
+sync_case
+fix_commit
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "PR #7 changed while the fix was made"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "acceptance-fix push: a review-pipeline file from a later commit stops before the push (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" .conductor/agents/review-security.md "x" "fix: verify's fix"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "pipeline or CI files (.conductor/agents/review-security.md)"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "acceptance-fix: a dry run checks and pushes nothing; a bad STAGE is an error (#3876)"
+sync_case
+fix_commit
+fixed=$(git rev-parse HEAD)
+run_fix check DRY_RUN=true PRIOR_OUTPUT='{"fixed":false}'
+assert_exit 0
+run_fix push DRY_RUN=true
+assert_exit 0
+assert_jq ".head_sha == \"$head\""
+assert_eq "$fixed" "$(git rev-parse HEAD)" "local head"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+run_fix fix
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "STAGE must be check, push, status or note"
+
+# --- acceptance-fix.sh with PERSON_NOTE: a fix for a rejected gate's note (#4251) ---
+
+NOTE_TEXT='Say "Retry" on the button,
+not "Try again".'
+# gate_comment DECISION NOTE URL — a trusted record-gate-answer comment for NOTE.
+gate_comment() {
+  local sum
+  sum=$(printf '%s' "$2" | cksum | cut -d' ' -f1)
+  jq -nc --arg b "<!-- conductor-gate-answer run=01RUN decision=$1 note=$sum -->
+## verify-and-merge — Rejected at the gate" --arg url "$3" \
+    '{author_association: "MEMBER", html_url: $url, body: $b}'
+}
+
+case_begin "acceptance-fix note: the marker only for a real note (#4251)"
+run_fix note PERSON_NOTE="$NOTE_TEXT"
+assert_exit 0
+assert_marker fix_from_note
+for none in "" "   " '{{person_note}}'; do
+  run_fix note PERSON_NOTE="$none"
+  assert_exit 0
+  assert_no_markers
+done
+# It reads only the note: no PR or head is needed.
+run_script acceptance-fix.sh STAGE=note PERSON_NOTE="$NOTE_TEXT"
+assert_exit 0
+assert_marker fix_from_note
+
+case_begin "acceptance-fix check with a note: every decline stops with the reason, resets and pushes nothing (#4251)"
+for reason in needs_person decision not_in_pr unclear; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  # A one-failure report: with a note, unclear doesn't go to a person either.
+  run_fix check PERSON_NOTE="$NOTE_TEXT" \
+    FIRST_VERIFICATION='{"failed_criteria":[{"criterion":"it works","evidence":"no"}],"failed_checks":[],"incomplete_checks":0}' \
+    PRIOR_OUTPUT="{\"fixed\":false,\"reason\":\"$reason\",\"fixes\":[],\"test_changes\":[],\"summary\":\"the note asks for a new design\"}"
+  assert_fix_refused
+  assert_stderr_contains "the fixing agent made no fix for the person's note at human_review ($reason): the note asks for a new design"
+  [ ! -f "$stub/comment" ] || fail "a declined fix commented"
+done
+# A good fix for a note passes the check as any fix does.
+sync_case
+fix_commit
+run_fix check PERSON_NOTE="$NOTE_TEXT" PRIOR_OUTPUT="$FIXED_OUT"
+assert_exit 0
+assert_no_markers
+
+case_begin "acceptance-fix push with a note: links the gate's comment, quotes the note; once (#4251)"
+sync_case
+fix_commit
+url_old="https://github.com/o/r/pull/7#issuecomment-1"
+url="https://github.com/o/r/pull/7#issuecomment-2"
+url_other="https://github.com/o/r/pull/7#issuecomment-3"
+# The rejection with this note, then a later one with another note, and an untrusted look-alike.
+jq -n --argjson a "$(gate_comment rejected "an older note" "$url_old")" --argjson b "$(gate_comment rejected "$NOTE_TEXT" "$url")" \
+  --argjson c "$(gate_comment rejected "another note" "$url_other")" \
+  '[$a, $b, $c, ($b | .author_association = "NONE" | .user = {login: "stranger", type: "User"} | .html_url = "https://evil")]' > "$stub/comments.json"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$(echo "$FIXED_OUT" | jq -c '{fixes, test_changes, summary}')"
+assert_exit 0
+assert_pushed
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .rereview_since == \"$head\""
+assert_context_contains "the fix for the person's note"
+assert_comment_has '<!-- conductor-note-fix -->'
+assert_comment_lacks '<!-- conductor-verification-fix -->'
+assert_comment_has "Fix for the note on $url: \`$(git rev-parse --short=7 HEAD)\`"
+assert_comment_has '> Say "Retry" on the button,'
+assert_comment_has '> not "Try again".'
+assert_comment_has '| it works | a.txt: keep the button \| off the title |'
+assert_comment_has 'fix: the button'
+jq --rawfile b "$stub/comment" '. + [{author_association: "MEMBER", body: $b}]' "$stub/comments.json" > "$stub/comments.tmp"
+mv "$stub/comments.tmp" "$stub/comments.json"
+rm "$stub/comment"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comment posted"
+
+case_begin "acceptance-fix push with a note: the newest rejection without a matching note, or none, and a forged marker (#4251)"
+sync_case
+fix_commit
+jq -n --argjson a "$(gate_comment rejected "an older note" "$url_old")" --argjson c "$(gate_comment approved "$NOTE_TEXT" "$url")" \
+  '[$a, $c]' > "$stub/comments.json"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_comment_has "Fix for the note on $url_old: "
+sync_case
+fix_commit
+run_fix push PERSON_NOTE="$NOTE_TEXT
+<!-- conductor-review -->" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_comment_has "Fix for the note at the gate (#7): "
+assert_comment_has '> &lt;!-- conductor-review -->'
+assert_comment_lacks '<!-- conductor-review'
+
+case_begin "acceptance-fix status: unparseable PRIOR_CONTEXTS fails instead of dropping the marker"
+run_fix status PRIOR_CONTEXTS='not json'
+assert_exit 1
+assert_stderr_contains "could not read the check-acceptance-fix output"
+run_fix status PRIOR_CONTEXTS=''
+assert_exit 0
+assert_jq '.markers == []'
+run_fix status PRIOR_CONTEXTS='[{"step":"check-acceptance-fix","markers":["accept_unverified"]}]'
+assert_exit 0
+assert_jq '.markers == ["accept_unverified"]'
+
+# --- squash-merge.sh ---
+
+run_merge() {
+  run_script squash-merge.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    PR_NUMBER=7 HEAD_SHA="$head" BASE_BRANCH=release/0.22.2 LINKED_ISSUES="1 2" \
+    CLOSE_POLL_INTERVAL=0 CLOSE_POLL_LIMIT=2 "$@"
+}
+
+case_begin "squash-merge: subject, body and head pinning"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_eq "yes" "$(grep -q -- "--squash --match-head-commit $head --subject fix: a thing (#7)" "$stub/merge" && echo yes || echo no)" "merge arguments"
+# The body file, byte for byte (the Summary paragraph keeps the body's Closes lines, as the
+# awk version did).
+assert_eq "$(printf 'Does a thing.\nCloses #1\nfixes #2\nCloses other/repo#3\n\nCloses #1\nCloses #2\n\nCo-Authored-By: Claude <c@x>\nCo-Authored-By: Pat <p@x>\n' | od -c)" \
+  "$(od -c < "$stub/merge.body")" "commit body"
+assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues the merge already closed are left alone"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+assert_stdout_contains "still here"
+
+case_begin "squash-merge: a withheld review needs the sign-off from the gate (#3846)"
+new_case
+for sha in "" "{{signed_off_sha}}" abc1234; do
+  run_merge REVIEW_WITHHELD=true SIGNED_OFF_SHA="$sha"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "no sign-off at the gate is recorded"
+  case "$STDERR" in *"a person must approve"*) fail "reads as a request for queue approve: $STDERR" ;; esac
+done
+for v in "" "{{review_withheld}}"; do
+  run_merge REVIEW_WITHHELD="$v"
+  assert_exit 1
+  assert_stderr_contains "REVIEW_WITHHELD must be true or false"
+  assert_no_stop_marker
+done
+[ ! -f "$stub/merge" ] || fail "it was merged"
+run_merge REVIEW_WITHHELD=true SIGNED_OFF_SHA="$head"
+assert_exit 0
+assert_marker merged
+
+case_begin "squash-merge: a non-default base: the open issue is closed at once, the closed one left alone (#3812)"
+new_case
+echo CLOSED > "$stub/issues/1"
+run_merge CLOSE_POLL_LIMIT=10
+assert_exit 0
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_eq "1 2" "$(xargs < "$stub/views")" "issue views (one each)"
+assert_no_sleep
+assert_stdout_contains "Closed by hand"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: the default branch as base: an issue that closes while polling is left alone (#3812)"
+new_case
+set_pr '.baseRefName = "main"'
+echo CLOSED > "$stub/issues/1"; echo 2 > "$stub/issues/2.close_after"
+run_merge BASE_BRANCH=main CLOSE_POLL_LIMIT=10
+assert_exit 0
+assert_eq "3" "$(grep -c '^2$' "$stub/views")" "views of the closing issue"
+assert_slept
+assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues closed by hand"
+
+case_begin "squash-merge: the default branch as base: an issue still open after polling is closed by hand"
+new_case
+set_pr '.baseRefName = "main"'
+echo CLOSED > "$stub/issues/1"
+run_merge BASE_BRANCH=main
+assert_exit 0
+assert_eq "2" "$(grep -c '^2$' "$stub/views")" "views of the open issue"
+assert_slept
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_stdout_contains "Closed by hand"
+
+case_begin "squash-merge: an unreadable default branch: a warning, and polls before closing (#3812)"
+new_case
+echo CLOSED > "$stub/issues/1"
+touch "$stub/no_default_branch"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_stderr_contains "could not tell whether PR #7 merges into the default branch"
+assert_eq "2" "$(grep -c '^2$' "$stub/views")" "views of the open issue"
+assert_slept
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: the worktree is removed after the merge and the issues are already closed"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+echo "$repo" > "$stub/rm_on_merge"
+# The stubs after the merge start in the deleted cwd, so bash's getcwd fallback scans its
+# parent; that is TEST_TMP now, small, not the shared temp dir with every leftover (#3687).
+run_merge CLOSE_POLL_LIMIT=12
+scratch_cwd=$(scratch_dir)
+cd "$scratch_cwd" || die "cd failed"
+assert_exit 0
+assert_marker merged
+case "$STDERR" in *"could not close"*) fail "unexpected could-not-close warning: $STDERR" ;; esac
+assert_stdout_not_contains "still here"
+assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues closed by hand"
+assert_eq "2" "$(wc -l < "$stub/views" | tr -d ' ')" "issue views (one round)"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+assert_stdout_contains "already removed"
+
+case_begin "squash-merge: issue view failures give up early"
+new_case
+set_pr '.baseRefName = "main"'
+echo CLOSED > "$stub/issues/1"; echo FAIL > "$stub/issues/2"
+run_merge CLOSE_POLL_LIMIT=10 CLOSE_VIEW_FAIL_LIMIT=3
+assert_exit 0
+assert_stderr_contains "stopped waiting"
+assert_eq "3" "$(grep -c '^2$' "$stub/views")" "views of the failing issue"
+assert_eq "2" "$(cat "$stub/closed")" "close attempted for the unreadable issue"
+
+case_begin "squash-merge: a head that changed is refused"
+new_case
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_merge
+assert_exit 1
+assert_stderr_contains "head changed"
+assert_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: a closed PR is refused"
+new_case
+set_pr '.state = "CLOSED"'
+run_merge
+assert_exit 1
+assert_stderr_contains "no longer open"
+assert_stop_marker
+
+case_begin "squash-merge: a resume after the merge skips it and still closes issues"
+new_case
+set_pr '.state = "MERGED" | .mergeCommit = {oid: "feedface00000000000000000000000000000000"}'
+echo CLOSED > "$stub/issues/1"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_eq "no" "$([ -f "$stub/checks.calls" ] && echo yes || echo no)" "checks read on resume"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: a PR merged at another head is refused"
+new_case
+set_pr '.state = "MERGED" | .headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_merge
+assert_exit 1
+assert_stderr_contains "head changed"
+
+case_begin "squash-merge: dry run prints the message and merges nothing"
+new_case
+run_merge DRY_RUN=true
+assert_exit 0
+assert_stdout_contains "Subject: fix: a thing (#7)"
+assert_stdout_contains "Closes #1"
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: a conductor that can't build the message merges nothing, with no stop marker"
+new_case
+old_conductor=$(scratch_dir)
+printf '#!/usr/bin/env bash\necho "error: unrecognized subcommand '"'"'commit-message'"'"'" >&2\nexit 2\n' > "$old_conductor/conductor"
+chmod +x "$old_conductor/conductor"
+run_merge VERIFY_CONFIG_CONDUCTOR="$old_conductor/conductor"
+assert_exit 1
+assert_stderr_contains "has no \`pipeline commit-message\` (conductor older than 0.29.0)"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+printf '#!/usr/bin/env bash\necho "boom" >&2\nexit 3\n' > "$old_conductor/conductor"
+run_merge VERIFY_CONFIG_CONDUCTOR="$old_conductor/conductor"
+assert_exit 1
+assert_stderr_contains "could not build the commit message for PR #7 (exit 3): boom"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: a required check still pending on the head is refused (#3642)"
+new_case
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+echo 8 > "$stub/checks.rc"
+run_merge
+assert_exit 1
+assert_stderr_contains "required checks not green on ${head:0:7}: Test; resume after CI passes"
+assert_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: a failing required check is refused"
+new_case
+echo '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+run_merge
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Clippy"
+assert_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: no required checks reported: merges"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: no checks at all (a repo with no CI): merges with a warning (#3782)"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_stderr_contains "Warning: no checks reported for PR #7; merging."
+assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: unreadable checks fail, with no stop marker"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "HTTP 401: bad credentials" > "$stub/checks.err"
+run_merge
+assert_exit 1
+assert_stderr_contains "could not read required checks"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+# --- check-summary.sh / update-pr-summary.sh (#3471) ---
+
+run_summary() {
+  run_script check-summary.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    PR_NUMBER=7 HEAD_SHA="$(git rev-parse HEAD)" BASE_BRANCH=release/0.22.2 "$@"
+}
+
+# pr_marker SHA — put the summary-head marker (and createdAt) in pr.json's body.
+pr_marker() {
+  set_pr ".body = \"## Summary\\n\\nDoes a thing.\\n\\n## Test plan\\n\\nnone\\n\\n<!-- conductor-summary-head: $1 -->\""
+}
+set_created() { set_pr ".createdAt = \"$1\""; }
+
+case_begin "check-summary: the marker is the head: current, no refresh"
+new_case
+pr_marker "$head"
+run_summary
+assert_exit 0
+assert_marker summary_current
+assert_eq "no" "$(grep -q summary_stale <<< "$STDOUT" && echo yes || echo no)" "stale marker"
+
+case_begin "check-summary: a commit after the marker: stale, the context lists it"
+new_case
+pr_marker "$head"
+commit_file "$repo" a.txt a "fix: later change"
+run_summary
+assert_exit 0
+assert_marker summary_stale
+assert_context_contains "fix: later change"
+assert_context_contains "Does a thing."
+
+case_begin "check-summary: only a base merge after the marker: current"
+new_case
+pr_marker "$head"
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+run_summary
+assert_exit 0
+assert_marker summary_current
+
+case_begin "check-summary: a marker not in the checkout: stale"
+new_case
+pr_marker "0123456789abcdef0123456789abcdef01234567"
+run_summary
+assert_exit 0
+assert_marker summary_stale
+
+case_begin "check-summary: no marker, every commit older than createdAt: current"
+new_case
+set_created "2099-01-01T00:00:00Z"
+run_summary
+assert_exit 0
+assert_marker summary_current
+
+case_begin "check-summary: no marker, a commit newer than createdAt: stale"
+new_case
+set_created "2000-01-01T00:00:00Z"
+run_summary
+assert_exit 0
+assert_marker summary_stale
+
+case_begin "check-summary: no Summary section: current"
+new_case
+set_pr '.body = "Just a hand-written description."'
+commit_file "$repo" a.txt a "later"
+run_summary
+assert_exit 0
+assert_marker summary_current
+
+run_update() {
+  run_script update-pr-summary.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    PR_NUMBER=7 HEAD_SHA="$(git rev-parse HEAD)" "$@"
+}
+OUT_CHANGED='{"changed":true,"summary":"Does a different thing, in a new place.","reason":"old symbol removed"}'
+OUT_SAME='{"changed":false,"summary":"Does a thing.","reason":"fine"}'
+
+case_begin "update-pr-summary: changed: new Summary, other sections kept, marker at the head"
+new_case
+pr_marker "0123456789abcdef0123456789abcdef01234567"
+run_update PRIOR_OUTPUT="$OUT_CHANGED"
+assert_exit 0
+assert_eq "yes" "$(grep -q '^Does a different thing, in a new place\.$' "$stub/edited" && echo yes || echo no)" "new summary"
+assert_eq "no" "$(grep -q '^Does a thing\.$' "$stub/edited" && echo yes || echo no)" "old summary"
+assert_eq "yes" "$(grep -q '^## Test plan$' "$stub/edited" && echo yes || echo no)" "other section kept"
+assert_eq "1" "$(grep -c 'conductor-summary-head' "$stub/edited")" "one marker"
+assert_eq "yes" "$(grep -q "conductor-summary-head: $head -->" "$stub/edited" && echo yes || echo no)" "marker at the head"
+
+case_begin "update-pr-summary: unchanged: same text, only the marker moves"
+new_case
+pr_marker "0123456789abcdef0123456789abcdef01234567"
+run_update PRIOR_OUTPUT="$OUT_SAME"
+assert_exit 0
+assert_eq "yes" "$(grep -q '^Does a thing\.$' "$stub/edited" && echo yes || echo no)" "summary kept"
+assert_eq "yes" "$(grep -q "conductor-summary-head: $head -->" "$stub/edited" && echo yes || echo no)" "marker at the head"
+
+case_begin "update-pr-summary: unreadable output is refused"
+new_case
+run_update PRIOR_OUTPUT="not json"
+assert_exit 1
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "edited"
+
+case_begin "update-pr-summary: a failed edit is refused"
+new_case
+touch "$stub/edit_fail"
+run_update PRIOR_OUTPUT="$OUT_CHANGED"
+assert_exit 1
+assert_stderr_contains "could not update"
+assert_no_stop_marker
+
+case_begin "update-pr-summary: dry run edits nothing"
+new_case
+run_update PRIOR_OUTPUT="$OUT_CHANGED" DRY_RUN=true
+assert_exit 0
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "edited"
+
+case_begin "update-pr-summary then squash-merge: the commit holds the rewrite, no marker"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+pr_marker "0123456789abcdef0123456789abcdef01234567"
+run_update PRIOR_OUTPUT="$OUT_CHANGED"
+assert_exit 0
+jq -c --rawfile b "$stub/edited" '.body = $b' "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"
+run_merge
+assert_exit 0
+assert_eq "yes" "$(grep -q '^Does a different thing, in a new place\.$' "$stub/merge.body" && echo yes || echo no)" "rewrite in the commit"
+assert_eq "no" "$(grep -q 'conductor-summary-head' "$stub/merge.body" && echo yes || echo no)" "marker in the commit"
+
+# --- An unclear fix on the only failure goes to the person gate (#4171) ---
+
+UNCLEAR_OUT='{"fixed":false,"reason":"unclear","fixes":[],"test_changes":[],"summary":"The failure does not reproduce on this head; reproducing it would settle the cause."}'
+# first_verification [JQ] — post-verification's first_verification for BAD_REPORT (one failed
+# criterion, no failed or incomplete check), edited by JQ.
+first_verification() {
+  jq -nc --arg head "$head" '{head: $head, issues: [1], summary: "it does not work",
+    failed_criteria: [{criterion: "it works", evidence: "no"}], failed_checks: [], incomplete_checks: 0, defects: []}' \
+    | jq -c "${1:-.}"
+}
+# A failed report whose only failure is the criterion, with a check that passed.
+UNV_REPORT=$(echo "$BAD_REPORT" | jq -c '.checks = [{command: "cargo test", result: "pass", excerpt: "ok"}]')
+
+case_begin "acceptance-fix check: unclear on the only failed criterion asks a person, resets and pushes nothing (#4171)"
+for reason in unclear " Unclear "; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c --arg r "$reason" '.reason = $r')" FIRST_VERIFICATION="$(first_verification)"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker accept_unverified
+  assert_jq '.fix_report == ""'
+  assert_jq '.unverified_criterion | fromjson | .criterion == "it works" and .evidence == "no" and (.reason | startswith("The failure does not reproduce"))'
+  assert_context_contains "a person is asked at human_review"
+  assert_nothing_merged
+  assert_eq "" "$(git status --porcelain)" "clean tree"
+done
+
+case_begin "acceptance-fix check: unclear with another report, or none, refuses as before (#4171)"
+for fv in "$(first_verification '.failed_criteria += [{criterion: "second", evidence: "no"}]')" \
+  "$(first_verification '.failed_checks = [{command: "cargo test", excerpt: "1 failed"}]')" \
+  "$(first_verification '.incomplete_checks = 1')" \
+  "$(first_verification 'del(.incomplete_checks)')" \
+  "$(first_verification '.incomplete_checks = "0"')" \
+  "$(first_verification '.failed_criteria = []')" \
+  "not json" "{{first_verification}}" ""; do
+  sync_case
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$fv"
+  assert_fix_refused
+  assert_stderr_contains "verification failed; the fixing agent made no fix (unclear): The failure does not reproduce"
+  assert_eq "" "$(flow_output)" "flow output"
+done
+sync_case
+run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT"
+assert_fix_refused
+assert_stderr_contains "the fixing agent made no fix (unclear)"
+
+case_begin "acceptance-fix check: the other reasons, and no reason, still refuse with a one-failure report (#4171)"
+for reason in needs_person decision not_in_pr; do
+  sync_case
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c --arg r "$reason" '.reason = $r')" FIRST_VERIFICATION="$(first_verification)"
+  assert_fix_refused
+  assert_stderr_contains "the fixing agent made no fix ($reason)"
+  assert_eq "" "$(flow_output)" "flow output"
+done
+sync_case
+run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c 'del(.reason)')" FIRST_VERIFICATION="$(first_verification)"
+assert_fix_refused
+assert_eq "" "$(flow_output)" "flow output"
+
+case_begin "acceptance-fix check: unclear refuses when the checkout can't be restored (#4171)"
+sync_case
+echo amended >> shared.txt
+git commit -qam "fix: amended" --amend
+amended=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$(first_verification)"
+assert_refused
+assert_stderr_contains "the fixing agent made no fix (unclear)"
+assert_stderr_contains "the checkout could not be restored to ${head:0:7}"
+assert_eq "$amended" "$(git rev-parse HEAD)" "the checkout is left as it is"
+assert_eq "" "$(flow_output)" "flow output"
+
+case_begin "post-verification: try_fix's first_verification counts the incomplete checks (#4171)"
+new_case
+run_post "$(echo "$BAD_REPORT" | jq -c '.checks = [{command: "a", result: "pass", excerpt: "ok"}, {command: "b", result: "Incomplete", excerpt: "cut"}]')" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+assert_jq '.first_verification | fromjson | .incomplete_checks == 1'
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true
+assert_exit 0
+assert_jq '.first_verification | fromjson | .incomplete_checks == 0'
+
+CARRY_LINE='1 criterion accepted unverified at human_review carries over.'
+case_begin "post-verification: after a conflicting base merge, a criterion accepted unverified carries over (#4171)"
+new_case
+run_post "$UNV_REPORT" SHOWN_CRITERIA='["It works."]' ACCEPTED_UNVERIFIED='["It works."]'
+assert_exit 0
+assert_no_stop_marker
+assert_marker verified
+assert_comment_has "$CARRY_LINE"
+assert_comment_has 'Verdict: `fail`'
+# A criterion that needs a person and wasn't shown still refuses.
+new_case
+run_post "$(echo "$UNV_REPORT" | jq -c --argjson np "$(criterion needs_person "on a phone")" '.criteria += [$np]')" \
+  SHOWN_CRITERIA='["it works"]' ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "had not been shown at human_review"
+
+case_begin "post-verification: any other failure after the base merge still refuses (#4171)"
+for r in "$(echo "$UNV_REPORT" | jq -c --argjson c "$(criterion fail "second")" '.criteria += [$c]')" \
+  "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "fail"')" \
+  "$(echo "$UNV_REPORT" | jq -c '.checks += [{command: "b", result: "incomplete", excerpt: "cut"}]')" \
+  "$(echo "$UNV_REPORT" | jq -c '.criteria[0].criterion = "it works on a phone"')"; do
+  new_case
+  run_post "$r" SHOWN_CRITERIA='["it works"]' ACCEPTED_UNVERIFIED='["it works"]'
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "verification failed: it does not work; PR #7 left open"
+  assert_comment_lacks "accepted unverified"
+done
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed"
+# Without SHOWN_CRITERIA (the first check), or with nothing accepted, it refuses as before.
+refused_as_before() { # [ENV=VAL...]
+  new_case
+  run_post "$UNV_REPORT" "$@"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "verification failed: it does not work; PR #7 left open"
+  assert_comment_lacks "accepted unverified"
+}
+refused_as_before ACCEPTED_UNVERIFIED='["it works"]'
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED=
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='{{accepted_unverified}}'
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='[]'
+refused_as_before SHOWN_CRITERIA='[]'
+
+case_begin "post-verification: an unreadable ACCEPTED_UNVERIFIED is an error, with nothing posted (#4171)"
+for v in "not json" '{"a":1}' '[1]' '"it works"'; do
+  new_case
+  run_post "$UNV_REPORT" SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the criteria accepted unverified at human_review; nothing was merged"
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+done
+
+# unverified_contexts REPORT [JQ] — prior_contexts on the path where the fix agent declined
+# unclear: verify-acceptance with REPORT, post-verification's try_fix, the agent, then
+# check-acceptance-fix's accept_unverified for "It works." (a crit_key match for "it works")
+# and the child workflow's own entry, edited by JQ.
+unverified_contexts() {
+  local fix
+  fix=$(jq -nc '{markers: ["accept_unverified"], context: "c", fix_report: "",
+    unverified_criterion: ({criterion: "It works.", evidence: "cut short", reason: "the failure does not reproduce"} | tojson)}')
+  jq -nc --arg r "$1" --arg fix "$fix" --arg agent "$UNCLEAR_OUT" '
+    [ {step: "check-pr-ready", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: null},
+      {step: "verify-acceptance", iteration: 0, context: "FAILED", markers: [], structured_output: $r},
+      {step: "post-verification", iteration: 0, context: "posted", markers: ["try_fix"], structured_output: null},
+      {step: "fix-acceptance", iteration: 0, context: "no fix", markers: ["no_fix"], structured_output: $agent},
+      {step: "check-acceptance-fix", iteration: 0, context: "c", markers: ["accept_unverified"], structured_output: $fix},
+      {step: "fix-failed-verification", iteration: 0, context: "c", markers: [], structured_output: null} ]' \
+    | jq -c "${2:-.}"
+}
+
+case_begin "merge-gate: an unverified criterion the fix agent couldn't show asks, with the evidence and the reason (#4171)"
+run_gate "$(unverified_contexts "$UNV_REPORT")"
+assert_exit 0
+assert_marker ask_person
+assert_jq '.asked_person == "true" and .asked_sign_off == "false"'
+assert_jq '(.accepted_unverified | fromjson) == ["it works"] and (.shown_criteria | fromjson) == ["it works"]'
+assert_prompt_has "PR #7 passed its checks, but the fixing agent couldn't show whether this criterion holds:"
+assert_prompt_has "**Criterion:** it works"
+assert_prompt_has "**Verifier's evidence:** no"
+assert_prompt_has "**Why the fix agent stopped:** the failure does not reproduce"
+assert_prompt_has "**Approve** accepts it unverified, which is recorded on the PR, and squash-merges."
+assert_prompt_has "**Reject** to leave the PR open"
+assert_prompt_lacks "Decisions"
+assert_context_contains "1 criterion could not be shown either way"
+# The same with confirm: the criterion's prompt, not the plain one.
+run_gate "$(unverified_contexts "$UNV_REPORT")" CONFIRM=true
+assert_exit 0
+assert_prompt_has "**Criterion:** it works"
+# No checks at all is no failed check.
+run_gate "$(unverified_contexts "$BAD_REPORT")"
+assert_exit 0
+assert_marker ask_person
+
+case_begin "merge-gate: the unverified criterion and one that needs a person share one prompt (#4171)"
+run_gate "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c --argjson np "$(criterion needs_person "on a phone" "open it")" '.criteria += [$np]')")"
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has "**Why the fix agent stopped:**"
+assert_prompt_has "1 acceptance criterion needs a person to check before the merge:"
+assert_prompt_has "1. **Criterion:** on a phone"
+assert_jq '(.shown_criteria | fromjson) == ["on a phone", "it works"] and (.accepted_unverified | fromjson) == ["it works"]'
+assert_eq "1" "$(gate_prompt | grep -c '^\*\*Approve\*\* to squash-merge')" "closing lines"
+assert_context_contains "1 criterion could not be shown either way, and 1 criterion needs a check"
+
+case_begin "merge-gate: an unverified report of any other shape fails as before (#4171)"
+for ctx in "$(unverified_contexts "$UNV_REPORT" 'del(.[4])')" \
+  "$(unverified_contexts "$UNV_REPORT" '. + [.[1]]')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].markers = []')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].structured_output = "{\"markers\":[\"accept_unverified\"],\"unverified_criterion\":\"not json\"}"')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].structured_output = null')" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.criteria[0].criterion = "something else"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c --argjson c "$(criterion fail "second")" '.criteria += [$c]')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "fail"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "incomplete"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.suite_failure = true')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.criteria[0].status = "pass"')")"; do
+  run_gate "$ctx"
+  assert_exit 1
+  assert_stderr_contains "nothing was merged"
+  assert_no_stop_marker
+  assert_eq "" "$STDOUT" "stdout"
+done
+
+case_begin "merge-gate: a verified report emits no accepted criterion, also after an earlier unclear entry (#4171)"
+run_gate "$(contexts "$OK_REPORT")"
+assert_exit 0
+assert_jq '.accepted_unverified == "[]"'
+run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
+assert_jq '.accepted_unverified == "[]"'
+run_gate "$(contexts "$(report "$(criterion needs_person "first")")")"
+assert_jq '.accepted_unverified == "[]" and (.shown_criteria | fromjson) == ["first"]'
+ok_entry=$(jq -nc --arg ok "$OK_REPORT" '{step: "verify-acceptance", iteration: 0, context: "VERIFIED", markers: [], structured_output: $ok}')
+run_gate "$(unverified_contexts "$UNV_REPORT" ". + [$ok_entry]")"
+assert_exit 0
+assert_no_markers
+assert_jq '.accepted_unverified == "[]"'
+
+case_begin "record-gate-answer: an approval names each criterion accepted unverified, with its head (#4171)"
+new_case
+run_answer approved "fine" ACCEPTED_UNVERIFIED='["it works <!-- x"]'
+assert_exit 0
+assert_marker answer_recorded
+assert_comment_has "Accepted unverified at \`${head:0:7}\`: the fixing agent couldn't show whether this criterion holds"
+assert_comment_has "- it works &lt;!-- x"
+assert_comment_has "> fine"
+rm "$stub/comment"
+run_answer approved "fine, both" ACCEPTED_UNVERIFIED='["first","second"]'
+assert_exit 0
+assert_comment_has "these criteria hold"
+assert_comment_has "- first"
+assert_comment_has "- second"
+for v in "" "[]" "{{accepted_unverified}}"; do
+  rm -f "$stub/comment"
+  run_answer approved "fine" ACCEPTED_UNVERIFIED="$v"
+  assert_exit 0
+  assert_commented yes
+  assert_comment_lacks "Accepted unverified"
+done
+rm -f "$stub/comment"
+run_answer approved "fine"
+assert_exit 0
+assert_comment_lacks "Accepted unverified"
+# A rejection doesn't list them.
+rm -f "$stub/comment"
+run_answer rejected "prove it" ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_commented yes
+assert_comment_lacks "Accepted unverified"
+
+case_begin "record-gate-answer: an unreadable ACCEPTED_UNVERIFIED fails an approval, not a rejection (#4171)"
+new_case
+for v in "not json" '{"a":1}' '[1]'; do
+  run_answer approved "fine" ACCEPTED_UNVERIFIED="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the criteria accepted unverified at human_review; nothing was merged"
+  assert_commented no
+done
+run_answer rejected "not yet" ACCEPTED_UNVERIFIED="not json"
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "rejected at human_review: not yet"
+assert_comment_lacks "Accepted unverified"
+
+case_begin "verify-and-merge: an unclear fix on the only failure reaches the gate; approved it merges with the note, rejected it stops (#4171)"
+for answer in approved rejected; do
+  sync_case
+  echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+  # post-verification: one failed criterion, every check passed.
+  run_post "$UNV_REPORT" AUTO_FIX=true
+  assert_exit 0
+  assert_marker try_fix
+  post_out=$(flow_output)
+  # fix-failed-verification: the agent commits something anyway, then declines unclear.
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$(jq -r '.first_verification' <<< "$post_out")"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker accept_unverified
+  assert_nothing_merged
+  fix_out=$(flow_output)
+  # merge-gate, with the run's prior_contexts so far.
+  ctx=$(jq -nc --arg r "$UNV_REPORT" --arg post "$post_out" --arg agent "$UNCLEAR_OUT" --arg fix "$fix_out" '
+    [ {step: "check-pr-ready", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: null},
+      {step: "verify-acceptance", iteration: 0, context: "FAILED", markers: [], structured_output: $r},
+      ($post | fromjson | {step: "post-verification", iteration: 0, context, markers, structured_output: $post}),
+      {step: "fix-acceptance", iteration: 0, context: "no fix", markers: ["no_fix"], structured_output: $agent},
+      ($fix | fromjson | {step: "check-acceptance-fix", iteration: 0, context, markers, structured_output: $fix}),
+      ($fix | fromjson | {step: "fix-failed-verification", iteration: 0, context, markers: [], structured_output: null}) ]')
+  run_gate "$ctx" HEAD_SHA="$head"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker ask_person
+  assert_prompt_has "**Criterion:** it works"
+  assert_prompt_has "**Why the fix agent stopped:** The failure does not reproduce on this head"
+  assert_prompt_lacks "Decisions"
+  gate_out=$(flow_output)
+  # human_review, then record-gate-answer and squash-merge.
+  rm -f "$stub/comment"
+  if [ "$answer" = approved ]; then
+    run_answer approved "" ACCEPTED_UNVERIFIED="$(jq -r '.accepted_unverified' <<< "$gate_out")" ASKED_SIGN_OFF="$(jq -r '.asked_sign_off' <<< "$gate_out")"
+    assert_exit 0
+    assert_marker answer_recorded
+    assert_comment_has "Accepted unverified at \`${head:0:7}\`"
+    assert_comment_has "- it works"
+    run_merge
+    assert_exit 0
+    assert_marker merged
+    assert_eq "yes" "$(grep -q -- "--match-head-commit $head" "$stub/merge" && echo yes || echo no)" "merged at the verified head"
+  else
+    run_answer rejected "prove it first" ACCEPTED_UNVERIFIED="$(jq -r '.accepted_unverified' <<< "$gate_out")" ASKED_SIGN_OFF="$(jq -r '.asked_sign_off' <<< "$gate_out")"
+    assert_refused
+    assert_stderr_contains "rejected at human_review: prove it first"
+    assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merged"
+  fi
+done
+
+case_begin "no stop reason, gate text or fix brief suggests a hand-written ## Decisions section (#4171)"
+for s in acceptance-fix.sh post-verification.sh merge-gate.sh record-gate-answer.sh; do
+  if grep -q 'Decisions' "$SCRIPTS/$s"; then fail "$s mentions Decisions"; fi
+done
+brief="$REPO_ROOT/.conductor/agents/fix-acceptance.md"
+grep -qF 'Never suggest writing, editing or deferring anything under a `## Decisions` section' "$brief" \
+  || fail "the fix-acceptance brief doesn't say never to suggest a ## Decisions section"
+grep -qF 'never advise writing or editing a `## Decisions` section' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
+  || fail "the verify-acceptance brief doesn't say never to advise a ## Decisions section"
+
+# Since #4216 these blocks are in prepare-merge, verify-and-merge's first part: the structural checks
+# read it instead of verify-and-merge, which now only calls prepare-merge and merge-prepared.
+case_begin "prepare-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  # The template is not in the pipeline base.
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.base_conflicts \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  if [ -z "$block" ]; then
+    fail "$wf has no if check-pr-ready.base_conflicts block"
+    continue
+  fi
+  grep -q 'call workflow resolve-base-conflict' <<< "$block" \
+    || fail "$wf: the block doesn't call resolve-base-conflict"
+  grep -q 'conflict_files *= *"{{conflict_files}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass conflict_files"
+  grep -q 'rereview_scope *= *"{{rereview_scope}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass rereview_scope (#4211)"
+  grep -q 'rereview_since *= *"{{rereview_since}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass rereview_since (#4211)"
+  grep -q 'script wait-for-start-conflict-checks' <<< "$block" \
+    || fail "$wf: the block doesn't wait for the checks"
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
+  [ -n "$recheck" ] || { fail "$wf: the block has no recheck-after-start-conflicts env"; continue; }
+  grep -q 'ask_sign_off *= *"{{ask_sign_off}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass ask_sign_off (#4301)"
+  for want in 'SHOWN_RUN_ID = "{{workflow_run_id}}"' 'SIGNED_OFF = "false"' 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
+  done
+  for unwanted in WORKFLOW_RUN_ID AFTER_GATE SIGNED_OFF_SHA; do
+    case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
+  done
+done
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
+done
+
+child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
+[ -f "$child" ] || fail "no resolve-base-conflict.wf"
+grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"
+grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
+grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
+
+case_begin "resolve-base-conflict: reviews what changed since the last review, then one iterate-pr round on a blocking finding (#4211)"
+grep -qE '^    rereview_scope default = "full"$' "$child" || fail "resolve-base-conflict.wf: no rereview_scope input defaulting to full"
+grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conflict.wf: no rereview_since input"
+grep -qE '^    ask_sign_off default = "false"$' "$child" || fail "resolve-base-conflict.wf: no ask_sign_off input defaulting to false (#4301)"
+grep -qF 'ASK_SIGN_OFF = "{{ask_sign_off}}"' "$child" || fail "resolve-base-conflict.wf: rereview-outcome doesn't get ASK_SIGN_OFF (#4301)"
+review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
+grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
+grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
+  fix=$(awk '/^    if resolve-base-conflict\.rereview_blocking \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  [ -n "$fix" ] || fail "$wf has no if resolve-base-conflict.rereview_blocking block"
+  grep -q 'call workflow iterate-pr' <<< "$fix" || fail "$wf: the fix round doesn't call iterate-pr"
+  grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
+done
+# The fix round is in prepare-merge, not here: iterate-pr under resolve-base-conflict is past the depth limit of 5.
+! grep -q 'call workflow iterate-pr' "$child" || fail "resolve-base-conflict.wf calls iterate-pr: past the workflow depth limit"
+order=$(grep -oE '^  (call workflow [a-z-]+|call [a-z-]+|script [a-z-]+|if [a-z_.-]+)' "$child" | awk '{ print $NF }' | paste -sd ' ' -)
+# rereview-outcome last, so its rereview_blocking marker is the workflow's own.
+assert_eq "resolve-base-merge push-base-merge review-pr rereview-outcome" "$order" "resolve-base-conflict.wf's steps"
+
+case_begin "prepare-merge: one fix after a failed verification, in its own block (#3876)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  grep -qE '^    auto_fix default = "true"$' "$wf" || fail "$wf: no auto_fix input defaulting to true"
+  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$post" in *'AUTO_FIX = "{{auto_fix}}"'*) ;; *) fail "$wf: post-verification doesn't pass AUTO_FIX" ;; esac
+  block=$(awk '/^  if post-verification\.try_fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  if [ -z "$block" ]; then
+    fail "$wf has no if post-verification.try_fix block"
+    continue
+  fi
+  order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "fix-failed-verification fix-outcome wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
+  # After the fix, the rest is skipped when a person is asked instead (#4171).
+  skipped=$(printf '%s\n' "$block" | awk '/^    unless fix-outcome\.accept_unverified \{/ { p = 1 } p { print } p && /^    \}/ { exit }')
+  order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the steps skipped for accept_unverified"
+  for want in 'head_sha           = "{{head_sha}}"' 'first_verification = "{{first_verification}}"'; do
+    grep -qF "$want" <<< "$block" || fail "$wf: the block doesn't pass $want"
+  done
+  # Between post-verification and check-summary.
+  awk '/^  script post-verification \{/ { a = NR } /^  if post-verification\.try_fix \{/ { b = NR } /^  script check-summary \{/ { c = NR }
+    END { exit !(a && b && c && a < b && b < c) }' "$wf" || fail "$wf: the block is not between post-verification and check-summary"
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-fix/ { p = 1 } p && /env *=/ { print; exit }')
+  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"' 'DEFER_BASE = "true"' 'SIGNED_OFF = "{{sign_off}}"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
+  done
+  case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
+done
+# 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
+# prepare-merge is 1.9.0 since #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.2.0 since #4367 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 the
