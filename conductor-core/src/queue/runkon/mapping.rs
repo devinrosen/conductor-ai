@@ -16,8 +16,7 @@
 //! | sign-off, already fixed, not ready | parked as `NeedsPerson`, with that kind |
 //! | parked behind another item | not parked: where it was, with `waits_behind` |
 //! | held for a person to merge | not parked: waiting in `prepare` (in `merge` without it), with `hold_merge` |
-//! | sent back by `merge-prepared` | parked as `NeedsPerson` with kind `prepare_again` for a moment: the host moves it back to waiting in `prepare` at once, with `base_to_prepare` |
-//! | `prepared`, sent back by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare` |
+//! | sent back by `merge-prepared`, or while `prepared` by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare`, and a record in runkon's `send_backs` (#4351) |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | runkon's `after` on the `merge` phase, with no retry; one stored by 0.43 or 0.44 is `hold` in the payload until the runner's next poll |
 //! | `approved`, its base conflicting (#4143) | runkon's `base_conflict` mark, set and cleared by the host only |
@@ -37,9 +36,10 @@ use runkon_flow::dsl::GateKind;
 use runkon_flow::types::GateWait;
 use runkon_queue::{
     After, AfterEnd, BaseConflict, ItemId, Park, ParkReason, PhaseMemo, PhaseName, PhaseState,
-    PhaseStep, RememberedOutcome, RememberedResult, ResumeFrom,
+    PhaseStep, RememberedOutcome, RememberedResult, ResumeFrom, SendBack, SendBackReason,
 };
 use rusqlite::{named_params, Connection, Row};
+use serde::Deserialize;
 
 use super::item::{
     plan, ticket_blockers, CheckRecord, ConductorItem, PhaseRuns, WaitsBehind, CHECK_PHASE,
@@ -50,9 +50,10 @@ use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
 use crate::queue::hold::{end_reason, EndCause, PersonNeed};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
+use crate::queue::runner::sent_back_reason;
 use crate::queue::{
-    hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold, ParkKind,
-    ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict,
+    hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold, ItemSendBack,
+    ParkKind, ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict,
     MERGE_HOLD_PREFIX,
 };
 use crate::usage::parse_time;
@@ -64,10 +65,9 @@ pub const KIND_SIGN_OFF: &str = "sign_off";
 pub const KIND_ALREADY_FIXED: &str = "already_fixed";
 /// The kind of a park for a ticket its check found not ready.
 pub const KIND_NOT_READY: &str = "not_ready";
-/// The kind of the park a `merge-prepared` run that sends its PR back to `prepare-merge` ends in
-/// (#4217). runkon has no verdict that moves an item back a phase, so the host parks it and
-/// moves it back to waiting in `prepare` at once ([`send_back_to_prepare`]). No person is asked.
-pub const KIND_PREPARE_AGAIN: &str = "prepare_again";
+/// The kind of the park that conductor before 0.45.0 sent a PR back to `prepare-merge` with, for a
+/// moment. Only [`upgrade_sent_back_park`] knows it: nothing parks an item so since #4351.
+const LEGACY_KIND_PREPARE_AGAIN: &str = "prepare_again";
 
 /// The error of a legacy `failed` row that has no reason.
 const LEGACY_FAILED: &str = "failed before the move";
@@ -155,7 +155,6 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             .clone()
             .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
         unblocked: item.state == QueueState::Ready,
-        prepared_again: 0,
         base_to_prepare: false,
         // How many retries the runner made isn't in the view; a command keeps the count.
         transient_retries: 0,
@@ -173,7 +172,6 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         park,
         claim: None,
         attempts: Vec::new(),
-        send_backs: Vec::new(),
         max_attempts: MAX_ATTEMPTS,
         claim_generation: 0,
         revision: 0,
@@ -188,6 +186,8 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
                 })
             })
             .transpose()?,
+        // runkon's history, which a command keeps ([`remap`](crate::queue::store::remap)).
+        send_backs: Vec::new(),
         created_at: time(&item.id, "created_at", &item.created_at)?,
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
     };
@@ -841,7 +841,42 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             files: mark.files.clone(),
             since: mark.since.to_rfc3339(),
         }),
+        send_backs: item.send_backs.iter().map(item_send_back).collect(),
     })
+}
+
+/// What conductor keeps in the details of a send-back's reason (#4351).
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SendBackDetails {
+    /// The conflicting files.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// The failing suites and checks.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+impl SendBackDetails {
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "files": self.files, "checks": self.checks })
+    }
+}
+
+/// `record` as conductor shows it. Details that can't be read give no files and checks: the text
+/// names them too.
+fn item_send_back(record: &SendBack) -> ItemSendBack {
+    let SendBackDetails { files, checks } =
+        SendBackDetails::deserialize(&record.reason.details).unwrap_or_default();
+    ItemSendBack {
+        from: record.from.to_string(),
+        to: record.to.to_string(),
+        run_id: record.run_id.clone(),
+        at: record.at.to_rfc3339(),
+        kind: record.reason.kind.clone(),
+        text: record.reason.text.clone(),
+        files,
+        checks,
+    }
 }
 
 /// [`from_runkon`] as every surface shows it: the park of a ticket that isn't ready holds all its
@@ -1172,22 +1207,41 @@ pub(in crate::queue) fn add_prepare(item: &mut RunkonItem) {
     item.phases.insert(at, PREPARE_PHASE.into());
 }
 
-/// Whether `item` is parked by a `merge-prepared` run that sent its PR back to `prepare-merge`.
-pub fn is_sent_back(item: &RunkonItem) -> bool {
+/// Whether `item` has the park that conductor before 0.45.0 sent a PR back to `prepare-merge` with
+/// ([`upgrade_sent_back_park`]).
+pub(in crate::queue) fn has_sent_back_park(item: &RunkonItem) -> bool {
     item.park
         .as_ref()
-        .is_some_and(|p| park_kind_of(&p.reason) == Some(KIND_PREPARE_AGAIN))
+        .is_some_and(|p| park_kind_of(&p.reason) == Some(LEGACY_KIND_PREPARE_AGAIN))
 }
 
-/// Move `item`, which a `merge-prepared` run sent back to `prepare-merge` ([`is_sent_back`]), back
-/// to waiting in `prepare` with no run, as `approved`: it isn't parked, and no person is asked.
-/// True when it moved.
-pub(in crate::queue) fn send_back_to_prepare(item: &mut RunkonItem) -> bool {
-    if !is_sent_back(item) {
+/// Move `item`, which a runner before 0.45.0 parked to send its PR back to `prepare-merge` and
+/// stopped before it moved it on ([`has_sent_back_park`]), to waiting in `prepare` with no run, as
+/// a send-back leaves an item now (#4351). It gets a record of the park, so its next run is told
+/// why too. True when it moved.
+///
+/// The phase is written here and not with runkon's `send_back`, which refuses a parked item, and
+/// one the stopped runner still has a claim on.
+pub(in crate::queue) fn upgrade_sent_back_park(item: &mut RunkonItem) -> bool {
+    if !has_sent_back_park(item) {
         return false;
     }
-    item.park = None;
-    back_to_prepare(item);
+    let Some(park) = item.park.take() else {
+        return false;
+    };
+    let text = park_text(&park.reason, AfterLabel::default());
+    let kind = sent_back_reason(&text);
+    item.send_backs.push(SendBack::stored(
+        MERGE_PHASE.into(),
+        PREPARE_PHASE.into(),
+        park.reason.run_id().map(str::to_string),
+        park.since,
+        SendBackReason::new(kind.as_str(), text),
+        true,
+    ));
+    add_prepare(item);
+    item.phase = PhaseState::in_phase(PREPARE_PHASE, PhaseStep::Waiting);
+    forget_preparation(&mut item.payload);
     true
 }
 
@@ -1208,28 +1262,15 @@ pub(in crate::queue) fn is_prepared(item: &RunkonItem) -> bool {
         )
 }
 
-/// Move the `prepared` `item` ([`is_prepared`]), whose base check failed, back to waiting in
-/// `prepare` with no run, as `approved` (#4218): a new `prepare-merge` run resolves the conflict
-/// or fixes the build, and no person is asked. True when it moved.
-pub(in crate::queue) fn send_back_after_base_check(item: &mut RunkonItem) -> bool {
-    if !is_prepared(item) {
-        return false;
-    }
-    back_to_prepare(item);
-    true
-}
-
-/// What a send-back to `prepare` does to an unparked item: it waits in `prepare` with no run, the
-/// runs of the old preparation and merge are forgotten, and its base is its `prepare-merge`'s to
-/// bring in ([`ConductorItem::base_to_prepare`]).
-fn back_to_prepare(item: &mut RunkonItem) {
-    add_prepare(item);
-    item.phase = PhaseState::in_phase(PREPARE_PHASE, PhaseStep::Waiting);
-    item.payload.runs.prepare = None;
-    item.payload.runs.merge = None;
+/// What a send-back to `prepare` changes in conductor's own data: the runs of the old preparation
+/// and merge are forgotten, and its base is its new `prepare-merge` run's to bring in
+/// ([`ConductorItem::base_to_prepare`]). runkon moves the item.
+pub(super) fn forget_preparation(payload: &mut ConductorItem) {
+    payload.runs.prepare = None;
+    payload.runs.merge = None;
     // A sign-off was for the PR as it was: the new preparation asks again if it needs one.
-    item.payload.sign_off = None;
-    item.payload.base_to_prepare = true;
+    payload.sign_off = None;
+    payload.base_to_prepare = true;
 }
 
 /// Whether the person's command that moved `before` to `after` retried it from a park in the merge

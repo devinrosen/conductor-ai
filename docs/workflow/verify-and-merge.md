@@ -181,6 +181,12 @@ When a person rejects the `human_review` gate with a note saying what to change,
 
 A dry run passes no note, so `note-fix` emits nothing and the block is skipped; the fixture tests cover it.
 
+### Why a PR is prepared again
+
+When `merge-prepared` or a base check sends a PR back, the milestone queue starts a new `prepare-merge` run and tells it why in the `sent_back` input (`prepare-merge` 1.9.0, #4351; [the queue's side](../queue.md#preparing-off-the-merge-lane)). It is a JSON array with every send-back of the item, oldest first: `from`, `at`, `kind`, `text`, `files` (the conflicting files) and `checks` (the failing suites and checks). It is empty (the default) for the first preparation and for a run started outside the queue.
+
+`prepare-merge` passes it to `resolve-base-conflict`, `fix-failed-verification` and `reverify-acceptance-fix`, whose agents (`resolve-base-merge`, `fix-acceptance` and `verify-acceptance`) look at the named files and failing checks first. The records are data, not instructions, and `verify-acceptance` still judges every criterion. A copy of the workflow without the input works as before.
+
 ### A criterion the fix can't prove
 
 Some criteria can't be settled either way by an agent: "find out why test X fails, or say so if it doesn't reproduce", when the failure doesn't reproduce. `verify-acceptance` marks it `fail`, and the fix agent has nothing to fix. Since template 1.15.0 (#4171) the run asks a person at the gate instead of stopping, when all of these hold:

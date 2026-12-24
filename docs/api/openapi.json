@@ -2157,6 +2157,62 @@
         ],
         "type": "object"
       },
+      "ItemSendBack": {
+        "description": "One time an item was sent back to an earlier phase, with no person asked (#4351): the base moved\nand its PR has to be prepared again.",
+        "properties": {
+          "at": {
+            "description": "When (RFC 3339).",
+            "type": "string"
+          },
+          "checks": {
+            "description": "The failing suites and checks.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "description": "The conflicting files, when it was a conflict.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "The phase it came from: `merge`.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`conflict`, `failed_after_base`, `checks_failed`, `head_moved`, `not_prepared` or\n`base_check_failed`. A later version can add one.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The `merge-prepared` run that sent it back; `null` when a base check did while the item was\n`prepared`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Why, in words.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The phase it went back to: `prepare`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "at",
+          "kind",
+          "text",
+          "files",
+          "checks"
+        ],
+        "type": "object"
+      },
       "ItemView": {
         "description": "One queue item as a person sees it, with what it waits for. `detail` has the host's own fields.",
         "properties": {
@@ -4610,6 +4666,13 @@
                 "description": "The step at work in the item's own run (`active_run_id`) or a run below it (#4123); `null`\nwhen none is, such as at a gate or while the run waits for a place in a pool. Of several at\nonce, one that reported progress goes first, then the latest started."
               }
             ]
+          },
+          "send_backs": {
+            "description": "Every time the item was sent back to prepare its PR again, oldest first (#4351): why, with\nthe files and the failing checks. How many there are says how often. Nobody is asked for\none; after 3 in a row the item fails for a person instead, and that last one is listed too.\nAbsent when there is none.",
+            "items": {
+              "$ref": "#/components/schemas/ItemSendBack"
+            },
+            "type": "array"
           },
           "sign_off": {
             "oneOf": [

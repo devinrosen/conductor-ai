@@ -481,6 +481,10 @@ pub struct QueueItem {
     /// Not in the JSON when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_conflict: Option<ItemBaseConflict>,
+    /// Every time the item was sent back to prepare its PR again (#4351), oldest first. Not in the
+    /// JSON when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send_backs: Vec<ItemSendBack>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -499,6 +503,31 @@ pub struct ItemBaseConflict {
     pub files: Vec<String>,
     /// When the conflict was first found (RFC 3339).
     pub since: String,
+}
+
+/// One time an item was sent back to an earlier phase, with no person asked (#4351): the base moved
+/// and its PR has to be prepared again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ItemSendBack {
+    /// The phase it came from: `merge`.
+    pub from: String,
+    /// The phase it went back to: `prepare`.
+    pub to: String,
+    /// The `merge-prepared` run that sent it back; `null` when a base check did while the item was
+    /// `prepared`.
+    pub run_id: Option<String>,
+    /// When (RFC 3339).
+    pub at: String,
+    /// `conflict`, `failed_after_base`, `checks_failed`, `head_moved`, `not_prepared` or
+    /// `base_check_failed`. A later version can add one.
+    pub kind: String,
+    /// Why, in words.
+    pub text: String,
+    /// The conflicting files, when it was a conflict.
+    pub files: Vec<String>,
+    /// The failing suites and checks.
+    pub checks: Vec<String>,
 }
 
 impl QueueItem {
@@ -568,6 +597,27 @@ impl QueueItem {
                 .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
                 .unwrap_or_else(|| at.to_string()),
         )
+    }
+
+    /// How often the item was sent back to prepare its PR again, and when and why last (#4351), for
+    /// text; `None` when it never was.
+    pub fn sent_back_text(&self) -> Option<String> {
+        let last = self.send_backs.last()?;
+        let at = crate::usage::parse_time(&last.at)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| last.at.clone());
+        let times = match self.send_backs.len() {
+            1 => "1 time".to_string(),
+            n => format!("{n} times"),
+        };
+        Some(format!(
+            "Sent back to {} {times}, last {at}: {}",
+            last.to, last.text
+        ))
     }
 
     /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
@@ -1554,6 +1604,12 @@ pub struct QueueStatusItem {
     /// start it anyway). A `pending` item whose check is `due` or `checking` doesn't start
     /// until it passes.
     pub check: Option<ItemCheck>,
+    /// Every time the item was sent back to prepare its PR again, oldest first (#4351): why, with
+    /// the files and the failing checks. How many there are says how often. Nobody is asked for
+    /// one; after 3 in a row the item fails for a person instead, and that last one is listed too.
+    /// Absent when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send_backs: Vec<ItemSendBack>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -1785,6 +1841,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             fix_from_note: _,
             // Shown as the `base_conflict` wait, with its files.
             base_conflict: _,
+            send_backs,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -1829,6 +1886,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_after: waiting_after.clone(),
             being_fixed,
             check,
+            send_backs,
         }
     }
 }

@@ -200,3 +200,20 @@ fn a_persons_retry_runs_the_merge_at_once_and_starts_the_count_over() {
     assert_eq!(f.item(1).shown_state(), "retrying");
     assert_eq!(f.raw(1).payload.transient_retries, 1);
 }
+
+/// runkon takes every retry for a person's. The runner's own must not start the limit on send-backs
+/// over (#4351), or a PR could go back and forth without end.
+#[test]
+fn the_runners_own_retry_keeps_counting_the_send_backs() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    f.sends_back(1);
+    f.finish_prepare(1);
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.counted_send_backs(1), 1);
+
+    let failed = f.merge_fails(1, true);
+    f.ride_out(1, &failed);
+    assert_eq!(f.counted_send_backs(1), 1);
+}

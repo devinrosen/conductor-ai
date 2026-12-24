@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.8.0
+// Generated from template: prepare-merge v1.9.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -34,6 +34,11 @@ workflow prepare-merge {
     // a note, the run first makes one fix for it (the note-fix block below).
     person_note default = ""
     note_prompt default = ""
+    // Why this PR is prepared again (#4351): a JSON array, oldest first, of every time the
+    // milestone queue sent it back from the merge ({from, at, kind, text, files, checks}). The
+    // queue passes it when this input exists; the agents that resolve a conflict, fix a failure
+    // or verify again see it. Empty on a first preparation and outside the queue.
+    sent_back default = ""
   }
 
   script check-pr-ready {
@@ -115,6 +120,7 @@ workflow prepare-merge {
         rereview_scope = "{{rereview_scope}}"
         rereview_since = "{{rereview_since}}"
         ask_sign_off   = "{{ask_sign_off}}"
+        sent_back      = "{{sent_back}}"
       }
     }
 
@@ -170,6 +176,7 @@ workflow prepare-merge {
         linked_issues      = "{{linked_issues}}"
         first_verification = "{{note_prompt}}"
         person_note        = "{{person_note}}"
+        sent_back          = "{{sent_back}}"
       }
     }
 
@@ -308,6 +315,7 @@ workflow prepare-merge {
         base_branch        = "{{base_branch}}"
         linked_issues      = "{{linked_issues}}"
         first_verification = "{{first_verification}}"
+        sent_back          = "{{sent_back}}"
       }
     }
 
@@ -336,6 +344,7 @@ workflow prepare-merge {
           base_branch        = "{{base_branch}}"
           linked_issues      = "{{linked_issues}}"
           suites_from        = "{{merged_from}}"
+          sent_back          = "{{sent_back}}"
         }
       }
     }

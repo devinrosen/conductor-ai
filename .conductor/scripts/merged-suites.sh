@@ -21,7 +21,8 @@
 #     every entry runs, as in verify;
 #   - runs each matching entry with lib-test-when.sh's tw_run (repeat, stop at the first
 #     failure, FEATURE_BASE_BRANCH = BASE_BRANCH), with the engine's CONDUCTOR_/FLOW_
-#     variables unset as in verify.sh. An entry that doesn't match is listed as skipped.
+#     variables unset as for verify's commands: only those in KEPT_ENV below stay. An entry
+#     that doesn't match is listed as skipped.
 #
 # ON_FAIL decides what a failing suite does:
 #   report  emits suites_failed and suite_report, a failed verification report (verified
@@ -97,11 +98,17 @@ HEAD=$(git rev-parse HEAD) || fail "could not read the local HEAD"
 [ "${HEAD}" = "${HEAD_SHA}" ] \
   || fail "the local HEAD ${HEAD:0:7} is not the PR head ${HEAD_SHA:0:7}, so the suites would test something else"
 
-# The suites see the developer's environment, not the engine's (verify.sh, #3311). Keep
-# CONDUCTOR_HOME and CONDUCTOR_DB_PATH: whoever runs the workflow sets those.
+# The suites see the developer's environment, not the engine's (verify.sh, #3311), except for:
+#   - CONDUCTOR_HOME and CONDUCTOR_DB_PATH: whoever runs the workflow sets those;
+#   - the other three: `conductor queue pool run` finds the places its run already has with them.
+#     Without them a suite waits for the place of its own step (#4153, #4403).
+# The same list as KEPT_ENV in conductor-core/src/pipeline/verify_run/exec.rs. A test there reads
+# this line and compares the two, so keep it on one line.
+KEPT_ENV="CONDUCTOR_HOME CONDUCTOR_DB_PATH CONDUCTOR_WORKFLOW_RUN_ID CONDUCTOR_STEP CONDUCTOR_POOL_HOLDER"
 while IFS= read -r var; do
+  case " ${KEPT_ENV} " in *" ${var} "*) continue ;; esac
   unset "${var}"
-done < <(compgen -e | grep -E '^(CONDUCTOR|FLOW)_' | grep -vxE 'CONDUCTOR_(HOME|DB_PATH)')
+done < <(compgen -e | grep -E '^(CONDUCTOR|FLOW)_')
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/merged-suites.XXXXXX") || fail "could not create a temp dir"
 trap 'rm -rf "${logs}"' EXIT

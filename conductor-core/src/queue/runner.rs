@@ -71,6 +71,11 @@ pub(super) const PREPARED_OUTCOME_STEP: &str = "prepared-outcome";
 /// The marker of [`PREPARED_OUTCOME_STEP`] that sends the PR back to `prepare-merge`.
 pub(super) const PREPARE_AGAIN_MARKER: &str = "prepare_again";
 
+/// The input of `prepare-merge` that says why it runs again (#4351): every time the item was sent
+/// back to prepare, as a JSON array, oldest first ([`sent_back_input`]). Passed only when there is
+/// one and the workflow declares the input.
+pub(super) const SENT_BACK_INPUT: &str = "sent_back";
+
 /// The phrase `check-pr-ready.sh` puts in its refusal of a COMMENT review ("review pipeline
 /// changed; a person must approve ..."). A merge run that fails with it parks the item for
 /// sign-off instead of as a plain refusal; `test-verify-and-merge.sh` asserts the script
@@ -584,6 +589,60 @@ pub(super) fn unreadable_merge_holds(e: &ConductorError) -> String {
     )
 }
 
+/// Why a PR goes back to `prepare-merge`: a closed set, as code acts on a park's kind. A free value
+/// could equal the kind of another park, such as a sign-off's, at the limit of send-backs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendBackKind {
+    /// The base conflicts with the PR.
+    Conflict,
+    /// A suite or check fails on the head the base was merged into.
+    FailedAfterBase,
+    /// A required check failed, or didn't finish, after a refused merge.
+    ChecksFailed,
+    /// The PR has commits that weren't prepared.
+    HeadMoved,
+    /// The PR has no record that it was prepared, or the reason isn't one of these.
+    NotPrepared,
+    /// The base check of a `prepared` item failed at its build (#4218).
+    BaseCheckFailed,
+}
+
+impl SendBackKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            SendBackKind::Conflict => "conflict",
+            SendBackKind::FailedAfterBase => "failed_after_base",
+            SendBackKind::ChecksFailed => "checks_failed",
+            SendBackKind::HeadMoved => "head_moved",
+            SendBackKind::NotPrepared => "not_prepared",
+            SendBackKind::BaseCheckFailed => "base_check_failed",
+        }
+    }
+
+    /// The kind for the `reason` that `prepared-outcome.sh` gives.
+    pub(super) fn of_reason(reason: &str) -> Self {
+        match reason {
+            "conflict" => SendBackKind::Conflict,
+            "failed_after_base" => SendBackKind::FailedAfterBase,
+            "checks_failed" => SendBackKind::ChecksFailed,
+            "head_moved" => SendBackKind::HeadMoved,
+            _ => SendBackKind::NotPrepared,
+        }
+    }
+}
+
+/// What sends a PR back to `prepare-merge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PrepareAgain {
+    pub kind: SendBackKind,
+    /// Why, for people and for the next run's agents.
+    pub text: String,
+    /// The conflicting files.
+    pub files: Vec<String>,
+    /// The failing suites and checks.
+    pub checks: Vec<String>,
+}
+
 /// How a `verify-and-merge`, `prepare-merge` or `merge-prepared` run ended, for its item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MergeEnd {
@@ -593,7 +652,7 @@ pub(super) enum MergeEnd {
     Merged,
     /// A `merge-prepared` run completed without merging and sends the PR back to
     /// `prepare-merge` (#4217), for this reason. Nothing failed.
-    PrepareAgain(String),
+    PrepareAgain(PrepareAgain),
     /// It refused a review posted as a COMMENT: the item parks with this reason and waits for a
     /// person's sign-off.
     NeedsSignOff(String),
@@ -621,7 +680,7 @@ pub(super) fn merge_end(
         } => MergeEnd::GoesOn,
         RunClass::Completed if workflow == MERGE_PREPARED_WORKFLOW => {
             match prepare_again(conn, run_id) {
-                Ok(Some(reason)) => MergeEnd::PrepareAgain(reason),
+                Ok(Some(again)) => MergeEnd::PrepareAgain(again),
                 Ok(None) => MergeEnd::Merged,
                 // Asked again at the next poll: a merge must not be taken for one it wasn't.
                 Err(e) => {
@@ -677,7 +736,7 @@ const PREPARE_AGAIN_SQL: &str = "SELECT markers_out, structured_output FROM work
 /// Why the completed `merge-prepared` run `run_id` sends its PR back to `prepare-merge`: its
 /// last [`PREPARED_OUTCOME_STEP`] completed with [`PREPARE_AGAIN_MARKER`], or said
 /// `prepare_again: "true"` in its output. `None` when it merged.
-pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<PrepareAgain>> {
     let step: Option<(Option<String>, Option<String>)> = conn
         .query_row(
             PREPARE_AGAIN_SQL,
@@ -717,23 +776,82 @@ pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<St
     if !marked && field("prepare_again").as_deref() != Some("true") {
         return Ok(None);
     }
-    let mut reason = format!(
-        "{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: {}",
-        field("reason").unwrap_or_else(|| "not_prepared".to_string())
-    );
-    if let Some(checks) = field("checks") {
-        reason.push_str(&format!(" (failing: {checks})"));
+    let reason = field("reason").unwrap_or_else(|| SendBackKind::NotPrepared.as_str().to_string());
+    let checks = field("checks");
+    let files = field("files");
+    let text = sent_back_text(&reason, checks.as_deref(), files.as_deref());
+    // The scripts join both with `, `.
+    let list = |joined: Option<String>| -> Vec<String> {
+        joined
+            .iter()
+            .flat_map(|j| j.split(", "))
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    Ok(Some(PrepareAgain {
+        kind: SendBackKind::of_reason(&reason),
+        text,
+        files: list(files),
+        checks: list(checks),
+    }))
+}
+
+/// The text of a send-back record: `merge-prepared sent it back to prepare-merge: <reason>`, then
+/// ` (failing: <checks>)` and ` (files: <files>)` when there are any. The only place that writes
+/// it; [`sent_back_reason`] reads it back.
+pub(super) fn sent_back_text(reason: &str, checks: Option<&str>, files: Option<&str>) -> String {
+    let mut text =
+        format!("{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: {reason}");
+    if let Some(checks) = checks {
+        text.push_str(&format!(" (failing: {checks})"));
     }
-    if let Some(files) = field("files") {
-        reason.push_str(&format!(" (files: {files})"));
+    if let Some(files) = files {
+        text.push_str(&format!(" (files: {files})"));
     }
-    Ok(Some(reason))
+    text
+}
+
+/// The reason word of a [`sent_back_text`], as a [`SendBackKind`]; `NotPrepared` when `text` isn't
+/// one.
+pub(super) fn sent_back_reason(text: &str) -> SendBackKind {
+    text.strip_prefix(&format!(
+        "{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: "
+    ))
+    .and_then(|reason| reason.split_whitespace().next())
+    .map_or(SendBackKind::NotPrepared, SendBackKind::of_reason)
+}
+
+/// The value of [`SENT_BACK_INPUT`] for `item`: a JSON array of `{from, at, kind, text, files,
+/// checks}`, oldest first. The ones before a person's retry are in it too, although they no longer
+/// count towards the limit. `None` when it was never sent back.
+fn sent_back_input(item: &QueueItem) -> Option<String> {
+    if item.send_backs.is_empty() {
+        return None;
+    }
+    let records: Vec<serde_json::Value> = item
+        .send_backs
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "from": b.from,
+                "at": b.at,
+                "kind": b.kind,
+                "text": b.text,
+                "files": b.files,
+                "checks": b.checks,
+            })
+        })
+        .collect();
+    Some(serde_json::Value::from(records).to_string())
 }
 
 /// The inputs of `item`'s `workflow` run besides its ticket: a person's sign-off, and that the
 /// run may ask for one at its own gate, when the workflow declares that input. `workflow` is
 /// `prepare-merge`, whose gates ask for the sign-off (#4217), or the one-run `verify-and-merge`
-/// of a repo without the split.
+/// of a repo without the split. A `prepare-merge` that runs again is told why
+/// ([`SENT_BACK_INPUT`], #4351).
 pub(super) fn merge_inputs(
     conn: &Connection,
     config: &Config,
@@ -745,15 +863,22 @@ pub(super) fn merge_inputs(
         inputs.insert("sign_off".to_string(), "true".to_string());
     }
     match super::item_workflow_def(conn, config, item, workflow) {
-        Ok(def) if def.inputs.iter().any(|i| i.name == ASK_SIGN_OFF_INPUT) => {
-            inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
+        Ok(def) => {
+            let declares = |name: &str| def.inputs.iter().any(|i| i.name == name);
+            if declares(ASK_SIGN_OFF_INPUT) {
+                inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
+            }
+            if workflow == PREPARE_WORKFLOW && declares(SENT_BACK_INPUT) {
+                if let Some(records) = sent_back_input(item) {
+                    inputs.insert(SENT_BACK_INPUT.to_string(), records);
+                }
+            }
         }
-        Ok(_) => {}
-        // The launch reports a definition it can't load. Without the input, a withheld review is
-        // only refused as before.
+        // The launch reports a definition it can't load. Without the inputs, a withheld review is
+        // only refused as before, and the run isn't told why it runs again.
         Err(e) => tracing::warn!(
-            "{}: couldn't load {workflow} to see whether it has the {ASK_SIGN_OFF_INPUT} \
-             input: {e}",
+            "{}: couldn't load {workflow} to see whether it has the {ASK_SIGN_OFF_INPUT} and \
+             {SENT_BACK_INPUT} inputs: {e}",
             item.label()
         ),
     }

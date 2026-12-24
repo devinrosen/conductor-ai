@@ -1409,9 +1409,26 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
 - **Prepare again.** A `merge-prepared` run that completes with the `prepare_again` marker of its
   `prepared-outcome` step (the base moved and something failed, a required check failed or didn't
   finish after a refused merge, or the PR isn't prepared) sends
-  the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed and no
-  person is asked. After three such runs in a row the item parks as failed for a person. A real
-  failure of either run parks the item, and `queue retry` prepares it again.
+  the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed, the item
+  is never parked, and no person is asked. A real failure of either run parks the item, and
+  `queue retry` prepares it again.
+  - **What the next run is told** (#4351). The item keeps a record of each send-back. The new
+    `prepare-merge` run gets them all in its `sent_back` input, so its agents know which files
+    conflicted and which checks failed
+    ([the input](workflow/verify-and-merge.md#why-a-pr-is-prepared-again)). A workflow that
+    doesn't declare the input (`prepare-merge` older than 1.9.0) starts without it.
+  - **The limit.** A PR is sent back at most 3 times in a row (`MAX_SEND_BACKS_TO_PREPARE`),
+    because each preparation runs agents. The next time, the item fails from the merge for a
+    person, with the last reason followed by `; it was sent back 3 times in a row, so look at the
+    PR, then retry it to prepare it again`. Send-backs by a base check count too. A person's
+    `queue retry` starts the count over and keeps the records; the runner's own retry after a
+    GitHub outage doesn't start it over.
+  - **In `queue status`.** An unfinished item that was sent back has a line under its row: `Sent
+    back to prepare 2 times, last 2026-12-24 14:03: <reason>`. In `--json`,
+    `conductor_queue_status` and `GET /api/queue` it has `send_backs`, oldest first: `from`, `to`,
+    `run_id` (`null` for a base check), `at`, `kind`, `text`, `files` and `checks`. The field is
+    absent when there are none. `kind` is `conflict`, `failed_after_base`, `checks_failed`,
+    `head_moved`, `not_prepared` or `base_check_failed`.
 - **Kept current.** A `prepared` item gets each later change of its base merged in, built and
   pushed, and a conflict or failed build sends it back to prepare, also with no person
   ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
@@ -1492,9 +1509,9 @@ the runner checks the other PRs on that base before their turn (#3934).
   - A `prepared` item goes back to `approved` and then `preparing`, with a new `prepare-merge`
     run, which resolves the conflict or fixes the build. No person is asked and nothing is
     parked; the runner logs `<label> goes back to prepare: after a merge into <base>: …`. The
-    send-backs count with those of `merge-prepared`: after 3 in a row (`MAX_PREPARE_AGAIN`) the
-    next failed check fails the item from the merge for a person, with `it was sent back 3 times
-    in a row` in its reason. A new ticket run starts the count over.
+    send-backs are recorded and count with those of `merge-prepared`: after 3 in a row the next
+    failed check fails the item from the merge for a person, until a `queue retry` starts the
+    count over ([Prepare again](#preparing-off-the-merge-lane)).
   - **A conflict** on any other item (`approved`, not yet preparing) doesn't fail it (#4143). The
     runner marks the item with the conflicting files (runkon's base-conflict mark) and leaves it
     in its place: no park, no notice, no person. Its dependents wait, because it hasn't merged.
