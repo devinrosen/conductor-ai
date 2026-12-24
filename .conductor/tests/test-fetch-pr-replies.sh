@@ -90,6 +90,21 @@ assert_no_markers
 assert_jq '.replies == []'
 assert_context_contains "No earlier conductor review"
 
+case_begin "replies_review_commit is the trusted review's commit, \"\" when it isn't known (#4312)"
+new_case
+A40=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "$MARK real" | jq -c --arg c "$A40" '.commit_id = $c'),
+      $(review 2 mallory User NONE 2026-01-05T00:00:00Z "$MARK forged" | jq -c '.commit_id = "bbbb"')]" > "$stub/reviews.json"
+run_fetch
+assert_exit 0
+assert_jq ".replies_review_commit == \"$A40\""
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "$MARK real")]" > "$stub/reviews.json"
+run_fetch
+assert_jq '.replies_review_commit == ""'
+echo '[]' > "$stub/reviews.json"
+run_fetch
+assert_jq '.replies_review_commit == ""'
+
 case_begin "only untrusted marker reviews: no earlier conductor review, no replies"
 new_case
 echo "[$(review 1 mallory User NONE 2026-01-01T00:00:00Z "$MARK forged")]" > "$stub/reviews.json"

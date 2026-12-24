@@ -171,6 +171,31 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             pr,
             head,
         } => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
+        PipelineCommands::AcceptedTests {
+            gate_run,
+            for_run,
+            pr,
+            head,
+            base,
+            patterns_from,
+            repo,
+        } => {
+            let history = pipeline::TestHistory::new(
+                repo.as_deref().unwrap_or(Path::new(".")),
+                &base,
+                patterns_from.as_deref(),
+            );
+            let state = match (gate_run, for_run, pr) {
+                (Some(run_id), _, _) => gate_accepted_tests(&history, &run_id)?,
+                (None, Some(run_id), Some(pr)) => {
+                    let head = head.as_deref().unwrap_or("HEAD");
+                    pr_accepted_tests(&history, &run_id, pr, head)?
+                }
+                _ => bail!("pass --gate-run, or --for-run with --pr"),
+            };
+            println!("{state}");
+            Ok(0)
+        }
         PipelineCommands::SchemaVersions {} => {
             for s in conductor_core::db::migrations::supported_schemas() {
                 println!("{}\t{}\t{}", s.name, s.table, s.version);
@@ -665,15 +690,102 @@ fn handle_review_acceptance(
     pr: Option<u64>,
     head: Option<&str>,
 ) -> Result<i32> {
-    let db_path = conductor_core::config::db_path();
-    let conn = conductor_core::db::open_database_read_only(&db_path)
-        .with_context(|| format!("cannot read the database at {}", db_path.display()))?;
-    let lookup = match conn {
+    let lookup = match open_db_read_only()? {
         Some(conn) => find_acceptance(&conn, gate_run, for_run, pr, head)?,
         None => not_accepted("there is no conductor database"),
     };
     println!("{}", acceptance_json(&lookup)?);
     Ok(0)
+}
+
+/// Open the conductor database read-only; `None` when there is none.
+fn open_db_read_only() -> Result<Option<Connection>> {
+    let db_path = conductor_core::config::db_path();
+    conductor_core::db::open_database_read_only(&db_path)
+        .with_context(|| format!("cannot read the database at {}", db_path.display()))
+}
+
+/// `pipeline accepted-tests --gate-run`: what the run's approved gate accepts.
+fn gate_accepted_tests(history: &pipeline::TestHistory, run_id: &str) -> Result<String> {
+    let Some(conn) = open_db_read_only()? else {
+        bail!("there is no conductor database");
+    };
+    let acceptance = match review_acceptance::acceptance_in_run(&conn, run_id)? {
+        AcceptanceLookup::Accepted(acceptance) => acceptance,
+        AcceptanceLookup::NotAccepted { reason, .. } => bail!("{reason}"),
+    };
+    let shown: Vec<_> = acceptance
+        .sign_offs
+        .iter()
+        .map(|f| pipeline::AboutTest {
+            file: &f.file,
+            line: f.line,
+            message: &f.message,
+        })
+        .collect();
+    let by = pipeline::AcceptedBy {
+        who: &acceptance.accepted_by,
+        at: &acceptance.accepted_at,
+        via: acceptance.via,
+        url: None,
+    };
+    let new = history
+        .gate_covers(&acceptance.head_sha, &shown, &by)
+        .map_err(anyhow::Error::msg)?;
+    let recorded = recorded_tests(&conn, run_id, acceptance.pr_number)?;
+    accepted_tests_json(history, &acceptance.head_sha, recorded, new, Vec::new())
+}
+
+/// `pipeline accepted-tests --for-run`: the state at `head`, with this round's replies.
+fn pr_accepted_tests(
+    history: &pipeline::TestHistory,
+    run_id: &str,
+    pr: u64,
+    head: &str,
+) -> Result<String> {
+    let recorded = match open_db_read_only()? {
+        Some(conn) => recorded_tests(&conn, run_id, pr)?,
+        None => Vec::new(),
+    };
+    let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
+    let mut warnings = Vec::new();
+    let mut new = Vec::new();
+    if !prior.trim().is_empty() {
+        let covered = pipeline::sign_off_replies(&prior).and_then(|r| history.replies_cover(&r));
+        match covered {
+            Ok(tests) => new = tests,
+            Err(e) => warnings.push(format!("the replies on the PR accept no test: {e}")),
+        }
+    }
+    accepted_tests_json(history, head, recorded, new, warnings)
+}
+
+/// The acceptances recorded for a PR of the run's repo.
+fn recorded_tests(conn: &Connection, run_id: &str, pr: u64) -> Result<Vec<pipeline::AcceptedTest>> {
+    match review_acceptance::repo_of_run(conn, run_id)? {
+        Some(repo_id) => Ok(review_acceptance::accepted_tests_for_pr(
+            conn, &repo_id, pr,
+        )?),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// One line of JSON: the state at `head`, plus `new_acceptances`.
+fn accepted_tests_json(
+    history: &pipeline::TestHistory,
+    head: &str,
+    mut records: Vec<pipeline::AcceptedTest>,
+    new: Vec<pipeline::AcceptedTest>,
+    warnings: Vec<String>,
+) -> Result<String> {
+    records.extend(new.iter().cloned());
+    let mut state = history
+        .state_at(head, &records)
+        .map_err(anyhow::Error::msg)?;
+    state.warnings.extend(warnings);
+    let mut value = serde_json::to_value(&state)?;
+    value["new_acceptances"] = serde_json::to_value(&new)?;
+    Ok(value.to_string())
 }
 
 fn not_accepted(reason: &str) -> AcceptanceLookup {

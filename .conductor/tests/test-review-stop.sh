@@ -349,4 +349,20 @@ assert_exit 0
 assert_no_markers
 assert_jq '.review_stop_reason == ""'
 
+case_begin "the record keeps the sign-off findings apart, and the prompt says how long they hold (#4312)"
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 4 'Removed test `gone`' '{"sign_off": true}')]"
+  submitted "$HEAD_SHA" false; } | arr)" PR_NUMBER=7
+assert_marker stop_for_review
+assert_jq '.review_stop_sign_offs == .review_stop_findings and (.review_stop_sign_offs | length) == 1'
+assert_jq '.review_stop_prompt | contains("is not asked about again on this PR while it stays removed or flipped")'
+# At the cap, beside an ordinary finding, which is only in review_stop_findings.
+run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 4 'Removed test `gone`' '{"sign_off": true}'), $(bf Performance src/a.rs 1 'allocates')]"
+  submitted "$HEAD_SHA" false; } | arr)" 1
+assert_marker stop_for_review
+assert_jq '(.review_stop_findings | length) == 2 and [.review_stop_sign_offs[].file] == ["src/t.rs"]'
+assert_jq '.review_stop_sign_offs[0] | keys == ["file", "line", "message", "reviewer", "severity"]'
+run_stop "$( { agg_entry "[$(bf Performance src/a.rs 1 'allocates')]"; submitted "$HEAD_SHA" false; } | arr)" 1
+assert_jq '.review_stop_sign_offs == []'
+assert_jq '.review_stop_prompt | contains("not asked about again") | not'
+
 finish

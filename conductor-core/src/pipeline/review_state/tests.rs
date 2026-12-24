@@ -1783,3 +1783,305 @@ fn only_a_persons_reply_answers_a_previous_sign_off_finding() {
         assert_eq!(a.blocking_findings.len(), usize::from(!answers), "{author}");
     }
 }
+
+// --- accepted tests (#4312) ---------------------------------------------------------------
+
+const REVIEWED: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// The `accepted-tests` step's output for removed tests of `src/t.rs`, as (name, line).
+fn accepted_step(accepted: &[(&str, i64)], open: &[(&str, i64)]) -> Value {
+    let test = |(name, line): &(&str, i64)| json!({"file": "src/t.rs", "name": name, "kind": "removed", "line": line});
+    let held = |(name, line): &(&str, i64)| {
+        json!({"file": "src/t.rs", "name": name, "kind": "removed", "count": 1, "lines": [line],
+               "accepted_by": "devin", "accepted_at": "2026-01-02T01:00:00Z",
+               "via": "review_stop", "commit": REVIEWED})
+    };
+    entry(
+        "accepted-tests",
+        json!({"accepted_tests_listed": "true",
+               "accepted_tests": accepted.iter().map(held).collect::<Vec<_>>(),
+               "open_tests": open.iter().map(test).collect::<Vec<_>>()}),
+    )
+}
+
+fn removed_finding(name: &str, line: i64) -> Value {
+    json!({"file": "src/t.rs", "line": line, "severity": "critical", "sign_off": true,
+           "message": format!("Removed test `{name}` has no cited decision.")})
+}
+
+/// fetch-pr-replies with the commit of the last review.
+fn replies_at_review(list: Value) -> Value {
+    entry(
+        "fetch-pr-replies",
+        json!({"replies": list, "replies_review_commit": REVIEWED}),
+    )
+}
+
+#[test]
+fn a_sign_off_finding_about_an_accepted_test_does_not_block() {
+    let a = agg(vec![
+        rev(
+            "review-test-coverage",
+            false,
+            json!([removed_finding("gone", 4)]),
+        ),
+        accepted_step(&[("gone", 4)], &[]),
+    ]);
+    assert!(a.overall_approved, "{a:?}");
+    assert_eq!(a.accepted_sign_offs.len(), 1);
+    let s = &a.accepted_sign_offs[0];
+    assert_eq!(
+        (s.accepted_by.as_str(), s.accepted_commit.as_str()),
+        ("devin", "ccccccc")
+    );
+    assert!(a
+        .summary
+        .contains("1 sign-off finding(s) about tests a person accepted"));
+    // Absent when empty.
+    let a = agg(vec![rev("review-test-coverage", true, json!([]))]);
+    assert!(!to_jq_json(&a).contains("accepted_sign_offs"));
+}
+
+#[test]
+fn only_a_test_nobody_accepted_is_raised() {
+    let a = agg(vec![
+        rev(
+            "review-test-coverage",
+            false,
+            json!([removed_finding("gone", 4), removed_finding("eighth", 5)]),
+        ),
+        accepted_step(&[("gone", 4)], &[("eighth", 5)]),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1, "{a:?}");
+    assert!(a.blocking_findings[0].message.contains("eighth"));
+    assert_eq!(a.accepted_sign_offs.len(), 1);
+
+    // One finding about both, or about no listed test, still blocks.
+    for message in [
+        "`gone` and `eighth` have no cited decision",
+        "a test was removed",
+    ] {
+        let line = if message.contains("gone") { 4 } else { 99 };
+        let mut f = removed_finding("gone", line);
+        f["message"] = json!(message);
+        let a = agg(vec![
+            rev("review-test-coverage", false, json!([f])),
+            accepted_step(&[("gone", 4)], &[("eighth", 5)]),
+        ]);
+        assert_eq!(a.blocking_findings.len(), 1, "{message}: {a:?}");
+        assert!(a.accepted_sign_offs.is_empty(), "{message}");
+    }
+}
+
+#[test]
+fn a_previous_sign_off_finding_about_an_accepted_test_is_not_carried() {
+    // Test Coverage didn't run this round, and its line has moved since.
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        prev_sign_off(),
+        accepted_step(&[("gone", 40)], &[("other", 4)]),
+    ]);
+    assert!(a.overall_approved, "{a:?}");
+    assert_eq!(a.accepted_sign_offs.len(), 1);
+    // Raised again as well, it is listed once.
+    let a = agg(vec![
+        rev(
+            "review-test-coverage",
+            false,
+            json!([removed_finding("gone", 4)]),
+        ),
+        prev_sign_off(),
+        accepted_step(&[("gone", 4)], &[]),
+    ]);
+    assert!(a.overall_approved, "{a:?}");
+    assert_eq!(a.accepted_sign_offs.len(), 1);
+    // Not accepted any more: carried as before.
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        prev_sign_off(),
+        accepted_step(&[], &[("gone", 4)]),
+    ]);
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true), "{a:?}");
+}
+
+#[test]
+fn an_ordinary_finding_of_the_same_gate_is_still_carried() {
+    let previous = entry(
+        "fetch-previous-round",
+        json!({"previous_available": "true", "previous_head": REVIEWED,
+               "previous_blocking": [
+                   {"reviewer": "Test Coverage", "file": "src/t.rs", "line": 4,
+                    "severity": "critical", "sign_off": true,
+                    "message": "Removed test `gone` has no cited decision.", "file_changed": false},
+                   {"reviewer": "Test Coverage", "file": "src/t.rs", "line": 4,
+                    "severity": "critical", "message": "`gone` was the only test of retries",
+                    "file_changed": false}]}),
+    );
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        previous,
+        accepted_step(&[("gone", 4)], &[]),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1, "{a:?}");
+    assert_eq!(a.blocking_findings[0].sign_off, None);
+    assert!(a.blocking_findings[0]
+        .message
+        .contains("only test of retries"));
+}
+
+#[test]
+fn an_unreadable_accepted_list_accepts_nothing() {
+    for output in [
+        json!({"accepted_tests_listed": "false", "accepted_tests": [], "open_tests": []}),
+        json!({"accepted_tests_listed": "true", "accepted_tests": "gone", "open_tests": []}),
+        json!({"accepted_tests_listed": "true"}),
+    ] {
+        let a = agg(vec![
+            rev(
+                "review-test-coverage",
+                false,
+                json!([removed_finding("gone", 4)]),
+            ),
+            entry("accepted-tests", output.clone()),
+        ]);
+        assert_eq!(a.blocking_findings.len(), 1, "{output}");
+    }
+}
+
+#[test]
+fn an_agents_or_conductors_post_never_answers_a_sign_off_finding() {
+    for (body, answers) in [
+        ("fine to remove", true),
+        ("[Pushback on src/t.rs:4] the test is obsolete", false),
+        ("  [Clarify on src/t.rs:4] which test?", false),
+        ("[Checked for src/t.rs:4] still open", false),
+        (
+            "accepted\n<!-- conductor-review-acceptance gate=01X -->",
+            false,
+        ),
+    ] {
+        let posts = json!([reply("owner", "OWNER", "User", "src/t.rs", body)]);
+        let check = answered("Test Coverage", "src/t.rs", 4, "owner");
+        let a = agg(vec![
+            rev(
+                "review-test-coverage",
+                false,
+                json!([removed_finding("gone", 4)]),
+            ),
+            replies(posts.clone()),
+            check.clone(),
+        ]);
+        assert_eq!(a.overall_approved, answers, "{body}: {a:?}");
+        let prior = json!([
+            rev(
+                "review-test-coverage",
+                false,
+                json!([removed_finding("gone", 4)])
+            ),
+            replies_at_review(posts),
+            check,
+        ]);
+        let found = sign_off_replies(&prior.to_string()).unwrap();
+        assert_eq!(found.commit, REVIEWED);
+        assert_eq!(found.replies.len(), usize::from(answers), "{body}");
+    }
+}
+
+#[test]
+fn a_reply_does_not_answer_for_a_test_its_acceptance_left_open() {
+    let entries = |listed: Value| {
+        vec![
+            rev(
+                "review-test-coverage",
+                false,
+                json!([removed_finding("removed_later", 7)]),
+            ),
+            replies_at_review(json!([reply(
+                "owner", "OWNER", "User", "src/t.rs", "accepted"
+            )])),
+            answered("Test Coverage", "src/t.rs", 7, "owner"),
+            listed,
+        ]
+    };
+    let a = agg(entries(accepted_step(
+        &[("gone", 4)],
+        &[("removed_later", 7)],
+    )));
+    assert_eq!(a.blocking_findings.len(), 1, "{a:?}");
+    // Without a list the reply answers it, as before #4312.
+    let none = json!({"accepted_tests_listed": "false", "accepted_tests": [], "open_tests": []});
+    let a = agg(entries(entry("accepted-tests", none)));
+    assert_eq!(a.answered_findings.len(), 1, "{a:?}");
+}
+
+#[test]
+fn only_an_answer_to_a_sign_off_finding_accepts_the_files_tests() {
+    let ordinary = finding("src/t.rs", 9, "warning");
+    let by_owner = reply("owner", "OWNER", "User", "src/t.rs", "accepted");
+    let found = |reviewer: &str, line: i64, post: &Value, by: &str| {
+        let prior = json!([
+            rev(
+                "review-test-coverage",
+                false,
+                json!([removed_finding("gone", 4), ordinary])
+            ),
+            rev(
+                "review-security",
+                false,
+                json!([finding("src/t.rs", 4, "warning")])
+            ),
+            replies_at_review(json!([post])),
+            answered(reviewer, "src/t.rs", line, by),
+        ]);
+        sign_off_replies(&prior.to_string()).unwrap().replies.len()
+    };
+    assert_eq!(found("Test Coverage", 4, &by_owner, "owner"), 1);
+    assert_eq!(
+        found("Test Coverage", 9, &by_owner, "owner"),
+        0,
+        "an ordinary finding"
+    );
+    assert_eq!(
+        found("Security", 4, &by_owner, "owner"),
+        0,
+        "another reviewer's"
+    );
+    assert_eq!(
+        found("Test Coverage", 4, &by_owner, "someone"),
+        0,
+        "not their reply"
+    );
+    let outsider = reply("x", "NONE", "User", "src/t.rs", "accepted");
+    assert_eq!(
+        found("Test Coverage", 4, &outsider, "x"),
+        0,
+        "no write access"
+    );
+    let elsewhere = reply("owner", "OWNER", "User", "", "accepted");
+    assert_eq!(
+        found("Test Coverage", 4, &elsewhere, "owner"),
+        0,
+        "names no file"
+    );
+}
+
+#[test]
+fn a_reply_to_a_previous_sign_off_finding_accepts_the_files_tests() {
+    for (status, count) in [("answered", 1), ("open", 0), ("fixed", 0)] {
+        let prior = json!([
+            rev("review-security", true, json!([])),
+            prev_sign_off(),
+            replies_at_review(json!([reply(
+                "owner", "OWNER", "User", "src/t.rs", "accepted"
+            )])),
+            entry(
+                "review-reply-check",
+                json!({"answered": [], "previous": [{"reviewer": "Test Coverage",
+                    "file": "src/t.rs", "line": 4, "status": status, "answered_by": "owner"}]})
+            ),
+        ]);
+        let found = sign_off_replies(&prior.to_string()).unwrap();
+        assert_eq!(found.replies.len(), count, "{status}");
+    }
+    assert!(sign_off_replies("not json").is_err());
+}

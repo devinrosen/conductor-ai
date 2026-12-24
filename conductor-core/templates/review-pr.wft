@@ -17,7 +17,8 @@ hints:
   - Consider whether performance review makes sense for this repo type (e.g. skip for pure docs repos)
   - "In the shared review-diff-scope prompt, have reviewers report every location of a concern in one finding (first location in file/line, the rest as \"Also at: <path>:<line>, ...\" at the end of message), and have the address-reviews agent fix every listed location. A concern split across review rounds costs a full fix, CI and review cycle per round"
   - The fetch-pr-replies script collects comments, review bodies and inline comments posted since the most recent review carrying the <!-- conductor-review --> marker from a trusted author (OWNER, MEMBER or COLLABORATOR, or a bot named in TRUSTED_REVIEW_BOTS, set to the repo's reviewer GitHub App login such as conductor-ai-reviewer[bot]; copy lib-trusted-review.sh with the scripts, which source it), excluding that review's author; a marker review from anyone else is an ordinary reply, since anyone can post the marker, and emits them as a `replies` field in its FLOW_OUTPUT. It must read only replies, never findings from earlier reviews (the reviews API also returns dismissed reviews). It sets a has_replies marker when there are any; only then does a small review-reply-check agent decide which blocking findings a reply already answered. The review-aggregator script moves those into an optional `answered_findings` field, but only for replies from a repo owner, member or collaborator or an installed app (fetch-pr-replies records each reply's author_association; anyone can comment on a public PR), and never for critical findings; submit-review lists them under "Previously answered" and moves any Security finding back to blocking
-  - "Copy .conductor/scripts/detect-removed-tests.sh with lib-path.sh, lib-gh-retry.sh and lib-pipeline-conductor.sh (needs resolve-pr-base and conductor 0.34.0 or later): it lists the tests a PR removes, renames, moves or flips as {{removed_tests}}, keeps the PR body's `## Removed or changed tests` section, and never fails the review. The test coverage reviewer raises a `sign_off: true` finding (an optional boolean in the review-findings schema) for each removed or flipped test without a cited decision; only a person clears it, so review-aggregator keeps it apart from other findings and submit-review posts a COMMENT when nothing else blocks"
+  - "Copy .conductor/scripts/detect-removed-tests.sh with lib-path.sh, lib-gh-retry.sh, lib-check-text.sh, lib-removed-tests.sh and lib-pipeline-conductor.sh (needs resolve-pr-base and conductor 0.34.0 or later): it lists the tests a PR removes, renames, moves or flips as {{removed_tests}}, keeps the PR body's `## Removed or changed tests` section, and never fails the review. The test coverage reviewer raises a `sign_off: true` finding (an optional boolean in the review-findings schema) for each removed or flipped test without a cited decision; only a person clears it, so review-aggregator keeps it apart from other findings and submit-review posts a COMMENT when nothing else blocks"
+  - "Copy .conductor/scripts/accepted-tests.sh and lib-removed-tests.sh too, and run it as a script step named accepted-tests right before review-aggregator (conductor 0.44.0 or later), with BASE_BRANCH, PR_NUMBER, DRY_RUN, WORKFLOW_RUN_ID = \"{{workflow_run_id}}\" and PRIOR_CONTEXTS = \"{{prior_contexts}}\" in its env, and pass WORKFLOW_RUN_ID to detect-removed-tests: a removed or flipped test that a person accepted, at iterate-pr's review gate or with a reply that names the test file, is then not asked about again on that PR while it stays removed or flipped (#4312). Keep the step's name: conductor reads the replies' acceptances from its rows, never from a comment. Without the step every new review asks again"
   - "review-aggregator is a script, not an agent: approval, blocking findings, off-diff dedupe and labels are fully determined by the reviewers' outputs. Use .conductor/scripts/aggregate-reviews.sh (from conductor-ai), which sources lib-reviewers.sh (the reviewer display-name and label table, and the step-name rules) and lib-path.sh, so copy both with it; it finds reviewers by the review-* step-name convention (every review-* step except review-reply-check and review-aggregator, plus validate-workflows), so a repo adds reviewers in its hook-reviewers workflow without editing it, and only adapts the display-name and label table (in lib-reviewers.sh) for reviewers it wants named and labelled specially. It reads the engine's prior_contexts from the PRIOR_CONTEXTS env var, emits the review-aggregator fields and the approved/has_review_issues/has_blocking_findings/has_warnings markers itself (script steps don't derive schema markers), and fails closed: a reviewer whose output can't be parsed blocks instead of approving"
   - In the submit-review script, deduplicate off-diff issues by matching the `(file:line)` text in the titles of all open issues, not only labelled ones, and never hide label errors. GitHub silently drops labels on issue create when the identity lacks push access, so read the labels back after creating the issue, retry the missing ones with `gh issue edit --add-label`, and warn if that fails
   - A PR that changes the review pipeline (reviewer briefs, the aggregator, fetch-pr-replies, submit-review and the scripts it sources, review schemas, review-pr itself) is reviewed by its own changes, because review-pr reads them from the PR branch. Have submit-review diff the whole PR against its base (use a BASE_BRANCH env if the workflow passes one, for example from a resolve-pr-base step, otherwise `gh pr view --json baseRefName`) with `--no-renames`, and, when any of those files changed, say so in the review body and post an all-clear review as a COMMENT instead of an APPROVE, so approval gates and auto-merge wait for a person. If the diff can't run, withhold the approval the same way (fail closed).
@@ -70,6 +71,7 @@ workflow review-pr {
       BASE_BRANCH      = "{{base_branch}}"
       PR_NUMBER        = "{{pr_number}}"
       TICKET_SOURCE_ID = "{{ticket_source_id}}"
+      WORKFLOW_RUN_ID  = "{{workflow_run_id}}"
       DRY_RUN          = "{{dry_run}}"
     }
   }
@@ -119,6 +121,19 @@ workflow review-pr {
   }
   if fetch-pr-replies.has_replies {
     call review-reply-check { output = "review-reply-check" retries = 1 }
+  }
+
+  // Which removed or flipped tests a person accepted on this PR (#4312). Keep the name: conductor
+  // reads a reply's acceptance from this step's row. Never name it review-*.
+  script accepted-tests {
+    run = ".conductor/scripts/accepted-tests"
+    env = {
+      BASE_BRANCH     = "{{base_branch}}"
+      PR_NUMBER       = "{{pr_number}}"
+      WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+      PRIOR_CONTEXTS  = "{{prior_contexts}}"
+      DRY_RUN         = "{{dry_run}}"
+    }
   }
 
   script review-aggregator {

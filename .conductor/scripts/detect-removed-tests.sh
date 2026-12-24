@@ -13,23 +13,29 @@
 # similar new name in the same file is a rename, flipped when the names suggest the opposite
 # expectation; the same name in another file is moved.
 #
+# A test a person already accepted on this PR (#4312) stays in the list, under its own heading, so
+# the reviewer raises nothing about it. The acceptances recorded so far come from `conductor
+# pipeline accepted-tests` (conductor 0.44.0 or later); this round's replies are read later, by
+# accepted-tests.sh. The aggregator decides, not the reviewer.
+#
 # Env: BASE_BRANCH (from resolve-pr-base), PR_NUMBER, TICKET_SOURCE_ID (the ticket the PR
-# implements, "" or a placeholder for none), DRY_RUN ("true": don't edit the PR body).
+# implements, "" or a placeholder for none), WORKFLOW_RUN_ID (this run, whose repo is searched for
+# acceptances; without it none are looked up), DRY_RUN ("true": don't edit the PR body).
 #
 # Exports, always all of them (exported variables persist across iterate-pr's loop iterations):
 #   removed_tests        markdown for the Test Coverage reviewer ({{removed_tests}}): the ticket,
-#                        then the Removed, Flipped, Renamed and Moved lists; "None." when empty,
-#                        or a note saying why no list could be made
-#   removed_tests_count  the number of removed and flipped tests (the ones that need a cited
-#                        decision), as a string; "0" when no list could be made
+#                        then the Removed, Flipped, Accepted, Renamed and Moved lists; "None."
+#                        when empty, or a note saying why no list could be made
+#   removed_tests_count  the number of removed and flipped tests that need a cited decision
+#                        (not the accepted ones), as a string; "0" when no list could be made
 #   removed_tests_listed "true" when a complete list was made; "false" when none was, or the
 #                        base's [[test_pattern]] entries were not used. review-state sets a
 #                        previous sign-off finding aside only on "true"
 #   marker has_removed_tests when that count is above 0
 #
 # PR body: unless DRY_RUN is "true" or there is no PR number, the `## Removed or changed tests`
-# section is put in the body (`conductor pipeline pr-body --section removed-tests --replace-in`),
-# or taken out when the list is empty. The body is edited only when it changes.
+# section is put in the body, naming who accepted which test, or taken out when the list is empty
+# (update_removed_tests_body, lib-removed-tests.sh). The body is edited only when it changes.
 #
 # Never fails the review: an older conductor (no `pipeline removed-tests`), a git error or a gh
 # error exports a note and leaves the body alone. pipeline/base.toml's min_conductor is the guard
@@ -45,8 +51,8 @@ source "$(lib_path lib-gh-retry.sh)" || exit 1
 source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)" || exit 1
-
-HEADING="## Removed or changed tests"
+# shellcheck source=lib-removed-tests.sh
+source "$(lib_path lib-removed-tests.sh)" || exit 1
 
 emit() { # MARKERS_JSON CONTEXT REMOVED_TESTS COUNT LISTED
   jq -cn --argjson markers "$1" --arg context "$2" --arg list "$3" --arg count "$4" --arg listed "$5" \
@@ -98,15 +104,38 @@ TOTAL=$(jq -r '[.removed, .flipped, .renamed, .moved][] | length' <<< "${REPORT}
 CONFIG_ERROR=$(jq -r '.config_error // ""' <<< "${REPORT}")
 SECTION=$(jq -r '.section // ""' <<< "${REPORT}")
 
-LIST=$(jq -r --arg ticket "${TICKET_LINE}" '
+PR="${PR_NUMBER:-}"
+[[ "${PR}" == *"{{"* ]] && PR=""
+
+# The tests a person accepted earlier on this PR (#4312).
+ACCEPTED="[]"
+if [ "${COUNT}" -gt 0 ] && [[ "${PR}" =~ ^[0-9]+$ ]] && [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then
+  # Without PRIOR_CONTEXTS: this round's replies aren't read yet.
+  if PRIOR_CONTEXTS="" load_accepted_tests --for-run "${WORKFLOW_RUN_ID}" --pr "${PR}" --base "origin/${BASE}" \
+       --patterns-from "origin/${BASE}"; then
+    ACCEPTED=$(jq -c '.accepted_tests' <<< "${ACCEPTED_STATE}")
+    COUNT=$(jq -r '.open_tests | length' <<< "${ACCEPTED_STATE}")
+    SECTION=$(jq -r '.section // ""' <<< "${ACCEPTED_STATE}")
+  else
+    echo "WARNING: detect-removed-tests: no accepted tests are known: ${ACCEPTED_ERROR}" >&2
+  fi
+fi
+ACCEPTED_COUNT=$(jq -r '[.[].lines | length] | add // 0' <<< "${ACCEPTED}")
+
+LIST=$(jq -r --arg ticket "${TICKET_LINE}" --argjson accepted "${ACCEPTED}" '
+  def is_accepted($kind; $name; $new):
+    . as $t | any($accepted[]; .file == $t.file and .kind == $kind and .name == $name and .new_name == $new);
   def lines($title; $items; f): if ($items | length) == 0 then empty else "", $title, ($items[] | f) end;
   if ([.removed, .flipped, .renamed, .moved] | map(length) | add) == 0 then "None."
   else
     $ticket,
-    lines("**Removed** (each needs a cited decision):"; .removed;
+    lines("**Removed** (each needs a cited decision):"; [.removed[] | select(is_accepted("removed"; .name; null) | not)];
           "- `\(.file):\(.line)` (line in the base): `\(.name)`"),
-    lines("**Flipped** (each needs a cited decision):"; .flipped;
+    lines("**Flipped** (each needs a cited decision):"; [.flipped[] | select(is_accepted("flipped"; .old_name; .new_name) | not)];
           "- `\(.file):\(.line)`: `\(.old_name)` → `\(.new_name)`"),
+    lines("**Accepted by a person** (raise nothing about these):"; $accepted;
+          "- `\(.file):\(.lines | map(tostring) | join(", "))`: `\(.name)`"
+          + (if .kind == "flipped" then " → `\(.new_name)` (flipped)" else " (removed)" end)),
     lines("**Renamed** (expectation kept, never blocks):"; .renamed;
           "- `\(.file):\(.line)`: `\(.old_name)` → `\(.new_name)`"),
     lines("**Moved** (never blocks):"; .moved;
@@ -124,48 +153,16 @@ fi
 MARKERS='[]'
 [ "${COUNT}" -gt 0 ] && MARKERS='["has_removed_tests"]'
 CONTEXT="${TOTAL} removed or changed test(s) in the PR diff against origin/${BASE}, ${COUNT} removed or flipped."
+[ "${ACCEPTED_COUNT}" -eq 0 ] || CONTEXT="${CONTEXT} ${ACCEPTED_COUNT} more were accepted by a person."
 
 # --- the PR body section --------------------------------------------------------------------
-body_note() { # WHY — the body was left alone
-  echo "WARNING: detect-removed-tests: $1; PR body not updated" >&2
-  CONTEXT="${CONTEXT} PR body not updated: $1."
-}
-
-PR="${PR_NUMBER:-}"
-[[ "${PR}" == *"{{"* ]] && PR=""
 if [ "${DRY_RUN:-false}" = "true" ]; then
   CONTEXT="${CONTEXT} Dry run: PR body not updated."
 elif ! [[ "${PR}" =~ ^[0-9]+$ ]]; then
   CONTEXT="${CONTEXT} No PR number: PR body not updated."
-elif ! BODY=$(gh_retry gh pr view "${PR}" --json body --jq .body); then
-  body_note "could not read the body of PR #${PR}"
-elif [ -z "${SECTION}" ] && ! grep -qE "^${HEADING}[[:space:]]*$" <<< "${BODY}"; then
-  : # Nothing to list and no section to take out.
 else
-  BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/removed-tests-body.XXXXXX")
-  SECTION_FILE=$(mktemp "${TMPDIR:-/tmp}/removed-tests-section.XXXXXX")
-  trap 'rm -f "${BODY_FILE}" "${SECTION_FILE}"' EXIT
-  printf '%s\n' "${BODY}" > "${BODY_FILE}"
-  printf '%s' "${SECTION}" > "${SECTION_FILE}"
-  if ! pipeline_conductor pipeline pr-body --section removed-tests --replace-in "${BODY_FILE}" \
-       --section-file "${SECTION_FILE}"; then
-    body_note "\`${PC_CMD_TEXT} pipeline pr-body --section removed-tests\` failed (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3 | tr '\n' ' ')"
-  elif [ "${PC_OUT}" = "${BODY}" ]; then
-    CONTEXT="${CONTEXT} PR body unchanged."
-  else
-    printf '%s\n' "${PC_OUT}" > "${BODY_FILE}"
-    if ! check_text_before_post "" "${BODY_FILE}"; then
-      body_note "did not edit the body of PR #${PR}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md"
-    elif gh_retry gh pr edit "${PR}" --body-file "${BODY_FILE}" >/dev/null; then
-      if [ -n "${SECTION}" ]; then
-        CONTEXT="${CONTEXT} Updated the ${HEADING} section of PR #${PR}."
-      else
-        CONTEXT="${CONTEXT} Removed the ${HEADING} section from PR #${PR}."
-      fi
-    else
-      body_note "could not edit the body of PR #${PR}"
-    fi
-  fi
+  update_removed_tests_body "${PR}" "${SECTION}"
+  CONTEXT="${CONTEXT}${BODY_NOTE:+ ${BODY_NOTE}}"
 fi
 
 emit "${MARKERS}" "${CONTEXT}" "${LIST}" "${COUNT}" "${LISTED}"

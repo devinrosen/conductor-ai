@@ -138,12 +138,14 @@ workflow iterate-pr {
 
     // Review everything since the last conductor review, or the whole PR when
     // there is none (first cycle, rebase, force-push). #3074. When HEAD is
-    // already the commit that review covered, it is reused, not repeated (#3307).
+    // already the commit that review covered, it is reused, not repeated (#3307), unless a
+    // person accepted its removed or flipped tests there (#4312, WORKFLOW_RUN_ID).
     script review-scope {
       run = ".conductor/scripts/review-scope"
       env = {
         PR_NUMBER           = "{{pr_number}}"
         FORCE_REVIEW        = "{{force_review}}"
+        WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
         TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
       }
     }
@@ -187,7 +189,8 @@ workflow iterate-pr {
     // reviewed commit (#3853): record-review-acceptance posts that on the PR, triage is
     // skipped (needs-triage), nothing is pushed and the loop ends, and the queue and
     // verify-and-merge take the gate's own row in conductor's database for the missing All
-    // Clear (conductor-core's workflow::review_acceptance); rejecting continues
+    // Clear (conductor-core's workflow::review_acceptance), and an accepted removed or flipped
+    // test isn't asked about again on this PR (#4312); rejecting continues
     // (on_reject = continue) with another round, its feedback, if any, going to triage as
     // authoritative guidance; cancelling the run stops it. Never name this step review-*: aggregate-reviews.sh
     // counts every review-* step as a reviewer. The gate is human_approval (the same resolver

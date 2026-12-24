@@ -107,6 +107,17 @@ fields:
       message: string
       carried_from: string
       reason?: string
+  accepted_sign_offs?:
+    type: array
+    desc: "Sign-off findings about removed or flipped tests a person accepted on this PR (#4312). Absent when empty; shown but not blocking"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(critical)
+      message: string
+      accepted_by: string
+      accepted_commit: string
 
 markers:
   has_review_issues: "overall_approved == false"

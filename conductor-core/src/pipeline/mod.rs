@@ -4,6 +4,7 @@
 //! conductor-ai checkout when it has the ref, otherwise from a cached bare clone under the
 //! conductor home. See `conductor pipeline drift`.
 
+pub mod accepted_tests;
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
@@ -29,6 +30,9 @@ pub mod verify_config;
 pub mod verify_plan;
 pub mod verify_run;
 
+pub use accepted_tests::{
+    AboutTest, AcceptedBy, AcceptedState, AcceptedTest, AcceptedVia, TestHistory,
+};
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
     check_min_conductor_for, default_release_url, ensure_base, fetch_base, http_download,
@@ -83,8 +87,8 @@ pub use resources::{
 };
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
 pub use review_state::{
-    aggregate_text, review_state_json, Aggregate, AggregateError, GitHead, HeadFiles,
-    ReviewStateFailure,
+    aggregate_text, review_state_json, sign_off_replies, Aggregate, AggregateError, GitHead,
+    HeadFiles, ReviewStateFailure, SignOffReplies,
 };
 pub use script_extensions::script_extensions;
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};

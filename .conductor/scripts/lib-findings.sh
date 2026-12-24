@@ -36,7 +36,9 @@
 #   review_record($pr; $review; $blocking)  what a gate that can accept findings records (#3853):
 #               review_stop_pr, review_stop_head (the full SHA or ""), review_stop_review_id,
 #               review_stop_incomplete ("true", "false", or "" when the review didn't say) and
-#               review_stop_findings (the finding_key of each of $blocking). conductor-core's
+#               review_stop_findings (the finding_key of each of $blocking) and
+#               review_stop_sign_offs (those of them that are is_sign_off, #4312: approving the
+#               gate accepts their tests for the rest of the PR). conductor-core's
 #               workflow::review_acceptance reads these fields from the step's row.
 #   why_not_accepted review_record -> why approving the gate can't accept the findings, "" when it can
 #   approve_accepts  review_record -> the prompt's text for an approval that accepts the findings
@@ -44,7 +46,7 @@
 # Bash 3.2 compatible.
 
 # shellcheck disable=SC2034  # used by the scripts that source this file
-NO_REVIEW_RECORD='{"review_stop_pr": "", "review_stop_head": "", "review_stop_review_id": "", "review_stop_incomplete": "", "review_stop_findings": []}'
+NO_REVIEW_RECORD='{"review_stop_pr": "", "review_stop_head": "", "review_stop_review_id": "", "review_stop_incomplete": "", "review_stop_findings": [], "review_stop_sign_offs": []}'
 
 # shellcheck disable=SC2034  # used by the scripts that source this file
 FINDINGS_JQ_DEFS='
@@ -86,7 +88,8 @@ FINDINGS_JQ_DEFS='
                         | if test("^[0-9a-f]{40}$") then . else "" end),
      review_stop_review_id: (($review.review_id // "") | tostring),
      review_stop_incomplete: (if ($review.incomplete | type) == "boolean" then ($review.incomplete | tostring) else "" end),
-     review_stop_findings: [ $blocking[] | finding_key ]};
+     review_stop_findings: [ $blocking[] | finding_key ],
+     review_stop_sign_offs: [ $blocking[] | select(is_sign_off) | finding_key ]};
   def why_not_accepted:
     if .review_stop_incomplete == "true" then "the review is incomplete (a reviewer that should have run did not)"
     elif .review_stop_incomplete == "" then "the run does not say whether the review was complete"
@@ -98,5 +101,7 @@ FINDINGS_JQ_DEFS='
     "**Approve** to accept these findings at commit `\(.review_stop_head[0:7])` and stop iterating. Your answer and note are "
     + "posted on the PR, not sent to the developer. In the queue the PR then goes on to `verify-and-merge`, which "
     + "still checks CI and the acceptance criteria; outside the queue, run `verify-and-merge` yourself. "
-    + "New commits need a review as usual, and a change to the review pipeline still needs its sign-off.";
+    + "New commits need a review as usual, and a change to the review pipeline still needs its sign-off."
+    + (if (.review_stop_sign_offs | length) == 0 then ""
+       else " A removed or flipped test you accept here is not asked about again on this PR while it stays removed or flipped." end);
 '

@@ -981,6 +981,41 @@ and rejecting with feedback such as "restore `X`" sends the developer back. The 
 address-reviews, implement, implement-ticket and plan briefs forbid the agents to add or invent a
 citation; they may only restore a test that was deleted or flipped by mistake.
 
+**An acceptance holds for the rest of the PR (#4312).** A person decides once per test, not once
+per commit. The acceptance is recorded for each test (file, name, removed or flipped, and a flipped
+test's new name) with who gave it, when, how and at which commit, and later reviews don't ask
+again:
+
+- **At a gate** (iterate-pr's review stop or its [pushback gate](#pushback-gate)), approving accepts the
+  tests that the sign-off findings the gate showed are about. The gate's other findings are accepted
+  at that commit only.
+- **With a reply** that `review-reply-check` judges to answer a sign-off finding, by a person with
+  write access, naming the test file: it accepts every test of that file that was listed at the last
+  review's commit. A test removed after that review isn't covered, whatever the reply says, and a
+  reply to an ordinary finding accepts nothing.
+
+It ends when the test is restored: `conductor pipeline accepted-tests` checks the PR's commits in
+git, so a test that is restored and removed again needs a new decision, even with no review in
+between. So does a removed test that comes back flipped, and a second test of the same name in the
+same file. A merge of the base, new commits elsewhere and a rebase keep it. When git can't answer, or
+more than 200 commits would have to be checked, the test is asked about again.
+
+review-pr's `accepted-tests` step, right before the aggregator, makes the list. The aggregator moves
+a sign-off finding whose tests are all accepted, a new one or one of the previous round, to
+`accepted_sign_offs`; the review shows it under "Accepted by a person" and it doesn't block. A
+finding that matches no listed test, or one that isn't accepted, blocks as before. The PR body's
+section names who accepted each test and at which commit, and the Test Coverage reviewer gets the
+accepted tests under a heading of their own.
+
+The proof is in conductor's database: the row of the script step that recorded the acceptance (the
+gate's `record-review-acceptance` or `record-pushback-acceptance`, or `accepted-tests` for a reply),
+never a comment or the PR body, which only show it. So it is known on the machine that ran the
+review; on another one, or after the runs are deleted, the tests are asked about again. A later
+rejection at the same commit voids a gate's acceptance. It needs conductor 0.44.0 or later; with an
+older one every review asks again. A repo with its own `review-pr` adds the `accepted-tests` step
+under that name and passes `WORKFLOW_RUN_ID` to it, to `detect-removed-tests` and to
+`review-scope`.
+
 **In the milestone queue** the merge asks. When the review of the head is blocked only by sign-off
 findings that each name a file, `check-pr-ready` lets it pass and `prepare-merge`'s `human_review`
 gate lists them, with any earlier acceptance of the same test (#4301,
@@ -990,7 +1025,7 @@ Approving accepts them for that head and posts them on the PR; rejecting with a 
 It needs `prepare-merge` 1.5.0 with `ask_sign_off`, which the queue passes. A merge run by hand
 without it refuses.
 
-A reply on the PR works too: one naming each test file followed by a retry of the merge
+For a PR in the milestone queue, a reply naming each test file followed by a retry of the merge
 (`conductor queue retry <ticket>`, action `merge_again`) makes verify-and-merge's `check-pr-ready`
 start a full review-pr, and the merge goes on once that review is All Clear (#4141,
 [verify-and-merge](../docs/workflow/verify-and-merge.md#a-sign-off-finding-a-person-answered)). A
@@ -1286,7 +1321,8 @@ The Rust tests replay the old scripts' recorded outputs byte for byte, including
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`changed`, `review-state`, `hook-context`, `commit-message`, `pr-body` and `review-acceptance` subcommands go through
+`changed`, `review-state`, `hook-context`, `commit-message`, `pr-body`, `review-acceptance`, `removed-tests` and
+`accepted-tests` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
@@ -1335,8 +1371,9 @@ Besides its markers and context, the step outputs `review_stop_reason`, `review_
 last three are set whenever a review was read, stop or no stop (`"0"` for no findings), and are
 `""` when none was (#3833). On a stop it also records what the gate is about, for the acceptance
 below: `review_stop_pr`, `review_stop_head` (the reviewed commit), `review_stop_review_id`,
-`review_stop_incomplete` and `review_stop_findings` (an array of every open blocking finding,
-all of which the prompt lists).
+`review_stop_incomplete`, `review_stop_findings` (an array of every open blocking finding,
+all of which the prompt lists) and `review_stop_sign_offs` (those about a removed or flipped test,
+whose acceptance [holds for the rest of the PR](#removed-and-flipped-tests), #4312).
 The gate prompt lists each repeated finding with the triage outcome and reason that came before
 it and the rounds it appeared in, then the other open blocking findings; at the cap it lists every
 open blocking finding. It also says what approving leads to. The gate has
@@ -1368,8 +1405,8 @@ round and resolves within the cap never stops. Each `iterate-pr` call counts its
 <a id="pushback-gate"></a>
 **Pushback gate (#3865).** When the re-review after a pushback-only cycle still blocks, `iterate-pr`
 stops at its `human_review` gate. `pushback-disputed` (`pushback-disputed.sh`) first records the
-same `review_stop_pr`, `review_stop_head`, `review_stop_review_id`, `review_stop_incomplete` and
-`review_stop_findings` as the review stop, from the run's contexts (`PRIOR_CONTEXTS`) and never from
+same `review_stop_pr`, `review_stop_head`, `review_stop_review_id`, `review_stop_incomplete`,
+`review_stop_findings` and `review_stop_sign_offs` as the review stop, from the run's contexts (`PRIOR_CONTEXTS`) and never from
 comment text, and builds the gate's prompt, `pushback_gate_prompt`: every open blocking finding and
 what each answer does. **Approve** accepts those findings at the reviewed commit, posted by
 `record-pushback-acceptance` (the same script as `record-review-acceptance`), with the same limits as at the review stop. **Reject** stops the run and
@@ -3159,6 +3196,7 @@ flowchart TD
   fetch_pr_replies[["fetch-pr-replies"]]
   if_fetch_pr_replies_needs_reply_check{"if fetch-pr-replies.needs_reply_check"}
   review_reply_check["review-reply-check"]
+  accepted_tests[["accepted-tests"]]
   review_aggregator[["review-aggregator"]]
   submit_review[["submit-review"]]
   done(("end"))
@@ -3213,8 +3251,9 @@ flowchart TD
   unless_select_reviewers_skip_hooks -->|"select-reviewers.skip_hooks"| fetch_pr_replies
   fetch_pr_replies --> if_fetch_pr_replies_needs_reply_check
   if_fetch_pr_replies_needs_reply_check -->|"fetch-pr-replies.needs_reply_check"| review_reply_check
-  review_reply_check --> review_aggregator
-  if_fetch_pr_replies_needs_reply_check -->|"else"| review_aggregator
+  review_reply_check --> accepted_tests
+  if_fetch_pr_replies_needs_reply_check -->|"else"| accepted_tests
+  accepted_tests --> review_aggregator
   review_aggregator --> submit_review
   submit_review --> done
 ```

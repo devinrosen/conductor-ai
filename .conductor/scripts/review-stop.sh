@@ -50,8 +50,10 @@
 # What the gate shows (#3853): approving the gate accepts the open blocking findings at the
 # reviewed commit, so on a stop the step also records them: review_stop_pr, review_stop_head
 # (the full SHA), review_stop_review_id, review_stop_incomplete ("true", "false", or "" when
-# the review didn't say) and review_stop_findings (an array with the finding_key of every
-# blocking finding, all of which the prompt lists). Without a stop they are "" and []. They
+# the review didn't say), review_stop_findings (an array with the finding_key of every
+# blocking finding, all of which the prompt lists) and review_stop_sign_offs (those about a
+# removed or flipped test, whose acceptance holds for the rest of the PR, #4312). Without a stop
+# they are "" and []. They
 # come from the review that produced the latest review-aggregator: that entry itself when the
 # review was reused (reuse-review.sh), else the submit-review entry after it. conductor-core's
 # workflow::review_acceptance reads this step's row together with the gate's answer. When the

@@ -25,15 +25,27 @@
 //!
 //! The newest gate of any of these kinds decides: a later rejected or unanswered gate cancels an
 //! earlier approval. What it covers is the commit and the findings that step recorded, nothing newer.
+//!
+//! The decision about a removed or flipped test holds longer, for the rest of the PR (#4312).
+//! [`accepted_tests_for_pr`] reads those records, one per test, from two kinds of script step
+//! row, never from a comment: the gate's record step, when the gate's approval counts as above
+//! and was posted, and review-pr's `accepted-tests` step, for a person's reply. Whether a record
+//! still holds is `pipeline::accepted_tests`' question.
+
+use std::collections::BTreeSet;
 
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::RUN_TREE_CTE;
 use crate::error::Result;
+use crate::pipeline::{AcceptedTest, AcceptedVia};
 use crate::usage::parse_time;
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
 
+/// SQL for the repo of a run `r`: its own, else its worktree's.
+const REPO_OF_RUN_SQL: &str =
+    "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id))";
 const ITERATE_WORKFLOW: &str = "iterate-pr";
 const PREPARE_WORKFLOW: &str = "prepare-merge";
 const REVIEW_WORKFLOW: &str = "review-pr";
@@ -52,6 +64,7 @@ struct StopKind {
     marker: &'static str,
     /// The script step after the gate that posts the acceptance on the PR.
     record_step: &'static str,
+    via: AcceptedVia,
 }
 
 static STOP_KINDS: [StopKind; 3] = [
@@ -61,6 +74,7 @@ static STOP_KINDS: [StopKind; 3] = [
         step: "review-stop",
         marker: "stop_for_review",
         record_step: "record-review-acceptance",
+        via: AcceptedVia::ReviewStop,
     },
     StopKind {
         workflow: ITERATE_WORKFLOW,
@@ -68,6 +82,7 @@ static STOP_KINDS: [StopKind; 3] = [
         step: "pushback-disputed",
         marker: "needs_human",
         record_step: "record-pushback-acceptance",
+        via: AcceptedVia::Pushback,
     },
     // A merge gate that asked about no findings records an empty `review_stop_pr`, so
     // `acceptance_for_pr` passes over it.
@@ -77,12 +92,15 @@ static STOP_KINDS: [StopKind; 3] = [
         step: "merge-gate",
         marker: "ask_person",
         record_step: "record-approval",
+        via: AcceptedVia::MergeGate,
     },
 ];
 
 /// The marker a gate's record step emits once the acceptance is posted.
 const RECORD_MARKER: &str = "acceptance_recorded";
 const SCRIPT_ROLE: &str = "script";
+/// review-pr's step that records the tests a person's reply accepted (#4312).
+const REPLY_STEP: &str = "accepted-tests";
 
 /// A blocking finding the gate showed, as the script before it recorded it (`finding_key` in
 /// `lib-findings.sh`).
@@ -111,6 +129,11 @@ pub struct ReviewAcceptance {
     pub accepted_at: String,
     pub note: Option<String>,
     pub findings: Vec<AcceptedFinding>,
+    /// Those of `findings` that are about a removed or flipped test. Empty from a run whose
+    /// pipeline base predates #4312.
+    pub sign_offs: Vec<AcceptedFinding>,
+    /// Which gate it was.
+    pub via: AcceptedVia,
     /// Whether the acceptance was posted on the PR. Nothing may act on one that wasn't.
     pub recorded: bool,
 }
@@ -176,6 +199,22 @@ struct StopOutput {
     review_stop_review_id: String,
     review_stop_incomplete: String,
     review_stop_findings: Vec<AcceptedFinding>,
+    review_stop_sign_offs: Vec<AcceptedFinding>,
+}
+
+/// What a gate's record step says about tests.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RecordOutput {
+    accepted_tests: Vec<AcceptedTest>,
+}
+
+/// What review-pr's `accepted-tests` step records.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReplyOutput {
+    accepted_tests_pr: String,
+    reply_acceptances: Vec<AcceptedTest>,
 }
 
 /// The newest review stop of one `iterate-pr` run.
@@ -201,27 +240,127 @@ pub fn acceptance_for_pr(
     pr_number: u64,
     head_sha: &str,
 ) -> Result<AcceptanceLookup> {
+    let found = scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
+        if out.review_stop_head.eq_ignore_ascii_case(head_sha) {
+            return judge(conn, &gate).map(Some);
+        }
+        Ok(None)
+    })?;
+    Ok(found.unwrap_or_else(|| {
+        AcceptanceLookup::no(format!("{NO_GATE} for PR #{pr_number} at this commit"))
+    }))
+}
+
+/// Walks the repo's review-stop gates that were about this PR, newest first, with the output of
+/// the step that recorded each one's stop, and stops at the first one `visit` returns `Some` for.
+/// Gates without a readable stop are skipped.
+fn scan_pr_gates<T>(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+    mut visit: impl FnMut(GateRow, StopOutput) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let gates = gates(
         conn,
         "",
         &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
-        "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) = :id",
+        &format!("{REPO_OF_RUN_SQL} = :id"),
         named_params! { ":id": repo_id },
     )?;
-    for gate in &gates {
-        let Some(stop) = stop_before(conn, gate)? else {
+    let pr = pr_number.to_string();
+    for gate in gates {
+        let Some(stop) = stop_before(conn, &gate)? else {
             continue;
         };
         let out = stop_output(gate.kind, &stop).unwrap_or_default();
-        if out.review_stop_pr == pr_number.to_string()
-            && out.review_stop_head.eq_ignore_ascii_case(head_sha)
-        {
-            return judge(conn, gate);
+        if out.review_stop_pr == pr {
+            if let Some(found) = visit(gate, out)? {
+                return Ok(Some(found));
+            }
         }
     }
-    Ok(AcceptanceLookup::no(format!(
-        "{NO_GATE} for PR #{pr_number} at this commit"
-    )))
+    Ok(None)
+}
+
+/// The repo of a run: its own, else its worktree's.
+pub fn repo_of_run(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {REPO_OF_RUN_SQL} FROM workflow_runs r WHERE r.id = :id"),
+            named_params! { ":id": run_id },
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Every removed or flipped test a person accepted on this PR (#4312), at any commit. For each
+/// commit only the newest gate counts, as in [`acceptance_for_pr`], so a later rejection there
+/// voids an earlier approval. A row without the fields, from before #4312, covers nothing.
+pub fn accepted_tests_for_pr(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+) -> Result<Vec<AcceptedTest>> {
+    let mut tests = Vec::new();
+    let mut heads = BTreeSet::new();
+    scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
+        if !heads.insert(out.review_stop_head.to_ascii_lowercase()) {
+            return Ok(None::<()>);
+        }
+        let (lookup, outputs) = judge_with_records(conn, &gate)?;
+        let AcceptanceLookup::Accepted(acceptance) = lookup else {
+            return Ok(None);
+        };
+        for output in outputs {
+            let record: RecordOutput = output
+                .and_then(|o| serde_json::from_str(&o).ok())
+                .unwrap_or_default();
+            // A later round's record step also follows this gate; its commit tells it apart.
+            tests.extend(record.accepted_tests.into_iter().filter(|t| {
+                t.via == acceptance.via && t.commit.eq_ignore_ascii_case(&acceptance.head_sha)
+            }));
+        }
+        Ok(None)
+    })?;
+    tests.extend(reply_acceptances(conn, repo_id, pr_number)?);
+    Ok(tests)
+}
+
+/// The tests accepted by replies on this PR, from the `accepted-tests` rows of its reviews.
+fn reply_acceptances(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+) -> Result<Vec<AcceptedTest>> {
+    // `+status`: as in `RECORDED_SQL`.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.structured_output \
+         FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id \
+         WHERE r.workflow_name = :wf AND r.dry_run = 0 \
+           AND s.step_name = :step AND s.role = :role AND +s.status = 'completed' \
+           AND s.structured_output IS NOT NULL \
+           AND {REPO_OF_RUN_SQL} = :id \
+         ORDER BY s.id"
+    ))?;
+    let rows = stmt.query_map(
+        named_params! {
+            ":wf": REVIEW_WORKFLOW,
+            ":step": REPLY_STEP,
+            ":role": SCRIPT_ROLE,
+            ":id": repo_id,
+        },
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut tests = Vec::new();
+    for output in rows {
+        let out: ReplyOutput = serde_json::from_str(&output?).unwrap_or_default();
+        if out.accepted_tests_pr == pr_number.to_string() {
+            let replies = out.reply_acceptances.into_iter();
+            tests.extend(replies.filter(|t| t.via == AcceptedVia::Reply));
+        }
+    }
+    Ok(tests)
 }
 
 /// The newest review stop in a run tree, such as a `ticket-to-pr` run's. Void when a
@@ -343,6 +482,24 @@ fn stop_output(kind: &StopKind, stop: &StopRow) -> Option<StopOutput> {
 
 /// Whether `gate` is an acceptance, and of what.
 fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
+    judge_with_records(conn, gate).map(|(lookup, _)| lookup)
+}
+
+/// [`judge`], and the outputs of the gate's record steps it read, empty unless it accepted.
+fn judge_with_records(
+    conn: &Connection,
+    gate: &GateRow,
+) -> Result<(AcceptanceLookup, Vec<Option<String>>)> {
+    let mut records = Vec::new();
+    let lookup = judge_into(conn, gate, &mut records)?;
+    Ok((lookup, records))
+}
+
+fn judge_into(
+    conn: &Connection,
+    gate: &GateRow,
+    records: &mut Vec<Option<String>>,
+) -> Result<AcceptanceLookup> {
     let Some(approved_at) = gate.approved_at.as_deref() else {
         return Ok(AcceptanceLookup::no(if gate.status == "waiting" {
             "the review stop has not been answered"
@@ -395,6 +552,7 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
             "the approved review stop recorded no findings",
         ));
     }
+    *records = record_outputs(conn, gate)?;
     Ok(AcceptanceLookup::Accepted(Box::new(ReviewAcceptance {
         run_id: gate.run_id.clone(),
         gate_step_id: gate.id.clone(),
@@ -405,19 +563,22 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
         accepted_at: approved_at.to_string(),
         note: gate.feedback.clone().filter(|note| !note.trim().is_empty()),
         findings: out.review_stop_findings,
-        recorded: recorded(conn, gate)?,
+        sign_offs: out.review_stop_sign_offs,
+        via: gate.kind.via,
+        recorded: !records.is_empty(),
     })))
 }
 
 /// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
 /// step in the database (#4339).
-const RECORDED_SQL: &str = "SELECT markers_out FROM workflow_run_steps \
+const RECORDED_SQL: &str = "SELECT markers_out, structured_output FROM workflow_run_steps \
      WHERE workflow_run_id = :run AND step_name = :step AND position > :pos \
        AND role = :role AND +status = 'completed' \
        AND datetime(started_at) >= datetime(:since)";
 
-/// Did the run post this acceptance on the PR?
-fn recorded(conn: &Connection, gate: &GateRow) -> Result<bool> {
+/// The outputs of the steps after the gate that posted its acceptance on the PR; empty when none
+/// did.
+fn record_outputs(conn: &Connection, gate: &GateRow) -> Result<Vec<Option<String>>> {
     let mut stmt = conn.prepare(RECORDED_SQL)?;
     let rows = stmt.query_map(
         named_params! {
@@ -427,14 +588,16 @@ fn recorded(conn: &Connection, gate: &GateRow) -> Result<bool> {
             ":role": SCRIPT_ROLE,
             ":since": gate.approved_at,
         },
-        |r| r.get::<_, Option<String>>(0),
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?)),
     )?;
-    for markers in rows {
-        if has_marker(markers?.as_deref(), RECORD_MARKER) {
-            return Ok(true);
+    let mut outputs = Vec::new();
+    for row in rows {
+        let (markers, output) = row?;
+        if has_marker(markers.as_deref(), RECORD_MARKER) {
+            outputs.push(output);
         }
     }
-    Ok(false)
+    Ok(outputs)
 }
 
 /// Did a `review-pr` run of the tree start after `since`? A time that can't be read counts as
@@ -467,9 +630,9 @@ mod tests {
     use crate::test_helpers::{
         insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_gate_stop,
         insert_test_merge_record, insert_test_pushback_gate, insert_test_pushback_record,
-        insert_test_pushback_stop, insert_test_repo, insert_test_review_stop,
-        insert_test_step_output, insert_test_wf_run, insert_test_worktree, setup_db,
-        test_review_stop_output,
+        insert_test_pushback_stop, insert_test_reply_acceptances, insert_test_repo,
+        insert_test_review_stop, insert_test_step_output, insert_test_wf_run, insert_test_worktree,
+        set_test_accepted_tests, setup_db, test_accepted_test, test_review_stop_output,
     };
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1217,6 +1380,142 @@ mod tests {
             is_refused(acceptance_in_tree(&conn, "nope").unwrap(), false),
             NO_GATE
         );
+    }
+
+    /// The names of the tests accepted on PR #7 of `r1`.
+    fn tests_on_pr(conn: &Connection) -> Vec<String> {
+        let tests = accepted_tests_for_pr(conn, "r1", 7).unwrap();
+        tests.into_iter().map(|t| t.name).collect()
+    }
+
+    /// As [`accepted`], with a record of the accepted test `gone`.
+    fn accepted_with_a_test() -> Connection {
+        let conn = accepted();
+        set_test_accepted_tests(
+            &conn,
+            "i1-6",
+            &[test_accepted_test("gone", "review_stop", HEAD)],
+        );
+        conn
+    }
+
+    /// A review-pr run `id` of repo `r1`, whose replies on PR #7 accepted `gone_by_reply`.
+    fn review_with_a_reply(conn: &Connection, id: &str) {
+        insert_test_wf_run(conn, id, "review-pr", "completed", None);
+        conn.execute(
+            "UPDATE workflow_runs SET repo_id = 'r1' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        insert_test_reply_acceptances(
+            conn,
+            &format!("{id}-9"),
+            id,
+            7,
+            "2026-01-01T00:09:00Z",
+            &[test_accepted_test("gone_by_reply", "reply", HEAD)],
+        );
+    }
+
+    #[test]
+    fn an_acceptance_says_which_findings_are_sign_offs_and_which_gate_it_was() {
+        let conn = accepted();
+        let a = is_accepted(for_pr(&conn));
+        assert!(a.sign_offs.is_empty(), "a run from before #4312");
+        assert_eq!(a.via, AcceptedVia::ReviewStop);
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = json_set(structured_output, \
+             '$.review_stop_sign_offs', json_extract(structured_output, '$.review_stop_findings')) \
+             WHERE id = 'i1-4'",
+            [],
+        )
+        .unwrap();
+        let a = is_accepted(for_pr(&conn));
+        assert_eq!(a.sign_offs, a.findings);
+        assert_eq!(
+            is_accepted(for_pr(&pushback_accepted())).via,
+            AcceptedVia::Pushback
+        );
+    }
+
+    #[test]
+    fn the_tests_accepted_on_a_pr_come_from_its_gates_and_replies() {
+        let conn = accepted_with_a_test();
+        review_with_a_reply(&conn, "rev");
+        // A pushback gate of a later round, at another commit.
+        iterate_run(&conn, "i2");
+        pushback(&conn, "i2", 14, OTHER_HEAD, "false");
+        pushback_gate(&conn, "i2", 15, "completed", Some("devin"), true);
+        pushback_record(&conn, "i2", 16);
+        let later = test_accepted_test("gone_later", "pushback", OTHER_HEAD);
+        set_test_accepted_tests(&conn, "i2-16", &[later]);
+        let mut names = tests_on_pr(&conn);
+        names.sort();
+        assert_eq!(names, ["gone", "gone_by_reply", "gone_later"]);
+
+        // Nothing of another PR or repo.
+        insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        assert!(accepted_tests_for_pr(&conn, "r1", 8).unwrap().is_empty());
+        assert!(accepted_tests_for_pr(&conn, "r2", 7).unwrap().is_empty());
+        assert_eq!(repo_of_run(&conn, "rev").unwrap().as_deref(), Some("r1"));
+        assert_eq!(repo_of_run(&conn, "nope").unwrap(), None);
+    }
+
+    #[test]
+    fn a_later_rejection_at_the_same_commit_voids_the_accepted_tests() {
+        let conn = accepted_with_a_test();
+        iterate_run(&conn, "i2");
+        stop(&conn, "i2", 10, HEAD, "false");
+        gate(&conn, "i2", 11, "completed", Some("devin"), false, None);
+        assert!(tests_on_pr(&conn).is_empty());
+        // At another commit it decides nothing about this one.
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 'i2-10'",
+            [stop_json(OTHER_HEAD, "false")],
+        )
+        .unwrap();
+        assert_eq!(tests_on_pr(&conn), ["gone"]);
+    }
+
+    #[test]
+    fn only_a_scripts_own_completed_row_records_an_accepted_test() {
+        for sql in [
+            // An agent step with the script's name and output.
+            "UPDATE workflow_run_steps SET role = 'actor' WHERE id IN ('i1-6', 'rev-9')",
+            "UPDATE workflow_run_steps SET status = 'failed' WHERE id IN ('i1-6', 'rev-9')",
+            "UPDATE workflow_runs SET dry_run = 1",
+            "UPDATE workflow_runs SET workflow_name = 'my-' || workflow_name",
+            // An output from before #4312.
+            "UPDATE workflow_run_steps SET structured_output = '{}' WHERE id IN ('i1-6', 'rev-9')",
+            "UPDATE workflow_run_steps SET structured_output = 'x' WHERE id IN ('i1-6', 'rev-9')",
+        ] {
+            let conn = accepted_with_a_test();
+            review_with_a_reply(&conn, "rev");
+            assert_eq!(tests_on_pr(&conn).len(), 2);
+            conn.execute(sql, []).unwrap();
+            assert!(tests_on_pr(&conn).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_gates_record_counts_only_for_its_own_gate_and_commit() {
+        for test in [
+            test_accepted_test("gone", "review_stop", OTHER_HEAD),
+            test_accepted_test("gone", "reply", HEAD),
+        ] {
+            let conn = accepted();
+            set_test_accepted_tests(&conn, "i1-6", std::slice::from_ref(&test));
+            assert!(tests_on_pr(&conn).is_empty(), "{test}");
+        }
+        // The gate's approval must be a person's, and posted on the PR.
+        for sql in [
+            "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_approval' WHERE id = 'i1-5'",
+            "UPDATE workflow_run_steps SET markers_out = '[]' WHERE id = 'i1-6'",
+        ] {
+            let conn = accepted_with_a_test();
+            conn.execute(sql, []).unwrap();
+            assert!(tests_on_pr(&conn).is_empty(), "{sql}");
+        }
     }
 
     #[test]
