@@ -1450,7 +1450,14 @@ mod tests {
                 }),
             ),
             // Told by `waiting_after`, which these entries don't have.
-            (RunkonWait::After { item: other }, in_line.clone(), None),
+            (
+                RunkonWait::After {
+                    item: other,
+                    phase: None,
+                },
+                in_line.clone(),
+                None,
+            ),
             (
                 RunkonWait::BaseConflict(BaseConflict {
                     files: vec!["a.rs".into()],

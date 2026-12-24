@@ -257,6 +257,17 @@ impl RunStore for ConductorPersistence {
         self.inner.reopen_ended_run(run_id, token, generation)
     }
 
+    // The trait's default refuses every run.
+    fn cancel_ended_run(&self, run_id: &str, error: &str, now: DateTime<Utc>) -> Result<bool> {
+        let cancelled = self.inner.cancel_ended_run(run_id, error, now)?;
+        if cancelled {
+            // `ended_at` moved, which the figures recorded at the first end depend on.
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            run_figures::record_best_effort(&conn, run_id);
+        }
+        Ok(cancelled)
+    }
+
     fn set_run_waiting(
         &self,
         run_id: &str,
