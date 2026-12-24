@@ -494,7 +494,7 @@ fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
 ///
 /// `start_over` is not runkon's `StartOver`, which goes back to the first phase and would check
 /// the ticket again.
-fn runkon_option(
+pub(crate) fn runkon_option(
     action: RetryAction,
     step: Option<&str>,
     run_id: Option<&str>,
@@ -511,7 +511,7 @@ fn runkon_option(
 
 /// What `option` of an item in `phase` is to conductor: the action, and the step a resume
 /// resumes from.
-fn retry_action(
+pub(crate) fn retry_action(
     option: &runkon_queue::RetryOption,
     phase: &PhaseState,
 ) -> (RetryAction, Option<String>) {

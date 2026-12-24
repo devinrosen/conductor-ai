@@ -264,11 +264,11 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use conductor_core::error::ConductorError;
     use conductor_core::test_helpers::{
-        insert_test_agent_run_with, insert_test_repo, insert_test_worktree, TestAgentRun,
+        insert_test_agent_run_with, insert_test_repo, insert_test_worktree, TestAgentRun, TestDb,
     };
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
-    use tempfile::{NamedTempFile, TempDir};
+    use tempfile::TempDir;
     use tower::ServiceExt;
 
     use crate::routes::api_router;
@@ -280,12 +280,12 @@ mod tests {
         state: AppState,
         /// Serves as the repo's checkout and, through `sessions/`, as the Claude dir.
         dir: TempDir,
-        _db: NamedTempFile,
+        _db: TestDb,
     }
 
     /// Repo `r1` at a real directory with worktree `w1`, and repo `r2` with worktree `w2`.
     async fn fixture() -> Fixture {
-        let (state, db) = empty_state();
+        let (db, state) = empty_state();
         let dir = TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join("sessions")).unwrap();
         let path = dir.path().to_str().unwrap();

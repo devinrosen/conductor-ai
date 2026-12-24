@@ -11,14 +11,13 @@
 //! survives `queue stop` + `queue run`. One with an `until` that has passed reads as no pause, so
 //! `--for` ends it by itself.
 
-use chrono::{DateTime, Duration, SubsecRound as _, Utc};
+use chrono::{DateTime, Duration, Utc};
 use runkon_queue::{Pause, PauseAllow, RunnerStore as _};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::store::Stores;
 use crate::error::{ConductorError, Result};
-use crate::usage::parse_time;
 
 /// The longest reason a pause may have.
 pub const PAUSE_REASON_MAX_CHARS: usize = 200;
@@ -29,7 +28,7 @@ pub const PAUSE_MAX_SECS: i64 = 30 * 24 * 3600;
 /// The reason runkon stores for a pause without one, which it requires.
 const NO_REASON: &str = "paused by `conductor queue pause`";
 
-/// A pause in force: `conductor queue pause`, `conductor_queue_pause` or `POST /api/queue/pause`.
+/// A pause in force: `conductor queue pause`, `conductor_queue_pause` or `PUT /api/queue/pause`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueuePause {
@@ -50,9 +49,10 @@ impl QueuePause {
     }
 
     /// This pause as runkon stores it.
+    #[cfg(test)]
     pub(super) fn to_runkon(&self) -> Result<Pause> {
         let time = |text: &str| {
-            parse_time(text).ok_or_else(|| {
+            crate::usage::parse_time(text).ok_or_else(|| {
                 ConductorError::InvalidInput(format!("the pause has an unreadable time: {text:?}"))
             })
         };
@@ -60,18 +60,14 @@ impl QueuePause {
             self.reason.as_deref().unwrap_or(NO_REASON),
             time(&self.since)?,
         )
-        .allowing(if self.let_merges_finish {
-            PauseAllow::StartedRunsAndFinishPhases
-        } else {
-            PauseAllow::StartedRuns
-        });
+        .allowing(allowed(self.let_merges_finish));
         Ok(match &self.until {
             Some(until) => pause.until(time(until)?),
             None => pause,
         })
     }
 
-    fn from_runkon(pause: &Pause) -> Self {
+    pub(super) fn from_runkon(pause: &Pause) -> Self {
         QueuePause {
             reason: Some(pause.reason.clone()).filter(|r| r != NO_REASON),
             since: pause.since.to_rfc3339(),
@@ -169,56 +165,49 @@ pub fn read_pause(conn: &Connection) -> Result<Option<QueuePause>> {
     read_pause_at(conn, Utc::now())
 }
 
-/// Pause the queue at `now`, replacing any pause already in force (its reason, length and
-/// merge setting; `since` starts again). Returns the stored pause.
-pub fn pause_queue(
-    conn: &Connection,
-    request: &PauseRequest,
-    now: DateTime<Utc>,
-) -> Result<QueuePause> {
-    let reason = request
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(str::to_string);
-    if reason
-        .as_deref()
-        .is_some_and(|r| r.chars().count() > PAUSE_REASON_MAX_CHARS)
-    {
-        return Err(ConductorError::InvalidInput(format!(
-            "the reason is longer than {PAUSE_REASON_MAX_CHARS} characters"
-        )));
+impl PauseRequest {
+    /// This request at `now` as runkon-ops takes it.
+    pub(super) fn to_runkon(&self, now: DateTime<Utc>) -> Result<runkon_ops::PauseRequest> {
+        let reason = self.reason.as_deref().map(str::trim);
+        let until = match self.for_.as_deref() {
+            Some(length) => Some(now + Duration::seconds(parse_pause_for(length)?)),
+            None => None,
+        };
+        Ok(runkon_ops::PauseRequest {
+            reason: reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON).into(),
+            until,
+            allow: allowed(self.let_merges_finish),
+        })
     }
-    // The stored precision, so that the answer is what a later read gives.
-    let now = now.trunc_subsecs(6);
-    let until = match request.for_.as_deref() {
-        Some(s) => Some((now + Duration::seconds(parse_pause_for(s)?)).to_rfc3339()),
-        None => None,
-    };
-    let pause = QueuePause {
-        reason,
-        since: now.to_rfc3339(),
-        until,
-        let_merges_finish: request.let_merges_finish,
-    };
-    Stores::on(conn)?
-        .queue
-        .set_paused(Some(pause.to_runkon()?), now)?;
-    Ok(pause)
 }
 
-/// End the pause. Returns the pause that was in force at `now`, `None` when there was none (an
-/// expired one is deleted too).
-pub fn resume_queue(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
-    let in_force = read_pause_at(conn, now)?;
-    Stores::on(conn)?.queue.set_paused(None, now)?;
-    Ok(in_force)
+/// What a pause of conductor's lets go on.
+fn allowed(let_merges_finish: bool) -> PauseAllow {
+    if let_merges_finish {
+        PauseAllow::StartedRunsAndFinishPhases
+    } else {
+        PauseAllow::StartedRuns
+    }
+}
+
+/// Which of conductor's limits `pause`, set at `now`, goes over.
+pub(super) fn over_limit(pause: &Pause, now: DateTime<Utc>) -> Option<String> {
+    if pause.reason.chars().count() > PAUSE_REASON_MAX_CHARS {
+        return Some(format!(
+            "the reason is longer than {PAUSE_REASON_MAX_CHARS} characters"
+        ));
+    }
+    let longest = now + Duration::seconds(PAUSE_MAX_SECS);
+    pause
+        .until
+        .filter(|until| *until > longest)
+        .map(|_| "a pause lasts at most 30 days".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::{pause_queue, resume_queue};
     use crate::test_helpers::create_test_conn;
 
     fn at(s: &str) -> DateTime<Utc> {

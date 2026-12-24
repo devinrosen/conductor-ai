@@ -11,6 +11,7 @@ use std::time::Duration;
 use conductor_core::config::RuntimeConfig;
 use conductor_core::runtime::script::ScriptRuntime;
 use conductor_core::runtime::AgentRuntime;
+use conductor_core::test_helpers::TestDb;
 
 fn make_runtime(command: Option<&str>) -> ScriptRuntime {
     ScriptRuntime::new(RuntimeConfig {
@@ -190,7 +191,7 @@ fn test_script_runtime_resolve_via_config() {
 #[test]
 fn test_script_runtime_rejects_invalid_run_id() {
     let runtime = make_runtime(Some("echo hello"));
-    let tmp_db = tempfile::NamedTempFile::new().expect("temp db");
+    let tmp_db = TestDb::new();
     let req = common::make_request(
         "../../etc/cron.d/payload",
         "test",

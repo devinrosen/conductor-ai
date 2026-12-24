@@ -100,7 +100,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
 | **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the halves skip |
-| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); records the SQL the tests run and uploads it as `sql-records-N` |
+| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N` |
 | **Query Plans** | `check-query-plans` over the SQL both halves recorded ([Query plan check](#query-plan-check)); skipped when a half fails. Not a required check of its own: Test waits for it |
 | **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and the two halves and Query Plans succeeded or were skipped |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
@@ -108,7 +108,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
 **Pipeline Base** runs that nested case, about 10 minutes, on its own runner, and the release workflow's suite step (`release-test-suite.sh`) runs it too. It runs when the `pipeline_base` filter matches: `.conductor/**`, `pipeline/**`, `scripts/release/package-base.sh`, `.github/actions/**` or `ci.yml`. `.conductor/**` is wider than Pipeline Scripts' filter because the base also ships workflows, agents, prompts and schemas. Local `run.sh` and verify skip the nested case; run it with `PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh`.
 
@@ -167,7 +167,7 @@ The milestone queue's outward shapes are a contract: the iPhone app, scripts, no
 |---|---|
 | `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them, the list of the pools, and the workflows assigned to them |
 | `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold, pool set, reset, assign and unassign), with refusals |
-| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, `POST /api/queue/{item_id}/retry` with its refusals, `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
+| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, the routes that change the queue: each one's change, and the refusals of a retry, `close-as-fixed` and `fix-from-note`; `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
 
 A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The list of the pools has one golden, also there: `conductor queue pool list --json`, `conductor_queue_pool_list` and `GET /api/pools` are compared with it. So has the list of the assignments, with `GET /api/pool-assignments`. These tests only compare: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
@@ -192,8 +192,30 @@ Tests never touch the real conductor home (`~/.conductor`).
 
 - **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. The same hook removes an inherited `CONDUCTOR_DB_PATH`, which would win over that home. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
 - **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
-- **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::open_test_db_file(path)` (a fresh temp file). Both copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
+- **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::TestDb` (a file, [below](#a-database-file-for-a-test)). `create_test_conn()`, `TestDb::open()` and `test_helpers::open_test_db_file(path)` copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
 - **Tests that spawn the `conductor` binary** build the command with `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`. It clears the environment and pins `PATH` to `/usr/bin:/bin`, so output doesn't depend on which tools (`gh`, `tmux`, `claude`) or variables (`TMUX`, `CLAUDE_PID`, `CONDUCTOR_DB_PATH`) the developer has. A test that needs a variable sets it explicitly. Without this, a test can pass locally and fail only in CI.
+
+### A database file for a test
+
+`TestDb` makes a temp folder with one database file in it, and removes the folder with everything in it when it is dropped:
+
+```rust
+let (_db, conn) = TestDb::open(); // migrated, with a connection
+let db = TestDb::new();           // an empty file at db.path()
+```
+
+**Don't use a `NamedTempFile` as a database.** SQLite keeps two more files beside a database, `-wal` and `-shm`, and deletes them when the last connection closes. When the database file is already gone by then, it leaves both. A `NamedTempFile` deletes only its own file, so the other two stayed in the temp folder for good: 76 GB in four days ([#4357](https://github.com/devinrosen/conductor-ai/issues/4357)). A `NamedTempFile` is fine for a log or a script.
+
+**Keep the `TestDb` longer than the connections.** Locals drop in reverse order, so a helper returns the `TestDb` first: `let (_db, state) = seeded_state();` drops `state`, then the folder. In a struct, fields drop in the order they are declared, so the `TestDb` goes after the fields that hold a connection. A server or thread that outlives the test function owns the `TestDb` itself. Opening the database after the folder is gone fails and makes no new file.
+
+**The check.** CI runs the tests with `TMPDIR` set to an empty folder, and fails with the count when a `*-wal` or `*-shm` file is left in it at any depth. Verify runs the check only when the script changes. To run it by hand:
+
+```bash
+scripts/check-test-leftovers.sh                      # the whole suite with nextest
+scripts/check-test-leftovers.sh --runner cargo-test  # with plain cargo test
+scripts/check-test-leftovers.sh -p conductor-core    # one crate's tests
+scripts/check-test-leftovers.sh --scan <folder>      # only count what is in a folder
+```
 
 ## Tests that depend on the version
 

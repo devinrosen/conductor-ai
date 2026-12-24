@@ -814,12 +814,20 @@
               {
                 "action": "resume",
                 "description": "Resumes the run from step verify. Earlier finished steps are kept.",
-                "from_step": "verify"
+                "from_step": "verify",
+                "option": {
+                  "option": "resume_from",
+                  "run_id": "<run alpha#14>",
+                  "step": "verify"
+                }
               },
               {
                 "action": "start_over",
                 "description": "Starts the ticket over with a new run in the same worktree.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },
@@ -922,7 +930,10 @@
               {
                 "action": "merge_again",
                 "description": "Runs the merge checks again and merges the PR if they pass.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },
@@ -1180,12 +1191,16 @@
               {
                 "action": "close_as_fixed",
                 "description": "Closes the issue as completed with a link to the evidence, and finishes the item; the items waiting on it become ready.",
-                "from_step": null
+                "from_step": null,
+                "option": null
               },
               {
                 "action": "start_over",
                 "description": "Starts the ticket over with a new run, for when it isn't fixed.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },
@@ -1302,7 +1317,10 @@
               {
                 "action": "check_again",
                 "description": "Checks the ticket again, even if it didn't change. Editing or commenting on the ticket checks it again too, and `conductor queue approve` starts it anyway.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },
@@ -1470,7 +1488,10 @@
               {
                 "action": "start_over",
                 "description": "Starts the ticket over with a new run.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },
@@ -1644,7 +1665,10 @@
               {
                 "action": "start_over",
                 "description": "Starts the ticket over with a new run.",
-                "from_step": null
+                "from_step": null,
+                "option": {
+                  "option": "run_phase_again"
+                }
               }
             ]
           },

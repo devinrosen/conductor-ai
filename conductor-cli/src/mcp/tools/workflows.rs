@@ -561,6 +561,7 @@ pub(super) fn tool_instantiate_template(
 mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
+    use conductor_core::test_helpers::TestDb;
     use serde_json::Value;
 
     fn empty_args() -> serde_json::Map<String, Value> {
@@ -1682,11 +1683,7 @@ workflow wt-only-wf {
     // -----------------------------------------------------------------------
 
     /// Helper: register a repo and seed one ticket, returning the ticket's internal ULID.
-    fn setup_repo_with_ticket(
-        _f: &tempfile::NamedTempFile,
-        repo_slug: &str,
-        source_id: &str,
-    ) -> String {
+    fn setup_repo_with_ticket(_f: &TestDb, repo_slug: &str, source_id: &str) -> String {
         use conductor_core::config::Config;
         use conductor_core::db::open_database;
         use conductor_core::repo::RepoManager;
@@ -1839,7 +1836,7 @@ workflow wt-only-wf {
     /// A repo with a one-agent-step workflow, and a fresh usage reading of 95%
     /// in the 5-hour window that resets in four hours. Any run's projection is
     /// over the threshold and the window outlasts it, so the run is refused.
-    fn admission_fixture() -> (tempfile::TempDir, tempfile::NamedTempFile, Conductor) {
+    fn admission_fixture() -> (tempfile::TempDir, TestDb, Conductor) {
         use conductor_core::config::Config;
         use conductor_core::db::open_database;
         use conductor_core::repo::RepoManager;

@@ -259,7 +259,7 @@ impl Stores<'_> {
 
 /// `item` moved to where `view` says it is. What belongs to the store, its order and its history
 /// stay.
-fn remap(
+pub(super) fn remap(
     conn: &Connection,
     item: &RunkonItem,
     view: &QueueItem,

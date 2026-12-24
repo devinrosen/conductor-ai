@@ -14,6 +14,7 @@ use std::time::Duration;
 use conductor_core::config::RuntimeConfig;
 use conductor_core::runtime::cli::CliRuntime;
 use conductor_core::runtime::AgentRuntime;
+use conductor_core::test_helpers::TestDb;
 
 // Serializes tests that mutate CONDUCTOR_DB_PATH so they don't race.
 static DB_PATH_LOCK: Mutex<()> = Mutex::new(());
@@ -49,13 +50,13 @@ fn make_runtime(script_path: &str, result_field: &str, token_fields: Option<&str
     )
 }
 
-/// Open (or create) the integration test DB at a temp file, run migrations,
-/// insert an agent_run row for `run_id`, and return the temp file guard
+/// Open (or create) the integration test DB in a temp folder, run migrations,
+/// insert an agent_run row for `run_id`, and return its guard
 /// (must stay alive for the duration of the test).
 ///
 /// The DB path is set via `CONDUCTOR_DB_PATH` so `CliRuntime::spawn/poll`
 /// use the same file.
-fn assert_run_cancelled(db_guard: &tempfile::NamedTempFile, run_id: &str) {
+fn assert_run_cancelled(db_guard: &TestDb, run_id: &str) {
     let conn =
         conductor_core::db::open_database(db_guard.path()).expect("open test db for cancel check");
     let agent_mgr = conductor_core::agent::AgentManager::new(&conn);
@@ -74,7 +75,7 @@ fn assert_run_cancelled(db_guard: &tempfile::NamedTempFile, run_id: &str) {
     );
 }
 
-fn setup_test_db(run_id: &str) -> (tempfile::NamedTempFile, std::sync::MutexGuard<'static, ()>) {
+fn setup_test_db(run_id: &str) -> (TestDb, std::sync::MutexGuard<'static, ()>) {
     let lock = DB_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = common::setup_test_db(run_id, "claude");
     let path = tmp.path().to_string_lossy().to_string();
@@ -220,7 +221,7 @@ fn spawn_slow_script(
     id_prefix: &str,
 ) -> (
     tempfile::NamedTempFile,
-    tempfile::NamedTempFile,
+    TestDb,
     CliRuntime,
     String,
     std::sync::MutexGuard<'static, ()>,
@@ -346,7 +347,7 @@ fn test_cli_runtime_cancel_with_no_pid_marks_cancelled() {
 #[test]
 fn test_cli_runtime_rejects_invalid_run_id() {
     let runtime = make_runtime("/bin/echo", "response", None);
-    let tmp_db = tempfile::NamedTempFile::new().expect("temp db");
+    let tmp_db = TestDb::new();
     let req = common::make_request(
         "../../etc/cron.d/payload",
         "test",

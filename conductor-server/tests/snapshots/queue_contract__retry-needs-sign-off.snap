@@ -1,7 +1,13 @@
 {
   "body": {
-    "code": "queue_item_needs_sign_off",
-    "error": "alpha#16 is waiting for a sign-off; run `conductor queue approve alpha#16`"
+    "code": "option_not_offered",
+    "ids": [
+      {
+        "id": "<item alpha#16>",
+        "kind": "item"
+      }
+    ],
+    "message": "item <item alpha#16> can't be retried with start_over; its park offers: none"
   },
   "status": 409
 }

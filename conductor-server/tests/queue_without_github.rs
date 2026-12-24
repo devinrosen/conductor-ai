@@ -14,7 +14,7 @@ use conductor_core::test_helpers::{insert_blocks_edge, insert_test_repo, make_ti
 use conductor_core::tickets::TicketSyncer;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
-use conductor_server::{pools, queue_reads};
+use conductor_server::{pools, queue_routes};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -52,8 +52,8 @@ fn queue_requests_never_run_gh() {
 
     let state_conn = conductor_core::db::open_database(&db_path).unwrap();
     let http = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let queue_routes = queue_reads::router(open_pools(&db_path).unwrap(), http, None);
-    let app = app_router().merge(queue_routes).with_state(AppState::new(
+    let queue = queue_routes::router(open_pools(&db_path).unwrap(), http, None);
+    let app = app_router().merge(queue).with_state(AppState::new(
         state_conn,
         config.clone(),
         db_path,

@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "queue_retry_unavailable",
+    "error": "alpha#14's run didn't find it already fixed, so there is nothing to close it as"
+  },
+  "status": 409
+}

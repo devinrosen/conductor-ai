@@ -14,8 +14,8 @@ pub(super) fn setup_db() -> Connection {
 
 /// Create a temp-file SQLite database pre-populated with repo `r1` and worktree `w1`.
 /// Used by tests that call `execute_workflow_standalone` (which opens its own connection).
-pub(super) fn make_standalone_db() -> (tempfile::NamedTempFile, std::path::PathBuf) {
-    let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+pub(super) fn make_standalone_db() -> (TestDb, std::path::PathBuf) {
+    let tmp = TestDb::new();
     let path = tmp.path().to_path_buf();
     {
         let conn = crate::test_helpers::open_test_db_file(&path);

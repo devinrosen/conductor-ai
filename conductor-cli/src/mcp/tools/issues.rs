@@ -154,6 +154,7 @@ fn create_gh_issue_with(
 mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
+    use conductor_core::test_helpers::TestDb;
     use serde_json::Value;
 
     fn empty_args() -> serde_json::Map<String, Value> {
@@ -397,7 +398,7 @@ mod tests {
     }
 
     fn private_and_public() -> (
-        tempfile::NamedTempFile,
+        TestDb,
         Conductor,
         conductor_core::private_names::FixedVisibility,
     ) {

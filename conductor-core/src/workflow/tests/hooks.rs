@@ -12,7 +12,7 @@ use crate::pipeline::resolve::install_fixture_base;
 use crate::workflow::{smoke_run_workflow, SmokeResult};
 
 struct Env {
-    _tmp: tempfile::NamedTempFile,
+    _tmp: TestDb,
     db_path: std::path::PathBuf,
     ws: tempfile::TempDir,
 }

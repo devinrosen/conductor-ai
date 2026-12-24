@@ -65,6 +65,7 @@ impl GateResolver for HumanApprovalGateResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::TestDb;
     use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
     use runkon_flow::dsl::ApprovalMode;
     use runkon_flow::traits::gate_resolver::GateParams;
@@ -73,7 +74,6 @@ mod tests {
     use rusqlite::Connection;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use tempfile::NamedTempFile;
 
     /// Insert a workflow_run_steps row for testing.
     ///
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn test_human_approval_resolver_approved_when_gate_approved_at_set() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
 
         crate::test_helpers::seed_test_db_file(&db_path);
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn test_human_approval_resolver_rejected_uses_fallback_when_no_feedback() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
 
         crate::test_helpers::seed_test_db_file(&db_path);
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn test_human_approval_resolver_rejected_surfaces_stored_feedback() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
 
         crate::test_helpers::seed_test_db_file(&db_path);
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_human_approval_resolver_pending_when_waiting() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
 
         crate::test_helpers::seed_test_db_file(&db_path);
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn test_human_review_resolver_gate_type() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
         crate::test_helpers::seed_test_db_file(&db_path);
         let conn = Connection::open(&db_path).unwrap();
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn test_human_approval_resolver_pending_when_step_not_found() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
 
         crate::test_helpers::seed_test_db_file(&db_path);

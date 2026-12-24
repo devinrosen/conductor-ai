@@ -528,7 +528,7 @@ mod tests {
     use crate::mcp::tools::test_helpers::{err_text, make_test_conductor};
     use conductor_core::error::Result;
     use conductor_core::repo::Repo;
-    use conductor_core::test_helpers::{insert_test_repo, make_ticket};
+    use conductor_core::test_helpers::{insert_test_repo, make_ticket, TestDb};
     use conductor_core::tickets::TicketSyncer;
     use serde_json::json;
 
@@ -566,7 +566,7 @@ mod tests {
         serde_json::from_str(&text(&queue_status(c, all, &NothingMerged))).unwrap()
     }
 
-    fn seeded() -> (tempfile::NamedTempFile, Conductor) {
+    fn seeded() -> (TestDb, Conductor) {
         let (file, c) = make_test_conductor();
         insert_test_repo(&c.conn, "r1", "alpha", "/tmp/mcp-queue-alpha");
         TicketSyncer::new(&c.conn)
@@ -619,7 +619,7 @@ mod tests {
     }
 
     /// [`seeded`], with the pools of the contract fixture.
-    fn with_pools() -> (tempfile::NamedTempFile, Conductor) {
+    fn with_pools() -> (TestDb, Conductor) {
         use conductor_core::test_helpers::queue_fixture as fx;
         let (file, c) = make_test_conductor();
         let fixture = fx::seed(&c.conn);
@@ -700,9 +700,7 @@ mod tests {
 
     /// [`seeded`], with alpha's checkout a clone of a bare origin that has `main` and
     /// `extra` branches. Returns the temp dir that holds both.
-    fn seeded_with_origin(
-        extra: &[&str],
-    ) -> (tempfile::NamedTempFile, Conductor, tempfile::TempDir) {
+    fn seeded_with_origin(extra: &[&str]) -> (TestDb, Conductor, tempfile::TempDir) {
         use conductor_core::test_helpers::{bare_remote_with_commit, git_fixture};
         let (f, c) = seeded();
         let dir = tempfile::tempdir().unwrap();
@@ -830,7 +828,7 @@ mod tests {
     }
 
     /// Tickets 1 to 5 in alpha, with 1, 2 and 3 queued in that order.
-    fn queued_three() -> (tempfile::NamedTempFile, Conductor) {
+    fn queued_three() -> (TestDb, Conductor) {
         let (f, c) = seeded();
         TicketSyncer::new(&c.conn)
             .upsert_tickets(

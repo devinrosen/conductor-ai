@@ -19,7 +19,7 @@ use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
 use crate::state::AppState;
-use crate::{pool_assignments, pools, queue_reads, reaper, step_progress, tailscale};
+use crate::{pool_assignments, pools, queue_routes, reaper, step_progress, tailscale};
 
 /// The options of `conductor server run`.
 #[derive(Debug, Default)]
@@ -368,7 +368,7 @@ async fn serve(options: Options) -> Result<()> {
         state.events.clone(),
     ));
     let assignment_routes = pool_assignments::router(token.as_deref());
-    let queue_routes = queue_reads::router(pool_ops.clone(), http_config.clone(), token.as_deref());
+    let queue = queue_routes::router(pool_ops.clone(), http_config.clone(), token.as_deref());
     let pool_routes = pools::router(
         pool_ops,
         &state.db_path,
@@ -376,7 +376,7 @@ async fn serve(options: Options) -> Result<()> {
         token.as_deref(),
     )
     .merge(assignment_routes)
-    .merge(queue_routes);
+    .merge(queue);
 
     // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
     // Host and Origin checks run inside it and ahead of the token check, so a foreign host or a

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 
 struct Env {
-    _tmp: tempfile::NamedTempFile,
+    _tmp: TestDb,
     db_path: std::path::PathBuf,
     ws: tempfile::TempDir,
 }

@@ -46,6 +46,7 @@ pub(super) use super::types::{StepKey, WorkflowResumeInput};
 pub(super) use super::*;
 pub(super) use super::{WorkflowRunStatus, WorkflowStepStatus};
 pub(super) use crate::config::Config;
+pub(super) use crate::test_helpers::TestDb;
 pub(super) use crate::workflow::{
     ContextEntry, GateType, StepResult, WorkflowExecConfig, WorkflowRun, WorkflowRunStep,
 };

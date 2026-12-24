@@ -9,21 +9,16 @@
 //! `conductor_dir()`. Without isolation those writes land in the
 //! developer's real `~/.conductor/config.toml`.
 //!
-//! [`isolate_conductor_home`] sets `CONDUCTOR_HOME` to a per-process temp
-//! directory exactly once. Every `make_app`-style test helper calls it
-//! before constructing `Config::default()` (which is the first call that
-//! triggers the `OnceLock` resolution), so the global is never observed.
+//! `conductor_core::isolate_test_home!` in `main.rs` sets `CONDUCTOR_HOME`
+//! to a temp folder before any test runs and removes the folder at exit.
+//! Every `make_app`-style test helper calls [`isolate_conductor_home`] to
+//! check that before it constructs `Config::default()`.
 
-use std::sync::Once;
-
-static INIT: Once = Once::new();
-
-/// Point `CONDUCTOR_HOME` at a temp dir for the rest of the test process.
-/// Idempotent — safe to call from every test helper.
+/// Panics unless `CONDUCTOR_HOME` is set for this test process. It makes no
+/// folder of its own, because nothing would remove it (#4357).
 pub(crate) fn isolate_conductor_home() {
-    INIT.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("conductor-tui-tests-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("CONDUCTOR_HOME", dir);
-    });
+    assert!(
+        std::env::var_os("CONDUCTOR_HOME").is_some_and(|home| !home.is_empty()),
+        "CONDUCTOR_HOME is not set: isolate_test_home! did not run"
+    );
 }
