@@ -1126,7 +1126,10 @@ mod tests {
     fn an_approved_merge_gate_accepts_what_it_showed() {
         let conn = merge_accepted();
         let a = is_accepted(for_pr(&conn));
-        assert_eq!((a.run_id.as_str(), a.gate_step_id.as_str()), ("p1", "p1-15"));
+        assert_eq!(
+            (a.run_id.as_str(), a.gate_step_id.as_str()),
+            ("p1", "p1-15")
+        );
         assert_eq!((a.pr_number, a.head_sha.as_str()), (7, HEAD));
         assert_eq!((a.findings.len(), a.accepted_by.as_str()), (1, "devin"));
         assert!(a.recorded);
