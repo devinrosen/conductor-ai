@@ -2355,8 +2355,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-anthropic"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3781d6fe551896746053e74b34316778e89e069d7f5e9e4c27dc465a8fff4783"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2369,8 +2370,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddd8ac2c192c28e261c0ce82883cc578d06314415dad86354056ed74c402b8b1"
 dependencies = [
  "chrono",
  "libc",
@@ -2391,8 +2393,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow-executors"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e21d0c04dfa59ceb14aa01303c5511bb653c79a3eec5b0458895881ddffb7d5"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2405,8 +2408,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-google"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d57651c6293ab2f2aae740caea7e8061f4cd916dc5512e9089f6395b634770d9"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2419,8 +2423,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-http"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e07335a103d5fa426bc7033ba34f86c96a0462c33daecca3e6e5532f9396024b"
 dependencies = [
  "axum",
  "chrono",
@@ -2439,8 +2444,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-notify"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcae9eb64ad8817908182327792f49e2896124bc747b8cbe01daf59cb71d92a5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2451,8 +2457,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-ops"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b351dc4f82a3deda4f7c05e013c43cfe77c3503da8a26f4cb1df8571435ed711"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2467,8 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-pool"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73151dbba6b57cb9080e193484935dc9a0efb9624607731b749fa9b635e1367f"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2480,8 +2488,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-queue"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd60578889427e9e293363d6d34b7aa8251b9c97499b40b77c083e6266ef9b37"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2497,8 +2506,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-runtimes"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef0da7f46088d17e3fad956b1223e2b4a46143584d69623e7c9979ff29b01206"
 dependencies = [
  "libc",
  "serde",
@@ -2510,8 +2520,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-stats"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7805ad80d2b939a17a72dc51a03d69e0e8dd7749dac38ad93df0dae95dead39"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2524,8 +2535,8 @@ dependencies = [
 
 [[package]]
 name = "runkon-test-support"
-version = "0.24.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.25.0-alpha#5e3d735329939460f597897714bb602b62473709"
+version = "0.25.0-alpha"
+source = "git+https://github.com/runkon/runkon?tag=runkon-flow-v0.25.0-alpha#0a7fece505bf456955c155812670a678c64780c5"
 dependencies = [
  "chrono",
  "libc",

@@ -7,22 +7,3 @@ version = "0.42.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/devinrosen/conductor-ai"
-
-# runkon's unreleased 0.25.0-alpha, so that a gap conductor finds is fixed before runkon publishes
-# it (paired milestones: conductor 0.43.0 with runkon 0.25.0-alpha). The branch's crates are still
-# versioned 0.24.0-alpha. A conductor PR moves this pin (Cargo.lock) only when it uses the runkon
-# change it is blocked by. `paired-unpatch` removes this section when the pair is released;
-# `scripts/release/bump.sh` refuses a release while it is here. Moving the pin:
-# docs/development.md, "Building on an unreleased runkon".
-[patch.crates-io]
-runkon-flow = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-flow-executors = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-runtimes = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-anthropic = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-google = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-notify = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-pool = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-queue = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-ops = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-stats = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
-runkon-http = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
