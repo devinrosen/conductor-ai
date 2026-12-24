@@ -151,6 +151,10 @@ pub enum ConductorError {
     #[error("{}", .0.message)]
     QueueRetryRefused(Box<crate::queue::RetryRefusal>),
 
+    /// A queue item's ticket can't be checked again (#4303). Nothing was changed.
+    #[error("{}", .0.message)]
+    QueueRecheckRefused(Box<crate::queue::RecheckRefusal>),
+
     /// The server's service couldn't be installed, restarted or read (#4325).
     #[error("{0}")]
     Service(String),
@@ -245,6 +249,7 @@ impl ConductorError {
             Self::Git(_) => 30,
             Self::GhCli(_) => 31,
             Self::TicketSync(_) => 32,
+            Self::QueueRecheckRefused(_) => 33,
             Self::Service(_) => 34,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
@@ -295,6 +300,10 @@ mod tests {
             ConductorError::RunNotDismissable("live".into()),
             ConductorError::QueueRetryRefused(Box::new(crate::queue::RetryRefusal {
                 reason: crate::queue::RetryRefusalReason::NotFailed,
+                message: "refused".into(),
+            })),
+            ConductorError::QueueRecheckRefused(Box::new(crate::queue::RecheckRefusal {
+                reason: crate::queue::RecheckRefusalReason::Started,
                 message: "refused".into(),
             })),
             ConductorError::Git(SubprocessFailure::from_message("git", "err".into())),

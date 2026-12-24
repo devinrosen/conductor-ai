@@ -199,9 +199,9 @@ pub(super) fn check_action(item: &QueueItem, action: RetryAction) -> Result<()> 
              --fix-from-note once the other item merges"
         ),
         RetryAction::CheckAgain => format!(
-            "--after doesn't go with {label}, which its check found not ready: retry it without \
-             --after to check it again, edit or comment on the ticket, or run `conductor queue \
-             approve {label}` to start it anyway"
+            "--after doesn't go with {label}, which its check found not ready: check it \
+             again with `conductor queue recheck {label}`, edit or comment on the ticket, or run \
+             `conductor queue approve {label}` to start it anyway"
         ),
         RetryAction::StartOver | RetryAction::Resume | RetryAction::MergeAgain => return Ok(()),
     };
