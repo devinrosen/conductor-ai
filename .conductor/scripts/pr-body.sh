@@ -17,6 +17,11 @@
 #                      the feedback quoted). verify-acceptance reads it to mark a deferred
 #                      criterion `deferred` instead of `fail` (#3423). PLAN_GATE_FEEDBACK unset or
 #                      the literal {{human_review.feedback}} (the gate never ran) omits it.
+#   ## Proof of the criteria  the tests an agent listed for each acceptance criterion (#4365),
+#                      from the last entry with a `proof`, or why there is none, and the same as
+#                      JSON in an HTML comment that acceptance-checks.sh and check-proof.sh read
+#                      (lib-criteria-proof.sh). Built here, not by conductor, so it works with
+#                      an older one. Omitted when no entry has a `proof`
 #   ## Verification    what the last verify entry ran, when it passed. "Last" skips the summary
 #                      entry (context only, no structured output) that `call workflow verify`
 #                      appends under the child's name after the child's own entries. It lists
@@ -44,7 +49,8 @@
 # (#4022, conductor 0.34.1 or later). PR_BODY_HEAD is the commit the body is written for;
 # unset, it is this checkout's HEAD. PR_BODY_SECTION=decisions prints the body of the ## Decisions section
 # without its heading (empty when there is none), for push-and-pr.sh's plan_decisions export,
-# which reaches the reviewers (#3484). Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
+# which reaches the reviewers (#3484), and PR_BODY_SECTION=proof only the ## Proof of the
+# criteria section (#4365), for update-pr-smokes.sh. Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
 # back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset, empty or
 # itself a bare {{...}} template; exit non-zero with the reason on stderr when it can't be
 # parsed.
@@ -72,6 +78,19 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-criteria-proof.sh
+source "$(lib_path lib-criteria-proof.sh)" || exit 1
+
+# Before the conductor call: an older conductor prints the whole body for a section it doesn't
+# know (#4365).
+if [ "${PR_BODY_SECTION:-}" = "proof" ]; then
+  if ! proof=$(proof_from_contexts); then
+    echo "pr-body.sh: PRIOR_CONTEXTS is not a JSON array" >&2
+    exit 1
+  fi
+  [ -z "${proof}" ] || proof_section "${proof}"
+  exit $?
+fi
 
 # The commit being pushed (#4022): ## Verification flags it when verify tested an earlier one.
 PR_BODY_HEAD="${PR_BODY_HEAD:-$(git rev-parse HEAD 2>/dev/null)}"
@@ -111,8 +130,25 @@ with_diagrams() {
   fi
 }
 
+# with_proof BODY — BODY with the ## Proof of the criteria section. BODY unchanged when no step
+# listed a proof, or when the section doesn't fit in the description.
+with_proof() {
+  local proof section=""
+  if proof=$(proof_from_contexts) && [ -n "${proof}" ]; then
+    section=$(proof_section "${proof}") || section=""
+  fi
+  if [ -n "${section}" ] && [ $((${#1} + ${#section} + 4)) -gt "${PR_BODY_LIMIT}" ]; then
+    echo "WARNING: pr-body.sh: the proof of the criteria doesn't fit in the description; left out" >&2
+    section=""
+  fi
+  if [ -n "${section}" ]; then proof_splice "$1" "${section}"; else printf '%s\n' "$1"; fi
+}
+
 if pipeline_conductor pipeline pr-body; then
   [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
+  if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ]; then
+    PC_OUT=$(with_proof "${PC_OUT}")
+  fi
   if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ] && [ -n "${PR_BODY_BASE:-}" ]; then
     with_diagrams "${PC_OUT}"
   elif [ -n "${PC_OUT}" ]; then

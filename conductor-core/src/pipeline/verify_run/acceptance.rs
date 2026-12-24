@@ -15,6 +15,9 @@
 //! - It stops at the first stage that fails. The later checks the evidence doesn't cover are
 //!   reported as `not_run`.
 //! - With `list` nothing runs: `left` names the checks that would.
+//! - With `proof_tests` it also says, for each test the PR lists as the proof of a criterion,
+//!   whether it exists and passed on this commit ([`proof_tests`](super::proof_tests), #4365).
+//!   Each part answers from its own checks. That never changes the checks' result.
 //!
 //! When the changed files can't be listed, every check is planned, as in verify.
 
@@ -25,6 +28,7 @@ use serde::Serialize;
 use super::evidence::Evidence;
 use super::gate::{Gate, Source};
 use super::progress::Reporter;
+use super::proof_tests::{self, ProofTestState};
 use super::result::Recorder;
 use super::{exec, head_sha, Run, VerifyOptions};
 use crate::pipeline::verify_config::{load_verify_config, Stage, VerifyConfig};
@@ -61,6 +65,8 @@ pub struct AcceptanceOptions {
     pub since: Option<String>,
     /// The evidence file ([`super::evidence`]); `None`: every check runs.
     pub evidence: Option<PathBuf>,
+    /// The JSON file with the tests listed as proof (`[{file, name}]`); not read with `list`.
+    pub proof_tests: Option<PathBuf>,
     /// Run nothing, only say which checks are left.
     pub list: bool,
     /// The `compute` pool's size, as in [`VerifyOptions::compute_places`].
@@ -106,6 +112,8 @@ pub struct AcceptanceResult {
     /// Why nothing needed checking, else "".
     pub skip: String,
     pub checks: Vec<AcceptanceCheck>,
+    /// The tests listed as proof, each with its state on this commit.
+    pub proof_tests: Vec<ProofTestState>,
 }
 
 /// How the command ends.
@@ -353,6 +361,19 @@ pub(super) fn run_acceptance_with(
             checks.extend(listed.into_iter().filter(|c| c.status != "left"));
         }
     }
+    let proof_tests = match opts.proof_tests.as_deref().filter(|_| !opts.list) {
+        None => Vec::new(),
+        Some(p) => match proof_tests::load(p) {
+            Ok(tests) => proof_tests::evaluate(&mut run, &checks, &tests),
+            Err(e) => {
+                eprintln!("WARNING: the list of proof tests can't be read: {e}");
+                Vec::new()
+            }
+        },
+    };
+    if run.cancelled {
+        return AcceptanceOutcome::Cancelled;
+    }
     if head_sha(&opts.repo) != head {
         return AcceptanceOutcome::Error(format!(
             "HEAD moved from {head} while the checks ran; their results are for no one commit"
@@ -370,6 +391,7 @@ pub(super) fn run_acceptance_with(
         ci_base,
         skip: wide.skip.clone().unwrap_or_default(),
         checks,
+        proof_tests,
     }))
 }
 

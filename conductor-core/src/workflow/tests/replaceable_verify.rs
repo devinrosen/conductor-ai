@@ -60,17 +60,19 @@ pub(super) fn wf(name: &str, body: &str) -> String {
 }
 
 /// A base holding the real verify.wf, the scripts it names as stubs, stub fix-verify and
-/// lint-fix-impl agents, and the base's developer-context snippet, which the fix steps load
-/// (#3601).
+/// lint-fix-impl agents, the base's developer-context snippet, which the fix steps load
+/// (#3601), and fix-verify's output schema (#4365).
 fn install_verify_base(version: &str) {
     let verify_wf = real(".conductor/workflows/verify.wf");
     let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
+    let change_report = real(".conductor/schemas/change-report.yaml");
     install_fixture_base(
         &base_cache_root(),
         version,
         &[
             ("workflows/verify.wf", verify_wf.as_str()),
             ("prompts/developer-context.md", developer_context.as_str()),
+            ("schemas/change-report.yaml", change_report.as_str()),
             ("scripts/verify.sh", OK_SCRIPT),
             ("scripts/fmt-fix.sh", OK_SCRIPT),
             ("scripts/verify-next.sh", OK_SCRIPT),

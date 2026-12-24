@@ -140,6 +140,7 @@ workflow verify {
 
       if verify-next.check_failed {
         call fix-verify {
+          output = "change-report"
           with = ["developer-context"]
           retries = 1
           as      = "developer"

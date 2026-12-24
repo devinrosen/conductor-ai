@@ -155,4 +155,60 @@ else
   done
 fi
 
+# The tests that prove each criterion (#4365): the agents that write code list them, and the
+# acceptance agent reads one that passed instead of running it, but judges whether it proves
+# anything.
+case_begin "the implementing briefs return a proof for every criterion, test first (#4365)"
+for name in implement implement-ticket; do
+  brief="$AGENTS/$name.md"
+  [ -f "$brief" ] || { fail "no $name.md under $AGENTS"; continue; }
+  for phrase in '## The proof of the criteria' '"proof": [{"criterion":' 'copied word for word' '**Test first.**' \
+    '*Commands not to run* allows it' '`no_test`' "Never claim a test that doesn't show the criterion" 'as nextest prints it' 'case_begin'; do
+    grep -F -- "$phrase" "$brief" >/dev/null || fail "$name.md does not say '$phrase'"
+  done
+done
+
+case_begin "the fixing briefs return the whole proof again when a listed test changes (#4365)"
+for name in complete-plan address-reviews fix-verify fix-acceptance; do
+  brief="$AGENTS/$name.md"
+  [ -f "$brief" ] || { fail "no $name.md under $AGENTS"; continue; }
+  for phrase in '## The proof of the criteria' 'return `proof`' 'the whole list' 'leave `proof` out'; do
+    grep -F -- "$phrase" "$brief" >/dev/null || fail "$name.md does not say '$phrase'"
+  done
+done
+
+case_begin "the output schemas have proof, and the calls of the writing agents use them (#4365)"
+for schema in change-report fix-acceptance; do
+  f="$AGENTS/../schemas/$schema.yaml"
+  grep -E '^  proof\?:$' "$f" >/dev/null || fail "$schema.yaml has no optional proof"
+  grep -E '^      no_test\?:$' "$f" >/dev/null || fail "$schema.yaml has no optional no_test"
+done
+for call in ticket-to-pr:implement ticket-to-pr:complete-plan quick-fix-pr:implement-ticket \
+  quick-fix-pr:address-reviews iterate-pr:address-reviews verify:fix-verify; do
+  for wf in "$AGENTS/../workflows/${call%%:*}.wf" "$REPO_ROOT/conductor-core/templates/${call%%:*}.wft"; do
+    [ -f "$wf" ] || continue
+    awk -v c="${call#*:}" '$0 ~ "^ *call " c " \\{" { p = 1 } p { print } p && /^ *\}/ { exit }' "$wf" \
+      | grep -F 'output = "change-report"' >/dev/null || fail "$wf: ${call#*:} has no change-report output"
+  done
+done
+
+case_begin "verify-acceptance reads a listed test that passed, and judges whether it proves its criterion (#4365)"
+listed=$(awk '$0 == "{{#if proof_report}}" { on = 1; next } on && $0 == "{{/if}}" { exit } on { print }' "$VERIFY_ACCEPTANCE")
+if [ -z "$listed" ]; then
+  fail "verify-acceptance.md has no proof_report section"
+else
+  for phrase in '{{proof_report}}' "Don't run it again" 'asserts something else' 'stubs out the very behaviour' \
+    'sets up another case' 'usually wrote the test too' 'The criteria come from the issue, always' \
+    '**unclear**' '**not run**, **missing**, **unknown**' 'a gap, not a failure' '`test_read`' '`test_gap`'; do
+    grep -F -- "$phrase" <<< "$listed" >/dev/null \
+      || fail "verify-acceptance.md's proof_report section does not say '$phrase'"
+  done
+fi
+grep -F 'Set `proven_by` on every criterion' "$VERIFY_ACCEPTANCE" >/dev/null \
+  || fail "verify-acceptance.md does not ask for proven_by on every criterion"
+for field in 'proven_by?:' 'test_gap?:'; do
+  grep -F -- "      $field" "$AGENTS/../schemas/verify-acceptance.yaml" >/dev/null \
+    || fail "verify-acceptance.yaml has no $field"
+done
+
 finish

@@ -1261,6 +1261,10 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
   pipeline pr-body` (`pipeline::pr_body`), which reads `PRIOR_CONTEXTS`, `PLAN_GATE_FEEDBACK` and
   `PR_BODY_SECTION` from the environment, with the same output and exit status as before. With an
   older conductor it exits 1 with one line on stderr, so `push-and-pr.sh` falls back to `--fill`.
+- `pr-body.sh` builds the `## Proof of the criteria` section itself, with `lib-criteria-proof.sh`
+  (shell and jq), so it doesn't depend on the installed conductor, and `update-pr-smokes.sh` puts an
+  updated one in the body the same way ([The proof of each
+  criterion](#the-proof-of-each-criterion)).
 - `update-pr-smokes.sh` renders the `## Smokes` and `## Verification` sections through
   `pr-body.sh` (so an override of it still decides the text) and splices them into the PR body
   with `conductor pipeline pr-body --section smokes|verification --replace-in <body file>
@@ -1955,6 +1959,59 @@ suite instructions. To clean it up:
 **Overrides.** An override of `merged-suites.sh` no longer affects `prepare-merge` or
 `reverify-acceptance-fix`: their steps run `acceptance-checks.sh`. It still applies to
 `merged-base-suites` and `resolved-suites`.
+
+#### The proof of each criterion
+
+The agent that writes a change lists the tests that prove each acceptance criterion of its issue. A
+script checks the list, and `verify-acceptance` reads a listed test that passed instead of running
+it again (#4365). It needs conductor 0.44.0 or later for the tests' results.
+
+1. **The list.** `implement` and `implement-ticket` return `proof` in their output
+   (`schemas/change-report.yaml`): each criterion in the issue's words, with its `tests` (`file` and
+   `name`), or `no_test` with the reason. `complete-plan`, `address-reviews`, `fix-verify` and
+   `fix-acceptance` return the whole list again when they add, rename or remove a listed test. The
+   last one in the run counts.
+2. **In the PR.** `pr-body.sh` shows it as `## Proof of the criteria`, with the same list as JSON in
+   an HTML comment. `update-pr-smokes.sh` replaces it after a push that changed it. The section
+   stays above `## Verification`.
+3. **The states.** `acceptance-checks.sh` passes the listed tests to `conductor pipeline
+   acceptance-checks --proof-tests`, which gives each a state on this commit, in both of its parts.
+4. **The check.** The step `check-proof` in `prepare-merge` (`check-fixed-proof` after a fix)
+   compares the list with the checklist under the issue's "Acceptance" heading. The agent gets the
+   result as `proof_report`: criteria that aren't listed or are worded differently, listed ones the
+   issue doesn't have, and each test with its state.
+5. **The agent** judges whether each test shows what its criterion asks. The PR comment says in a
+   "Proven by" column what each verdict rests on, a test it read or its own check, and names a test
+   that passed without proving its criterion.
+
+| State | Meaning | What the agent does |
+| --- | --- | --- |
+| `passed` | It ran on this commit and passed | Reads it, doesn't run it |
+| `unclear` | Nothing says whether a suite that passed included it | Finds out from the project's setup, else runs that one test |
+| `not_run` | It exists, and no suite ran it | Checks the criterion itself |
+| `missing` | No such file or test on this commit | Checks the criterion itself |
+| `unknown` | conductor couldn't look | Checks the criterion itself |
+| `failed` | It ran on this commit and failed | Isn't started: the run goes on as after a failed check |
+
+How closely a state can be told depends on the kind of test:
+
+| Kind | `name` | `passed` when |
+| --- | --- | --- |
+| Rust | The module path as nextest prints it, or its end | CI's list of passed tests has it, or its crate's nextest check passed and `cargo nextest list` with the same filter selects it |
+| Shell fixture, `.conductor/tests/test-*.sh` | The text of its `case_begin` | `pipeline script tests` passed and ran its file. A case the file skips can't be seen |
+| Swift | The function | Never: the log of a passing run isn't kept. `unclear` when a test command passed |
+| Any other file | The name as the file has it | Never, as Swift |
+
+- **A PR without a list** is checked as before: the agent verifies every criterion itself. So is a PR
+  from a fork, whose author can edit the list.
+- **An issue without a checklist** is said in the report, and the agent takes its criteria from the
+  text.
+- **An older conductor** has no `--proof-tests`. `acceptance-checks.sh` leaves the option out and
+  warns, and every state is `unknown`. The criteria are still compared.
+- **Overrides.** A repo's own `implement` brief that never returns `proof` keeps working, and so does
+  its own `verify-acceptance` brief: `proof`, `proven_by` and `test_gap` are all optional. A repo's
+  own `pr-body.sh` keeps the section only if it prints it: `PR_BODY_SECTION=proof` asks for it alone,
+  and `lib-criteria-proof.sh` has the functions.
 
 #### Skipping a repeated suite at merge: the verified SHA
 

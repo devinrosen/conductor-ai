@@ -51,6 +51,10 @@ Steps:
 
 Work through all approved findings in a single pass before committing.
 
+## The proof of the criteria
+
+The PR lists the tests that prove each acceptance criterion, as `proof`. When you add a test that proves a criterion, or rename, move or remove a listed one, return `proof` in your FLOW_OUTPUT too: the whole list, updated, with the entries that didn't change, since it replaces the old one. The current list is the JSON in the last line of the `## Proof of the criteria` section of the PR body (`gh pr view --json body --jq .body`), unless a later step in the full context history above returned a newer `proof`. Each entry is `{"criterion", "tests": [{"file", "name"}], "no_test"?}`; keep each `criterion` word for word, and list only a test that would fail if the criterion didn't hold. A Rust `name` has its module path, as nextest prints it. When no listed test changed, leave `proof` out: the list stays as it is.
+
 ## Leave the worktree clean
 
 Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.

@@ -678,4 +678,35 @@ assert_exit 0
 assert_context_contains "PR body unchanged"
 [ ! -e "$GH_DIR/calls" ] || fail "gh was called: $(cat "$GH_DIR/calls")"
 
+# --- update-pr-smokes.sh: ## Proof of the criteria (#4365) -----------------------------------
+source "$SCRIPTS/lib-criteria-proof.sh"
+OLD_PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"old"}]}]'
+NEW_PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"renamed --> x"}]}]'
+FIX_ENTRY=$(jq -nc --argjson p "$NEW_PROOF" '{step:"address-reviews", iteration:0, context:"x", markers:[], structured_output: ({context: "x", proof: $p} | tojson)}')
+PROOF_BODY=$(proof_splice "$OLD_VERIFICATION" "$(proof_section "$OLD_PROOF")")
+
+case_begin "update-pr-smokes: a fix that changed a listed test replaces the proof alone (#4365)"
+update "$PROOF_BODY" "$FIX_ENTRY"
+assert_exit 0
+assert_context_contains "Updated the ## Proof of the criteria section of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+assert_eq "$NEW_PROOF" "$(proof_from_body "$edited")" "the list"
+assert_eq "$(proof_splice "$OLD_VERIFICATION" "$(proof_section "$NEW_PROOF")")" "$edited" "the rest of the body"
+
+case_begin "update-pr-smokes: the proof, the record and the smokes go in with one edit (#4365)"
+update "$PROOF_BODY" "$FIX_ENTRY,$BOTH_VERIFY" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_context_contains "Updated the ## Proof of the criteria, ## Verification and ## Smokes sections of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+assert_eq "$NEW_PROOF" "$(proof_from_body "$edited")" "the list"
+order=$(grep -E '^## ' <<< "$edited" | tr '\n' '|')
+assert_eq "## Summary|## Proof of the criteria|## Verification|## Smokes|## Risks and open questions|" "$order" "section order"
+case "$edited" in *01RUNNEW*) ;; *) fail "the smokes weren't updated: $edited" ;; esac
+assert_eq "1" "$(grep -c '^pr edit' "$GH_DIR/calls")" "pr edit calls"
+
+case_begin "update-pr-smokes: a cycle without a proof leaves the body's list alone (#4365)"
+update "$PROOF_BODY" "$BOTH_VERIFY" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_eq "$OLD_PROOF" "$(proof_from_body "$(cat "$GH_DIR/edited.md")")" "the list after both splices"
+
 finish

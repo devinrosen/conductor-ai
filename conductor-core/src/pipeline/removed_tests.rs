@@ -654,7 +654,7 @@ pub fn classify(changes: &[FileChange], patterns: &[CompiledPattern]) -> Removed
 // --- git ---------------------------------------------------------------------------------
 
 /// `git show <rev>:<path>`: `Ok(None)` when the path isn't in that commit.
-fn git_show(repo: &Path, rev: &str, path: &str) -> Result<Option<String>, String> {
+pub(crate) fn git_show(repo: &Path, rev: &str, path: &str) -> Result<Option<String>, String> {
     let out = Command::new("git")
         .arg("show")
         .arg(format!("{rev}:{path}"))

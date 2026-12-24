@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.6.0
+// Generated from template: prepare-merge v1.7.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -247,10 +247,21 @@ workflow prepare-merge {
 
     // Holds too when merged-suites didn't run: a condition on a step without a result is false.
     unless merged-suites.suites_failed {
-      call verify-acceptance {
-        output  = "verify-acceptance"
-        as      = "developer"
-        retries = 1
+      // The tests the PR lists as the proof of each criterion (## Proof of the criteria, #4365):
+      // compared with the issue's criteria, and with what ran on this head. The agent gets the
+      // result as proof_report, and reads a test that passed instead of running it. A listed test
+      // that failed skips the agent, as a failed check does.
+      script check-proof {
+        run = ".conductor/scripts/check-proof"
+        env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+      }
+
+      unless check-proof.suites_failed {
+        call verify-acceptance {
+          output  = "verify-acceptance"
+          as      = "developer"
+          retries = 1
+        }
       }
     }
   }
