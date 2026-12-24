@@ -376,6 +376,26 @@ pub(super) fn tool_cancel_run(
     }
 }
 
+/// Pause a run at its next step (#3911). Same as `conductor workflow pause`.
+pub(super) fn tool_pause_run(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let run_id = require_arg!(args, "run_id");
+    let by = get_arg(args, "by")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map_or_else(|| conductor_core::queue::local_person("mcp"), String::from);
+    let reason = get_arg(args, "reason");
+    match conductor_core::queue::pause_run(&conductor.conn, run_id, &by, reason) {
+        Ok(paused) => match serde_json::to_string_pretty(&paused) {
+            Ok(json) => tool_ok(format!("{}\n\n{json}", paused.message)),
+            Err(_) => tool_ok(paused.message),
+        },
+        Err(e) => tool_err(e),
+    }
+}
+
 pub(super) fn tool_dismiss_run(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,

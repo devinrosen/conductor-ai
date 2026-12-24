@@ -105,6 +105,7 @@ pub fn create_workflow_run_with_targets(
             total_duration_ms: None,
             extensions: Default::default(),
             dismissed: false,
+            pause: None,
             owner_token: None,
             lease_until: None,
             generation: 0,

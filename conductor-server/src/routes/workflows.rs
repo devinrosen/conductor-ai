@@ -976,6 +976,78 @@ pub async fn cancel_workflow(
     }))
 }
 
+/// The body of POST /api/workflows/runs/{id}/pause.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PauseWorkflowRequest {
+    /// Why, shown with the pause.
+    pub reason: Option<String>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/workflows/runs/{id}/pause",
+    params(
+        ("id" = String, Path, description = "Workflow run ID"),
+    ),
+    request_body(content = PauseWorkflowRequest, description = "Why the run is paused"),
+    responses(
+        (status = 200, description = "The pause is asked for: `in_effect` says whether the run is paused already (it waited at a gate, for a pool place or for its engine) or pauses once its step `step` ends; `already_requested` that an earlier pause is kept, whose `by`, `reason` and `since` the answer gives", body = conductor_core::queue::RunPause),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the run has ended or is being cancelled (`code` is `run_not_pausable`)", body = ErrorResponse),
+    ),
+    tag = "workflows",
+)]
+/// Pause a workflow run at its next step (#3911): the step that runs finishes first, then the run
+/// waits, paused, and its process ends. The pause is of the run's whole tree, kept on its root, and
+/// it isn't a failure or a wait for a person. `POST /api/workflows/runs/{id}/resume` takes it back
+/// before it took effect, or goes on from the step the run paused before. Who pauses is the user
+/// the server runs as.
+pub async fn pause_workflow_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<conductor_core::queue::RunPause>, ApiError> {
+    // As for a gate answer: an empty body with a JSON content type gives no reason.
+    let reason = if body.trim_ascii().is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Option<PauseWorkflowRequest>>(&body)
+            .map_err(|e| ApiError::UnprocessableEntity(format!("invalid request body: {e}")))?
+            .and_then(|b| b.reason)
+    };
+    let run_id = id.clone();
+    let paused = tokio::task::spawn_blocking(move || {
+        let conn = conductor_core::db::open_database(&state.db_path)
+            .map_err(conductor_core::queue::PauseError::Failed)?;
+        let by = conductor_core::queue::local_person("user");
+        let paused = conductor_core::queue::pause_run(&conn, &run_id, &by, reason.as_deref())?;
+        if paused.in_effect {
+            let worktree_id = conductor_core::workflow::get_workflow_run(&conn, &paused.run_id)
+                .ok()
+                .flatten()
+                .and_then(|run| run.worktree_id);
+            state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
+                run_id: paused.run_id.clone(),
+                worktree_id,
+                status: "waiting".to_string(),
+            });
+        }
+        Ok::<_, conductor_core::queue::PauseError>(paused)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("pause task failed: {e}")))?;
+    match paused {
+        Ok(paused) => Ok(Json(paused)),
+        Err(conductor_core::queue::PauseError::Refused { message, .. }) => {
+            Err(ApiError::Conflict(Box::new(ErrorResponse {
+                code: Some("run_not_pausable"),
+                ..ErrorResponse::new(message)
+            })))
+        }
+        Err(conductor_core::queue::PauseError::Failed(e)) => Err(ApiError::Core(e)),
+    }
+}
+
 /// Query params for POST /api/workflows/runs/{id}/dismiss
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct DismissRunQuery {
@@ -3292,6 +3364,93 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["log"], "deploy iteration 1 log");
+    }
+
+    // --- POST /api/workflows/runs/{id}/pause (#3911) ---
+
+    async fn post_pause(
+        state: AppState,
+        uri: String,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = api_router().with_state(state).oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[test]
+    fn pause_a_live_run_asks_for_the_pause_and_says_so() {
+        let (_db, state) = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0).remove(0);
+        let uri = format!("/api/workflows/runs/{id}/pause");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let (status, body) = rt.block_on(post_pause(
+            state.clone(),
+            uri.clone(),
+            r#"{"reason": "an upgrade"}"#,
+        ));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["run_id"], id.as_str());
+        assert_eq!(body["reason"], "an upgrade");
+        assert_eq!(body["already_requested"], false);
+        assert!(body["in_effect"].is_boolean(), "{body}");
+        assert!(body["message"].as_str().unwrap().contains(&id), "{body}");
+        let stored = {
+            let db = state.db.blocking_lock();
+            conductor_core::workflow::get_workflow_run(&db, &id)
+                .unwrap()
+                .unwrap()
+        };
+        let pause = stored.pause.clone().expect("the request is stored");
+        assert_eq!(pause.reason.as_deref(), Some("an upgrade"));
+
+        // A second pause keeps the first, and an empty body is no reason.
+        let (status, body) = rt.block_on(post_pause(state.clone(), uri, ""));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["already_requested"], true);
+        assert_eq!(body["reason"], "an upgrade");
+    }
+
+    #[test]
+    fn pause_an_ended_run_is_409() {
+        let (_db, state) = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (status, body) = rt.block_on(post_pause(
+            state.clone(),
+            format!("/api/workflows/runs/{id}/pause"),
+            "{}",
+        ));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "run_not_pausable");
+        let db = state.db.blocking_lock();
+        let run = conductor_core::workflow::get_workflow_run(&db, &id)
+            .unwrap()
+            .unwrap();
+        assert!(run.pause.is_none(), "nothing stored");
+    }
+
+    #[tokio::test]
+    async fn pause_unknown_run_is_404() {
+        // The route opens its own connection to the file, so the database is held to the end.
+        let (_db, state) = empty_state();
+        let (status, _) = post_pause(
+            state,
+            "/api/workflows/runs/nope/pause".to_string(),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     // --- POST /api/workflows/runs/{id}/dismiss (#4078) ---

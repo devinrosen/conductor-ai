@@ -10,7 +10,9 @@
 //!   another run is `GateAnswer::OtherRun`, one for a missing step or a step that isn't a gate
 //!   is `GateAnswer::NoGate`, and a refused answer is `GateAnswer::NotWaiting`.
 //! - `list_runs` and `set_step_progress` are the SQLite store's, on conductor's tables, which
-//!   migrations 108, 109 and 110 brought to runkon's flow schema 9.
+//!   migrations 108, 109, 110 and 115 brought to runkon's flow schema 10.
+//! - A run tree's pause request (#3911) is the SQLite store's too, in the `workflow_runs` columns
+//!   of migration 115: `request_pause`, `clear_pause_request` and `pause_request`.
 //! - Each agent step attempt's tokens and cost go to `workflow_step_usage` through the SQLite
 //!   store (`record_step_usage`), which `step_usage`, `run_usage` and `list_runs` read. Conductor's
 //!   own cost figures still come from `agent_runs` and the run's figures.
@@ -28,13 +30,13 @@ use chrono::{DateTime, Utc};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::persistence::{
     FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, GateAnswer, GateApprovalState,
-    GateDecisionStore, LeaseStore, NewRun, NewStep, RunFilter, RunStatusWrite, RunStore,
-    StepProgressUpdate, StepStore, StepUpdate,
+    GateDecisionStore, LeaseStore, NewRun, NewStep, PauseWrite, RunFilter, RunStatusWrite,
+    RunStore, StepProgressUpdate, StepStore, StepUpdate,
 };
 use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
 use runkon_flow::types::{
-    NewRunWait, RunSummary, RunWaitRow, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
-    WorkflowRun, WorkflowRunStep,
+    NewRunWait, PauseRequest, RunSummary, RunWaitRow, StepUsage, StepUsageRow, UsageTotals,
+    WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -309,6 +311,19 @@ impl RunStore for ConductorPersistence {
     ) -> Result<bool> {
         self.inner
             .reopen_ended_run_at(run_id, token, generation, now)
+    }
+
+    fn request_pause(&self, run_id: &str, request: &PauseRequest) -> Result<PauseWrite> {
+        self.inner.request_pause(run_id, request)
+    }
+
+    fn clear_pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>> {
+        self.inner.clear_pause_request(run_id)
+    }
+
+    // The trait's default reads one ancestor at a time.
+    fn pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>> {
+        self.inner.pause_request(run_id)
     }
 }
 

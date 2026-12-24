@@ -535,6 +535,7 @@ impl Fixture {
             reason: Some("cutting a release".into()),
             for_: None,
             let_merges_finish,
+            ..Default::default()
         };
         pause_queue(&self.conn, &request, self.now.get()).unwrap();
     }

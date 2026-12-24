@@ -10,6 +10,16 @@
 //! The pause is kept apart from the runner's own record, so it holds with no runner running and
 //! survives `queue stop` + `queue run`. One with an `until` that has passed reads as no pause, so
 //! `--for` ends it by itself.
+//!
+//! Two options are conductor's own (#3911), kept in `conductor_queue_pause` (migration 115):
+//!
+//! - `--in-flight` also pauses the runs of the items under way at their next step
+//!   ([`super::run_ops::pause_run`]), and records the runs it paused itself, never one a person had
+//!   paused before. `queue resume` resumes exactly those, before it lifts the pause.
+//! - `--except <ticket>...` leaves the named tickets out. runkon's pause has no such list, and its
+//!   runner doesn't ask the host about an item its pause holds, so such a pause is stored in
+//!   conductor's table instead of runkon's: the host's start check holds every other item
+//!   (`may_start`), and its pool ranking puts the named ones first (`pool_priority`).
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_queue::{Pause, PauseAllow, RunnerStore as _};
@@ -40,12 +50,27 @@ pub struct QueuePause {
     pub until: Option<String>,
     /// Approved items still merge while paused, so the queue drains. Without it they wait too.
     pub let_merges_finish: bool,
+    /// The tickets the pause leaves out (`--except`, #3911), as given: `N` or `repo#N`. They start,
+    /// go on and merge as usual. Empty for a pause of the whole queue.
+    #[serde(default)]
+    pub except: Vec<String>,
+    /// The runs `--in-flight` paused (#3911), which `queue resume` resumes. A run a person had
+    /// paused before isn't among them.
+    #[serde(default)]
+    pub paused_runs: Vec<String>,
 }
 
 impl QueuePause {
     /// Whether this pause keeps an approved item's merge from starting.
     pub fn holds_merges(&self) -> bool {
         !self.let_merges_finish
+    }
+
+    /// Whether the pause leaves `item` out (`--except`, #3911).
+    pub fn excepts(&self, item: &super::QueueItem) -> bool {
+        self.except
+            .iter()
+            .any(|spec| names_ticket(spec, &item.label()))
     }
 
     /// This pause as runkon stores it.
@@ -76,8 +101,122 @@ impl QueuePause {
                 pause.allow,
                 PauseAllow::FinishPhases | PauseAllow::StartedRunsAndFinishPhases
             ),
+            except: Vec::new(),
+            paused_runs: Vec::new(),
         }
     }
+}
+
+/// Whether `spec`, a ticket as `--except` takes it (`N`, `#N` or `repo#N`), names the item
+/// labelled `label` (`repo#N`).
+pub(crate) fn names_ticket(spec: &str, label: &str) -> bool {
+    let spec = spec.trim();
+    if spec.contains('#') && !spec.starts_with('#') {
+        return spec.eq_ignore_ascii_case(label);
+    }
+    let number = spec.trim_start_matches('#');
+    !number.is_empty() && label.rsplit_once('#').is_some_and(|(_, n)| n == number)
+}
+
+/// What `conductor_queue_pause` holds (migration 115): conductor's parts of a queue pause.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct OwnPause {
+    /// The tickets an except-mode pause leaves out. Empty when runkon's pause is the one in
+    /// force, or none is.
+    pub except: Vec<String>,
+    /// The runs `--in-flight` paused.
+    pub paused_runs: Vec<String>,
+    pub reason: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub let_merges_finish: bool,
+}
+
+impl OwnPause {
+    /// The except-mode pause in force at `now`, if this is one and its `until` hasn't passed.
+    fn in_force(&self, now: DateTime<Utc>) -> Option<QueuePause> {
+        if self.except.is_empty() {
+            return None;
+        }
+        let since = self.since.clone()?;
+        let over = self
+            .until
+            .as_deref()
+            .and_then(crate::usage::parse_time)
+            .is_some_and(|until| until <= now);
+        (!over).then(|| QueuePause {
+            reason: self.reason.clone(),
+            since,
+            until: self.until.clone(),
+            let_merges_finish: self.let_merges_finish,
+            except: self.except.clone(),
+            paused_runs: self.paused_runs.clone(),
+        })
+    }
+}
+
+fn json_list(text: Option<String>) -> Vec<String> {
+    text.and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Conductor's parts of the queue pause. Nothing stored reads as the default. A database without
+/// the table (one migration 115 hasn't reached, in a test) reads as nothing stored.
+pub(super) fn read_own_pause(conn: &Connection) -> Result<OwnPause> {
+    use rusqlite::OptionalExtension;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
+         AND name = 'conductor_queue_pause')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(OwnPause::default());
+    }
+    let row = conn
+        .query_row(
+            "SELECT except_tickets, paused_runs, reason, since, until, let_merges_finish \
+             FROM conductor_queue_pause WHERE id = 1",
+            [],
+            |r| {
+                Ok(OwnPause {
+                    except: json_list(r.get(0)?),
+                    paused_runs: json_list(r.get(1)?),
+                    reason: r.get(2)?,
+                    since: r.get(3)?,
+                    until: r.get(4)?,
+                    let_merges_finish: r.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+/// Store conductor's parts of the queue pause, or delete them when there are none.
+pub(super) fn write_own_pause(conn: &Connection, own: &OwnPause) -> Result<()> {
+    if own.except.is_empty() && own.paused_runs.is_empty() {
+        conn.execute("DELETE FROM conductor_queue_pause", [])?;
+        return Ok(());
+    }
+    let list = |items: &[String]| serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO conductor_queue_pause \
+         (id, except_tickets, paused_runs, reason, since, until, let_merges_finish) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(id) DO UPDATE SET except_tickets = excluded.except_tickets, \
+         paused_runs = excluded.paused_runs, reason = excluded.reason, since = excluded.since, \
+         until = excluded.until, let_merges_finish = excluded.let_merges_finish",
+        rusqlite::params![
+            list(&own.except),
+            list(&own.paused_runs),
+            own.reason,
+            own.since,
+            own.until,
+            i64::from(own.let_merges_finish),
+        ],
+    )?;
+    Ok(())
 }
 
 /// What a pause asks for.
@@ -87,6 +226,10 @@ pub struct PauseRequest {
     /// How long the pause lasts, as `--for` gives it: `30m`, `2h`, `1d`, or seconds.
     pub for_: Option<String>,
     pub let_merges_finish: bool,
+    /// Also pause the runs of the items under way at their next step (`--in-flight`, #3911).
+    pub in_flight: bool,
+    /// The tickets the pause leaves out (`--except`, #3911): `N` or `repo#N`.
+    pub except: Vec<String>,
 }
 
 /// Why [`parse_length`] refuses a length. [`LengthError::in_words`] words it.
@@ -152,12 +295,18 @@ pub fn parse_pause_for(s: &str) -> Result<i64> {
     })
 }
 
-/// The pause in force at `now`: `None` when there is none or its `until` has passed.
+/// The pause in force at `now`: `None` when there is none or its `until` has passed. runkon's
+/// pause, with the runs `--in-flight` paused, or else conductor's except-mode pause (#3911).
 pub fn read_pause_at(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
     let stored = Stores::on(conn)?.queue.pause()?;
-    Ok(stored
-        .filter(|p| p.is_active(now))
-        .map(|p| QueuePause::from_runkon(&p)))
+    let own = read_own_pause(conn)?;
+    if let Some(pause) = stored.filter(|p| p.is_active(now)) {
+        return Ok(Some(QueuePause {
+            paused_runs: own.paused_runs,
+            ..QueuePause::from_runkon(&pause)
+        }));
+    }
+    Ok(own.in_force(now))
 }
 
 /// The pause in force now.
@@ -239,6 +388,7 @@ mod tests {
                 reason: Some("  cutting 0.34.2 ".into()),
                 for_: Some("2h".into()),
                 let_merges_finish: true,
+                ..Default::default()
             },
             now,
         )
@@ -273,6 +423,7 @@ mod tests {
                 reason: Some("one".into()),
                 for_: Some("30m".into()),
                 let_merges_finish: true,
+                ..Default::default()
             },
             first,
         )
@@ -286,6 +437,8 @@ mod tests {
                 since: later.to_rfc3339(),
                 until: None,
                 let_merges_finish: false,
+                except: Vec::new(),
+                paused_runs: Vec::new(),
             }
         );
         assert!(second.holds_merges());

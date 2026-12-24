@@ -1876,6 +1876,16 @@ pub fn handle_workflow(
                 }
             }
         }
+        WorkflowCommands::Pause { id, reason } => {
+            let by = conductor_core::queue::local_person("cli");
+            match conductor_core::queue::pause_run(conn, &id, &by, reason.as_deref()) {
+                Ok(paused) => println!("{}", paused.message),
+                Err(e) => {
+                    eprintln!("Failed to pause workflow run {id}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         WorkflowCommands::Dismiss { id, undo } => {
             match conductor_core::workflow::dismiss_run(conn, &id, !undo) {
                 Ok(_) if undo => println!("Workflow run {id} no longer dismissed."),
@@ -2308,6 +2318,14 @@ fn follow_suspended(
     result: &conductor_core::workflow::WorkflowResult,
 ) -> Result<()> {
     let run_id = &result.workflow_run_id;
+    // A paused run (#3911) goes on only when a person resumes it, in a process of its own: this
+    // one ends, so that the resume runs on the installed build.
+    if result.suspended.as_ref().is_some_and(|s| s.is_paused()) {
+        if let Some(wait) = conductor_core::workflow::result_wait(result) {
+            println!("The run {wait}.");
+        }
+        return Ok(());
+    }
     if let Some(wait) = conductor_core::workflow::result_wait(result) {
         eprintln!(
             "The run {wait}. From here on this only watches it: Ctrl-C doesn't stop it \

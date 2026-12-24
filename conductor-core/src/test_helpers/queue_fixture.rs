@@ -898,6 +898,7 @@ pub fn pause(conn: &Connection) {
         reason: Some("cutting a release".into()),
         for_: Some("2h".into()),
         let_merges_finish: false,
+        ..Default::default()
     };
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
     size_pools(conn);

@@ -337,6 +337,7 @@ pub(super) fn remap(
         claim: item.claim.clone(),
         claim_generation: item.claim_generation,
         revision: item.revision,
+        send_backs: item.send_backs.clone(),
         created_at: item.created_at,
         updated_at: item.updated_at,
         max_attempts: item.max_attempts,

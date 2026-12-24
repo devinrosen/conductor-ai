@@ -2400,6 +2400,7 @@ async fn contract_queue_shows_a_pause() {
         reason: Some("cutting 0.34.2".into()),
         for_: Some("30d".into()),
         let_merges_finish: true,
+        ..Default::default()
     };
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);

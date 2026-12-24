@@ -140,6 +140,7 @@ fn a_run_outside_the_queue_goes_on_while_the_queue_is_paused() {
         reason: None,
         for_: None,
         let_merges_finish: false,
+        ..Default::default()
     };
     pause_queue(&w.conn, &pause, w.now.get()).unwrap();
 

@@ -315,7 +315,12 @@ pub fn stop_message(stopped: Option<u32>) -> String {
 
 /// One line describing `pause`: since when, until when, why, and whether merges finish.
 pub fn describe_pause(pause: &queue::QueuePause) -> String {
-    let mut line = format!("since {}", pause.since);
+    let mut line = if pause.except.is_empty() {
+        String::new()
+    } else {
+        format!("except for {} ", pause.except.join(", "))
+    };
+    line.push_str(&format!("since {}", pause.since));
     if let Some(until) = &pause.until {
         line.push_str(&format!(" until {until}"));
     }
@@ -328,14 +333,25 @@ pub fn describe_pause(pause: &queue::QueuePause) -> String {
 /// `queue pause` (#4040): store the pause and say what it does. The one path the CLI and
 /// `conductor_queue_pause` share. Returns the message to print.
 pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result<String> {
-    let pause = queue::pause_queue(conn, request, Utc::now())?;
+    let queue::QueuePaused {
+        pause,
+        paused,
+        kept,
+        unknown_except,
+    } = queue::pause_queue_reporting(conn, request, Utc::now())?;
     let merges = if pause.let_merges_finish {
         "approved items still merge"
     } else {
         "approved items wait too"
     };
+    let in_flight = if request.in_flight {
+        "Runs in flight pause at their next step"
+    } else {
+        "Runs in flight keep going and are recorded"
+    };
     let mut message = format!(
-        "Queue paused {}. Runs in flight keep going and are recorded; {merges}; nothing new          starts until `conductor queue resume`{}.",
+        "Queue paused {}. {in_flight}; {merges}; nothing new starts until `conductor queue \
+         resume`{}.",
         describe_pause(&pause),
         if pause.until.is_some() {
             " or the pause ends"
@@ -343,6 +359,32 @@ pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result
             ""
         }
     );
+    if !pause.except.is_empty() {
+        message.push_str(&format!(
+            " {} start, go on and merge as usual, and go first in a pool's line.",
+            pause.except.join(", ")
+        ));
+    }
+    for spec in &unknown_except {
+        message.push_str(&format!(
+            " No queued item is {spec} yet; it is left out once it is added."
+        ));
+    }
+    for run in &paused {
+        let when = match (&run.step, run.in_effect) {
+            (Some(step), false) => format!("pauses after its step '{step}' ends"),
+            (Some(step), true) => format!("is paused before step '{step}'"),
+            (None, false) => "pauses at its next step".to_string(),
+            (None, true) => "is paused".to_string(),
+        };
+        message.push_str(&format!("\nRun {} {when}.", run.run_id));
+    }
+    for run in &kept {
+        message.push_str(&format!(
+            "\nRun {} was paused already by {}; `queue resume` leaves it paused.",
+            run.run_id, run.by
+        ));
+    }
     if !runner::runner_status(conn)?.running {
         message.push_str(" No queue runner is running; the pause applies when one starts.");
     }
@@ -352,13 +394,21 @@ pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result
 /// `queue resume` (#4040): end the pause. The one path the CLI and `conductor_queue_resume`
 /// share. Returns the message to print.
 pub fn resume(conn: &Connection) -> anyhow::Result<String> {
-    Ok(match queue::resume_queue(conn, Utc::now())? {
+    let resumed = queue::resume_queue_reporting(conn, Utc::now())?;
+    let mut message = match &resumed.pause {
         Some(pause) => format!(
             "Queue resumed (it was paused {}); the runner's next poll starts the next item.",
-            describe_pause(&pause)
+            describe_pause(pause)
         ),
         None => "The queue wasn't paused.".to_string(),
-    })
+    };
+    if !resumed.resumed_runs.is_empty() {
+        message.push_str(&format!(
+            " Resumed the runs the pause paused, before anything new starts: {}.",
+            resumed.resumed_runs.join(", ")
+        ));
+    }
+    Ok(message)
 }
 
 /// The note `queue run` adds while the queue is paused, so starting the runner doesn't look

@@ -717,6 +717,24 @@ impl ConductorQueueHost {
 
     /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
     /// to run is `ready`.
+    /// Whether a queue pause with `--except` (#3911) is in force at `now` and names `item`. A
+    /// failed read is logged and counts as no.
+    fn excepted_by_pause(&self, item: &RunkonItem, now: DateTime<Utc>) -> bool {
+        let Ok(conn) = self.conn() else {
+            return false;
+        };
+        let pause = match crate::queue::read_pause_at(&conn, now) {
+            Ok(Some(pause)) if !pause.except.is_empty() => pause,
+            Ok(_) => return false,
+            Err(e) => {
+                tracing::warn!("reading the queue pause for a pool ranking failed: {e}");
+                return false;
+            }
+        };
+        self.view(&conn, item)
+            .is_ok_and(|view| pause.excepts(&view))
+    }
+
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
         let facts = self.facts(conn, item, AnswerFrom::Store)?;
         Ok(show(item, facts).map_err(ViewError::from)?)
@@ -2083,6 +2101,9 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let conn = self.conn()?;
         let snapshot = self.snapshot(&conn)?;
         let view = self.view(&conn, item)?;
+        if let Some(reason) = held_by_except_pause(&conn, &view, phase, now) {
+            return Ok(StartGate::NotYet { reason });
+        }
         let wait = match phase.name.as_str() {
             CHECK_PHASE => match self.check_waits(&conn, &snapshot, item, phase, &view, now)? {
                 None => self.check_refused(&conn, item, &view, now)?,
@@ -2143,6 +2164,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         };
         let rank = self.ranking.rank(&waiting).min(MAX_RANK);
         let max_wait = self.ranking.max_wait(&waiting);
+        // The tickets a `queue pause --except` names go first (#3911): they are the ones the
+        // pause is for.
+        if self.excepted_by_pause(item, now) {
+            return combine(0, item.position);
+        }
         combine(
             effective_rank(rank, waiting_since, now, max_wait),
             item.position,
@@ -2437,4 +2463,39 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         }
         Ok(StartVerdict::Fail { error: reason })
     }
+}
+
+/// Why a queue pause with `--except` (#3911) holds the start of `item`'s `phase` at `now`, or
+/// `None` when it doesn't: there is no such pause, it names the item, or the phase finishes the
+/// item (a preparation or a merge) and the pause lets merges finish. Such a pause is
+/// conductor's, so this start check is what holds the queue. A failed read is logged and holds
+/// nothing.
+fn held_by_except_pause(
+    conn: &Connection,
+    item: &QueueItem,
+    phase: &PhaseDef,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let pause = match crate::queue::read_pause_at(conn, now) {
+        Ok(pause) => pause?,
+        Err(e) => {
+            tracing::warn!("reading the queue pause failed: {e}");
+            return None;
+        }
+    };
+    if pause.except.is_empty() || pause.excepts(item) {
+        return None;
+    }
+    if phase.finishing && pause.let_merges_finish {
+        return None;
+    }
+    let why = pause
+        .reason
+        .as_deref()
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    Some(format!(
+        "the queue is paused except for {}{why}",
+        pause.except.join(", ")
+    ))
 }

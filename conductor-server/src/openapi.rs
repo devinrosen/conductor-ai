@@ -107,6 +107,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::routes::workflows::get_workflow_step_log,
         crate::routes::workflows::cancel_workflow,
         crate::routes::workflows::dismiss_workflow_run,
+        crate::routes::workflows::pause_workflow_run,
         crate::routes::workflows::resume_workflow_endpoint,
         crate::routes::workflows::get_gate_plan,
         crate::routes::workflows::approve_gate,

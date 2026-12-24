@@ -272,6 +272,9 @@ pub enum QueueWaitCause {
     LeftToRun,
     /// Held by the queue pause (#4040): it goes on once the queue is resumed.
     Paused,
+    /// Its run is paused (#3911): it goes on once the run is resumed. Neither a failure nor a
+    /// wait for a person, and it isn't left to run meanwhile.
+    RunPaused,
     /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -309,6 +312,15 @@ impl QueueWaitCause {
             None
         }
     }
+}
+
+/// Whether the run `item` is on is paused (#3911): `waiting` on a pause of its tree.
+pub(crate) fn item_run_is_paused(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    let Some(run_id) = item.own_run_id() else {
+        return Ok(false);
+    };
+    Ok(crate::workflow::get_workflow_run(conn, run_id)?
+        .is_some_and(|run| crate::queue::paused_wait(&run).is_some()))
 }
 
 /// Whether `item` is settling at `now`: held only until the runner checks it again after an edit
@@ -469,6 +481,22 @@ fn evaluate(
             person_request: request,
             run_status,
         } = item_facts(conn, &item, GateLookup::Strict, now)?;
+        // A paused run (#3911) waits for its resume: its item is idle, and a gate it waits at
+        // asks nobody until then.
+        if item_run_is_paused(conn, &item)? {
+            others.push(QueueWaitItem {
+                waiting_after: waiting_after(conn, &item),
+                item,
+                cause: QueueWaitCause::RunPaused,
+                waiting_gate: None,
+                retry,
+                run_status,
+                waiting_for_slot,
+                delayed_step: None,
+                ignored: false,
+            });
+            continue;
+        }
         let cause = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now);
         let needs_person = matches!(
             cause,
@@ -512,6 +540,7 @@ fn evaluate(
             QueueWaitCause::Dependency
             | QueueWaitCause::LeftToRun
             | QueueWaitCause::Paused
+            | QueueWaitCause::RunPaused
             | QueueWaitCause::Delayed(_) => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
@@ -841,6 +870,14 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             (QueueWaitCause::Paused, _) => {
                 out.push_str(&format!(
                     "held by the queue pause: {label} ({})\n",
+                    w.item.state
+                ));
+            }
+            (QueueWaitCause::RunPaused, _) => {
+                let run = w.item.own_run_id().unwrap_or_default();
+                out.push_str(&format!(
+                    "paused: {label} ({}): its run {run} is paused, which isn't a failure; it \
+                     goes on after `conductor workflow resume {run}`\n",
                     w.item.state
                 ));
             }

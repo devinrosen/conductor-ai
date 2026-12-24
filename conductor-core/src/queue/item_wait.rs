@@ -60,7 +60,12 @@ pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
 /// `approved` one whose merge is held after another item is, even if the pause lets merges
 /// finish.
 pub(crate) fn idle_while_paused(item: &QueueItem, pause: &QueuePause) -> bool {
-    pausable(item.state) && !under_way(item, Some(pause))
+    pausable(item.state) && !pause.excepts(item) && !under_way(item, Some(pause))
+}
+
+/// [`held_by_pause`] for `item`: a ticket the pause leaves out (`--except`, #3911) isn't held.
+pub(crate) fn item_held_by_pause(item: &QueueItem, pause: &QueuePause) -> bool {
+    !pause.excepts(item) && held_by_pause(item.state, pause)
 }
 
 /// Whether `item` is under way under `pause`: its ticket check, run, preparation or merge is
@@ -70,7 +75,8 @@ pub(crate) fn idle_while_paused(item: &QueueItem, pause: &QueuePause) -> bool {
 /// (#4217). [`super::QueueStatus`]'s `in_flight` and `queue wait` both ask this, so they agree on
 /// when a paused queue has drained.
 pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
-    let finishes = !pause.is_some_and(QueuePause::holds_merges);
+    // A ticket the pause leaves out (`--except`, #3911) merges as usual.
+    let finishes = !pause.is_some_and(|p| p.holds_merges() && !p.excepts(item));
     check::is_checking(item)
         || match item.state {
             QueueState::Running | QueueState::Preparing | QueueState::Merging => true,
@@ -78,6 +84,17 @@ pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
             QueueState::Prepared => item.may_finish() && finishes,
             _ => false,
         }
+}
+
+/// [`under_way`] for an entry of a read, whose `wait` says whether its run is paused (#3911): an
+/// item whose run is paused isn't under way, nor is one the pause's `--except` leaves out held.
+pub(crate) fn under_way_entry(entry: &StatusEntry, pause: Option<&QueuePause>) -> bool {
+    !is_run_paused(entry) && under_way(&entry.item, pause)
+}
+
+/// Whether the read gave `entry` the wait of a paused run (#3911).
+pub(crate) fn is_run_paused(entry: &StatusEntry) -> bool {
+    matches!(entry.wait, Some(Wait::Resource(ResourceWait::Paused { .. })))
 }
 
 /// What `entry`, which has no person request, waits on by conductor's own rules, which runkon
@@ -227,7 +244,16 @@ fn resource_wait(
         // What comes after the check is told already.
         None if !entry.waiting_on.is_empty() => return Some(blockers_of(entry)),
         None => {
-            if let Some(pause) = pause.filter(|pause| held_by_pause(item.state, pause)) {
+            if let Some(pause) = pause.filter(|pause| item_held_by_pause(item, pause)) {
+                return Some(paused_by(pause));
+            }
+        }
+        // A pause with `--except` (#3911) is conductor's, which holds the start of every other
+        // item through the host's start check.
+        Some(RunkonWait::Host { .. }) => {
+            if let Some(pause) = pause.filter(|pause| {
+                !pause.except.is_empty() && item_held_by_pause(item, pause)
+            }) {
                 return Some(paused_by(pause));
             }
         }
@@ -1114,6 +1140,8 @@ mod tests {
                 since: "2026-12-16T11:00:00Z".into(),
                 until: Some("2026-12-16T14:00:00Z".into()),
                 let_merges_finish,
+                except: Vec::new(),
+                paused_runs: Vec::new(),
             }),
             ..running()
         }
