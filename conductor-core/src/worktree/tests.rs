@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+use super::derived_data::tests::build_folder;
 use crate::config::Config;
 use crate::error::ConductorError;
 
@@ -808,7 +809,12 @@ fn test_remove_git_artifacts_success() {
     assert!(git_helpers::branch_exists(local_str, "feat/test-wt"));
 
     // remove_git_artifacts should cleanly remove both
-    git_helpers::remove_git_artifacts(local_str, wt_path.to_str().unwrap(), "feat/test-wt");
+    git_helpers::remove_git_artifacts(
+        local_str,
+        wt_path.to_str().unwrap(),
+        "feat/test-wt",
+        None,
+    );
 
     assert!(!wt_path.exists());
     assert!(!git_helpers::branch_exists(local_str, "feat/test-wt"));
@@ -820,7 +826,12 @@ fn test_remove_git_artifacts_nonexistent_does_not_panic() {
     let local_str = local.to_str().unwrap();
 
     // Both the worktree path and branch are nonexistent; must not panic
-    git_helpers::remove_git_artifacts(local_str, "/nonexistent/path/wt", "feat/no-such-branch");
+    git_helpers::remove_git_artifacts(
+        local_str,
+        "/nonexistent/path/wt",
+        "feat/no-such-branch",
+        None,
+    );
 }
 
 #[test]
@@ -830,7 +841,12 @@ fn test_remove_git_artifacts_no_warn_when_already_gone() {
     let local_str = local.to_str().unwrap();
 
     // Both path and branch are nonexistent — should be silently skipped, no WARN
-    git_helpers::remove_git_artifacts(local_str, "/nonexistent/path/wt", "feat/no-such-branch");
+    git_helpers::remove_git_artifacts(
+        local_str,
+        "/nonexistent/path/wt",
+        "feat/no-such-branch",
+        None,
+    );
 
     assert!(!logs_contain("git worktree remove failed"));
     assert!(!logs_contain("git branch -D failed"));
@@ -1080,6 +1096,128 @@ fn test_reap_stale_worktrees_removes_deregistered_path() {
         reaped2, 0,
         "should not loop: nothing to reap on second call"
     );
+}
+
+// ── Xcode build folders (#4333) ─────────────────────────────────────────────
+
+/// A repo with the worktree `<tmp>/workspaces/app/feat-1`, a scratch DerivedData folder, and in
+/// it the build folder of the worktree's project.
+struct XcodeWorktree {
+    _tmp: TempDir,
+    local: std::path::PathBuf,
+    workspaces: std::path::PathBuf,
+    wt_path: std::path::PathBuf,
+    derived_data: std::path::PathBuf,
+    build: std::path::PathBuf,
+}
+
+fn setup_xcode_worktree() -> XcodeWorktree {
+    let (tmp, _, local) = setup_repo_with_remote();
+    let workspaces = tmp.path().join("workspaces");
+    let wt_path = workspaces.join("app/feat-1");
+    fs::create_dir_all(workspaces.join("app")).unwrap();
+    git(
+        &[
+            "worktree",
+            "add",
+            wt_path.to_str().unwrap(),
+            "-b",
+            "feat/one",
+        ],
+        &local,
+    );
+    let derived_data = tmp.path().join("DerivedData");
+    let build = build_folder(&derived_data, "App-aaa", &wt_path.join("App.xcodeproj"));
+    XcodeWorktree {
+        _tmp: tmp,
+        local,
+        workspaces,
+        wt_path,
+        derived_data,
+        build,
+    }
+}
+
+#[test]
+fn test_remove_worktree_dir_removes_its_xcode_build_folders() {
+    let x = setup_xcode_worktree();
+    let sibling = build_folder(
+        &x.derived_data,
+        "App-bbb",
+        &x.workspaces.join("app/feat-10/App.xcodeproj"),
+    );
+
+    git_helpers::remove_worktree_dir(
+        x.local.to_str().unwrap(),
+        x.wt_path.to_str().unwrap(),
+        Some(&x.derived_data),
+    );
+
+    assert!(!x.wt_path.exists());
+    assert!(!x.build.exists());
+    assert!(sibling.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_remove_worktree_dir_keeps_build_folders_while_the_worktree_is_there() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let x = setup_xcode_worktree();
+    // Without write permission on its parent, the worktree's folder can't be removed.
+    let parent = x.wt_path.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+    git_helpers::remove_worktree_dir(
+        x.local.to_str().unwrap(),
+        x.wt_path.to_str().unwrap(),
+        Some(&x.derived_data),
+    );
+
+    // Before any assertion, so that the temp folder can always be cleaned up.
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(x.wt_path.exists(), "the removal should have failed");
+    assert!(x.build.exists());
+}
+
+#[test]
+fn test_reap_stale_worktrees_removes_leftover_xcode_build_folders() {
+    let conn = crate::test_helpers::setup_db();
+    let tmp = TempDir::new().unwrap();
+    let mut config = Config::default();
+    config.general.workspace_root = tmp.path().join("workspaces");
+    fs::create_dir_all(&config.general.workspace_root).unwrap();
+    let derived_data = tmp.path().join("DerivedData");
+    let leftover = build_folder(
+        &derived_data,
+        "App-aaa",
+        &config
+            .general
+            .workspace_root
+            .join("app/feat-old/App.xcodeproj"),
+    );
+    // Its project is gone too, but it was never conductor's.
+    let outside = build_folder(
+        &derived_data,
+        "App-bbb",
+        &tmp.path().join("code/app/App.xcodeproj"),
+    );
+
+    let reaped = WorktreeManager::new(&conn, &config)
+        .with_derived_data(&derived_data)
+        .reap_stale_worktrees()
+        .unwrap();
+
+    assert_eq!(reaped, 0, "build folders don't count as worktrees");
+    assert!(!leftover.exists());
+    assert!(outside.exists());
+}
+
+#[test]
+fn test_worktree_manager_has_no_derived_data_folder_in_tests() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    assert_eq!(WorktreeManager::new(&conn, &config).derived_data(), None);
 }
 
 // ── parse_pr_view_output tests ────────────────────────────────────────────
