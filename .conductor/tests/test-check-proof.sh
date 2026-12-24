@@ -246,7 +246,9 @@ SHELL_PROOF='[{"criterion":"The queue holds a blocked ticket","tests":[{"file":"
 chain() {
   local repo sha proof
   repo=$(scratch_repo)
-  commit_file "$repo" .conductor/verify.toml '[commands]
+  # The change also runs `conductor workflow validate`, and CI has no conductor.
+  commit_file "$repo" .conductor/verify.toml 'conductor = "true"
+[commands]
 lint = ["true"]
 test = ["true"]' config
   commit_file "$repo" .conductor/tests/run.sh 'echo "passed: 1, failed: 0"' run
