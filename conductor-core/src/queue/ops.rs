@@ -1263,7 +1263,7 @@ mod tests {
         fail(&conn, &failed, None);
         let other = insert_item(&conn, "r1", "2");
         let (queue, ops) = served(conn);
-        ops.set_after(&failed, &other, None, Utc::now()).unwrap();
+        ops.set_after(&failed, &SetAfter::on(&other), Utc::now()).unwrap();
         assert_eq!(queue.retry_message(true), None);
     }
 
