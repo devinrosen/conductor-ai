@@ -16,6 +16,7 @@ Commands:
   pr               Create a pull request for the worktree branch
   set-model        Set (or clear) the per-worktree default model for agent runs
   cleanup          Detect merged PRs and clean up their worktrees (branch + directory)
+  leftovers        List the worktrees that look finished but aren't removed, and remove nothing
   set-base-branch  Set (or clear) the recorded base branch for a worktree
   adopt            Register an existing git worktree in conductor without recreating it
   create-stack     Create a stack of worktrees from a ticket dependency graph
@@ -198,6 +199,43 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## conductor worktree leftovers
+
+```text
+List the worktrees that look finished but aren't removed, and remove nothing
+
+An active worktree is listed, with the first of these reasons that fits:
+
+- its PR merged, but it has uncommitted changes or commits that aren't in the PR
+
+- its PR was closed without a merge
+
+- its ticket is closed and it has no merged PR
+
+- it has no ticket and no PR, and nothing changed in it for 14 days
+
+One with a live run is in use and isn't listed. Each entry shows the size on disk, the number of uncommitted files, and the commits that are on no remote. Those commits come from the remote branches this machine knows, without a fetch: a squash-merged branch that was deleted on the remote can show its commits here.
+
+GitHub is asked once per repo. When that fails, none of the repo's worktrees are listed, and a warning says so (`errors` in the JSON).
+
+Usage: conductor worktree leftovers [OPTIONS] [REPO]
+
+Arguments:
+  [REPO]
+          Repo slug (lists all repos if omitted)
+
+Options:
+      --json
+          Output as JSON, with every commit
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  conductor worktree leftovers
+  conductor worktree leftovers my-repo --json
 ```
 
 ## conductor worktree set-base-branch

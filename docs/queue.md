@@ -911,6 +911,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    failure, see [Usage limits](#usage-limits).
 6. **Notices.** Announces the tickets held as not ready together (`queue.items_not_ready`), and,
    when the queue goes from something to run to nothing, fires `queue.empty`.
+7. **Merged worktrees.** Starts the cleanup of a merged item's worktree and takes the result of the
+   last one, without waiting for either
+   ([Cleaning up after a merge](#cleaning-up-after-a-merge)).
 
 **Starting a `ready` item** takes the usage admission check (#3491), a place in the `agent` pool (or the
 assigned one), and a worktree cut from the freshly fetched `origin/<base>`. An item is skipped while another one with the
@@ -1308,6 +1311,30 @@ throughout; the rules below are the same for it, with `approved` in place of `pr
   checked even while a refused ticket run holds starts: a merge is much smaller and often still
   fits (#3875). A refused one holds merges and ticket runs until the window resets, and the item
   stays `approved`. `merge-prepared` runs no agents and starts with no usage check.
+
+### Cleaning up after a merge
+
+When an item is `merged`, by the queue or outside it, the runner removes its worktree: the folder,
+the local branch and the remote branch (#4352). It needs neither the API server nor the TUI for
+that. The rules are those of `conductor worktree cleanup`: only a worktree whose PR merged, with
+nothing in it that isn't in the PR, and with no live run.
+
+- **On a thread of its own,** one worktree at a time. A slow cleanup delays no poll and no start.
+- **Tried again** after 30 seconds, at most 10 times, when it failed, when a run is still live in the
+  worktree, or when GitHub doesn't show the merge yet. After that the runner logs a warning and
+  leaves the worktree to the API server's cleanup, which runs every 30 seconds.
+- **Not tried again** when the worktree has uncommitted changes or commits that aren't in the PR. It
+  stays, and `conductor worktree leftovers` lists it with the reason.
+- **Never the item's problem.** A failed cleanup is only in the runner's log. The item stays
+  `merged`, and `queue status` shows no error.
+- **Not stored.** What a stopped runner hadn't cleaned is left to the API server, the TUI or
+  `conductor worktree cleanup`.
+
+`[general] auto_cleanup_merged_branches = false` turns it off. The runner reads its config when it
+starts, so restart it after a change.
+
+Several programs can clean up at once: a lock per repo, in `locks/` beside the database, makes sure
+that each worktree is removed once.
 
 ### Preparing off the merge lane
 

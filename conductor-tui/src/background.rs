@@ -16,7 +16,7 @@ use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
 use conductor_core::tickets::{TicketInput, TicketSyncer};
 use conductor_core::workflow::WorkflowHistory;
-use conductor_core::worktree::WorktreeManager;
+use conductor_core::worktree::{MergedCleanup, WorktreeManager};
 use rusqlite::Connection;
 
 use crate::action::{Action, DataRefreshedPayload, WorkflowDataPayload};
@@ -55,6 +55,9 @@ pub struct DataPoller {
     history_version: Option<i64>,
     /// Unix seconds of the last reap.
     last_reap: i64,
+    /// Who cleaned up merged worktrees at the last reap: the server with this pid, or with
+    /// `Some(None)` this TUI. `None` before the first.
+    merged_cleanup_by: Option<Option<u32>>,
     /// Number of loads attempted.
     loads: u64,
     /// Number of workflow histories loaded.
@@ -72,6 +75,7 @@ impl DataPoller {
             history: HashMap::new(),
             history_version: None,
             last_reap: 0,
+            merged_cleanup_by: None,
             loads: 0,
             history_loads: 0,
         }
@@ -93,7 +97,27 @@ impl DataPoller {
 
     /// The work done on every tick whether or not anything changed: the session spool drain,
     /// and at most every [`REAP_INTERVAL_SECS`] the reapers. `db` is this connection's path.
+    ///
+    /// Merged worktrees are the API server's to clean up. The TUI does it only while no server
+    /// runs on this home (#4352).
     pub fn housekeeping(&mut self, db: &Path, config: &Config) {
+        self.housekeeping_with(
+            db,
+            config,
+            || conductor_core::process_registry::running_server().map(|server| server.pid),
+            |wt_mgr| wt_mgr.cleanup_merged_worktrees(None),
+        );
+    }
+
+    /// [`Self::housekeeping`] with the lookup of the running server's pid and the cleanup of
+    /// merged worktrees given, so that tests can count the calls.
+    fn housekeeping_with(
+        &mut self,
+        db: &Path,
+        config: &Config,
+        server_pid: impl Fn() -> Option<u32>,
+        clean_merged: impl Fn(&WorktreeManager<'_>) -> conductor_core::error::Result<MergedCleanup>,
+    ) {
         let conn = &self.conn;
         // Apply interactive-session hook events spooled while the database was
         // busy (#3160). Every tick; a `read_dir` when there is nothing to do.
@@ -122,12 +146,26 @@ impl DataPoller {
             tracing::warn!("reap_stale_worktrees failed: {e}");
         }
         if config.general.auto_cleanup_merged_branches {
-            match wt_mgr.cleanup_merged_worktrees(None) {
-                Ok(r) if r.cleaned > 0 => {
-                    tracing::info!("Auto-cleaned {} merged worktree(s)", r.cleaned)
+            let server = server_pid();
+            // Said when it changes, not at every reap.
+            if self.merged_cleanup_by.replace(server) != Some(server) {
+                match server {
+                    Some(pid) => tracing::info!(
+                        "leaving the cleanup of merged worktrees to the API server (pid {pid})"
+                    ),
+                    None => tracing::info!(
+                        "no API server is running: the TUI cleans up merged worktrees"
+                    ),
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
+            }
+            if server.is_none() {
+                match clean_merged(&wt_mgr) {
+                    Ok(r) if r.cleaned > 0 => {
+                        tracing::info!("Auto-cleaned {} merged worktree(s)", r.cleaned)
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
+                }
             }
         }
         // recover_stuck_steps_from_db opens its own write connection internally,
@@ -1913,6 +1951,64 @@ mod tests {
 
     fn default_config() -> conductor_core::config::Config {
         conductor_core::config::Config::default()
+    }
+
+    /// How often a reap of `poller` calls the merged-worktree cleanup.
+    fn merged_cleanups(
+        poller: &mut DataPoller,
+        dir: &tempfile::TempDir,
+        config: &Config,
+        server_pid: impl Fn() -> Option<u32>,
+    ) -> usize {
+        let calls = std::cell::Cell::new(0);
+        poller.last_reap = 0;
+        poller.housekeeping_with(&dir.path().join("conductor.db"), config, server_pid, |_| {
+            calls.set(calls.get() + 1);
+            Ok(MergedCleanup::default())
+        });
+        calls.get()
+    }
+
+    #[test]
+    fn merged_worktrees_are_cleaned_up_only_while_no_server_runs() {
+        let (mut poller, _other, dir) = data_poller_with_other_conn();
+        let config = default_config();
+
+        assert_eq!(merged_cleanups(&mut poller, &dir, &config, || None), 1);
+        assert_eq!(poller.merged_cleanup_by, Some(None));
+
+        assert_eq!(merged_cleanups(&mut poller, &dir, &config, || Some(7)), 0);
+        assert_eq!(poller.merged_cleanup_by, Some(Some(7)));
+
+        // The server stopped.
+        assert_eq!(merged_cleanups(&mut poller, &dir, &config, || None), 1);
+    }
+
+    #[test]
+    fn a_registered_server_takes_the_cleanup_from_the_tui() {
+        use conductor_core::process_registry::{register, running_server, ProcessKind};
+        let (mut poller, _other, dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let server_pid = || running_server().map(|server| server.pid);
+
+        let server = register(ProcessKind::Server).unwrap();
+        assert_eq!(merged_cleanups(&mut poller, &dir, &config, server_pid), 0);
+
+        drop(server);
+        assert_eq!(merged_cleanups(&mut poller, &dir, &config, server_pid), 1);
+    }
+
+    #[test]
+    fn no_cleanup_and_no_server_lookup_with_the_setting_off() {
+        let (mut poller, _other, dir) = data_poller_with_other_conn();
+        let mut config = default_config();
+        config.general.auto_cleanup_merged_branches = false;
+
+        let cleanups = merged_cleanups(&mut poller, &dir, &config, || {
+            panic!("looked for a server with the cleanup off")
+        });
+
+        assert_eq!(cleanups, 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::error::{ConductorError, Result};
-use crate::process_registry::{ProcessKind, ProcessRecord, StaleInfo};
+use crate::process_registry::{ProcessRecord, StaleInfo};
 use crate::server_token;
 
 pub mod environment;
@@ -366,7 +366,7 @@ impl Service {
         }
         let record = state
             .pid
-            .and_then(|pid| servers.iter().find(|r| is_server(r) && runs_in(r, pid)));
+            .and_then(|pid| servers.iter().find(|r| r.is_server() && runs_in(r, pid)));
         let stale = record.and_then(|r| stale.iter().find(|s| s.record.pid == r.pid));
         let is_installed = installed.is_some();
         let old = installed.unwrap_or_default();
@@ -427,7 +427,7 @@ impl Service {
     ) -> Result<()> {
         let others: Vec<String> = servers
             .iter()
-            .filter(|r| is_server(r) && !own.is_some_and(|pid| runs_in(r, pid)))
+            .filter(|r| r.is_server() && !own.is_some_and(|pid| runs_in(r, pid)))
             .map(|r| match self.place_of(r) {
                 Some(place) => format!("pid {} ({place})", r.pid),
                 None => format!("pid {}", r.pid),
@@ -500,10 +500,6 @@ impl Service {
             self.healthy_within.as_secs()
         )))
     }
-}
-
-fn is_server(record: &ProcessRecord) -> bool {
-    matches!(record.kind, ProcessKind::Server | ProcessKind::Web)
 }
 
 /// Whether `record` is the process `pid`, or the child of a wrapper script that is.

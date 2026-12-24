@@ -1229,49 +1229,32 @@ impl<'a> TicketSyncer<'a> {
             merge_check,
         );
 
-        let now = Utc::now().to_rfc3339();
         let derived_data = crate::worktree::derived_data::default_dir();
         let mut count = 0usize;
 
-        for crate::worktree::WorktreeWithRepo {
-            wt,
-            repo_path,
-            remote_url,
-            repo_slug,
-        } in &artifacts
-        {
-            let (worktree_id, worktree_path, branch) = (&wt.id, &wt.path, &wt.branch);
+        for row in &artifacts {
+            let crate::worktree::WorktreeWithRepo {
+                wt,
+                remote_url,
+                repo_slug,
+                ..
+            } = row;
             let Some(merged) =
-                crate::worktree::lookup_merged(&merged_by_remote, remote_url, branch)
+                crate::worktree::lookup_merged(&merged_by_remote, remote_url, &wt.branch)
             else {
                 // Ticket is closed but PR not yet merged — leave the worktree alone.
                 continue;
             };
-            if crate::worktree::skip_for_live_run(self.conn, worktree_id, branch, worktree_path)
-                .is_some()
-            {
-                continue;
-            }
-            if crate::worktree::skip_for_local_work(
-                repo_path,
-                worktree_path,
-                branch,
+            let done = crate::worktree::remove_merged_worktree(
+                self.conn,
+                row,
                 &merged.head_oid,
-            ) {
+                derived_data.as_deref(),
+            )?;
+            if done != crate::worktree::MergedWorktreeCleanup::Cleaned {
                 continue;
             }
-            self.conn.execute(
-                "UPDATE worktrees SET status = 'merged', completed_at = :now
-                 WHERE path = :path AND status != 'merged'",
-                named_params! { ":now": now, ":path": worktree_path },
-            )?;
             count += 1;
-            crate::worktree::WorktreeManager::remove_artifacts(
-                repo_path,
-                worktree_path,
-                branch,
-                derived_data.as_deref(),
-            );
 
             crate::notify::fire_worktree_removed(
                 self.conn,

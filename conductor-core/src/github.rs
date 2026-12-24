@@ -1106,6 +1106,97 @@ pub fn merged_pr_for_branch(remote_url: &str, branch: &str) -> Option<MergedPr> 
     parse_merged_branches_json(json, &[branch.to_string()]).remove(branch)
 }
 
+/// A PR of a branch, in any state, as [`prs_for_branches`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub state: BranchPrState,
+    /// ISO 8601. `None` unless it merged.
+    pub merged_at: Option<String>,
+    /// ISO 8601. Set for a merged PR too.
+    pub closed_at: Option<String>,
+    pub head_ref_oid: String,
+}
+
+/// The state of a [`BranchPr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum BranchPrState {
+    Open,
+    /// Closed without a merge.
+    Closed,
+    Merged,
+}
+
+/// How many PRs of one branch [`prs_for_branches`] asks for, the newest first.
+const PRS_PER_BRANCH: usize = 20;
+
+/// The PRs whose head is one of `branches` on the GitHub repo at `remote_url`, newest first, by
+/// branch. One request for all of them, however old they are, where a page of `gh pr list` would
+/// miss the old ones. A branch with no PR isn't in the map.
+///
+/// An answer that lacks any branch is an error: it doesn't say that the branch has no PR. A remote
+/// that isn't GitHub has no PRs to look up.
+pub fn prs_for_branches(
+    remote_url: &str,
+    branches: &[String],
+) -> Result<std::collections::HashMap<String, Vec<BranchPr>>> {
+    let Some((owner, repo)) = parse_github_remote(remote_url) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    if branches.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let response = run_gh_graphql(&build_branch_prs_query(&owner, &repo, branches), None)?;
+    parse_branch_prs(&response, branches)
+}
+
+/// One aliased `pullRequests` per branch: `b0` for the first, and so on.
+fn build_branch_prs_query(owner: &str, repo: &str, branches: &[String]) -> String {
+    // A JSON string is a GraphQL string.
+    let quoted = |s: &str| serde_json::Value::from(s).to_string();
+    let mut query = format!(
+        "query {{ repository(owner: {}, name: {}) {{",
+        quoted(owner),
+        quoted(repo)
+    );
+    for (i, branch) in branches.iter().enumerate() {
+        query.push_str(&format!(
+            " b{i}: pullRequests(headRefName: {}, first: {PRS_PER_BRANCH}, \
+             orderBy: {{field: CREATED_AT, direction: DESC}}) \
+             {{ nodes {{ number url state mergedAt closedAt headRefOid }} }}",
+            quoted(branch)
+        ));
+    }
+    query.push_str(" } }");
+    query
+}
+
+/// The answer to [`build_branch_prs_query`] for the same `branches`.
+fn parse_branch_prs(
+    response: &serde_json::Value,
+    branches: &[String],
+) -> Result<std::collections::HashMap<String, Vec<BranchPr>>> {
+    if let Some(errors) = response.get("errors").filter(|e| !e.is_null()) {
+        return Err(ConductorError::TicketSync(format!(
+            "looking up the PRs of its branches: {errors}"
+        )));
+    }
+    let mut found = std::collections::HashMap::new();
+    for (i, branch) in branches.iter().enumerate() {
+        let nodes = &response["data"]["repository"][format!("b{i}")]["nodes"];
+        let prs = serde_json::from_value::<Vec<BranchPr>>(nodes.clone()).map_err(|e| {
+            ConductorError::TicketSync(format!("reading the PRs of branch {branch}: {e}"))
+        })?;
+        if !prs.is_empty() {
+            found.insert(branch.clone(), prs);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn parse_merged_branches_json(
     json: &str,
     branches: &[String],
@@ -1928,6 +2019,68 @@ mod tests {
         let branches = vec!["feat/my-branch".to_string()];
         let result = merged_branches_for_repo("not-a-url", &branches);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn the_branch_prs_query_holds_every_branch_and_escapes_it() {
+        let branches = ["feat/a".to_string(), "fix/\"b\"".to_string()];
+        let query = build_branch_prs_query("me", "repo", &branches);
+        assert!(
+            query.starts_with(r#"query { repository(owner: "me", name: "repo") {"#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"b0: pullRequests(headRefName: "feat/a","#),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"b1: pullRequests(headRefName: "fix/\"b\"","#),
+            "{query}"
+        );
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+    }
+
+    #[test]
+    fn branch_prs_are_read_by_branch() {
+        let branches = ["feat/a".to_string(), "feat/b".to_string()];
+        let response = serde_json::json!({"data": {"repository": {
+            "b0": {"nodes": [{
+                "number": 7, "url": "https://github.com/me/repo/pull/7", "state": "MERGED",
+                "mergedAt": "2026-01-02T00:00:00Z", "closedAt": "2026-01-02T00:00:00Z",
+                "headRefOid": "abc"
+            }]},
+            "b1": {"nodes": []}
+        }}});
+
+        let found = parse_branch_prs(&response, &branches).unwrap();
+
+        assert_eq!(found.len(), 1);
+        let pr = &found["feat/a"][0];
+        assert_eq!((pr.number, pr.state), (7, BranchPrState::Merged));
+        assert_eq!(pr.merged_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert_eq!(pr.head_ref_oid, "abc");
+    }
+
+    #[test]
+    fn a_partial_answer_about_branch_prs_is_an_error() {
+        let branches = ["feat/a".to_string(), "feat/b".to_string()];
+        let nodes = serde_json::json!({"nodes": []});
+        for response in [
+            serde_json::json!({"data": {"repository": {"b0": nodes}}}),
+            serde_json::json!({"data": {"repository": null}}),
+            serde_json::json!({
+                "data": {"repository": {"b0": nodes, "b1": nodes}},
+                "errors": [{"message": "timed out"}]
+            }),
+        ] {
+            assert!(parse_branch_prs(&response, &branches).is_err(), "{response}");
+        }
+    }
+
+    #[test]
+    fn a_remote_that_isnt_github_has_no_branch_prs() {
+        let found = prs_for_branches("/tmp/repo.git", &["feat/a".to_string()]).unwrap();
+        assert!(found.is_empty());
     }
 
     #[test]

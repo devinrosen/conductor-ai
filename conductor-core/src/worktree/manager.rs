@@ -12,6 +12,7 @@ use crate::github::MergedPr;
 use crate::repo::{slug_by_id, RepoManager};
 use crate::tickets::TicketSyncer;
 
+use super::cleanup_lock::{remove_merged_worktree, MergedWorktreeCleanup, RepoCleanupLock};
 use super::derived_data;
 use super::git_helpers::*;
 use super::types::{
@@ -301,8 +302,8 @@ pub struct MergedCleanup {
 }
 
 pub struct WorktreeManager<'a> {
-    conn: &'a Connection,
-    config: &'a Config,
+    pub(super) conn: &'a Connection,
+    pub(super) config: &'a Config,
     /// Where Xcode's build folders are, which go with their worktree. `None`: leave them alone.
     derived_data: Option<PathBuf>,
 }
@@ -1280,12 +1281,19 @@ impl<'a> WorktreeManager<'a> {
         };
         let now = Utc::now().to_rfc3339();
 
+        // A person asked for this delete, so it goes on without the lock when there is none.
+        let lock = RepoCleanupLock::acquire(self.conn, &repo.id)
+            .inspect_err(|e| {
+                tracing::warn!(worktree = %worktree.id, "deleting without the cleanup lock: {e}");
+            })
+            .ok();
         remove_git_artifacts(
             &repo.local_path,
             &worktree.path,
             &worktree.branch,
             self.derived_data.as_deref(),
         );
+        drop(lock);
 
         // Soft-delete: update status + completed_at instead of deleting the row
         self.conn.execute(
@@ -1363,24 +1371,6 @@ impl<'a> WorktreeManager<'a> {
         };
         let is_merged = release_base.is_some_and(merged_into) || merged_into(default_branch);
         (is_merged, None)
-    }
-
-    /// Remove the git worktree directory and delete the associated branch (best-effort).
-    /// Failures are logged but not propagated. Delegates to the module-private
-    /// `remove_git_artifacts` to keep the implementation detail encapsulated.
-    ///
-    /// NOTE: This is a static method by design — it's a cross-manager utility called from
-    /// TicketSyncer that doesn't require WorktreeManager instance state (db connection, config).
-    /// Making it an instance method would create circular dependency issues.
-    ///
-    /// `derived_data` is Xcode's DerivedData folder, whose build folders of this worktree go too.
-    pub fn remove_artifacts(
-        repo_path: &str,
-        worktree_path: &str,
-        branch: &str,
-        derived_data: Option<&Path>,
-    ) {
-        remove_git_artifacts(repo_path, worktree_path, branch, derived_data);
     }
 
     pub fn update_status(&self, worktree_id: &str, status: WorktreeStatus) -> Result<()> {
@@ -1655,7 +1645,6 @@ impl<'a> WorktreeManager<'a> {
         )?;
 
         let mut reaped = 0;
-        let mut pruned_repos = std::collections::HashSet::new();
 
         for WorktreeWithRepo {
             wt,
@@ -1674,13 +1663,28 @@ impl<'a> WorktreeManager<'a> {
                 continue;
             }
 
+            // The process that marked the row may still be deleting its folder.
+            let lock = match RepoCleanupLock::acquire(self.conn, &wt.repo_id) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    tracing::warn!(
+                        worktree = %wt_id,
+                        "could not lock the worktree cleanup, leaving it for a later pass: {e}"
+                    );
+                    continue;
+                }
+            };
+            if !Path::new(&wt.path).exists() {
+                continue;
+            }
             remove_git_artifacts(
                 repo_path,
                 &wt.path,
                 &wt.branch,
                 self.derived_data.as_deref(),
             );
-            pruned_repos.insert(repo_path.clone());
+            let _ = git_in(repo_path).args(["worktree", "prune"]).output();
+            drop(lock);
             // Deduped per worktree: a no-op when the removal was already announced.
             self.fire_removed(
                 repo_slug,
@@ -1695,11 +1699,6 @@ impl<'a> WorktreeManager<'a> {
             }
 
             reaped += 1;
-        }
-
-        // Run git worktree prune on each affected repo
-        for repo_path in &pruned_repos {
-            let _ = git_in(repo_path).args(["worktree", "prune"]).output();
         }
 
         if let Some(dir) = &self.derived_data {
@@ -1766,6 +1765,9 @@ impl<'a> WorktreeManager<'a> {
     /// changes, or with commits not on the merged PR's head, is skipped with a warning
     /// and stays active.
     ///
+    /// Two processes that clean up at once remove each worktree once: see
+    /// [`remove_merged_worktree`]. Only the one that removed it counts it.
+    ///
     /// A worktree with a live workflow run (any non-final status) or a running, waiting or idle
     /// agent run is kept, logged and reported in `kept_for_active_run`; it stays active and a
     /// later pass removes it once the run ends.
@@ -1806,151 +1808,179 @@ impl<'a> WorktreeManager<'a> {
         merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, MergedPr>,
         pull_fn: impl Fn(&str, &str) -> std::result::Result<(), String>,
     ) -> Result<MergedCleanup> {
-        let base_query = concat!(worktree_with_repo_select!(), " WHERE w.status = 'active'");
-        let query = match repo_slug {
-            Some(_) => format!("{base_query} AND r.slug = :slug"),
-            None => base_query.to_string(),
-        };
+        let rows = self.active_rows(repo_slug)?;
+        let mut outcome = MergedCleanup::default();
+        for (row, done) in rows.iter().zip(self.clean_rows(&rows, merge_check, pull_fn)?) {
+            match done {
+                MergedWorktreeCleanup::Cleaned => outcome.cleaned += 1,
+                MergedWorktreeCleanup::LiveRun(reason) => {
+                    outcome.kept_for_active_run.push(KeptWorktree {
+                        branch: row.wt.branch.clone(),
+                        reason,
+                    });
+                }
+                MergedWorktreeCleanup::AlreadyGone
+                | MergedWorktreeCleanup::NotMergedYet
+                | MergedWorktreeCleanup::LocalWork(_)
+                | MergedWorktreeCleanup::LockFailed(_) => {}
+            }
+        }
+        Ok(outcome)
+    }
 
-        let rows: Vec<WorktreeWithRepo> = match repo_slug {
+    /// [`Self::cleanup_merged_worktrees`] for one worktree, by the same rules. The queue calls it
+    /// once an item merged. The PRs are looked up by branch, so an old one can't fall off the page
+    /// of a list.
+    pub fn cleanup_merged_worktree(&self, worktree_id: &str) -> Result<MergedWorktreeCleanup> {
+        self.cleanup_merged_worktree_with_merge_check(
+            worktree_id,
+            |remote_url, branches| {
+                branches
+                    .iter()
+                    .filter_map(|branch| {
+                        let pr = crate::github::merged_pr_for_branch(remote_url, branch)?;
+                        Some((branch.clone(), pr))
+                    })
+                    .collect()
+            },
+            pull_ff_only,
+        )
+    }
+
+    /// [`Self::cleanup_merged_worktree`] with its `gh` calls stubbed, and without the pull of the
+    /// base branch.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn cleanup_merged_worktree_stubbed(
+        &self,
+        worktree_id: &str,
+        merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, MergedPr>,
+    ) -> Result<MergedWorktreeCleanup> {
+        self.cleanup_merged_worktree_with_merge_check(worktree_id, merge_check, |_, _| Ok(()))
+    }
+
+    fn cleanup_merged_worktree_with_merge_check(
+        &self,
+        worktree_id: &str,
+        merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, MergedPr>,
+        pull_fn: impl Fn(&str, &str) -> std::result::Result<(), String>,
+    ) -> Result<MergedWorktreeCleanup> {
+        let rows: Vec<WorktreeWithRepo> = query_collect(
+            self.conn,
+            concat!(
+                worktree_with_repo_select!(),
+                " WHERE w.id = :id AND w.status = 'active'"
+            ),
+            named_params! { ":id": worktree_id },
+            map_worktree_with_repo_row,
+        )?;
+        let done = self.clean_rows(&rows, merge_check, pull_fn)?;
+        Ok(done
+            .into_iter()
+            .next()
+            .unwrap_or(MergedWorktreeCleanup::AlreadyGone))
+    }
+
+    /// The active worktrees, of `repo_slug` only when it is given.
+    pub(super) fn active_rows(&self, repo_slug: Option<&str>) -> Result<Vec<WorktreeWithRepo>> {
+        let base_query = concat!(worktree_with_repo_select!(), " WHERE w.status = 'active'");
+        match repo_slug {
             Some(slug) => query_collect(
                 self.conn,
-                &query,
+                &format!("{base_query} AND r.slug = :slug"),
                 named_params! { ":slug": slug },
                 map_worktree_with_repo_row,
-            )?,
-            None => query_collect(self.conn, &query, [], map_worktree_with_repo_row)?,
-        };
+            ),
+            None => query_collect(self.conn, base_query, [], map_worktree_with_repo_row),
+        }
+    }
 
-        // Each repo's default branch, resolved once per repo: a release worktree's base
-        // branch is looked up only when it isn't the default.
+    /// The default branch of each repo in `rows`, by slug, resolved once per repo: a release
+    /// worktree's base branch is looked up only when it isn't the default.
+    pub(super) fn default_branches<'r>(
+        &self,
+        rows: &'r [WorktreeWithRepo],
+    ) -> HashMap<&'r str, String> {
         let mut default_branches: HashMap<&str, String> = HashMap::new();
-        for c in &rows {
+        for row in rows {
             default_branches
-                .entry(c.repo_slug.as_str())
+                .entry(row.repo_slug.as_str())
                 .or_insert_with(|| {
                     crate::repo::resolve_default_branch(
-                        &c.repo_slug,
-                        &c.repo_path,
+                        &row.repo_slug,
+                        &row.repo_path,
                         &self.config.defaults.default_branch,
                     )
                 });
         }
-        fn default_branch_of<'m>(branches: &'m HashMap<&str, String>, slug: &str) -> &'m str {
-            branches.get(slug).map(String::as_str).unwrap_or_default()
-        }
+        default_branches
+    }
 
+    /// Clean up each of `rows` whose PR merged. One outcome per row, in their order.
+    fn clean_rows(
+        &self,
+        rows: &[WorktreeWithRepo],
+        merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, MergedPr>,
+        pull_fn: impl Fn(&str, &str) -> std::result::Result<(), String>,
+    ) -> Result<Vec<MergedWorktreeCleanup>> {
+        let default_branches = self.default_branches(rows);
         // One lookup per remote holds the worktrees' own branches and their non-default base
         // branches (a release worktree's PR has the base branch as its head).
         let merged_by_remote = merged_prs_by_remote(
-            rows.iter().flat_map(|c| {
-                let remote = c.remote_url.as_str();
-                let default = default_branch_of(&default_branches, &c.repo_slug);
-                let base_pair = non_default_base(&c.wt, default).map(|base| (remote, base));
-                std::iter::once((remote, c.wt.branch.as_str())).chain(base_pair)
-            }),
+            rows.iter()
+                .flat_map(|row| lookup_pairs(row, &default_branches[row.repo_slug.as_str()])),
             merge_check,
         );
 
-        let now = Utc::now().to_rfc3339();
-        let mut cleaned = 0usize;
-        let mut kept_for_active_run: Vec<KeptWorktree> = Vec::new();
-        let mut pruned_repos: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut outcomes = Vec::with_capacity(rows.len());
         // Track (repo_id, base_branch) pairs already pulled to avoid redundant subprocesses
         let mut pulled_bases: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
 
-        for cand in &rows {
+        for row in rows {
             let WorktreeWithRepo {
                 wt,
                 repo_path,
                 remote_url,
-                repo_slug: repo_slug_str,
-            } = cand;
-            let default_branch = default_branch_of(&default_branches, repo_slug_str);
-            let wt_id = &wt.id;
-            let branch = &wt.branch;
-            let wt_path = &wt.path;
-            let repo_id = &wt.repo_id;
+                repo_slug,
+            } = row;
             let base_branch = wt.base_branch.as_deref().unwrap_or_default();
-            let wt_created_at = wt.created_at.as_str();
-            let own = lookup_merged(&merged_by_remote, remote_url, branch).filter(|merged| {
-                let merged_at = &merged.merged_at;
-                // If the worktree was created AFTER the PR was merged, the branch name is being
-                // reused for a new worktree — that PR doesn't count.
-                let reused = !merged_at.is_empty()
-                    && !wt_created_at.is_empty()
-                    && wt_created_at > merged_at.as_str();
-                if reused {
-                    tracing::debug!(
-                        worktree = %wt_id,
-                        branch = %branch,
-                        wt_created_at = %wt_created_at,
-                        merged_at = %merged_at,
-                        "skipping cleanup: worktree was created after PR was merged (branch reuse)"
-                    );
-                }
-                !reused
-            });
-            // A release worktree's commit goes to its base branch, so its PR's head is the
-            // base branch: fall back to that PR when it carried this worktree's own commit.
-            let Some(merged) = own.or_else(|| {
-                merged_via_base_branch(
-                    repo_path,
-                    wt,
-                    default_branch,
-                    lookup_merged(&merged_by_remote, remote_url, base_branch),
-                )
-            }) else {
+            let Some(merged) = merged_pr_of_worktree(
+                repo_path,
+                wt,
+                &default_branches[repo_slug.as_str()],
+                lookup_merged(&merged_by_remote, remote_url, &wt.branch),
+                lookup_merged(&merged_by_remote, remote_url, base_branch),
+            ) else {
+                outcomes.push(MergedWorktreeCleanup::NotMergedYet);
                 continue;
             };
 
-            // A run may keep working in the directory after the PR merges (squash-merge and
-            // close steps); deleting it underneath the run breaks every later command.
-            if let Some(reason) = skip_for_live_run(self.conn, wt_id, branch, wt_path) {
-                kept_for_active_run.push(KeptWorktree {
-                    branch: branch.clone(),
-                    reason,
-                });
-                continue;
-            }
-
-            // A merged PR means the pushed branch is done, not that local work is.
-            if skip_for_local_work(repo_path, wt_path, branch, &merged.head_oid) {
-                continue;
-            }
-
-            tracing::info!(
-                worktree = %wt_id,
-                branch = %branch,
-                "merged PR detected — cleaning up worktree"
-            );
-
-            // Mark as merged
-            self.conn.execute(
-                "UPDATE worktrees SET status = 'merged', completed_at = :now WHERE id = :id",
-                named_params! { ":now": now, ":id": wt_id },
+            let done = remove_merged_worktree(
+                self.conn,
+                row,
+                &merged.head_oid,
+                self.derived_data.as_deref(),
             )?;
-
-            // Remove local git artifacts
-            remove_git_artifacts(repo_path, wt_path, branch, self.derived_data.as_deref());
+            let cleaned = done == MergedWorktreeCleanup::Cleaned;
+            outcomes.push(done);
+            if !cleaned {
+                continue;
+            }
 
             // Delete remote branch (best-effort)
-            delete_remote_branch(repo_path, branch);
+            delete_remote_branch(repo_path, &wt.branch);
 
             self.fire_removed(
-                repo_slug_str,
+                repo_slug,
                 wt,
                 crate::notify::WorktreeRemovedReason::Merged,
                 merged.number,
             );
 
-            pruned_repos.insert(repo_path.as_str());
-
             // Auto-pull base branch worktree if tracked and active
-            let pull_key = (repo_id.clone(), base_branch.to_string());
+            let pull_key = (wt.repo_id.clone(), base_branch.to_string());
             if !base_branch.is_empty() && !pulled_bases.contains(&pull_key) {
-                match self.get_by_branch(repo_id, base_branch) {
+                match self.get_by_branch(&wt.repo_id, base_branch) {
                     Ok(base_wt) if base_wt.status == WorktreeStatus::Active => {
                         if !base_wt.path.is_empty() {
                             if let Err(e) = pull_fn(&base_wt.path, base_branch) {
@@ -1974,19 +2004,8 @@ impl<'a> WorktreeManager<'a> {
                     }
                 }
             }
-
-            cleaned += 1;
         }
-
-        // Run git worktree prune once per unique repo path
-        for repo_path in &pruned_repos {
-            let _ = git_in(repo_path).args(["worktree", "prune"]).output();
-        }
-
-        Ok(MergedCleanup {
-            cleaned,
-            kept_for_active_run,
-        })
+        Ok(outcomes)
     }
 }
 
@@ -3153,14 +3172,9 @@ mod tests {
     fn test_skip_for_local_work_true_when_dirty_false_when_clean() {
         let (_r, _w, repo_path, wt_path, _conn) = setup_git_repo_with_worktree();
         let tip = git_out(&repo_path, &["rev-parse", "feat/test"]);
-        assert!(!skip_for_local_work(
-            &repo_path,
-            &wt_path,
-            "feat/test",
-            &tip
-        ));
+        assert!(skip_for_local_work(&repo_path, &wt_path, "feat/test", &tip).is_none());
         std::fs::write(std::path::Path::new(&wt_path).join("scratch.txt"), "wip").unwrap();
-        assert!(skip_for_local_work(&repo_path, &wt_path, "feat/test", &tip));
+        assert!(skip_for_local_work(&repo_path, &wt_path, "feat/test", &tip).is_some());
     }
 
     #[test]

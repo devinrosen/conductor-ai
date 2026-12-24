@@ -9,7 +9,7 @@ use crate::process_utils::output_within;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 use super::derived_data;
-use super::types::Worktree;
+use super::types::{Worktree, WorktreeWithRepo};
 
 /// Structured result of a pre-creation health check on the base branch.
 #[derive(Debug, Clone)]
@@ -845,6 +845,49 @@ pub(crate) fn non_default_base<'a>(wt: &'a Worktree, default_branch: &str) -> Op
         .filter(|b| !b.is_empty() && *b != default_branch)
 }
 
+/// The `(remote, branch)` pairs whose PRs say whether the worktree of `row` is merged: its own
+/// branch, and its base when that isn't `default_branch`.
+pub(super) fn lookup_pairs<'r>(
+    row: &'r WorktreeWithRepo,
+    default_branch: &str,
+) -> impl Iterator<Item = (&'r str, &'r str)> {
+    let remote = row.remote_url.as_str();
+    let base = non_default_base(&row.wt, default_branch).map(|base| (remote, base));
+    std::iter::once((remote, row.wt.branch.as_str())).chain(base)
+}
+
+/// The merged PR that makes `wt` a merged worktree, if any: `own`, the one whose head is its
+/// branch, or else `base`, the one whose head is its base branch ([`merged_via_base_branch`]).
+/// The cleanup and the leftovers list both decide by it.
+pub(super) fn merged_pr_of_worktree<'p>(
+    repo_path: &str,
+    wt: &Worktree,
+    default_branch: &str,
+    own: Option<&'p MergedPr>,
+    base: Option<&'p MergedPr>,
+) -> Option<&'p MergedPr> {
+    let own = own.filter(|merged| {
+        // If the worktree was created AFTER the PR was merged, the branch name is being
+        // reused for a new worktree — that PR doesn't count.
+        let reused = !merged.merged_at.is_empty()
+            && !wt.created_at.is_empty()
+            && wt.created_at > merged.merged_at;
+        if reused {
+            tracing::debug!(
+                worktree = %wt.id,
+                branch = %wt.branch,
+                wt_created_at = %wt.created_at,
+                merged_at = %merged.merged_at,
+                "merged PR doesn't count: worktree was created after it merged (branch reuse)"
+            );
+        }
+        !reused
+    });
+    // A release worktree's commit goes to its base branch, so its PR's head is the
+    // base branch: fall back to that PR when it carried this worktree's own commit.
+    own.or_else(|| merged_via_base_branch(repo_path, wt, default_branch, base))
+}
+
 /// The base branch's merged PR when it carried this worktree's own work (#4138). A release
 /// worktree pushes its commit to its base branch, so the release PR's head is the base, not
 /// the worktree's own branch. `base_pr` is the merged PR whose head is the worktree's base
@@ -906,13 +949,13 @@ pub(crate) fn merged_via_base_branch<'a>(
 
 /// Parse an RFC 3339 timestamp (`…Z` from GitHub, `…+00:00` from conductor); `None` when
 /// empty or malformed.
-fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+pub(super) fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
 }
 
 /// The full SHA of the worktree's HEAD: read in its directory when it exists, else from
 /// its branch in the main repo.
-fn worktree_head(repo_path: &str, wt: &Worktree) -> Option<String> {
+pub(super) fn worktree_head(repo_path: &str, wt: &Worktree) -> Option<String> {
     let res = if Path::new(&wt.path).exists() {
         git_in(&wt.path).args(["rev-parse", "HEAD"]).output()
     } else {
@@ -934,7 +977,7 @@ fn worktree_head(repo_path: &str, wt: &Worktree) -> Option<String> {
 }
 
 /// The committer time of `oid` in Unix seconds.
-fn commit_time_secs(repo_path: &str, oid: &str) -> Option<i64> {
+pub(super) fn commit_time_secs(repo_path: &str, oid: &str) -> Option<i64> {
     let out = git_in(repo_path)
         .args(["show", "-s", "--format=%ct", oid])
         .output()
@@ -945,26 +988,22 @@ fn commit_time_secs(repo_path: &str, oid: &str) -> Option<i64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Log and return `true` when a merged worktree must be kept because local work is at risk.
+/// Log and return the reason when a merged worktree must be kept because local work is at risk.
 /// Shared by the ticket-sync and merged-PR cleanup paths.
 pub(crate) fn skip_for_local_work(
     repo_path: &str,
     worktree_path: &str,
     branch: &str,
     head_oid: &str,
-) -> bool {
-    match local_work_at_risk(repo_path, worktree_path, branch, head_oid) {
-        Some(reason) => {
-            tracing::warn!(
-                branch = %branch,
-                path = %worktree_path,
-                reason = %reason,
-                "merged PR detected but worktree has local work — skipping cleanup"
-            );
-            true
-        }
-        None => false,
-    }
+) -> Option<String> {
+    let reason = local_work_at_risk(repo_path, worktree_path, branch, head_oid)?;
+    tracing::warn!(
+        branch = %branch,
+        path = %worktree_path,
+        reason = %reason,
+        "merged PR detected but worktree has local work — skipping cleanup"
+    );
+    Some(reason)
 }
 
 /// Describe a run still working in a worktree, or `None` when nothing is live.
