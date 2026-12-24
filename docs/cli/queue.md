@@ -125,6 +125,9 @@ Options:
       --exit-on <EVENTS>
           End the wait only on these events, comma-separated: gate, parked, stalled, slow, done, runner-gone [default: all of them]. A timeout always ends the wait. Leaving out slow or stalled doesn't use up that step's report; leaving out done with no --timeout can wait forever once the queue is empty
 
+      --ignore <TICKET>
+          Don't end the wait for what this ticket needs a person for now: its open gate, its failure or sign-off, or its ready-check hold (repeat for more tickets). `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. Anything else it needs a person for later ends the wait
+
       --json
           Print the result as JSON
 
@@ -140,7 +143,7 @@ Exit codes:
   6  items are left to run, but the queue runner is not running
   7  slow: a step takes longer than usual for its repo
 
-A gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. Any other exit code is an error, such as an unknown repo.
+A gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json
