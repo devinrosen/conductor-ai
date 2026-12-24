@@ -83,6 +83,10 @@ pub trait MergeLookup {
         Ok(None)
     }
 
+    /// Ask GitHub for the state of all `issues` at once, so that the [`Self::issue_state`] calls
+    /// of this tick find them. A lookup that doesn't ask GitHub ignores it.
+    fn prefetch_issue_states(&self, _issues: &[IssueKey]) {}
+
     /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
     /// it once per tick: a merge made outside the queue must show up (#3880).
     fn forget(&self) {}
@@ -150,14 +154,6 @@ impl GhMergeLookup {
     }
 }
 
-/// The message of a failed lookup, without the prefix that its error adds.
-fn lookup_message(e: ConductorError) -> String {
-    match e {
-        ConductorError::TicketSync(message) => message,
-        other => other.to_string(),
-    }
-}
-
 fn owner_repo(repo: &Repo) -> Result<(String, String)> {
     crate::github::parse_github_remote(&repo.remote_url)
         .ok_or_else(|| ConductorError::InvalidInput(format!("{} has no GitHub remote", repo.slug)))
@@ -218,6 +214,23 @@ impl MergeLookup for GhMergeLookup {
         })
     }
 
+    fn prefetch_issue_states(&self, issues: &[IssueKey]) {
+        let missing: Vec<IssueKey> = {
+            let known = self.issues.borrow();
+            issues
+                .iter()
+                .filter(|key| !known.contains_key(*key))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        self.issues
+            .borrow_mut()
+            .extend(crate::github_deps::issue_states(&missing));
+    }
+
     fn forget(&self) {
         self.merged.borrow_mut().clear();
         self.closed.borrow_mut().clear();
@@ -228,7 +241,7 @@ impl MergeLookup for GhMergeLookup {
         let known = self.issues.borrow().get(issue).cloned();
         let answer = known.unwrap_or_else(|| {
             let asked = crate::github_deps::issue_state(&issue.owner, &issue.name, issue.number);
-            let answer = asked.map_err(lookup_message);
+            let answer = asked.map_err(ConductorError::into_lookup_message);
             self.issues
                 .borrow_mut()
                 .insert(issue.clone(), answer.clone());
@@ -330,9 +343,15 @@ impl WaitingOn {
         self.ticket_id.is_none()
     }
 
+    /// Whether its reason already names the blocker: a blocker that isn't a synced ticket, whose
+    /// state could be read.
+    pub fn reason_names_it(&self) -> bool {
+        self.is_unresolved() && self.lookup_failed_message().is_none()
+    }
+
     /// The blocker and why it holds the ticket, in one phrase.
     pub fn describe(&self) -> String {
-        if self.is_unresolved() && self.lookup_failed_message().is_none() {
+        if self.reason_names_it() {
             // It names the blocker itself.
             self.reason.clone()
         } else {
@@ -700,7 +719,9 @@ pub(super) fn evaluate_unresolved(
         let asked = if settled || blocker.passed_over {
             Ok(None)
         } else {
-            lookup.issue_state(issue).map_err(lookup_message)
+            lookup
+                .issue_state(issue)
+                .map_err(ConductorError::into_lookup_message)
         };
         let state = asked.map(|state| state.unwrap_or(stored));
         let registered = repo.is_some();
@@ -728,7 +749,7 @@ pub(super) fn evaluate_unresolved(
                 match merged {
                     Ok(Some(_)) => continue,
                     Ok(None) => open_reason(issue, state, registered),
-                    Err(e) => lookup_failed(Some(&lookup_message(e))),
+                    Err(e) => lookup_failed(Some(&e.into_lookup_message())),
                 }
             }
         };
@@ -1198,6 +1219,7 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
     let mut rows = stores.rows(conn)?;
+    prefetch_unresolved_states(conn, &rows, lookup)?;
     let mut evaluated = Vec::with_capacity(rows.len());
     for Row { view: item, .. } in &mut rows {
         let mut readiness = Readiness::default();
@@ -1224,6 +1246,39 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
         rows,
         readiness: evaluated,
     })
+}
+
+/// Ask GitHub once for the state of every unresolved blocker that [`evaluate_unresolved`] will ask
+/// about for these rows, instead of once per blocker.
+fn prefetch_unresolved_states(
+    conn: &Connection,
+    rows: &[Row],
+    lookup: &dyn MergeLookup,
+) -> Result<()> {
+    let mut keys: Vec<IssueKey> = Vec::new();
+    for Row { view: item, .. } in rows {
+        let waits = is_held(item)
+            || (matches!(item.state, QueueState::Pending | QueueState::Ready)
+                && item.after.is_none());
+        if !waits {
+            continue;
+        }
+        for blocker in unresolved_blockers(conn, &item.ticket_id)? {
+            let settled = matches!(
+                blocker.info.state,
+                IssueState::Completed | IssueState::NotAnIssue
+            );
+            if let Some(issue) = blocker.issue() {
+                if !settled && !blocker.passed_over && !keys.contains(issue) {
+                    keys.push(issue.clone());
+                }
+            }
+        }
+    }
+    if !keys.is_empty() {
+        lookup.prefetch_issue_states(&keys);
+    }
+    Ok(())
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.

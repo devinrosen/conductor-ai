@@ -1,5 +1,5 @@
 use crate::test_helpers::queue_fixture::check;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ struct FakeLookup {
     /// Any lookup is a test failure.
     forbidden: bool,
     calls: Cell<u32>,
+    /// The batches of issues asked about ahead of the per-issue lookups.
+    prefetched: RefCell<Vec<Vec<String>>>,
 }
 
 impl FakeLookup {
@@ -54,6 +56,12 @@ impl FakeLookup {
 }
 
 impl MergeLookup for FakeLookup {
+    fn prefetch_issue_states(&self, issues: &[IssueKey]) {
+        self.prefetched
+            .borrow_mut()
+            .push(issues.iter().map(ToString::to_string).collect());
+    }
+
     fn issue_state(&self, issue: &IssueKey) -> Result<Option<IssueState>> {
         assert!(!self.forbidden, "unexpected lookup for {issue}");
         self.calls.set(self.calls.get() + 1);
@@ -3112,6 +3120,18 @@ mod unresolved_blockers {
 
     fn approve(f: &Fixture) -> Result<Approval> {
         approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
+    }
+
+    #[test]
+    fn open_unresolved_blockers_are_asked_about_in_one_batch() {
+        let f = fixture();
+        queued_behind(&f, &[OTHER, SECOND]);
+        let lookup = FakeLookup::default();
+        f.refresh(&lookup);
+        assert_eq!(
+            *lookup.prefetched.borrow(),
+            vec![vec![OTHER.to_string(), SECOND.to_string()]]
+        );
     }
 
     #[test]

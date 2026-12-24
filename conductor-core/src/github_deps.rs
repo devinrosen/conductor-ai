@@ -635,10 +635,7 @@ fn fetch_issue_states(keys: &[IssueKey], token: Option<&str>) -> HashMap<IssueKe
             Ok(json) => out.extend(parse_issue_states_response(&json, chunk)),
             Err(e) => {
                 tracing::warn!("could not look up {} blockers: {e}", chunk.len());
-                let message = match e {
-                    ConductorError::TicketSync(message) => message,
-                    other => other.to_string(),
-                };
+                let message = e.into_lookup_message();
                 let info = IssueInfo::unknown(message.lines().next().unwrap_or(NO_STATE));
                 out.extend(chunk.iter().map(|key| (key.clone(), info.clone())));
             }
@@ -650,15 +647,27 @@ fn fetch_issue_states(keys: &[IssueKey], token: Option<&str>) -> HashMap<IssueKe
 /// The state of one issue on GitHub, never [`IssueState::Unknown`]: that is an error.
 pub fn issue_state(owner: &str, name: &str, number: u64) -> Result<IssueState> {
     let key = IssueKey::new(owner, name, number);
-    let info = fetch_issue_states(std::slice::from_ref(&key), None)
+    issue_states(std::slice::from_ref(&key))
         .remove(&key)
-        .unwrap_or_else(|| IssueInfo::unknown(NO_STATE));
-    match info.state {
-        IssueState::Unknown => Err(ConductorError::TicketSync(
-            info.error.unwrap_or_else(|| NO_STATE.to_string()),
-        )),
-        state => Ok(state),
-    }
+        .unwrap_or_else(|| Err(NO_STATE.to_string()))
+        .map_err(ConductorError::TicketSync)
+}
+
+/// The state of each issue, asked in batches. Every key gets an answer: the state, never
+/// [`IssueState::Unknown`], or the message of why it can't be read.
+pub fn issue_states(
+    keys: &[IssueKey],
+) -> HashMap<IssueKey, std::result::Result<IssueState, String>> {
+    fetch_issue_states(keys, None)
+        .into_iter()
+        .map(|(key, info)| {
+            let answer = match info.state {
+                IssueState::Unknown => Err(info.error.unwrap_or_else(|| NO_STATE.to_string())),
+                state => Ok(state),
+            };
+            (key, answer)
+        })
+        .collect()
 }
 
 /// The issue that `dep`, in a ticket of `own_repo`, names. `None` for a `part k`.

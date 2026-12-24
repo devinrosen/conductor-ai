@@ -480,7 +480,7 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
             .iter()
             .map(|w| {
                 // The reason of a blocker that isn't a synced ticket names it (#4324).
-                if w.is_unresolved() && w.lookup_failed_message().is_none() {
+                if w.reason_names_it() {
                     return w.reason.clone();
                 }
                 let note = if w.is_not_merged() {
