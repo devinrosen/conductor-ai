@@ -4,8 +4,7 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{
-    answer_held_gate, resume_run, resumed_by_runner, GateAnswer, GateHolder, ResumeOptions,
-    ResumedRun, RunWaits,
+    answer_held_gate, resume_run, GateAnswer, GateHolder, ResumeOptions, RunWaits,
 };
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
@@ -1774,11 +1773,13 @@ pub fn handle_workflow(
                 force,
             };
             let start = match resume_run(conn, config, &id, &options) {
-                Ok(ResumedRun::Caller(start)) => start,
-                Ok(ResumedRun::Runner { item, runner_live }) => {
-                    println!("{}", resumed_by_runner(&item, runner_live));
-                    return Ok(());
-                }
+                Ok(resumed) => match resumed.into_caller() {
+                    Ok(start) => start,
+                    Err(message) => {
+                        println!("{message}");
+                        return Ok(());
+                    }
+                },
                 Err(e) => {
                     eprintln!("Workflow resume failed: {e}");
                     std::process::exit(1);
@@ -1788,9 +1789,9 @@ pub fn handle_workflow(
                 println!("Its root run {} is resumed.", start.run_id);
             }
             let resume_input = conductor_core::workflow::WorkflowResumeInput {
-                model: start.model.as_deref(),
-                from_step: start.step.as_deref(),
-                restart: start.restart,
+                model: start.options.model.as_deref(),
+                from_step: start.options.step.as_deref(),
+                restart: start.options.restart,
                 ..cli_resume_input(config, &start.run_id, start.usage_admission.clone())
             };
 

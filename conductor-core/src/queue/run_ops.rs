@@ -74,9 +74,13 @@ pub(crate) fn cancel_through_ops(conn: &Connection, run_id: &str, reason: &str) 
 }
 
 /// How to resume a run. The default goes on from the step that stopped it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Serialized, it is what runkon hands on to conductor's hook without reading it; the step
+/// travels in `ResumeRun::step` instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeOptions {
     /// The step to resume from, one of the root run's.
+    #[serde(skip)]
     pub step: Option<String>,
     pub model: Option<String>,
     pub runtime: Option<String>,
@@ -86,30 +90,17 @@ pub struct ResumeOptions {
     pub force: bool,
 }
 
-/// The options that runkon hands on to conductor's hook without reading them.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct HostOptions {
-    model: Option<String>,
-    runtime: Option<String>,
-    restart: bool,
-    force: bool,
-}
-
 impl ResumeOptions {
     fn request(&self) -> Result<ResumeRun> {
-        let host = HostOptions {
-            model: self.model.clone(),
-            runtime: self.runtime.clone(),
-            restart: self.restart,
-            force: self.force,
-        };
         // The queue's runner takes no host value, so a plain resume sends none.
-        let host = (host != HostOptions::default())
-            .then(|| serde_json::to_value(&host))
-            .transpose()
-            .map_err(|e| {
-                ConductorError::Workflow(format!("the resume options can't be stored: {e}"))
-            })?;
+        let host = (*self
+            != ResumeOptions {
+                step: self.step.clone(),
+                ..Default::default()
+            })
+        .then(|| serde_json::to_value(self))
+        .transpose()
+        .map_err(|e| ConductorError::Workflow(format!("the resume options can't be stored: {e}")))?;
         Ok(ResumeRun {
             step: self.step.clone(),
             host,
@@ -122,10 +113,8 @@ impl ResumeOptions {
 pub struct ResumeStart {
     /// The run to resume: the root of the tree of the run that was asked for.
     pub run_id: String,
-    pub step: Option<String>,
-    pub model: Option<String>,
-    pub runtime: Option<String>,
-    pub restart: bool,
+    /// The options the resume was asked with; `step` is one of the root run's.
+    pub options: ResumeOptions,
     /// What the usage check decided. It isn't asked again.
     pub usage_admission: UsageAdmission,
 }
@@ -142,6 +131,17 @@ pub enum ResumedRun {
     },
     /// The caller, which has to start the run's engine now.
     Caller(Box<ResumeStart>),
+}
+
+impl ResumedRun {
+    /// The run's start when the caller is to start it. When the queue runner resumes it instead,
+    /// what to tell the person.
+    pub fn into_caller(self) -> std::result::Result<Box<ResumeStart>, String> {
+        match self {
+            ResumedRun::Caller(start) => Ok(start),
+            ResumedRun::Runner { item, runner_live } => Err(resumed_by_runner(&item, runner_live)),
+        }
+    }
 }
 
 /// What to tell a person when the queue runner resumes the run of the item `item`.
@@ -284,12 +284,13 @@ impl Resumer {
         if is_starting(run, Utc::now()) {
             return Err(refuse(ResumeRefusal::Held, ALREADY_RUNNING));
         }
-        let host: HostOptions = match &request.host {
+        let mut options: ResumeOptions = match &request.host {
             Some(host) => serde_json::from_value(host.clone()).map_err(|e| {
                 ConductorError::Workflow(format!("the resume options can't be read: {e}"))
             })?,
-            None => HostOptions::default(),
+            None => ResumeOptions::default(),
         };
+        options.step = request.step.clone();
         let conn = lock(&self.conn);
         let Some(run) = get_workflow_run(&conn, &run.id)? else {
             return Err(not_found(&run.id));
@@ -313,13 +314,10 @@ impl Resumer {
                 ),
             ));
         }
-        let admission = admit_run_resume(&conn, &self.config, &run, host.force)?;
+        let admission = admit_run_resume(&conn, &self.config, &run, options.force)?;
         Ok(ResumeStart {
             run_id: run.id.clone(),
-            step: request.step.clone(),
-            model: host.model,
-            runtime: host.runtime,
-            restart: host.restart,
+            options,
             usage_admission: admission
                 .map(|decision| UsageAdmission::Admitted(Box::new(decision)))
                 .unwrap_or_default(),

@@ -107,15 +107,14 @@ fn a_failed_or_stopped_run_is_the_callers_to_resume_with_what_was_asked() {
         let conn = with_run(status);
         let start = allowed(&conn, "run1", &plain());
         assert_eq!(start.run_id, "run1", "{status}");
-        assert_eq!((start.step, start.model, start.runtime), (None, None, None));
-        assert!(!start.restart);
+        assert_eq!(start.options, plain());
         // No agent runs, so the usage check lets it through; its decision goes with the start.
         assert!(matches!(start.usage_admission, UsageAdmission::Admitted(_)));
     }
 
     let conn = with_run("failed");
     let start = allowed(&conn, "run1", &from_step("verify"));
-    assert_eq!(start.step.as_deref(), Some("verify"));
+    assert_eq!(start.options.step.as_deref(), Some("verify"));
     let options = ResumeOptions {
         model: Some("opus".into()),
         runtime: Some("claude".into()),
@@ -123,9 +122,9 @@ fn a_failed_or_stopped_run_is_the_callers_to_resume_with_what_was_asked() {
         ..plain()
     };
     let start = allowed(&conn, "run1", &options);
-    assert_eq!(start.model.as_deref(), Some("opus"));
-    assert_eq!(start.runtime.as_deref(), Some("claude"));
-    assert!(start.restart);
+    assert_eq!(start.options.model.as_deref(), Some("opus"));
+    assert_eq!(start.options.runtime.as_deref(), Some("claude"));
+    assert!(start.options.restart);
 }
 
 #[test]
@@ -375,4 +374,19 @@ fn a_cancel_ends_a_run_that_nothing_holds_and_leaves_one_an_engine_holds() {
     assert_eq!(run.error.as_deref(), Some("enough"));
 
     assert!(cancel_through_ops(&conn, "run1", "again").is_err());
+}
+
+#[test]
+fn a_runner_resume_gives_the_message_for_the_person_instead_of_a_start() {
+    let runner = ResumedRun::Runner {
+        item: "repo#7".into(),
+        runner_live: false,
+    };
+    let message = runner.into_caller().unwrap_err();
+    assert_eq!(message, resumed_by_runner("repo#7", false));
+    assert!(message.contains("repo#7"));
+
+    let conn = with_run("failed");
+    let resumed = resume(&conn, "run1", &plain()).unwrap();
+    assert_eq!(resumed.into_caller().unwrap().run_id, "run1");
 }

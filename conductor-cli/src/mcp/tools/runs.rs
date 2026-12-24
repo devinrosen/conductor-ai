@@ -402,7 +402,7 @@ pub(super) fn tool_resume_run(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::queue::{resume_run, resumed_by_runner, ResumeOptions, ResumedRun};
+    use conductor_core::queue::{resume_run, ResumeOptions};
     use conductor_core::workflow::UsageAdmission;
 
     let run_id = require_arg!(args, "run_id");
@@ -423,10 +423,10 @@ pub(super) fn tool_resume_run(
     // This includes usage admission (#3491), whose decision is passed on: the probe can take
     // longer than the 2 s this call waits for the child to report a startup error.
     let start = match resume_run(conn, &conductor.config, run_id, &options) {
-        Ok(ResumedRun::Caller(start)) => *start,
-        Ok(ResumedRun::Runner { item, runner_live }) => {
-            return tool_ok(resumed_by_runner(&item, runner_live));
-        }
+        Ok(resumed) => match resumed.into_caller() {
+            Ok(start) => *start,
+            Err(message) => return tool_ok(message),
+        },
         Err(e) => return tool_err(e),
     };
     let root = if start.run_id == run_id {
@@ -438,8 +438,8 @@ pub(super) fn tool_resume_run(
     // The resume runs in its own process on the installed binary (#3124).
     let spec = crate::background::LaunchSpec::Resume {
         run_id: start.run_id,
-        from_step: start.step,
-        model: start.model,
+        from_step: start.options.step,
+        model: start.options.model,
         db_path: Some(conductor.conn_db_path()),
         usage_admission: match start.usage_admission {
             UsageAdmission::Admitted(decision) => Some(*decision),

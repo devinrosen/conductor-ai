@@ -10,7 +10,7 @@ use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::{
-    resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun,
+    resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart,
 };
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
@@ -319,17 +319,16 @@ async fn allowed_resume(
     let run_id = run_id.to_string();
     tokio::task::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
-        let load = |id: &str| {
-            conductor_core::workflow::get_workflow_run(&conn, id)?
-                .ok_or_else(|| ConductorError::WorkflowRunNotFound { id: id.to_string() })
-        };
-        load(&run_id)?;
         let resumed = resume_run(&conn, &config, &run_id, &options)
             .map_err(|e| resume_api_error(&run_id, e))?;
-        let ResumedRun::Caller(start) = resumed else {
+        let Ok(start) = resumed.into_caller() else {
             return Ok(None);
         };
-        let run = load(&start.run_id)?;
+        let run = conductor_core::workflow::get_workflow_run(&conn, &start.run_id)?.ok_or_else(
+            || ConductorError::WorkflowRunNotFound {
+                id: start.run_id.clone(),
+            },
+        )?;
         Ok(Some((*start, run)))
     })
     .await?
@@ -1096,10 +1095,10 @@ pub async fn resume_workflow_endpoint(
             usage_admission: start.usage_admission,
             config,
             workflow_run_id: start.run_id,
-            model: start.model,
-            runtime: start.runtime,
-            from_step: start.step,
-            restart: start.restart,
+            model: start.options.model,
+            runtime: start.options.runtime,
+            from_step: start.options.step,
+            restart: start.options.restart,
             db_path: Some(state_clone.db_path.clone()),
             conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
             shutdown: None,

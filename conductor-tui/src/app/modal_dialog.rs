@@ -1,6 +1,6 @@
 use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::queue::{
-    resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumedRun,
+    resume_run, ResumeError, ResumeOptions,
 };
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
@@ -10,6 +10,8 @@ use crate::action::Action;
 use crate::state::{ConfirmAction, Modal};
 
 use super::App;
+
+const NO_DB_FILE: &str = "This view has no database file, so the action can't run in the background.";
 
 /// Resume the run `run_id` on its own connection to `db`, and follow it until it ends or waits.
 /// Returns what to tell the person. Blocks, so call it from a background thread.
@@ -22,20 +24,18 @@ fn resume_and_follow(
         let conn = conductor_core::db::open_database(&db)?;
         resume_run(&conn, &config, run_id, &ResumeOptions::default())?
     };
-    let start = match resumed {
-        ResumedRun::Caller(start) => start,
-        ResumedRun::Runner { item, runner_live } => {
-            return Ok(resumed_by_runner(&item, runner_live));
-        }
+    let start = match resumed.into_caller() {
+        Ok(start) => start,
+        Err(message) => return Ok(message),
     };
     let result = resume_workflow_standalone(&WorkflowResumeStandalone {
         usage_admission: start.usage_admission,
         config,
         workflow_run_id: start.run_id,
-        model: start.model,
-        runtime: start.runtime,
-        from_step: start.step,
-        restart: start.restart,
+        model: start.options.model,
+        runtime: start.options.runtime,
+        from_step: start.options.step,
+        restart: start.options.restart,
         db_path: Some(db),
         conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
         shutdown: None,
@@ -54,9 +54,10 @@ fn resume_and_follow(
 
 impl App {
     /// The database this app shows, for a thread that opens its own connection.
-    fn db_path(&self) -> std::path::PathBuf {
+    /// `None` for a connection with no file, such as an in-memory one: a thread must then refuse
+    /// the action rather than open the real home's database.
+    fn db_path(&self) -> Option<std::path::PathBuf> {
         conductor_core::db::connection_db_path(&self.conn)
-            .unwrap_or_else(conductor_core::config::db_path)
     }
 
     pub(super) fn handle_confirm_yes(&mut self) {
@@ -136,7 +137,12 @@ impl App {
                     return;
                 };
                 let run_id = workflow_run_id.clone();
-                let db = self.db_path();
+                let Some(db) = self.db_path() else {
+                    self.state.modal = Modal::Error {
+                        message: NO_DB_FILE.to_string(),
+                    };
+                    return;
+                };
                 self.state.modal = Modal::Progress {
                     message: "Cancelling workflow…".to_string(),
                 };
@@ -155,7 +161,12 @@ impl App {
                 let config = self.config.clone();
                 let bg_tx = self.bg_tx.clone();
                 let run_id = workflow_run_id.clone();
-                let db = self.db_path();
+                let Some(db) = self.db_path() else {
+                    self.state.modal = Modal::Error {
+                        message: NO_DB_FILE.to_string(),
+                    };
+                    return;
+                };
 
                 std::thread::spawn(move || {
                     let message = resume_and_follow(config, db, &run_id)
