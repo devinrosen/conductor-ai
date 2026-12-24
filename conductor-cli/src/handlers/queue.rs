@@ -82,11 +82,13 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             repo,
             timeout,
             exit_on,
+            ignore,
             json,
         } => {
             let mut opts = queue::QueueWaitOptions {
                 repos: repo,
                 timeout: timeout.map(std::time::Duration::from_secs),
+                ignore,
                 ..Default::default()
             };
             if !exit_on.is_empty() {
@@ -286,9 +288,11 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
         PoolCommands::Run {
             pool,
             max_wait,
+            label,
             command,
         } => {
-            let code = crate::pool_run::run(conn, config, &pool, max_wait.as_deref(), &command)?;
+            let (max_wait, label) = (max_wait.as_deref(), label.as_deref());
+            let code = crate::pool_run::run(conn, config, &pool, max_wait, label, &command)?;
             std::process::exit(code);
         }
     };

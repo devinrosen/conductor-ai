@@ -40,8 +40,9 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
 }
 
 /// Block until the queue needs a person, has nothing left to run or lost its runner, or
-/// `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174). Returns the JSON `conductor queue wait --json` prints, plus a `note`
-/// when the timeout was capped.
+/// `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
+/// for what the items of `ignore` need a person for now (#4302). Returns the JSON
+/// `conductor queue wait --json` prints, plus a `note` when the timeout was capped.
 pub(super) fn tool_queue_wait(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
@@ -65,6 +66,7 @@ pub(super) fn tool_queue_wait(
         repos,
         timeout: Some(std::time::Duration::from_secs(timeout_secs as u64)),
         exit_on,
+        ignore: list_arg!(args, "ignore"),
         ..Default::default()
     };
     let mut on_progress = |p: &queue::QueueWaitProgress| {
@@ -1575,6 +1577,44 @@ mod tests {
         let msg = err_text(&refused);
         assert!(msg.contains("unknown event `bogus`"), "{msg}");
         assert!(msg.contains("runner-gone"), "{msg}");
+    }
+
+    /// `ignore` takes the tickets `--ignore` does, as an array or comma-separated (#4302).
+    #[test]
+    fn wait_goes_on_past_the_items_of_ignore() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let wait = |ignore: Value| -> Value {
+            // Without `runner-gone`: no runner is live here.
+            let events = ["gate", "parked", "done"];
+            let call = json!({"timeout_secs": 0, "exit_on": events, "ignore": ignore});
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+        let json = wait(json!([]));
+        assert_eq!(json["outcome"], "parked");
+        assert_eq!(json["items"][0]["ignored"], false);
+        assert_eq!(json["nothing_to_ignore"], json!([]));
+        for ignore in [json!(["alpha#1", "2"]), json!("alpha#1,2")] {
+            let json = wait(ignore);
+            assert_eq!(json["outcome"], "timeout");
+            assert_eq!(json["remaining"], 1);
+            assert_eq!(json["items"].as_array().unwrap().len(), 1);
+            assert_eq!(json["items"][0]["ticket"], "1");
+            assert_eq!(json["items"][0]["cause"], "parked");
+            assert_eq!(json["items"][0]["ignored"], true);
+            assert_eq!(json["nothing_to_ignore"], json!(["alpha#2"]));
+        }
+
+        let refused = tool_queue_wait(&c, &args(json!({"ignore": ["alpha#99"]})), None);
+        let msg = err_text(&refused);
+        assert!(msg.contains("no queue item matches 'alpha#99'"), "{msg}");
     }
 
     #[test]

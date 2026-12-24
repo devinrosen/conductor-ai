@@ -4,7 +4,7 @@
 use runkon_pool::PoolKey;
 
 use super::*;
-use crate::queue::{snapshot, WaitingForMerge};
+use crate::queue::{retry_plan, snapshot, RetryAction, WaitingForMerge};
 use crate::test_helpers::write_merge_def_that_asks;
 use crate::waits::{ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
@@ -49,6 +49,21 @@ fn an_approved_item_is_merged_and_its_dependent_starts() {
     assert_eq!(f.state(2), QueueState::Running);
     let inputs = &f.launches_of(MERGE_WORKFLOW)[0].inputs;
     assert_eq!(inputs.get("ticket_id"), Some(&f.item(1).ticket_id));
+}
+
+#[test]
+fn a_merge_asks_for_a_milestone_sync_of_its_repo_only() {
+    let requested = |f: &Fixture| {
+        let requested = crate::milestones::SyncReason::Requested;
+        crate::milestones::repos_to_sync(&f.conn, requested, Utc::now()).unwrap()
+    };
+    let f = Fixture::new(2);
+    f.add_beta();
+    f.to_merging(1);
+    assert_eq!(requested(&f), Vec::<String>::new());
+    f.finish_merge(1);
+    assert_eq!(f.state(1), QueueState::Merged);
+    assert_eq!(requested(&f), [f.item(1).repo_id]);
 }
 
 #[test]
@@ -388,6 +403,35 @@ fn a_merge_run_with_a_usage_limit_resume_pending_stays_merging() {
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
     assert_eq!(f.notices(PARKED), 0);
+}
+
+/// A failed merge is never resumed, so its run ends cancelled and the retry runs the merge again
+/// (#4361).
+#[test]
+fn a_merge_that_waits_for_a_usage_reset_runs_again_after_a_cancel_and_a_retry() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_step(&run, "resolve-conflicts", "You've hit your 5-hour limit", 0);
+    f.waits_for_usage_reset(&run);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+
+    crate::workflow::cancel_run(&f.conn, &run, "Cancelled by user").unwrap();
+    assert_eq!(f.run_status(&run).as_deref(), Some("cancelled"));
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    let one = f.item(1);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    let plan = retry_plan(&f.conn, &one).unwrap().unwrap();
+    let actions: Vec<_> = plan.options.iter().map(|o| o.action).collect();
+    assert_eq!(actions, [RetryAction::MergeAgain]);
+    assert_eq!(plan.command("alpha#1"), "conductor queue retry alpha#1");
+
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_ne!(f.merge_run_of(1), run);
+    assert!(f.fake().resumes.is_empty());
 }
 
 #[test]

@@ -5098,7 +5098,7 @@ fn cancel_run_ended_meanwhile(ended: &str) -> crate::error::Result<()> {
     ))
     .unwrap();
 
-    let result = crate::workflow::cancel_run(&conn, &run.id, "abort");
+    let result = crate::workflow::cancel_run(&conn, &run.id, "abort").map(|_| ());
 
     assert_eq!(get_run_status(&conn, &run.id), ended);
     result

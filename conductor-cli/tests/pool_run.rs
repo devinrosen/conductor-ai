@@ -9,7 +9,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use conductor_core::queue::{self, QueueState};
-use conductor_core::test_helpers::{insert_test_wf_run, open_test_db_file};
+use conductor_core::test_helpers::{
+    insert_test_repo, insert_test_wf_run, insert_test_worktree, open_test_db_file,
+};
 use conductor_core::workflow::step_env::{RUN_ID_ENV, STEP_ENV};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -140,6 +142,30 @@ impl Home {
             .find(|pool| pool["key"] == "simulator")
             .cloned()
             .unwrap_or(Value::Null)
+    }
+
+    /// The label of the command that `cmd` wraps, while it has the place, and the wrapper's PID.
+    /// `cmd` runs until the file `go` exists, and must then end well and print nothing.
+    fn label_while_it_runs(&self, cmd: Command, go: &str) -> (String, u32) {
+        let running = self.start(cmd);
+        let pid = running.pid();
+        let label = wait_for("the command has the place", || {
+            let pool = self.pool();
+            Some(pool["holders"][0]["label"].as_str()?.to_string())
+        });
+        std::fs::write(self.path(go), "").unwrap();
+        let out = running.output();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stderr), "");
+        (label, pid)
+    }
+
+    /// A script that runs until the file `go` exists.
+    fn until(&self, go: &str) -> String {
+        format!(
+            "while [ ! -e '{}' ]; do sleep 0.1; done",
+            self.path(go).display()
+        )
     }
 
     fn count(&self, entries: &str) -> usize {
@@ -283,6 +309,67 @@ fn a_wrong_pool_or_wait_is_refused() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("--max-wait"));
     assert!(!home.path("ran").exists());
+}
+
+#[test]
+fn a_command_in_a_registered_worktree_shows_it_or_its_label() {
+    let home = Home::new();
+    let worktree = home.path("fix-12-parser");
+    let inside = worktree.join("src");
+    std::fs::create_dir_all(&inside).unwrap();
+    insert_test_repo(&home.conn, "r1", "my-repo", "/tmp/my-repo");
+    let path = worktree.to_str().unwrap();
+    insert_test_worktree(&home.conn, "w1", "r1", "fix-12-parser", path);
+
+    let mut cmd = home.wrapped(&home.until("go-1"));
+    cmd.current_dir(&inside);
+    let (label, pid) = home.label_while_it_runs(cmd, "go-1");
+    assert_eq!(label, format!("my-repo/fix-12-parser (sh, pid {pid})"));
+
+    let script = home.until("go-2");
+    let args = ["--label", "Test the\tparser", "--", "sh", "-c", &script];
+    let mut cmd = home.pool_run(&args);
+    cmd.current_dir(&inside);
+    let (label, pid) = home.label_while_it_runs(cmd, "go-2");
+    assert_eq!(label, format!("Test the parser (sh, pid {pid})"));
+}
+
+/// The worktree's row names a repo that isn't there, so the lookup fails.
+#[test]
+fn a_failed_worktree_lookup_leaves_the_plain_label() {
+    let home = Home::new();
+    let worktree = home.path("orphan");
+    std::fs::create_dir(&worktree).unwrap();
+    home.conn
+        .pragma_update(None, "foreign_keys", "off")
+        .unwrap();
+    let path = worktree.to_str().unwrap();
+    insert_test_worktree(&home.conn, "w1", "no-such-repo", "orphan", path);
+
+    let mut cmd = home.wrapped(&home.until("go"));
+    cmd.current_dir(&worktree);
+    let (label, pid) = home.label_while_it_runs(cmd, "go");
+    assert_eq!(label, format!("sh (pid {pid})"));
+}
+
+/// The pool is full, so a refusal that came after the wait would not come at all.
+#[test]
+fn an_empty_label_is_refused_before_the_wait() {
+    let home = Home::new();
+    let first = home.hold_until("go");
+    let ran = home.path("ran").display().to_string();
+    for label in ["", "   "] {
+        let args = ["--label", label, "--", "touch", &ran];
+        let out = home.start(home.pool_run(&args)).output();
+        assert_eq!(out.status.code(), Some(1), "{label:?}");
+        let said = text(&out.stderr);
+        assert!(said.contains("--label"), "{said}");
+        assert!(!said.contains("waiting for a place"), "{said}");
+    }
+    assert!(!home.path("ran").exists());
+
+    std::fs::write(home.path("go"), "").unwrap();
+    assert_eq!(first.output().status.code(), Some(0));
 }
 
 /// The script and the process it left in the background both end, and the next command can start.

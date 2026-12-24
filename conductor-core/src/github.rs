@@ -1,8 +1,10 @@
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
+use crate::process_utils::output_within;
 use crate::tickets::{TicketInput, TicketLabelInput};
 
 /// Build an `"owner/repo"` slug from its two components.
@@ -51,11 +53,26 @@ pub(crate) fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Ou
 /// part of the query fails, but still prints what it got: such a partial answer, with its `data`
 /// and `errors`, is returned like a whole one (#4324). An answer without `data` is an error.
 pub(crate) fn run_gh_graphql(query: &str, token: Option<&str>) -> Result<serde_json::Value> {
-    let field = format!("query={query}");
-    let output = build_gh_cmd(&["api", "graphql", "-f", &field], token)
+    let output = build_graphql_cmd(query, token)
         .output()
         .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
     parse_graphql_output(output.status.success(), &output.stdout, &output.stderr)
+}
+
+/// [`run_gh_graphql`] for at most `limit`: a `gh` that still runs then is killed.
+pub(crate) fn run_gh_graphql_within(
+    query: &str,
+    token: Option<&str>,
+    limit: Duration,
+) -> Result<serde_json::Value> {
+    let output = output_within(&mut build_graphql_cmd(query, token), limit)
+        .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
+    parse_graphql_output(output.status.success(), &output.stdout, &output.stderr)
+}
+
+fn build_graphql_cmd(query: &str, token: Option<&str>) -> Command {
+    let field = format!("query={query}");
+    build_gh_cmd(&["api", "graphql", "-f", &field], token)
 }
 
 /// The response in the output of `gh api graphql`: see [`run_gh_graphql`].

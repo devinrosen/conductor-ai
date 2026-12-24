@@ -52,7 +52,7 @@ pub enum AcceptedVia {
     ReviewStop,
     /// iterate-pr's gate after a triage pushback.
     Pushback,
-    /// The merge gate. Nothing records it yet (#4301).
+    /// prepare-merge's merge gate, when it asked about sign-off findings (#4381).
     MergeGate,
     /// A reply on the PR.
     Reply,

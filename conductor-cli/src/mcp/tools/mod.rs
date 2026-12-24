@@ -881,7 +881,12 @@ fn all_tools() -> Vec<Tool> {
              runner_gone: its terminal `run_status` shows the run ended. Pass `repo` to count only those \
              repos' items. Pass `exit_on` to end the wait only on some events, as \
              `--exit-on` does: e.g. [\"gate\",\"parked\",\"stalled\",\"done\"] waits through a \
-             slow step without using up its report. Prefer this over polling \
+             slow step without using up its report. Pass `ignore` with the tickets of items that \
+             wait for their owner, as `--ignore` does: what each needs a person for now (its open \
+             gate, failure, sign-off or ready-check hold) doesn't end the wait, anything else it \
+             needs later does. `items` lists the ignored ones that still wait with `ignored` \
+             true, after those behind the outcome, and `nothing_to_ignore` names the ones that \
+             needed nobody. Prefer this over polling \
              conductor_queue_status. Same JSON as `conductor queue wait --json`.",
             schema_typed(&[
                 (
@@ -911,6 +916,14 @@ fn all_tools() -> Vec<Tool> {
                      runner-gone, as an array of strings or comma-separated (default: all of \
                      them). A timeout always ends the wait. Leaving out done can wait until the \
                      timeout once the queue is empty",
+                    false,
+                ),
+                (
+                    "ignore",
+                    "string_list",
+                    "Tickets whose present gate, failure, sign-off or ready-check hold doesn't end \
+                     the wait: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id, as \
+                     an array of strings or comma-separated. One that isn't queued is an error",
                     false,
                 ),
             ]),

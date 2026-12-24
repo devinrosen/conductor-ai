@@ -383,7 +383,7 @@ fn a_record_has_the_fields_the_step_output_stores() {
             "via": "review_stop", "commit": head,
         })
     );
-    // #4301 records the merge gate's with the same fields.
+    // The merge gate's record has the same fields (#4381).
     let mut merge = json;
     merge["via"] = "merge_gate".into();
     let merge: AcceptedTest = serde_json::from_value(merge).unwrap();

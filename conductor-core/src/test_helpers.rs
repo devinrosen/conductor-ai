@@ -762,8 +762,8 @@ pub fn insert_test_merge_record(
 }
 
 /// One record of a removed test a person accepted, as `record-review-acceptance` (`via`
-/// `review_stop`), `record-pushback-acceptance` (`pushback`) and `accepted-tests` (`reply`)
-/// write it (#4312).
+/// `review_stop`), `record-pushback-acceptance` (`pushback`), `record-approval` (`merge_gate`,
+/// #4381) and `accepted-tests` (`reply`) write it (#4312).
 pub fn test_accepted_test(name: &str, via: &str, commit: &str) -> serde_json::Value {
     serde_json::json!({
         "file": "src/gates.rs", "name": name, "kind": "removed", "count": 1,
@@ -772,8 +772,8 @@ pub fn test_accepted_test(name: &str, via: &str, commit: &str) -> serde_json::Va
     })
 }
 
-/// Give a record step ([`insert_test_acceptance_record`], [`insert_test_pushback_record`]) the
-/// tests its acceptance covers.
+/// Give a record step ([`insert_test_acceptance_record`], [`insert_test_pushback_record`],
+/// [`insert_test_merge_record`]) the tests its acceptance covers.
 pub fn set_test_accepted_tests(conn: &Connection, step_id: &str, tests: &[serde_json::Value]) {
     let output = serde_json::json!({ "accepted_tests": tests }).to_string();
     let changed = conn
@@ -1154,7 +1154,10 @@ fn should_isolate(existing: Option<std::ffi::OsString>, real: Option<PathBuf>) -
 /// An inherited `CONDUCTOR_DB_PATH` is always removed: it wins over `CONDUCTOR_HOME`, so
 /// `config::db_path()` would still reach the database it names (#3828). A test that needs the
 /// variable sets it itself.
+///
+/// Xcode's real DerivedData folder is turned off as well, whatever `CONDUCTOR_HOME` is (#4333).
 pub fn isolate_conductor_home() {
+    crate::worktree::derived_data::turn_off_default_dir();
     // Runs pre-main, before any other thread exists, so changing the environment is race-free.
     std::env::remove_var("CONDUCTOR_DB_PATH");
     let real = dirs::home_dir().map(|h| h.join(".conductor"));

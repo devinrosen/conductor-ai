@@ -94,6 +94,9 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::pool_assignments::list_assignments,
         crate::pool_assignments::assign,
         crate::pool_assignments::unassign,
+        // Open milestones
+        crate::routes::milestones::list_milestones,
+        crate::routes::milestones::get_milestone_ticket,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
         // Workflows
@@ -308,7 +311,8 @@ each item as it was. Same as `conductor queue remove`."
 Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of \
 `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or \
 `fix-from-note`. The queue runner picks the retry up; `runner_live` says \
-whether one is there. An item that waits for a sign-off offers no option. Unlike this route, \
+whether one is there. `message` says for a person what the retry does and when the ticket starts, \
+as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Unlike this route, \
 `conductor queue retry` without an option starts a ticket over that could be resumed."
         }
         ("post", "/queue/{item}/after") => {
@@ -415,6 +419,7 @@ impl Modify for QueueRoutes {
         }
         openapi.merge(runkon);
         add_queue_fields(openapi);
+        add_retry_message(openapi);
     }
 }
 
@@ -541,6 +546,44 @@ fn add_queue_fields(openapi: &mut utoipa::openapi::OpenApi) {
             .build();
         item.properties
             .insert("detail".to_string(), RefOr::T(Schema::OneOf(detail)));
+    }
+}
+
+/// The `message` that [`crate::queue_routes::router`] adds to runkon's answer to a retry. The other
+/// changes of an item answer without one, so the retry's answer gets a schema of its own.
+fn add_retry_message(openapi: &mut utoipa::openapi::OpenApi) {
+    let Some(components) = &mut openapi.components else {
+        return;
+    };
+    let Some(RefOr::T(Schema::Object(changed))) = components.schemas.get("ItemChanged") else {
+        return;
+    };
+    let mut retried = changed.clone();
+    retried.description = Some(
+        "The item after the retry, whether a runner is live to act on it, and what happens now."
+            .to_string(),
+    );
+    let message = ObjectBuilder::new()
+        .schema_type(Type::String)
+        .description(Some(
+            "What happens now, in words for a person, also when no queue runner is running",
+        ))
+        .build();
+    retried
+        .properties
+        .insert("message".to_string(), RefOr::T(Schema::Object(message)));
+    retried.required.push("message".to_string());
+    let retried = RefOr::T(Schema::Object(retried));
+    components
+        .schemas
+        .insert("ItemRetried".to_string(), retried);
+    let retry = openapi.paths.paths.get_mut("/api/queue/{item_id}/retry");
+    if let Some(operation) = retry.and_then(|path| path.post.as_mut()) {
+        each_reference_of(operation, &mut |name| {
+            if name == "ItemChanged" {
+                *name = "ItemRetried".to_string();
+            }
+        });
     }
 }
 
@@ -1152,6 +1195,29 @@ mod tests {
         for name in ["NoAdd", "Changes"] {
             assert!(schemas.get(name).is_none(), "{name}");
         }
+    }
+
+    /// Only the retry's answer has a `message` (#4362).
+    #[test]
+    fn the_retry_route_documents_its_message() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let answer = |change: &str| {
+            let post = &doc["paths"][format!("/api/queue/{{item_id}}/{change}")]["post"];
+            post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].clone()
+        };
+        assert_eq!(answer("retry"), "#/components/schemas/ItemRetried");
+        assert_eq!(answer("after"), "#/components/schemas/ItemChanged");
+
+        let schemas = &doc["components"]["schemas"];
+        let retried = &schemas["ItemRetried"];
+        assert_eq!(retried["properties"]["message"]["type"], "string");
+        for field in ["item", "runner_live", "message"] {
+            assert!(retried["properties"].get(field).is_some(), "{field}");
+            let required = retried["required"].as_array().unwrap();
+            assert!(required.contains(&json!(field)), "{field}: {retried}");
+        }
+        let changed = &schemas["ItemChanged"]["properties"];
+        assert!(changed.get("message").is_none(), "{changed}");
     }
 
     #[test]

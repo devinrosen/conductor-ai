@@ -1974,7 +1974,7 @@ async fn contract_queue_retry_does_what_the_cli_does() {
         let body = body.replace(ITS_RUN, items[0].workflow_run_id.as_deref().unwrap());
         let (status, reply) = post_retry(&server.base, &items[0].id, &body).await;
         assert_eq!(status, 200, "{case}: {reply}");
-        assert_keys(&reply, &[&["item", "runner_live"]]);
+        assert_keys(&reply, &[&["item", "message", "runner_live"]]);
         assert_eq!(reply["runner_live"], false, "{case}");
         let url = format!("{}/api/queue/{}", server.base, items[0].id);
         assert_eq!(reply["item"], get_json(url).await.1, "{case}");
@@ -1982,7 +1982,13 @@ async fn contract_queue_retry_does_what_the_cli_does() {
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
         let request = queue::RetryRequest::new(None, cli_step.map(str::to_string)).unwrap();
-        queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser).unwrap();
+        let done =
+            queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser).unwrap();
+        // No runner is running, which the message says as the CLI does.
+        let message = done.message(false);
+        let runner = "The queue runner isn't running";
+        assert!(message.contains(runner), "{message}");
+        assert_eq!(reply["message"], message, "{case}");
         for (ours, theirs) in items.iter().zip(&twin_items) {
             assert_eq!(
                 retried_row(&conn, &ours.id),
@@ -2602,6 +2608,8 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/pool-assignments"),
     ("put", "/api/pool-assignments"),
     ("delete", "/api/pool-assignments"),
+    ("get", "/api/milestones"),
+    ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),

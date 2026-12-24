@@ -133,10 +133,10 @@ type PartKey = (u64, u32, Option<RepoRef>);
 
 /// For one repo, the `(id, source_id)` of the GitHub tickets claiming each part header,
 /// in ticket-number order. Built once per sync, on first use.
-type PartIndex = HashMap<PartKey, Vec<(String, String)>>;
+pub(crate) type PartIndex = HashMap<PartKey, Vec<(String, String)>>;
 
-fn build_part_index(tx: &rusqlite::Transaction<'_>, repo_id: &str) -> Result<PartIndex> {
-    let mut stmt = tx.prepare_cached(
+pub(crate) fn build_part_index(conn: &Connection, repo_id: &str) -> Result<PartIndex> {
+    let mut stmt = conn.prepare_cached(
         "SELECT id, source_id, body FROM tickets
          WHERE repo_id = :repo_id AND source_type = 'github' AND body LIKE '%Part %/%#%'
          ORDER BY CAST(source_id AS INTEGER)",
@@ -1230,6 +1230,7 @@ impl<'a> TicketSyncer<'a> {
         );
 
         let now = Utc::now().to_rfc3339();
+        let derived_data = crate::worktree::derived_data::default_dir();
         let mut count = 0usize;
 
         for crate::worktree::WorktreeWithRepo {
@@ -1265,7 +1266,12 @@ impl<'a> TicketSyncer<'a> {
                 named_params! { ":now": now, ":path": worktree_path },
             )?;
             count += 1;
-            crate::worktree::WorktreeManager::remove_artifacts(repo_path, worktree_path, branch);
+            crate::worktree::WorktreeManager::remove_artifacts(
+                repo_path,
+                worktree_path,
+                branch,
+                derived_data.as_deref(),
+            );
 
             crate::notify::fire_worktree_removed(
                 self.conn,

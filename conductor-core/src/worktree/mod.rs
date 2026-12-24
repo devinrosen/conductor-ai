@@ -1,3 +1,4 @@
+pub(crate) mod derived_data;
 mod git_helpers;
 mod manager;
 mod types;

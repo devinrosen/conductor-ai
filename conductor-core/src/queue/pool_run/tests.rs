@@ -57,6 +57,23 @@ impl Db {
         PoolLine::new(&self.conn, &self.config, pool, caller, &command).unwrap()
     }
 
+    /// How the pool list names `./ui-test.sh --fast`, started by `caller`.
+    fn label_of(&self, caller: &Caller) -> String {
+        label_in(&self.line_of(caller))
+    }
+
+    /// The run `ticket-run` of the queue item for `repo-r1#41`, linked to its ticket.
+    fn ticket_run(&self) {
+        self.item("41", QueueState::Running, "ticket-run");
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET repo_id = 'r1', ticket_id = \
+                 (SELECT id FROM tickets WHERE source_id = '41') WHERE id = 'ticket-run'",
+                [],
+            )
+            .unwrap();
+    }
+
     fn line(&self, run: Option<&str>) -> PoolLine<'_> {
         self.line_of(&caller(run))
     }
@@ -80,6 +97,15 @@ fn caller(run: Option<&str>) -> Caller {
         step: run.map(|_| "implement".to_string()),
         under: Vec::new(),
         pid: 4242,
+        label: None,
+        worktree: None,
+    }
+}
+
+fn label_in(line: &PoolLine<'_>) -> String {
+    match &line.holder {
+        Holder::Process { label, .. } => label.clone(),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -327,10 +353,7 @@ fn a_command_stands_in_line_with_its_ticket() {
 fn the_label_says_what_runs_and_for_whom() {
     let db = db();
     db.run("by-hand", None);
-    let label = |caller: &Caller| match db.line_of(caller).holder.clone() {
-        Holder::Process { label, .. } => label,
-        other => panic!("{other:?}"),
-    };
+    let label = |caller: &Caller| db.label_of(caller);
     assert_eq!(label(&caller(None)), "ui-test.sh (pid 4242)");
     assert_eq!(label(&caller(Some("no-such-run"))), "ui-test.sh (pid 4242)");
     assert_eq!(
@@ -339,18 +362,101 @@ fn the_label_says_what_runs_and_for_whom() {
     );
 
     // One linked to its ticket names it.
-    db.item("41", QueueState::Running, "ticket-run");
-    db.conn
-        .execute(
-            "UPDATE workflow_runs SET repo_id = 'r1', ticket_id = \
-             (SELECT id FROM tickets WHERE source_id = '41') WHERE id = 'ticket-run'",
-            [],
-        )
-        .unwrap();
+    db.ticket_run();
     assert_eq!(
         label(&caller(Some("ticket-run"))),
         "ui-test.sh (repo-r1#41, ticket-to-pr at implement)"
     );
+}
+
+#[test]
+fn a_label_or_the_worktree_goes_in_front_of_the_program() {
+    let db = db();
+    db.ticket_run();
+    let shown = |run: Option<&str>, worktree: Option<&str>, label: Option<&str>| {
+        db.label_of(&Caller {
+            label: label.map(str::to_string),
+            worktree: worktree.map(str::to_string),
+            ..caller(run)
+        })
+    };
+    let worktree = Some("my-repo/fix-12-parser");
+    let label = Some("Test the parser");
+
+    // Outside a run, in a registered worktree.
+    assert_eq!(
+        shown(None, worktree, None),
+        "my-repo/fix-12-parser (ui-test.sh, pid 4242)"
+    );
+    assert_eq!(
+        shown(None, worktree, label),
+        "Test the parser (ui-test.sh, pid 4242)"
+    );
+    // Outside a run, anywhere else.
+    assert_eq!(shown(None, None, None), "ui-test.sh (pid 4242)");
+    assert_eq!(
+        shown(None, None, label),
+        "Test the parser (ui-test.sh, pid 4242)"
+    );
+    // Inside a run, whose worktree doesn't count.
+    for worktree in [None, worktree] {
+        assert_eq!(
+            shown(Some("ticket-run"), worktree, None),
+            "ui-test.sh (repo-r1#41, ticket-to-pr at implement)"
+        );
+        assert_eq!(
+            shown(Some("ticket-run"), worktree, label),
+            "Test the parser (ui-test.sh, repo-r1#41, ticket-to-pr at implement)"
+        );
+    }
+    // A run that doesn't exist is none.
+    assert_eq!(
+        shown(Some("no-such-run"), worktree, None),
+        "my-repo/fix-12-parser (ui-test.sh, pid 4242)"
+    );
+}
+
+#[test]
+fn a_given_label_is_cleaned_and_cut_and_not_empty() {
+    assert_eq!(parse_label("Test the parser").unwrap(), "Test the parser");
+    assert_eq!(parse_label("a\nb\tc\u{1b}d").unwrap(), "a b c d");
+    assert_eq!(parse_label("  the parser\n").unwrap(), "the parser");
+    let exact = "é".repeat(80);
+    assert_eq!(parse_label(&exact).unwrap(), exact);
+    assert_eq!(
+        parse_label(&format!("{exact}x")).unwrap(),
+        format!("{exact}…")
+    );
+    for empty in ["", "   ", "\n\t"] {
+        let refused = parse_label(empty).unwrap_err().to_string();
+        assert!(refused.contains("--label"), "{empty:?}: {refused}");
+    }
+}
+
+#[test]
+fn no_argument_shows_with_a_label_or_a_worktree() {
+    let db = db();
+    db.ticket_run();
+    let command = ["/bin/bash", "-c", "TOKEN=hunter2 ./test.sh", "--key=abc12"];
+    let command = command.map(str::to_string);
+    for run in [None, Some("ticket-run")] {
+        for label in [None, Some("Test the parser")] {
+            for worktree in [None, Some("my-repo/fix-12-parser")] {
+                let caller = Caller {
+                    label: label.map(str::to_string),
+                    worktree: worktree.map(str::to_string),
+                    ..caller(run)
+                };
+                let pool = PoolKey::new(POOL);
+                let line = PoolLine::new(&db.conn, &db.config, pool, &caller, &command).unwrap();
+                let shown = label_in(&line);
+                assert!(shown.contains("bash"), "{shown}");
+                for hidden in ["-c", "TOKEN", "hunter2", "test.sh", "--key", "abc12"] {
+                    assert!(!shown.contains(hidden), "{hidden} in {shown}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

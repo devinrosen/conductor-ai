@@ -124,6 +124,18 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process: the [queue runner](queue.md#after-a-restart) does it by itself, also for a run outside the queue, and `conductor workflow resume` or `conductor_resume_run` by hand for a run outside the queue. A run that needs a place in a full pool ends its process and is `waiting` until it is resumed with its place: by the queue runner, or, for a run started outside the queue while no runner is live, by `conductor queue serve-outside`, which conductor starts for it ([Runs outside the queue in a pool](queue.md#runs-outside-the-queue-in-a-pool)).
 6. Surfaces show progress by reading the database. Notification hooks fire on run, gate, agent-run and worktree events ([notification-hooks.md](notification-hooks.md)).
 
+## What is removed with a worktree
+
+Deleting a worktree, the cleanup of merged worktrees, the ticket sync (for a closed ticket whose PR merged), the reaper of merged and abandoned ones and the rollback of a failed create all remove the worktree the same way (`remove_worktree_dir` in `conductor-core/src/worktree/git_helpers.rs`):
+
+- **Its folder**, with everything in it.
+- **Its local branch.** A rollback removes the branch only if that create made it. The cleanup of merged worktrees also deletes the remote branch; the ticket sync doesn't.
+- **Its Xcode build folders** (macOS): the direct children of `~/Library/Developer/Xcode/DerivedData` whose `info.plist` has a `WorkspacePath` inside the worktree. They go only once the worktree's folder is really gone. A symlink, and a folder without a readable `info.plist` or that key, such as `ModuleCache.noindex`, stay. A failure is logged as a warning and doesn't fail the removal.
+
+The reaper (`reap_stale_worktrees`) also removes build folders left by earlier worktrees: those whose project was inside the workspaces folder (`general.workspace_root`), when both the project and its worktree's folder are gone. It never touches the build folders of projects anywhere else, which includes a repo whose own workspace folder is outside `workspace_root`. The first pass on a Mac with many leftovers can take a while.
+
+A custom DerivedData location set in Xcode isn't looked up. The code is in `conductor-core/src/worktree/derived_data.rs`.
+
 ## Database
 
 SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
@@ -132,6 +144,7 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 |---|---|
 | Repos and worktrees | `repos`, `repo_issue_sources`, `worktrees` |
 | Tickets | `tickets`, `ticket_labels`, `ticket_dependencies`, `ticket_unresolved_blockers` (the GitHub blockers that aren't synced tickets, with their state) |
+| Milestones | `milestone_syncs` (per repo: the last sync, its error, and when one was asked for), `milestones` (the open ones), `milestone_tickets`, `milestone_ticket_blockers`. Only for `GET /api/milestones`; the queue doesn't read them |
 | Agent runs | `agent_runs`, `agent_run_events`, `agent_created_issues` |
 | Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_run_waits` (runkon-flow's record of a run's waits for a pool place, such as a queue slot, or for an outside source, and of the gap between a failed or stopped run's end and its resume; working time leaves them out), `conductor_usage_waits` (conductor's own: a run's pauses for a usage limit, which working time leaves out too), `step_delay_reports` (the slow and stalled steps that `queue wait` has reported), `workflow_step_usage` (runkon-flow's record of each agent step attempt's tokens and cost), `runkon_flow_schema_versions` (the runkon-flow schema version conductor's migrations brought the workflow tables to) |
 | Queue ([runkon-queue](queue.md#how-it-is-built)) | `runkon_queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`, with conductor's data in `payload`), `runkon_queue_parks`, `runkon_queue_after` (`queue retry --after`), `runkon_queue_claims`, `runkon_queue_attempts` (failed starts), `runkon_queue_send_backs` (when an item was sent back to an earlier phase, and why; conductor sends none back yet), `runkon_queue_results` (the verdicts of the ticket checks), `runkon_queue_runner` (one row: the runner's lease, heartbeat and stop request, and the items whose start it holds, with the reasons), `runkon_queue_runner_pause`, `runkon_queue_run_resumes` and `runkon_queue_gate_deaths` (how often a dead run was resumed). The usage hold and last error that `queue status` shows are in `_conductor_meta`, under `queue_runner_notes`, the time of `queue stop` under `queue_stopped_at`, and the process that serves runs outside the queue under `outside_runner` |
@@ -158,6 +171,8 @@ Conductor owns the workflow tables and migrates them itself (runkon#131): it nev
 Migration 112 only adds indexes, for the statements that read all agent runs or workflow runs ([#4348](https://github.com/devinrosen/conductor-ai/issues/4348)): `agent_runs` by status (active runs only), `started_at`, `ended_at` (runs with a cost) and `runtime` (taken-over sessions), and `workflow_runs` by `started_at`. The SQL file says which statements each one serves.
 
 Migration 113 adds `ticket_unresolved_blockers` ([#4324](https://github.com/devinrosen/conductor-ai/issues/4324)). It starts empty: each repo's next ticket sync fills it. See [When a blocker counts as done](queue.md#when-a-blocker-counts-as-done).
+
+Migration 114 adds the four milestone tables ([#4323](https://github.com/devinrosen/conductor-ai/issues/4323)). They start empty: the API server fills them in the background when a client asks for the [milestones](user-guides/getting-started-web.md#milestones), and after the queue merged a ticket of the repo.
 
 runkon-queue and runkon-pool keep their own tables in the same file, each with its own schema version (`runkon_queue_schema_versions`, `runkon_pool_schema_versions`). A binary refuses a database where either is newer than it knows, too, and migrates one where either is older. So a branch that only moves to a runkon with a newer schema is a new-migration branch, even when conductor's own version stays the same. runkon-pool's schema 5 (runkon 0.24.0-alpha) adds the columns `unlimited` and `external` to `runkon_pool_specs`, for the [`external` pool](queue.md#the-external-pool). A database without those tables gets them at the first open. Since 0.36.0, a database that still has the queue of 0.34, which 0.35 moves to those tables, is refused with nothing changed ([upgrading](queue.md#upgrading-from-034)). Where conductor opens a newer database in compatibility mode, it logs a warning instead.
 

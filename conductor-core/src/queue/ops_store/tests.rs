@@ -12,7 +12,8 @@ use crate::queue::{
 };
 use crate::test_helpers::queue_fixture::check;
 use crate::test_helpers::{
-    create_test_conn, insert_test_wf_run, insert_test_wf_step, insert_test_worktree,
+    create_test_conn, insert_blocks_edge, insert_test_wf_run, insert_test_wf_step,
+    insert_test_worktree,
 };
 
 /// The item of ticket 1, which failed in `from`'s lane.
@@ -199,19 +200,69 @@ fn a_park_offers_conductors_retries_and_a_sign_off_none() {
     assert!(offered().is_empty());
 }
 
-/// What the runner wrote since the item was read isn't overwritten.
+/// The answer needs what the written item doesn't show: the action, the step that was worked out,
+/// and the items that the retry released.
+#[test]
+fn a_retry_notes_what_it_did() {
+    let conn = create_test_conn();
+    let id = failed(&conn, ParkedFrom::Run);
+    insert_test_worktree(&conn, "w1", "r1", "one", "/tmp/one");
+    insert_test_wf_run(&conn, "run1", "ticket-to-pr", "failed", None);
+    let (step, run, at) = ("s1", "run1", "2026-01-01T00:00:01Z");
+    let why = Some("boom");
+    insert_test_wf_step(
+        &conn, step, run, "verify", "actor", "failed", 0, at, None, why,
+    );
+    edit_item(&conn, &id, |item| {
+        item.workflow_run_id = Some("run1".into());
+        item.worktree_id = Some("w1".into());
+    })
+    .unwrap();
+    let behind = insert_item(&conn, "r1", "2");
+    let ticket = |id: &str| view(&conn, id).ticket_id;
+    insert_blocks_edge(&conn, &ticket(&id), &ticket(&behind));
+    parking::reconcile_parked(&conn).unwrap();
+    let waiting = view(&conn, &behind);
+    assert_eq!(waiting.parked_on.as_deref(), Some(id.as_str()));
+
+    let db = Arc::new(Mutex::new(conn));
+    let inner = Arc::new(SqliteQueueStore::open_checked(Arc::clone(&db)).unwrap());
+    let made = MadeRetry::default();
+    let store = OpsStore::new(inner, Arc::clone(&db), false, Arc::clone(&made));
+    let mut item = store.get(&id.parse().unwrap()).unwrap().unwrap();
+    let resume = RetryOption::ResumeFrom {
+        run_id: "run1".into(),
+        step: None,
+    };
+    item.retry(resume, Utc::now()).unwrap();
+    assert!(lock(&made).is_none());
+    let written = store.update(&item, Utc::now()).unwrap();
+    assert!(matches!(written, Fenced::Applied(_)));
+
+    let made = lock(&made).clone().unwrap();
+    assert_eq!(made.item.id, id);
+    assert_eq!(made.action, RetryAction::Resume);
+    assert_eq!(made.resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(made.unparked, [waiting.label()]);
+    assert_eq!(view(&lock(&db), &behind).state, QueueState::Pending);
+}
+
+/// What the runner wrote since the item was read isn't overwritten, and no retry is noted.
 #[test]
 fn a_write_of_an_item_that_changed_since_is_stale() {
     let conn = create_test_conn();
     let id = failed(&conn, ParkedFrom::Run);
     let db = Arc::new(Mutex::new(conn));
-    let stores = crate::queue::ops::changing_stores(&db, false).unwrap();
-    let mut item = stores.queue.get(&id.parse().unwrap()).unwrap().unwrap();
+    let inner = Arc::new(SqliteQueueStore::open_checked(Arc::clone(&db)).unwrap());
+    let made = MadeRetry::default();
+    let store = OpsStore::new(inner, Arc::clone(&db), false, Arc::clone(&made));
+    let mut item = store.get(&id.parse().unwrap()).unwrap().unwrap();
     item.retry(RetryOption::RunPhaseAgain, Utc::now()).unwrap();
     edit_item(&lock(&db), &id, |item| item.pr_number = Some(7)).unwrap();
 
-    let written = stores.queue.update(&item, Utc::now()).unwrap();
+    let written = store.update(&item, Utc::now()).unwrap();
     assert!(matches!(written, Fenced::Stale));
+    assert!(lock(&made).is_none());
     let item = view(&lock(&db), &id);
     assert_eq!(item.pr_number, Some(7));
     assert_eq!(item.state, QueueState::Parked);

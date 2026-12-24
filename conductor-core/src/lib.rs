@@ -46,6 +46,7 @@ pub mod infer;
 pub mod issue_source;
 pub mod jira_acli;
 pub mod keep_awake;
+pub mod milestones;
 pub mod models;
 pub mod needs_you;
 pub mod notify;

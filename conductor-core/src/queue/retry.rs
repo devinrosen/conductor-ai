@@ -639,6 +639,15 @@ fn resumable_run<'a>(conn: &Connection, item: &'a QueueItem) -> Result<&'a str> 
     Ok(run_id)
 }
 
+/// Whether `run_id` is the ticket run a live item is on: the run that a retry of the item can
+/// resume once it failed. False for a check, a `prepare-merge` and a merge run.
+pub(crate) fn is_current_ticket_run(conn: &Connection, run_id: &str) -> Result<bool> {
+    let run = Some(run_id);
+    Ok(list_live_items(conn)?
+        .iter()
+        .any(|item| item.workflow_run_id.as_deref() == run && item.own_run_id() == run))
+}
+
 /// Whether the item's recorded worktree is still in the database.
 fn has_worktree(conn: &Connection, item: &QueueItem) -> Result<bool> {
     let Some(id) = item.worktree_id.as_deref() else {
