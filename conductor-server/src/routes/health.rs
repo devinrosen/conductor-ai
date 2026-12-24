@@ -9,8 +9,9 @@ use serde::Serialize;
 ///
 /// Level 2 has the pool routes and `pools_changed` (#4038). In level 3 a pool's `capacity` can be
 /// `null`: the `external` pool has no limit (#4274). Level 4 has runkon's routes that change the
-/// queue in place of conductor's `retry`, `move`, `pause` and `resume` (#4148).
-pub const API_LEVEL: u32 = 4;
+/// queue in place of conductor's `retry`, `move`, `pause` and `resume` (#4148). Level 5 has the
+/// milestone routes and `milestones_changed` (#4323).
+pub const API_LEVEL: u32 = 5;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {
