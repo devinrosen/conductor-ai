@@ -126,7 +126,7 @@ pub fn strip_ansi(s: &str) -> String {
 
 /// One line of a log as the readers see it: lossy UTF-8, no escapes, at most
 /// [`MAX_LINE_CHARS`] characters, without its `\n` (and a `\r` before it).
-fn clean_line(raw: &[u8]) -> String {
+pub(super) fn clean_line(raw: &[u8]) -> String {
     let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     let s = strip_ansi(&String::from_utf8_lossy(raw));

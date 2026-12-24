@@ -3502,6 +3502,53 @@ fn pipeline_verify_config_prints_shell_and_json() {
     assert!(!home.path().join("conductor.db").exists());
 }
 
+/// Verify's progress lines go to stderr; stdout stays the one FLOW_OUTPUT block (#4329).
+#[test]
+fn pipeline_verify_reports_progress_on_stderr_only() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_fixture(repo, &["init", "-q", "-b", "main"]);
+    write_fixture(
+        repo,
+        ".conductor/verify.toml",
+        "[commands]\nlint = [\"echo linted\"]\ntest = [\"echo tested\"]\n",
+    );
+    write_fixture(repo, "src/x.c", "int x;\n");
+    git_fixture(repo, &["add", "-A"]);
+    git_fixture(repo, &["commit", "-q", "-m", "base"]);
+    git_fixture(repo, &["checkout", "-q", "-b", "feat"]);
+    write_fixture(repo, "src/x.c", "int x = 1;\n");
+    git_fixture(repo, &["commit", "-q", "-am", "change"]);
+
+    let out = conductor_cmd(home.path())
+        .args(["pipeline", "verify", "--base", "main", "--repo"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let json = stdout
+        .strip_prefix("<<<FLOW_OUTPUT>>>\n")
+        .and_then(|s| s.strip_suffix("\n<<<END_FLOW_OUTPUT>>>\n"))
+        .unwrap_or_else(|| panic!("not one block: {stdout}"));
+    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(v["passed"], true, "{v}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let progress: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("<<<PROGRESS>>>"))
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            r#"<<<PROGRESS>>> {"doing":"lint: echo linted"}"#,
+            r#"<<<PROGRESS>>> {"doing":"test: echo tested"}"#,
+        ],
+        "{stderr}"
+    );
+}
+
 #[test]
 fn pipeline_verify_config_errors_name_the_file_and_line() {
     let home = tempfile::tempdir().unwrap();

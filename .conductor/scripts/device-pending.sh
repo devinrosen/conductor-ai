@@ -46,8 +46,9 @@ script=$(lib_path verify 2>&1) || pending "the verify script was not found (${sc
 
 errfile=$(mktemp "${TMPDIR:-/tmp}/device-pending.XXXXXX" 2>/dev/null) || errfile=/dev/null
 out=$(VERIFY_STAGE=device VERIFY_DEFER=true lib_run "${script}" 2>"${errfile}") || true
-# verify's stderr: its last line says why a result can't be read. Passed on to this step's stderr.
-err_last=$(grep -v '^[[:space:]]*$' "${errfile}" 2>/dev/null | tail -n 1)
+# verify's stderr: its last line says why a result can't be read, progress lines (#4329) aside.
+# Passed on whole to this step's stderr.
+err_last=$(grep -v -e '^[[:space:]]*$' -e '^<<<PROGRESS>>>' "${errfile}" 2>/dev/null | tail -n 1)
 [ "${errfile}" = /dev/null ] || { cat "${errfile}" >&2; rm -f "${errfile}"; }
 json=$(printf '%s\n' "${out}" | awk '/^<<<END_FLOW_OUTPUT>>>/ { p = 0 } p { print } /^<<<FLOW_OUTPUT>>>/ { p = 1 }')
 [ -n "${json}" ] || json="${out}"
