@@ -1363,12 +1363,12 @@ fn the_merge_carries_a_skipped_stages_commit() {
 /// A scratch repo: `main` with `src/x.c`, `ios/a.swift`, `README.md` and a command-mode
 /// `.conductor/verify.toml` whose checks append their name to a log outside the repo; then a
 /// `feat` branch whose first commit changes `ios/a.swift`.
-struct Scratch {
+pub(super) struct Scratch {
     _dir: tempfile::TempDir,
-    repo: PathBuf,
+    pub(super) repo: PathBuf,
     log: PathBuf,
     /// Its existence fails the device check.
-    fail_flag: PathBuf,
+    pub(super) fail_flag: PathBuf,
 }
 
 const SCRATCH_CONFIG: &str = r#"[commands]
@@ -1382,7 +1382,7 @@ stage = "device"
 "#;
 
 impl Scratch {
-    fn new() -> Scratch {
+    pub(super) fn new() -> Scratch {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let log = dir.path().join("checks.log");
@@ -1406,14 +1406,14 @@ impl Scratch {
         sc
     }
 
-    fn config_text(&self, extra: &str) -> String {
+    pub(super) fn config_text(&self, extra: &str) -> String {
         SCRATCH_CONFIG
             .replace("LOG", &self.log.display().to_string())
             .replace("FLAG", &self.fail_flag.display().to_string())
             + extra
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args([
                 "-c",
@@ -1437,23 +1437,23 @@ impl Scratch {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    fn write(&self, rel: &str, text: &str) {
+    pub(super) fn write(&self, rel: &str, text: &str) {
         let p = self.repo.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
     }
 
-    fn commit(&self, msg: &str) -> String {
+    pub(super) fn commit(&self, msg: &str) -> String {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", msg]);
         self.head()
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         self.git(&["rev-parse", "HEAD"])
     }
 
-    fn run(&self, stage: Stage) -> VerifyResult {
+    pub(super) fn run(&self, stage: Stage) -> VerifyResult {
         self.run_with(stage, false)
     }
 
@@ -1480,7 +1480,7 @@ impl Scratch {
     }
 
     /// How many times check `name` ran.
-    fn ran(&self, name: &str) -> usize {
+    pub(super) fn ran(&self, name: &str) -> usize {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()

@@ -29,6 +29,28 @@ After the base merge, the pipeline ran these path-triggered test suites (verify.
 
 First run `git rev-parse HEAD`. When it prints {{suites_head}}, this overrides the recipe: do not run these commands again, and do not run a recipe check that runs the same command or the same test suite. Record each one in `checks` with `result` `pass`, its command (the second code span on its line above) as `command`, and the excerpt `passed on <the first 7 characters of {{suites_head}}> after the base merge (merged-suites)`, and count it as the recipe's check for that suite. When HEAD is any other commit, ignore this section and run every check the recipe requires.
 {{/if}}
+{{#if checks_report}}
+
+## Checks the pipeline already ran on this head
+
+A script ran the checks of `.conductor/verify.toml` that this PR needs before you started, or took their result from what `verify` or CI already ran on the same commit. None failed:
+
+{{checks_report}}
+{{#if device_report}}
+
+And the device checks:
+
+{{device_report}}
+{{/if}}
+
+First run `git rev-parse HEAD`. When it starts with the commit in the table (or the table names no commit), this overrides the recipe:
+- Run no test suite, lint or whole-repo build check, neither one listed here nor another one the recipe names, and don't read CI's result for one. That includes a check listed as skipped: it doesn't apply to this change.
+- Record each check listed as passed in `checks`, with its name as `command`, `result` `pass`, and the excerpt `passed on <commit> (<why>)` from its row. They count as the checks the recipe requires.
+- When the recipe names a suite that isn't in the table, don't run it. Name it in `summary` as "not run: <suite> is in the recipe but not in verify.toml". It doesn't change `verified`.
+- You may still build the branch, and run a single test, a single test file or a command when a criterion needs it as evidence.
+
+When HEAD is any other commit, ignore this section and run every check the recipe requires.
+{{/if}}
 {{#if verified_sha_script}}
 
 ## The verified-SHA helper
@@ -40,7 +62,7 @@ Steps:
 1. Read `.conductor/verify-recipe.md`. If it does not exist, stop and return `verified: false`, empty `criteria` and `checks`, and the summary "no .conductor/verify-recipe.md". Do nothing else.
 2. Read each linked issue: `gh issue view <n> --json title,body,comments`. Take the acceptance criteria from its `## Acceptance` checklist or, without one, from its stated requirements. Comments that add or settle requirements count. If there are no linked issues, take the criteria from the PR description.
 3. Read the PR description (`gh pr view --json title,body`), including its `## Decisions` section if it has one, and the diff against the base: `git diff --no-renames origin/{{base_branch}}...HEAD`.
-4. Build the branch and run the recipe's checks for what the diff touches, then exercise the behaviour each criterion names. Run commands yourself; do not infer a result from reading code. Record each command with a short excerpt of its output.
+4. Build the branch and run the recipe's checks for what the diff touches (none of its suites when *Checks the pipeline already ran on this head* is above), then exercise the behaviour each criterion names. Run commands yourself; do not infer a result from reading code. Record each command with a short excerpt of its output.
    When the recipe says a check's result comes from CI, read it the way the recipe says instead of running it, and record it as a check whose `command` is what you ran to read it, `result` the CI result, `excerpt` the reader's output line, and `link` the CI job URL. A CI check that didn't run on the verified head (skipped, missing or pending) is no evidence: do what the recipe says for that case.
 5. Give each criterion a status:
    - `pass`: you ran something that shows it, and say what.

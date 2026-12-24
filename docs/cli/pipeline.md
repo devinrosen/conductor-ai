@@ -15,6 +15,7 @@ Commands:
   verify-config      Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's verify, lint, smoke and detect scripts, and print them (#3705)
   verify-plan        Decide which checks the pipeline's verify.sh runs for the current change and print the plan as JSON (#3706)
   verify             Run the checks that gate a PR, in stages, and print the result as a FLOW_OUTPUT block (#4114)
+  acceptance-checks  Run the checks of verify.toml that haven't run on this commit yet, before the acceptance verification, and print the result as one JSON object (#4364)
   verify-result      Check a verify result against pipeline/verify-result.schema.json, for a repo's override of the verify script (#4114)
   changed            Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899)
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
@@ -264,6 +265,51 @@ Options:
 
       --base <REF>
           The base branch (default: $FEATURE_BASE_BRANCH, else main)
+
+      --repo <DIR>
+          The repo or worktree root (default: the current directory)
+
+      --config <PATH>
+          The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline acceptance-checks
+
+```text
+Run the checks of verify.toml that haven't run on this commit yet, before the acceptance verification, and print the result as one JSON object (#4364).
+
+The pipeline's acceptance-checks.sh calls it. The checks, their names, readers and time limits are the ones of `pipeline verify`, planned for the change's own diff plus the files changed since `--since`. A check is not run when `--evidence` says that verify passed it, or CI ran it, on exactly HEAD; a crate's tests are compared one by one with the tests CI passed, and only the others run. Files that are unchanged since a pass on another commit don't count, and no result is kept.
+
+`--part checks` runs every stage but device, in verify.toml's `[stages] order`, and names the checks the device part would run in `device_left`; `--part device` runs the device stage. The run stops at the first stage that fails; the checks after it are `not_run`. `--list` runs nothing and names the checks that would run in `left`.
+
+Each entry of `checks` has its name, stage, status, summary, the commit it is for, where the result comes from (`ran`, `verify` or `ci`), why it ran or was skipped and, for a failure, the failing tests and the start of the output.
+
+Exit status: 0 with a result, whether or not the checks passed; 1 when verify.toml or the repo can't be read; 143 when cancelled.
+
+Usage: conductor pipeline acceptance-checks [OPTIONS] --part <PART>
+
+Options:
+      --part <PART>
+          Which stages to run
+
+          Possible values:
+          - checks: Every stage but device
+          - device: The device stage
+
+      --base <REF>
+          The base branch (default: $FEATURE_BASE_BRANCH, else main)
+
+      --since <SHA>
+          The head before a base merge: the files changed from it to HEAD count as changed too
+
+      --evidence <FILE>
+          The JSON file saying what already ran on HEAD (default: none, every check runs)
+
+      --list
+          Run nothing; print which checks would run
 
       --repo <DIR>
           The repo or worktree root (default: the current directory)

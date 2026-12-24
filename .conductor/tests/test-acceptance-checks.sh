@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+# acceptance-checks.sh (#4364): the checks of verify.toml before the acceptance agent, without
+# those verify passed or CI ran on this commit. The real `conductor pipeline acceptance-checks`
+# (VERIFY_CONFIG_CONDUCTOR, set by run.sh) and ci-check-result.sh and verified-sha.sh, over a
+# scratch repo in cargo mode with stubs for cargo, gh and one device suite. The parts that need
+# neither are in Rust (pipeline::verify_run::acceptance).
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+
+CONFIG='crates = ["core", "cli"]
+
+[path_tests."data/"]
+core = "test(/^data::/)"
+
+[[test_when]]
+paths = ["ui/**"]
+run = "tw-ui"
+stage = "device"'
+CI_YML='name: CI
+jobs:
+  fmt:
+    steps:
+      - run: cargo fmt --all --check
+      - name: "ran: cargo fmt"
+        run: echo ran
+  test:
+    steps:
+      - uses: actions/upload-artifact
+        with:
+          name: passed-tests'
+NAMES='["test targets compile","cargo fmt","cargo clippy -p core","cargo nextest -p core"]'
+
+# The stubs, driven by files in $STUB:
+#   calls       written: one line per cargo call but `metadata`, and per tw-ui run
+#   fail-<verb> cargo <verb> fails; fail-run is `cargo nextest run`, fail-ui the device suite
+#   list.json   what `cargo nextest list` prints (missing: it fails)
+#   gh          written: one line per gh call
+#   body, fork  the PR's body and isCrossRepository
+#   actions.json, jobs.json, arts.json, dl/   CI's answers and the passed-tests artifact's files
+write_stubs() {
+  mkdir -p "$STUB/bin" "$STUB/dl"
+  cat > "$STUB/bin/cargo" <<'S'
+#!/usr/bin/env bash
+[ "$1" != metadata ] || { echo "stub: no metadata" >&2; exit 1; }
+echo "$*" >> "$STUB/calls"
+case "$1 $2" in
+  "nextest list")
+    [ -f "$STUB/list.json" ] || { echo "error: no such command" >&2; exit 101; }
+    cat "$STUB/list.json"
+    exit 0 ;;
+  "nextest run")
+    if [ -f "$STUB/fail-run" ]; then
+      echo "        FAIL [   0.101s] core m::three"
+      echo "     Summary [   0.1s] 3 tests run: 2 passed, 1 failed, 0 skipped"
+      exit 100
+    fi
+    echo "     Summary [   0.1s] 3 tests run: 3 passed, 0 skipped"
+    exit 0 ;;
+esac
+[ ! -f "$STUB/fail-$1" ] || { echo "error: $1 is broken"; exit 1; }
+S
+  cat > "$STUB/bin/tw-ui" <<'S'
+#!/usr/bin/env bash
+echo "tw-ui" >> "$STUB/calls"
+[ ! -f "$STUB/fail-ui" ] || { echo "Test Case '-[AppUITests.CardTests testCardHeight]' failed (2.1 seconds)."; exit 65; }
+S
+  cat > "$STUB/bin/gh" <<'S'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB/gh"
+case "$1 $2" in
+  "repo view") echo "o/r"; exit 0 ;;
+  "pr view") jq -n --rawfile b "$STUB/body" --argjson f "$(cat "$STUB/fork")" '{body: $b, headRefOid: "", isCrossRepository: $f}'; exit 0 ;;
+  "api repos/o/r/actions/runs?head_sha="*) cat "$STUB/actions.json"; exit 0 ;;
+  "api repos/o/r/actions/runs/"*/artifacts*) cat "$STUB/arts.json"; exit 0 ;;
+  "api --paginate") cat "$STUB/jobs.json"; exit 0 ;;
+  "run download") cp "$STUB/dl/"* "$9/"; exit 0 ;;
+esac
+echo "gh stub: unexpected call: $*" >&2
+exit 1
+S
+  chmod +x "$STUB/bin/"*
+}
+
+# new_repo [CONFIG] [CI_YML] — a repo with crates core and cli on main and the change core/src/lib.rs
+# on branch feature; fresh stubs, no record, no CI run. cd's into it and sets HEAD_SHA.
+new_repo() {
+  STUB=$(scratch_dir)
+  export STUB
+  write_stubs
+  : > "$STUB/calls"
+  : > "$STUB/gh"
+  echo "## Summary" > "$STUB/body"
+  echo false > "$STUB/fork"
+  echo '{"workflow_runs":[]}' > "$STUB/actions.json"
+  echo '{"jobs":[]}' > "$STUB/jobs.json"
+  echo '{"artifacts":[]}' > "$STUB/arts.json"
+  repo=$(scratch_repo)
+  commit_file "$repo" core/src/lib.rs "// core" init
+  commit_file "$repo" cli/src/lib.rs "// cli" cli
+  [ -z "${1-$CONFIG}" ] || commit_file "$repo" .conductor/verify.toml "${1-$CONFIG}" config
+  [ -z "${2-$CI_YML}" ] || commit_file "$repo" .github/workflows/ci.yml "${2-$CI_YML}" ci
+  git -C "$repo" checkout -q -b feature
+  cd "$repo" || die "cd failed"
+  change core/src/lib.rs
+}
+
+# change PATH — a commit that changes PATH. Sets HEAD_SHA.
+change() {
+  commit_file "$repo" "$1" "// $1 $(git rev-list --count HEAD)" "change $1"
+  HEAD_SHA=$(git rev-parse HEAD)
+}
+
+# base_moves PATH — the base changes PATH and is merged into feature. Sets FROM and HEAD_SHA.
+base_moves() {
+  FROM=$(git rev-parse HEAD)
+  git checkout -q main
+  commit_file "$repo" "$1" "// another PR" "another PR"
+  git checkout -q feature
+  git merge -q --no-edit main > /dev/null || die "merge failed"
+  HEAD_SHA=$(git rev-parse HEAD)
+}
+
+# record SHA NAMES_JSON — verify's record in the PR body.
+record() {
+  printf '%s\n' "## Verification" "" "<!-- conductor:verified-sha $1 -->" "<!-- conductor:verified-passed $2 -->" > "$STUB/body"
+}
+
+# ci STATUS STEPS_JSON — one CI run with one job; each step is [name, conclusion].
+ci() {
+  jq -nc --arg s "$1" '{workflow_runs: [{id: 101, workflow_id: 1, name: "CI", status: $s, html_url: "https://ci/run", run_started_at: "2026-01-01T10:00:00Z"}]}' > "$STUB/actions.json"
+  jq -nc --arg s "$1" --argjson st "$2" '{jobs: [{name: "Checks", status: $s, html_url: "https://ci/job", steps: ($st | map({name: .[0], conclusion: .[1]}))}]}' > "$STUB/jobs.json"
+}
+FMT_OK='[["fmt","success"],["ran: cargo fmt","success"]]'
+# ci_tests PASSED FAILED — the run's passed-tests artifact.
+ci_tests() {
+  echo '{"artifacts":[{"id":1,"name":"passed-tests","expired":false,"created_at":"2026-01-01T10:05:00Z"}]}' > "$STUB/arts.json"
+  printf '%s' "$1" > "$STUB/dl/passed-tests.txt"
+  printf '%s' "$2" > "$STUB/dl/failed-tests.txt"
+}
+# machine NAME... — the tests of core on this machine.
+machine() {
+  jq -nc '{"rust-suites": {core: {testcases: ($ARGS.positional | map({key: ., value: {ignored: false, "filter-match": {status: "matches"}}}) | from_entries)}}}' \
+    --args "$@" > "$STUB/list.json"
+}
+
+checks() { # PART [ENV=VAL...]
+  local part="$1"
+  shift
+  run_script acceptance-checks.sh PATH="$STUB/bin:$PATH" GH_RETRY_DELAYS=0 PART="$part" HEAD_SHA="$HEAD_SHA" \
+    PR_NUMBER=7 BASE_BRANCH=main DRY_RUN=false ACCEPTANCE_CI_WAIT=0 ACCEPTANCE_CI_POLL=1 "$@"
+}
+field() { flow_output | jq -r ".$1"; }
+ran() { grep -cE -- "$1" "$STUB/calls"; } # REGEX
+assert_ran() { [ "$(ran "$1")" -gt 0 ] || fail "[$1] did not run; calls: $(cat "$STUB/calls")"; }
+assert_not_ran() { [ "$(ran "$1")" -eq 0 ] || fail "[$1] ran; calls: $(cat "$STUB/calls")"; }
+assert_all_ran() {
+  assert_ran '^fmt '
+  assert_ran '^clippy -p core '
+  assert_ran '^test --workspace --no-run'
+  assert_ran '^nextest run .*package\(core\)$'
+}
+assert_ci_not_read() { if grep -q "actions/runs" "$STUB/gh"; then fail "CI was read: $(cat "$STUB/gh")"; fi; }
+# assert_row CHECK TEXT — CHECK's row of the report contains TEXT.
+assert_row() {
+  local row
+  row=$(field checks_report | grep -F "| \`$1\` |")
+  case "$row" in *"$2"*) ;; *) fail "the row of $1 lacks [$2]: ${row:-none}; report: $(field checks_report)" ;; esac
+}
+
+# --- verify's record --------------------------------------------------------------------------
+
+case_begin "the head is the commit verify passed on: nothing runs and CI isn't read"
+new_repo
+record "$HEAD_SHA" "$NAMES"
+checks checks
+assert_exit 0
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_ci_not_read
+assert_row "cargo nextest -p core" "| passed | \`${HEAD_SHA:0:7}\` | verify passed it on this commit |"
+assert_jq '.suite_report == "" and .device_report == "" and .verified_sha_script == ""'
+
+case_begin "a new commit after verify: every check runs, and the report says why"
+new_repo "$CONFIG" ""
+record "$HEAD_SHA" "$NAMES"
+old=$HEAD_SHA
+change core/src/lib.rs
+checks checks
+assert_exit 0
+assert_no_markers
+assert_all_ran
+assert_row "cargo fmt" "ran here: verify last passed on ${old:0:7}, not on this commit"
+
+case_begin "a base merge: every check runs, and those of the files it brought in too"
+new_repo "$CONFIG" ""
+record "$HEAD_SHA" "$NAMES"
+base_moves cli/src/other.rs
+checks checks MERGED_FROM="$FROM"
+assert_exit 0
+assert_all_ran
+assert_ran '^nextest run .*package\(cli\)$'
+assert_row "cargo nextest -p cli" "passed"
+
+case_begin "no record: every check runs"
+new_repo "$CONFIG" ""
+checks checks
+assert_exit 0
+assert_all_ran
+assert_row "cargo fmt" "the PR body has no verify record"
+
+case_begin "a PR from a fork, or one gh doesn't place: its record and its CI don't count"
+for fork in true null; do
+  new_repo
+  record "$HEAD_SHA" "$NAMES"
+  echo "$fork" > "$STUB/fork"
+  ci completed "$FMT_OK"
+  checks checks
+  assert_exit 0
+  assert_all_ran
+  assert_ci_not_read
+  assert_row "cargo fmt" "the PR is from a fork"
+done
+
+case_begin "a check verify ran for fewer changed files runs again on the same commit"
+new_repo "$CONFIG" ""
+git reset -q --hard main
+change data/x.txt
+base_moves core/src/other.rs
+record "$HEAD_SHA" "$NAMES"
+checks checks MERGED_FROM="$FROM"
+assert_exit 0
+assert_ran '^nextest run .*package\(core\)$'
+assert_not_ran '^fmt '
+assert_row "cargo nextest -p core" "fewer changed files"
+
+# --- CI's report -------------------------------------------------------------------------------
+
+case_begin "a check CI ran and passed isn't run here"
+new_repo
+ci completed "$FMT_OK"
+checks checks
+assert_exit 0
+assert_no_markers
+assert_not_ran '^fmt '
+assert_ran '^clippy '
+assert_row "cargo fmt" 'CI job `Checks` passed it on this commit ([job](https://ci/job))'
+
+case_begin "a ran: step that was skipped, is missing or has another name: the check runs"
+for steps in '[["fmt","skipped"],["ran: cargo fmt","skipped"]]' '[["fmt","success"]]' '[["fmt","success"],["ran: cargo format","success"]]'; do
+  new_repo
+  ci completed "$steps"
+  checks checks
+  assert_exit 0
+  assert_no_markers
+  assert_ran '^fmt '
+done
+assert_row "cargo fmt" 'CI has no `ran: cargo fmt` step on this commit'
+
+case_begin "a check that failed in CI fails here without a run"
+new_repo
+ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+checks checks
+assert_exit 0
+assert_marker suites_failed
+assert_not_ran '^fmt '
+assert_not_ran '^nextest '
+assert_row "cargo fmt" "**failed**"
+assert_row "cargo nextest -p core" "not run: an earlier stage failed"
+assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo fmt" and .result == "fail" and (.excerpt | contains("https://ci/job")))'
+
+case_begin "CI still running at the limit: a progress line, then the check runs here"
+new_repo
+ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+checks checks ACCEPTANCE_CI_WAIT=1
+assert_exit 0
+assert_no_markers
+assert_ran '^fmt '
+assert_stderr_contains '<<<PROGRESS>>> {"doing":"waiting for CI: cargo fmt, tests","done":0,"total":2}'
+assert_row "cargo fmt" "CI hadn't finished it when the wait ended"
+
+case_begin "no run on the commit: the grace, then everything runs"
+new_repo
+checks checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+assert_exit 0
+assert_all_ran
+assert_row "cargo fmt" "CI has no run on this commit"
+
+case_begin "a repo whose workflows have no ran: step for a check left: CI isn't read"
+new_repo "$CONFIG" "name: CI"
+ci completed "$FMT_OK"
+checks checks
+assert_exit 0
+assert_all_ran
+assert_ci_not_read
+
+# --- CI's tests ---------------------------------------------------------------------------------
+
+case_begin "only the tests CI didn't run are run here"
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\ncore m::two\n' ""
+machine m::one m::two mac::only
+checks checks
+assert_exit 0
+assert_no_markers
+assert_eq 1 "$(ran '^nextest run ')" "test runs"
+grep -qF -- '-E package(core) & ((binary_id(=core) & (test(=mac::only))))' "$STUB/calls" || fail "the filter: $(cat "$STUB/calls")"
+assert_row "cargo nextest -p core" "1 of 3 tests aren't in CI's list of passed tests"
+
+case_begin "CI passed every test: none runs here"
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\ncore m::linux_only\n' ""
+machine m::one
+checks checks
+assert_exit 0
+assert_not_ran '^nextest run '
+assert_row "cargo nextest -p core" "passed its 1 test on this commit"
+
+case_begin "a test that failed in CI fails the check by name, without a run"
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\n' $'core m::two\n'
+machine m::one m::two
+checks checks
+assert_marker suites_failed
+assert_not_ran '^nextest run '
+assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo nextest -p core" and .tests == "core m::two")'
+
+case_begin "an unreadable list, no list, or a machine whose tests can't be listed: every test runs"
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'<html>\n' ""
+machine m::one
+checks checks
+assert_ran '^nextest run .*package\(core\)$'
+assert_row "cargo nextest -p core" "the list of tests CI passed misses a file or has a line that is not a test"
+new_repo
+ci completed "$FMT_OK"
+machine m::one
+checks checks
+assert_ran '^nextest run .*package\(core\)$'
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\n' ""
+checks checks
+assert_ran '^nextest run .*package\(core\)$'
+assert_row "cargo nextest -p core" "could not be listed"
+
+# --- a failure ------------------------------------------------------------------------------------
+
+case_begin "a failing suite is reported with its tests, as a failed verification"
+new_repo "$CONFIG" ""
+touch "$STUB/fail-run"
+checks checks
+assert_exit 0
+assert_marker suites_failed
+assert_no_marker device_checks_left
+assert_jq '.suite_report | fromjson | .verified == false and .suite_failure == true and .source == "acceptance-checks" and .criteria == []'
+assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo nextest -p core" and .result == "fail" and .tests == "core m::three")'
+assert_jq '.suite_report | fromjson | .summary | contains("cargo nextest -p core") and contains("core m::three")'
+assert_stderr_contains "cargo nextest -p core failed on ${HEAD_SHA:0:7}"
+
+# --- the device part --------------------------------------------------------------------------------
+
+DEVICE='test_when: tw-ui'
+device_repo() {
+  new_repo "$@"
+  git reset -q --hard main
+  change ui/App.swift
+}
+
+case_begin "only a device check is left: the first part runs nothing and leaves it, the second runs it"
+device_repo
+record "$HEAD_SHA" '["cargo build","cargo fmt"]'
+checks checks
+assert_exit 0
+assert_marker device_checks_left
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+evidence=$(field checks_evidence)
+: > "$STUB/gh"
+checks device EVIDENCE="$evidence"
+assert_exit 0
+assert_no_markers
+assert_eq "tw-ui" "$(cat "$STUB/calls")" "commands run"
+assert_eq "" "$(cat "$STUB/gh")" "gh calls of the device part"
+assert_jq ".device_report | contains(\"\`$DEVICE\`\") and contains(\"passed\")"
+assert_jq 'has("checks_report") | not'
+
+case_begin "a device check verify passed on this commit leaves nothing for the device part"
+device_repo
+record "$HEAD_SHA" "[\"cargo build\",\"cargo fmt\",\"$DEVICE\"]"
+checks checks
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_row "$DEVICE" "verify passed it on this commit"
+
+case_begin "a failing device check is named; without evidence every device check runs"
+for evidence in "" '{{checks_evidence}}'; do
+  device_repo
+  touch "$STUB/fail-ui"
+  checks device EVIDENCE="$evidence"
+  assert_exit 0
+  assert_marker suites_failed
+  assert_jq '.suite_report | fromjson | .checks[0].tests | contains("testCardHeight")'
+done
+
+# --- nothing to do, and refusals ---------------------------------------------------------------------
+
+case_begin "no verify.toml, or a dry run: empty outputs, and the brief gets verified-sha.sh as before"
+new_repo ""
+checks checks
+assert_exit 0
+assert_no_markers
+assert_jq '.checks_report == "" and .suite_report == "" and (.verified_sha_script | endswith("/verified-sha.sh"))'
+new_repo
+checks checks DRY_RUN=true
+assert_exit 0
+assert_no_markers
+assert_eq "" "$(cat "$STUB/calls")$(cat "$STUB/gh")" "commands run"
+
+case_begin "uncommitted changes are refused; another HEAD fails"
+new_repo
+echo x > stray.txt
+checks checks
+assert_exit 1
+assert_stderr_contains "FLOW_STOP: not merged: the worktree has uncommitted changes"
+rm stray.txt
+checks checks HEAD_SHA=0123456789abcdef0123456789abcdef01234567
+assert_exit 1
+assert_stderr_contains "is not the PR head 0123456"
+
+case_begin "a config error fails the step without a stop marker"
+new_repo "crates = [" ""
+checks checks
+assert_exit 1
+case "$STDERR" in *FLOW_STOP*) fail "a stop marker: $STDERR" ;; esac
+assert_stderr_contains "the checks could not run"
+
+case_begin "a conductor without the command says which version is needed"
+new_repo
+printf '#!/bin/sh\necho "error: unrecognized subcommand" >&2\nexit 2\n' > "$STUB/bin/old-conductor"
+chmod +x "$STUB/bin/old-conductor"
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 1
+assert_stderr_contains "install conductor 0.44.0 or later"
+
+finish

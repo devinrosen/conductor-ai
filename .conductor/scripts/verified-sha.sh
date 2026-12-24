@@ -35,9 +35,11 @@
 #                     SHA matches.
 #
 # Prints one JSON line:
-#   {"verified_sha": "<sha>"|"", "head": "<sha>", "match": bool,
-#    "checks": {"<name>": bool, ...}, "skip": bool}
-# where checks says whether each --check is in the passed list. Exit status: 0 when skip is
+#   {"verified_sha": "<sha>"|"", "head": "<sha>", "match": bool, "trusted": bool,
+#    "passed": ["<name>", ...], "checks": {"<name>": bool, ...}, "skip": bool}
+# where trusted is false for a PR from a fork, passed lists the recorded checks (of
+# verified_sha, whether or not it is the head: test match and trusted too) and checks says
+# whether each --check is in the passed list. Exit status: 0 when skip is
 # true, 1 when it isn't (no record, a different head, a check not listed as passed, or a PR
 # from a fork), 2 on a
 # usage, gh or git error (with the reason on stderr, and no JSON).
@@ -154,7 +156,7 @@ out=$(jq -cn --arg sha "${sha}" --arg head "${head}" --argjson passed "${passed}
   --argjson checks "${checks_json}" --argjson trusted "${trusted}" '
   ($sha != "" and $sha == $head) as $match
   | (reduce $checks[] as $c ({}; . + {($c): ($passed | any(.[]; . == $c))})) as $ck
-  | {verified_sha: $sha, head: $head, match: $match, checks: $ck,
+  | {verified_sha: $sha, head: $head, match: $match, trusted: $trusted, passed: $passed, checks: $ck,
      skip: ($trusted and $match and ($ck | all(.[]; .)))}') || {
   echo "verified-sha.sh: jq failed" >&2
   exit 2

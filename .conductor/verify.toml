@@ -36,7 +36,7 @@ generate-diagrams = ["repo=conductor-ai"]
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
 
 [path_tests.".conductor/"]
-conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only)"
+conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only) | test(=pipeline::resources::tests::only_merged_suites_of_prepare_merge_takes_the_device_pool) | test(/^pipeline::ci_steps::/)"
 conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)) | (binary(queue_contract) & test(=check_release_ready_reads_the_queue_status))"
 
 [path_tests."pipeline/"]
@@ -46,6 +46,10 @@ conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_rep
 # The test that compares ci.yml's nextest and Rust versions with the pinned ones (#4370).
 [path_tests.".github/workflows/ci.yml"]
 conductor-core = "test(/^tool_versions::/)"
+
+# The tests that hold each "ran: <check>" step of CI to what its job runs (#4364).
+[path_tests.".github/workflows/ci.yml"]
+conductor-core = "test(/^pipeline::ci_steps::/)"
 
 # conductor-cli holds the tests that start `conductor server run` (tests/server.rs).
 [path_tests."conductor-server/"]

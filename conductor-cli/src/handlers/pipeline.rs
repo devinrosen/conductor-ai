@@ -75,6 +75,29 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             repo.as_deref(),
             config.as_deref(),
         ),
+        PipelineCommands::AcceptanceChecks {
+            part,
+            base,
+            since,
+            evidence,
+            list,
+            repo,
+            config,
+        } => {
+            let root = verify_root(repo.as_deref());
+            let (config, config_display) = verify_config_path(&root, config.as_deref());
+            handle_acceptance_checks(&pipeline::AcceptanceOptions {
+                config,
+                config_display,
+                base: verify_base(base),
+                part: part.into(),
+                since: since.filter(|s| !s.is_empty()),
+                evidence,
+                list,
+                compute_places: compute_places(),
+                repo: root,
+            })
+        }
         PipelineCommands::VerifyResult {
             action,
             stage,
@@ -908,6 +931,58 @@ fn verify_root(repo: Option<&Path>) -> PathBuf {
     std::fs::canonicalize(&root).unwrap_or(root)
 }
 
+/// verify's config file and its name in errors: `config`, else `$VERIFY_CONFIG`, else
+/// `<root>/.conductor/verify.toml`.
+fn verify_config_path(root: &Path, config: Option<&Path>) -> (PathBuf, String) {
+    match (config, env_non_empty("VERIFY_CONFIG")) {
+        (Some(c), _) => (c.to_path_buf(), c.to_string_lossy().into_owned()),
+        (None, Some(v)) => (PathBuf::from(&v), v),
+        (None, None) => (
+            root.join(pipeline::VERIFY_CONFIG_PATH),
+            pipeline::VERIFY_CONFIG_PATH.to_string(),
+        ),
+    }
+}
+
+/// verify's base branch: `base`, else `$FEATURE_BASE_BRANCH`, else `main`.
+fn verify_base(base: Option<String>) -> String {
+    base.filter(|b| !b.is_empty())
+        .or_else(|| env_non_empty("FEATURE_BASE_BRANCH"))
+        .unwrap_or_else(|| "main".to_string())
+}
+
+/// The `compute` pool's size, `None` (with a warning) when the config can't be read.
+fn compute_places() -> Option<u32> {
+    match conductor_core::config::load_config() {
+        Ok(cfg) => Some(conductor_core::queue::runkon::item::compute_places(&cfg)),
+        Err(e) => {
+            eprintln!("verify: config unreadable: {e}");
+            None
+        }
+    }
+}
+
+/// Run the checks that haven't run on HEAD yet (#4364) and print the result as one line of
+/// JSON. Exit 0 with a result, 1 when nothing could be decided, 143 when a signal cancelled
+/// the run.
+fn handle_acceptance_checks(opts: &pipeline::AcceptanceOptions) -> Result<i32> {
+    pipeline::verify_run::exec::install_cancel_handlers();
+    match pipeline::run_acceptance(opts) {
+        pipeline::AcceptanceOutcome::Result(r) => {
+            println!("{}", serde_json::to_string(&r)?);
+            Ok(0)
+        }
+        pipeline::AcceptanceOutcome::Cancelled => {
+            eprintln!("acceptance-checks: cancelled; the commands it started were ended");
+            Ok(143)
+        }
+        pipeline::AcceptanceOutcome::Error(m) => {
+            eprintln!("acceptance-checks: {m}");
+            Ok(1)
+        }
+    }
+}
+
 /// Run verify's checks, one stage or all, or merge the kept stage results (#4114), and print
 /// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
@@ -931,34 +1006,16 @@ pub fn handle_verify(
     }
     pipeline::verify_run::exec::install_cancel_handlers();
     let root = verify_root(repo);
-    let (config, config_display) = match (config, env_non_empty("VERIFY_CONFIG")) {
-        (Some(c), _) => (c.to_path_buf(), c.to_string_lossy().into_owned()),
-        (None, Some(v)) => (PathBuf::from(&v), v),
-        (None, None) => (
-            root.join(pipeline::VERIFY_CONFIG_PATH),
-            pipeline::VERIFY_CONFIG_PATH.to_string(),
-        ),
-    };
-    let base = base
-        .filter(|b| !b.is_empty())
-        .or_else(|| env_non_empty("FEATURE_BASE_BRANCH"))
-        .unwrap_or_else(|| "main".to_string());
-    let compute_places = match conductor_core::config::load_config() {
-        Ok(cfg) => Some(conductor_core::queue::runkon::item::compute_places(&cfg)),
-        Err(e) => {
-            eprintln!("verify: config unreadable: {e}");
-            None
-        }
-    };
+    let (config, config_display) = verify_config_path(&root, config);
     let opts = pipeline::VerifyOptions {
         repo: root,
         config,
         config_display,
-        base,
+        base: verify_base(base),
         stage,
         summary,
         defer,
-        compute_places,
+        compute_places: compute_places(),
     };
     match pipeline::run_verify(&opts) {
         pipeline::VerifyOutcome::Result(r) => {

@@ -37,6 +37,11 @@ use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL}
 /// no check. verify.wf's stages run as `verify-build`, `verify-lint`, `verify-test` and
 /// `verify-device` (#4115). `precheck-tests` is no longer called by the base workflows; it stays
 /// for runs started before 0.39.0, which resume on their saved definition.
+///
+/// `acceptance-checks` (prepare-merge) and `fixed-checks` (reverify-acceptance-fix) aren't here
+/// although they build and test (#4364): they may wait up to 30 minutes for CI's result, and a
+/// step that waits must not hold a place. `merged-suites` and `fixed-suites` run what needs the
+/// device, only when it is left to run, and never wait.
 pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "verify",
     "verify-build",
@@ -569,6 +574,31 @@ mod tests {
             assert_eq!(pool_of(step), None, "{step}");
         }
         assert!(staged_verify_warning(&table(&[("verify", "simulator")]), Some(&def)).is_some());
+    }
+
+    #[test]
+    fn only_merged_suites_of_prepare_merge_takes_the_device_pool() {
+        let src = std::fs::read_to_string(format!(
+            "{}/../.conductor/workflows/prepare-merge.wf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut def = runkon_flow::dsl::parse_workflow_str(&src, "prepare-merge.wf").unwrap();
+        let mut resources = base_step_resources();
+        resources.insert("merged-suites".to_string(), "simulator".to_string());
+        apply_step_resources(&mut def, &resources);
+        let got = pools(&def.body);
+        let device: Vec<&str> = got
+            .iter()
+            .filter(|(_, pool)| pool.as_deref() == Some("simulator"))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(device, ["merged-suites"]);
+        // It may wait for CI, so it holds no place at all (#4364).
+        assert!(
+            got.contains(&("acceptance-checks".to_string(), None)),
+            "{got:?}"
+        );
     }
 
     #[test]

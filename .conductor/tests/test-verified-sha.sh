@@ -51,6 +51,8 @@ case_begin "a head equal to the recorded SHA matches and skips"
 verified "$DIR/body.md" --head "$TESTED"
 assert_exit 0
 out_jq ".verified_sha == \"$TESTED\" and .head == \"$TESTED\" and .match and .skip"
+# What acceptance-checks.sh reads (#4364): the recorded names, unescaped, and the trust.
+out_jq '.trusted == true and .passed == ["cargo nextest -p conductor-core", "cargo clippy --workspace", "test_when: e2e"]'
 
 case_begin "a later push is a mismatch: no skip"
 verified "$DIR/body.md" --head "$LATER"
@@ -95,6 +97,7 @@ The verify step passed before this PR was opened:
 verified "$DIR/old.md" --head "$TESTED" --check "cargo clippy"
 assert_exit 1
 out_jq '.verified_sha == "" and (.match | not) and .checks["cargo clippy"] == false and (.skip | not)'
+out_jq '.passed == []'
 
 case_begin "a record outside ## Verification is ignored"
 printf '%s\n' "## Summary
@@ -186,6 +189,7 @@ for fork in true null; do
   STDERR=$(cat "$DIR/err")
   assert_exit 1
   out_jq '.match and (.skip | not)'
+  out_jq '.trusted == false'
   assert_stderr_contains "is from a fork"
 done
 

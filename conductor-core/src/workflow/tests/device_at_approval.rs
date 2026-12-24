@@ -14,6 +14,9 @@
 //! The structural tests read the real callers: iterate-pr and quick-fix-pr defer the device stage
 //! after review fixes and run verify-at-approval at the end, ticket-to-pr's pre-PR verify doesn't
 //! defer, and prepare-merge checks the stage before the acceptance verification.
+//!
+//! The checks before the acceptance agent (#4364): the real `reverify-acceptance-fix.wf` with a
+//! stub acceptance-checks.sh, which logs its part and fails while `fail-<part>` exists.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -500,6 +503,99 @@ fn a_repo_without_device_checks_never_defers_and_runs_nothing_at_approval() {
     assert_eq!(d.count("device-deferred"), 0);
 }
 
+// --- the checks before the acceptance agent ------------------------------------------------
+
+/// The stub acceptance-checks.sh: `checks` leaves a device check while `device-left` exists.
+const STUB_ACCEPTANCE_CHECKS: &str = r#"#!/bin/sh
+echo "checks:$PART" >> '@S/log'
+markers=''
+report=''
+if [ "$PART" = checks ] && [ -e '@S/device-left' ]; then markers='"device_checks_left"'; fi
+if [ -e "@S/fail-$PART" ]; then markers='"suites_failed"'; report="$PART failed"; fi
+echo '<<<FLOW_OUTPUT>>>'
+echo "{\"markers\": [$markers], \"context\": \"ran\", \"suite_report\": \"$report\", \"checks_report\": \"table\", \"device_report\": \"\", \"checks_evidence\": \"\"}"
+echo '<<<END_FLOW_OUTPUT>>>'
+"#;
+
+const STUB_POST_VERIFICATION: &str = r#"#!/bin/sh
+echo "post:$SUITE_REPORT" >> '@S/log'
+echo '<<<FLOW_OUTPUT>>>'
+echo '{"markers": [], "context": "posted"}'
+echo '<<<END_FLOW_OUTPUT>>>'
+"#;
+
+/// The real reverify-acceptance-fix with the stubs above in the repo's own `.conductor/`, run
+/// with the state files `state`; what it logged.
+fn reverify(version: &str, state: &[&str]) -> Vec<String> {
+    let d = device(version);
+    for f in state {
+        d.touch(f);
+    }
+    // Minus the bots' `as` (see `device`) and the schema the stub agent's output doesn't have.
+    let workflow: String = real(".conductor/workflows/reverify-acceptance-fix.wf")
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            !l.starts_with("as ") && !l.starts_with("output ")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let s = d.state.path().display().to_string();
+    let files = [
+        ("workflows/reverify-acceptance-fix.wf", workflow),
+        (
+            "scripts/acceptance-checks.sh",
+            STUB_ACCEPTANCE_CHECKS.replace("@S", &s),
+        ),
+        (
+            "scripts/post-verification.sh",
+            STUB_POST_VERIFICATION.replace("@S", &s),
+        ),
+        (
+            "agents/verify-acceptance.md",
+            "---\nrole: actor\n---\n\nStub: the test's agent_bin answers.\n".to_string(),
+        ),
+    ];
+    for (rel, text) in files {
+        let path = d.e.ws.path().join(".conductor").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = d.run(
+        "reverify-acceptance-fix",
+        &[
+            ("first_verification", "{}"),
+            ("pr_number", "7"),
+            ("head_sha", "0123456789abcdef0123456789abcdef01234567"),
+            ("base_branch", "main"),
+        ],
+    );
+    assert_completed(&d, &run);
+    d.log()
+}
+
+#[test]
+fn a_failing_check_starts_no_acceptance_agent() {
+    assert_eq!(
+        reverify("7.6.6", &["fail-checks", "device-left"]),
+        ["checks:checks", "post:checks failed"]
+    );
+    assert_eq!(
+        reverify("7.6.7", &["fail-device", "device-left"]),
+        ["checks:checks", "checks:device", "post:device failed"]
+    );
+}
+
+#[test]
+fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_one_is_left() {
+    assert_eq!(reverify("7.6.8", &[]), ["checks:checks", "agent", "post:"]);
+    assert_eq!(
+        reverify("7.6.9", &["device-left"]),
+        ["checks:checks", "checks:device", "agent", "post:"]
+    );
+}
+
 // --- the callers ----------------------------------------------------------------------------
 
 /// `src` with every run of whitespace made one space.
@@ -574,13 +670,21 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
             "if device-pending.device_pending { call workflow verify-at-approval-review script wait-for-device-checks {",
         );
         let recheck = pos(&src, "script recheck-after-device {");
-        let suites = pos(&src, "script merged-suites {");
-        let acceptance = pos(&src, "call verify-acceptance {");
+        let checks = pos(&src, "script acceptance-checks {");
+        let suites = pos(
+            &src,
+            "unless acceptance-checks.suites_failed { if acceptance-checks.device_checks_left { script merged-suites {",
+        );
+        let acceptance = pos(
+            &src,
+            "unless merged-suites.suites_failed { call verify-acceptance {",
+        );
         assert!(
-            pending < child && child < recheck && recheck < suites && suites < acceptance,
+            pending < child && child < recheck && recheck < checks,
             "{file}"
         );
-        let recheck_env = &src[recheck..suites];
+        assert!(checks < suites && suites < acceptance, "{file}");
+        let recheck_env = &src[recheck..checks];
         assert!(recheck_env.contains(r#"AUTO_REREVIEW = "false""#), "{file}");
         assert!(recheck_env.contains(r#"DEFER_BASE = "true""#), "{file}");
     }

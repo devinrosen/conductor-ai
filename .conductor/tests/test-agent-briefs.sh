@@ -86,6 +86,21 @@ fi
 grep -F 'see *Load on the machine*' "$VERIFY_ACCEPTANCE" >/dev/null \
   || fail "verify-acceptance.md's statuses and rules do not point at *Load on the machine*"
 
+# The checks a script ran before the agent (#4364): the brief shows them with their commit, says the
+# agent runs no suite, and keeps the evidence for a criterion possible.
+case_begin "verify-acceptance runs no suite when the pipeline ran the checks (#4364)"
+ran=$(awk '$0 == "{{#if checks_report}}" { on = 1; next } on && $0 == "{{#if verified_sha_script}}" { exit } on { print }' \
+  "$VERIFY_ACCEPTANCE")
+if [ -z "$ran" ]; then
+  fail "verify-acceptance.md has no checks_report section before verified_sha_script"
+else
+  for phrase in '{{checks_report}}' '{{device_report}}' 'git rev-parse HEAD' 'this overrides the recipe' \
+    'Run no test suite' 'passed on <commit>' 'not in verify.toml' 'a single test, a single test file or a command'; do
+    grep -F -- "$phrase" <<< "$ran" >/dev/null \
+      || fail "verify-acceptance.md's checks_report section does not say '$phrase'"
+  done
+fi
+
 # Two PRs that each add the same schema version conflict, and the queue leaves their resolution
 # to resolve-base-merge with no person (#4143). Its brief must say which side keeps the version
 # and where the renumbering goes, so that the rule can't be dropped unnoticed.

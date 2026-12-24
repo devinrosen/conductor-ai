@@ -10,6 +10,12 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# What CI already ran (#4364): a step named "ran: <check>" says that the check of
+# `conductor pipeline verify` with that name ran and passed on this commit, so the merge workflow
+# doesn't run it again. It comes right after the step that runs the check and has the same `if`,
+# so it is skipped whenever the check is skipped or fails. The passed-tests artifact (job Test)
+# says the same for the single tests. conductor-core's pipeline::ci_steps tests check that every
+# "ran:" step names what its job runs. pipeline/README.md, "What CI already ran".
 jobs:
   changes:
     name: Detect Changes
@@ -57,6 +63,7 @@ jobs:
             # .config/nextest.toml sets every test's time limit and rust-toolchain.toml the Rust
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
+            # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364).
             core:
               - '.github/workflows/ci.yml'
               - '.config/**'
@@ -107,6 +114,7 @@ jobs:
               - 'scripts/prune-cargo-target.sh'
               - 'scripts/check-private-names.sh'
               - 'scripts/check-test-leftovers.sh'
+              - 'scripts/passed-tests.py'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - 'conductor-core/src/pipeline/verify_config.rs'
@@ -123,6 +131,24 @@ jobs:
               - 'scripts/release/package-base.sh'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
+      # The commit under test is the merge of the PR's head with its base: keep which base, for
+      # the merge workflow's report (#4364). The commit object names its parents in a shallow
+      # clone too.
+      - name: Keep the base commit of the merge
+        continue-on-error: true
+        run: |
+          parents=$(git cat-file -p HEAD | sed -n 's/^parent //p')
+          if [ "$(wc -l <<< "$parents")" -eq 2 ]; then
+            head -n 1 <<< "$parents" > "$RUNNER_TEMP/ci-base"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        continue-on-error: true
+        with:
+          name: ci-base
+          path: ${{ runner.temp }}/ci-base
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
 
   fmt:
     name: Format
@@ -138,6 +164,9 @@ jobs:
         run: rustc --version
       - run: cargo fmt --all --check
         if: needs.changes.outputs.rust == 'true'
+      - name: "ran: cargo fmt"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
 
   clippy:
     name: Clippy
@@ -153,6 +182,18 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
       - run: cargo clippy --workspace --all-targets -- -D warnings
         if: needs.changes.outputs.rust == 'true'
+      - name: "ran: cargo clippy -p conductor-core"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
+      - name: "ran: cargo clippy -p conductor-cli"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
+      - name: "ran: cargo clippy -p conductor-tui"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
+      - name: "ran: cargo clippy -p conductor-server"
+        if: needs.changes.outputs.rust == 'true'
+        run: echo "ran on this commit"
 
   # The tests are built once (Test Build) and run in two halves (Test (1/2), Test (2/2)) from
   # the nextest archive; the job named Test, the required check, passes only when the build
@@ -262,8 +303,18 @@ jobs:
           # An empty temp folder, so that the next step counts only what the tests left.
           export TMPDIR="$RUNNER_TEMP/test-tmp"
           mkdir "$TMPDIR"
-          cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . \
-            --partition hash:${{ matrix.partition }}/2
+          # The ci profile also writes the results as JUnit (#4364).
+          cargo nextest run --profile ci --archive-file nextest-archive.tar.zst \
+            --workspace-remap . --partition hash:${{ matrix.partition }}/2
+      # Also after a failure: the merge workflow then names the failed tests.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          name: test-results-${{ matrix.partition }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 1
+          overwrite: true
       # Fails when a test left its database's -wal or -shm file behind (#4357).
       - name: Check the temp folder for leftover database files
         run: scripts/check-test-leftovers.sh --scan "$RUNNER_TEMP/test-tmp"
@@ -321,6 +372,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The tests that passed and failed on this commit, as one artifact (#4364). Nothing here can
+      # fail the job: without the list the merge workflow runs the tests itself.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.test-build.outputs.has_tests == 'true'
+        continue-on-error: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.test-build.outputs.has_tests == 'true'
+        continue-on-error: true
+        with:
+          pattern: test-results-*
+          path: ${{ runner.temp }}/test-results
+      - name: Join the test results
+        if: needs.test-build.outputs.has_tests == 'true'
+        continue-on-error: true
+        run: |
+          python3 -I scripts/passed-tests.py "$RUNNER_TEMP/passed-tests" \
+            "$RUNNER_TEMP"/test-results/*/junit.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.test-build.outputs.has_tests == 'true'
+        continue-on-error: true
+        with:
+          name: passed-tests
+          path: ${{ runner.temp }}/passed-tests
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
       # A matrix job's result is failure when any leg fails, cancelled when any leg is
       # cancelled, skipped when its `if` was false (no crate to test) and success otherwise.
       - name: Both halves and the query plans passed or were skipped
@@ -352,6 +429,9 @@ jobs:
       - name: Validate workflows
         if: needs.changes.outputs.workflows == 'true'
         run: cargo run --bin conductor -- workflow validate --all --templates --path .
+      - name: "ran: conductor workflow validate"
+        if: needs.changes.outputs.workflows == 'true'
+        run: echo "ran on this commit"
 
   pipeline-scripts:
     name: Pipeline Scripts
@@ -389,6 +469,9 @@ jobs:
       - name: Run pipeline script tests (parallel, -j = nproc)
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: .conductor/tests/run.sh
+      - name: "ran: pipeline script tests"
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: echo "ran on this commit"
       - name: Fetch the released pipeline base (smoke of the action)
         if: needs.changes.outputs.pipeline_scripts == 'true'
         uses: ./.github/actions/fetch-pipeline-base
