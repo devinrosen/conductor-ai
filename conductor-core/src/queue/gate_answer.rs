@@ -713,7 +713,8 @@ mod tests {
         assert!(open.to_string().contains("Invalid gate selection 'b'"));
         assert_eq!(steps(&conn), [step("pick", "waiting", None)]);
 
-        pick(&["a".to_string()]).unwrap();
+        let right = ["a".to_string()];
+        pick(&right).unwrap();
         let late = refusal(pick(&wrong).unwrap_err());
         assert_eq!(late.code(), "gate_already_answered");
     }
