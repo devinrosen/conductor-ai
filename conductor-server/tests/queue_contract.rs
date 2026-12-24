@@ -4,7 +4,7 @@
 //! in `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
 //!
 //! A change answers with the item as `GET /api/queue` has it, so the tests compare the two and
-//! there is no golden of it. Two refusals have none either: `queue_item_changed`, which only a race
+//! there is no golden of it. The golden of a retry has the rest of its answer. Two refusals have none either: `queue_item_changed`, which only a race
 //! gives, and the 502 of `close-as-fixed`, whose text comes from `gh`. Both have the body of the
 //! ones here.
 
@@ -367,6 +367,8 @@ async fn runkons_changes_of_the_queue_are_served() {
 
     let path = server.item_path(fx::FAILED, "/after");
     let held = server.change("POST", &path, json!({"other": ready})).await;
+    // Only a retry that is made now says what it does.
+    assert!(held.get("message").is_none(), "{held}");
     let item = &held["item"];
     // On Linux the answer's time has nanoseconds, and the stored one has microseconds.
     let mut answered = item.clone();
@@ -544,18 +546,26 @@ async fn get_queue_of_a_database_of_0_35() {
 }
 
 /// Every option that the queue shows for an item is one that the retry route takes, and none is the
-/// first of them.
+/// first of them. The answer says what the retry does, and the fixture's live runner starts it.
 #[tokio::test]
 async fn retry_queue_item() {
-    for (label, nth, action) in [
-        (fx::FAILED, Some(0), "resume"),
-        (fx::FAILED, Some(1), "start_over"),
-        (fx::FAILED, None, "resume"),
-        (fx::MERGE_FAILED, Some(0), "merge_again"),
-        (fx::MERGE_FAILED, None, "merge_again"),
-        (fx::ALREADY_FIXED, Some(1), "start_over"),
-        (fx::NOT_READY, None, "check_again"),
-        (fx::BEING_FIXED, None, "start_over"),
+    let resumes = "Retrying alpha#14: its run resumes from step verify. alpha#17, delta#1 go back \
+                   to pending and become ready once it merges.";
+    let starts_over = "Retrying alpha#14: it starts a new run once its blockers are done. \
+                       alpha#17, delta#1 go back to pending and become ready once it merges.";
+    let merges = "Retrying alpha#15: prepare-merge runs again.";
+    let fixed_starts_over = "Retrying alpha#18: it starts a new run once its blockers are done.";
+    let checks = "Retrying alpha#19: its ticket is checked again before it starts.";
+    let fixing_starts_over = "Retrying alpha#21: it starts a new run once its blockers are done.";
+    for (label, nth, action, says) in [
+        (fx::FAILED, Some(0), "resume", resumes),
+        (fx::FAILED, Some(1), "start_over", starts_over),
+        (fx::FAILED, None, "resume", resumes),
+        (fx::MERGE_FAILED, Some(0), "merge_again", merges),
+        (fx::MERGE_FAILED, None, "merge_again", merges),
+        (fx::ALREADY_FIXED, Some(1), "start_over", fixed_starts_over),
+        (fx::NOT_READY, None, "check_again", checks),
+        (fx::BEING_FIXED, None, "start_over", fixing_starts_over),
     ] {
         let server = Server::new();
         let parked = server.item(label).await;
@@ -568,6 +578,8 @@ async fn retry_queue_item() {
         };
         let path = server.item_path(label, "/retry");
         let retried = server.change("POST", &path, body).await;
+        let says = format!("{says} The queue runner picks it up at its next poll.");
+        assert_eq!(retried["message"], says, "{label}");
         let item = &retried["item"];
         assert_eq!(item, &server.item(label).await, "{label}");
         assert!(item["park"].is_null(), "{label}: {item}");
@@ -577,6 +589,24 @@ async fn retry_queue_item() {
         let run = &item["detail"]["workflow_run_id"];
         assert_eq!(run.is_string(), action == "resume", "{label}: {item}");
     }
+}
+
+#[tokio::test]
+async fn a_retrys_answer_has_a_message() {
+    let mut goldens = goldens();
+    let server = Server::new();
+    goldens.know(&server.fixture.names);
+    let path = server.item_path(fx::FAILED, "/retry");
+    let (status, mut body) = server.json("POST", &path, LOCALHOST, "{}").await;
+    // The item is what the queue shows of it, which `retry_queue_item` compares.
+    let item = body.as_object_mut().unwrap().remove("item").unwrap();
+    assert_eq!(item["id"], server.fixture.item(fx::FAILED));
+    goldens.check(
+        "retry",
+        "POST /api/queue/{item_id}/retry (without its item)",
+        &json!({"status": status, "body": body}),
+    );
+    goldens.finish();
 }
 
 /// One refused change of an item, on a fresh database.

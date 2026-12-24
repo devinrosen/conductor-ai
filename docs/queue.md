@@ -1818,7 +1818,8 @@ agent round nobody asked for.
 **From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retries. It takes
 an entry's `option`, or without one does the recommended retry, and refuses one that no longer
 applies ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only
-records the retry: the runner, which has to be running on the Mac, starts it. `POST
+records the retry: the runner, which has to be running on the Mac, starts it. The answer's `message`
+says what happens, in the words of `conductor queue retry`. `POST
 /api/queue/{item_id}/close-as-fixed` closes the issue and the item at once.
 
 ### A transient GitHub error

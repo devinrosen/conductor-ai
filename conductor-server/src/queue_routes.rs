@@ -3,7 +3,8 @@
 //! The routes are runkon's ([`runkon_http::with_changes`]), as the pools' are ([`crate::pools`]):
 //! runkon says how the queue and each item stand and makes the changes, conductor's own fields are
 //! each item's `detail`, and what conductor refuses is the host's to say ([`SettledQueue`]). Beside
-//! runkon's list go `runner_status` and `in_flight`, which `conductor queue status --json` has too.
+//! runkon's list go `runner_status` and `in_flight`, which `conductor queue status --json` has too,
+//! and beside its answer to a retry goes `message`, the sentence the CLI prints (#4362).
 //!
 //! Two retries have a route of conductor's ([`crate::routes::queue`]), because runkon has no option
 //! for them: closing an item as already fixed, which closes its issue too, and fixing the PR from a
@@ -74,7 +75,8 @@ struct ListQuery {
 /// Answer `request` with runkon's route for it, over a queue opened for this request.
 async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     // HEAD's answer has no body to add to. A change that was made is answered as runkon answers
-    // it: a detail that couldn't be read is null then, and must not report the change as failed.
+    // it, a retry with a `message` too: a detail that couldn't be read is null then, and must not
+    // report the change as failed.
     let reads = request.method() == Method::GET;
     let lists = reads && request.uri().path() == LIST;
     let filter = if lists {
@@ -108,8 +110,11 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Ok(response) => response,
         Err(never) => match never {},
     };
-    if !reads || response.status() != StatusCode::OK {
+    if response.status() != StatusCode::OK {
         return response;
+    }
+    if !reads {
+        return with_retry_message(response, queue).await;
     }
     // Also for one item: an answer made after a failed read has no details.
     let summary = match tokio::task::spawn_blocking(move || queue.summary()).await {
@@ -126,13 +131,9 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
 
 /// runkon's list, with the fields of `summary` beside its own.
 async fn with_summary(list: Response, summary: QueueSummary) -> Response {
-    let (mut parts, body) = list.into_parts();
+    let (parts, body) = list.into_parts();
     let bytes = match to_bytes(body, LIST_LIMIT).await {
         Ok(bytes) => bytes,
-        Err(e) => return failed("reading runkon's list", e),
-    };
-    let mut value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
         Err(e) => return failed("reading runkon's list", e),
     };
     let summary = match serde_json::to_value(summary) {
@@ -140,17 +141,71 @@ async fn with_summary(list: Response, summary: QueueSummary) -> Response {
         Ok(other) => return failed("adding the runner's state", other),
         Err(e) => return failed("adding the runner's state", e),
     };
-    match value.as_object_mut() {
-        Some(fields) => fields.extend(summary),
-        None => return failed("reading runkon's list", "it isn't an object"),
+    match with_fields(&bytes, |fields| fields.extend(summary)) {
+        Ok(json) => rewritten(parts, json),
+        Err(e) => failed("reading runkon's list", e),
     }
-    match serde_json::to_vec(&value) {
-        Ok(json) => {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(json))
+}
+
+/// runkon's answer to a change, with a `message` for a person when the change was a retry.
+///
+/// The retry is stored already, so a failure here is only logged, and the answer goes out without
+/// the message.
+async fn with_retry_message(changed: Response, queue: SettledQueue) -> Response {
+    if !queue.has_retried() {
+        return changed;
+    }
+    let (parts, body) = changed.into_parts();
+    // Without a limit: the body is in memory already, and there is no other answer to send.
+    let bytes = match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("/api/queue: reading runkon's answer to a retry: {e}");
+            return rewritten(parts, Vec::new());
         }
-        Err(e) => failed("writing the list", e),
+    };
+    let original = bytes.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        with_fields(&bytes, |answer| {
+            let live = answer.get("runner_live") == Some(&true.into());
+            if let Some(message) = queue.retry_message(live) {
+                answer.insert("message".to_string(), message.into());
+            }
+        })
+    })
+    .await;
+    match added {
+        Ok(Ok(json)) => rewritten(parts, json),
+        Ok(Err(e)) => unchanged(parts, &original, e),
+        Err(e) => unchanged(parts, &original, e),
     }
+}
+
+/// The retry's answer as runkon made it; why the message wasn't added is logged.
+fn unchanged(
+    parts: axum::http::response::Parts,
+    original: &[u8],
+    e: impl std::fmt::Display,
+) -> Response {
+    tracing::warn!("/api/queue: adding the message to a retry's answer: {e}");
+    rewritten(parts, original.to_vec())
+}
+
+/// The JSON object `answer`, changed by `edit`, written again.
+fn with_fields(
+    answer: &[u8],
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<Vec<u8>, String> {
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(answer).map_err(|e| e.to_string())?;
+    edit(&mut object);
+    serde_json::to_vec(&object).map_err(|e| e.to_string())
+}
+
+/// The response with a new body: its length is the new body's.
+fn rewritten(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response {
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
 }
 
 /// A queue that can't be shown: runkon's own answer to a failure, an `ErrorBody` whose code is
