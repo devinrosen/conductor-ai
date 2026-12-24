@@ -263,7 +263,7 @@ impl Iterate {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        (run.status, errors.join("\n"))
+        (run.status.clone(), errors.join("\n"))
     }
 
     fn log(&self) -> Vec<String> {
