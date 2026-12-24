@@ -1810,7 +1810,10 @@ mod tests {
         item.item.send_backs.push(send_back("the second reason"));
         let text = plain_text(std::slice::from_ref(&item));
         let line = text.lines().last().unwrap();
-        assert!(line.contains("Sent back to prepare 2 times, last "), "{line}");
+        assert!(
+            line.contains("Sent back to prepare 2 times, last "),
+            "{line}"
+        );
         assert!(line.ends_with(": the second reason"), "{line}");
 
         // Nothing under a finished item.
