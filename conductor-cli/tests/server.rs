@@ -9,9 +9,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod common;
-use common::server::{fetch, get, start_server, status_of, Running, TIMEOUT};
 #[cfg(unix)]
 use common::server::start_server_with;
+use common::server::{fetch, get, start_server, status_of, Running, TIMEOUT};
 use common::{apply_fixed_env, conductor_cmd};
 
 conductor_core::isolate_test_home!();
