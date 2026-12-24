@@ -111,7 +111,7 @@ pub use manager::lifecycle::{
     mark_run_resuming, persist_workflow_metrics, record_followed_workflow_run_pipeline,
     set_dismissed, set_waiting_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
-    update_workflow_status_guarded, FailedRunWrite, RecordedPipeline,
+    update_workflow_status_guarded, CancelOutcome, FailedRunWrite, RecordedPipeline,
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub(crate) use manager::queries::queue_root_runs;

@@ -162,6 +162,7 @@ pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,
     QueueReport, ReportWaits, TicketTimes,
 };
+pub(crate) use retry::is_current_ticket_run;
 pub use retry::{
     retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption, RetryOutcome, RetryPlan,
     RetryRefusal, RetryRefusalReason, RetryRequest,

@@ -40,20 +40,45 @@ This starts the server and waits until it answers. From then on launchd starts i
 
 **It runs only while you are logged in.** The server needs your keychain (for `gh`), your home folder and Tailscale, so it is an agent of your login session, not a system daemon. After a reboot it starts when someone logs in to your account on the Mac, not before.
 
-**The address** is `127.0.0.1:3000` unless you pass `--host`, `--port` or `--allow-plain-http` to `install`. The agent stores them, so pass them again when you install again: without them it goes back to the defaults. `CONDUCTOR_HOST` and `CONDUCTOR_PORT` in your shell don't reach it.
+**The address** is `127.0.0.1:3000` unless you pass `--host`, `--port` or `--allow-plain-http` to `install`. The agent stores them, so pass them again when you install again: without them the address goes back to the defaults. `CONDUCTOR_HOST` and `CONDUCTOR_PORT` in your shell don't reach it.
 
 **What else is stored.** launchd doesn't read your shell's setup, so `install` stores two variables in `~/Library/LaunchAgents/com.devinrosen.conductor-server.plist`, and nothing else from your environment:
 
-- `PATH`, with the folders in which it found `gh`, `git`, `claude` and `tmux`. It warns about each one it can't find. After installing or moving one of them, run `conductor server install` again.
+- `PATH`, the folders in which the server looks for `gh`, `git`, `claude` and `tmux` ([below](#the-stored-path)).
 - `CONDUCTOR_HOME`, when it is set.
 
 The token is never stored there, since the file is a plain one. The service uses the token file ([below](#a-shared-network-or-work-vpn)), also when `CONDUCTOR_SERVER_TOKEN` is set in your shell.
+
+<a id="the-stored-path"></a>
+
+**The stored `PATH`** doesn't depend on the shell or session that runs `install`:
+
+- **A replaced agent keeps its `PATH`,** with the folder of `conductor` added at the end when it is missing.
+- **A new agent gets a fixed list:** the folder of `conductor`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`.
+- **For a tool in none of those folders,** `install` looks in your own `PATH` and adds the folder it finds at the end. It warns about each tool it can't find. After installing or moving one of them, run `conductor server install` again.
+- **`--path <PATH>` stores exactly the `PATH` you give,** for a new and for a replaced agent, and warns about each tool it doesn't have. The next `install` without it keeps that `PATH`, as for any replaced agent.
+
+An agent installed by 0.43 or 0.44 may have folders of the session that installed it, such as `~/.claude/rm-guard/<id>`. They stay when you install again. To get rid of them, pass `--path`, or run `conductor server uninstall` and then `install`.
 
 **The log** is `~/.conductor/logs/conductor-server.log`. When the server starts and the log is over 10 MB, it moves to `conductor-server.log.1`, replacing the one before.
 
 **Another server in the way.** `install` and `restart` refuse while another conductor server runs, and name its PID and where it runs. Stop that one first.
 
 **An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held a server token and there is no token file yet, the token moves to the token file, so paired phones stay signed in.
+
+**Its other variables are left out,** since anyone who can read the file can read them. `install` prints their names, never their values, and the backup file that still has them. To set one again:
+
+1. Add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.devinrosen.conductor-server.plist`.
+2. Load the file again. `conductor server restart` doesn't reload an edited file.
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.devinrosen.conductor-server
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.devinrosen.conductor-server.plist
+   ```
+
+   If `bootstrap` fails with `Input/output error`, launchd hasn't let go of the old agent yet: run it again.
+
+The next `conductor server install` leaves the variable out again.
 
 On other systems these commands fail. Run `conductor server run` under your own service manager there.
 
@@ -192,7 +217,7 @@ Each failed item has a `retry` object whose `options` say what a retry can do, t
 - **An entry whose `option` is `null`** has a route of its own, which takes no body:
   - **`close_as_fixed`: `POST /api/queue/{item_id}/close-as-fixed`.** It is offered, first, for an item whose run found its ticket already fixed on the base (`state` `parked` with an `already_fixed` object; `needs_person` is true). It closes the GitHub issue as completed with a link to the evidence comment and makes the item `closed` at once, so the items waiting on it become ready. `start_over` is the other option, for a person who disagrees. If the issue can't be closed, nothing changes and the answer is a 502.
   - **`fix_from_note`: `POST /api/queue/{item_id}/fix-from-note`.** It is offered, first, for an item whose merge stopped at the `human_review` gate a person rejected with a note (`parked_from` `merge`, the `parked_reason` has `rejected at human_review: <note>`). The merge runs again and first has an agent make the change the note asks for, then builds, tests, pushes and reviews it; the person is asked at the gate again if a criterion still needs them. `merge_again` is the other option. A rejection without a note doesn't offer it, and sending it then is a 409 `queue_retry_unavailable` ("the rejection has no note to fix from").
-- **The answer of `retry`** has the `item` as the queue has it now, and `runner_live`. The route only records the retry: with no queue runner nothing starts until `conductor queue run` on the Mac.
+- **The answer of `retry`** has the `item` as the queue has it now, `runner_live` and, since 0.45.0, `message`: a sentence for a person that says what the retry does and when the ticket starts, also when no queue runner is running. The route only records the retry: with no queue runner nothing starts until `conductor queue run` on the Mac.
 - **The answer of the other two** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close-as-fixed` closed the GitHub issue), `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person.
 
 A refused retry changes nothing. `retry` answers with `code`, `message` and `ids`:
@@ -238,7 +263,7 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 - **A pause** needs a `reason`, of at most 200 characters. `until` is at most 30 days ahead, and can be left out. `allow` is `nothing` when left out, which also keeps a run whose gate was answered from going on. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`.
 - **`POST /api/queue/{item_id}/fixing` and `DELETE /api/queue/{item_id}/after`** are always refused with `not_allowed`: mark an item with `conductor queue fixing`, and hold a merge with `conductor queue hold`.
 - **Who may change the queue:** without a server token, only this machine. With one, whoever sends it, from any machine under a [name the server has](#host-names). A refused caller gets a 403, or a 401 for a missing or wrong token.
-- **The answer** has what changed and `runner_live`, not the whole queue. A body needs `Content-Type: application/json`.
+- **The answer** has what changed and `runner_live`, not the whole queue. That of a retry also has a `message` for a person. A body needs `Content-Type: application/json`.
 
 The routes of 0.42 are gone:
 
@@ -354,7 +379,13 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 
 Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address it binds (`--host` or `CONDUCTOR_HOST`), this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
-**Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, the server starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
+**Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. It sets `TAILSCALE_BE_CLI=1` for that command, because the app's program otherwise acts as the app when no terminal started it, as under launchd. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
+
+**When the names aren't found,** the server starts anyway and answers requests under them with 403 `foreign_host`. To find out why:
+
+1. Look in the log of the last start ([the service's log](#run-it-as-a-service) is `~/.conductor/logs/conductor-server.log`). `Accepted host names` lists every name the server answers under. `No Tailscale host names` says what went wrong: a warning with the start of the output when `tailscale` printed something that isn't a status, or an info line when it is missing, fails or takes longer than 5 seconds.
+2. Run `tailscale status --json` yourself. It has to print a status with this machine under `Self`.
+3. Once that works, restart the server (`conductor server restart` for the service). If it can't work, list the name in `[server] hosts`, as below.
 
 **The start log lists every accepted name** in one line, `Accepted host names: …`. Check a 403 against it.
 

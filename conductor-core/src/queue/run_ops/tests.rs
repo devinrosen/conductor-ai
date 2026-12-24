@@ -2,8 +2,7 @@ use chrono::Duration;
 use serde_json::json;
 
 use super::*;
-use crate::queue::{edit_item, insert_item, park_item, seed_runner, set_state};
-use crate::queue::{ParkedFrom, QueueState};
+use crate::queue::{edit_item, insert_item, park_item, seed_runner, set_state, ParkedFrom};
 use crate::test_helpers::{
     create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step,
     insert_test_worktree,
@@ -355,6 +354,93 @@ fn a_queued_run_is_resumed_by_the_queues_rules_only() {
 
     set_state(&conn, &id, QueueState::Running, None).unwrap();
     refused_for_queue(&conn, &plain(), "while the item is failed");
+}
+
+/// The item of [`queued`], running, whose run waits for a usage reset with the waiter `pid`.
+/// Returns the item and the reset as the refusal shows it.
+fn waiting_for_reset(pid: Option<u32>) -> (Connection, String, String) {
+    let (conn, id) = queued();
+    set_state(&conn, &id, QueueState::Running, None).unwrap();
+    let reset = Utc::now() + Duration::hours(2);
+    conn.execute(
+        "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2 WHERE id = 'run1'",
+        rusqlite::params![reset.to_rfc3339(), pid],
+    )
+    .unwrap();
+    (conn, id, crate::usage::admission::local_time(&reset))
+}
+
+#[test]
+fn a_queued_run_that_waits_for_a_usage_reset_is_refused_with_the_reset_and_the_way_around() {
+    let by_itself = "It resumes by itself after";
+    for pid in [Some(std::process::id()), None] {
+        let (conn, _, reset) = waiting_for_reset(pid);
+        add_run(&conn, "child", "failed");
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child'",
+            [],
+        )
+        .unwrap();
+        // The commands name the root, also when its child was asked for.
+        for run in ["run1", "child"] {
+            let (reason, message) = refused(&conn, run, &plain());
+            assert_eq!(reason, ResumeRefusal::Queued);
+            for says in [
+                "queue item alpha#1",
+                reset.as_str(),
+                "`conductor workflow cancel run1`",
+                "`conductor queue retry alpha#1 --from-step verify`",
+            ] {
+                assert!(message.contains(says), "{says}: {message}");
+            }
+            assert_eq!(message.contains(by_itself), pid.is_some(), "{message}");
+            assert_eq!(
+                message.contains("nothing resumes the run by itself"),
+                pid.is_none(),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_merge_run_that_waits_for_a_usage_reset_is_refused_with_a_retry_that_runs_it_again() {
+    let (conn, id, reset) = waiting_for_reset(None);
+    edit_item(&conn, &id, |item| {
+        item.state = QueueState::Merging;
+        item.workflow_run_id = Some("ticket-run".into());
+        item.merge_run_id = Some("run1".into());
+    })
+    .unwrap();
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::Queued);
+    for says in [
+        reset.as_str(),
+        "`conductor workflow cancel run1`",
+        "`conductor queue retry alpha#1`",
+        "runs the merge again",
+    ] {
+        assert!(message.contains(says), "{says}: {message}");
+    }
+    assert!(!message.contains("--from-step"), "{message}");
+}
+
+#[test]
+fn the_other_refusals_of_a_queued_run_dont_offer_to_cancel_it() {
+    let (conn, _, _) = waiting_for_reset(None);
+    let force = ResumeOptions {
+        force: true,
+        ..plain()
+    };
+    let (_, message) = refused(&conn, "run1", &force);
+    assert!(message.contains("takes no model"), "{message}");
+    assert!(!message.contains("workflow cancel"), "{message}");
+
+    // No reset is recorded.
+    set(&conn, "resume_after = NULL");
+    let (_, message) = refused(&conn, "run1", &plain());
+    assert!(message.contains("while the item is failed"), "{message}");
+    assert!(!message.contains("workflow cancel"), "{message}");
 }
 
 #[test]

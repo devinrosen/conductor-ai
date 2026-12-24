@@ -5926,10 +5926,15 @@ mod tests {
         run(&conn).expect("112 must migrate a database of 0.42.0");
         assert_schema_112(&conn);
         assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
-        // It drops nothing.
+        // It drops nothing. runkon's tables have migrations of their own, which may change them.
         let schema_after = schema(&conn);
         for object in &schema_before {
-            assert!(schema_after.contains(object), "{object:?}");
+            let kept = if object.0.starts_with("runkon_") {
+                schema_after.iter().any(|(name, _)| *name == object.0)
+            } else {
+                schema_after.contains(object)
+            };
+            assert!(kept, "{object:?}");
         }
 
         // Again with the indexes there, and with one missing.

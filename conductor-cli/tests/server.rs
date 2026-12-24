@@ -1,7 +1,7 @@
 //! `conductor server`: what a start refuses (a server token on a non-loopback plain-HTTP bind, a
 //! `[server] hosts` entry that can't be a host, the names of 0.42 and older), a server that
-//! answers, the token file of an older conductor moving over, the rotation of the service's log, and
-//! the service commands against a fake `launchctl`.
+//! answers, the names it takes from a fake `tailscale`, the token file of an older conductor moving
+//! over, the rotation of the service's log, and the service commands against a fake `launchctl`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod common;
+#[cfg(unix)]
+use common::server::start_server_with;
 use common::server::{fetch, get, start_server, status_of, Running, TIMEOUT};
 use common::{apply_fixed_env, conductor_cmd};
 
@@ -219,6 +221,56 @@ fn server_run_answers_with_the_token_of_an_older_conductor() {
     assert_eq!(processes[0]["pid"], running.0.id(), "{processes}");
 }
 
+/// Start the server with a fake `tailscale` that runs `script`. Returns the status of a `/health`
+/// under the name `mac.example.ts.net`, and the log of the start.
+#[cfg(unix)]
+fn start_with_tailscale(script: &str) -> (String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_program(dir.path(), "tailscale", &format!("#!/bin/sh\n{script}\n"));
+    let log = dir.path().join("log");
+    let stdout = std::fs::File::create(&log).unwrap();
+    let (_running, port) = start_server_with(home.path(), "", &[&bin], stdout.into());
+
+    assert_eq!(fetch(port, "/health", None).0, "200");
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET /health HTTP/1.1\r\nHost: mac.example.ts.net\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let status = status_of(&mut std::io::BufReader::new(stream));
+    (status, std::fs::read_to_string(&log).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_names_of_a_tailscale_that_has_to_be_told_it_is_the_cli_are_accepted() {
+    let (status, log) = start_with_tailscale(
+        "if [ \"$TAILSCALE_BE_CLI\" = 1 ]; then\n\
+         echo '{\"Self\": {\"DNSName\": \"mac.example.ts.net.\"}}'\n\
+         else echo 'The Tailscale GUI failed to start'; fi",
+    );
+    assert_eq!(status, "200", "{log}");
+    let accepted = log.lines().find(|l| l.contains("Accepted host names"));
+    assert!(accepted.unwrap().contains("mac.example.ts.net"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tailscale_that_prints_no_status_gives_a_warning_and_the_server_starts() {
+    let (status, log) = start_with_tailscale("echo 'The Tailscale GUI failed to start: x'");
+    assert_eq!(status, "403", "{log}");
+    let line = log.lines().find(|l| l.contains("No Tailscale host names"));
+    let line = line.unwrap_or_else(|| panic!("no line about it: {log}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("The Tailscale GUI failed to start: x"),
+        "{line}"
+    );
+}
+
 /// Started with its output appended to the service's log, as launchd does, and refused after a
 /// line of its own.
 #[cfg(unix)]
@@ -269,15 +321,20 @@ fn service_cmd(home: &Path, bin: &Path, args: &[&str]) -> std::process::Output {
     cmd.arg("server").args(args).output().unwrap()
 }
 
-/// Put the fake `launchctl` with the content `script` into a new folder `bin` in `dir`. Another
+/// Put the fake `launchctl` with the content `script` into a new folder `bin` in `dir`.
+fn fake_launchctl(dir: &Path, script: &str) -> PathBuf {
+    fake_program(dir, "launchctl", script)
+}
+
+/// Put the program `name` with the content `script` into a new folder `bin` in `dir`. Another
 /// process writes it: a test thread that forks while this one has the file open for writing would
 /// make running it fail with "text file busy".
-fn fake_launchctl(dir: &Path, script: &str) -> PathBuf {
+fn fake_program(dir: &Path, name: &str, script: &str) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let mut sh = std::process::Command::new("sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(bin.join("launchctl"))
+        .arg(bin.join(name))
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -400,7 +457,10 @@ fn the_service_is_installed_restarted_and_removed() {
     let plist = home
         .path()
         .join("Library/LaunchAgents/com.devinrosen.conductor-server.plist");
-    assert!(plist.exists());
+    // The caller's PATH has the folder of the fake launchctl first.
+    let agent = std::fs::read_to_string(&plist).unwrap();
+    assert!(agent.contains("/usr/local/bin:/usr/bin:/bin"), "{agent}");
+    assert!(!agent.contains(bin.to_str().unwrap()), "{agent}");
 
     run(&["restart"]);
     let restarted = status();

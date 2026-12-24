@@ -123,6 +123,18 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process: the [queue runner](queue.md#after-a-restart) does it by itself, also for a run outside the queue, and `conductor workflow resume` or `conductor_resume_run` by hand for a run outside the queue. A run that needs a place in a full pool ends its process and is `waiting` until it is resumed with its place: by the queue runner, or, for a run started outside the queue while no runner is live, by `conductor queue serve-outside`, which conductor starts for it ([Runs outside the queue in a pool](queue.md#runs-outside-the-queue-in-a-pool)).
 6. Surfaces show progress by reading the database. Notification hooks fire on run, gate, agent-run and worktree events ([notification-hooks.md](notification-hooks.md)).
 
+## What is removed with a worktree
+
+Deleting a worktree, the cleanup of merged worktrees, the ticket sync (for a closed ticket whose PR merged), the reaper of merged and abandoned ones and the rollback of a failed create all remove the worktree the same way (`remove_worktree_dir` in `conductor-core/src/worktree/git_helpers.rs`):
+
+- **Its folder**, with everything in it.
+- **Its local branch.** A rollback removes the branch only if that create made it. The cleanup of merged worktrees also deletes the remote branch; the ticket sync doesn't.
+- **Its Xcode build folders** (macOS): the direct children of `~/Library/Developer/Xcode/DerivedData` whose `info.plist` has a `WorkspacePath` inside the worktree. They go only once the worktree's folder is really gone. A symlink, and a folder without a readable `info.plist` or that key, such as `ModuleCache.noindex`, stay. A failure is logged as a warning and doesn't fail the removal.
+
+The reaper (`reap_stale_worktrees`) also removes build folders left by earlier worktrees: those whose project was inside the workspaces folder (`general.workspace_root`), when both the project and its worktree's folder are gone. It never touches the build folders of projects anywhere else, which includes a repo whose own workspace folder is outside `workspace_root`. The first pass on a Mac with many leftovers can take a while.
+
+A custom DerivedData location set in Xcode isn't looked up. The code is in `conductor-core/src/worktree/derived_data.rs`.
+
 ## Database
 
 SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:

@@ -343,6 +343,17 @@
             "$ref": "#/components/schemas/ItemId",
             "description": "The item it waits for."
           },
+          "phase": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase the hold keeps back, or `None` for whichever phase the item starts next.\nWith a phase, the item runs its earlier phases as usual and waits before this one."
+              }
+            ]
+          },
           "since": {
             "description": "When the hold was set.",
             "format": "date-time",
@@ -2124,6 +2135,27 @@
             "type": "object"
           }
         ]
+      },
+      "ItemRetried": {
+        "description": "The item after the retry, whether a runner is live to act on it, and what happens now.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemView"
+          },
+          "message": {
+            "description": "What happens now, in words for a person, also when no queue runner is running",
+            "type": "string"
+          },
+          "runner_live": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item",
+          "runner_live",
+          "message"
+        ],
+        "type": "object"
       },
       "ItemView": {
         "description": "One queue item as a person sees it, with what it waits for. `detail` has the host's own fields.",
@@ -5913,6 +5945,17 @@
                 "$ref": "#/components/schemas/ItemId",
                 "description": "The other item."
               },
+              "phase": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PhaseName",
+                    "description": "The phase the hold keeps back, when it names one ([`After::phase`](crate::After::phase));\n`None` for a hold on whichever phase the item starts next."
+                  }
+                ]
+              },
               "wait": {
                 "enum": [
                   "after"
@@ -6295,6 +6338,10 @@
         "additionalProperties": false,
         "description": "The body of an `after` hold.",
         "properties": {
+          "accept_done": {
+            "description": "Accept an `other` that is already done: the hold is released at the runner's next\npoll. Without it, a done `other` is refused.",
+            "type": "boolean"
+          },
           "option": {
             "oneOf": [
               {
@@ -6302,13 +6349,24 @@
               },
               {
                 "$ref": "#/components/schemas/RunkonRetryOption",
-                "description": "For a parked item, the retry option applied once `other` is done, or `None` for the\nrecommended one. Not for an item that isn't parked."
+                "description": "For a parked item, the retry option applied once `other` is done, or `None` for the\nrecommended one. Not for an item that isn't parked. With `phase`, it is applied\nnow."
               }
             ]
           },
           "other": {
             "description": "The id of the item to wait for.",
             "type": "string"
+          },
+          "phase": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase to hold: the item runs its earlier phases as usual and waits before this\none. `None` holds whichever phase it starts next."
+              }
+            ]
           }
         },
         "required": [
@@ -11085,7 +11143,7 @@
     },
     "/api/queue/{item_id}/retry": {
       "post": {
-        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or `fix-from-note`. The queue runner picks the retry up; `runner_live` says whether one is there. An item that waits for a sign-off offers no option. Unlike this route, `conductor queue retry` without an option starts a ticket over that could be resumed.",
+        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or `fix-from-note`. The queue runner picks the retry up; `runner_live` says whether one is there. `message` says for a person what the retry does and when the ticket starts, as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Unlike this route, `conductor queue retry` without an option starts a ticket over that could be resumed.",
         "operationId": "queue.retry",
         "parameters": [
           {
@@ -11113,7 +11171,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ItemChanged"
+                  "$ref": "#/components/schemas/ItemRetried"
                 }
               }
             },

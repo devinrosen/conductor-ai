@@ -148,8 +148,8 @@ impl App {
                 std::thread::spawn(move || {
                     let result = (|| -> anyhow::Result<()> {
                         let conn = conductor_core::db::open_database(&db)?;
-                        conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")
-                            .map_err(anyhow::Error::from)
+                        conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")?;
+                        Ok(())
                     })();
                     let _ = bg_tx.send(Action::WorkflowCancelComplete {
                         result: result.map_err(|e| e.to_string()),
