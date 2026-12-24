@@ -1258,6 +1258,7 @@ fn a_sent_back_item_waits_to_prepare_again() {
     let mut item = db.copied(&row.id);
     assert!(upgrade_sent_back_park(&mut item));
     assert!(!upgrade_sent_back_park(&mut item), "it moves once");
+    assert_eq!(item.send_backs[0].reason.kind, "conflict");
     assert_eq!(phase_of(&item), Some(PREPARE_PHASE));
     assert!(item.payload.base_to_prepare);
     db.store_again(&item);

@@ -777,16 +777,9 @@ pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<Pr
         return Ok(None);
     }
     let reason = field("reason").unwrap_or_else(|| SendBackKind::NotPrepared.as_str().to_string());
-    let mut text =
-        format!("{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: {reason}");
     let checks = field("checks");
-    if let Some(checks) = &checks {
-        text.push_str(&format!(" (failing: {checks})"));
-    }
     let files = field("files");
-    if let Some(files) = &files {
-        text.push_str(&format!(" (files: {files})"));
-    }
+    let text = sent_back_text(&reason, checks.as_deref(), files.as_deref());
     // The scripts join both with `, `.
     let list = |joined: Option<String>| -> Vec<String> {
         joined
@@ -803,6 +796,31 @@ pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<Pr
         files: list(files),
         checks: list(checks),
     }))
+}
+
+/// The text of a send-back record: `merge-prepared sent it back to prepare-merge: <reason>`, then
+/// ` (failing: <checks>)` and ` (files: <files>)` when there are any. The only place that writes
+/// it; [`sent_back_reason`] reads it back.
+pub(super) fn sent_back_text(reason: &str, checks: Option<&str>, files: Option<&str>) -> String {
+    let mut text =
+        format!("{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: {reason}");
+    if let Some(checks) = checks {
+        text.push_str(&format!(" (failing: {checks})"));
+    }
+    if let Some(files) = files {
+        text.push_str(&format!(" (files: {files})"));
+    }
+    text
+}
+
+/// The reason word of a [`sent_back_text`], as a [`SendBackKind`]; `NotPrepared` when `text` isn't
+/// one.
+pub(super) fn sent_back_reason(text: &str) -> SendBackKind {
+    text.strip_prefix(&format!(
+        "{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: "
+    ))
+    .and_then(|reason| reason.split_whitespace().next())
+    .map_or(SendBackKind::NotPrepared, SendBackKind::of_reason)
 }
 
 /// The value of [`SENT_BACK_INPUT`] for `item`: a JSON array of `{from, at, kind, text, files,

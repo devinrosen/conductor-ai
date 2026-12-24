@@ -49,7 +49,7 @@ use crate::error::{ConductorError, Result};
 use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
-use crate::queue::runner::{SendBackKind, PREPARE_WORKFLOW};
+use crate::queue::runner::sent_back_reason;
 use crate::queue::{
     hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemSendBack, ParkKind,
     ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict,
@@ -1119,11 +1119,7 @@ pub(in crate::queue) fn upgrade_sent_back_park(item: &mut RunkonItem) -> bool {
         return false;
     };
     let text = park_text(&park.reason, None);
-    // `merge-prepared sent it back to prepare-merge: <reason> (…)`.
-    let kind = text
-        .split_once(&format!("{PREPARE_WORKFLOW}: "))
-        .and_then(|(_, reason)| reason.split_whitespace().next())
-        .map_or(SendBackKind::NotPrepared, SendBackKind::of_reason);
+    let kind = sent_back_reason(&text);
     item.send_backs.push(SendBack::stored(
         MERGE_PHASE.into(),
         PREPARE_PHASE.into(),
