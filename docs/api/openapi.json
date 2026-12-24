@@ -9438,6 +9438,25 @@
             },
             "description": "Forbidden"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -9539,6 +9558,25 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "413": {
             "content": {
@@ -9979,6 +10017,13 @@
             "content": {
               "application/json": {
                 "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
                   "stop_already_delivered": {
                     "value": {
                       "code": "stop_already_delivered",
@@ -10068,6 +10113,25 @@
             },
             "description": "Forbidden"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -10141,6 +10205,25 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {

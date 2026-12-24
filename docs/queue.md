@@ -2017,8 +2017,9 @@ item is refused.
 - `queue status` shows it with WAITS ON `merge held until <other> merges`, and the JSON has
   `waiting_after` with `hold: true` and `action: merge_again`. It needs no person while it holds,
   and `queue wait` doesn't return for it.
-- When `<other>` is done, the runner clears the hold at its next poll and the item merges at its
-  turn. `verify-and-merge` brings the new base in itself.
+- When `<other>` is done, the hold no longer keeps the merge back and the item merges at its turn.
+  The runner clears it when the item is next in line for a phase, so it may still show while a
+  ticket run goes on. `verify-and-merge` brings the new base in itself.
 - When `<other>` fails, needs a person (a sign-off, already fixed or not ready) or leaves the
   queue, the hold ends with a reason such as `<other>, which its merge waited on, failed: <its
   reason>`. An `approved` item is then parked as a failed merge at once, with a
@@ -2033,7 +2034,7 @@ item is refused.
 It is refused, like `retry --after`, for a ticket that isn't queued, the item itself, a ticket that
 can't merge before the item (a cycle through `blocks` edges, `retry --after` waits and other
 holds) and a ticket that needs a person now. A ticket that already merged is accepted, and the
-hold is released at the next poll.
+hold doesn't keep the merge back.
 
 How it differs from `queue retry --after`: that one is for a *failed* item, which becomes
 `pending` and has a retry applied once the other ticket merges. A hold changes no state and applies

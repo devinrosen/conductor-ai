@@ -824,6 +824,8 @@ pub struct SettledQueue {
     read: Arc<OnceLock<std::result::Result<SettledRead, String>>>,
     /// Conductor's part of this request's change, and the retry it made.
     changes: Changes,
+    /// Set once that retry is finished ([`SettledQueue::finish_retry`]).
+    finished: Arc<OnceLock<()>>,
 }
 
 impl SettledQueue {
@@ -840,6 +842,7 @@ impl SettledQueue {
             config: Arc::new(config),
             filter,
             read: Arc::default(),
+            finished: Arc::default(),
         }
     }
 
@@ -851,9 +854,13 @@ impl SettledQueue {
 
     /// Finish the retry this request made, once runkon stored it: release the items that waited
     /// behind it, and forget a verdict it checks again. A failure is logged: the retry stands, and
-    /// the runner releases the items at its next poll.
+    /// the runner releases the items at its next poll. Done once a request, and before the queue is
+    /// read for the answer, which shows the item without the forgotten verdict.
     pub fn finish_retry(&self) {
-        if let Some(made) = self.changes.made() {
+        let Some(made) = self.changes.made() else {
+            return;
+        };
+        self.finished.get_or_init(|| {
             let conn = lock(&self.conn);
             if let Err(e) = super::retry::after_retried(&conn, &made) {
                 tracing::warn!(
@@ -861,7 +868,7 @@ impl SettledQueue {
                     made.ticket_id
                 );
             }
-        }
+        });
     }
 
     /// What goes beside runkon's list, or why the queue couldn't be read. A failure also leaves
@@ -899,6 +906,7 @@ impl SettledQueue {
 
     fn settled(&self) -> &std::result::Result<SettledRead, String> {
         self.read.get_or_init(|| {
+            self.finish_retry();
             let conn = lock(&self.conn);
             settle(&conn, &self.config, self.filter).map_err(|e| e.to_string())
         })

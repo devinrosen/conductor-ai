@@ -232,7 +232,7 @@ pub struct HoldOutcome {
     pub item: QueueItem,
     /// `<repo>#<n>` of the item its merge waits for.
     pub after: String,
-    /// That item is already done: the hold is released at the runner's next poll.
+    /// That item is already done: the hold doesn't keep the merge back.
     pub after_done: bool,
     /// `<repo>#<n>` of the item an earlier hold waited for, which this one replaced.
     pub replaced: Option<String>,
@@ -242,8 +242,8 @@ pub struct HoldOutcome {
 /// hold --after`, `conductor_queue_hold`). Refused, with nothing written, for an item that is
 /// parked, failed, merging or finished, and when the other item isn't queued, is the item
 /// itself, can't merge before it (a cycle through `blocks` edges, `retry --after` waits and other
-/// holds) or needs a person now. An item that already merged is accepted, and the hold is
-/// released at the runner's next poll. A second hold replaces the first.
+/// holds) or needs a person now. An item that already merged is accepted, and the hold
+/// doesn't keep the merge back. A second hold replaces the first.
 pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<HoldOutcome> {
     let item = resolve_item(conn, spec)?;
     may_hold_item(&item)?;

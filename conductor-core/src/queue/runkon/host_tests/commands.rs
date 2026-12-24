@@ -1106,15 +1106,16 @@ fn a_stop_and_a_cleared_hold_wake_the_runner() {
 }
 
 #[test]
-fn a_stop_and_a_cleared_hold_succeed_when_the_wake_raise_fails() {
-    // Both are stored before the raise, so the next poll sees them (#4130).
+fn when_the_wake_raise_fails_a_stop_succeeds_and_a_cleared_hold_changes_nothing() {
+    // The stop is stored before the raise, so the next poll sees it (#4130). runkon releases a
+    // hold and raises the wake in one write, so that one fails as a whole.
     let f = Fixture::new(2);
     put(&f, 1, QueueState::Approved);
     hold_item(&f.conn, "alpha#1", "alpha#2").unwrap();
     crate::test_helpers::fail_wake_raises(&f.conn);
 
-    let item = crate::queue::clear_hold(&f.conn, "alpha#1").unwrap();
-    assert!(item.hold.is_none());
+    assert!(crate::queue::clear_hold(&f.conn, "alpha#1").is_err());
+    assert!(f.item(1).hold.is_some());
     assert_eq!(request_stop(&f.conn).unwrap(), Some(std::process::id()));
     assert!(f.poll().poll.stop);
 }

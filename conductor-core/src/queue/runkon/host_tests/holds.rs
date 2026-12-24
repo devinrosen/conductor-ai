@@ -342,9 +342,10 @@ fn a_hold_after_an_item_that_already_merged_is_released() {
     f.to_merging(1);
     f.finish_merge(1);
     f.hold(2, 1);
-    f.settle();
-    assert_eq!(f.item(2).hold, None);
+    // runkon looks at the hold when the item is next in line for a phase, so it may still show
+    // while the ticket run goes on. It never keeps the merge back.
     f.to_merging(2);
+    assert_eq!(f.item(2).hold, None);
 }
 
 #[test]

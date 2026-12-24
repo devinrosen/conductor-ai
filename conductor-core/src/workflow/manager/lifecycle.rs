@@ -6,7 +6,7 @@ use runkon_queue::cancel::is_held;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
-use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
+use super::usage_resume::{release_ended_lease, CLEAR_USAGE_LIMIT_SET};
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
 use crate::queue::run_ops::cancel_through_ops;
@@ -601,6 +601,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<Cance
                 stop_usage_waiter(limit.waiter_pid);
                 return Ok(CancelOutcome::UsageWaitEnded);
             }
+            release_ended_lease(conn, run_id)?;
             cancel_through_ops(conn, run_id, reason)?;
             return Ok(CancelOutcome::UsageWaitCancelled);
         }

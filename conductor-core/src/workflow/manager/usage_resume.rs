@@ -61,6 +61,18 @@ pub fn claim_usage_waiter(conn: &Connection, run_id: &str, stored: &str, pid: u3
     Ok(n > 0)
 }
 
+/// Drops what is left of the lease of the engine that failed `run_id` on a usage limit. That
+/// engine is done, but its lease runs on for a while, and a cancel refuses a run that an engine
+/// holds. Does nothing once a waiter handed the run to a resume, whose engine may hold it.
+pub(super) fn release_ended_lease(conn: &Connection, run_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE workflow_runs SET owner_token = NULL, lease_until = NULL \
+         WHERE id = ?1 AND status = 'failed' AND resume_after IS NOT NULL",
+        [run_id],
+    )?;
+    Ok(())
+}
+
 /// The waiter hands the run to the resume: clears `resume_after` and counts the
 /// auto-resume. False when the run was resumed or cancelled meanwhile.
 ///
