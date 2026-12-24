@@ -1,16 +1,21 @@
+mod cleanup_lock;
 pub(crate) mod derived_data;
 mod git_helpers;
+mod leftovers;
 mod manager;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cleanup_lock::remove_merged_worktree;
+pub use cleanup_lock::MergedWorktreeCleanup;
 pub(crate) use git_helpers::{
-    clone_repo, fetch_base_branch, lookup_merged, merged_prs_by_remote, skip_for_live_run,
-    skip_for_local_work, sync_checkout_to_origin, tracked_changes,
+    clone_repo, fetch_base_branch, lookup_merged, merged_prs_by_remote, sync_checkout_to_origin,
+    tracked_changes,
 };
 pub use git_helpers::{list_remote_branches, remote_branch_exists, MainHealthStatus};
+pub use leftovers::{Leftover, LeftoverReason, Leftovers, RepoError, UnpushedCommit};
 pub use manager::{
     ensure_safe_worktree_name, get_ticket_id_by_branch, label_to_branch_prefix,
     source_id_for_worktree_name, ActiveRunBaseNotice, KeptWorktree, MergedCleanup,

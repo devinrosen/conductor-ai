@@ -3,8 +3,8 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::worktree::{
-    ensure_safe_worktree_name, MergedCleanup, WorktreeAdoptOptions, WorktreeCreateOptions,
-    WorktreeManager,
+    ensure_safe_worktree_name, Leftover, LeftoverReason, Leftovers, MergedCleanup,
+    WorktreeAdoptOptions, WorktreeCreateOptions, WorktreeManager,
 };
 
 use crate::commands::WorktreeCommands;
@@ -14,8 +14,9 @@ pub fn handle_worktree(
     conn: &Connection,
     config: &Config,
 ) -> Result<()> {
-    // Reap stale worktrees before handling any worktree command.
-    {
+    // Reap stale worktrees before handling any worktree command, except the one that promises to
+    // remove nothing.
+    if !matches!(command, WorktreeCommands::Leftovers { .. }) {
         let wt_mgr = WorktreeManager::new(conn, config);
         if let Err(e) = wt_mgr.reap_stale_worktrees() {
             eprintln!("Warning: reap_stale_worktrees failed: {e}");
@@ -141,6 +142,24 @@ pub fn handle_worktree(
                 println!("{line}");
             }
         }
+        WorktreeCommands::Leftovers { repo, json } => {
+            let mgr = WorktreeManager::new(conn, config);
+            let found = mgr.leftovers(repo.as_deref())?;
+            for e in &found.errors {
+                eprintln!(
+                    "warning: {}: its worktrees aren't listed, because its PRs couldn't be \
+                     looked up: {}",
+                    e.repo, e.error
+                );
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else {
+                for line in leftover_lines(&found) {
+                    println!("{line}");
+                }
+            }
+        }
         WorktreeCommands::SetBaseBranch {
             repo,
             name,
@@ -247,9 +266,93 @@ fn cleanup_messages(outcome: &MergedCleanup) -> Vec<String> {
     lines
 }
 
+/// How many commits of a leftover the text output names.
+const COMMITS_SHOWN: usize = 5;
+
+/// Lines printed by `worktree leftovers`.
+fn leftover_lines(found: &Leftovers) -> Vec<String> {
+    if found.leftovers.is_empty() {
+        // With an error it isn't known that there are none.
+        return match found.errors.is_empty() {
+            true => vec!["No leftover worktrees.".to_string()],
+            false => Vec::new(),
+        };
+    }
+    let unknown = || "unknown".to_string();
+    let mut lines = Vec::new();
+    for l in &found.leftovers {
+        lines.push(format!("{}/{}: {}", l.repo, l.worktree, reason_text(l)));
+        lines.push(format!("  Path: {}", l.path));
+        lines.push(format!("  Branch: {}", l.branch));
+        if let Some(url) = &l.pr_url {
+            lines.push(format!("  PR: {url}"));
+        }
+        let size = l.size_bytes.map_or_else(unknown, size_text);
+        lines.push(format!("  Size: {size}"));
+        let changed = l.last_changed.as_deref().unwrap_or("unknown");
+        lines.push(format!("  Last changed: {changed}"));
+        let files = l.uncommitted_files.map_or_else(unknown, |n| n.to_string());
+        lines.push(format!("  Uncommitted files: {files}"));
+        let commits = l.unpushed_commits.as_deref();
+        let count = commits.map_or_else(unknown, |c| c.len().to_string());
+        lines.push(format!("  Commits on no remote: {count}"));
+        let commits = commits.unwrap_or_default();
+        for commit in commits.iter().take(COMMITS_SHOWN) {
+            let sha = commit.sha.get(..9).unwrap_or(&commit.sha);
+            lines.push(format!("    {sha} {}", commit.subject));
+        }
+        if commits.len() > COMMITS_SHOWN {
+            lines.push(format!("    and {} more", commits.len() - COMMITS_SHOWN));
+        }
+    }
+    lines.push(format!(
+        "{} leftover worktree(s). Remove one with `conductor worktree delete <repo> <name>`.",
+        found.leftovers.len()
+    ));
+    lines
+}
+
+fn reason_text(l: &Leftover) -> String {
+    let pr = l
+        .pr_number
+        .map_or_else(|| "its PR".to_string(), |n| format!("its PR #{n}"));
+    match l.reason {
+        LeftoverReason::MergedWithLocalWork => {
+            let detail = l.detail.as_deref().unwrap_or("local work");
+            format!("{pr} merged, but it has work that isn't in the PR ({detail})")
+        }
+        LeftoverReason::PrClosed => format!("{pr} was closed without a merge"),
+        LeftoverReason::TicketClosed => {
+            let ticket = l.ticket.as_deref().unwrap_or("unknown");
+            format!("its ticket {ticket} is closed and it has no merged PR")
+        }
+        LeftoverReason::Idle => {
+            "it has no ticket and no PR, and nothing changed in it for 14 days".to_string()
+        }
+    }
+}
+
+/// `bytes` in the largest unit it has at least one of.
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
+}
+
 #[cfg(test)]
 mod tests {
-    use conductor_core::worktree::{SetBaseBranchOptions, WorktreeManager};
+    use conductor_core::worktree::{
+        Leftover, LeftoverReason, Leftovers, RepoError, SetBaseBranchOptions, UnpushedCommit,
+        WorktreeManager,
+    };
 
     #[test]
     fn test_set_base_branch_clear_succeeds() {
@@ -312,6 +415,120 @@ mod tests {
             branch: branch.into(),
             reason: "workflow run wf1 (x) is running".into(),
         }
+    }
+
+    fn leftover(reason: LeftoverReason) -> Leftover {
+        Leftover {
+            repo: "app".into(),
+            worktree: "feat-a".into(),
+            branch: "feat/a".into(),
+            path: "/ws/app/feat-a".into(),
+            ticket: Some("42".into()),
+            pr_number: Some(7),
+            pr_url: Some("https://github.com/me/app/pull/7".into()),
+            reason,
+            detail: Some("2 path(s) with uncommitted changes".into()),
+            size_bytes: Some(3 * 1024 * 1024 * 1024 / 2),
+            uncommitted_files: Some(2),
+            unpushed_commits: Some(
+                (0..7)
+                    .map(|n| UnpushedCommit {
+                        sha: format!("{n}123456789abcdef"),
+                        subject: format!("commit {n}"),
+                    })
+                    .collect(),
+            ),
+            last_changed: Some("2026-01-02T00:00:00+00:00".into()),
+        }
+    }
+
+    #[test]
+    fn a_leftover_shows_its_reason_size_files_and_commits() {
+        let found = Leftovers {
+            leftovers: vec![leftover(LeftoverReason::MergedWithLocalWork)],
+            errors: vec![],
+        };
+        let text = super::leftover_lines(&found).join("\n");
+        for part in [
+            "app/feat-a: its PR #7 merged, but it has work that isn't in the PR (2 path(s)",
+            "Path: /ws/app/feat-a",
+            "Size: 1.5 GB",
+            "Uncommitted files: 2",
+            "Commits on no remote: 7",
+            "    012345678 commit 0",
+            "    and 2 more",
+        ] {
+            assert!(text.contains(part), "no {part:?} in:\n{text}");
+        }
+        assert!(!text.contains("commit 5"), "{text}");
+
+        // The JSON has every commit.
+        let json = serde_json::to_value(&found).unwrap();
+        let entry = &json["leftovers"][0];
+        assert_eq!(entry["reason"], "merged_with_local_work");
+        assert_eq!(entry["unpushed_commits"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn each_reason_has_its_text_and_an_unreadable_value_is_unknown() {
+        let mut l = leftover(LeftoverReason::PrClosed);
+        assert_eq!(
+            super::reason_text(&l),
+            "its PR #7 was closed without a merge"
+        );
+        l.reason = LeftoverReason::TicketClosed;
+        assert!(super::reason_text(&l).starts_with("its ticket 42 is closed"));
+        l.reason = LeftoverReason::Idle;
+        assert!(super::reason_text(&l).contains("14 days"));
+
+        l.size_bytes = None;
+        l.uncommitted_files = None;
+        l.unpushed_commits = None;
+        let found = Leftovers {
+            leftovers: vec![l],
+            errors: vec![],
+        };
+        let text = super::leftover_lines(&found).join("\n");
+        assert_eq!(text.matches(": unknown").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn no_leftovers_is_only_said_when_every_repo_was_looked_up() {
+        let mut found = Leftovers::default();
+        assert_eq!(super::leftover_lines(&found), ["No leftover worktrees."]);
+        found.errors.push(RepoError {
+            repo: "app".into(),
+            error: "gh: HTTP 502".into(),
+        });
+        assert!(super::leftover_lines(&found).is_empty());
+    }
+
+    #[test]
+    fn size_text_picks_the_unit() {
+        assert_eq!(super::size_text(0), "0 B");
+        assert_eq!(super::size_text(1536), "1.5 KB");
+        assert_eq!(super::size_text(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    /// Every other worktree command removes what is left of a merged worktree first.
+    #[test]
+    fn leftovers_doesnt_reap_stale_worktrees() {
+        let conn = conductor_core::test_helpers::setup_db();
+        let config = conductor_core::config::Config::default();
+        let folder = tempfile::tempdir().unwrap();
+        conn.execute(
+            "UPDATE worktrees SET status = 'merged', path = ?1",
+            [folder.path().to_str().unwrap()],
+        )
+        .unwrap();
+
+        let command = crate::commands::WorktreeCommands::Leftovers {
+            repo: None,
+            json: true,
+        };
+        super::handle_worktree(command, &conn, &config).unwrap();
+
+        assert!(folder.path().exists());
     }
 
     #[test]
