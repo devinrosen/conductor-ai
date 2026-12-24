@@ -1,5 +1,6 @@
 //! The milestone queue's routes that aren't runkon's ([`crate::queue_routes`]): a milestone's report
-//! (#4250), and the two retries of a failed item (#3848) that runkon has no option for.
+//! (#4250), and the changes that runkon has no option for: two retries of a failed item (#3848) and
+//! the recheck of a ticket that hasn't started (#4303).
 
 use std::sync::Arc;
 
@@ -9,14 +10,14 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use conductor_core::error::Result as CoreResult;
-use conductor_core::queue::{self, runner, QueueReport, RetryAction, RetryRequest};
+use conductor_core::queue::{self, runner, QueueReport, RecheckStatus, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::pools::WebAccess;
 use crate::state::AppState;
 
-/// The two retries, which need `token` when there is one, by the rule of the queue's other changes.
+/// The two retries and the recheck, which need `token` when there is one, by the rule of the queue's other changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
     let access = Arc::new(WebAccess::to_queue(token));
     retries().route_layer(middleware::from_fn_with_state(access, check))
@@ -32,6 +33,7 @@ fn retries() -> Router<AppState> {
             "/api/queue/{item_id}/fix-from-note",
             post(fix_queue_item_from_note),
         )
+        .route("/api/queue/{item_id}/recheck", post(recheck_queue_item))
 }
 
 /// Middleware: refuse a request that may not change the queue.
@@ -169,13 +171,8 @@ async fn retry(
     item_id: String,
     request: RetryRequest,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    // Its own connection, as in `get_queue_report`.
-    let db_path = state.db_path.clone();
-    let response = tokio::task::spawn_blocking(move || -> CoreResult<QueueRetryResponse> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        // Read first: once the retry is recorded, nothing may report it as failed.
-        let runner_running = runner::runner_status(&conn)?.running;
-        let outcome = queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
+    let response = with_queue_conn(&state, move |conn, runner_running| {
+        let outcome = queue::retry_item_by_id(conn, &item_id, &request, &queue::GhIssueCloser)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),
@@ -186,7 +183,76 @@ async fn retry(
             runner_running,
         })
     })
+    .await?;
+    // No event: the queue watcher sends `queue_changed`.
+    Ok(Json(response))
+}
+
+/// Run a queue change on its own connection, as in `get_queue_report`, with whether the runner is
+/// running. The runner is read first: once the change is recorded, nothing may report it as failed.
+async fn with_queue_conn<T: Send + 'static>(
+    state: &AppState,
+    f: impl FnOnce(&rusqlite::Connection, bool) -> CoreResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let db_path = state.db_path.clone();
+    let out = tokio::task::spawn_blocking(move || -> CoreResult<T> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let runner_running = runner::runner_status(&conn)?.running;
+        f(&conn, runner_running)
+    })
     .await??;
+    Ok(out)
+}
+
+/// What `recheck` did.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct QueueRecheckResponse {
+    /// `due` (the ticket is checked again), or that nothing changed: `already_due` or `checking`.
+    pub status: RecheckStatus,
+    pub item_id: String,
+    /// Whether the queue runner is running. Without it the check is due, but doesn't start.
+    pub runner_running: bool,
+    /// What happens now, in words for a person.
+    pub message: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/queue/{item_id}/recheck",
+    params(
+        ("item_id" = String, Path, description = "Queue item ID (`id` in `/api/queue`)"),
+    ),
+    responses(
+        (status = 200, description = "The ticket's check is due, or it already was or is running, which `status` says. `message` says what happens now, also when no runner is running", body = QueueRecheckResponse),
+        (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_started` (it has started, or failed after it did), `queue_item_finished`, `queue_item_not_checked` (it was added without the check), `queue_check_off` (its repo has `queue_check = false`), `queue_check_skipped` (its ticket had a worktree or a PR already) or `queue_item_changed` (it changed meanwhile: fetch the queue again)", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Check a ticket that hasn't started again.
+///
+/// For an item whose ready check passed, held it as not ready, failed to run or was overridden. The
+/// stored verdict is forgotten and the check is due at once. The ticket doesn't start before the
+/// check ends, and keeps its place in the queue and its blockers. Takes no body. Same as `conductor
+/// queue recheck`.
+pub async fn recheck_queue_item(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<QueueRecheckResponse>, ApiError> {
+    let config = state.config.read().await.clone();
+    let response = with_queue_conn(&state, move |conn, runner_running| {
+        let outcome = queue::recheck_item_by_id(conn, &config, &item_id)?;
+        Ok(QueueRecheckResponse {
+            status: outcome.status,
+            message: outcome.message(runner_running),
+            item_id: outcome.item.id,
+            runner_running,
+        })
+    })
+    .await?;
     // No event: the queue watcher sends `queue_changed`.
     Ok(Json(response))
 }

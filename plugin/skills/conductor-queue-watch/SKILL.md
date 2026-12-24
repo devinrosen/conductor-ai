@@ -97,7 +97,7 @@ The run found the ticket already fixed (the text says `already fixed:`; `retry.o
 `check.questions` lists what the check found unclear.
 
 1. Check each question's claim against the item's **base branch** (`git show origin/<base>:<path>`, `git grep … origin/<base>`), not the main checkout, which may be on another branch.
-2. If the owner's instructions let you answer: post the answer on the ticket (`gh issue comment <n> --repo <owner>/<repo> --body …`), or edit the ticket, after passing the text through `conductor github check-text --repo <owner>/<repo>` (on stdin). Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`. Then run `conductor_queue_retry` (it takes only `check_again` here) to check it again at once. Without the retry, the runner sees the change and checks again by itself after the edits settle.
+2. If the owner's instructions let you answer: post the answer on the ticket (`gh issue comment <n> --repo <owner>/<repo> --body …`), or edit the ticket, after passing the text through `conductor github check-text --repo <owner>/<repo>` (on stdin). Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`. Then run `conductor_queue_recheck` to check it again at once. Without it, the runner sees the change and checks again by itself after the edits settle. A ticket that passed isn't checked again after an edit: run `conductor_queue_recheck` on it too, while it hasn't started.
 3. If the ticket is fine as it is and the check is wrong, `conductor_queue_approve` starts it anyway, without checking again. Do that only when the owner's rules allow it.
 4. When the answer is a scope or design call, ask the owner (see [What stays with the owner](#what-stays-with-the-owner)). Remove the ticket (`conductor_queue_remove`) only if the owner says so.
 
@@ -152,12 +152,13 @@ The same steps work from the CLI:
 | `conductor_queue_wait` (`exit_on`, `repo`, `ignore`) | `conductor queue wait --exit-on <events> [--repo <slug>] [--ignore <ticket>] --json` |
 | `conductor_queue_status` | `conductor queue status --json` |
 | `conductor_queue_run` | `conductor queue run` |
-| `conductor_queue_retry` | `conductor queue retry <ticket>` (`merge_again`, `start_over`, `check_again`) |
+| `conductor_queue_retry` | `conductor queue retry <ticket>` (`merge_again`, `start_over`) |
 | `conductor_queue_retry` with `from_step` | `conductor queue retry <ticket> --from-step <step>` |
 | `conductor_queue_retry` with `action: "close_as_fixed"` | `conductor queue retry <ticket> --close-as-fixed` |
 | `conductor_queue_retry` with `action: "start_over"` | `conductor queue retry <ticket> --start-over` |
 | `conductor_queue_retry` with `after` | `conductor queue retry <ticket> --after <other>` |
 | `conductor_queue_fixing` | `conductor queue fixing <ticket> --note <text> [--for <hours>]` |
+| `conductor_queue_recheck` | `conductor queue recheck <ticket>` |
 | `conductor_queue_approve` | `conductor queue approve <ticket>` |
 | `conductor_queue_remove` | `conductor queue remove <ticket>...` |
 | `conductor_approve_gate` | `conductor workflow gate-approve <run_id> --step-id <step_id>` |

@@ -17,7 +17,7 @@ use axum::extract::ConnectInfo;
 use axum::http::Request;
 use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
-use conductor_core::queue::{self, QueueState};
+use conductor_core::queue::{self, CheckState, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_core::test_helpers::{
@@ -780,6 +780,56 @@ async fn conductors_own_retries() {
     goldens.finish();
     let done: Vec<&Value> = done.iter().collect();
     assert_every_field_seen("the two retries", &done, &["unparked"]);
+}
+
+/// `POST /api/queue/{item_id}/recheck` (#4303): the answers, and what is refused.
+#[tokio::test]
+async fn recheck_queue_item() {
+    let mut goldens = goldens();
+    let mut done = Vec::new();
+    for (golden, label, peer, expected) in [
+        ("recheck", Some(fx::NOT_READY), LOCALHOST, 200),
+        ("recheck-already-due", Some(fx::CHECK_DUE), LOCALHOST, 200),
+        ("recheck-started", Some(fx::RUNNING), LOCALHOST, 409),
+        ("recheck-finished", Some(fx::MERGED), LOCALHOST, 409),
+        ("recheck-not-found", None, LOCALHOST, 404),
+        (
+            "recheck-not-localhost",
+            Some(fx::NOT_READY),
+            OTHER_MACHINE,
+            403,
+        ),
+    ] {
+        let server = Server::new();
+        goldens.know(&server.fixture.names);
+        let before = stored(&server.conn);
+        let id = match label {
+            Some(label) => server.fixture.item(label).to_string(),
+            None => conductor_core::new_id(),
+        };
+        // Without a body, as documented.
+        let path = format!("/api/queue/{id}/recheck");
+        let (status, body) = server.json("POST", &path, peer, "").await;
+        assert_eq!(status, expected, "{golden}: {body}");
+        goldens.check(
+            golden,
+            &format!("POST /api/queue/{{item_id}}/recheck ({golden})"),
+            &json!({"status": status, "body": body}),
+        );
+        if golden == "recheck" {
+            let item = queue::get_item(&server.conn, &id).unwrap();
+            assert_eq!(item.state, QueueState::Pending);
+            assert_eq!(item.check_state(), Some(CheckState::Due));
+        } else {
+            assert_eq!(stored(&server.conn), before, "{golden}");
+        }
+        if status == 200 {
+            done.push(body);
+        }
+    }
+    goldens.finish();
+    let done: Vec<&Value> = done.iter().collect();
+    assert_every_field_seen("the recheck", &done, &[]);
 }
 
 /// The next event of an `/api/events` body, as its `event` and `data` lines give it.

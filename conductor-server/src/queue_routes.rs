@@ -8,7 +8,7 @@
 //!
 //! Two retries have a route of conductor's ([`crate::routes::queue`]), because runkon has no option
 //! for them: closing an item as already fixed, which closes its issue too, and fixing the PR from a
-//! gate's note.
+//! gate's note. So has the recheck of a ticket that hasn't started (#4303).
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Query, Request, State};
@@ -34,7 +34,7 @@ pub(crate) const LIST: &str = "/api/queue";
 /// One item, open or finished. runkon's own routes of this length (`/api/queue/move`, `/remove` and
 /// `/pause`) are reached through it too. `/api/queue/report` is another route, which wins over it.
 pub(crate) const ITEM: &str = "/api/queue/{item_id}";
-/// A change of one item, or of the runner (`/api/queue/runner/stop`). Conductor's two routes of
+/// A change of one item, or of the runner (`/api/queue/runner/stop`). Conductor's three routes of
 /// this length win over it.
 const CHANGE: &str = "/api/queue/{item_id}/{change}";
 

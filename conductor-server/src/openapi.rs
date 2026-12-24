@@ -52,9 +52,9 @@ framework, before a route's own code runs: a malformed path, query string or JSO
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
 those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
-decide by its `code`, show its `message`, and find what it is about in `ids`. Three queue routes \
-are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed` and \
-`fix-from-note` of an item.";
+decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes \
+are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, \
+`fix-from-note` and `recheck` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -90,6 +90,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::routes::queue::get_queue_report,
         crate::routes::queue::close_queue_item_as_fixed,
         crate::routes::queue::fix_queue_item_from_note,
+        crate::routes::queue::recheck_queue_item,
         // Which workflows use which pool; the pools themselves are runkon's, added below
         crate::pool_assignments::list_assignments,
         crate::pool_assignments::assign,
@@ -599,10 +600,11 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 3] = [
+    const OWN_QUEUE_PATHS: [&str; 4] = [
         "/api/queue/report",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
+        "/api/queue/{item_id}/recheck",
     ];
 
     /// The queue's routes that are runkon's.
@@ -865,7 +867,7 @@ mod tests {
             );
             changes += usize::from(op.method != "get");
         }
-        assert_eq!(changes, 15);
+        assert_eq!(changes, 16);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).
@@ -980,7 +982,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 18] = [
+        let expected: [(&str, &[&str]); 19] = [
             (
                 "QueueView",
                 &[
@@ -1124,6 +1126,10 @@ mod tests {
                     "runner_running",
                     "message",
                 ],
+            ),
+            (
+                "QueueRecheckResponse",
+                &["status", "item_id", "runner_running", "message"],
             ),
         ];
         for (schema, fields) in expected {
