@@ -43,8 +43,8 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue pool assign <workflow> <pool>` and `conductor queue pool unassign <workflow>`
   choose the pool that a workflow's runs use (see
   [Which workflows use which pool](#which-workflows-use-which-pool)).
-- `conductor queue pool run <pool> [--max-wait <duration>] -- <command…>` runs a command with a place
-  in a pool, from a step, an agent's tool call, a merge or a terminal (see
+- `conductor queue pool run <pool> [--max-wait <duration>] [--label <text>] -- <command…>` runs a
+  command with a place in a pool, from a step, an agent's tool call, a merge or a terminal (see
   [A pool place around a command](#a-pool-place-around-a-command)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
@@ -1049,7 +1049,22 @@ It waits in line, runs the command, gives the place back and exits with the comm
 - **Who sees it.** `queue pool list` and `/api/pools` list the command as a holder or waiter:
   `ui-test.sh (alpha#41, ticket-to-pr at implement)`, or `ui-test.sh (pid 4242)` outside
   a run. `queue status` prints a line for each, and its JSON has them in `runner.pool_processes`
-  (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its arguments, so a secret in them doesn't show.
+  (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its
+  arguments, so a secret in them doesn't show.
+- **What it is for** (#4385). `--label "Test the parser"` goes in front, and the program's name moves
+  into the brackets. Without it, a command started outside a run in a worktree that conductor has
+  registered shows `<repo>/<worktree>` there. When the worktree can't be looked up, the command runs
+  with the plain label.
+
+  | Started | Without `--label` | With `--label "Test the parser"` |
+  |---|---|---|
+  | Outside a run, in a registered worktree | `my-repo/fix-12-parser (bash, pid 8945)` | `Test the parser (bash, pid 8945)` |
+  | Outside a run, anywhere else | `bash (pid 8945)` | `Test the parser (bash, pid 8945)` |
+  | Inside a run | `ui-test.sh (alpha#41, ticket-to-pr at implement)` | `Test the parser (ui-test.sh, alpha#41, ticket-to-pr at implement)` |
+
+  Everyone who can see the pool list sees the label, so **don't put a secret in it**. Control
+  characters become spaces, spaces around it are dropped, and it is cut to 80 characters with `…`. An
+  empty label, or one of only spaces, is refused before the command waits or runs.
 
 Know these limits:
 
