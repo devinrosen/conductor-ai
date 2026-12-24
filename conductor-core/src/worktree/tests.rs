@@ -4775,7 +4775,7 @@ fn the_reaper_waits_for_a_removal_that_goes_on() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!reaper.is_finished(), "it went on without the lock");
         assert!(Path::new(&folder).exists());
-        git_helpers::remove_git_artifacts(local.to_str().unwrap(), &folder, "feat/done");
+        git_helpers::remove_git_artifacts(local.to_str().unwrap(), &folder, "feat/done", None);
         drop(lock);
         reaper.join().unwrap()
     });
