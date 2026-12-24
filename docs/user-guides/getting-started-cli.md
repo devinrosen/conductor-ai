@@ -474,7 +474,7 @@ When a top-level run fails because Claude hit a usage limit, conductor records `
 
 With `[usage] auto_resume = true`, conductor also starts a detached waiter, `conductor workflow resume <id> --after <ts>` (`--after` takes RFC 3339 or epoch seconds). The waiter records its PID on the run, sleeps until the reset time plus up to `auto_resume_jitter_secs`, runs the admission check and resumes the run from its failed step. If the check refuses, it waits for the next reset. It exits without resuming if the run was resumed, cancelled or deleted in the meantime. A run that keeps hitting the limit is resumed at most `auto_resume_max` times. The waiter's output goes to `<conductor dir>/logs/usage-waiter-<run id>.log`.
 
-`workflow cancel <id>` (and `conductor_cancel_run`) on such a run stops the waiter and marks the run cancelled. `conductor dev processes` lists waiters with the run each one is waiting to resume.
+`workflow cancel <id>` (and `conductor_cancel_run`) on such a run stops the waiter and marks the run cancelled. The ticket run of a queue item stays failed instead, so that `queue retry --from-step` can [resume it early](../queue.md#resuming-a-queue-items-run). `conductor dev processes` lists waiters with the run each one is waiting to resume.
 
 `--force` (or `force: true`) starts the run anyway; the decision, including the override, is recorded on the run and shown by `conductor workflow run-show`.
 

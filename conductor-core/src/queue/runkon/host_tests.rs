@@ -52,8 +52,9 @@ use crate::queue::{
 };
 use crate::repo::Repo;
 use crate::test_helpers::{
-    insert_blocks_edge, insert_test_repo, insert_test_wf_step, insert_test_worktree, make_ticket,
-    open_test_db_file, seed_workflow_run_on_worktree, write_merge_def,
+    insert_blocks_edge, insert_test_agent_run_with, insert_test_repo, insert_test_wf_step,
+    insert_test_worktree, make_ticket, open_test_db_file, seed_workflow_run_on_worktree,
+    write_merge_def, TestAgentRun,
 };
 use crate::tickets::TicketSyncer;
 use crate::usage::admission::{
@@ -1266,6 +1267,59 @@ impl Fixture {
     fn fail_step(&self, run_id: &str, step: &str, text: &str, ago_secs: i64) {
         self.end_run(run_id, "failed", "Step failed", ago_secs);
         self.ended_step(run_id, step, "failed", text);
+    }
+
+    /// Give `run_id` a failed agent run whose text says that a usage limit was hit, with a reset an
+    /// hour away.
+    fn agent_hits_a_usage_limit(&self, run_id: &str) {
+        let (parent, started): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT parent_run_id, started_at FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let reset = (Utc::now() + Duration::hours(1)).timestamp();
+        let at = DateTime::parse_from_rfc3339(&started).unwrap() + Duration::seconds(1);
+        insert_test_agent_run_with(
+            &self.conn,
+            &TestAgentRun {
+                id: "limit-agent",
+                worktree_id: None,
+                session_id: None,
+                status: "failed",
+                runtime: "claude",
+                parent_run_id: Some(&parent),
+                started_at: &at.to_rfc3339(),
+            },
+        );
+        self.conn
+            .execute(
+                "UPDATE agent_runs SET result_text = ?1 WHERE id = 'limit-agent'",
+                [format!("Claude AI usage limit reached|{reset}")],
+            )
+            .unwrap();
+    }
+
+    /// Record on the failed run `run_id` what the engine does after a usage limit: the pause since
+    /// the run's end and the time it can resume. No waiter is started.
+    fn waits_for_usage_reset(&self, run_id: &str) {
+        let ended: String = self
+            .conn
+            .query_row(
+                "SELECT ended_at FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        crate::workflow::run_figures::open_usage_wait(&self.conn, run_id, &ended).unwrap();
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET resume_after = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [run_id],
+            )
+            .unwrap();
     }
 
     /// [`Self::fail_step`], with a script log for the step whose stderr section is `stderr`, as

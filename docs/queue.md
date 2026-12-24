@@ -902,6 +902,7 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    | failed | failed with `failed at <step>: <its error>`, with a notification |
    | cancelled, or deleted | failed with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
+   | failed on a usage limit, and a person cancelled its wait (#4361) | failed with `failed at <step>: <its error>`, with a notification; `queue retry --from-step` [resumes it](#resuming-a-queue-items-run) |
 
    So an item is `gated` only while its run, or a run it called, has a gate a person hasn't
    answered. The poll after an approval, or a rejection that starts another round, makes it
@@ -1226,7 +1227,24 @@ it, or a child run of it, is the same as `conductor queue retry <ticket>` with a
   the step given or else the one that failed. Without a runner it waits until one starts.
 - **Otherwise it is refused,** and so is a model, `--restart` or `--force`. The refusal names the
   item. `conductor queue status` shows what it waits for, and `conductor queue retry` what it offers.
-- **A run that waits for a usage reset** can't be resumed early by hand while its item isn't failed.
+- **A run that waits for a usage reset** leaves its item `running`, so it is refused too. The refusal
+  gives the reset time, whether the run resumes by itself, and the commands below with the run and
+  the ticket filled in.
+
+**To resume such a run early,** for example after switching accounts (#4361):
+
+1. `conductor workflow cancel <run>` ends the wait. The item's ticket run stays `failed`, at the step
+   that hit the limit. (Any other run that waits for a reset ends `cancelled`.)
+2. At the queue runner's next poll the item becomes failed, and offers a resume from that step.
+3. `conductor queue retry <ticket> --from-step <step>` resumes the run there and keeps the finished
+   steps. Without `--from-step` the ticket starts over.
+
+- **A merge runs again instead.** A failed `prepare-merge`, `merge-prepared` or `verify-and-merge` run
+  is never resumed. The cancel ends it `cancelled`, the item fails in the merge, and
+  `conductor queue retry <ticket>`, without a step, starts a new merge run.
+- **The resume still passes the usage check.** While the last reading shows a full window, the runner
+  holds it. `conductor queue run` clears a hold, so that it is checked again
+  ([Admission holds](#admission-holds)).
 
 ## After a restart
 
@@ -2160,6 +2178,11 @@ run failed and recording the reset time (a failure with a usage-limit message an
 that ended less than 30 seconds ago still counts as pending), and the moment the waiter hands
 the run to the resume (the waiter's pid stays on the run until the resume marks it `running`
 again).
+
+Without a waiter nothing resumes the run by itself, and its item stays `running` (or `merging`): with
+`[usage] auto_resume` off (the default), after `auto_resume_max` resumes, or once the waiter gave up.
+[Resuming a queue item's run](#resuming-a-queue-items-run) says how to go on then, or before the
+reset.
 
 ## Upgrading from 0.34
 

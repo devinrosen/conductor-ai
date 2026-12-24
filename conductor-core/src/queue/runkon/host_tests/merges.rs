@@ -4,7 +4,7 @@
 use runkon_pool::PoolKey;
 
 use super::*;
-use crate::queue::{snapshot, WaitingForMerge};
+use crate::queue::{retry_plan, snapshot, RetryAction, WaitingForMerge};
 use crate::test_helpers::write_merge_def_that_asks;
 use crate::waits::{ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
@@ -388,6 +388,35 @@ fn a_merge_run_with_a_usage_limit_resume_pending_stays_merging() {
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
     assert_eq!(f.notices(PARKED), 0);
+}
+
+/// A failed merge is never resumed, so its run ends cancelled and the retry runs the merge again
+/// (#4361).
+#[test]
+fn a_merge_that_waits_for_a_usage_reset_runs_again_after_a_cancel_and_a_retry() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_step(&run, "resolve-conflicts", "You've hit your 5-hour limit", 0);
+    f.waits_for_usage_reset(&run);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+
+    crate::workflow::cancel_run(&f.conn, &run, "Cancelled by user").unwrap();
+    assert_eq!(f.run_status(&run).as_deref(), Some("cancelled"));
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    let one = f.item(1);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    let plan = retry_plan(&f.conn, &one).unwrap().unwrap();
+    let actions: Vec<_> = plan.options.iter().map(|o| o.action).collect();
+    assert_eq!(actions, [RetryAction::MergeAgain]);
+    assert_eq!(plan.command("alpha#1"), "conductor queue retry alpha#1");
+
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_ne!(f.merge_run_of(1), run);
+    assert!(f.fake().resumes.is_empty());
 }
 
 #[test]
