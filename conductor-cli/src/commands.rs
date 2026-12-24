@@ -2665,13 +2665,15 @@ pub enum PipelineCommands {
         format: RemovedTestsFormat,
     },
     /// Say whether a person accepted a review's blocking findings at iterate-pr's review stop
-    /// (#3853) or pushback gate (#3865), as one line of JSON.
+    /// (#3853) or pushback gate (#3865), or at prepare-merge's merge gate (#4301), as one line
+    /// of JSON.
     ///
     /// The answer comes from the gate's own row in conductor's database, never from a review, a
-    /// comment or an agent's output. "Review stop" below and in `reason` means either gate.
+    /// comment or an agent's output. "Review stop" below and in `reason` means any of these gates.
     /// `--gate-run` reads the newest review stop of one iterate-pr
     /// run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the
-    /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh.
+    /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh; only
+    /// it reads the merge gate, and only one that asked about removed or flipped tests.
     /// The rules are conductor-core's `workflow::review_acceptance`. Opens the database
     /// read-only and never migrates it.
     ///

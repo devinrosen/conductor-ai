@@ -9,7 +9,9 @@
 # gate, #3846), AFTER_GATE ("true" only on recheck-after-conflicts: no gate follows any more),
 # SIGNED_OFF_SHA (record-gate-answer's signed_off_sha: the head a person signed off at that gate,
 # empty when they weren't asked), WORKFLOW_RUN_ID (this run, whose repo is searched for an
-# acceptance, below; without it there is none), DRY_RUN, TICKET_SOURCE_ID (fallback
+# acceptance, below; without it there is none), SHOWN_RUN_ID (the run ID that only the lookup of
+# earlier acceptances to show uses, for the one recheck that leaves WORKFLOW_RUN_ID out),
+# DRY_RUN, TICKET_SOURCE_ID (fallback
 # for the linked issue), RECIPE_PATH (default .conductor/verify-recipe.md),
 # AUTO_REREVIEW (must be true or false; "true" turns on the base-merge and new-commit paths below),
 # WAIT_FOR_CHECKS (must be true or false; "true" emits checks_pending instead of refusing
@@ -76,6 +78,14 @@
 # Still-running required checks are left to the wait after the re-review. Any other blocking
 # finding, or a review the head has moved past, refuses as before.
 #
+# Sign-off findings nobody answered (#4301): with ASK_SIGN_OFF=true, and not AFTER_GATE, a complete
+# review on the head itself whose blocking findings are all sign-off findings, each with a file,
+# doesn't refuse. sign_off_findings then lists them, and merge-gate.sh asks a person. That holds on
+# every recheck too, whatever AUTO_REREVIEW and POST_CONFLICT are. A person's reply (above) comes
+# first. Each finding has `earlier`: when a person accepted a finding about the same test at an
+# earlier commit of the PR, that commit, who, when and whether the test file changed since. It is
+# only shown: nothing is accepted from it, and a lookup that fails leaves it null.
+#
 # A conflict with the base (#3869): with AUTO_REREVIEW=true, outside a dry run and without
 # DEFER_BASE, neither GitHub's report of a conflict (step 6) nor a conflict in the local merge
 # (step 7) refuses. Step 6 leaves the decision to step 7's merge, which is the authority: a merge
@@ -102,7 +112,8 @@
 # outright; any other call that leaves the run ID out still gets the missing-run-ID reason.
 # base_conflicts takes priority over a stale review, needs_rereview and checks_pending (the
 # review since rereview_since and the wait after the push cover them); every earlier refusal still comes first. Accepted findings
-# refuse a conflict and point to iterate-pr: the re-review would raise them again.
+# refuse a conflict and point to iterate-pr: the re-review would raise them again. With
+# ASK_SIGN_OFF=true they don't when all of them are sign-off findings: the recheck then asks (#4301).
 #
 # A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
 # neither do new commits that touch review-pipeline files, because merge-gate.sh asks a person
@@ -128,8 +139,12 @@
 # merges of the base whose tree is what git makes of the two parents, so a conflict resolved by
 # hand is not covered. A re-review would raise the accepted findings again, so a base merge,
 # made here or earlier, gets none: the new head only waits for its checks (checks_pending). Any
-# other commit refuses and points to iterate-pr; it never reaches needs_rereview. A conductor
-# that can't answer counts as no acceptance.
+# other change since then isn't covered (#4301): with AUTO_REREVIEW=true it emits needs_rereview
+# since the accepted commit, as after any review with blocking findings, and otherwise it refuses
+# and points to iterate-pr. When the commits are only merges of the base changed by hand,
+# rereview_scope is [review] rereview_after_conflict, so the base's own files aren't reviewed. The
+# acceptance can also come from the human_review gate of an earlier prepare-merge (#4301). A
+# conductor that can't answer counts as no acceptance.
 #
 # With WAIT_FOR_CHECKS=true an approved head whose only blocker is still-running required
 # checks emits checks_pending: the workflow waits with wait-for-pr-checks.sh and runs this
@@ -152,8 +167,12 @@
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
 # check for them), rereview_since (empty unless needs_rereview or base_conflicts, and empty for a
 # sign-off finding a person answered), rereview_scope (review-pr's scope input: "full" for a
-# sign-off finding a person answered, with base_conflicts "resolution" or "full" as above,
-# otherwise "incremental"), linked_issues (space-separated same-repo issue numbers from
+# sign-off finding a person answered, with base_conflicts or base merges changed by hand after an
+# acceptance "resolution" or "full" as above, otherwise "incremental"), sign_off_findings (the
+# findings the gate must ask about, as a JSON array in a string of {reviewer, file, line, severity,
+# message, earlier}, earlier being null or {commit, accepted_by, accepted_at, file_changed} with
+# file_changed "true", "false" or "unknown"; "[]" unless pr_ready or checks_pending),
+# sign_off_review_id (the ID of their review, else empty), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
 # merged_from (#3980): the head before the branch's first merge of the base, read from its
@@ -323,6 +342,22 @@ blocking_state() {
       else "fileless" end' 2>/dev/null || echo unreadable
 }
 
+# sign_off_only REVIEW: prints REVIEW's blocking findings as a JSON array when there is at least one
+# and every one is a sign-off finding with a file (a removed or flipped test, #3986). Otherwise
+# prints nothing and returns 1.
+sign_off_only() {
+  local out
+  out=$(printf '%s' "$1" | jq -c "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
+    ([ try review_data catch empty ] | .[0]) as $p
+    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array"
+         and ($p.blocking_findings | length) > 0
+         and all($p.blocking_findings[];
+                 type == "object" and .sign_off == true and ((.file // "") | trim) != "")
+      then $p.blocking_findings else empty end' 2>/dev/null) || return 1
+  [ -n "${out}" ] || return 1
+  printf '%s\n' "${out}"
+}
+
 # sign_off_replied REVIEW: true when every blocking finding of REVIEW is a sign-off finding with a
 # file (a removed or flipped test, #3986) and a person replied on the PR after REVIEW naming each
 # file (#4141, header); sets SIGN_OFF_REPLY_BY to the logins whose replies named them. The replies
@@ -337,15 +372,8 @@ replies_unread() {
 sign_off_replied() {
   local files since out replies who err_file err context rc=0
   SIGN_OFF_REPLY_BY=""
-  files=$(printf '%s' "$1" | jq -c "$(review_data_jq)"'
-    def trimmed: tostring | gsub("^\\s+|\\s+$"; "");
-    ([ try review_data catch empty ] | .[0]) as $p
-    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array"
-         and ($p.blocking_findings | length) > 0
-         and all($p.blocking_findings[];
-                 type == "object" and .sign_off == true and ((.file // "") | trimmed) != "")
-      then [ $p.blocking_findings[] | .file | trimmed ] | unique
-      else empty end' 2>/dev/null) || return 1
+  files=$(sign_off_only "$1") || return 1
+  files=$(jq -c "${FINDINGS_JQ_DEFS}"'[ .[] | .file | trim ] | unique' <<<"${files}" 2>/dev/null) || return 1
   [ -n "${files}" ] || return 1
   since=$(printf '%s' "$1" | jq -r '.submitted_at // ""' 2>/dev/null) || return 1
   [ -n "${since}" ] || return 1
@@ -404,6 +432,72 @@ blocking_list() {
       else "" end' 2>/dev/null || true
 }
 
+# find_earlier: adds `earlier` to each of SIGN_OFF_FINDINGS (header): null, or the newest acceptance
+# of a finding about the same test at an earlier commit of the PR. It is only shown at the gate and
+# accepts nothing, so whatever fails here is a note on stderr and leaves `earlier` null.
+earlier_note() {
+  echo "Note: could not look up earlier acceptances of the sign-off findings ($(printf '%s' "$*" | tr '\r\n' '  ' | cut -c1-300)); the gate won't name one." >&2
+}
+find_earlier() {
+  local run commits c names='[]' acceptances='[]' matched out i n commit file rc changed
+  SIGN_OFF_FINDINGS=$(jq -c 'map(. + {earlier: null})' <<<"${SIGN_OFF_FINDINGS}") \
+    || fail "could not read the sign-off findings"
+  run="${SHOWN_RUN_ID:-}"
+  [[ "${run}" =~ ^[0-9A-Za-z_-]+$ ]] || run="${WORKFLOW_RUN_ID:-}"
+  [[ "${run}" =~ ^[0-9A-Za-z_-]+$ ]] || { earlier_note "no workflow run ID"; return 0; }
+  # The commits that conductor reviewed before the head, newest review first.
+  commits=$(printf '%s' "${REVIEWS}" | jq -r --arg bots "${TRUSTED_REVIEW_BOTS:-}" --arg head "${PR_HEAD}" "$(trusted_author_jq)"'
+    [ .[] | select((.body // "") | contains("<!-- conductor-review -->")) | select(trusted_author($bots)) ]
+    | sort_by(.submitted_at // "") | reverse
+    | reduce (.[] | .commit_id // "" | select(test("^[0-9a-f]{40}$") and . != $head)) as $c
+        ([]; if index($c) then . else . + [$c] end)
+    | .[:10][]' 2>/dev/null) || { earlier_note "the PR's reviews can't be read"; return 0; }
+  [ -n "${commits}" ] || return 0
+  for c in ${commits}; do
+    if ! pipeline_conductor pipeline review-acceptance --for-run "${run}" --pr "${PR_NUMBER}" --head "${c}"; then
+      earlier_note "$(printf '%s\n' "${PC_ERR}" | tail -n 1)"
+      return 0
+    fi
+    out=$(jq -c --argjson all "${acceptances}" --arg c "${c}" '
+      if .accepted == true and .recorded == true and (.findings | type) == "array"
+      then $all + [{commit: $c, accepted_by, accepted_at, findings}] else $all end' <<<"${PC_OUT}" 2>/dev/null) \
+      || { earlier_note "the answer for ${c:0:7} is unreadable"; continue; }
+    acceptances="${out}"
+  done
+  [ "${acceptances}" != "[]" ] || return 0
+  # The removed and flipped tests' names tell two tests in one file apart.
+  if git fetch --quiet origin "${BASE_BRANCH}" 2>/dev/null \
+    && pipeline_conductor pipeline removed-tests --base "origin/${BASE_BRANCH}" --patterns-from "origin/${BASE_BRANCH}" --format json \
+    && out=$(jq -ce '[ (.removed[] | {file, name}), (.flipped[] | {file, name: .old_name}) ]' <<<"${PC_OUT}" 2>/dev/null); then
+    names="${out}"
+  else
+    echo "Note: could not list the PR's removed tests; an earlier acceptance is named only for an identical finding." >&2
+  fi
+  matched=$(jq -c --argjson names "${names}" --argjson all "${acceptances}" "${FINDINGS_JQ_DEFS}"'
+    def esc: gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)");
+    def says($n): test("(^|[^A-Za-z0-9_])" + ($n | esc) + "($|[^A-Za-z0-9_])");
+    map(. as $f
+      | ([ $names[] | select(.file == $f.file) | .name | select(. != "") | . as $n
+           | select($f.message | says($n)) ] | unique) as $tests
+      | .earlier = ([ $all[] | select(any(.findings[] | finding_key;
+            .reviewer == $f.reviewer and .file == $f.file
+            and (.message == $f.message
+                 or (.message as $m | ($tests | length) > 0 and all($tests[]; . as $n | $m | says($n))))))
+          | {commit, accepted_by, accepted_at, file_changed: "unknown"} ] | first // null))' \
+    <<<"${SIGN_OFF_FINDINGS}" 2>/dev/null) || { earlier_note "the findings can't be compared"; return 0; }
+  n=$(jq 'length' <<<"${matched}")
+  for ((i = 0; i < n; i++)); do
+    commit=$(jq -r --argjson i "${i}" '.[$i].earlier.commit // ""' <<<"${matched}")
+    [ -n "${commit}" ] || continue
+    file=$(jq -r --argjson i "${i}" '.[$i].file' <<<"${matched}")
+    rc=0
+    git diff --quiet "${commit}" HEAD -- ":(top,literal)${file}" 2>/dev/null || rc=$?
+    case "${rc}" in 0) changed=false ;; 1) changed=true ;; *) changed=unknown ;; esac
+    matched=$(jq -c --argjson i "${i}" --arg v "${changed}" '.[$i].earlier.file_changed = $v' <<<"${matched}")
+  done
+  SIGN_OFF_FINDINGS="${matched}"
+}
+
 # find_merged_from: sets MERGED_FROM to the first parent of the oldest merge of the base on the
 # branch's own line (see the header), and leaves it as it is when there is none.
 MERGED_FROM=""
@@ -427,6 +521,15 @@ find_merged_from() {
   done <<<"${out}"
 }
 
+# sign_off_out MARKER, sign_off_id_out MARKER: sign_off_findings and sign_off_review_id for a result
+# with MARKER. Only pr_ready and checks_pending are about the head the review is on.
+sign_off_out() {
+  case "$1" in pr_ready | checks_pending) printf '%s' "${SIGN_OFF_FINDINGS}" ;; *) printf '[]' ;; esac
+}
+sign_off_id_out() {
+  case "$1" in pr_ready | checks_pending) printf '%s' "${SIGN_OFF_REVIEW_ID}" ;; esac
+}
+
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES] [REREVIEW_SCOPE]: the base_merged / base_conflicts /
 # needs_rereview / checks_pending result (see the header).
 emit() {
@@ -434,10 +537,10 @@ emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
     --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" \
-    --arg scope "${6:-incremental}" '
+    --arg scope "${6:-incremental}" --arg so "$(sign_off_out "$1")" --arg so_id "$(sign_off_id_out "$1")" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
      pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, rereview_scope: $scope, linked_issues: $issues, required_checks: $req,
-     conflict_files: $conflicts}
+     conflict_files: $conflicts, sign_off_findings: $so, sign_off_review_id: $so_id}
     + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
@@ -466,12 +569,16 @@ sign_off_covers_head() {
   done
 }
 PR_URL=""
+SIGN_OFF_FINDINGS="[]"
+SIGN_OFF_REVIEW_ID=""
 REVIEW_WITHHELD=false
 WITHHELD_FILES="[]"
 PIPELINE_UNCHECKED=""
 BASE_DEFERRED=false
 STALE_BASE_MERGE=""
 STALE_REREVIEW=""
+REREVIEW_SCOPE=incremental
+HAND_MERGES=""
 CHECKS_PENDING=""
 WAIT_FOR_RERUN=""
 PENDING=""
@@ -615,12 +722,24 @@ if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] && find_acceptance "${R
 fi
 
 if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ] && [ -n "${ACCEPTED}" ]; then
-  # An acceptance covers its commit and plain merges of the base. No re-review: it would raise
-  # the accepted findings again.
+  # An acceptance covers its commit and plain merges of the base. No re-review of those: it would
+  # raise the accepted findings again. Any other change gets one (#4301, header).
   FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
     || fail "could not fetch origin/${BASE_BRANCH} to check the head against the accepted commit: ${FETCH_ERR}"
-  if ! base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}" || ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
-    refuse "the review findings were accepted at ${REVIEW_COMMIT:0:7}, and head ${PR_HEAD:0:7} has changes since then that are not a plain merge of ${BASE_BRANCH}; run iterate-pr"
+  ONLY_MERGES=1
+  base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}" || ONLY_MERGES=""
+  if [ -z "${ONLY_MERGES}" ] || ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
+    NOT_ACCEPTED="the acceptance at ${REVIEW_COMMIT:0:7} doesn't cover the later changes in head ${PR_HEAD:0:7}, which are not a plain merge of ${BASE_BRANCH}"
+    is_true "${AUTO_REREVIEW}" \
+      || refuse "the review findings were accepted at ${REVIEW_COMMIT:0:7}, and head ${PR_HEAD:0:7} has changes since then that are not a plain merge of ${BASE_BRANCH}; run iterate-pr"
+    ACCEPTED=""
+    STALE_REREVIEW=1
+    if [ -n "${ONLY_MERGES}" ]; then
+      # Merges of the base with changes by hand: the review leaves out the base's own files.
+      REREVIEW_SCOPE=$(review_rereview_after_conflict 2>&1) || fail "${REREVIEW_SCOPE}"
+      HAND_MERGES="${BASE_MERGES}"
+    fi
+    echo "Note: the findings accepted at ${REVIEW_COMMIT:0:7} don't cover the changes since then; review-pr reviews them." >&2
   fi
 elif [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   # An earlier run that merged the base leaves a head nothing re-reviewed (#3452).
@@ -658,7 +777,20 @@ if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
     REPLY_REREVIEW=1
     echo "Note: the review on ${REVIEW_COMMIT:0:7} is blocked only by sign-off findings, and ${SIGN_OFF_REPLY_BY} replied naming each test file since; review-pr runs again." >&2
   fi
-  [ -n "${STALE_REREVIEW}" ] || [ -n "${REPLY_REREVIEW}" ] || refuse "${NOT_CLEAR}${BLOCKING_LIST}"
+  if [ -z "${STALE_REREVIEW}" ] && [ -z "${REPLY_REREVIEW}" ]; then
+    # Only sign-off findings on the head itself: the human_review gate asks a person about them
+    # (#4301, header).
+    if [ -z "${STALE_BASE_MERGE}" ] && is_true "${ASK_SIGN_OFF}" && ! is_true "${AFTER_GATE}" \
+      && SO_RAW=$(sign_off_only "${REVIEW}"); then
+      SIGN_OFF_FINDINGS=$(jq -c "${FINDINGS_JQ_DEFS}"'map(finding_key)' <<<"${SO_RAW}") \
+        || fail "could not read the sign-off findings of the review on ${REVIEW_COMMIT:0:7}"
+      SIGN_OFF_REVIEW_ID=$(printf '%s' "${REVIEW}" | jq -r '.id // "" | tostring')
+      find_earlier
+      echo "Note: the review on ${REVIEW_COMMIT:0:7} is blocked only by sign-off findings; the human_review gate asks a person about them." >&2
+    else
+      refuse "${NOT_CLEAR}${BLOCKING_LIST}"
+    fi
+  fi
   # Commits of the PR's own follow a review with blocking findings: a re-review decides whether
   # each is fixed, through review-pr's previous-round carry-over (#3587), which carries only
   # findings with a file, read from a readable payload (header).
@@ -701,6 +833,12 @@ if [ -n "${STALE_REREVIEW}" ]; then
   RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
     | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
     || fail "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
+  # What a merge of the base changed by hand is the PR's own too (#4301).
+  for c in ${HAND_MERGES}; do
+    hand_changed_files "${c}" \
+      || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}); run iterate-pr"
+    RANGE_FILES="${RANGE_FILES}"$'\n'"${HAND_CHANGED_FILES}"
+  done
   PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}" | head -5 | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
     if ! is_true "${ASK_SIGN_OFF}"; then
@@ -763,11 +901,12 @@ fi
 GH_CONFLICT=""
 GH_CONFLICT_MSG="PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
 # Whether an agent may resolve a conflict, decided once for step 6 and step 7. The review of
-# an agent's resolution would raise the accepted findings again, so they rule it out.
+# an agent's resolution would raise the accepted findings again, so they rule it out, unless
+# they are all sign-off findings and the gate can ask about them again (#4301).
 AGENT_RESOLVES=""
 CONFLICT_SUFFIX=""
 if is_true "${AUTO_REREVIEW}" && ! is_true "${DRY_RUN}"; then
-  if [ -z "${ACCEPTED}" ]; then
+  if [ -z "${ACCEPTED}" ] || { is_true "${ASK_SIGN_OFF}" && sign_off_only "${REVIEW}" >/dev/null; }; then
     AGENT_RESOLVES=1
   else
     CONFLICT_SUFFIX="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
@@ -879,7 +1018,7 @@ fi
 if [ -n "${STALE_REREVIEW}" ]; then
   NEW_COMMITS=$(git rev-list --count "${REVIEW_COMMIT}..${PR_HEAD}" 2>/dev/null || echo "?")
   if [ -n "${REREVIEW_BLOCKING}" ]; then
-    emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}), which had blocking findings; running an incremental review-pr that checks whether each is fixed" "${REVIEW_COMMIT}"
+    emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}), which had blocking findings; running review-pr (scope ${REREVIEW_SCOPE}), which checks whether each is fixed" "${REVIEW_COMMIT}" "" "${REREVIEW_SCOPE}"
     exit 0
   fi
   emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}); running an incremental review-pr" "${REVIEW_COMMIT}"
@@ -894,6 +1033,8 @@ fi
 
 REVIEWED_HOW="reviewed on ${PR_HEAD:0:7}"
 [ -z "${ACCEPTED}" ] || REVIEWED_HOW="reviewed on ${REVIEW_COMMIT:0:7}, its findings accepted by ${ACCEPTED_BY}"
+[ "${SIGN_OFF_FINDINGS}" = "[]" ] \
+  || REVIEWED_HOW="${REVIEWED_HOW}, a person is asked about $(jq 'length' <<<"${SIGN_OFF_FINDINGS}") removed or flipped test finding(s) before the merge"
 if [ -n "${CHECKS_PENDING}" ]; then
   emit checks_pending "${PR_HEAD}" "PR #${PR_NUMBER} is ${REVIEWED_HOW}; waiting for required checks: ${PENDING}"
   exit 0
@@ -913,11 +1054,12 @@ find_merged_from
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" --arg from "${MERGED_FROM}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
   --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" \
-  --arg rerun "${CI_RERUN_CONTEXT:+ ${CI_RERUN_CONTEXT}.}" '
+  --arg rerun "${CI_RERUN_CONTEXT:+ ${CI_RERUN_CONTEXT}.}" \
+  --arg so "$(sign_off_out pr_ready)" --arg so_id "$(sign_off_id_out pr_ready)" '
   {markers: ["pr_ready"], rereview_since: "", rereview_scope: "incremental", base_deferred: $deferred,
    pr_url: $url, review_withheld: $withheld, withheld_files: $files,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).\($rerun)",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,
-   conflict_files: ""}
+   conflict_files: "", sign_off_findings: $so, sign_off_review_id: $so_id}
   + (if $from != "" then {merged_from: $from} else {} end)' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

@@ -1560,11 +1560,13 @@ assert_stderr_contains "DEFER_BASE must be true or false"
 
 # --- the rechecks after a wait leave a moved base to merge-prepared (#4331) ---
 
-# run_recheck STEP — run check-pr-ready.sh with the env STEP has in prepare-merge.wf. The inputs
-# take their defaults; the ticket and the run ID have no value in a fixture.
+# run_recheck STEP [ENV=VAL...] — run check-pr-ready.sh with the env STEP has in prepare-merge.wf.
+# The inputs take their defaults; the ticket and the run ID have no value in a fixture. The extra
+# values override them.
 run_recheck() {
   local step="$1" wf="$REPO_ROOT/.conductor/workflows/prepare-merge.wf" env_line pair name value
   local args=()
+  shift
   STDOUT="" STDERR="" EXIT=""
   env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit } p && /^ *\}$/ { exit }' "$wf")
   [ -n "$env_line" ] || { fail "$wf: no env for $step"; return; }
@@ -1572,7 +1574,7 @@ run_recheck() {
     name="${pair%% =*}"
     value="${pair#*\"}"
     value="${value%\"}"
-    case "$name" in TICKET_SOURCE_ID | WORKFLOW_RUN_ID) continue ;; esac
+    case "$name" in TICKET_SOURCE_ID | WORKFLOW_RUN_ID | SHOWN_RUN_ID) continue ;; esac
     case "$value" in
       "{{confirm}}" | "{{sign_off}}" | "{{ask_sign_off}}" | "{{dry_run}}") value=false ;;
       *"{{"*) fail "$wf: $step has no fixture value for $name = $value" ;;
@@ -1580,7 +1582,7 @@ run_recheck() {
     args+=("$name=$value")
   done < <(printf '%s\n' "$env_line" | grep -oE '[A-Z_]+ = "[^"]*"')
   [ "${#args[@]}" -gt 0 ] || { fail "$wf: could not read the env of $step"; return; }
-  run_ready "${args[@]}"
+  run_ready "${args[@]}" "$@"
 }
 
 # assert_recheck_refused REASON — a refusal for REASON that emits, merges and pushes nothing.
@@ -2192,17 +2194,33 @@ assert_exit 1
 assert_stderr_contains "this needs git 2.38 or later): git merge-tree exited 128: fatal: unknown rev --write-tree"
 assert_no_stop_marker
 
-case_begin "accepted findings: a merge of the base with something added by hand is refused"
+case_begin "accepted findings: a merge of the base with something added by hand is re-reviewed, or refused without AUTO_REREVIEW (#4301)"
 accepted_merge_case
 echo "slipped in" > extra.txt && git add extra.txt && git commit -q --amend --no-edit
 push_head
 run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker pr_ready
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\" and .head_sha == \"$now\""
+run_accepted AUTO_REREVIEW=true REVIEW_REREVIEW_AFTER_CONFLICT=full
+assert_jq '.markers == ["needs_rereview"] and .rereview_scope == "full"'
+run_accepted AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "were accepted at ${head:0:7}"
 assert_stderr_contains "not a plain merge of release/0.22.2; run iterate-pr"
 assert_stop_marker
 
-case_begin "accepted findings: a conflict with the base resolved by hand is refused"
+case_begin "accepted findings: a pipeline file changed by hand in a base merge isn't covered by a sign-off (#4301)"
+accepted_merge_case
+mkdir -p .conductor/agents && echo ours > .conductor/agents/review-foo.md && git add -A && git commit -q --amend --no-edit
+push_head
+run_accepted AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "review pipeline changed in commits after the last review (.conductor/agents/review-foo.md)"
+
+case_begin "accepted findings: a conflict with the base resolved by hand is re-reviewed, or refused without AUTO_REREVIEW (#4301)"
 new_case
 commit_file "$repo" both.txt ours "our side"
 head=$(git rev-parse HEAD)
@@ -2220,25 +2238,35 @@ cd "$repo" || die "cd failed"
 set_review "$(blocked_body "[$F1,$F2]")"
 acceptance "[$F1,$F2]"
 run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\""
+run_accepted AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "not a plain merge of release/0.22.2"
 assert_eq "$conflict_head" "$(git rev-parse HEAD)" "head unchanged"
 
-case_begin "accepted findings: any other new commit is refused, never re-reviewed here"
+case_begin "accepted findings: any other new commit is re-reviewed, or refused without AUTO_REREVIEW (#4301)"
 accepted_case
 commit_file "$repo" fix.txt fix "a follow-up" && push_head
-for auto in true false; do
-  run_accepted AUTO_REREVIEW="$auto"
-  assert_exit 1
-  assert_stderr_contains "were accepted at ${head:0:7}, and head ${now:0:7} has changes since then"
-  assert_stderr_contains "run iterate-pr"
-  assert_eq "" "$STDOUT" "no needs_rereview"
-done
+run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"incremental\" and .sign_off_findings == \"[]\""
+run_accepted AUTO_REREVIEW=false
+assert_exit 1
+assert_stderr_contains "were accepted at ${head:0:7}, and head ${now:0:7} has changes since then"
+assert_stderr_contains "run iterate-pr"
+assert_eq "" "$STDOUT" "no needs_rereview"
 # Also when a base merge follows it.
 base_commit base.txt
 git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
 push_head
 run_accepted AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"incremental\""
+run_accepted AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "run iterate-pr"
 
@@ -2305,6 +2333,228 @@ run_forged
 assert_exit 1
 assert_stderr_contains "its findings are not accepted"
 [ -e "$empty_home/conductor.db" ] && fail "the lookup created a database"
+
+# --- check-pr-ready.sh: sign-off findings asked about at the gate (#4301) ---
+
+SO_FILE=Tests/UI/LoginUITests.swift
+# so_conductor — a stub conductor: review-acceptance answers from $stub/accept/SHA.json, and
+# removed-tests from $stub/removed.json (it fails without one).
+so_conductor() {
+  mkdir -p "$stub/accept"
+  cat > "$stub/bin/so-conductor" <<'STUB'
+#!/usr/bin/env bash
+d="${GH_STUB_DIR:?}"
+echo "$*" >> "$d/conductor.calls"
+case "$1 $2" in
+  "pipeline review-acceptance")
+    [ -f "$d/conductor_fail" ] && { cat "$d/conductor_fail" >&2; exit 1; }
+    for sha in "$@"; do :; done
+    if [ -f "$d/accept/$sha.json" ]; then cat "$d/accept/$sha.json"
+    else echo '{"accepted":false,"reason":"no review stop was approved"}'; fi ;;
+  "pipeline removed-tests")
+    [ -f "$d/removed.json" ] || { echo "removed-tests: no merge base" >&2; exit 1; }
+    cat "$d/removed.json" ;;
+  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "$stub/bin/so-conductor"
+}
+# so_accept SHA FINDINGS_JSON [JQ] — a person accepted these findings at SHA.
+so_accept() {
+  jq -nc --argjson f "$2" --arg sha "$1" '
+    {accepted: true, reason: "", pr_number: 7, head_sha: $sha, review_id: "1", accepted_by: "devin",
+     accepted_at: "2026-01-02T01:00:00Z", recorded: true,
+     findings: ($f | map({reviewer, file, line, severity, message}))}' | jq -c "${3:-.}" > "$stub/accept/$1.json"
+}
+# The same values for a recheck (run_recheck) and a plain run.
+so_env() { SO_ENV=(ASK_SIGN_OFF=true WORKFLOW_RUN_ID=01VM VERIFY_CONFIG_CONDUCTOR="$stub/bin/so-conductor"); }
+run_so() { so_env; run_ready "${SO_ENV[@]}" "$@"; }
+# assert_asks COUNT — the check passed and leaves COUNT findings to the gate.
+assert_asks() {
+  assert_exit 0
+  assert_jq "(.sign_off_findings | fromjson | length) == $1"
+}
+
+case_begin "sign-off findings with ASK_SIGN_OFF=true: the check passes and emits them (#4301)"
+sign_off_case "[$BF_SO,$BF_SO2]"
+so_conductor
+run_so AUTO_REREVIEW=true
+assert_marker pr_ready
+assert_asks 2
+assert_jq '.sign_off_review_id == "1"'
+assert_jq '.sign_off_findings | fromjson | .[0] == {reviewer: "Test Coverage", file: "Tests/UI/LoginUITests.swift", line: 12, severity: "critical", message: "removed test testLogin", earlier: null}'
+assert_context_contains "a person is asked about 2 removed or flipped test finding(s)"
+echo '[{"name":"Clippy","bucket":"pending"}]' > "$stub/checks.json"
+run_so AUTO_REREVIEW=true
+assert_marker checks_pending
+assert_asks 2
+
+case_begin "an All Clear review has no sign-off findings to ask about (#4301)"
+new_case
+run_ready ASK_SIGN_OFF=true
+assert_marker pr_ready
+assert_jq '.sign_off_findings == "[]" and .sign_off_review_id == ""'
+
+case_begin "sign-off findings are refused with ASK_SIGN_OFF=false, and after the gate (#4301)"
+sign_off_case
+so_conductor
+for e in ASK_SIGN_OFF=false AFTER_GATE=true; do
+  run_so AUTO_REREVIEW=true "$e"
+  so_refused "$e"
+done
+
+case_begin "sign-off findings beside another blocking one, without a file, or in an incomplete review are refused (#4301)"
+sign_off_case "[$BF_SO,$BF1]"
+so_conductor
+run_so AUTO_REREVIEW=true
+so_refused "a mixed review"
+refusal_names_no_message
+sign_off_case "[$BF_SO,$(jq -c '.file = " "' <<< "$BF_SO2")]"
+so_conductor
+run_so AUTO_REREVIEW=true
+so_refused "a finding with no file"
+echo "[$(blocked_review "$head" "[$BF_SO]" '{"incomplete": true}')]" > "$stub/reviews.json"
+run_so AUTO_REREVIEW=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is incomplete"
+
+case_begin "sign-off findings: a person's reply still gets the re-review first (#4301)"
+sign_off_case
+so_conductor
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+run_so AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["needs_rereview"] and .sign_off_findings == "[]"'
+# Raised again after the reply: now the gate asks.
+echo "[$(blocked_review "$head" "[$BF_SO]"), $(blocked_review "$head" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_so AUTO_REREVIEW=false WAIT_FOR_CHECKS=false
+assert_marker pr_ready
+assert_asks 1
+
+# so_earlier_case [FILE] — the finding was accepted at $accepted; then a fix changed FILE, and its
+# review on $head carries the finding over with another text.
+SO_CARRIED=$(jq -c '.message = "removed test testLogin: still no citation"' <<< "$BF_SO")
+so_earlier_case() {
+  new_case
+  so_conductor
+  commit_file "$repo" "$SO_FILE" "login" "feature: login tests"
+  review_head
+  accepted=$head
+  so_accept "$accepted" "[$BF_SO]"
+  commit_file "$repo" "${1:-fix.txt}" fix "fix: the criterion"
+  review_head
+  echo "[$(blocked_review "$accepted" "[$BF_SO]"), $(blocked_review "$head" "[$SO_CARRIED]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+  jq -nc --arg f "$SO_FILE" '{removed: [{file: $f, name: "testLogin"}, {file: $f, name: "testLogout"}], flipped: [], renamed: [], moved: []}' > "$stub/removed.json"
+}
+
+case_begin "recheck-after-fix: a finding accepted at an earlier commit passes and names that acceptance (#4301)"
+so_earlier_case
+so_env
+run_recheck recheck-after-fix "${SO_ENV[@]}"
+assert_marker pr_ready
+assert_asks 1
+assert_jq ".sign_off_findings | fromjson | .[0].earlier == {commit: \"$accepted\", accepted_by: \"devin\", accepted_at: \"2026-01-02T01:00:00Z\", file_changed: \"false\"}"
+so_earlier_case "$SO_FILE"
+so_env
+run_recheck recheck-after-fix "${SO_ENV[@]}"
+assert_asks 1
+assert_jq '.sign_off_findings | fromjson | .[0].earlier.file_changed == "true"'
+# Without the gate it refuses as before.
+run_recheck recheck-after-fix "${SO_ENV[@]}" ASK_SIGN_OFF=false
+so_refused "ask_sign_off off"
+
+case_begin "an earlier acceptance of another test in the same file isn't named (#4301)"
+so_earlier_case
+so_accept "$accepted" "[$(jq -c '.message = "removed test testLogout"' <<< "$BF_SO")]"
+run_so
+assert_asks 1
+assert_jq '.sign_off_findings | fromjson | .[0].earlier == null'
+
+case_begin "an earlier acceptance that isn't on the PR isn't named (#4301)"
+so_earlier_case
+so_accept "$accepted" "[$BF_SO]" '.recorded = false'
+run_so
+assert_asks 1
+assert_jq '.sign_off_findings | fromjson | .[0].earlier == null'
+
+case_begin "a failed lookup of earlier acceptances only leaves them out (#4301)"
+so_earlier_case
+echo "Error: database is locked" > "$stub/conductor_fail"
+run_so
+assert_asks 1
+assert_jq '.sign_off_findings | fromjson | .[0].earlier == null'
+assert_stderr_contains "could not look up earlier acceptances"
+rm "$stub/conductor_fail"
+# No list of removed tests: only an identical finding counts.
+rm "$stub/removed.json"
+run_so
+assert_asks 1
+assert_jq '.sign_off_findings | fromjson | .[0].earlier == null'
+assert_stderr_contains "could not list the PR's removed tests"
+so_accept "$accepted" "[$SO_CARRIED]"
+run_so
+assert_jq ".sign_off_findings | fromjson | .[0].earlier.commit == \"$accepted\""
+
+case_begin "after a conflict an agent resolved, only sign-off findings go to the gate (#4301)"
+start_conflict_case
+so_conductor
+reviewed=$head
+resolve_start
+so_accept "$reviewed" "[$BF_SO]"
+so_accept "$resolved" "[$BF_SO]"
+echo "[$(blocked_review "$reviewed" "[$BF_SO]"), $(blocked_review "$resolved" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck ASK_SIGN_OFF=true SHOWN_RUN_ID=01VM VERIFY_CONFIG_CONDUCTOR="$stub/bin/so-conductor"
+assert_marker pr_ready
+assert_asks 1
+# SHOWN_RUN_ID only shows the earlier one; the acceptance at the resolved head isn't looked up.
+assert_jq ".sign_off_findings | fromjson | .[0].earlier.commit == \"$reviewed\""
+if grep -q -- "--head $resolved" "$stub/conductor.calls"; then fail "an acceptance of the agent's resolution was looked up"; fi
+run_start_recheck
+so_refused "ask_sign_off off after a conflict"
+echo "[$(blocked_review "$resolved" "[$BF_SO,$BF1]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck ASK_SIGN_OFF=true
+so_refused "a mixed review after a conflict"
+
+case_begin "accepted, then a conflict resolved by hand in other files: re-reviewed, and only sign-off findings then go to the gate (#4301)"
+new_case
+so_conductor
+commit_file "$repo" both.txt ours "our side"
+review_head
+echo "[$(blocked_review "$head" "[$BF_SO,$F2]")]" > "$stub/reviews.json"
+so_accept "$head" "[$BF_SO,$F2]"
+base_commit both.txt
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+echo resolved > both.txt && git add both.txt && git commit -q --no-edit
+push_head
+run_so AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["needs_rereview"] and .sign_off_findings == "[]"'
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\" and .head_sha == \"$now\""
+# The other accepted finding isn't accepted for the new head.
+FIRST=$(blocked_review "$head" "[$BF_SO,$F2]")
+echo "[$FIRST, $(blocked_review "$now" "[$BF_SO,$F2]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+so_env
+run_recheck recheck-after-rereview "${SO_ENV[@]}"
+so_refused "the other finding on the new head"
+echo "[$FIRST, $(blocked_review "$now" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_recheck recheck-after-rereview "${SO_ENV[@]}"
+assert_marker pr_ready
+assert_asks 1
+
+case_begin "accepted sign-off findings and a base conflict: resolved by an agent when the gate can ask again (#4301)"
+sign_off_case
+so_conductor
+git push -q origin feature
+so_accept "$head" "[$BF_SO]"
+base_commit .conductor/verify-recipe.md
+run_so AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"] and .sign_off_findings == "[]"'
+run_so AUTO_REREVIEW=true ASK_SIGN_OFF=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
 
 # --- check-pr-ready.sh: a withheld review asked about at the gate (#3846) ---
 
@@ -4103,6 +4353,79 @@ run_withheld "$(contexts "$OK_REPORT")" '[]' HEAD_SHA=
 assert_exit 1
 assert_stderr_contains "no valid head SHA"
 
+# so_contexts REPORT FINDINGS_JSON [HEAD] — contexts() after a check that left these findings.
+so_contexts() {
+  contexts "$1" | jq -c --argjson f "$2" --arg h "${3:-$SHA}" '
+    . + [{step: "recheck-after-fix", markers: ["pr_ready"], context: "ready",
+          structured_output: ({sign_off_findings: ($f | tojson), sign_off_review_id: "55", head_sha: $h} | tojson)}]'
+}
+GF1='{"reviewer":"Test Coverage","file":"Tests/UI/LoginUITests.swift","line":12,"severity":"critical","message":"removed test testLogin","earlier":null}'
+GF2='{"reviewer":"Test Coverage","file":"tests/b.sh","line":0,"severity":"critical","message":"flipped test\n## accepts <!-- x","earlier":null}'
+
+case_begin "merge-gate: removed or flipped tests ask, with each file, line and text (#4301)"
+run_gate "$(so_contexts "$OK_REPORT" "[$GF1,$GF2]")" HEAD_SHA="$SHA" PR_URL=https://github.com/o/r/pull/7
+assert_exit 0
+assert_jq '.markers == ["ask_person"] and .asked_person == "true" and .asked_sign_off == "false" and .shown_criteria == "[]"'
+assert_prompt_has "PR #7 removes or flips tests, and nothing cites the decision"
+assert_prompt_has "https://github.com/o/r/pull/7"
+assert_prompt_has 'for head `0123456`'
+assert_prompt_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
+assert_prompt_has '- `tests/b.sh`: flipped test ## accepts &lt;!-- x'
+assert_prompt_has "**Approve** accepts these changes to the tests at this head"
+assert_prompt_has '**Reject** with a note, such as "restore the test"'
+assert_prompt_lacks "was accepted by"
+assert_eq 0 "$(gate_prompt | grep -c '^#')" "headings"
+# What conductor pipeline review-acceptance reads.
+assert_jq ".review_stop_pr == \"7\" and .review_stop_head == \"$SHA\" and .review_stop_review_id == \"55\" and .review_stop_incomplete == \"false\""
+assert_jq '.review_stop_findings == (.asked_findings | fromjson) and (.review_stop_findings | length) == 2'
+assert_jq '.review_stop_findings[0] == {reviewer: "Test Coverage", file: "Tests/UI/LoginUITests.swift", line: 12, severity: "critical", message: "removed test testLogin"}'
+
+case_begin "merge-gate: tests, a withheld review and a criterion share one gate (#4301)"
+run_withheld "$(so_contexts "$(report "$(criterion needs_person "first" "look at it")")" "[$GF1]")" '[".conductor/pipeline.toml"]'
+assert_exit 0
+assert_jq '.markers == ["ask_person"] and .asked_sign_off == "true" and (.shown_criteria | fromjson == ["first"]) and (.asked_findings | fromjson | length) == 1'
+assert_prompt_has '- `.conductor/pipeline.toml`'
+assert_prompt_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
+assert_prompt_has "1. **Criterion:** first"
+assert_eq 1 "$(gate_prompt | grep -c 'This answer is for head')" "head lines"
+assert_eq 1 "$(gate_prompt | grep -cF '**Approve** to squash-merge.')" "approve lines"
+
+case_begin "merge-gate: an earlier acceptance is named, with whether the test file changed (#4301)"
+for c in "false|hasn't changed since" "true|has changed since" "unknown|couldn't tell whether the test file changed since"; do
+  earlier=$(jq -c --arg v "${c%%|*}" '.earlier = {commit: "abcdef0123456789abcdef0123456789abcdef01", accepted_by: "devin", accepted_at: "2026-01-02T01:00:00Z", file_changed: $v}' <<< "$GF1")
+  run_gate "$(so_contexts "$OK_REPORT" "[$earlier]")" HEAD_SHA="$SHA"
+  assert_exit 0
+  assert_marker ask_person
+  assert_prompt_has 'accepted by devin at `abcdef0`'
+  assert_prompt_has "${c#*|}"
+  assert_jq '.review_stop_findings[0] | has("earlier") | not'
+done
+
+case_begin "merge-gate: no findings record nothing, and the last check decides (#4301)"
+run_gate "$(contexts "$OK_REPORT")"
+assert_no_markers
+assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_findings == []'
+later=$(so_contexts "$OK_REPORT" "[$GF1]" | jq -c --arg h "$SHA" '. + [{step: "recheck-after-rereview", markers: [], context: "c", structured_output: ({sign_off_findings: "[]", head_sha: $h} | tojson)}]')
+run_gate "$later" HEAD_SHA="$SHA"
+assert_no_markers
+run_gate "$(contexts "$(report "$(criterion needs_person)")")"
+assert_marker ask_person
+assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_incomplete == ""'
+
+case_begin "merge-gate: unreadable findings, or findings for another head, fail (#4301)"
+for f in '"nope"' '{}' '[1]' '[{"file":"a"}]'; do
+  run_gate "$(so_contexts "$OK_REPORT" "$f")" HEAD_SHA="$SHA"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the sign-off findings"
+done
+for h in "" 1111111111111111111111111111111111111111; do
+  run_gate "$(so_contexts "$OK_REPORT" "[$GF1]")" HEAD_SHA="$h"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "the last check of the PR was for head 0123456"
+done
+
 # --- record-gate-answer.sh (#3778) ---
 
 run_answer() { # DECISION NOTE [ENV=VAL...]
@@ -4148,6 +4471,40 @@ for e in ASKED_SIGN_OFF=false DRY_RUN=false; do
   assert_jq '.signed_off_sha == ""'
   assert_comment_lacks "review pipeline"
 done
+
+case_begin "record-gate-answer: accepted removed or flipped tests are listed, and recorded for the head (#4301)"
+new_case
+run_answer approved "fine" ASKED_FINDINGS="[$GF1,$GF2]"
+assert_exit 0
+assert_jq ".markers == [\"answer_recorded\", \"acceptance_recorded\"] and .accepted_findings_sha == \"$head\" and .signed_off_sha == \"\""
+assert_comment_has "Accepted at \`${head:0:7}\`: these removed or flipped tests"
+assert_comment_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
+assert_comment_has '- `tests/b.sh`: flipped test ## accepts &lt;!-- x'
+run_answer approved "fine" ASKED_FINDINGS="[$GF1]" DRY_RUN=true
+assert_jq '.markers == ["answer_recorded"]'
+for v in "" "[]" "{{asked_findings}}"; do
+  run_answer approved "fine" ASKED_FINDINGS="$v"
+  assert_exit 0
+  assert_jq '.markers == ["answer_recorded"] and .accepted_findings_sha == ""'
+  assert_comment_lacks "flipped"
+done
+rm "$stub/comment"
+run_answer approved "fine" ASKED_FINDINGS="not json"
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "could not read the removed or flipped tests"
+assert_commented no
+for v in "not json" "[$GF1]"; do
+  run_answer rejected "restore testLogin" ASKED_FINDINGS="$v"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "rejected at human_review: restore testLogin"
+  assert_comment_lacks "Accepted at"
+done
+touch "$stub/comment_fail"
+run_answer approved "fine" ASKED_FINDINGS="[$GF1]"
+assert_exit 1
+assert_eq "" "$STDOUT" "no acceptance without the comment"
 
 case_begin "record-gate-answer: an unreadable ASKED_SIGN_OFF fails an approval, not a rejection"
 new_case
@@ -5685,7 +6042,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
     || fail "$wf: the block doesn't wait for the checks"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
   [ -n "$recheck" ] || { fail "$wf: the block has no recheck-after-start-conflicts env"; continue; }
-  for want in 'SIGNED_OFF = "false"' 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"'; do
+  grep -q 'ask_sign_off *= *"{{ask_sign_off}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass ask_sign_off (#4301)"
+  for want in 'SHOWN_RUN_ID = "{{workflow_run_id}}"' 'SIGNED_OFF = "false"' 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"'; do
     case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
   done
   for unwanted in WORKFLOW_RUN_ID AFTER_GATE SIGNED_OFF_SHA; do
@@ -5707,6 +6066,8 @@ grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-c
 case_begin "resolve-base-conflict: reviews what changed since the last review, then one iterate-pr round on a blocking finding (#4211)"
 grep -qE '^    rereview_scope default = "full"$' "$child" || fail "resolve-base-conflict.wf: no rereview_scope input defaulting to full"
 grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conflict.wf: no rereview_since input"
+grep -qE '^    ask_sign_off default = "false"$' "$child" || fail "resolve-base-conflict.wf: no ask_sign_off input defaulting to false (#4301)"
+grep -qF 'ASK_SIGN_OFF = "{{ask_sign_off}}"' "$child" || fail "resolve-base-conflict.wf: rereview-outcome doesn't get ASK_SIGN_OFF (#4301)"
 review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
 grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
 grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
@@ -5754,10 +6115,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.5.0 since #4364 (1.1.0 was #4117, the device stage before the gate; 1.2.0
-# #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331), and
+# prepare-merge is 1.6.0 since #4364 (1.1.0 was #4117, the device stage before the gate; 1.2.0
+# #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.5.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.6.0 merge-prepared:1.1.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5814,7 +6175,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   for step in record-rejection record-approval; do
     env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
     case "$env_line" in *'ACCEPTED_UNVERIFIED = "{{accepted_unverified}}"'*) ;; *) fail "$wf: $step doesn't pass ACCEPTED_UNVERIFIED" ;; esac
+    case "$env_line" in *'ASKED_FINDINGS = "{{asked_findings}}"'*) ;; *) fail "$wf: $step doesn't pass ASKED_FINDINGS (#4301)" ;; esac
   done
+  env_line=$(awk '/script record-prepared \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$env_line" in *'ACCEPTED_FINDINGS_SHA = "{{accepted_findings_sha}}"'*) ;; *) fail "$wf: record-prepared doesn't pass ACCEPTED_FINDINGS_SHA (#4301)" ;; esac
   # Before #4216 this also checked that reverify-resolved-base got accepted_unverified: the
   # conflict after the gate is no longer resolved in the run but prepared again, so neither
   # part calls reverify-resolved-base. Its own file is still checked below.
@@ -5933,7 +6297,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.5.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.6.0 merge-prepared:1.1.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -6214,6 +6578,55 @@ run_record PRIOR_CONTEXTS='[{"step":"verify-acceptance","context":"not json","st
 assert_exit 1
 assert_stderr_contains "verify-acceptance report in PRIOR_CONTEXTS can't be read"
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+
+case_begin "record-prepared: findings nobody accepted for this head are refused (#4301)"
+sync_case
+SO_CTX=$(jq -c --argjson f "[$GF1]" --arg h "$head" '. + [{step: "recheck-after-fix", markers: ["pr_ready"], context: "c",
+  structured_output: ({sign_off_findings: ($f | tojson), sign_off_review_id: "55", head_sha: $h} | tojson)}]' <<< "$PREPARED_CTX")
+for sha in "" "{{accepted_findings_sha}}" 1111111111111111111111111111111111111111; do
+  run_record PRIOR_CONTEXTS="$SO_CTX" ACCEPTED_FINDINGS_SHA="$sha"
+  assert_refused
+  assert_stderr_contains "run verify-and-merge again to be asked"
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+done
+run_record PRIOR_CONTEXTS="$SO_CTX" ACCEPTED_FINDINGS_SHA="$head"
+assert_exit 0
+assert_marker prepared
+assert_comment_has "1 removed or flipped test finding(s) accepted"
+
+case_begin "removed tests end to end: asked, approved, prepared; merge-prepared takes a plain base merge and no other commit (#4301)"
+sync_case
+so_conductor
+echo "[$(blocked_review "$head" "[$BF_SO]")]" > "$stub/reviews.json"
+run_so AUTO_REREVIEW=true
+assert_asks 1
+ctx=$(jq -c --argjson c "$(flow_output | jq -c '{step: "check-pr-ready", markers: .markers, context: .context, structured_output: tojson}')" '. + [$c]' \
+  <<< "$(contexts "$OK_REPORT")")
+run_gate "$ctx" HEAD_SHA="$head"
+assert_marker ask_person
+asked=$(flow_output | jq -r '.asked_findings')
+so_accept "$head" "$(flow_output | jq -c '.review_stop_findings')"
+run_answer approved "replaced on purpose" ASKED_FINDINGS="$asked"
+assert_marker acceptance_recorded
+run_record PRIOR_CONTEXTS="$ctx" ACCEPTED_FINDINGS_SHA="$(flow_output | jq -r '.accepted_findings_sha')"
+assert_marker prepared
+set_record "$(cat "$stub/comment")"
+run_read
+assert_no_markers
+assert_jq ".prepare_again == \"false\" and .prepared_head == \"$head\""
+# Preparing the same head again takes the approval and asks nothing.
+run_so AUTO_REREVIEW=true
+assert_marker pr_ready
+assert_jq '.sign_off_findings == "[]"'
+base_commit base.txt
+run_sync PREPARE_AGAIN=true
+assert_exit 0
+assert_jq '.markers == ["base_synced"]'
+commit_file "$repo" more.txt more "a follow-up"
+git push -q -f origin feature
+set_pr ".headRefOid = \"$(git rev-parse HEAD)\""
+run_sync PREPARE_AGAIN=true
+assert_prepare_again head_moved
 
 case_begin "record-prepared: a moved head or a dirty tree is refused, and nothing is written (#4216)"
 sync_case

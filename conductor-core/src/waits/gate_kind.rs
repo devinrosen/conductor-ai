@@ -30,7 +30,7 @@ const PREPARE_MERGE: &str = "prepare-merge";
 /// The script step before ticket workflows' plan gate (`.conductor/scripts/show-plan-decisions.sh`).
 const SHOW_PLAN_DECISIONS_STEP: &str = "show-plan-decisions";
 /// The script step before verify-and-merge's gate (`.conductor/scripts/merge-gate.sh`), which
-/// writes `asked_sign_off` and `shown_criteria`.
+/// writes `asked_sign_off`, `shown_criteria` and `asked_findings`.
 const MERGE_GATE_STEP: &str = "merge-gate";
 
 /// What the mapping reads about a waiting gate. Plain values, so tests can build them.
@@ -47,6 +47,8 @@ pub struct GateFacts<'a> {
     pub asked_sign_off: Option<bool>,
     /// How many criteria merge-gate's prompt lists.
     pub shown_criteria: Option<usize>,
+    /// How many removed or flipped test findings merge-gate's prompt lists (#4301).
+    pub asked_findings: Option<usize>,
 }
 
 /// What a waiting gate waits on.
@@ -83,7 +85,9 @@ pub fn classify_gate(f: &GateFacts) -> GateWait {
     }
 }
 
-/// verify-and-merge's gate (in prepare-merge since 2.0.0), from merge-gate's output. Unclear facts give `Gate`.
+/// verify-and-merge's gate (in prepare-merge since 2.0.0), from merge-gate's output. Unclear facts
+/// give `Gate`, and so does a gate that asks only about removed or flipped tests (#4301):
+/// `MergeConfirm` would say that the run was started to ask first.
 fn merge_kind(f: &GateFacts) -> PersonRequestKind {
     if f.preceding_step != Some(MERGE_GATE_STEP) {
         return PersonRequestKind::Gate;
@@ -93,6 +97,7 @@ fn merge_kind(f: &GateFacts) -> PersonRequestKind {
         (Some(true), n) => PersonRequestKind::MergeSignOff {
             criteria_count: count(n.unwrap_or(0)),
         },
+        (Some(false), Some(0)) if f.asked_findings.unwrap_or(0) > 0 => PersonRequestKind::Gate,
         (Some(false), Some(0)) => PersonRequestKind::MergeConfirm,
         (Some(false), Some(n)) => PersonRequestKind::MergeCheck {
             criteria_count: count(n),
@@ -144,6 +149,7 @@ pub(crate) fn classify_with_preceding(
         preceding_step: preceding.step_name.as_deref(),
         asked_sign_off: preceding.asked_sign_off,
         shown_criteria: preceding.shown_criteria,
+        asked_findings: preceding.asked_findings,
     })
 }
 
@@ -392,6 +398,23 @@ mod tests {
             (
                 r#"{"asked_sign_off":"false","shown_criteria":[]}"#,
                 PersonRequestKind::MergeConfirm,
+            ),
+            // Only removed or flipped tests (#4301).
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_findings":"[{\"file\":\"a\"}]"}"#,
+                PersonRequestKind::Gate,
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_findings":"[]"}"#,
+                PersonRequestKind::MergeConfirm,
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[\"a\"]","asked_findings":"[{}]"}"#,
+                PersonRequestKind::MergeCheck { criteria_count: 1 },
+            ),
+            (
+                r#"{"asked_sign_off":"true","shown_criteria":"[]","asked_findings":"[{}]"}"#,
+                PersonRequestKind::MergeSignOff { criteria_count: 0 },
             ),
             (r#"{"shown_criteria":"[\"a\"]"}"#, PersonRequestKind::Gate),
             (

@@ -12,6 +12,9 @@
 #                        agent couldn't show either way (#4171). Unset, empty or an unfilled
 #                        `{{...}}` placeholder is []; any other value that isn't an array of
 #                        strings fails an approval and is ignored on a rejection
+#   ASKED_FINDINGS       merge-gate's asked_findings: a JSON array of the sign-off findings (removed
+#                        or flipped tests) the gate asked about (#4301), read as
+#                        ACCEPTED_UNVERIFIED is
 #   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
 #   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
 #   DRY_RUN              "true" prints the comment instead of posting it
@@ -23,7 +26,10 @@
 # empty otherwise, since a person who only checked a criterion didn't sign off the pipeline change.
 # check-pr-ready.sh and squash-merge.sh need it to let such a PR through. An approval's comment
 # lists each criterion accepted unverified, with the head it was accepted for, so the PR records
-# it before the merge.
+# it before the merge. It lists the accepted sign-off findings in the same way (#4301), and emits
+# accepted_findings_sha: HEAD_SHA when the gate asked about them, else empty. record-prepared.sh
+# needs it. Once the comment is on the PR it also emits the acceptance_recorded marker, without
+# which `conductor pipeline review-acceptance` doesn't count the approval as recorded.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
 # decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
 set -euo pipefail
@@ -37,6 +43,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-criteria.sh
 source "$(lib_path lib-criteria.sh)"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
 
@@ -70,6 +78,15 @@ if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]];
   fi
 fi
 
+FINDINGS="[]"
+if [ -n "${ASKED_FINDINGS:-}" ] && [[ "${ASKED_FINDINGS}" != "{{"* ]]; then
+  if ! FINDINGS=$(jq -ce "${FINDINGS_JQ_DEFS}"'select(type == "array" and all(.[]; type == "object")) | map(finding_key)' <<< "${ASKED_FINDINGS}" 2>/dev/null); then
+    FINDINGS="[]"
+    [ "${DECISION}" = "rejected" ] \
+      || fail "could not read the removed or flipped tests accepted at human_review; nothing was merged"
+  fi
+fi
+
 NOTE="${NOTE:-}"
 # The engine leaves the placeholder literal when the gate never ran.
 [ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
@@ -89,7 +106,7 @@ post_answer() {
 
   marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
   jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" \
-    --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" "${CRITERIA_JQ_DEFS}"'
+    --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" --argjson findings "${FINDINGS}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
     $marker,
     "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
     "",
@@ -105,6 +122,18 @@ post_answer() {
          + (if ($accepted | length) == 1 then "it" else "them" end) + " without proof:",
        "",
        ($accepted[] | "- " + crit_line(300)),
+       ""
+     else empty end),
+    (if $decision == "approved" and ($findings | length) > 0 then
+       "Accepted at `\($sha[0:7])`: "
+         + (if ($findings | length) == 1 then "this removed or flipped test" else "these removed or flipped tests" end)
+         + ", for which nothing cited a decision:",
+       "",
+       ([ $findings[] | "- `" + (.file | crit_line(300) | gsub("`"; "")) + (if .line > 0 then ":\(.line)" else "" end) + "`: "
+            + (.message | crit_line(1000)) ] | join("\n")
+        | if length > 30000 then .[0:30000] + "…" else . end),
+       "",
+       "This covers the findings above at this commit, and a plain merge of the base into it.",
        ""
      else empty end),
     (if $note == "" then "No note was given."
@@ -154,7 +183,15 @@ if [ "${ASKED_SIGN_OFF}" = "true" ]; then
   SIGNED_OFF_SHA="${HEAD_SHA}"
 fi
 
+ACCEPTED_FINDINGS_SHA=""
+if [ "${FINDINGS}" != "[]" ]; then
+  [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA to record the accepted findings for; nothing was merged"
+  ACCEPTED_FINDINGS_SHA="${HEAD_SHA}"
+fi
+
 post_answer || fail "${POST_ERROR}; nothing was merged, resume the run to try again"
 
-jq -n --arg n "${PR_NUMBER}" --arg signed "${SIGNED_OFF_SHA}" '{markers: ["answer_recorded"], signed_off_sha: $signed, context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
+RECORDED=false
+[ -z "${ACCEPTED_FINDINGS_SHA}" ] || [ "${DRY_RUN:-}" = "true" ] || RECORDED=true
+jq -n --arg n "${PR_NUMBER}" --arg signed "${SIGNED_OFF_SHA}" --arg findings "${ACCEPTED_FINDINGS_SHA}" --argjson recorded "${RECORDED}" '{markers: (["answer_recorded"] + (if $recorded then ["acceptance_recorded"] else [] end)), signed_off_sha: $signed, accepted_findings_sha: $findings, context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

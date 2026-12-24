@@ -11,19 +11,24 @@
 #                                             (git merge-base HEAD origin/BASE_BRANCH)
 #   <!-- conductor:prepared-evidence B64 -->  base64 of compact JSON: {head, base, base_branch,
 #                                             linked_issues, required_checks, review_withheld,
-#                                             signed_off_sha, accepted_unverified, asked_person,
-#                                             verdict, criteria: [{criterion, status}], run_id}
+#                                             signed_off_sha, accepted_unverified,
+#                                             accepted_findings_sha, accepted_findings (a count),
+#                                             asked_person, verdict, criteria: [{criterion, status}], run_id}
 # The verdict and criteria are the last verify-acceptance report in PRIOR_CONTEXTS (the second
 # one after a fix, which has the same step name); none (a dry-run smoke) records verdict
 # "unknown" and no criteria. squash-merge's commit body comes from `## Summary` only and drops
 # HTML comments, so none of this reaches the commit.
 #
 # Refuses (FLOW_STOP) when the PR head, the local HEAD and HEAD_SHA differ, or the working tree
-# has changes: a record for a head that wasn't verified would let it merge unverified.
+# has changes: a record for a head that wasn't verified would let it merge unverified. It also
+# refuses when the last check-pr-ready.sh result in PRIOR_CONTEXTS has sign-off findings (#4301) and
+# ACCEPTED_FINDINGS_SHA isn't HEAD_SHA: nobody was asked about them, for example because the run has
+# an older workflow definition or a repo's own older merge-gate.sh.
 #
 # Env vars: PR_NUMBER, HEAD_SHA, BASE_BRANCH, LINKED_ISSUES, REQUIRED_CHECKS (check-pr-ready's),
 # REVIEW_WITHHELD (check-pr-ready's), SIGNED_OFF_SHA (record-gate-answer's, empty without a
-# sign-off), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
+# sign-off), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
+# sign-off findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
 # DRY_RUN (print the section instead of posting it). An unfilled `{{...}}` reads as empty.
 #
 # Emits prepared_head and prepared_base, with the marker prepared.
@@ -46,7 +51,7 @@ source "$(lib_path lib-check-text.sh)"
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-for v in BASE_BRANCH LINKED_ISSUES REQUIRED_CHECKS REVIEW_WITHHELD SIGNED_OFF_SHA ACCEPTED_UNVERIFIED \
+for v in BASE_BRANCH LINKED_ISSUES REQUIRED_CHECKS REVIEW_WITHHELD SIGNED_OFF_SHA ACCEPTED_FINDINGS_SHA ACCEPTED_UNVERIFIED \
   ASKED_PERSON PRIOR_CONTEXTS WORKFLOW_RUN_ID DRY_RUN; do
   case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac
 done
@@ -57,6 +62,7 @@ done
 case "${REVIEW_WITHHELD:=false}" in true | false) ;; *) fail "REVIEW_WITHHELD must be true or false, got '${REVIEW_WITHHELD}'" ;; esac
 case "${ASKED_PERSON:=false}" in true | false) ;; *) fail "ASKED_PERSON must be true or false, got '${ASKED_PERSON}'" ;; esac
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit SHA: '${SIGNED_OFF_SHA}'"
+[[ "${ACCEPTED_FINDINGS_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "ACCEPTED_FINDINGS_SHA is not a commit SHA: '${ACCEPTED_FINDINGS_SHA}'"
 [ -n "${ACCEPTED_UNVERIFIED}" ] || ACCEPTED_UNVERIFIED="[]"
 jq -e 'type == "array"' <<< "${ACCEPTED_UNVERIFIED}" >/dev/null 2>&1 \
   || fail "ACCEPTED_UNVERIFIED is not a JSON array, so what was accepted unverified can't be recorded: ${ACCEPTED_UNVERIFIED:0:200}"
@@ -88,12 +94,26 @@ if [ "${REPORT}" = "null" ] && jq -e '[ .[]? | select(type == "object" and .step
   fail "the verify-acceptance report in PRIOR_CONTEXTS can't be read, so its verdict can't be recorded"
 fi
 
+# How many sign-off findings the last check of the PR left to a person (header).
+FINDINGS=$(jq -e '
+  [ .[]? | objects | [ .structured_output, .context ]
+    | map(strings | try fromjson catch empty | objects) | first // empty
+    | select(has("sign_off_findings")) ] | last
+  | if . == null then 0
+    else .sign_off_findings | if type == "string" then fromjson else . end | arrays | length end
+' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || fail "the sign-off findings of the last check in PRIOR_CONTEXTS can't be read"
+if [ "${FINDINGS}" -gt 0 ] && [ "${ACCEPTED_FINDINGS_SHA}" != "${HEAD_SHA}" ]; then
+  refuse "the review of ${HEAD_SHA:0:7} is blocked by ${FINDINGS} removed or flipped test finding(s) that nobody was asked about; run verify-and-merge again to be asked"
+fi
+
 EVIDENCE=$(jq -cn --arg head "${HEAD_SHA}" --arg base "${PREPARED_BASE}" --arg branch "${BASE_BRANCH}" \
   --arg issues "${LINKED_ISSUES}" --arg req "${REQUIRED_CHECKS}" --arg withheld "${REVIEW_WITHHELD}" \
   --arg signed "${SIGNED_OFF_SHA}" --argjson accepted "${ACCEPTED_UNVERIFIED}" --arg asked "${ASKED_PERSON}" \
-  --arg run "${WORKFLOW_RUN_ID}" --argjson report "${REPORT}" '
+  --arg run "${WORKFLOW_RUN_ID}" --argjson report "${REPORT}" \
+  --arg findings_sha "${ACCEPTED_FINDINGS_SHA}" --argjson findings "${FINDINGS}" '
   {head: $head, base: $base, base_branch: $branch, linked_issues: $issues, required_checks: $req,
    review_withheld: $withheld, signed_off_sha: $signed, accepted_unverified: $accepted,
+   accepted_findings_sha: $findings_sha, accepted_findings: $findings,
    asked_person: $asked,
    verdict: (if $report == null then "unknown" elif $report.verified == true then "verified" else "failed" end),
    criteria: [ ($report.criteria // [])[]? | objects | {criterion: (.criterion // "" | tostring), status: (.status // "" | tostring)} ],
@@ -107,6 +127,7 @@ SIGNED="no"
 LINE="Verified at \`${HEAD_SHA:0:7}\` against \`${BASE_BRANCH}\` \`${PREPARED_BASE:0:7}\`${WORKFLOW_RUN_ID:+ by run \`${WORKFLOW_RUN_ID}\`}: ${PASSED} criteria pass, ${PERSON} need a person"
 [ "${ASKED_PERSON}" = "true" ] && LINE="${LINE} (accepted at the gate)"
 [ "${ACCEPTED}" -eq 0 ] || LINE="${LINE}, ${ACCEPTED} accepted unverified"
+[ "${FINDINGS}" -eq 0 ] || LINE="${LINE}, ${FINDINGS} removed or flipped test finding(s) accepted"
 LINE="${LINE}, sign-off: ${SIGNED}."
 
 SECTION=$(printf '## Prepared for merge\n\n%s\n\n<!-- conductor:prepared-head %s -->\n<!-- conductor:prepared-base %s -->\n<!-- conductor:prepared-evidence %s -->' \
