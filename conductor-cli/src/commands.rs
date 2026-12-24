@@ -2768,7 +2768,8 @@ pub enum PipelineCommands {
     /// Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also
     /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
     /// `accepted_at`, `note`, `findings`, `sign_offs` (those of the findings about a removed or
-    /// flipped test), `via` (`review_stop` or `pushback`) and `recorded` (posted on the PR).
+    /// flipped test), `via` (`review_stop`, `pushback` or `merge_gate`) and `recorded` (posted
+    /// on the PR).
     ///
     /// Exit status: 0 for either answer, 1 on an error.
     ReviewAcceptance {
@@ -2793,18 +2794,18 @@ pub enum PipelineCommands {
     /// Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of
     /// JSON.
     ///
-    /// A person accepts such a test at one of iterate-pr's review gates, or with a reply on the
-    /// PR that answers the finding and names the test file. The acceptance holds for the rest of
-    /// the PR while the test stays removed or flipped: git history is checked, so a test that was
-    /// restored, or whose kind or new name changed, is asked about again. The records come from
-    /// the script steps' own rows in conductor's database, never from a comment. The rules are
-    /// conductor-core's `pipeline::accepted_tests` and `workflow::review_acceptance`. Opens the
-    /// database read-only and never migrates it.
+    /// A person accepts such a test at one of iterate-pr's review gates, at prepare-merge's merge
+    /// gate (#4381), or with a reply on the PR that answers the finding and names the test file.
+    /// The acceptance holds for the rest of the PR while the test stays removed or flipped: git
+    /// history is checked, so a test that was restored, or whose kind or new name changed, is asked
+    /// about again. The records come from the script steps' own rows in conductor's database, never
+    /// from a comment. The rules are conductor-core's `pipeline::accepted_tests` and
+    /// `workflow::review_acceptance`. Opens the database read-only and never migrates it.
     ///
-    /// `--gate-run` prints what the approved gate of one iterate-pr run accepts, for
-    /// record-review-acceptance.sh, with the state at the commit it was about. `--for-run` with
-    /// `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and
-    /// adds this round's replies from $PRIOR_CONTEXTS when it is set.
+    /// `--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts,
+    /// for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it
+    /// was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh
+    /// and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS when it is set.
     ///
     /// Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`,
     /// `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed
@@ -2814,7 +2815,7 @@ pub enum PipelineCommands {
     ///
     /// Exit status: 0, or 1 on an error, printed on stderr.
     AcceptedTests {
-        /// The iterate-pr run whose gate was approved
+        /// The iterate-pr or prepare-merge run whose gate was approved
         #[arg(
             long,
             value_name = "RUN_ID",
