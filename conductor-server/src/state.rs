@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::events::EventBus;
+use crate::milestone_sync::MilestoneSyncs;
 use crate::routes::sessions::OpenedSessions;
 
 #[derive(Clone)]
@@ -22,6 +23,8 @@ pub struct AppState {
     pub opened_sessions: Arc<Mutex<OpenedSessions>>,
     /// Lets a repeated `GET /api/agent/runs/{id}/timeline` read only the end of the log.
     pub timelines: Arc<TimelineCache>,
+    /// The repos whose milestones are being synced: one sync per repo at a time.
+    pub milestone_syncs: Arc<MilestoneSyncs>,
 }
 
 impl AppState {
@@ -34,6 +37,7 @@ impl AppState {
             db_path,
             opened_sessions: Default::default(),
             timelines: Default::default(),
+            milestone_syncs: Default::default(),
         }
     }
 }

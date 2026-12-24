@@ -52,6 +52,21 @@ fn an_approved_item_is_merged_and_its_dependent_starts() {
 }
 
 #[test]
+fn a_merge_asks_for_a_milestone_sync_of_its_repo_only() {
+    let requested = |f: &Fixture| {
+        let requested = crate::milestones::SyncReason::Requested;
+        crate::milestones::repos_to_sync(&f.conn, requested, Utc::now()).unwrap()
+    };
+    let f = Fixture::new(2);
+    f.add_beta();
+    f.to_merging(1);
+    assert_eq!(requested(&f), Vec::<String>::new());
+    f.finish_merge(1);
+    assert_eq!(f.state(1), QueueState::Merged);
+    assert_eq!(requested(&f), [f.item(1).repo_id]);
+}
+
+#[test]
 fn one_merge_runs_per_repo_and_base_outside_the_ticket_runs() {
     let f = Fixture::with_slots(3, 2);
     f.add_beta();

@@ -1065,7 +1065,8 @@ impl QueueDriver {
     }
 
     /// Queue a base check for each approved item on the base of every merge seen since the last
-    /// call. They are kept for the next one when the queue can't be read.
+    /// call, and ask the API server to sync the milestones of its repo (#4323). They are kept for
+    /// the next one when the queue can't be read.
     pub(super) fn queue_merged(&mut self, conn: &Connection) -> HostResult<()> {
         if self.host.state().merged.is_empty() {
             return Ok(());
@@ -1077,6 +1078,12 @@ impl QueueDriver {
             // Its checks fetch the new base: the next read of the head only records it, and
             // queues no second round (#4218).
             self.remote_bases.remove(&lane_key(item));
+            if let Err(e) = crate::milestones::request_sync(conn, &item.repo_id) {
+                tracing::warn!(
+                    "queue: asking for a milestone sync after {} merged: {e}",
+                    item.label()
+                );
+            }
         }
         Ok(())
     }

@@ -2608,6 +2608,8 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/pool-assignments"),
     ("put", "/api/pool-assignments"),
     ("delete", "/api/pool-assignments"),
+    ("get", "/api/milestones"),
+    ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
