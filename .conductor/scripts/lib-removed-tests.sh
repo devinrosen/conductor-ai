@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # lib-removed-tests.sh — the PR body's `## Removed or changed tests` section (#3986) and the
-# tests a person accepted (#4312), for detect-removed-tests.sh, accepted-tests.sh and
-# record-review-acceptance.sh. Source it after lib-gh-retry.sh, lib-pipeline-conductor.sh and
-# lib-check-text.sh; it defines functions and runs nothing.
+# tests a person accepted (#4312), for detect-removed-tests.sh, accepted-tests.sh,
+# record-review-acceptance.sh and record-gate-answer.sh (#4381). Source it after lib-gh-retry.sh,
+# lib-pipeline-conductor.sh and lib-check-text.sh; it defines functions and runs nothing.
 #
 # load_accepted_tests ARGS...
 #   Runs `conductor pipeline accepted-tests ARGS...` and sets ACCEPTED_STATE to its JSON
@@ -16,9 +16,28 @@
 #   --replace-in`), or takes the old one out when SECTION is empty. The body is edited only when
 #   it changes. Never fails: BODY_NOTE says what happened ("" when there was nothing to do), and
 #   a body left alone because of an error is also a warning on stderr.
+#
+# REMOVED_TESTS_JQ_DEFS is a jq prelude, to go after lib-findings.sh's FINDINGS_JQ_DEFS:
+#   accepted_tests_text  an array of accepted tests (new_acceptances) as the lines of a gate's
+#                        comment that list them; nothing for an empty array
 # Bash 3.2 compatible.
 
 REMOVED_TESTS_HEADING="## Removed or changed tests"
+
+# shellcheck disable=SC2034  # used by the scripts that source this file
+REMOVED_TESTS_JQ_DEFS='
+  def accepted_tests_text:
+    def cut($n): if length > $n then .[0:$n] + "…" else . end;
+    if length == 0 then empty
+    else
+      "**Accepted for the rest of this PR**, while each test stays removed or flipped:",
+      "",
+      ([ .[] | "- `\(.file)`: `\(.name)`"
+         + (if .kind == "flipped" then " → `\(.new_name)` (flipped)" else " (removed)" end) | oneline | cut(500) ]
+       | join("\n") | cut(8000) | gsub("\r"; "") | gsub("<!--"; "&lt;!--")),
+      ""
+    end;
+'
 
 _removed_tests_last_error() {
   printf '%s' "${PC_ERR}" | tail -n 3 | tr '\n' ' '

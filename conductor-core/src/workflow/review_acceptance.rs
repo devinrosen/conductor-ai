@@ -5,8 +5,9 @@
 //! `review-stop` stopped the loop, and `human_review`, where a re-review after a triage
 //! pushback still blocked and `pushback-disputed` recorded it (#3865).
 //!
-//! A third one counts only in [`acceptance_for_pr`]: `prepare-merge`'s merge gate, also named
-//! `human_review`, when `merge-gate` asked about removed or flipped tests (#4301).
+//! A third one counts only in [`acceptance_for_pr`], [`gate_acceptance_in_run`] and
+//! [`accepted_tests_for_pr`]: `prepare-merge`'s merge gate, also named `human_review`, when
+//! `merge-gate` asked about removed or flipped tests (#4301).
 //!
 //! The proof is the gate's own step row, which only conductor writes. Reviews, PR comments and
 //! agent output are text anyone or any agent can write, so nothing here reads them. The queue
@@ -219,10 +220,20 @@ struct ReplyOutput {
 
 /// The newest review stop of one `iterate-pr` run.
 pub fn acceptance_in_run(conn: &Connection, run_id: &str) -> Result<AcceptanceLookup> {
+    newest_in_run(conn, &[ITERATE_WORKFLOW], run_id)
+}
+
+/// The newest review stop of one `iterate-pr` run, or merge gate of one `prepare-merge` run, for
+/// the step that records which tests its approval accepts (#4381).
+pub fn gate_acceptance_in_run(conn: &Connection, run_id: &str) -> Result<AcceptanceLookup> {
+    newest_in_run(conn, &[ITERATE_WORKFLOW, PREPARE_WORKFLOW], run_id)
+}
+
+fn newest_in_run(conn: &Connection, workflows: &[&str], run_id: &str) -> Result<AcceptanceLookup> {
     let gates = gates(
         conn,
         "",
-        &[ITERATE_WORKFLOW],
+        workflows,
         "r.id = :id",
         named_params! { ":id": run_id },
     )?;
@@ -1516,6 +1527,65 @@ mod tests {
             conn.execute(sql, []).unwrap();
             assert!(tests_on_pr(&conn).is_empty(), "{sql}");
         }
+    }
+
+    /// As [`merge_accepted`], with a record of the accepted test `gone`.
+    fn merge_accepted_with_a_test() -> Connection {
+        let conn = merge_accepted();
+        set_test_accepted_tests(
+            &conn,
+            "p1-16",
+            &[test_accepted_test("gone", "merge_gate", HEAD)],
+        );
+        conn
+    }
+
+    #[test]
+    fn a_tests_acceptance_is_read_from_a_run_of_either_workflow() {
+        let a = is_accepted(gate_acceptance_in_run(&merge_accepted(), "p1").unwrap());
+        assert_eq!((a.run_id.as_str(), a.via), ("p1", AcceptedVia::MergeGate));
+        let a = is_accepted(gate_acceptance_in_run(&accepted(), "i1").unwrap());
+        assert_eq!((a.run_id.as_str(), a.via), ("i1", AcceptedVia::ReviewStop));
+        assert_eq!(
+            is_refused(gate_acceptance_in_run(&accepted(), "nope").unwrap(), false),
+            NO_GATE
+        );
+    }
+
+    #[test]
+    fn a_test_accepted_at_the_merge_gate_is_read_from_its_record() {
+        assert_eq!(tests_on_pr(&merge_accepted_with_a_test()), ["gone"]);
+        // Only a record of this gate, at the commit it was about.
+        for test in [
+            test_accepted_test("gone", "review_stop", HEAD),
+            test_accepted_test("gone", "merge_gate", OTHER_HEAD),
+        ] {
+            let conn = merge_accepted();
+            set_test_accepted_tests(&conn, "p1-16", std::slice::from_ref(&test));
+            assert!(tests_on_pr(&conn).is_empty(), "{test}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_merge_gate_or_one_about_no_findings_accepts_no_test() {
+        // Even with a record behind it.
+        let conn = merge_accepted_with_a_test();
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_approved_at = NULL WHERE id = 'p1-15'",
+            [],
+        )
+        .unwrap();
+        assert!(tests_on_pr(&conn).is_empty());
+        is_refused(gate_acceptance_in_run(&conn, "p1").unwrap(), false);
+
+        let conn = merge_accepted_with_a_test();
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 'p1-14'",
+            [NO_FINDINGS],
+        )
+        .unwrap();
+        assert!(tests_on_pr(&conn).is_empty());
+        is_refused(gate_acceptance_in_run(&conn, "p1").unwrap(), true);
     }
 
     #[test]
