@@ -22,8 +22,8 @@ Commands:
   hold     Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
   run      Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
   stop     Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
-  pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
-  resume   End the queue pause: the runner's next poll starts the next item
+  pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+  resume   End the queue pause: first resume the runs `queue pause --in-flight` paused, then the runner's next poll starts the next item
   pool     See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
   help     Print this message or the help of the given subcommand(s)
 
@@ -388,7 +388,7 @@ Options:
 ## conductor queue pause
 
 ```text
-Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
 
 Usage: conductor queue pause [OPTIONS]
 
@@ -402,14 +402,29 @@ Options:
       --let-merges-finish
           Still merge approved items while paused, so the queue drains. Without it they wait too
 
+      --in-flight
+          Also pause the runs of the items under way at their next step. `queue resume` resumes the runs this paused, and no others
+
+      --except <TICKET>...
+          Leave these tickets out (`N` or `repo#N`): they start, go on and merge as usual
+
   -h, --help
           Print help
+
+--in-flight pauses the run of each item under way (ticket runs, preparations and merges) at its next step: the step that runs finishes first. A run someone had paused before is left as it is. `conductor queue resume` resumes the runs this pause paused, before anything new starts, and no others.
+
+--except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.
+
+Examples:
+  conductor queue pause --in-flight --reason "installing 0.45.0"
+  conductor queue pause --except 4351 --in-flight
+  conductor queue pause --except alpha#12 alpha#13 --let-merges-finish
 ```
 
 ## conductor queue resume
 
 ```text
-End the queue pause: the runner's next poll starts the next item
+End the queue pause: first resume the runs `queue pause --in-flight` paused, then the runner's next poll starts the next item
 
 Usage: conductor queue resume
 

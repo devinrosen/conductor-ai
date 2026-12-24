@@ -33,9 +33,11 @@ already fixed is `closed`: finished, with no PR merged.
   approved PR; to hold the queue and keep the runner up, pause it instead. `queue status` says since
   when the queue is stopped. Runs started outside the queue still get their places in a pool (see
   [Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)).
-- `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish]` holds the
-  queue without stopping the runner, and `conductor queue resume` ends the pause (see
-  [Pause and resume](#pause-and-resume)).
+- `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish] [--in-flight]
+  [--except <ticket>...]` holds the queue without stopping the runner, and `conductor queue resume`
+  ends the pause (see [Pause and resume](#pause-and-resume)).
+- `conductor workflow pause <run> [--reason <text>]` pauses one run at its next step, and
+  `conductor workflow resume <run>` goes on with it (see [Pausing a run](#pausing-a-run)).
 - `conductor queue pool list [--json]` shows the pools with who has and who waits for a place, and
   `conductor queue pool set <pool> <n> [--for <duration>]` and `conductor queue pool reset <pool>`
   change how many places one has while the runner goes on (see
@@ -232,7 +234,8 @@ already fixed is `closed`: finished, with no PR merged.
   queued ticket merges, and `conductor queue hold <ticket> --clear` ends the hold (see
   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
-  `let_merges_finish`), `conductor_queue_resume`, `conductor_queue_wait`,
+  `let_merges_finish`, `in_flight`, `except`), `conductor_queue_resume`, `conductor_pause_run`,
+  `conductor_queue_wait`,
   `conductor_queue_report` (`milestone`, `repo`),
   `conductor_queue_pool_list`, `conductor_queue_pool_set` (`pool`, `capacity`, `for`),
   `conductor_queue_pool_reset` (`pool`), `conductor_queue_pool_assign` (`workflow`, `pool`, `repo`,
@@ -305,7 +308,7 @@ fields stay as they are. Conductor says what a state means; the client decides h
 ## Pause and resume
 
 `conductor queue pause` holds the queue while the runner stays up (#4040). Runs in flight keep
-going; the queue stops starting new work.
+going, unless `--in-flight` pauses them too; the queue stops starting new work.
 
 - **What keeps going.** Each poll still records the runs that end and moves their items on
   (`running` to `gated`, `approved` or failed), resumes runs whose engine died, gives the runs that
@@ -317,6 +320,19 @@ going; the queue stops starting new work.
 - **`--reason <text>`** (at most 200 characters) is shown with the pause. **`--for <duration>`**
   (`30m`, `2h`, `1d`, at most 30 days) ends the pause by itself; without it the pause lasts until
   `conductor queue resume`. Pausing a paused queue replaces the pause.
+- **`--in-flight`** (#3911) also pauses the run of each item under way at its next step: ticket
+  runs, preparations and merges. The step that runs finishes first, as with
+  [`workflow pause`](#pausing-a-run). The pause is asked for by `queue pause`. A run someone had
+  paused before is left as it is, and the answer says so. The pause records only the runs it
+  paused itself. `queue resume` resumes exactly those, before anything new starts, then lifts the
+  pause. A run a person paused stays paused.
+- **`--except <ticket>...`** (#3911) leaves the named tickets out, as `N` or `repo#N`. They start,
+  go on and merge as usual, and go first in a pool's line. Every other item is held by the
+  host's start check. A ticket no item has yet is left out once it is added. Under such a pause,
+  the runs of other items that already started go on and may still get pool places, unless
+  `--in-flight` pauses them too.
+- **Both together.** `queue pause --except 4351 --in-flight` pauses everything but ticket 4351,
+  runs in flight included. Without either option `queue pause` works as before.
 - **Stored, not in the runner.** The pause has a table of its own, apart from the runner's lease.
   So it holds with no runner running, `queue run` leaves it in place, and it outlasts `queue stop`
   + `queue run`. A pause whose `until` has passed reads as no pause, with or without a runner.
@@ -325,30 +341,64 @@ going; the queue stops starting new work.
   `approved` one while merges wait) says `the queue pause (`conductor queue resume`)` in WAITS ON.
   The JSON (`--json`, `conductor_queue_status`) has it as `runner.pause`, and `GET /api/queue` as
   `runner_status.pause` (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
-  "reason", "until"}}`. The API server's `queue_changed` event fires on a pause and a resume.
+  "reason", "until"}}`. The pause also has `except` and `paused_runs`, the runs `--in-flight`
+  paused. `queue status` prints an except-mode pause as `Queue paused except for <tickets> since
+  ...`. The API server's `queue_changed` event fires on a pause and a resume.
 - **`in_flight`.** The status JSON's `in_flight` is true while an item is `running` or
   `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
   held with `queue hold --after`, and the queue isn't paused or its pause lets merges finish).
-  A `gated` item doesn't count: it waits for a person. A script waits for
+  A `gated` item doesn't count: it waits for a person. Nor does an item whose run is paused: it
+  is idle until its run is resumed. A script waits for
   `in_flight` to be false to know a paused queue has drained; `scripts/release/finish.sh` does
-  before installing a release.
+  before installing a release, unless it is given `--in-flight`.
 - **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing
   in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
   conductor queue resume`.
-- **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`) and
-  `conductor_queue_resume`; `PUT` and `DELETE /api/queue/pause`
+- **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`, `in_flight`,
+  `except`) and `conductor_queue_resume`; `PUT` and `DELETE /api/queue/pause`
   ([body](user-guides/getting-started-web.md#changing-the-queue)).
 
 | | `queue pause` | `queue stop` |
 |---|---|---|
 | The runner | keeps running | exits at its next poll |
-| Runs in flight | keep going, and their end is recorded | keep going; nothing records their end until `queue run` |
+| Runs in flight | keep going, and their end is recorded; with `--in-flight` they pause at their next step | keep going; nothing records their end until `queue run` |
 | Approved items | wait, or merge with `--let-merges-finish` | wait for a runner |
 | New ticket runs and checks | none | none |
 | Ends with | `queue resume`, or `--for` running out | `queue run` |
 | Stored | yes; outlasts a runner restart | as a request to the live runner only |
 
-The pause holds the queue, not its runs: a run in flight goes on to its end.
+The pause holds the queue, not its runs: a run in flight goes on to its end, unless `--in-flight`
+pauses it.
+
+## Pausing a run
+
+`conductor workflow pause <run> [--reason <text>]` pauses a run at its next step (#3911). So do
+`conductor_pause_run` and `POST /api/workflows/runs/{id}/pause`.
+
+- **The step that runs finishes first.** Then the run waits, paused, and its engine process ends.
+  The answer names that step. An agent step can take a while.
+- **A run with no step running pauses at once:** one that waits at a gate, for a pool place or for
+  a usage reset. The answer names the step it goes on with.
+- **The whole tree pauses.** The pause is kept on the root run, so pausing a child run pauses its
+  root. A second pause keeps the first, with its `by`, reason and time.
+- **A gate of a paused run can still be answered.** The answer counts after the resume.
+- **Resuming.** `conductor workflow resume <run>` goes on from the next step, on the conductor
+  installed then. Before the pause took effect, it takes the pause back and the run goes on. A
+  queue item's paused run is resumed by the queue runner where it paused; the resume takes no
+  step, model, `--restart` or `--force`.
+- **Refused** for a run that ended or is being cancelled. Nothing changes.
+
+A paused run is not a failure and asks nobody for anything:
+
+- **Waits.** `conductor workflow wait` keeps waiting through a pause, with the same exit codes.
+  Its answer and `queue status` show the run as paused, with who paused it, why, since when and the
+  step it goes on with. The item's `wait` is `{"resource": {"kind": "paused", "by", "reason",
+  "since", "step"}}`. It isn't in "needs you", and `queue wait` gives the item the cause
+  `run_paused`, not a failure.
+- **It is idle.** A paused item holds no pool place and doesn't count as in flight: it doesn't make
+  `in_flight` in `queue status --json` true. So `scripts/release/finish.sh` and the release run don't
+  wait for it. The release run's `check-release-ready` still counts an unmerged item on the release
+  branch.
 
 ## Changing a pool's size live
 
@@ -528,7 +578,7 @@ such as an unknown repo.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, `items` and `nothing_to_ignore` (see `--ignore`).
   Each item has `ignored`, `cause` (`gate`,
-  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.

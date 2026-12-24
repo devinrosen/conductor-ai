@@ -997,11 +997,12 @@ pub struct PauseWorkflowRequest {
     ),
     tag = "workflows",
 )]
-/// Pause a workflow run at its next step (#3911): the step that runs finishes first, then the run
-/// waits, paused, and its process ends. The pause is of the run's whole tree, kept on its root, and
-/// it isn't a failure or a wait for a person. `POST /api/workflows/runs/{id}/resume` takes it back
-/// before it took effect, or goes on from the step the run paused before. Who pauses is the user
-/// the server runs as.
+/// Pause a workflow run at its next step.
+///
+/// The step that runs finishes first (#3911), then the run waits, paused, and its process ends.
+/// The pause is of the run's whole tree, kept on its root, and it isn't a failure or a wait for a
+/// person. `POST /api/workflows/runs/{id}/resume` takes it back before it took effect, or goes on
+/// from the step the run paused before. Who pauses is the user the server runs as.
 pub async fn pause_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
