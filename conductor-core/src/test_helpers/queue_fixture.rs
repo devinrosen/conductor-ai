@@ -96,6 +96,7 @@ const AHEAD_HOURS: i64 = 4;
 /// (#4220; [`mark_settling`] seeds one for the tests of that hold). Its running step reports no
 /// progress (#4123), which would make it a stalled one. [`UNSET_IN_DELAY`] is the rest.
 pub const UNSET_IN_STATUS: &[&str] = &[
+    "items[].blocker_warnings",
     "items[].check.settling_until",
     "items[].person_request.claim.by.name",
     "items[].running_step.last_output_at",
@@ -109,6 +110,7 @@ pub const UNSET_IN_STATUS: &[&str] = &[
 /// [`UNSET_IN_STATUS`] for `GET /api/queue`, whose items have those fields in their `detail`
 /// (#4147), and the fields of runkon's own that no seeded item or runner has.
 pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
+    "items[].detail.blocker_warnings",
     "items[].attempts",
     "items[].base_conflict",
     "items[].claim",
