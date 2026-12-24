@@ -979,7 +979,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 18] = [
+        let expected: [(&str, &[&str]); 19] = [
             (
                 "QueueView",
                 &[

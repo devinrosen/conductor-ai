@@ -13,6 +13,7 @@ use crate::queue::{
     RecheckRefusalReason, RecheckStatus,
 };
 use crate::waits::{ResourceWait, Wait};
+use runkon_queue::QueueHost as _;
 
 impl Fixture {
     fn newest_check(&self) -> Launch {
