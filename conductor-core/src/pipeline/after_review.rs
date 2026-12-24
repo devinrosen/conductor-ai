@@ -41,11 +41,23 @@ pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
         Ok(Some(p)) if p.ci.as_ref().is_some_and(|ci| !ci.pr_checks) => {
             "pipeline.toml says `[ci] pr_checks = false`: no CI runs on the repo's PRs".to_string()
         }
-        Ok(_) if !has_ran_step(root) => format!(
-            "no workflow in {WORKFLOWS} has a step named `{RAN}<check>`, so CI doesn't say what \
-             it ran"
-        ),
-        Ok(_) => return None,
+        Ok(_) => {
+            let (found, unread) = scan_ran_steps(root);
+            if found {
+                return None;
+            }
+            let mut why = format!(
+                "no workflow in {WORKFLOWS} has a step named `{RAN}<check>`, so CI doesn't say \
+                 what it ran"
+            );
+            if !unread.is_empty() {
+                why.push_str(&format!(
+                    " (could not read or parse: {})",
+                    unread.join("; ")
+                ));
+            }
+            why
+        }
     };
     let file = if cfg.config_file.is_empty() {
         VERIFY_CONFIG_PATH
@@ -57,35 +69,51 @@ pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
     ))
 }
 
-/// Whether a workflow of the checkout has a `ran: <check>` step. A file that can't be read or
-/// parsed counts as having none.
-fn has_ran_step(root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(root.join(WORKFLOWS)) else {
-        return false;
+/// Whether a workflow of the checkout has a `ran: <check>` step, and what went wrong reading the
+/// ones that couldn't be read or parsed (`<file>: <error>`). A folder that isn't there has none.
+fn scan_ran_steps(root: &Path) -> (bool, Vec<String>) {
+    let dir = root.join(WORKFLOWS);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (false, Vec::new()),
+        Err(e) => return (false, vec![format!("{WORKFLOWS}: {e}")]),
     };
-    entries
+    let mut unread = Vec::new();
+    let mut found = false;
+    for path in entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml"))
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|text| names_a_ran_step(&text))
+    {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        match std::fs::read_to_string(&path) {
+            Err(e) => unread.push(format!("{WORKFLOWS}/{name}: {e}")),
+            Ok(text) => match names_a_ran_step(&text) {
+                Ok(true) => found = true,
+                Ok(false) => {}
+                Err(e) => unread.push(format!("{WORKFLOWS}/{name}: {e}")),
+            },
+        }
+    }
+    (found, unread)
 }
 
-fn names_a_ran_step(yaml: &str) -> bool {
-    let Ok(workflow) = serde_yml::from_str::<Value>(yaml) else {
-        return false;
-    };
+fn names_a_ran_step(yaml: &str) -> Result<bool, serde_yml::Error> {
+    let workflow = serde_yml::from_str::<Value>(yaml)?;
     let Some(jobs) = workflow.get("jobs").and_then(Value::as_mapping) else {
-        return false;
+        return Ok(false);
     };
-    jobs.iter()
+    Ok(jobs
+        .iter()
         .filter_map(|(_, job)| job.get("steps").and_then(Value::as_sequence))
         .flatten()
         .filter_map(|step| step.get("name").and_then(Value::as_str))
         .any(|name| {
             name.strip_prefix(RAN)
                 .is_some_and(|check| !check.trim().is_empty())
-        })
+        }))
 }
 
 #[cfg(test)]
@@ -130,6 +158,22 @@ mod tests {
             assert!(p.starts_with(".conductor/verify.toml: after_review"), "{p}");
             assert!(p.contains("no workflow in .github/workflows"), "{p}");
         }
+    }
+
+    #[test]
+    fn a_workflow_that_does_not_parse_is_named_in_the_refusal() {
+        let p = problem(
+            QUICK,
+            &[(".github/workflows/bad.yml", "jobs: [\n  \"ran: x\"")],
+        )
+        .unwrap();
+        assert!(p.contains("no workflow in .github/workflows"), "{p}");
+        assert!(
+            p.contains("could not read or parse: .github/workflows/bad.yml: "),
+            "{p}"
+        );
+        let p = problem(QUICK, &[]).unwrap();
+        assert!(!p.contains("could not read or parse"), "{p}");
     }
 
     #[test]

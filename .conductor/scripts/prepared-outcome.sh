@@ -56,7 +56,7 @@ OUT=$(jq -c '
   | last_of("verify-build") as $build
   | last_of("merged-checks") as $checks
   | last_of("merged-suites") as $device
-  | last_of("wait-for-merged-checks") as $wait
+  | ([ $e[] | select(.step == "wait-for-merged-checks" or .step == "wait-for-ci-merged-checks") ] | last) as $wait
   | last_of("wait-for-refused-checks") as $refused
   | (if $sync != null and ($sync | marked("base_synced")) then "true" else "false" end) as $moved
   | if $read != null and ($read | marked("prepare_again")) then

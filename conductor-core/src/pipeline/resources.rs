@@ -71,6 +71,7 @@ pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     "wait-for-approval-checks",
     // merge-prepared.wf
     "wait-for-merged-checks",
+    "wait-for-ci-merged-checks",
     "wait-for-refused-checks",
     // prepare-merge.wf
     "wait-for-pr-checks",
@@ -446,6 +447,7 @@ mod tests {
         assert_eq!(table["wait-for-pr-checks"], "board");
         assert_eq!(table["my-deploy-wait"], EXTERNAL_POOL);
         assert_eq!(table["wait-for-merged-checks"], EXTERNAL_POOL);
+        assert_eq!(table["wait-for-ci-merged-checks"], EXTERNAL_POOL);
 
         // And a workflow file's own `resource` wins over both.
         let mut def = def(

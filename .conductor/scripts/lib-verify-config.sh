@@ -270,11 +270,12 @@ vc_load() {
 # vc_after_review_quick WHO — succeeds when verify.toml says after_review = "quick" (#4367), which
 # leaves the full tests after a review fix or a base merge to CI. A file that can't be read (a
 # conductor older than 0.44.0 refuses the key) counts as "full", with a warning on stderr that
-# names WHO, the calling script. Calls vc_load.
+# names WHO, the calling script, and returns 2 with VC_ERROR set; returns 1 when the file was read
+# and doesn't say "quick". Calls vc_load.
 vc_after_review_quick() {
   if ! vc_load; then
     echo "WARNING: $1: after_review can't be read, so the full checks run: ${VC_ERROR}" >&2
-    return 1
+    return 2
   fi
   [ "${VC_AFTER_REVIEW:-full}" = "quick" ]
 }

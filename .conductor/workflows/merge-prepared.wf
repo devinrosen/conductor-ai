@@ -83,13 +83,13 @@ workflow merge-prepared {
         }
 
         unless verify-build.has_failures {
-          script wait-for-merged-checks {
+          script wait-for-ci-merged-checks {
             run     = ".conductor/scripts/wait-for-pr-checks"
             env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
             timeout = 3000
           }
 
-          if wait-for-merged-checks.checks_green {
+          if wait-for-ci-merged-checks.checks_green {
             script merged-checks {
               run     = ".conductor/scripts/acceptance-checks"
               env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }

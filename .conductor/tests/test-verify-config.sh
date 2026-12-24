@@ -733,7 +733,7 @@ case "$STDOUT" in "rc=1"*"verify.toml:1: after_review must be"*) ;; *) fail "a b
 
 case_begin "after_review: a file the conductor can't read counts as full"
 lc 'after_reviewed = "quick"' "$CI_RAN"'vc_after_review_quick me 2>&1; echo "rc=$?"'
-case "$STDOUT" in "WARNING: me: after_review can't be read"*"rc=1") ;; *) fail "$STDOUT" ;; esac
+case "$STDOUT" in "WARNING: me: after_review can't be read"*"rc=2") ;; *) fail "$STDOUT" ;; esac
 
 # --- the stage runner's keys (#4114): the shell variables stay as they were ----------------
 

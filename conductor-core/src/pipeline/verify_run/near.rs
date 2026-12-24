@@ -46,8 +46,8 @@ pub enum Near {
 enum Rule {
     Full(&'static str),
     Docs,
-    /// `(crate, filter, may be empty)`; none for a deleted test file.
-    Tests(Vec<(String, String, bool)>),
+    /// None for a deleted test file.
+    Tests(Vec<NearTests>),
 }
 
 /// The tests near the files `changed`. `exists` says whether a file is still there.
@@ -62,7 +62,7 @@ pub fn near(
             "verify.toml has [commands], so no test can be picked by its file".into(),
         );
     }
-    let mut found: Vec<(String, String, bool)> = Vec::new();
+    let mut found: Vec<NearTests> = Vec::new();
     let mut only_docs = true;
     for path in changed {
         match rule(path, cfg, crates, &exists) {
@@ -85,18 +85,18 @@ pub fn near(
         crates
             .iter()
             .filter_map(|c| {
-                let of: Vec<_> = found.iter().filter(|(k, _, _)| *k == c.name).collect();
+                let of: Vec<&NearTests> = found.iter().filter(|t| t.krate == c.name).collect();
                 if of.is_empty() {
                     return None;
                 }
-                let filters: Vec<String> = of.iter().map(|(_, f, _)| format!("({f})")).collect();
+                let filters: Vec<String> = of.iter().map(|t| format!("({})", t.filter)).collect();
                 Some(NearTests {
                     krate: c.name.clone(),
                     filter: match of.as_slice() {
-                        [one] => one.1.clone(),
+                        [one] => one.filter.clone(),
                         _ => filters.join(" | "),
                     },
-                    may_be_empty: of.iter().all(|(_, _, empty)| *empty),
+                    may_be_empty: of.iter().all(|t| t.may_be_empty),
                 })
             })
             .collect(),
@@ -132,7 +132,11 @@ fn rule(
         return Rule::Tests(
             named
                 .into_iter()
-                .map(|(krate, filter)| (krate.to_string(), filter.to_string(), false))
+                .map(|(krate, filter)| NearTests {
+                    krate: krate.to_string(),
+                    filter: filter.to_string(),
+                    may_be_empty: false,
+                })
                 .collect(),
         );
     }
@@ -150,7 +154,7 @@ fn tests_of_rust_file(
     path: &str,
     crates: &[CrateDir],
     exists: &impl Fn(&str) -> bool,
-) -> Option<Vec<(String, String, bool)>> {
+) -> Option<Vec<NearTests>> {
     let krate = crate_of(path, crates)?;
     let dir = &crates.iter().find(|c| c.name == krate)?.dir;
     let in_crate = if dir == "." {
@@ -174,7 +178,11 @@ fn tests_of_rust_file(
         }
         _ => return None,
     };
-    Some(vec![(krate.to_string(), filter, true)])
+    Some(vec![NearTests {
+        krate: krate.to_string(),
+        filter,
+        may_be_empty: true,
+    }])
 }
 
 #[cfg(test)]
@@ -201,18 +209,19 @@ cli = "binary(data)"
     }
 
     /// `(crate, filter, may be empty)` of a fix that has near tests.
-    fn tests(changed: &[&str]) -> Vec<(String, String, bool)> {
+    fn tests(changed: &[&str]) -> Vec<NearTests> {
         match near_in(CONFIG, changed, &[]) {
-            Near::Tests(t) => t
-                .into_iter()
-                .map(|t| (t.krate, t.filter, t.may_be_empty))
-                .collect(),
+            Near::Tests(t) => t,
             other => panic!("{changed:?}: {other:?}"),
         }
     }
 
-    fn one(krate: &str, filter: &str, empty: bool) -> Vec<(String, String, bool)> {
-        vec![(krate.to_string(), filter.to_string(), empty)]
+    fn one(krate: &str, filter: &str, empty: bool) -> Vec<NearTests> {
+        vec![NearTests {
+            krate: krate.to_string(),
+            filter: filter.to_string(),
+            may_be_empty: empty,
+        }]
     }
 
     #[test]

@@ -1098,7 +1098,7 @@ A step that waits for GitHub's CI does no work on this machine. So that it doesn
 does, it takes a place in the built-in `external` pool (#4274). The pool has no limit: every step gets
 a place at once, and nobody waits for one. It only shows who waits on what.
 
-- **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks` and
+- **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks`, `wait-for-ci-merged-checks` and
   `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
   `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
   `wait-for-rereview-checks` and `wait-for-start-conflict-checks` (prepare-merge),

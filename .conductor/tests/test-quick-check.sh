@@ -110,7 +110,8 @@ exec $REAL "\$@"
 S
 chmod +x "$STUB/bin/old"
 quick VERIFY_CONFIG_CONDUCTOR="$STUB/bin/old"
-assert_full "after_review isn't"
+assert_full "verify.toml can't be read: "
+assert_full "unknown key"
 assert_stderr_contains "unknown key"
 assert_nothing_ran
 

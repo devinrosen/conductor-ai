@@ -41,7 +41,13 @@ full() {
     mode: "full", reason: $why, head: "", passed: false, checks: [], failures: []}')"
 }
 
-vc_after_review_quick quick-check || full 'after_review isn'\''t "quick" in .conductor/verify.toml'
+rc=0
+vc_after_review_quick quick-check || rc=$?
+case "${rc}" in
+  0) ;;
+  2) full "verify.toml can't be read: ${VC_ERROR}" ;;
+  *) full 'after_review isn'\''t "quick" in .conductor/verify.toml' ;;
+esac
 
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"

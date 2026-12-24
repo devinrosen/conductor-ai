@@ -719,7 +719,7 @@ otherwise: `quick-check`, `verify`, `verify-build`, `verify-lint`, `verify-test`
 ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
 The base's steps that wait for CI checks take a place in the `external` pool, which has no limit
-(#4274): `wait-for-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
+(#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
 `wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-approval-checks`, `wait-for-fix-checks`,
 `wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and
 `wait-for-release-checks` ([docs/queue.md](../docs/queue.md#the-external-pool)).
