@@ -8,6 +8,7 @@ use crate::github::MergedPr;
 use crate::process_utils::output_within;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
+use super::derived_data;
 use super::types::Worktree;
 
 /// Structured result of a pre-creation health check on the base branch.
@@ -1040,14 +1041,27 @@ pub(crate) fn skip_for_live_run(
 /// Remove the git worktree directory and delete the associated branch.
 /// Both operations are best-effort: failures are logged but not propagated because the
 /// worktree or branch may already be gone (e.g. manually removed).
-pub(super) fn remove_git_artifacts(repo_path: &str, worktree_path: &str, branch: &str) {
-    remove_worktree_dir(repo_path, worktree_path);
+/// `derived_data` is as in [`remove_worktree_dir`].
+pub(super) fn remove_git_artifacts(
+    repo_path: &str,
+    worktree_path: &str,
+    branch: &str,
+    derived_data: Option<&Path>,
+) {
+    remove_worktree_dir(repo_path, worktree_path, derived_data);
     delete_local_branch(repo_path, branch);
 }
 
 /// Remove a git worktree directory (`git worktree remove --force`, with an fs fallback).
+/// Once it is gone, also remove the Xcode build folders of its projects from `derived_data`;
+/// `None` leaves them alone.
 /// Best-effort: failures are logged but not propagated.
-pub(super) fn remove_worktree_dir(repo_path: &str, worktree_path: &str) {
+pub(super) fn remove_worktree_dir(
+    repo_path: &str,
+    worktree_path: &str,
+    derived_data: Option<&Path>,
+) {
+    let worktree_forms = derived_data::path_forms(Path::new(worktree_path));
     if Path::new(worktree_path).exists() {
         match git_in(repo_path)
             .args(["worktree", "remove", worktree_path, "--force"])
@@ -1101,6 +1115,13 @@ pub(super) fn remove_worktree_dir(repo_path: &str, worktree_path: &str) {
             deregistered = matches!(&res, Ok(o) if o.status.success()),
             "worktree path already gone"
         );
+    }
+
+    // A worktree that is still there may still use its build folders.
+    if let Some(derived_data) = derived_data {
+        if derived_data::is_gone(Path::new(worktree_path)) {
+            derived_data::remove_for_worktree(derived_data, &worktree_forms);
+        }
     }
 }
 
