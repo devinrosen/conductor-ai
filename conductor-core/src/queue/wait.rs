@@ -1529,6 +1529,8 @@ mod tests {
                 reason: Some("cutting a release".into()),
                 for_: None,
                 let_merges_finish,
+                in_flight: false,
+                except: Vec::new(),
             },
             Utc::now(),
         )
