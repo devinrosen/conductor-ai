@@ -161,6 +161,11 @@ pub enum GithubCommands {
 #[derive(Subcommand)]
 pub enum ServerCommands {
     /// Serve the API in the foreground, on 127.0.0.1:3000 by default
+    ///
+    /// The server answers only under host names it knows. At the start it adds this machine's
+    /// Tailscale names, from `tailscale status --json`. When a request over Tailscale gets a 403
+    /// with the code foreign_host, look for "No Tailscale host names" in the log of the start, or
+    /// list the name in `[server] hosts` in config.toml.
     Run {
         /// IP address to bind. Wins over CONDUCTOR_HOST [default: 127.0.0.1]
         #[arg(long, value_name = "IP")]
@@ -179,9 +184,13 @@ pub enum ServerCommands {
     /// waits until it answers /health. It replaces an agent with that name, also one set up by
     /// hand, and refuses while another conductor server runs.
     ///
-    /// The agent stores the options, a PATH with gh, git, claude and tmux, and CONDUCTOR_HOME when
-    /// it is set, but no other variable. Installing again without the options goes back to the
-    /// defaults. The server's token stays in its file (`conductor server token`).
+    /// The agent stores the options, a PATH, and CONDUCTOR_HOME when it is set, but no other
+    /// variable. When it replaces an agent that has others, it names them and says how to set one
+    /// again. Installing again without the address options goes back to their defaults. The
+    /// server's token stays in its file (`conductor server token`).
+    ///
+    /// The PATH is that of the replaced agent, or a list of standard folders for a new one. A
+    /// folder of your own PATH is added only when gh, git, claude or tmux is found nowhere else.
     ///
     /// The agent runs only while you are logged in on the Mac.
     Install {
@@ -194,6 +203,9 @@ pub enum ServerCommands {
         /// Start with a server token on a non-loopback address without a TLS terminator
         #[arg(long)]
         allow_plain_http: bool,
+        /// Store exactly this PATH, instead of the replaced agent's or the standard folders
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        path: Option<String>,
     },
     /// Stop the launchd agent and remove it. The log and the token stay
     Uninstall,
@@ -411,7 +423,7 @@ pub enum QueueCommands {
     /// runner is gone, or the wait times out. Reads the database, and writes only which slow and
     /// stalled steps it has reported
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -426,6 +438,12 @@ pub enum QueueCommands {
         /// --timeout can wait forever once the queue is empty
         #[arg(long, value_name = "EVENTS", value_delimiter = ',')]
         exit_on: Vec<conductor_core::queue::QueueWaitEvent>,
+        /// Don't end the wait for what this ticket needs a person for now: its open gate, its
+        /// failure or sign-off, or its ready-check hold (repeat for more tickets). `<repo>#<n>`, a
+        /// bare number, a ticket ULID or a queue item id. Anything else it needs a person for later
+        /// ends the wait
+        #[arg(long, value_name = "TICKET")]
+        ignore: Vec<String>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -725,8 +743,14 @@ pub enum PoolCommands {
         /// doesn't run, and the exit code is 75. Without it, it waits as long as it takes
         #[arg(long, value_name = "DURATION")]
         max_wait: Option<String>,
-        /// The command and its arguments, after `--`. The pool list shows the program's
-        /// name only
+        /// What the command is for, such as "Test the parser". The pool list and `queue status`
+        /// show it in front of the program's name, cut to 80 characters. Everyone who can see the
+        /// pool list sees it, so it must not hold a secret. Without it, a command started outside
+        /// a run in a registered worktree shows that worktree
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// The command and its arguments, after `--`. The pool list shows the program's name and
+        /// none of the arguments
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
@@ -1684,6 +1708,16 @@ mod tests {
         assert!(server_command(&["install", "--port", "0"]).is_err());
     }
 
+    #[test]
+    fn server_install_takes_a_path() {
+        match server_command(&["install", "--path", "/a:/b"]).unwrap() {
+            ServerCommands::Install { path, .. } => assert_eq!(path.as_deref(), Some("/a:/b")),
+            _ => panic!("expected install"),
+        }
+        assert!(server_command(&["install", "--path", ""]).is_err());
+        assert!(server_command(&["run", "--path", "/a"]).is_err());
+    }
+
     /// The `--allow-plain-http` of `conductor server run` with `args`.
     fn server_run_args(args: &[&str]) -> Result<bool, clap::Error> {
         let argv = ["conductor", "server", "run"].iter().chain(args);
@@ -1874,11 +1908,13 @@ mod tests {
                 repo,
                 timeout,
                 exit_on,
+                ignore,
                 json,
             } => {
                 assert_eq!(repo, ["a", "b"]);
                 assert_eq!(timeout, Some(5));
                 assert!(exit_on.is_empty());
+                assert!(ignore.is_empty());
                 assert!(!json);
             }
             _ => panic!("expected wait"),
@@ -1899,6 +1935,10 @@ mod tests {
                     QueueWaitEvent::RunnerGone
                 ]
             ),
+            _ => panic!("expected wait"),
+        }
+        match queue_command(&["wait", "--ignore", "a#1", "--ignore", "2"]) {
+            QueueCommands::Wait { ignore, .. } => assert_eq!(ignore, ["a#1", "2"]),
             _ => panic!("expected wait"),
         }
         let err = Cli::try_parse_from(["conductor", "queue", "wait", "--exit-on", "gate,nope"])
@@ -2094,9 +2134,12 @@ mod tests {
             "simulator",
             "--max-wait",
             "10m",
+            "--label",
+            "Test the parser",
             "--",
             "sh",
             "--max-wait",
+            "--label",
         ];
         match queue_command(&argv) {
             QueueCommands::Pool {
@@ -2104,12 +2147,14 @@ mod tests {
                     PoolCommands::Run {
                         pool,
                         max_wait,
+                        label,
                         command,
                     },
             } => {
                 assert_eq!(pool, "simulator");
                 assert_eq!(max_wait.as_deref(), Some("10m"));
-                assert_eq!(command, ["sh", "--max-wait"]);
+                assert_eq!(label.as_deref(), Some("Test the parser"));
+                assert_eq!(command, ["sh", "--max-wait", "--label"]);
             }
             _ => panic!("expected pool run"),
         }

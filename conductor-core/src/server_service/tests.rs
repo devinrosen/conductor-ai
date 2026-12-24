@@ -7,7 +7,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::environment::{tests::caller, InstallOptions};
+use super::environment::{
+    tests::{caller, tool},
+    InstallOptions,
+};
 use super::launchd::Launchd;
 use super::*;
 use crate::process_registry::ProcessKind;
@@ -170,23 +173,61 @@ impl Mac {
 
     /// Without the listener's address the default one applies, which this machine may use.
     fn spec(&self) -> ServiceSpec {
-        let options = InstallOptions {
-            port: Some(self.health.address.port()),
-            ..InstallOptions::default()
-        };
-        caller(&self.home(), &[]).spec(options).unwrap().0
+        self.spec_from(&[], None).0
     }
 
-    /// The plan for [`Self::spec`]. The listener has the address before the agent does, unlike a
-    /// real server, so planning goes through a port that is free.
+    /// The spec and warnings of `conductor server install`, called with the environment `vars` and
+    /// `--path`, for the agent that is installed now.
+    fn spec_from(&self, vars: &[(&str, &str)], path: Option<&str>) -> (ServiceSpec, Vec<String>) {
+        let options = InstallOptions {
+            port: Some(self.health.address.port()),
+            path: path.map(str::to_string),
+            ..InstallOptions::default()
+        };
+        let replaced = self.service().installed_path().unwrap();
+        caller(&self.home(), vars)
+            .spec(options, replaced.as_deref())
+            .unwrap()
+    }
+
+    /// The plan for [`Self::spec`].
     fn plan(&self, servers: &[ProcessRecord]) -> Result<InstallPlan> {
+        self.plan_for(self.spec(), servers)
+    }
+
+    /// The plan for `spec`. The listener has the address before the agent does, unlike a real
+    /// server, so planning goes through a port that is free.
+    fn plan_for(&self, spec: ServiceSpec, servers: &[ProcessRecord]) -> Result<InstallPlan> {
         let free = ServiceSpec {
             port: Some(free_port()),
-            ..self.spec()
+            ..spec.clone()
         };
         let mut plan = self.service().plan_install(free, servers)?;
-        plan.spec = self.spec();
+        plan.spec = spec;
         Ok(plan)
+    }
+
+    /// Install `spec`, and return the `PATH` that the agent's file then has.
+    fn stored_path(&self, spec: ServiceSpec) -> String {
+        let plan = self.plan_for(spec, &[]).unwrap();
+        self.service().install(plan).unwrap();
+        self.service().installed_path().unwrap().unwrap()
+    }
+
+    /// The folder of the `conductor` that is installed.
+    fn program_dir(&self) -> String {
+        let dir = self.home().join("checkout/target/debug");
+        dir.to_str().unwrap().to_string()
+    }
+
+    /// A new folder `name` with the programs `tools`.
+    fn bin(&self, name: &str, tools: &[&str]) -> String {
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in tools {
+            tool(&dir, name);
+        }
+        dir.to_str().unwrap().to_string()
     }
 
     fn install(&self) -> Started {
@@ -249,6 +290,18 @@ fn conductor_web(token: &str) -> String {
     )
 }
 
+/// The body of an agent with `vars` in its environment.
+fn agent_with(vars: &[(&str, &str)]) -> String {
+    let vars: String = vars
+        .iter()
+        .map(|(name, value)| format!("<key>{name}</key><string>{value}</string>"))
+        .collect();
+    format!(
+        "<key>Program</key><string>/usr/bin/true</string>\
+         <key>EnvironmentVariables</key><dict>{vars}</dict>"
+    )
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -275,8 +328,9 @@ fn the_plist_holds_the_program_the_log_and_nothing_else_of_the_environment() {
         host: Some("0.0.0.0".parse().unwrap()),
         port: Some(4000),
         allow_plain_http: true,
+        path: None,
     };
-    let (spec, _) = caller(home.path(), &vars).spec(options).unwrap();
+    let (spec, _) = caller(home.path(), &vars).spec(options, None).unwrap();
     let job = plist::build(&spec).unwrap();
 
     let string = |key: &str| job.get(key).unwrap().as_string().unwrap();
@@ -311,7 +365,16 @@ fn the_plist_holds_the_program_the_log_and_nothing_else_of_the_environment() {
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_string().unwrap()))
         .collect();
-    assert_eq!(env, [("PATH", bin), ("CONDUCTOR_HOME", "/data/conductor")]);
+    let path = ["checkout/target/debug", ".local/bin", ".cargo/bin"]
+        .map(|dir| home.path().join(dir).display().to_string())
+        .join(":");
+    assert_eq!(
+        env,
+        [
+            ("PATH", path.as_str()),
+            ("CONDUCTOR_HOME", "/data/conductor")
+        ]
+    );
     assert_eq!(string("WorkingDirectory"), home.path().to_str().unwrap());
     assert_eq!(job.get("RunAtLoad").unwrap().as_boolean(), Some(true));
     assert_eq!(job.get("KeepAlive").unwrap().as_boolean(), Some(true));
@@ -328,7 +391,7 @@ fn the_plist_holds_the_program_the_log_and_nothing_else_of_the_environment() {
 fn without_options_the_plist_holds_the_bare_command_and_reads_back() {
     let home = tempfile::tempdir().unwrap();
     let (spec, _) = caller(home.path(), &[])
-        .spec(InstallOptions::default())
+        .spec(InstallOptions::default(), None)
         .unwrap();
     let job = plist::build(&spec).unwrap();
     assert_eq!(
@@ -464,6 +527,122 @@ fn install_replaces_an_agent_set_up_by_hand_whatever_it_runs() {
 }
 
 #[test]
+fn install_names_the_variables_it_leaves_out_and_how_to_set_one_again() {
+    let mac = Mac::new();
+    let vars = [
+        ("TAILSCALE_BE_CLI", "value-one"),
+        ("LANG", "value-two"),
+        ("NO_COLOR", "value-three"),
+    ];
+    mac.by_hand(&agent_with(&vars));
+    let (spec, warnings) = mac.spec_from(&[], None);
+    let plan = mac.plan_for(spec, &[]).unwrap();
+    let mut said = format!("{plan:?}\n{}\n", plan.changes.join("\n"));
+    said.push_str(&warnings.join("\n"));
+    let started = mac.service().install(plan).unwrap();
+    assert_eq!(started.notes.len(), 1, "{:?}", started.notes);
+    let note = &started.notes[0];
+    let plist = mac.plist().display().to_string();
+    for expected in [
+        "TAILSCALE_BE_CLI, LANG, NO_COLOR".to_string(),
+        format!("kept as {plist}.bak\n"),
+        format!("EnvironmentVariables in {plist}, "),
+        format!("launchctl bootout gui/501/{LABEL}\n"),
+        format!("launchctl bootstrap gui/501 '{plist}'\n"),
+        "`conductor server restart` doesn't reload".to_string(),
+    ] {
+        assert!(note.contains(&expected), "no {expected:?} in {note}");
+    }
+    let backup = std::fs::read_to_string(format!("{plist}.bak")).unwrap();
+    said.push_str(note);
+    said.push_str(&std::fs::read_to_string(mac.plist()).unwrap());
+    for (_, value) in vars {
+        assert!(backup.contains(value), "{backup}");
+        assert!(!said.contains(value), "{value} in {said}");
+    }
+}
+
+#[test]
+fn the_variables_an_installation_handles_arent_named_as_left_out() {
+    let mac = Mac::new();
+    mac.by_hand(&agent_with(&[
+        ("PATH", "/usr/bin"),
+        ("CONDUCTOR_HOME", "/data"),
+        ("CONDUCTOR_SERVER_TOKEN", "s3cret"),
+        ("CONDUCTOR_WEB_TOKEN", "s3cret"),
+    ]));
+    let notes = mac.install().notes.join("\n");
+    assert!(notes.contains("kept the replaced agent as"), "{notes}");
+    assert!(!notes.contains("doesn't have these variables"), "{notes}");
+}
+
+#[test]
+fn a_session_folder_is_stored_for_neither_a_new_nor_a_replaced_agent() {
+    let tools = ["gh", "git", "claude", "tmux"];
+    // A new agent finds the tools in ~/.local/bin.
+    let mac = Mac::new();
+    let session = mac.bin("session", &tools);
+    let local = mac.bin("home/.local/bin", &tools);
+    let cargo = mac.home().join(".cargo/bin").display().to_string();
+    let callers = format!("{session}:{local}");
+    let vars = [("PATH", callers.as_str())];
+    let new = mac.stored_path(mac.spec_from(&vars, None).0);
+    assert_eq!(new, [mac.program_dir(), local, cargo].join(":"));
+
+    // A replaced one keeps its own PATH, with what is odd in it.
+    let own = mac.bin("own", &tools);
+    let old = format!("/gone:{own}:/gone:relative");
+    mac.by_hand(&agent_with(&[("PATH", &old)]));
+    let expected = format!("{old}:{}", mac.program_dir());
+    // The second time the folder of conductor is there.
+    for _ in 0..2 {
+        let kept = mac.stored_path(mac.spec_from(&vars, None).0);
+        assert_eq!(kept, expected);
+    }
+}
+
+#[test]
+fn a_tool_found_only_through_the_caller_has_its_folder_stored() {
+    let mac = Mac::new();
+    let git = mac.bin("with-git", &["git"]);
+    let gh = mac.bin("with-gh", &["gh"]);
+    let callers = format!("{git}:{gh}");
+    let vars = [("PATH", callers.as_str())];
+    let (spec, warnings) = mac.spec_from(&vars, None);
+    let warnings = warnings.join("\n");
+    assert!(!warnings.contains("`git`"), "{warnings}");
+    assert!(!warnings.contains("`gh`"), "{warnings}");
+    let new = mac.stored_path(spec);
+    // `gh` comes first in the list of tools.
+    assert!(new.ends_with(&format!(":{gh}:{git}")), "{new}");
+
+    mac.by_hand(&agent_with(&[("PATH", "/gone")]));
+    let kept = mac.stored_path(mac.spec_from(&vars, None).0);
+    assert_eq!(kept, format!("/gone:{}:{gh}:{git}", mac.program_dir()));
+}
+
+#[test]
+fn a_given_path_is_stored_as_it_is() {
+    let mac = Mac::new();
+    let some = mac.bin("some", &["gh", "claude", "tmux"]);
+    let session = mac.bin("session", &["git"]);
+    let given = format!("{some}/::relative:{some}:/gone");
+    let vars = [("PATH", session.as_str())];
+    let check = || {
+        let (spec, warnings) = mac.spec_from(&vars, Some(&given));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("`--path` has no `git`"),
+            "{warnings:?}"
+        );
+        assert_eq!(mac.stored_path(spec), given);
+    };
+    check();
+    mac.by_hand(&agent_with(&[("PATH", "/usr/bin:/bin")]));
+    check();
+}
+
+#[test]
 fn install_refuses_while_another_server_runs_and_changes_nothing() {
     let mac = Mac::new();
     mac.by_hand(&conductor_web(""));
@@ -596,6 +775,19 @@ fn an_install_whose_server_never_answers_says_the_agent_stays() {
     assert!(err.contains("config.toml:2: bad"), "{err}");
     assert!(err.contains("The agent stays installed"), "{err}");
     assert!(mac.plist().exists());
+}
+
+#[test]
+fn a_failed_start_still_names_the_variables_left_out() {
+    let mac = Mac::new();
+    mac.health.healthy.store(false, Ordering::SeqCst);
+    mac.by_hand(&agent_with(&[("HTTPS_PROXY", "s3cret")]));
+    let plan = mac.plan(&[]).unwrap();
+    let err = mac.impatient().install(plan).unwrap_err().to_string();
+    assert!(err.contains("HTTPS_PROXY"), "{err}");
+    assert!(err.contains(".plist.bak"), "{err}");
+    assert!(err.contains("launchctl bootstrap gui/501"), "{err}");
+    assert!(!err.contains("s3cret"), "{err}");
 }
 
 // --- restart -------------------------------------------------------------------------------------
