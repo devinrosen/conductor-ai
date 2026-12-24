@@ -137,10 +137,7 @@ fn read(job: &Dictionary) -> Installed {
             .any(|word| word.contains(OLD_PROGRAM) || script_names_old_program(word));
     let by_conductor = runs_server
         && job.keys().all(|key| KEYS.contains(&key.as_str()))
-        && env.is_some_and(|env| {
-            env.keys()
-                .all(|key| key == PATH_VAR || key == HOME_VAR)
-        });
+        && env.is_some_and(|env| env.keys().all(|key| key == PATH_VAR || key == HOME_VAR));
     // The program reads only its own variable.
     let token_vars = if runs_conductor_web {
         [server_token::OLD_ENV_VAR, server_token::ENV_VAR]
