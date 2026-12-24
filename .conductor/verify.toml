@@ -18,10 +18,12 @@ analyze-ux = ["repo=conductor-ai"]
 generate-diagrams = ["repo=conductor-ai"]
 
 # A change under one of these paths runs the listed crates' tests, as a change inside them would (#3607):
-# .config/ holds nextest.toml, whose time limit applies to every crate's tests (#4131). .conductor/
+# .config/ holds nextest.toml, whose time limit applies to every crate's tests (#4131), and
+# rust-toolchain.toml pins the Rust every crate is built with (#4370). .conductor/
 # and pipeline/ run only the tests that read them, in [path_tests] below (a key can't be in both tables).
 [path_crates]
-".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+".config/"            = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
+"rust-toolchain.toml" = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 
 # The tests that read .conductor/ and pipeline/ (#4204): a pipeline-only change runs these instead
 # of both crates' whole suites and clippy.
@@ -40,6 +42,10 @@ conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_re
 [path_tests."pipeline/"]
 conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
 conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
+
+# The test that compares ci.yml's nextest and Rust versions with the pinned ones (#4370).
+[path_tests.".github/workflows/ci.yml"]
+conductor-core = "test(/^tool_versions::/)"
 
 # conductor-cli holds the tests that start `conductor server run` (tests/server.rs).
 [path_tests."conductor-server/"]

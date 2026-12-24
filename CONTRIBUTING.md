@@ -10,7 +10,8 @@ Conductor exists to make AI-assisted development repeatable and observable. The 
 
 ### 1. Prerequisites
 
-- Rust stable toolchain
+- [rustup](https://rustup.rs/), which fetches the Rust version pinned in `rust-toolchain.toml`
+- To run the tests with cargo-nextest, as CI does: `cargo install cargo-nextest --locked` ([Rust and nextest versions](docs/development.md#rust-and-nextest-versions))
 - [GitHub CLI (`gh`)](https://cli.github.com/) — installed and authenticated
 
 ### 2. Clone and build

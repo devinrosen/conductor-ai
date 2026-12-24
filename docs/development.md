@@ -24,6 +24,29 @@ cargo fmt --all                 # Auto-format
 cargo fmt --all --check         # Check formatting (CI gate)
 ```
 
+## Rust and nextest versions
+
+CI and every machine use the same pinned Rust, and at least the same cargo-nextest, so a commit that passes clippy, the format check and the tests in one place passes in the other.
+
+| Tool | Pinned in | What it does |
+|---|---|---|
+| Rust, with clippy and rustfmt | [`rust-toolchain.toml`](../rust-toolchain.toml) | rustup uses exactly this version for every `cargo` and `rustc` call in the checkout, also from `install-cli.sh`, `build.sh` and `restart.sh` |
+| cargo-nextest | `nextest-version` in [`.config/nextest.toml`](../.config/nextest.toml) | an older nextest stops, a newer one runs; `ci.yml` installs exactly this version |
+
+conductor-core's `tool_versions` tests fail when `ci.yml` installs another nextest version, or when one of its steps selects a Rust toolchain. `RUSTUP_TOOLCHAIN` and `cargo +<version>` override the Rust pin, so don't set them for a check that has to match CI.
+
+**Updating a machine:**
+
+- **Rust:** nothing to do. rustup fetches the pinned version at the first `cargo` call in the checkout.
+- **nextest:** run `cargo install cargo-nextest --locked`. Until then an old one exits with 92 and a message like "this repository requires nextest version 0.9.152, but the current version is 0.9.133". verify fails with that message too. It falls back to `cargo test` only where nextest isn't installed.
+
+**Raising the versions** is a PR of its own; a release doesn't do it.
+
+1. Change `channel` in `rust-toolchain.toml`, and `nextest-version` in `.config/nextest.toml` together with every `tool: nextest@…` in `ci.yml`.
+2. For a newer nextest, check that the pinned `taiki-e/install-action` knows that version. If it doesn't, move its pin in the same PR.
+3. Fix the new lints and formatting in the same PR.
+4. Update nextest on every machine that runs verify, before verify runs on the PR.
+
 ## Cargo target directories
 
 Each worktree has its own `target/` (Cargo's default), so parallel worktrees don't fight over a build lock. The cost is that each one recompiles the same crates, which sccache avoids. A worktree's `target/` is deleted with the worktree.
@@ -93,7 +116,7 @@ Each runkon milestone is tried in conductor before runkon publishes it: conducto
 
 ## CI and branch rules
 
-GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers.
+GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers. The jobs that use Rust or nextest print their versions in the `Rust version` and `nextest version` steps ([Rust and nextest versions](#rust-and-nextest-versions)).
 
 | Job | What it runs |
 |---|---|
@@ -108,7 +131,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `rust-toolchain.toml`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
 **Pipeline Base** runs that nested case, about 10 minutes, on its own runner, and the release workflow's suite step (`release-test-suite.sh`) runs it too. It runs when the `pipeline_base` filter matches: `.conductor/**`, `pipeline/**`, `scripts/release/package-base.sh`, `.github/actions/**` or `ci.yml`. `.conductor/**` is wider than Pipeline Scripts' filter because the base also ships workflows, agents, prompts and schemas. Local `run.sh` and verify skip the nested case; run it with `PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh`.
 

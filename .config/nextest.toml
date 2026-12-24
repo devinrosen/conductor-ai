@@ -1,6 +1,10 @@
 # cargo-nextest's config. nextest reads this file by itself, so verify.sh, the release test
 # suite and CI all use it without a flag (#4131). Plain `cargo test` doesn't.
 
+# An older nextest stops with a message, a newer one runs. CI installs exactly this version. To
+# raise it, see docs/development.md, "Rust and nextest versions" (#4370).
+nextest-version = { required = "0.9.152" }
+
 [profile.default]
 # A test is reported as SLOW after 60 seconds, and stopped and failed (TIMEOUT) after 5 periods,
 # 5 minutes. The slowest test takes about 27 seconds in CI. A test that really needs longer gets
