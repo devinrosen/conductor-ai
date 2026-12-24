@@ -1267,32 +1267,36 @@ struct Replies<'a> {
 impl Replies<'_> {
     /// A trusted author actually replied about the file.
     fn trusted_answer(&self, who: &str, file: &str) -> bool {
-        !who.is_empty()
-            && !file.is_empty()
-            && self
-                .trusted
-                .iter()
-                .any(|r| r.author == who && names_file(r, file))
+        self.last_reply(who, file, |_| true).is_some()
     }
 
     /// A person (not an app) with write access replied about the file: the only author whose
     /// reply can answer a Security or critical finding (#3624).
     fn person_answer(&self, who: &str, file: &str) -> bool {
-        !who.is_empty()
-            && !file.is_empty()
-            && self
-                .trusted
-                .iter()
-                .any(|r| r.author == who && r.author_type != "Bot" && names_file(r, file))
+        self.last_reply(who, file, |r| r.author_type != "Bot")
+            .is_some()
     }
 
     /// The last reply about the file that `who` wrote themselves: what a sign-off finding
     /// needs.
     fn own_answer(&self, who: &str, file: &str) -> Option<&TrustedReply> {
+        self.last_reply(who, file, TrustedReply::is_persons_own)
+    }
+
+    /// The last reply by `who` about `file` that `extra` accepts. None for an empty `who` or
+    /// `file`.
+    fn last_reply(
+        &self,
+        who: &str,
+        file: &str,
+        extra: impl Fn(&TrustedReply) -> bool,
+    ) -> Option<&TrustedReply> {
+        if who.is_empty() || file.is_empty() {
+            return None;
+        }
         self.trusted
             .iter()
-            .filter(|_| !who.is_empty() && !file.is_empty())
-            .rfind(|r| r.author == who && r.is_persons_own() && names_file(r, file))
+            .rfind(|r| r.author == who && extra(r) && names_file(r, file))
     }
 
     fn can_answer(&self, who: &str, f: &Finding) -> bool {

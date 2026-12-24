@@ -240,23 +240,26 @@ pub fn acceptance_for_pr(
     pr_number: u64,
     head_sha: &str,
 ) -> Result<AcceptanceLookup> {
-    for (gate, out) in pr_gates(conn, repo_id, pr_number)? {
+    let found = scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
         if out.review_stop_head.eq_ignore_ascii_case(head_sha) {
-            return judge(conn, &gate);
+            return judge(conn, &gate).map(Some);
         }
-    }
-    Ok(AcceptanceLookup::no(format!(
-        "{NO_GATE} for PR #{pr_number} at this commit"
-    )))
+        Ok(None)
+    })?;
+    Ok(found.unwrap_or_else(|| {
+        AcceptanceLookup::no(format!("{NO_GATE} for PR #{pr_number} at this commit"))
+    }))
 }
 
-/// The repo's review-stop gates that were about this PR, newest first, each with the output of
-/// the step that recorded its stop. Gates without a readable stop are left out.
-fn pr_gates(
+/// Walks the repo's review-stop gates that were about this PR, newest first, with the output of
+/// the step that recorded each one's stop, and stops at the first one `visit` returns `Some` for.
+/// Gates without a readable stop are skipped.
+fn scan_pr_gates<T>(
     conn: &Connection,
     repo_id: &str,
     pr_number: u64,
-) -> Result<Vec<(GateRow, StopOutput)>> {
+    mut visit: impl FnMut(GateRow, StopOutput) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     let gates = gates(
         conn,
         "",
@@ -264,17 +267,19 @@ fn pr_gates(
         &format!("{REPO_OF_RUN_SQL} = :id"),
         named_params! { ":id": repo_id },
     )?;
-    let mut found = Vec::new();
+    let pr = pr_number.to_string();
     for gate in gates {
         let Some(stop) = stop_before(conn, &gate)? else {
             continue;
         };
         let out = stop_output(gate.kind, &stop).unwrap_or_default();
-        if out.review_stop_pr == pr_number.to_string() {
-            found.push((gate, out));
+        if out.review_stop_pr == pr {
+            if let Some(found) = visit(gate, out)? {
+                return Ok(Some(found));
+            }
         }
     }
-    Ok(found)
+    Ok(None)
 }
 
 /// The repo of a run: its own, else its worktree's.
@@ -299,14 +304,15 @@ pub fn accepted_tests_for_pr(
 ) -> Result<Vec<AcceptedTest>> {
     let mut tests = Vec::new();
     let mut heads = BTreeSet::new();
-    for (gate, out) in pr_gates(conn, repo_id, pr_number)? {
+    scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
         if !heads.insert(out.review_stop_head.to_ascii_lowercase()) {
-            continue;
+            return Ok(None::<()>);
         }
-        let AcceptanceLookup::Accepted(acceptance) = judge(conn, &gate)? else {
-            continue;
+        let (lookup, outputs) = judge_with_records(conn, &gate)?;
+        let AcceptanceLookup::Accepted(acceptance) = lookup else {
+            return Ok(None);
         };
-        for output in record_outputs(conn, &gate)? {
+        for output in outputs {
             let record: RecordOutput = output
                 .and_then(|o| serde_json::from_str(&o).ok())
                 .unwrap_or_default();
@@ -315,7 +321,8 @@ pub fn accepted_tests_for_pr(
                 t.via == acceptance.via && t.commit.eq_ignore_ascii_case(&acceptance.head_sha)
             }));
         }
-    }
+        Ok(None)
+    })?;
     tests.extend(reply_acceptances(conn, repo_id, pr_number)?);
     Ok(tests)
 }
@@ -475,6 +482,24 @@ fn stop_output(kind: &StopKind, stop: &StopRow) -> Option<StopOutput> {
 
 /// Whether `gate` is an acceptance, and of what.
 fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
+    judge_with_records(conn, gate).map(|(lookup, _)| lookup)
+}
+
+/// [`judge`], and the outputs of the gate's record steps it read, empty unless it accepted.
+fn judge_with_records(
+    conn: &Connection,
+    gate: &GateRow,
+) -> Result<(AcceptanceLookup, Vec<Option<String>>)> {
+    let mut records = Vec::new();
+    let lookup = judge_into(conn, gate, &mut records)?;
+    Ok((lookup, records))
+}
+
+fn judge_into(
+    conn: &Connection,
+    gate: &GateRow,
+    records: &mut Vec<Option<String>>,
+) -> Result<AcceptanceLookup> {
     let Some(approved_at) = gate.approved_at.as_deref() else {
         return Ok(AcceptanceLookup::no(if gate.status == "waiting" {
             "the review stop has not been answered"
@@ -527,6 +552,7 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
             "the approved review stop recorded no findings",
         ));
     }
+    *records = record_outputs(conn, gate)?;
     Ok(AcceptanceLookup::Accepted(Box::new(ReviewAcceptance {
         run_id: gate.run_id.clone(),
         gate_step_id: gate.id.clone(),
@@ -539,7 +565,7 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
         findings: out.review_stop_findings,
         sign_offs: out.review_stop_sign_offs,
         via: gate.kind.via,
-        recorded: !record_outputs(conn, gate)?.is_empty(),
+        recorded: !records.is_empty(),
     })))
 }
 

@@ -297,6 +297,21 @@ struct Walk {
 
 type Cached<T> = RefCell<HashMap<String, Result<Rc<T>, String>>>;
 
+/// The value for `key`, made by `make` the first time and kept, errors too.
+fn memo<T>(
+    cache: &Cached<T>,
+    key: &str,
+    make: impl FnOnce() -> Result<T, String>,
+) -> Result<Rc<T>, String> {
+    let cached = cache.borrow().get(key).cloned();
+    if let Some(hit) = cached {
+        return hit;
+    }
+    let made = make().map(Rc::new);
+    cache.borrow_mut().insert(key.to_string(), made.clone());
+    made
+}
+
 /// The removed-tests lists of a PR's commits against `base`, each made once.
 pub struct TestHistory<'a> {
     repo: &'a Path,
@@ -320,17 +335,12 @@ impl<'a> TestHistory<'a> {
     }
 
     fn report(&self, commit: &str) -> Result<Rc<RemovedTestsReport>, String> {
-        if let Some(hit) = self.reports.borrow().get(commit) {
-            return hit.clone();
-        }
-        let made = list_tests(self.repo, self.base, commit, &self.patterns).map(|mut r| {
-            r.config_error.clone_from(&self.config_error);
-            Rc::new(r)
-        });
-        self.reports
-            .borrow_mut()
-            .insert(commit.to_string(), made.clone());
-        made
+        memo(&self.reports, commit, || {
+            list_tests(self.repo, self.base, commit, &self.patterns).map(|mut r| {
+                r.config_error.clone_from(&self.config_error);
+                r
+            })
+        })
     }
 
     /// The tests a gate's approval accepts: those listed at `commit` that a sign-off finding it
@@ -450,17 +460,7 @@ impl<'a> TestHistory<'a> {
         at_head: usize,
         walks: &Cached<Walk>,
     ) -> Result<bool, String> {
-        let cached = walks.borrow().get(&record.commit).cloned();
-        let walk = match cached {
-            Some(walk) => walk,
-            None => {
-                let walk = self.walk(&record.commit, head).map(Rc::new);
-                walks
-                    .borrow_mut()
-                    .insert(record.commit.clone(), walk.clone());
-                walk
-            }
-        }?;
+        let walk = memo(walks, &record.commit, || self.walk(&record.commit, head))?;
         let mut last = if walk.from_accepted { record.count } else { 0 };
         let mut fell = false;
         let mut stays = |n: usize| {
