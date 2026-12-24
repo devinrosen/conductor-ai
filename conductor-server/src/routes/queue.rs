@@ -171,13 +171,8 @@ async fn retry(
     item_id: String,
     request: RetryRequest,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    // Its own connection, as in `get_queue_report`.
-    let db_path = state.db_path.clone();
-    let response = tokio::task::spawn_blocking(move || -> CoreResult<QueueRetryResponse> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        // Read first: once the retry is recorded, nothing may report it as failed.
-        let runner_running = runner::runner_status(&conn)?.running;
-        let outcome = queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
+    let response = with_queue_conn(&state, move |conn, runner_running| {
+        let outcome = queue::retry_item_by_id(conn, &item_id, &request, &queue::GhIssueCloser)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),
@@ -188,9 +183,25 @@ async fn retry(
             runner_running,
         })
     })
-    .await??;
+    .await?;
     // No event: the queue watcher sends `queue_changed`.
     Ok(Json(response))
+}
+
+/// Run a queue change on its own connection, as in `get_queue_report`, with whether the runner is
+/// running. The runner is read first: once the change is recorded, nothing may report it as failed.
+async fn with_queue_conn<T: Send + 'static>(
+    state: &AppState,
+    f: impl FnOnce(&rusqlite::Connection, bool) -> CoreResult<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let db_path = state.db_path.clone();
+    let out = tokio::task::spawn_blocking(move || -> CoreResult<T> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let runner_running = runner::runner_status(&conn)?.running;
+        f(&conn, runner_running)
+    })
+    .await??;
+    Ok(out)
 }
 
 /// What `recheck` did.
@@ -232,13 +243,8 @@ pub async fn recheck_queue_item(
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRecheckResponse>, ApiError> {
     let config = state.config.read().await.clone();
-    // Its own connection, as in `get_queue_report`.
-    let db_path = state.db_path.clone();
-    let response = tokio::task::spawn_blocking(move || -> CoreResult<QueueRecheckResponse> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        // Read first: once the recheck is recorded, nothing may report it as failed.
-        let runner_running = runner::runner_status(&conn)?.running;
-        let outcome = queue::recheck_item_by_id(&conn, &config, &item_id)?;
+    let response = with_queue_conn(&state, move |conn, runner_running| {
+        let outcome = queue::recheck_item_by_id(conn, &config, &item_id)?;
         Ok(QueueRecheckResponse {
             status: outcome.status,
             message: outcome.message(runner_running),
@@ -246,7 +252,7 @@ pub async fn recheck_queue_item(
             runner_running,
         })
     })
-    .await??;
+    .await?;
     // No event: the queue watcher sends `queue_changed`.
     Ok(Json(response))
 }

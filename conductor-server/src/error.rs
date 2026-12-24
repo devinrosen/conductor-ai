@@ -58,9 +58,23 @@ fn gate_refusal_response(refusal: GateRefusal) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-/// A refused queue retry (#3848). Nothing was changed, and `error` is the sentence to show.
+/// A refused queue change (#3848, #4303). Nothing was changed, and `error` is the sentence to show.
+/// `what` names the command for the log; `code` is the reason's code.
+fn queue_refusal_response(
+    what: &str,
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+) -> Response {
+    tracing::warn!("queue {what} refused: {message}");
+    let body = ErrorResponse {
+        code: Some(code),
+        ..ErrorResponse::new(message)
+    };
+    (status, axum::Json(body)).into_response()
+}
+
 fn retry_refusal_response(refusal: RetryRefusal) -> Response {
-    tracing::warn!("queue retry refused: {}", refusal.message);
     let status = match refusal.reason {
         RetryRefusalReason::NotFound => StatusCode::NOT_FOUND,
         RetryRefusalReason::NotFailed
@@ -69,16 +83,10 @@ fn retry_refusal_response(refusal: RetryRefusal) -> Response {
         | RetryRefusalReason::Unavailable
         | RetryRefusalReason::Changed => StatusCode::CONFLICT,
     };
-    let body = ErrorResponse {
-        code: Some(refusal.reason.code()),
-        ..ErrorResponse::new(refusal.message)
-    };
-    (status, axum::Json(body)).into_response()
+    queue_refusal_response("retry", status, refusal.reason.code(), refusal.message)
 }
 
-/// A refused queue recheck (#4303). Nothing was changed, and `error` is the sentence to show.
 fn recheck_refusal_response(refusal: RecheckRefusal) -> Response {
-    tracing::warn!("queue recheck refused: {}", refusal.message);
     let status = match refusal.reason {
         RecheckRefusalReason::NotFound => StatusCode::NOT_FOUND,
         RecheckRefusalReason::Finished
@@ -88,11 +96,7 @@ fn recheck_refusal_response(refusal: RecheckRefusal) -> Response {
         | RecheckRefusalReason::Skipped
         | RecheckRefusalReason::Changed => StatusCode::CONFLICT,
     };
-    let body = ErrorResponse {
-        code: Some(refusal.reason.code()),
-        ..ErrorResponse::new(refusal.message)
-    };
-    (status, axum::Json(body)).into_response()
+    queue_refusal_response("recheck", status, refusal.reason.code(), refusal.message)
 }
 
 #[derive(Debug)]
