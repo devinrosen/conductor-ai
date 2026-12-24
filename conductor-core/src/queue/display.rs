@@ -552,6 +552,7 @@ mod tests {
             transient_retry_at: None,
             fix_from_note: None,
             base_conflict: None,
+            send_backs: Vec::new(),
         }
     }
 

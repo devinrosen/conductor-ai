@@ -15,8 +15,7 @@ use rusqlite::Connection;
 use super::item::PREPARE_PHASE;
 use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
 use super::mapping::{
-    drop_prepare, has_prepare, is_sent_back, retry_actions, send_back_to_prepare, to_runkon,
-    RunkonItem, KIND_PREPARE_AGAIN,
+    drop_prepare, has_prepare, retry_actions, to_runkon, upgrade_sent_back_park, RunkonItem,
 };
 use super::*;
 use crate::config::{Config, QueueConfig};
@@ -187,6 +186,7 @@ impl Db {
             transient_retry_at: None,
             fix_from_note: None,
             base_conflict: None,
+            send_backs: Vec::new(),
         };
         change(&mut row);
         row
@@ -250,6 +250,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         transient_retry_at,
         fix_from_note,
         base_conflict,
+        send_backs,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -279,6 +280,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("hold_ended", format!("{hold_ended:?}")),
         ("transient_retry_at", format!("{transient_retry_at:?}")),
         ("fix_from_note", format!("{fix_from_note:?}")),
+        ("send_backs", format!("{send_backs:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(
@@ -1220,10 +1222,13 @@ fn an_item_without_the_prepare_phase_waits_to_merge_as_approved() {
     assert_eq!(phase_of(&item), Some(MERGE_PHASE));
 }
 
-/// `merge-prepared` sending a PR back to `prepare-merge` leaves the item `approved`, waiting to
-/// prepare again with no run, no park and no sign-off (#4217).
+/// An item that a runner before 0.45.0 parked for a moment to send its PR back to `prepare-merge`,
+/// and stopped before it moved it on, is `approved` after the upgrade: it waits to prepare again
+/// with no run, no park and no sign-off (#4217), and keeps why (#4351).
 #[test]
 fn a_sent_back_item_waits_to_prepare_again() {
+    const SENT_BACK: &str =
+        "merge-prepared sent it back to prepare-merge: conflict (files: src/a.rs)";
     let db = Db::with_matrix_repo();
     let row = db.copied_row("1", |item| {
         item.state = QueueState::Merging;
@@ -1234,23 +1239,27 @@ fn a_sent_back_item_waits_to_prepare_again() {
     });
     let mut item = db.copied(&row.id);
     assert!(
-        !send_back_to_prepare(&mut item),
+        !upgrade_sent_back_park(&mut item),
         "only a sent-back item moves"
     );
     item.park = Some(runkon_queue::Park {
         reason: runkon_queue::ParkReason::NeedsPerson {
             phase: Some(MERGE_PHASE.into()),
             run_id: Some("merge-a".into()),
-            kind: KIND_PREPARE_AGAIN.into(),
-            message: "the base moved".into(),
+            kind: "prepare_again".into(),
+            message: SENT_BACK.into(),
         },
         options: vec![runkon_queue::RetryOption::RunPhaseAgain],
         since: item.updated_at,
         being_fixed: None,
     });
-    assert!(is_sent_back(&item));
-    assert!(send_back_to_prepare(&mut item));
+    // As the older conductor stored it, and this one reads it.
+    db.store_again(&item);
+    let mut item = db.copied(&row.id);
+    assert!(upgrade_sent_back_park(&mut item));
+    assert!(!upgrade_sent_back_park(&mut item), "it moves once");
     assert_eq!(phase_of(&item), Some(PREPARE_PHASE));
+    assert!(item.payload.base_to_prepare);
     db.store_again(&item);
 
     let back = db.back(&row, false);
@@ -1260,6 +1269,14 @@ fn a_sent_back_item_waits_to_prepare_again() {
     assert_eq!(back.merge_run_id, None);
     assert_eq!(back.sign_off, None);
     assert_eq!(back.parked_reason, None);
+    let [record] = back.send_backs.as_slice() else {
+        panic!("{:?}", back.send_backs);
+    };
+    assert_eq!(record.from, "merge");
+    assert_eq!(record.to, "prepare");
+    assert_eq!(record.run_id.as_deref(), Some("merge-a"));
+    assert_eq!(record.kind, "conflict");
+    assert_eq!(record.text, SENT_BACK);
 }
 
 #[test]

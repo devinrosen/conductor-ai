@@ -655,6 +655,11 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
         for warning in &e.blocker_warnings {
             out.push_str(&format!("     Warning: {warning}\n"));
         }
+        // Why an unfinished item is prepared again (#4351).
+        let sent_back = i.sent_back_text().filter(|_| !i.state.is_finished());
+        if let Some(line) = sent_back {
+            out.push_str(&format!("     {}\n", truncate_str(&line, 110)));
+        }
         // A held ticket's questions, a few lines under its row.
         if label == ParkKind::NotReady.as_str() {
             if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
@@ -686,8 +691,8 @@ mod tests {
     use conductor_core::queue::pools::{LivePoolSize, PoolProcess};
     use conductor_core::queue::CheckState;
     use conductor_core::queue::{
-        BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
-        SignOff, WaitingForMerge, WaitingForSlot,
+        BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction,
+        RetryOption, RetryPlan, SignOff, WaitingForMerge, WaitingForSlot,
     };
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
     use conductor_core::waits::{ResourceWait, Wait};
@@ -1093,6 +1098,7 @@ mod tests {
                 transient_retry_at: None,
                 fix_from_note: None,
                 base_conflict: None,
+                send_backs: Vec::new(),
             },
             waiting_on: vec![],
             blocker_warnings: vec![],
@@ -1772,6 +1778,69 @@ mod tests {
         let mut item = entry(QueueState::Ready, None);
         item.blocker_warnings = vec!["part 3 isn't known".into()];
         assert!(plain_text(&[item]).ends_with("\n     Warning: part 3 isn't known"));
+    }
+
+    /// One send-back of an item, for `text`.
+    fn send_back(text: &str) -> ItemSendBack {
+        ItemSendBack {
+            from: "merge".into(),
+            to: "prepare".into(),
+            run_id: Some("MERGERUN2".into()),
+            at: "2026-12-24T12:00:00+00:00".into(),
+            kind: "conflict".into(),
+            text: text.into(),
+            files: vec!["src/a.rs".into()],
+            checks: vec![],
+        }
+    }
+
+    #[test]
+    fn status_text_says_how_often_and_why_an_item_was_sent_back() {
+        let mut item = entry(QueueState::Preparing, None);
+        assert!(!plain_text(std::slice::from_ref(&item)).contains("Sent back"));
+        item.item.send_backs = vec![send_back("the first reason")];
+        let text = plain_text(std::slice::from_ref(&item));
+        let line = text.lines().last().unwrap();
+        assert!(
+            line.starts_with("     Sent back to prepare 1 time, last 2026-12-2"),
+            "{line}"
+        );
+        assert!(line.ends_with(": the first reason"), "{line}");
+
+        item.item.send_backs.push(send_back("the second reason"));
+        let text = plain_text(std::slice::from_ref(&item));
+        let line = text.lines().last().unwrap();
+        assert!(line.contains("Sent back to prepare 2 times, last "), "{line}");
+        assert!(line.ends_with(": the second reason"), "{line}");
+
+        // Nothing under a finished item.
+        item.item.state = QueueState::Merged;
+        let text = render_status_text(&[item], true, Painter::new(false));
+        assert!(!text.contains("Sent back"), "{text}");
+    }
+
+    #[test]
+    fn status_json_lists_the_send_backs_of_an_item_that_has_some() {
+        let mut item = entry(QueueState::Preparing, None);
+        let shown = |e: &StatusEntry| {
+            let json = queue::status_json(std::slice::from_ref(e), &RunnerStatus::default());
+            json["items"][0].clone()
+        };
+        assert_eq!(shown(&item).get("send_backs"), None);
+        item.item.send_backs = vec![send_back("the base moved")];
+        assert_eq!(
+            shown(&item)["send_backs"],
+            serde_json::json!([{
+                "from": "merge",
+                "to": "prepare",
+                "run_id": "MERGERUN2",
+                "at": "2026-12-24T12:00:00+00:00",
+                "kind": "conflict",
+                "text": "the base moved",
+                "files": ["src/a.rs"],
+                "checks": [],
+            }])
+        );
     }
 
     #[test]

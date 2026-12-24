@@ -17,6 +17,8 @@ workflow reverify-acceptance-fix {
     // verify-and-merge's merged_from: the head before the branch's first base merge (#3980). Empty, or
     // an unfilled placeholder, when the run made none: then only the PR's own diff counts.
     suites_from        default = ""
+    // prepare-merge's: why the PR is prepared again (#4351). For the agents' briefs.
+    sent_back          default = ""
   }
 
   // Every check of verify.toml the PR needs on this head, before the criteria, as prepare-merge's

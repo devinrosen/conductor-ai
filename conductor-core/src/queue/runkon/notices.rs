@@ -2,8 +2,9 @@
 //!
 //! | runkon's event | conductor's notification |
 //! |---|---|
-//! | `queue.item_parked` | `queue.item_parked`, but not for a ticket that isn't ready, nor for a PR that `merge-prepared` sends back to prepare (#4217), nor for a merge the runner retries itself after a transient GitHub error (#4265) |
+//! | `queue.item_parked` | `queue.item_parked`, but not for a ticket that isn't ready, nor for a merge the runner retries itself after a transient GitHub error (#4265) |
 //! | `pool.*`, `run.*` | the same name, only to hooks that ask for it by name or prefix |
+//! | `queue.item_sent_back` | none, only a line in the log: the PR is prepared again and nobody is asked (#4351) |
 //! | any other | none |
 //!
 //! `queue.items_not_ready` and `queue.empty` are the driver's
@@ -17,7 +18,7 @@ use runkon_queue::{ItemId, ParkReason, QueueEvent, QueueHost, ResumeReason};
 use rusqlite::Connection;
 
 use super::host::{host_error, ConductorQueueHost};
-use super::mapping::{park_text, send_back_to_prepare, KIND_NOT_READY, KIND_PREPARE_AGAIN};
+use super::mapping::{park_text, KIND_NOT_READY};
 use crate::notify::{
     fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready,
     NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs,
@@ -37,31 +38,26 @@ impl ConductorQueueHost {
     pub(super) fn deliver(&self, event: &QueueEvent) -> HostResult<()> {
         self.saw(event);
         match event {
-            // Not a park for a person: the PR goes back to `prepare-merge` (#4217).
-            QueueEvent::ItemParked {
-                item,
-                reason: ParkReason::NeedsPerson { kind, .. },
-                ..
-            } if kind == KIND_PREPARE_AGAIN => self.send_back(item),
             QueueEvent::ItemParked { item, reason, .. } => self.item_parked(item, reason),
+            QueueEvent::ItemSentBack {
+                item, to, record, ..
+            } => {
+                let conn = self.open().map_err(host_error)?;
+                if let Some(item) = self.get(item)? {
+                    tracing::info!(
+                        "queue: {} goes back to {to}: {}",
+                        self.label(&conn, &item),
+                        record.reason.text
+                    );
+                }
+                Ok(())
+            }
             QueueEvent::PoolGranted { .. }
             | QueueEvent::PoolWaiting { .. }
             | QueueEvent::RunSuspended { .. }
             | QueueEvent::RunResumed { .. } => self.pool_or_run(event),
             _ => Ok(()),
         }
-    }
-
-    /// Move the item `id`, which a `merge-prepared` run sent back to `prepare-merge`, back to
-    /// waiting in `prepare` at once (#4217). Done as runkon parks it, so that nothing in the same
-    /// poll takes it for parked: not the retries that wait for it, nor `queue.empty`. The driver
-    /// does it again around each poll, for a runner that stopped in between.
-    pub(super) fn send_back(&self, id: &ItemId) -> HostResult<()> {
-        self.update(id, |item| {
-            send_back_to_prepare(item);
-            Ok(Vec::new())
-        })?;
-        Ok(())
     }
 
     fn item_parked(&self, id: &ItemId, reason: &ParkReason) -> HostResult<()> {

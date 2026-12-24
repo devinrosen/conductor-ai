@@ -767,7 +767,10 @@ fn all_tools() -> Vec<Tool> {
              An `approved` item waits to prepare its PR; `preparing` runs `prepare-merge` \
              (`prepare_run_id`) off the merge lane, limited only by the agent and compute pools; \
              a person gate during it shows as `gated`; `prepared` waits for its turn in the \
-             merge lane, then `merging` runs `merge-prepared` (`merge_run_id`). A repo whose \
+             merge lane, then `merging` runs `merge-prepared` (`merge_run_id`). An item whose \
+             base moved can go back from there to `approved` to be prepared again, with no person \
+             asked: `send_backs` lists each time, oldest first (`at`, `kind`, `text`, `files`, \
+             `checks`), and is absent when there was none. A repo whose \
              pipeline base has no `merge-prepared` goes from `approved` to `merging` with \
              verify-and-merge. \
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \

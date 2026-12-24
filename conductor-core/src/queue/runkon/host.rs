@@ -25,18 +25,18 @@ use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
     PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
-    RunResume, RunStart, RunVerdict, StartGate, StartVerdict,
+    RunResume, RunStart, RunVerdict, SendBackReason, SendBackStart, StartGate, StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
     phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
-    MERGE_PHASE, PREPARE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
+    MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    check_fingerprint, has_prepare, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
-    KIND_NOT_READY, KIND_PREPARE_AGAIN, KIND_SIGN_OFF,
+    check_fingerprint, forget_preparation, has_prepare, RowFacts, RunkonItem, SendBackDetails,
+    TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
 };
 use crate::config::{Config, QueueConfig};
 use crate::db;
@@ -55,8 +55,8 @@ use crate::queue::priority::{
 use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
     finish_workflow, held_until, merge_end, merge_hold, merge_inputs, note_fix_inputs, run_end,
-    run_inputs, start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd,
-    DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
+    run_inputs, start_failure_is_transient, unreadable_merge_holds, MergeEnd, PrepareAgain,
+    RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::transient_retry;
@@ -73,21 +73,36 @@ type HostResult<T> = std::result::Result<T, QueueError>;
 /// How often a payload write is tried again when the item changed under it.
 const EDIT_TRIES: usize = 3;
 
-/// How many times in a row a `merge-prepared` run may send a PR back to `prepare-merge` before
-/// the item parks as failed for a person (#4217): each preparation runs agents.
-pub(super) const MAX_PREPARE_AGAIN: u32 = 3;
-
-/// Has an item that was already sent back `times` times used up its send-backs (#4218)?
-pub(super) fn sent_back_too_often(times: u32) -> bool {
-    times >= MAX_PREPARE_AGAIN
+/// Whether the next send-back of `item` to prepare parks it for a person instead: it was sent back
+/// [`MAX_SEND_BACKS_TO_PREPARE`] times since a person last retried it. runkon decides it the same
+/// way; conductor words the park's reason, and leaves such an item its runs.
+fn at_send_back_limit(item: &RunkonItem) -> bool {
+    let counted = item
+        .send_backs_to(&PREPARE_PHASE.into())
+        .filter(|record| record.counted)
+        .count();
+    counted >= MAX_SEND_BACKS_TO_PREPARE as usize
 }
 
-/// The failure of an item that was sent back [`MAX_PREPARE_AGAIN`] times in a row.
-pub(super) fn too_many_send_backs(reason: &str) -> String {
-    format!(
-        "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so a person looks at it \
-         before it is prepared again"
-    )
+/// runkon's reason for sending `item` back to prepare because of `again` (#4351). At the limit it
+/// is the reason of the park, so it says what a person can do.
+pub(super) fn send_back_reason(item: &RunkonItem, again: &PrepareAgain) -> SendBackReason {
+    let text = if at_send_back_limit(item) {
+        format!(
+            "{}; it was sent back {MAX_SEND_BACKS_TO_PREPARE} times in a row, so look at the PR, \
+             then retry it to prepare it again",
+            again.text
+        )
+    } else {
+        again.text.clone()
+    };
+    let details = SendBackDetails {
+        files: again.files.clone(),
+        checks: again.checks.clone(),
+    };
+    SendBackReason::new(again.kind.as_str(), text)
+        .with_details(details.to_json())
+        .starting(SendBackStart::Continue)
 }
 
 /// The workflow `item`'s `merge` phase runs: `merge-prepared` after its `prepare` phase, or the
@@ -777,6 +792,7 @@ impl ConductorQueueHost {
                 | QueueEvent::PhaseSkipped { .. }
                 | QueueEvent::PhaseReused { .. }
                 | QueueEvent::ItemParked { .. }
+                | QueueEvent::ItemSentBack { .. }
                 | QueueEvent::ItemRetried { .. }
                 | QueueEvent::ItemDone { .. }
                 | QueueEvent::ItemRemoved { .. }
@@ -1013,7 +1029,7 @@ impl ConductorQueueHost {
         Ok(split)
     }
 
-    fn label(&self, conn: &Connection, item: &RunkonItem) -> String {
+    pub(super) fn label(&self, conn: &Connection, item: &RunkonItem) -> String {
         TicketNames::read(conn, &item.payload)
             .map(|n| format!("{}#{}", n.repo_slug, n.ticket_source_id))
             .unwrap_or_else(|_| item.payload.ticket_id.clone())
@@ -1599,21 +1615,16 @@ impl ConductorQueueHost {
                 }
                 RunVerdict::advance()
             }
-            // Parked only for a moment: the host moves it back to prepare as it hears of the
-            // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
-            MergeEnd::PrepareAgain(reason) => {
-                if sent_back_too_often(item.payload.prepared_again) {
-                    self.edit(&item.id, |p| p.prepared_again = 0)?;
-                    return Ok(RunVerdict::Fail {
-                        error: too_many_send_backs(&reason),
-                    });
+            // runkon gives the merge place up and has the item wait in prepare, or parks it at the
+            // limit, with its runs. The payload goes first: a runner that dies in between asks
+            // again and gets the same answer.
+            MergeEnd::PrepareAgain(again) => {
+                if !at_send_back_limit(item) {
+                    self.edit(&item.id, forget_preparation)?;
                 }
-                let times = item.payload.prepared_again.saturating_add(1);
-                tracing::info!("queue: {}: {reason}", view.label());
-                self.edit(&item.id, |p| p.prepared_again = times)?;
-                RunVerdict::Park {
-                    kind: KIND_PREPARE_AGAIN.to_string(),
-                    reason,
+                RunVerdict::SendBack {
+                    phase: PREPARE_PHASE.into(),
+                    reason: send_back_reason(item, &again),
                 }
             }
             MergeEnd::NeedsSignOff(reason) => {
@@ -2286,7 +2297,6 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 // one is over (#4217).
                 p.runs.prepare = None;
                 p.runs.merge = None;
-                p.prepared_again = 0;
                 p.base_to_prepare = false;
                 p.already_fixed = None;
                 p.sign_off = None;

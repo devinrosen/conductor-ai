@@ -2356,7 +2356,7 @@ dependencies = [
 [[package]]
 name = "runkon-anthropic"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2370,7 +2370,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "libc",
@@ -2392,7 +2392,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow-executors"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2406,7 +2406,7 @@ dependencies = [
 [[package]]
 name = "runkon-google"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2420,7 +2420,7 @@ dependencies = [
 [[package]]
 name = "runkon-http"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "axum",
  "chrono",
@@ -2440,7 +2440,7 @@ dependencies = [
 [[package]]
 name = "runkon-notify"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "serde",
  "serde_json",
@@ -2452,7 +2452,7 @@ dependencies = [
 [[package]]
 name = "runkon-ops"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2468,7 +2468,7 @@ dependencies = [
 [[package]]
 name = "runkon-pool"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2481,7 +2481,7 @@ dependencies = [
 [[package]]
 name = "runkon-queue"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2498,7 +2498,7 @@ dependencies = [
 [[package]]
 name = "runkon-runtimes"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "libc",
  "serde",
@@ -2511,7 +2511,7 @@ dependencies = [
 [[package]]
 name = "runkon-stats"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2525,7 +2525,7 @@ dependencies = [
 [[package]]
 name = "runkon-test-support"
 version = "0.25.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#d63f252a0cf9f51da659a31e567f84721d1daa80"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.26.0-alpha#a53aca507c318c39ee0c8bddee482d3735b0da1f"
 dependencies = [
  "chrono",
  "libc",

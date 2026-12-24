@@ -2157,6 +2157,62 @@
         ],
         "type": "object"
       },
+      "ItemSendBack": {
+        "description": "One time an item was sent back to an earlier phase, with no person asked (#4351): the base moved\nand its PR has to be prepared again.",
+        "properties": {
+          "at": {
+            "description": "When (RFC 3339).",
+            "type": "string"
+          },
+          "checks": {
+            "description": "The failing suites and checks.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "description": "The conflicting files, when it was a conflict.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "The phase it came from: `merge`.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`conflict`, `failed_after_base`, `checks_failed`, `head_moved`, `not_prepared` or\n`base_check_failed`. A later version can add one.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The `merge-prepared` run that sent it back; `null` when a base check did while the item was\n`prepared`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Why, in words.",
+            "type": "string"
+          },
+          "to": {
+            "description": "The phase it went back to: `prepare`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "at",
+          "kind",
+          "text",
+          "files",
+          "checks"
+        ],
+        "type": "object"
+      },
       "ItemView": {
         "description": "One queue item as a person sees it, with what it waits for. `detail` has the host's own fields.",
         "properties": {
@@ -2271,6 +2327,12 @@
             "format": "int64",
             "type": "integer"
           },
+          "send_backs": {
+            "items": {
+              "$ref": "#/components/schemas/SendBack"
+            },
+            "type": "array"
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -2293,6 +2355,7 @@
           "phases",
           "phase",
           "depends_on",
+          "send_backs",
           "attempts",
           "max_attempts",
           "created_at",
@@ -4357,6 +4420,13 @@
               }
             ]
           },
+          "send_backs": {
+            "description": "Every time the item was sent back to prepare its PR again, oldest first (#4351): why, with\nthe files and the failing checks. How many there are says how often. Nobody is asked for\none; after 3 in a row the item fails for a person instead, and that last one is listed too.\nAbsent when there is none.",
+            "items": {
+              "$ref": "#/components/schemas/ItemSendBack"
+            },
+            "type": "array"
+          },
           "sign_off": {
             "oneOf": [
               {
@@ -6053,6 +6123,79 @@
           "queue",
           "outside",
           "all"
+        ],
+        "type": "string"
+      },
+      "SendBack": {
+        "description": "One send-back of an item to an earlier phase, as the item keeps it\n([`QueueItem::send_backs`]).",
+        "properties": {
+          "at": {
+            "description": "When, truncated to whole microseconds.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "counted": {
+            "description": "Whether the record counts towards [`PhaseDef::max_send_backs`] and the pass on which\nremembered results aren't reused. A person's retry stops counting every record so far;\nthe record stays as history. `true` when absent from JSON.",
+            "type": "boolean"
+          },
+          "from": {
+            "$ref": "#/components/schemas/PhaseName",
+            "description": "The phase the item was in."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/SendBackReason",
+            "description": "The host's reason."
+          },
+          "run_id": {
+            "description": "The run that sent it back; `None` for an item sent back while it waited\n([`QueueItem::send_back`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "$ref": "#/components/schemas/PhaseName",
+            "description": "The phase it was sent back to."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "at",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "SendBackReason": {
+        "description": "Why the host sends an item back: its part of a [`SendBack`]. Neither `kind` nor `text`\nmay be empty.",
+        "properties": {
+          "details": {
+            "description": "The host's own JSON, such as the files in conflict. The queue stores it and hands it\non, and never reads it. `null` when there is none."
+          },
+          "kind": {
+            "description": "A short label code can act on, such as `base_moved`.",
+            "type": "string"
+          },
+          "start": {
+            "$ref": "#/components/schemas/SendBackStart",
+            "description": "Whether the phase goes on from the work that is there or starts fresh."
+          },
+          "text": {
+            "description": "What happened, for people and agents.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "SendBackStart": {
+        "description": "Whether the phase an item is sent back to goes on from the work that is there or starts\nfresh. The queue only hands it on: the host acts on it when it creates the phase's run.",
+        "enum": [
+          "continue",
+          "fresh"
         ],
         "type": "string"
       },

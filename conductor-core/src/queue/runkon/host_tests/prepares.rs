@@ -6,26 +6,49 @@ use runkon_pool::PoolKey;
 use super::*;
 use crate::queue::runner::{
     MERGE_PREPARED_WORKFLOW, PREPARED_OUTCOME_STEP, PREPARE_AGAIN_MARKER, PREPARE_WORKFLOW,
+    SENT_BACK_INPUT,
 };
+use crate::queue::{hold_item, needs_person, retry_item, IssueCloser, RetryRequest};
+
+/// Why [`Fixture::sends_back`] sends a PR back, as the item keeps it.
+const BASE_MOVED: &str =
+    "merge-prepared sent it back to prepare-merge: base_moved (files: src/a.rs)";
+
+/// An [`IssueCloser`] for retries that never close an issue.
+struct NoClose;
+
+impl IssueCloser for NoClose {
+    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
+        panic!("closed issue {issue} unexpectedly")
+    }
+}
 
 impl Fixture {
     /// Give alpha `prepare-merge` and `merge-prepared`, before anything asks whether it has them.
     fn splits(&self) {
+        self.write_prepare_merge("\n    sent_back default = \"\"");
         let dir = self.alpha_dir.path().join(".conductor/workflows");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("prepare-merge.wf"),
-            "workflow prepare-merge {\n  meta {\n    description = \"test\"\n    \
-             trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  inputs {\n    \
-             sign_off default = \"false\"\n  }\n  script check {\n    run = \"true.sh\"\n  \
-             }\n}\n",
-        )
-        .unwrap();
         std::fs::write(
             dir.join("merge-prepared.wf"),
             "workflow merge-prepared {\n  meta {\n    description = \"test\"\n    \
              trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  script \
              prepared-outcome {\n    run = \"true.sh\"\n  }\n}\n",
+        )
+        .unwrap();
+    }
+
+    /// Alpha's `prepare-merge`, with `more` inputs after `sign_off`.
+    fn write_prepare_merge(&self, more: &str) {
+        let dir = self.alpha_dir.path().join(".conductor/workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("prepare-merge.wf"),
+            format!(
+                "workflow prepare-merge {{\n  meta {{\n    description = \"test\"\n    \
+                 trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
+                 sign_off default = \"false\"{more}\n  }}\n  script check {{\n    \
+                 run = \"true.sh\"\n  }}\n}}\n"
+            ),
         )
         .unwrap();
     }
@@ -73,7 +96,7 @@ impl Fixture {
     }
 
     /// Item `n`'s `merge-prepared` run completes, sending the PR back to `prepare-merge`.
-    fn sends_back(&self, n: usize) {
+    pub(super) fn sends_back(&self, n: usize) {
         self.completes_with_outcome(
             n,
             &format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
@@ -84,6 +107,12 @@ impl Fixture {
     /// Item `n`'s `merge-prepared` run completes with `markers` and `output` stored by its outcome
     /// step.
     fn completes_with_outcome(&self, n: usize, markers: &str, output: &str) {
+        self.end_with_outcome(n, markers, output);
+        self.settle();
+    }
+
+    /// [`Self::completes_with_outcome`] before the runner has seen it.
+    fn end_with_outcome(&self, n: usize, markers: &str, output: &str) {
         let run = self.merge_run_of(n);
         self.conn
             .execute(
@@ -101,7 +130,53 @@ impl Fixture {
             )
             .unwrap();
         self.set_run_status(&run, "completed");
-        self.settle();
+    }
+
+    /// The records the `nth` `prepare-merge` run was started with.
+    fn sent_back_input(&self, nth: usize) -> Option<Vec<serde_json::Value>> {
+        let launches = self.launches_of(PREPARE_WORKFLOW);
+        let input = launches[nth].inputs.get(SENT_BACK_INPUT)?;
+        Some(serde_json::from_str(input).unwrap())
+    }
+
+    /// Log each write of item `n` from now on, by any connection: the phase it is stored in, and
+    /// `parked` for a park.
+    fn log_writes(&self, n: usize) {
+        let id = self.item(n).id;
+        self.conn
+            .execute_batch(&format!(
+                "CREATE TABLE test_writes (what TEXT);
+                 CREATE TRIGGER test_item_writes AFTER UPDATE ON runkon_queue_items
+                 WHEN NEW.id = '{id}'
+                 BEGIN INSERT INTO test_writes VALUES (NEW.phase_name); END;
+                 CREATE TRIGGER test_park_writes AFTER INSERT ON runkon_queue_parks
+                 WHEN NEW.item_id = '{id}'
+                 BEGIN INSERT INTO test_writes VALUES ('parked'); END;"
+            ))
+            .unwrap();
+    }
+
+    /// What [`Self::log_writes`] logged, with repeats left out.
+    fn logged_writes(&self) -> Vec<String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT what FROM test_writes ORDER BY rowid")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        let mut writes: Vec<String> = rows.map(|r| r.unwrap()).collect();
+        writes.dedup();
+        writes
+    }
+
+    /// Poll until all is done that follows a run's end, and read item `n` after each poll: it is
+    /// never parked and never needs a person.
+    fn polls_without_a_person(&self, n: usize) {
+        for _ in 0..10 {
+            self.poll();
+            let item = self.item(n);
+            assert_ne!(item.state, QueueState::Parked, "{item:?}");
+            assert!(!needs_person(&item, None), "{item:?}");
+        }
     }
 }
 
@@ -263,4 +338,179 @@ fn a_repo_without_merge_prepared_merges_in_one_run() {
     let lane = PoolKey::new("merge:alpha/main");
     assert_eq!(f.holders_in(lane.as_str()).len(), 1);
     f.finish_merge(1);
+}
+
+/// Both ways back to prepare (#4351): `merge-prepared` sends it, then the base check of a
+/// `prepared` item does. The triggers see every write of the item, so also one that a later write
+/// of the same poll undoes.
+#[test]
+fn a_pr_sent_back_is_never_seen_as_parked_or_as_needing_a_person() {
+    let f = Fixture::split(2, 2);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    assert_eq!(f.state(1), QueueState::Merging);
+    f.to_prepared(2);
+    f.log_writes(1);
+
+    f.end_with_outcome(
+        1,
+        &format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
+        r#"{"prepare_again":"true","reason":"conflict","files":"src/a.rs"}"#,
+    );
+    f.polls_without_a_person(1);
+    assert_eq!(f.state(1), QueueState::Preparing);
+    assert_eq!(f.state(2), QueueState::Merging);
+    assert_eq!(f.item(1).send_backs.len(), 1);
+
+    f.set_run_status(&f.prepare_run_of(1), "completed");
+    f.polls_without_a_person(1);
+    assert_eq!(f.state(1), QueueState::Prepared);
+    f.set_base_check(Some(CheckOutcome::Failed("the build fails".into())));
+    f.set_run_status(&f.merge_run_of(2), "completed");
+    f.polls_without_a_person(1);
+    assert_eq!(f.state(1), QueueState::Preparing);
+    let sent_back = f.item(1).send_backs;
+    assert_eq!(sent_back.len(), 2);
+    assert_eq!(sent_back[1].kind, "base_check_failed");
+
+    assert_eq!(f.logged_writes(), ["merge", "prepare", "merge", "prepare"]);
+    assert_eq!(f.notices(PARKED), 0);
+
+    // The log does see a park.
+    f.fail_step(&f.prepare_run_of(1), "check", "tests failed", 0);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert!(f.logged_writes().contains(&"parked".to_string()));
+}
+
+#[test]
+fn each_new_prepare_run_is_told_why_the_pr_was_sent_back() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    assert_eq!(f.sent_back_input(0), None, "nothing sent it back yet");
+    f.finish_prepare(1);
+    f.sends_back(1);
+    let second = f.sent_back_input(1).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["from"], "merge");
+    assert_eq!(second[0]["kind"], "not_prepared");
+    assert_eq!(second[0]["text"], BASE_MOVED);
+    assert_eq!(second[0]["files"], serde_json::json!(["src/a.rs"]));
+    assert_eq!(second[0]["checks"], serde_json::json!([]));
+
+    f.finish_prepare(1);
+    f.completes_with_outcome(
+        1,
+        &format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
+        r#"{"prepare_again":"true","reason":"failed_after_base","checks":"unit, lint"}"#,
+    );
+    let third = f.sent_back_input(2).unwrap();
+    assert_eq!(third.len(), 2);
+    assert_eq!(third[0], second[0], "the oldest first");
+    assert_eq!(third[1]["kind"], "failed_after_base");
+    assert_eq!(
+        third[1]["text"],
+        "merge-prepared sent it back to prepare-merge: failed_after_base (failing: unit, lint)"
+    );
+    assert_eq!(third[1]["checks"], serde_json::json!(["unit", "lint"]));
+}
+
+#[test]
+fn a_prepare_merge_without_the_sent_back_input_still_starts() {
+    let f = Fixture::split(1, 0);
+    f.write_prepare_merge("");
+    f.add("alpha", "1", "main", None);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    f.sends_back(1);
+    assert_eq!(f.state(1), QueueState::Preparing);
+    assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 2);
+    assert_eq!(f.sent_back_input(1), None);
+    assert_eq!(f.item(1).send_backs.len(), 1);
+}
+
+#[test]
+fn the_send_backs_survive_commands_and_a_persons_retry_starts_the_limit_over() {
+    let f = Fixture::split(2, 2);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    f.sends_back(1);
+    hold_item(&f.conn, "alpha#1", "alpha#2").unwrap();
+    assert_eq!(f.item(1).send_backs.len(), 1);
+    assert_eq!(f.counted_send_backs(1), 1, "a hold keeps the count");
+    f.edit(1, |p| p.hold = None);
+
+    for _ in 0..3 {
+        f.finish_prepare(1);
+        f.sends_back(1);
+    }
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked, "{item:?}");
+    assert!(needs_person(&item, None));
+    let reason = f.reason(1);
+    assert!(reason.contains(BASE_MOVED), "{reason}");
+    let action = "it was sent back 3 times in a row, so look at the PR, then retry it";
+    assert!(reason.contains(action), "{reason}");
+
+    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    assert_eq!(f.item(1).send_backs.len(), 4);
+    assert_eq!(f.counted_send_backs(1), 0);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Preparing);
+    let told = f.launches_of(PREPARE_WORKFLOW).len() - 1;
+    assert_eq!(f.sent_back_input(told).unwrap().len(), 4);
+
+    f.finish_prepare(1);
+    f.sends_back(1);
+    assert_eq!(f.state(1), QueueState::Preparing, "the limit starts over");
+    assert_eq!(f.counted_send_backs(1), 1);
+}
+
+#[test]
+fn a_runner_restarted_after_a_send_back_prepares_the_pr_with_its_reason() {
+    let mut f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    // The next prepare-merge can't start: usage refuses it.
+    f.refuse_merge_usage();
+    f.sends_back(1);
+    assert_eq!(f.state(1), QueueState::Approved);
+
+    f.restart();
+    f.lift_usage_refusal();
+    assert_eq!(f.state(1), QueueState::Preparing);
+    assert_eq!(f.sent_back_input(1).unwrap()[0]["text"], BASE_MOVED);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+/// A runner before 0.45.0 parked the item to send it back, and stopped before it moved it on.
+#[test]
+fn a_prepare_again_park_from_before_the_upgrade_is_prepared_with_its_reason() {
+    let mut f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    let merge = f.merge_run_of(1);
+    f.set_run_status(&merge, "completed");
+    let now = f.now.get();
+    f.change(1, |item| {
+        let reason = ParkReason::NeedsPerson {
+            phase: Some("merge".into()),
+            run_id: Some(merge.clone()),
+            kind: "prepare_again".into(),
+            message: BASE_MOVED.into(),
+        };
+        item.park(reason, now)?;
+        Ok(Vec::new())
+    });
+    assert_eq!(f.state(1), QueueState::Parked);
+
+    f.restart();
+    f.settle();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Preparing, "{item:?}");
+    assert_eq!(item.merge_run_id, None);
+    assert_eq!(item.send_backs.len(), 1);
+    assert_eq!(item.send_backs[0].run_id, Some(merge));
+    assert_eq!(f.sent_back_input(1).unwrap()[0]["text"], BASE_MOVED);
+    assert_eq!(f.notices(PARKED), 0);
 }

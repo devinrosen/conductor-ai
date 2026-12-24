@@ -20,8 +20,8 @@
 //! 9. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
 //! 10. Each approved item goes to the phase its repo merges with (#4217): `prepare` where the
 //!     pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An
-//!     item stored before the `prepare` phase is moved into it. A PR that `merge-prepared` sent
-//!     back goes back to `prepare`, should the host not have moved it as it parked.
+//!     item stored before the `prepare` phase is moved into it. One that a runner before 0.45.0
+//!     parked to send it back to `prepare` goes there (#4351).
 //!
 //! After it: the approved items are put in their phase again (10), as the poll moves items on,
 //! then base checks are queued for the merges it recorded, what the poll found of each item's
@@ -33,18 +33,16 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use runkon_queue::{
-    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError, QueueEvent, RetryOption,
-    Runner,
+    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError, QueueEvent, QueueHost,
+    RetryOption, Runner,
 };
 use rusqlite::Connection;
 
-use super::host::{
-    host_error, sent_back_too_often, too_many_send_backs, ConductorQueueHost, Snapshot,
-};
+use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
-    add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, send_back_after_base_check,
-    send_back_to_prepare, RunkonItem,
+    add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park, is_prepared,
+    upgrade_sent_back_park, RunkonItem,
 };
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
@@ -57,7 +55,7 @@ use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, 
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
     closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
-    write_notes, Outside, RunnerNotes, READINESS_EVERY,
+    write_notes, Outside, PrepareAgain, RunnerNotes, SendBackKind, READINESS_EVERY,
 };
 use crate::queue::transient_retry;
 use crate::queue::{
@@ -691,6 +689,9 @@ impl QueueDriver {
                 match item.retry(RetryOption::RunPhaseAgain, now) {
                     Ok(events) => {
                         item.payload.transient_retry_at = None;
+                        // runkon takes every retry for a person's, after which the send-backs no
+                        // longer count. This one isn't: the limit goes on.
+                        item.send_backs = before.send_backs;
                         *outcome.borrow_mut() = Some(Ok(()));
                         Ok(events)
                     }
@@ -992,7 +993,8 @@ impl QueueDriver {
     ///   `verify-and-merge`, as before the split;
     /// - one waiting to merge with no `prepare` phase in its plan (stored before it) in a repo
     ///   with `merge-prepared` waits to prepare;
-    /// - one parked by a `merge-prepared` run that sent it back waits to prepare again.
+    /// - one with the park that sent a PR back to prepare before 0.45.0 waits to prepare again. No
+    ///   item is stored so since (#4351): a runner that stopped at that moment left it.
     fn align_plans(
         &mut self,
         conn: &Connection,
@@ -1002,8 +1004,8 @@ impl QueueDriver {
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
         for (item, view) in snapshot.pairs() {
-            let change: fn(&mut RunkonItem) -> bool = if is_sent_back(item) {
-                send_back_to_prepare
+            let change: fn(&mut RunkonItem) -> bool = if has_sent_back_park(item) {
+                upgrade_sent_back_park
             } else if waits_in(item, PREPARE_PHASE) {
                 match host.has_split(conn, item) {
                     Ok(false) => |item| {
@@ -1205,11 +1207,11 @@ impl StoreHost<'_> {
     }
 
     /// The check of `id` found a conflict in `files` (#4143). A `prepared` item takes
-    /// [`Self::park_item`]'s path back to prepare. Any other approved item keeps its place and
+    /// [`Self::check_failed`]'s path back to prepare. Any other approved item keeps its place and
     /// turn with runkon's base-conflict mark and the files, for its own merge run
     /// (`verify-and-merge`, or `prepare-merge`) to resolve at its turn, with no person and no
     /// notice. A mark already there keeps the time it was first found. Read afresh, as
-    /// [`Self::park_item`] does.
+    /// [`Self::check_failed`] does.
     fn mark_conflict(&mut self, id: &str, files: &[String], reason: &str) -> HostResult<()> {
         let Some((item, view)) = self.item(id)? else {
             return Ok(());
@@ -1218,7 +1220,7 @@ impl StoreHost<'_> {
             return Ok(());
         }
         if is_prepared(&item) {
-            return self.park_item(id, reason);
+            return self.check_failed(id, SendBackKind::Conflict, files, reason);
         }
         let now = self.host.now();
         let marked = std::cell::Cell::new(false);
@@ -1244,12 +1246,19 @@ impl StoreHost<'_> {
         Ok(())
     }
 
-    /// The check of `id` failed with `reason`. A `prepared` item goes back to prepare, where a new
-    /// `prepare-merge` run resolves the conflict or fixes the build (#4218), unless it was sent
-    /// back [`MAX_PREPARE_AGAIN`] times in a row. Any other approved item parks from the merge
-    /// lane. Read afresh: an item that moved while the check ran, or whose base its own
-    /// `prepare-merge` run now brings in, is left alone.
-    fn park_item(&mut self, id: &str, reason: &str) -> HostResult<()> {
+    /// The check of `id` failed with `reason`, as `kind`, in `files` when it is a conflict. A
+    /// `prepared` item goes back to prepare, where a new `prepare-merge` run resolves the conflict
+    /// or fixes the build (#4218), unless runkon parks it because it was sent back
+    /// [`MAX_SEND_BACKS_TO_PREPARE`](super::item::MAX_SEND_BACKS_TO_PREPARE) times in a row. Any
+    /// other approved item parks from the merge lane. Read afresh: an item that moved while the
+    /// check ran, or whose base its own `prepare-merge` run now brings in, is left alone.
+    fn check_failed(
+        &mut self,
+        id: &str,
+        kind: SendBackKind,
+        files: &[String],
+        reason: &str,
+    ) -> HostResult<()> {
         let Some((item, view)) = self.item(id)? else {
             return Ok(());
         };
@@ -1263,25 +1272,40 @@ impl StoreHost<'_> {
                 .host
                 .park_failed(&item.id, None, &reason, |p| p.runs.merge = None);
         }
-        if sent_back_too_often(item.payload.prepared_again) {
-            let reason = too_many_send_backs(&reason);
-            return self.host.park_failed(&item.id, None, &reason, |p| {
-                p.runs.merge = None;
-                p.prepared_again = 0;
-            });
-        }
-        let moved = std::cell::Cell::new(false);
+        let again = PrepareAgain {
+            kind,
+            text: reason,
+            files: files.to_vec(),
+            checks: Vec::new(),
+        };
+        let now = self.host.now();
+        let prepare = PREPARE_PHASE.into();
+        let sent = std::cell::Cell::new(false);
         self.host.update(&item.id, |item| {
-            moved.set(false);
-            if item.payload.base_to_prepare || !send_back_after_base_check(item) {
+            sent.set(false);
+            if item.payload.base_to_prepare || !is_prepared(item) {
                 return Ok(Vec::new());
             }
-            item.payload.prepared_again = item.payload.prepared_again.saturating_add(1);
-            moved.set(true);
-            Ok(Vec::new())
+            let why = send_back_reason(item, &again);
+            let events = match item.send_back(self.host.phases(), &prepare, why, now) {
+                Ok(events) => events,
+                // Claimed: its merge may be starting, and finds the moved base itself.
+                Err(QueueError::InvalidSendBack { reason, .. }) => {
+                    tracing::info!("queue: {} isn't sent back: {reason}", view.label());
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if item.is_parked() {
+                // As above: this park has no run.
+                item.payload.runs.merge = None;
+            } else {
+                forget_preparation(&mut item.payload);
+                sent.set(true);
+            }
+            Ok(events)
         })?;
-        if moved.get() {
-            tracing::info!("queue: {} goes back to prepare: {reason}", view.label());
+        if sent.get() {
             self.sent_back.push(view.label());
         }
         Ok(())
@@ -1333,7 +1357,8 @@ impl FollowUpHost for StoreHost<'_> {
     }
 
     fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String> {
-        self.park_item(item, reason).map_err(|e| e.to_string())
+        self.check_failed(item, SendBackKind::BaseCheckFailed, &[], reason)
+            .map_err(|e| e.to_string())
     }
 
     fn conflicted(
