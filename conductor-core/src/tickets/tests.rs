@@ -3129,6 +3129,7 @@ mod github_deps_upsert {
                 header,
                 body: refs,
                 relation,
+                ..GithubDeps::default()
             }),
             ..make_ticket(n, &format!("Issue {n}"))
         }
@@ -3287,6 +3288,88 @@ mod github_deps_upsert {
         assert_eq!(got.len(), 1, "only the registered repo's ticket: {got:?}");
         assert_eq!(got[0].0.repo_id, "r2");
         assert_eq!(got[0].1, "github_body");
+        assert_eq!(unresolved(&conn, "2"), ["nobody/unknown#1"]);
+    }
+
+    /// The references of a ticket's unresolved blockers.
+    fn unresolved(conn: &Connection, source_id: &str) -> Vec<String> {
+        let t = TicketSyncer::new(conn)
+            .get_by_source_id("r1", source_id)
+            .unwrap();
+        let stored = crate::tickets::unresolved_blockers(conn, &t.id).unwrap();
+        stored.iter().map(|b| b.reference.to_string()).collect()
+    }
+
+    /// `other/lib`, a second registered repo.
+    fn register_lib(conn: &Connection) {
+        crate::test_helpers::insert_test_repo(conn, "r2", "lib", "/tmp/lib");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'https://github.com/other/lib.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn lib(n: u64) -> DepRef {
+        DepRef::Issue {
+            repo: Some(("Other".to_string(), "Lib".to_string())),
+            number: n,
+        }
+    }
+
+    #[test]
+    fn the_order_in_which_two_repos_are_synced_doesnt_matter() {
+        // (blocker's repo first, registered from the start)
+        for (blocker_first, registered) in [(true, true), (false, true), (false, false)] {
+            let conn = setup_db();
+            let syncer = TicketSyncer::new(&conn);
+            if registered {
+                register_lib(&conn);
+            }
+            let sync_blocker = || {
+                syncer
+                    .upsert_tickets("r2", &[make_ticket("7", "lib seven")])
+                    .unwrap()
+            };
+            if blocker_first {
+                sync_blocker();
+            }
+            // The link and the body name the same issue.
+            let body = "Depends on other/lib#7";
+            syncer
+                .upsert_tickets("r1", &[gh_ticket("2", body, Some(vec![lib(7)]))])
+                .unwrap();
+            if !blocker_first {
+                assert_eq!(unresolved(&conn, "2"), ["other/lib#7"]);
+                assert!(blockers(&conn, "2").is_empty());
+                if !registered {
+                    register_lib(&conn);
+                }
+                sync_blocker();
+            }
+            assert_eq!(blockers(&conn, "2"), vec![pair("7", "github_relation")]);
+            assert!(unresolved(&conn, "2").is_empty());
+        }
+    }
+
+    #[test]
+    fn unresolved_blockers_follow_the_ticket() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let sync = |body: &str, relation| {
+            syncer
+                .upsert_tickets("r1", &[gh_ticket("2", body, relation)])
+                .unwrap()
+        };
+        sync("Depends on part 3; Blocked by o/r#4.", Some(vec![lib(7)]));
+        assert_eq!(unresolved(&conn, "2"), ["o/r#4", "other/lib#7", "part 3"]);
+
+        // A failed fetch (None) keeps the links; the body is known.
+        sync("", None);
+        assert_eq!(unresolved(&conn, "2"), ["other/lib#7"]);
+
+        sync("", Some(vec![]));
+        assert!(unresolved(&conn, "2").is_empty());
     }
 
     #[test]
@@ -3581,6 +3664,7 @@ mod rename_heal {
                     repo: Some(("new".to_string(), "apple".to_string())),
                     number: 1,
                 }]),
+                ..GithubDeps::default()
             }),
             ..make_ticket("2", "two")
         };

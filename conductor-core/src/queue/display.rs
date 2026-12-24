@@ -479,6 +479,10 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         e.waiting_on
             .iter()
             .map(|w| {
+                // The reason of a blocker that isn't a synced ticket names it (#4324).
+                if w.reason_names_it() {
+                    return w.reason.clone();
+                }
                 let note = if w.is_not_merged() {
                     String::new()
                 } else {
@@ -489,10 +493,11 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
                     ORIGIN_GITHUB_RELATION => " (gh)",
                     _ => "",
                 };
-                format!(
-                    "{}#{}{origin} ({}){note}",
-                    w.repo_slug, w.source_id, w.base_branch
-                )
+                let base = match w.base_branch.as_str() {
+                    "" => String::new(),
+                    base => format!(" ({base})"),
+                };
+                format!("{}{origin}{base}{note}", w.label())
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -556,6 +561,7 @@ mod tests {
         StatusEntry {
             item,
             waiting_on: vec![],
+            blocker_warnings: vec![],
             waiting_gate: gate,
             waiting_for_merge: None,
             waiting_for_slot: None,

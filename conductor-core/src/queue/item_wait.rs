@@ -23,7 +23,7 @@ use rusqlite::Connection;
 use super::check;
 use super::parking::{park_kind_at, ParkKind};
 use super::pause::QueuePause;
-use super::readiness::{snapshot, StatusEntry};
+use super::readiness::{snapshot, StatusEntry, WaitingOn};
 use super::runner::RunnerStatus;
 use super::{QueueItem, QueueState};
 use crate::config::Config;
@@ -126,7 +126,7 @@ fn own_wait(
     // Its first blocker is held for a person to merge (#3920): it waits on that PR's merge.
     if let (QueueState::Pending, Some(first)) = (item.state, entry.waiting_on.first()) {
         let held = entries.iter().find(|e| {
-            e.item.ticket_id == first.ticket_id
+            Some(&e.item.ticket_id) == first.ticket_id.as_ref()
                 && park_kind_at(&e.item, now) == Some(ParkKind::Held)
         });
         if let Some(held) = held {
@@ -168,11 +168,7 @@ fn own_wait(
 /// The blockers of `entry`, by their tickets.
 fn blockers_of(entry: &StatusEntry) -> ResourceWait {
     ResourceWait::Blocker {
-        tickets: entry
-            .waiting_on
-            .iter()
-            .map(|w| ticket_label(&w.repo_slug, &w.source_id))
-            .collect(),
+        tickets: entry.waiting_on.iter().map(WaitingOn::label).collect(),
     }
 }
 
@@ -319,7 +315,7 @@ mod tests {
     use super::*;
     use crate::queue::person::person_request;
     use crate::queue::readiness::ItemFacts;
-    use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
+    use crate::queue::readiness::{WaitingForMerge, ORIGIN_DECLARED, REASON_NOT_MERGED};
     use crate::queue::runkon::item::{
         phases, ticket_blockers, CHECK_PHASE, MERGE_PHASE, RUN_PHASE,
     };
@@ -388,6 +384,7 @@ mod tests {
         StatusEntry {
             item,
             waiting_on: vec![],
+            blocker_warnings: vec![],
             waiting_gate: None,
             waiting_for_merge: None,
             waiting_for_slot: None,
@@ -686,8 +683,8 @@ mod tests {
                 .waiting_on
                 .iter()
                 .map(|w| Blocker {
-                    item: ticket_blockers(&w.ticket_id),
-                    label: ticket_label(&w.repo_slug, &w.source_id),
+                    item: ticket_blockers(w.ticket_id.as_ref().unwrap()),
+                    label: w.label(),
                 })
                 .collect(),
             runner: if live {
@@ -781,7 +778,7 @@ mod tests {
     fn a_pending_item_with_blockers_waits_on_them() {
         let mut e = entry(item("i1", "1", QueueState::Pending));
         e.waiting_on = vec![WaitingOn {
-            ticket_id: "tb".into(),
+            ticket_id: Some("tb".into()),
             repo_slug: "beta".into(),
             source_id: "5".into(),
             title: "blocker".into(),
@@ -902,7 +899,7 @@ mod tests {
 
         let mut dependent = entry(item("d", "2", QueueState::Pending));
         dependent.waiting_on = vec![WaitingOn {
-            ticket_id: "t1".into(),
+            ticket_id: Some("t1".into()),
             repo_slug: "alpha".into(),
             source_id: "1".into(),
             title: "blocker".into(),
@@ -1127,7 +1124,7 @@ mod tests {
         blocked.waiting_on = vec![WaitingOn {
             repo_slug: "alpha".into(),
             source_id: "9".into(),
-            ticket_id: "t9".into(),
+            ticket_id: Some("t9".into()),
             title: "a blocker".into(),
             base_branch: "main".into(),
             reason: REASON_NOT_MERGED.into(),
@@ -1293,7 +1290,7 @@ mod tests {
 
         let mut blocked = entry(held_item("1", QueueState::Pending));
         blocked.waiting_on = vec![WaitingOn {
-            ticket_id: "t9".into(),
+            ticket_id: Some("t9".into()),
             repo_slug: "alpha".into(),
             source_id: "9".into(),
             title: "blocker".into(),
@@ -1497,7 +1494,7 @@ mod tests {
             for (state, want) in [(QueueState::Ready, ready), (QueueState::Approved, approved)] {
                 let mut e = entry(item("i1", "1", state));
                 e.waiting_on = vec![WaitingOn {
-                    ticket_id: "tb".into(),
+                    ticket_id: Some("tb".into()),
                     repo_slug: "beta".into(),
                     source_id: "5".into(),
                     title: "blocker".into(),
@@ -1540,7 +1537,7 @@ mod tests {
         assert_eq!(runkon_wait(&checking("1"), Some(&running()), &[]), None);
         let mut blocked = checking("2");
         blocked.waiting_on = vec![WaitingOn {
-            ticket_id: "tb".into(),
+            ticket_id: Some("tb".into()),
             repo_slug: "beta".into(),
             source_id: "5".into(),
             title: "blocker".into(),
@@ -1641,7 +1638,7 @@ mod tests {
     fn a_failed_runner_lookup_gives_no_runner_wait() {
         let mut blocked = entry(item("b", "3", QueueState::Pending));
         blocked.waiting_on = vec![WaitingOn {
-            ticket_id: "tb".into(),
+            ticket_id: Some("tb".into()),
             repo_slug: "beta".into(),
             source_id: "5".into(),
             title: "blocker".into(),

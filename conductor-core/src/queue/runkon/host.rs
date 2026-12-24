@@ -2044,8 +2044,9 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let open: Vec<String> = readiness
             .waiting_on
             .iter()
-            .filter(|w| w.is_not_merged())
-            .map(|w| format!("{}#{}", w.repo_slug, w.source_id))
+            // One that isn't a synced ticket is open for a reason of its own (#4324).
+            .filter(|w| w.lookup_failed_message().is_none())
+            .map(|w| w.label())
             .collect();
         Ok(if open.is_empty() {
             BlockerStatus::Unknown

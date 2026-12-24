@@ -47,6 +47,35 @@ pub(crate) fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Ou
     Ok(output)
 }
 
+/// Run the GraphQL `query` with `gh api graphql` and return the response. `gh` exits 1 when any
+/// part of the query fails, but still prints what it got: such a partial answer, with its `data`
+/// and `errors`, is returned like a whole one (#4324). An answer without `data` is an error.
+pub(crate) fn run_gh_graphql(query: &str, token: Option<&str>) -> Result<serde_json::Value> {
+    let field = format!("query={query}");
+    let output = build_gh_cmd(&["api", "graphql", "-f", &field], token)
+        .output()
+        .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
+    parse_graphql_output(output.status.success(), &output.stdout, &output.stderr)
+}
+
+/// The response in the output of `gh api graphql`: see [`run_gh_graphql`].
+fn parse_graphql_output(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<serde_json::Value> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(stdout);
+    let parsed = match parsed {
+        Ok(response) if response["data"].is_object() => return Ok(response),
+        other => other,
+    };
+    let stderr = String::from_utf8_lossy(stderr);
+    Err(ConductorError::TicketSync(match parsed {
+        _ if !success && !stderr.trim().is_empty() => stderr.trim().to_string(),
+        Ok(response) => match response.get("errors") {
+            Some(errors) => format!("GraphQL errors: {errors}"),
+            None => "the GraphQL response has no data".to_string(),
+        },
+        Err(e) => format!("failed to parse GraphQL output: {e}"),
+    }))
+}
+
 /// Keep the error text `gh` prints before its usage dump (it prints the error, a blank
 /// line, then usage). Falls back to the trimmed full stderr if nothing precedes the blank line.
 fn gh_error_summary(stderr: &str) -> String {
@@ -2074,5 +2103,24 @@ mod tests {
         assert!(!parse_pr_closed_unmerged(r#"{"state":"MERGED"}"#).unwrap());
         assert!(!parse_pr_closed_unmerged(r#"{"state":"OPEN"}"#).unwrap());
         assert!(parse_pr_closed_unmerged("not json").is_err());
+    }
+
+    #[test]
+    fn a_partial_graphql_answer_is_kept_and_one_without_data_is_an_error() {
+        let partial = br#"{"data":{"r0":null},"errors":[{"type":"NOT_FOUND"}]}"#;
+        let kept = parse_graphql_output(false, partial, b"gh: Could not resolve").unwrap();
+        assert_eq!(kept["errors"][0]["type"], "NOT_FOUND");
+        assert!(kept["data"].is_object());
+
+        let error = |success, stdout: &[u8], stderr: &[u8]| {
+            parse_graphql_output(success, stdout, stderr)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(false, b"", b"HTTP 502\n").contains("HTTP 502"));
+        let limited = br#"{"errors":[{"type":"RATE_LIMITED"}]}"#;
+        assert!(error(true, limited, b"").contains("RATE_LIMITED"));
+        assert!(error(true, b"not json", b"").contains("failed to parse"));
+        assert!(error(true, br#"{"data":null}"#, b"").contains("no data"));
     }
 }

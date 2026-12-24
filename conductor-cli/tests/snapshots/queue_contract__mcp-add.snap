@@ -88,10 +88,12 @@
         }
       ],
       "base_branch": "main",
+      "blocker_warnings": [],
       "checking": [
         "alpha#101",
         "alpha#draft-1"
       ],
+      "held_by": [],
       "lookup_failed": [
         {
           "reason": "merged-PR check failed: invalid input: 'draft-1' is not a GitHub issue number",

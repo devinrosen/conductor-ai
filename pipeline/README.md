@@ -2686,7 +2686,9 @@ passes the `queue_blockers` input: the queue's view of each unmerged blocker, it
 is queued and whether the queue waits for it. A blocker the queue waits for isn't a reason to
 hold the ticket: the assessment names it and judges the rest as if it had merged. A dependency
 written only in the text, a blocker that isn't queued or was closed as not planned, and questions
-that need the blocker's code still hold it. Without the input (`qualify-ticket`, a manual run),
+that need the blocker's code still hold it. A blocker that a person decided to start the ticket
+without (`conductor queue approve`) is listed as such and doesn't hold it, and neither does a
+reference listed as probably a typo (#4324). Without the input (`qualify-ticket`, a manual run),
 any open blocker holds the ticket. The queue passes the input only to a `qualify-ticket-comment`
 that declares it. A repo that overrides `assess-ticket-readiness.md` should add the
 `{{#if queue_blockers}}` block and the rule to its copy.
