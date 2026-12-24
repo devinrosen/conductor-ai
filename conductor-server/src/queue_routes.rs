@@ -131,13 +131,9 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
 
 /// runkon's list, with the fields of `summary` beside its own.
 async fn with_summary(list: Response, summary: QueueSummary) -> Response {
-    let (mut parts, body) = list.into_parts();
+    let (parts, body) = list.into_parts();
     let bytes = match to_bytes(body, LIST_LIMIT).await {
         Ok(bytes) => bytes,
-        Err(e) => return failed("reading runkon's list", e),
-    };
-    let mut value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
         Err(e) => return failed("reading runkon's list", e),
     };
     let summary = match serde_json::to_value(summary) {
@@ -145,16 +141,9 @@ async fn with_summary(list: Response, summary: QueueSummary) -> Response {
         Ok(other) => return failed("adding the runner's state", other),
         Err(e) => return failed("adding the runner's state", e),
     };
-    match value.as_object_mut() {
-        Some(fields) => fields.extend(summary),
-        None => return failed("reading runkon's list", "it isn't an object"),
-    }
-    match serde_json::to_vec(&value) {
-        Ok(json) => {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(json))
-        }
-        Err(e) => failed("writing the list", e),
+    match with_fields(&bytes, |fields| fields.extend(summary)) {
+        Ok(json) => rewritten(parts, json),
+        Err(e) => failed("reading runkon's list", e),
     }
 }
 
@@ -166,40 +155,57 @@ async fn with_retry_message(changed: Response, queue: SettledQueue) -> Response 
     if !queue.has_retried() {
         return changed;
     }
-    let (mut parts, body) = changed.into_parts();
+    let (parts, body) = changed.into_parts();
     // Without a limit: the body is in memory already, and there is no other answer to send.
     let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!("/api/queue: reading runkon's answer to a retry: {e}");
-            parts.headers.remove(header::CONTENT_LENGTH);
-            return Response::from_parts(parts, Body::empty());
+            return rewritten(parts, Vec::new());
         }
     };
-    match add_retry_message(&bytes, queue).await {
-        Ok(json) => {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(json))
-        }
-        Err(e) => {
-            tracing::warn!("/api/queue: adding the message to a retry's answer: {e}");
-            Response::from_parts(parts, Body::from(bytes))
-        }
+    let original = bytes.clone();
+    let added = tokio::task::spawn_blocking(move || {
+        with_fields(&bytes, |answer| {
+            let live = answer.get("runner_live") == Some(&true.into());
+            if let Some(message) = queue.retry_message(live) {
+                answer.insert("message".to_string(), message.into());
+            }
+        })
+    })
+    .await;
+    match added {
+        Ok(Ok(json)) => rewritten(parts, json),
+        Ok(Err(e)) => unchanged(parts, &original, e),
+        Err(e) => unchanged(parts, &original, e),
     }
 }
 
-/// The JSON object `answer`, with the `message` of the retry that `queue` made.
-async fn add_retry_message(answer: &[u8], queue: SettledQueue) -> Result<Vec<u8>, String> {
-    let mut answer: serde_json::Map<String, serde_json::Value> =
+/// The retry's answer as runkon made it; why the message wasn't added is logged.
+fn unchanged(
+    parts: axum::http::response::Parts,
+    original: &[u8],
+    e: impl std::fmt::Display,
+) -> Response {
+    tracing::warn!("/api/queue: adding the message to a retry's answer: {e}");
+    rewritten(parts, original.to_vec())
+}
+
+/// The JSON object `answer`, changed by `edit`, written again.
+fn with_fields(
+    answer: &[u8],
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<Vec<u8>, String> {
+    let mut object: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(answer).map_err(|e| e.to_string())?;
-    let live = answer.get("runner_live") == Some(&true.into());
-    let message = tokio::task::spawn_blocking(move || queue.retry_message(live))
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(message) = message {
-        answer.insert("message".to_string(), message.into());
-    }
-    serde_json::to_vec(&answer).map_err(|e| e.to_string())
+    edit(&mut object);
+    serde_json::to_vec(&object).map_err(|e| e.to_string())
+}
+
+/// The response with a new body: its length is the new body's.
+fn rewritten(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response {
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
 }
 
 /// A queue that can't be shown: runkon's own answer to a failure, an `ErrorBody` whose code is
