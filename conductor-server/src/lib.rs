@@ -8,6 +8,7 @@ pub mod db_events;
 pub mod error;
 pub mod events;
 pub mod fallback;
+pub mod milestone_sync;
 pub mod notify;
 pub mod openapi;
 pub mod origin;

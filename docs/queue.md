@@ -501,11 +501,12 @@ account for every running ticket (#4189):
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported. It returns `gate_waiting` or `parked` for exactly the items whose
-`needs_person` is true in `queue status --json`, so an answered gate never makes it return.
+reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
+return.
 
 | Exit | `outcome` | Returned when |
 |---|---|---|
@@ -525,7 +526,8 @@ such as an unknown repo.
   run, then a stalled step, then a slow one, then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
-  run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
+  run), the `runner` object of `queue status`, `items` and `nothing_to_ignore` (see `--ignore`).
+  Each item has `ignored`, `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
@@ -543,6 +545,25 @@ such as an unknown repo.
   counted as reported, so its report stays for the next watcher that asks for it. Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
+- **`--ignore <ticket>`** (#4302, repeat for more tickets) is for an item that waits for its owner
+  while the rest of the queue goes on. It takes the ticket forms `queue retry` takes.
+  - It ignores what the item needs a person for when the wait starts, not the item: its open gate
+    (by `step_id`), its failure, sign-off or already-fixed finding, or its ready-check hold. That
+    alone doesn't end the wait. Another gate ends it, also one that opens beside the ignored one,
+    and so does a failure after the item ran again, or a hold by a later check. Moving the item or
+    marking it with `queue fixing` doesn't make its failure a new one.
+  - Every outcome, a timeout included, lists the ignored items that still wait after its own items,
+    with their usual `cause` and `ignored: true`. The text puts them under `ignored, still waiting
+    for a person:`.
+  - They don't count in `remaining` or for `runner_gone`: when nothing else is left to run, the wait
+    returns `nothing_to_run`. Tickets that are `pending` behind an ignored item at a gate are left
+    to run as usual, so the wait goes on for them.
+  - An item that needed nobody when the wait started is accepted, and named in
+    `nothing_to_ignore` (the owner may have answered in the meantime). Nothing is ignored for it.
+  - A slow or stalled step of an ignored item still ends the wait.
+  - A ticket that isn't queued, or not in the repos of `--repo`, is an error.
+  - Nothing is stored. The item keeps `needs_person` and stays in every client's list, and other
+    waits still return for it.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -550,7 +571,8 @@ such as an unknown repo.
   from answering another repo's gate.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
   Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
-  `--after`, or marking it as being fixed, also stops it from making the wait return.
+  `--after`, or marking it as being fixed, also stops it from making the wait return. When it stays
+  with its owner, pass `--ignore`: a `queue fixing` mark would say that nobody is needed.
 - **A settling item counts as left to run** (a ticket edited while its ready check ran; see
   [Checking tickets before they start](#checking-tickets-before-they-start)). It needs no person,
   so the wait doesn't return `parked` for it, nor `nothing_to_run`: the runner checks it again
@@ -573,11 +595,11 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`) returns the same JSON.
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`) returns the same JSON.
 The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
 the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
-is an error. Its timeout
+is an error. `ignore` takes the tickets `--ignore` does, in the same two forms. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ### Slow and stalled steps

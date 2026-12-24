@@ -19,7 +19,9 @@ use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
 use crate::state::AppState;
-use crate::{pool_assignments, pools, queue_routes, reaper, step_progress, tailscale};
+use crate::{
+    milestone_sync, pool_assignments, pools, queue_routes, reaper, step_progress, tailscale,
+};
 
 /// The options of `conductor server run`.
 #[derive(Debug, Default)]
@@ -358,6 +360,9 @@ async fn serve(options: Options) -> Result<()> {
         state.db_path.clone(),
         state.events.clone(),
     ));
+
+    // The queue runner, another process, asks for a sync of a repo's milestones after a merge.
+    tokio::spawn(milestone_sync::sync_requested(state.clone()));
 
     // A pool's size, holders and waiters can change in any process. This polls every 2 seconds
     // and passes a change on to the EventBus.

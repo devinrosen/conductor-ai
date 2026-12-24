@@ -709,6 +709,48 @@ fn an_item_settling_after_an_edit_during_its_check_doesnt_end_the_queue_wait() {
     assert_eq!(causes, [QueueWaitCause::NotReady]);
 }
 
+/// `queue wait --ignore` ignores the hold there is (#4302): a ticket that is edited, checked again
+/// and held again, with the same question, ends the wait.
+#[test]
+fn an_ignored_hold_ends_the_queue_wait_once_another_check_holds_the_ticket() {
+    use crate::queue::wait::{
+        wait_for_queue, QueueWaitCause, QueueWaitEvent, QueueWaitOptions, QueueWaitOutcome,
+    };
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::NotReady));
+    let opts = QueueWaitOptions {
+        timeout: Some(std::time::Duration::from_secs(60)),
+        poll_interval: std::time::Duration::from_millis(10),
+        progress_interval: std::time::Duration::ZERO,
+        exit_on: vec![QueueWaitEvent::Parked],
+        ignore: vec![f.item(1).label()],
+        ..QueueWaitOptions::default()
+    };
+    let mut polls = 0;
+    let waited = wait_for_queue(&f.conn, &f.config, &opts, &mut |_| {
+        polls += 1;
+        if polls == 2 {
+            f.edit_and_sync(1, "fp-1-edited");
+            f.settle();
+            f.advance(90);
+            f.settle();
+            assert_eq!(f.check_launches().len(), 2);
+            f.fails_check("Which API?");
+        }
+    })
+    .unwrap();
+    assert_eq!(polls, 2, "the noted hold ended the wait");
+    assert_eq!(waited.outcome, QueueWaitOutcome::Parked);
+    let listed: Vec<_> = waited
+        .items
+        .iter()
+        .map(|i| (i.item.id.clone(), i.cause, i.ignored))
+        .collect();
+    assert_eq!(listed, [(f.item(1).id, QueueWaitCause::NotReady, false)]);
+}
+
 /// The ready-but-edited mark isn't in the view: mapping a held item again keeps it, and an item
 /// that moved on drops it.
 #[test]

@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 113;
+pub const LATEST_SCHEMA_VERSION: u32 = 114;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -337,7 +337,8 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_runkon_flow_schema_9(conn)?;
     add_transcript_index(conn)?;
     add_run_list_indexes(conn)?;
-    add_ticket_unresolved_blockers(conn)
+    add_ticket_unresolved_blockers(conn)?;
+    add_milestones(conn)
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -379,6 +380,13 @@ fn add_indexes_if_columns_exist(
             tx.execute_batch(sql)?;
         }
         Ok(())
+    })
+}
+
+/// Migration 114: the open milestones, their tickets and the blockers of those (#4323).
+fn add_milestones(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 114, |tx| {
+        Ok(tx.execute_batch(include_str!("migrations/114_milestones.sql"))?)
     })
 }
 
@@ -6030,5 +6038,89 @@ mod tests {
             })
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    // ── Migration 114 (milestones) ──────────────────────────────────────────
+
+    const TABLES_114: [&str; 4] = [
+        "milestone_syncs",
+        "milestones",
+        "milestone_tickets",
+        "milestone_ticket_blockers",
+    ];
+
+    fn assert_schema_114(conn: &Connection) {
+        for table in TABLES_114 {
+            assert!(table_exists(conn, table).unwrap(), "{table}");
+            assert!(column_exists(conn, table, "repo_id").unwrap(), "{table}");
+        }
+        for (table, column) in [
+            ("milestone_syncs", "requested_at"),
+            ("milestones", "description"),
+            ("milestone_tickets", "part_of"),
+            ("milestone_ticket_blockers", "reference"),
+        ] {
+            assert!(column_exists(conn, table, column).unwrap(), "{column}");
+        }
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_114_makes_the_tables_in_a_new_database() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 114) };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema_114(&conn);
+    }
+
+    #[test]
+    fn test_migration_114_adds_the_tables_to_a_database_of_0_42_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        for table in TABLES_114 {
+            assert!(!table_exists(&conn, table).unwrap(), "{table}");
+        }
+        run(&conn).expect("114 must migrate a database of 0.42.0");
+        assert_schema_114(&conn);
+
+        // Again with the tables there.
+        set_version(&conn, 113);
+        run(&conn).expect("114 must tolerate what is there");
+        assert_schema_114(&conn);
+    }
+
+    #[test]
+    fn test_migration_114_rows_go_with_their_repo_and_are_checked() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/migration-114");
+        let ticket = |repo: &str, number: i64, state: &str| {
+            conn.execute(
+                "INSERT INTO milestone_tickets \
+                 (repo_id, number, milestone_number, title, body, url, state, labels, umbrella) \
+                 VALUES (?1, ?2, 1, 't', '', 'u', ?3, '[]', 0)",
+                rusqlite::params![repo, number, state],
+            )
+        };
+        ticket("r1", 1, "done").unwrap();
+        assert!(ticket("r1", 1, "done").is_err(), "key");
+        assert!(ticket("no-repo", 2, "done").is_err());
+        assert!(ticket("r1", 2, "unknown").is_err());
+        conn.execute_batch(
+            "INSERT INTO milestone_syncs (repo_id) VALUES ('r1');
+             INSERT INTO milestones (repo_id, number, title, url) VALUES ('r1', 1, 'm', 'u');
+             INSERT INTO milestone_ticket_blockers \
+             (repo_id, ticket_number, reference, position, state) \
+             VALUES ('r1', 1, 'part 2', 0, 'unknown');",
+        )
+        .unwrap();
+
+        conn.execute("DELETE FROM repos WHERE id = 'r1'", [])
+            .unwrap();
+        for table in TABLES_114 {
+            assert_eq!(crate::test_helpers::count_rows(&conn, table), 0, "{table}");
+        }
     }
 }

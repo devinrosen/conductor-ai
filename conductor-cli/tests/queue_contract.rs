@@ -145,12 +145,37 @@ const WAITS: [(&str, &str, i32); 6] = [
     ("runner-gone", "gamma", 6),
 ];
 
+/// The tickets the `wait-ignored` goldens ignore, over `beta` and `gamma`: one that needs a
+/// person, and one that needs nobody.
+const IGNORED: [&str; 2] = [fx::BETA_FAILED, fx::GAMMA_RUNNING];
+
 #[test]
 fn queue_wait_json() {
     let mut goldens = goldens();
     let home = Home::new();
     goldens.know(&home.fixture.names);
-    let mut seen = Vec::new();
+    let [failed, running] = IGNORED;
+    let args = [
+        "wait",
+        "--json",
+        "--repo",
+        "beta",
+        "--repo",
+        "gamma",
+        "--ignore",
+        failed,
+        "--ignore",
+        running,
+        "--timeout",
+        "0",
+    ];
+    let ignored = home.queue_json(&args, 2);
+    goldens.check(
+        "wait-ignored",
+        "conductor queue wait --json (ignored)",
+        &ignored,
+    );
+    let mut seen = vec![ignored];
     for (name, repo, code) in WAITS {
         if name == "runner-gone" {
             fx::stop_runner(&home.conn);
@@ -189,7 +214,10 @@ fn mcp_queue_status_and_wait() {
     let all = mcp.call(STATUS, json!({"all": true}));
     goldens.check("mcp-status-all", &surface(STATUS, "all"), &all);
 
-    let mut waits = Vec::new();
+    let args = json!({"repo": ["beta", "gamma"], "ignore": IGNORED, "timeout_secs": 0});
+    let ignored = mcp.call(WAIT, args);
+    goldens.check("mcp-wait-ignored", &surface(WAIT, "ignored"), &ignored);
+    let mut waits = vec![ignored["content"][0].clone()];
     for (name, repo, _) in WAITS {
         if name == "runner-gone" {
             fx::stop_runner(&home.conn);

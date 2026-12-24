@@ -21,6 +21,7 @@
         "workflow": "ticket-to-pr"
       },
       "id": "<item epsilon#1>",
+      "ignored": false,
       "merge_run_id": null,
       "parked_from": null,
       "parked_reason": null,
@@ -40,6 +41,7 @@
       "workflow_run_id": "<run epsilon#1>"
     }
   ],
+  "nothing_to_ignore": [],
   "outcome": "slow",
   "remaining": 1,
   "repos": [

@@ -82,11 +82,13 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             repo,
             timeout,
             exit_on,
+            ignore,
             json,
         } => {
             let mut opts = queue::QueueWaitOptions {
                 repos: repo,
                 timeout: timeout.map(std::time::Duration::from_secs),
+                ignore,
                 ..Default::default()
             };
             if !exit_on.is_empty() {

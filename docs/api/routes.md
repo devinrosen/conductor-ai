@@ -15,6 +15,8 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/agent/runs/{id}/feedback` | List the questions an agent run has asked, with their answers. | reads | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | anyone who can reach the server |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
+| GET | `/api/milestones` | List the open milestones of every repo, with their tickets and what blocks those. | reads | anyone who can reach the server |
+| GET | `/api/milestones/ticket` | Show one ticket of an open milestone, with its body. | reads | anyone who can reach the server |
 | GET | `/api/needs-you` | List what a person is asked to answer, oldest first. | reads | anyone who can reach the server |
 | DELETE | `/api/pool-assignments` | Remove a live assignment, so that the config's or the built-in one counts again. | **changes** | **localhost only** |
 | GET | `/api/pool-assignments` | List which workflows take their places in which pool. | reads | anyone who can reach the server |

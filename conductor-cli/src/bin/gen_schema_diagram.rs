@@ -25,6 +25,7 @@ const BOOL_COLUMNS: &[&str] = &[
     "can_commit",
     "condition_met",
     "read",
+    "umbrella",
 ];
 
 fn map_type(sqlite_type: &str, col_name: &str) -> &'static str {
