@@ -1,5 +1,7 @@
 use conductor_core::issue_source::IssueSourceManager;
-use conductor_core::queue::{resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumedRun};
+use conductor_core::queue::{
+    resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumedRun,
+};
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
 use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
