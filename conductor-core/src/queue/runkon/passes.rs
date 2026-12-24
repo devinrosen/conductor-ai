@@ -26,7 +26,8 @@
 //! After it: the approved items are put in their phase again (10), as the poll moves items on,
 //! then base checks are queued for the merges it recorded, what the poll found of each item's
 //! blockers is stored for the readers that may not ask GitHub, and the two notices about the whole
-//! queue go out. The runner's notes for `queue status` are written last.
+//! queue go out. Last, the worktrees of merged items are cleaned up on a thread of their own
+//! (#4352), whose failures are only logged. Then the runner's notes for `queue status` are written.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use super::mapping::{
     add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, merge_after,
     send_back_after_base_check, send_back_to_prepare, set_merge_hold, waits_for_retry, RunkonItem,
 };
+use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
@@ -248,6 +250,8 @@ pub struct QueueDriver {
     last_remote_watch: Option<DateTime<Utc>>,
     /// The head of `origin/<base>` last read, per lane ([`lane_key`]) with `prepared` items.
     remote_bases: HashMap<String, String>,
+    /// The worktrees of merged items that are still to be cleaned up (#4352).
+    merged_cleanups: MergedCleanups,
 }
 
 impl QueueDriver {
@@ -265,6 +269,7 @@ impl QueueDriver {
             merge_holds_read: HashMap::new(),
             last_remote_watch: None,
             remote_bases: HashMap::new(),
+            merged_cleanups: MergedCleanups::default(),
         }
     }
 
@@ -326,7 +331,7 @@ impl QueueDriver {
 
         report.poll = self.runner.poll_once(now)?;
 
-        let after: [(&str, Pass); 5] = [
+        let after: [(&str, Pass); 6] = [
             (
                 "putting the approved items in their phase",
                 Self::align_plans,
@@ -338,6 +343,7 @@ impl QueueDriver {
                 Self::notify_held,
             ),
             ("checking for an empty queue", Self::notify_empty),
+            ("cleaning up merged worktrees", Self::clean_merged),
         ];
         for (what, pass) in after {
             if let Err(e) = pass(self, &conn, now, &mut report) {
@@ -1063,15 +1069,19 @@ impl QueueDriver {
     }
 
     /// Queue a base check for each approved item on the base of every merge seen since the last
-    /// call, and ask the API server to sync the milestones of its repo (#4323). They are kept for
-    /// the next one when the queue can't be read.
+    /// call, the cleanup of each merged item's worktree, and ask the API server to sync the
+    /// milestones of its repo (#4323). They are kept for the next one when the queue can't be read.
     pub(super) fn queue_merged(&mut self, conn: &Connection) -> HostResult<()> {
         if self.host.state().merged.is_empty() {
             return Ok(());
         }
         let snapshot = self.host.snapshot(conn)?;
         let merged = std::mem::take(&mut self.host.state().merged);
+        let clean_up = self.host.config.general.auto_cleanup_merged_branches;
         for item in &merged {
+            if clean_up {
+                self.merged_cleanups.add(item);
+            }
             queue_checks_of(&mut self.follow_ups, snapshot.views.clone(), item);
             // Its checks fetch the new base: the next read of the head only records it, and
             // queues no second round (#4218).
@@ -1083,6 +1093,17 @@ impl QueueDriver {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Take the result of the cleanup in flight and start the next, without waiting for either.
+    fn clean_merged(
+        &mut self,
+        _conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        self.merged_cleanups.step(&self.host, now);
         Ok(())
     }
 

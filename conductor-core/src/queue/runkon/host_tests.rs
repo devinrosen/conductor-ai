@@ -12,6 +12,7 @@ mod checks;
 mod commands;
 mod failures;
 mod holds;
+mod merged_cleanup;
 mod merges;
 mod notices;
 mod prepared_base;
@@ -62,7 +63,7 @@ use crate::usage::admission::{
 };
 use crate::workflow::engine_store::ConductorPersistence;
 use crate::workflow::{ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus};
-use crate::worktree::{Worktree, WorktreeManager};
+use crate::worktree::{MergedWorktreeCleanup, Worktree, WorktreeManager};
 
 /// What `refuse` is keyed by for a resume.
 const RESUME: &str = "resume";
@@ -114,10 +115,16 @@ struct Fake {
     /// Each read of a base's head on `origin`, by base.
     remote_head_reads: Vec<String>,
     remote_head_fails: bool,
+    /// The worktrees whose cleanup was asked for after a merge, once per attempt.
+    cleaned: Vec<String>,
 }
 
 /// What happens while a worktree is made.
 type WorktreeHook = Box<dyn FnMut(&Connection) + Send>;
+
+/// What the cleanup of a merged worktree does.
+type CleanHook =
+    Arc<dyn Fn(&Connection, &Config, &str) -> Result<MergedWorktreeCleanup> + Send + Sync>;
 
 struct FakeLauncher {
     pools: Arc<SqlitePoolStore>,
@@ -125,6 +132,8 @@ struct FakeLauncher {
     on_worktree: Mutex<Option<WorktreeHook>>,
     /// What every base check gives when polled; `None` keeps it running.
     base_check: Arc<Mutex<Option<CheckOutcome>>>,
+    /// The worktrees of most tests have no folder, so without a hook there is nothing to clean.
+    on_clean: Mutex<Option<CleanHook>>,
 }
 
 struct FakeBaseCheck(Arc<Mutex<Option<CheckOutcome>>>);
@@ -432,6 +441,21 @@ impl QueueLauncher for FakeLauncher {
         }
         Ok(fake.remote_heads.get(base).cloned())
     }
+
+    fn clean_merged(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        worktree_id: &str,
+    ) -> Result<MergedWorktreeCleanup> {
+        self.fake().cleaned.push(worktree_id.into());
+        // No lock is held while it runs: it may block or panic.
+        let hook = self.on_clean.lock().unwrap().clone();
+        match hook {
+            Some(hook) => hook(conn, config, worktree_id),
+            None => Ok(MergedWorktreeCleanup::AlreadyGone),
+        }
+    }
 }
 
 /// Answer the gate that [`Fixture::open_gate`] opened in `run_id`.
@@ -712,6 +736,7 @@ impl Fixture {
             fake: Mutex::default(),
             on_worktree: Mutex::default(),
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
+            on_clean: Mutex::default(),
         });
         let github = Arc::default();
         let (host, driver) = start_driver(

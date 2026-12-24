@@ -4659,3 +4659,158 @@ fn test_cleanup_removes_release_worktree_with_missing_directory() {
     assert!(!has_branch(&rel.local, REL_BRANCH));
     assert!(has_branch(&rel.local, REL_BASE));
 }
+
+// ── One cleanup at a time (#4352) ────────────────────────────────────────────
+
+/// A database file with the repo `r1`, whose clean worktree `wt1` on the pushed branch
+/// `feat/done` is at the head of its merged PR.
+fn setup_merged_worktree() -> (crate::test_helpers::TestDb, TempDir, Connection, String) {
+    let (db, conn) = crate::test_helpers::TestDb::open();
+    let (tmp, _, local) = setup_repo_with_remote();
+    let folder = tmp.path().join("wt1");
+    let folder = folder.to_str().unwrap();
+    git(&["worktree", "add", "-b", "feat/done", folder], &local);
+    git(&["push", "origin", "feat/done"], &local);
+    crate::test_helpers::insert_test_repo(&conn, "r1", "app", local.to_str().unwrap());
+    conn.execute(
+        "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+         VALUES ('wt1', 'r1', 'feat-done', 'feat/done', ?1, 'active', '2024-01-01T00:00:00Z')",
+        [folder],
+    )
+    .unwrap();
+    let folder = folder.to_string();
+    (db, tmp, conn, folder)
+}
+
+/// The merged PR of `feat/done`, whose head is the HEAD of `folder`.
+fn done_pr(folder: &str) -> std::collections::HashMap<String, crate::github::MergedPr> {
+    let pr = crate::github::MergedPr {
+        head_oid: crate::test_helpers::git_rev(Path::new(folder), "HEAD"),
+        ..Default::default()
+    };
+    [("feat/done".to_string(), pr)].into()
+}
+
+/// Fails on a log line with a warning or an error.
+fn no_warnings(lines: &[&str]) -> std::result::Result<(), String> {
+    match lines
+        .iter()
+        .find(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+    {
+        Some(line) => Err(format!("logged: {line}")),
+        None => Ok(()),
+    }
+}
+
+fn status_of(conn: &Connection, id: &str) -> String {
+    conn.query_row("SELECT status FROM worktrees WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn two_cleanups_at_once_remove_a_worktree_once_and_log_no_error() {
+    let (db, tmp, conn, folder) = setup_merged_worktree();
+    let prs = done_pr(&folder);
+    // Both have read the worktree as active when either goes on.
+    let both_looked = std::sync::Barrier::new(2);
+    let test_span = tracing::Span::current();
+
+    let cleaned: Vec<usize> = std::thread::scope(|scope| {
+        let cleanup = || {
+            // The log check sees only what is logged inside the test's span.
+            let _in_test = test_span.enter();
+            let conn = crate::db::open_database(db.path()).unwrap();
+            WorktreeManager::new(&conn, &Config::default())
+                .cleanup_merged_worktrees_stubbed(
+                    |_, _| {
+                        both_looked.wait();
+                        prs.clone()
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+                .cleaned
+        };
+        let threads = [scope.spawn(cleanup), scope.spawn(cleanup)];
+        threads.map(|t| t.join().unwrap()).to_vec()
+    });
+
+    assert_eq!(cleaned.iter().sum::<usize>(), 1, "{cleaned:?}");
+    assert_eq!(status_of(&conn, "wt1"), "merged");
+    assert!(!Path::new(&folder).exists());
+    let local = tmp.path().join("local");
+    assert!(!git_helpers::branch_exists(
+        local.to_str().unwrap(),
+        "feat/done"
+    ));
+    assert!(logs_contain("cleaning up worktree"), "the log is read");
+    logs_assert(no_warnings);
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn the_reaper_waits_for_a_removal_that_goes_on() {
+    let (db, tmp, conn, folder) = setup_merged_worktree();
+    let local = tmp.path().join("local");
+    // Another process has marked the row and still deletes the folder.
+    let lock = cleanup_lock::RepoCleanupLock::acquire(&conn, "r1").unwrap();
+    conn.execute(
+        "UPDATE worktrees SET status = 'merged', completed_at = '2024-01-02T00:00:00Z'",
+        [],
+    )
+    .unwrap();
+    let test_span = tracing::Span::current();
+
+    let reaped = std::thread::scope(|scope| {
+        let reaper = scope.spawn(|| {
+            let _in_test = test_span.enter();
+            let conn = crate::db::open_database(db.path()).unwrap();
+            WorktreeManager::new(&conn, &Config::default())
+                .reap_stale_worktrees()
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!reaper.is_finished(), "it went on without the lock");
+        assert!(Path::new(&folder).exists());
+        git_helpers::remove_git_artifacts(local.to_str().unwrap(), &folder, "feat/done", None);
+        drop(lock);
+        reaper.join().unwrap()
+    });
+
+    assert_eq!(reaped, 0);
+    logs_assert(no_warnings);
+}
+
+#[test]
+fn a_cleanup_after_another_finds_the_worktree_gone() {
+    let (_db, _tmp, conn, folder) = setup_merged_worktree();
+    let prs = done_pr(&folder);
+    let config = Config::default();
+    let manager = WorktreeManager::new(&conn, &config);
+    let clean = || manager.cleanup_merged_worktree_stubbed("wt1", |_, _| prs.clone());
+
+    assert_eq!(clean().unwrap(), MergedWorktreeCleanup::Cleaned);
+    assert_eq!(clean().unwrap(), MergedWorktreeCleanup::AlreadyGone);
+}
+
+#[test]
+fn a_worktree_is_kept_while_the_cleanup_lock_cant_be_taken() {
+    let (db, _tmp, conn, folder) = setup_merged_worktree();
+    let prs = done_pr(&folder);
+    // A file where the lock's folder goes.
+    fs::write(db.path().with_file_name("locks"), "").unwrap();
+
+    let done = WorktreeManager::new(&conn, &Config::default())
+        .cleanup_merged_worktree_stubbed("wt1", |_, _| prs.clone())
+        .unwrap();
+
+    assert!(
+        matches!(done, MergedWorktreeCleanup::LockFailed(_)),
+        "{done:?}"
+    );
+    assert_eq!(status_of(&conn, "wt1"), "active");
+    assert!(Path::new(&folder).exists());
+}
