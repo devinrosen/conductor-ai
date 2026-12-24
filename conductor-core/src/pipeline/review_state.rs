@@ -43,7 +43,13 @@
 //!   when detect-removed-tests made a complete list this round (`removed_tests_listed`) and
 //!   Test Coverage ran again with readable output and didn't raise it (it re-judges the whole
 //!   list, so a citation a person added clears it); a "fixed" reply check never settles it.
-//!   Otherwise it is carried, and only a person's reply answers it.
+//!   Otherwise it is carried, and only a person's own reply answers it (not an agent's or
+//!   conductor's post under the same login).
+//! - A sign-off finding, fresh or from the previous round, whose tests a person accepted moves
+//!   to `accepted_sign_offs` and doesn't block (#4312). The `accepted-tests` step says which of
+//!   the listed tests are accepted; when a finding is about no listed test, or about one that
+//!   isn't accepted, it blocks as before. With that step's list, a reply counts for a listed
+//!   test only through the acceptance it recorded, so it never covers a test removed later.
 //! - Blocking findings that different reviewers raise about one problem merge (#3482).
 //! - With `warnings_block` false (#3722), warnings move to `nonblocking_warnings` after the
 //!   merge; the synthetic findings always block.
@@ -61,14 +67,16 @@ use regex_lite::Regex;
 use serde_json::{Number, Value};
 
 pub use model::{
-    has_marker, needs_person, parse_prior_contexts, to_jq_json, Aggregate, AggregateError,
-    CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding, PriorContextEntry,
-    ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER, TEST_COVERAGE_REVIEWER,
+    has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedSignOff, Aggregate,
+    AggregateError, CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding,
+    PriorContextEntry, ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER,
+    TEST_COVERAGE_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
 };
 
+use super::accepted_tests::{short, AboutTest, AcceptedTest, HeldAcceptance, ListedTest};
 use model::{
     alt, field, iter_values, num, number, objects, prefix_chars, sign_off_of, text, tonumber,
     tostring,
@@ -264,6 +272,8 @@ enum PrevState {
     Open,
     /// A sign-off finding Test Coverage judged again from a full list and didn't raise (#3986).
     SignOffCleared,
+    /// A sign-off finding about tests a person accepted (#4312).
+    Accepted,
 }
 
 /// A reply from someone whose reply can set a finding aside.
@@ -273,6 +283,136 @@ struct TrustedReply {
     author_type: String,
     path: String,
     body: String,
+    at: String,
+    url: String,
+}
+
+/// What an agent's comment starts with: agents can post under the developer's own login.
+const AGENT_PREFIXES: [&str; 3] = ["[Pushback on", "[Clarify on", "[Checked for"];
+/// The start of every marker conductor puts in what it posts.
+const CONDUCTOR_MARKER: &str = "<!-- conductor-";
+
+impl TrustedReply {
+    /// Written by a person: not an app's, an agent's or conductor's own post. check-pr-ready.sh's
+    /// `sign_off_replied` applies the same rule.
+    fn is_persons_own(&self) -> bool {
+        self.author_type != "Bot"
+            && !self.author.ends_with("[bot]")
+            && !self.body.contains(CONDUCTOR_MARKER)
+            && !AGENT_PREFIXES
+                .iter()
+                .any(|p| self.body.trim_start().starts_with(p))
+    }
+}
+
+/// The removed and flipped tests at HEAD and which of them a person accepted, from this round's
+/// `accepted-tests` step (#4312). Empty without a readable list.
+#[derive(Debug, Default)]
+struct AcceptedList {
+    tests: Vec<ListedTest>,
+    /// The acceptance of each of `tests`.
+    accepted: Vec<Option<AcceptedTest>>,
+    /// A reply counts for a listed test only through its recorded acceptance. False when
+    /// fetch-pr-replies didn't say which commit was reviewed, so none could be recorded.
+    replies_recorded: bool,
+}
+
+/// Whether the tests a sign-off finding is about are accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Acceptance {
+    /// It is about no listed test.
+    Unknown,
+    /// At least one of its tests isn't accepted.
+    Open,
+    /// Who accepted its tests, and at which commits.
+    Accepted { by: String, commit: String },
+}
+
+impl AcceptedList {
+    fn read(step: Option<&Object>, replies: Option<&Object>) -> Self {
+        let Some(step) = step.filter(|o| text(o, "accepted_tests_listed") == "true") else {
+            return Self::default();
+        };
+        fn list<T: serde::de::DeserializeOwned>(o: &Object, key: &str) -> Option<Vec<T>> {
+            serde_json::from_value(o.get(key)?.clone()).ok()
+        }
+        let (Some(held), Some(open)) = (
+            list::<HeldAcceptance>(step, "accepted_tests"),
+            list::<ListedTest>(step, "open_tests"),
+        ) else {
+            return Self::default();
+        };
+        let mut out = Self {
+            replies_recorded: replies.is_some_and(|r| !text(r, "replies_review_commit").is_empty()),
+            ..Self::default()
+        };
+        for t in open {
+            out.tests.push(t);
+            out.accepted.push(None);
+        }
+        for h in held {
+            for line in h.lines {
+                out.tests.push(ListedTest {
+                    file: h.test.file.clone(),
+                    name: h.test.name.clone(),
+                    kind: h.test.kind,
+                    new_name: h.test.new_name.clone(),
+                    line,
+                });
+                out.accepted.push(Some(h.test.clone()));
+            }
+        }
+        out
+    }
+
+    /// The verdict on a sign-off finding. `previous`: it is from the last round, so its line may
+    /// be out of date.
+    fn judge(&self, f: &Finding, previous: bool) -> Acceptance {
+        let message = strip_carry(&f.message);
+        let about = AboutTest {
+            file: &f.file,
+            line: num(&f.line) as i64,
+            message: &message,
+        };
+        let matched = if previous {
+            about.named_else_at_line(&self.tests)
+        } else {
+            about.at_line_or_named(&self.tests)
+        };
+        if matched.is_empty() {
+            return Acceptance::Unknown;
+        }
+        let Some(accepted) = matched
+            .iter()
+            .map(|&i| self.accepted[i].as_ref())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Acceptance::Open;
+        };
+        let join = |set: BTreeSet<&str>| set.into_iter().collect::<Vec<_>>().join(", ");
+        Acceptance::Accepted {
+            by: join(accepted.iter().map(|a| a.accepted_by.as_str()).collect()),
+            commit: join(accepted.iter().map(|a| short(&a.commit)).collect()),
+        }
+    }
+
+    /// Whether a reply may still answer a finding with this verdict by itself.
+    fn reply_may_answer(&self, verdict: &Acceptance) -> bool {
+        !(self.replies_recorded && *verdict == Acceptance::Open)
+    }
+}
+
+/// A sign-off finding set aside because its tests are accepted.
+fn accepted_sign_off(f: &Finding, by: String, commit: String) -> AcceptedSignOff {
+    AcceptedSignOff {
+        reviewer: f.reviewer.clone(),
+        file: f.file.clone(),
+        line: f.line.clone(),
+        severity: f.severity,
+        message: strip_carry(&f.message),
+        accepted_by: by,
+        accepted_commit: commit,
+    }
 }
 
 /// The aggregate of the reviewers' outputs in `entries` (the parsed `prior_contexts` array).
@@ -354,6 +494,26 @@ pub fn aggregate(
         reviewer_findings.extend(reviewer_findings_of(v)?);
     }
 
+    // Sign-off findings about tests a person accepted don't block (#4312). They leave the list
+    // here, so they don't cover a previous-round finding about another test nearby either.
+    let accepted_list = AcceptedList::read(
+        parsed_of("accepted-tests").as_ref(),
+        parsed_of("fetch-pr-replies").as_ref(),
+    );
+    let mut accepted_sign_offs: Vec<AcceptedSignOff> = Vec::new();
+    reviewer_findings.retain(|w| {
+        if !w.f.is_sign_off() {
+            return true;
+        }
+        match accepted_list.judge(&w.f, false) {
+            Acceptance::Accepted { by, commit } => {
+                accepted_sign_offs.push(accepted_sign_off(&w.f, by, commit));
+                false
+            }
+            _ => true,
+        }
+    });
+
     // Findings that only dispute an in-range decision do not block (#3484).
     let mut decided = Vec::new();
     let mut blocking_all = Vec::new();
@@ -394,15 +554,10 @@ pub fn aggregate(
                 rv == Value::String(b.f.reviewer.clone()) || rv == Value::String(b_step.clone());
             rv_ok && text(a, "file") == b.f.file && num(&number(a, "line")) == num(&b.f.line)
         });
+        let reply_counts =
+            !b.f.is_sign_off() || accepted_list.reply_may_answer(&accepted_list.judge(&b.f, false));
         match a {
-            Some(a)
-                if replies.can_answer(
-                    &text(a, "answered_by"),
-                    &b.f.file,
-                    b.f.severity,
-                    &b.f.reviewer,
-                ) =>
-            {
+            Some(a) if reply_counts && replies.can_answer(&text(a, "answered_by"), &b.f) => {
                 let who = text(a, "answered_by");
                 let mut w = b;
                 w.f.answered_by_person = Some(replies.person_answer(&who, &w.f.file));
@@ -432,6 +587,7 @@ pub fn aggregate(
         field(&p, "removed_tests_listed").map(tostring).as_deref() == Some("true")
     });
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
+    let accepted_fresh = accepted_sign_offs.len();
     let mut prev_classified = Vec::new();
     for p in prev {
         let mut f = Finding::new(
@@ -492,6 +648,11 @@ pub fn aggregate(
             None
         };
         let downgraded_open = check == Some(QuoteCheck::NotFound);
+        let acceptance = if f.is_sign_off() {
+            accepted_list.judge(&f, true)
+        } else {
+            Acceptance::Unknown
+        };
         let quote_error = match check {
             Some(QuoteCheck::Unknown(e)) => Some(e),
             _ => None,
@@ -502,9 +663,18 @@ pub fn aggregate(
                 && same_place(&w.f.file, &w.f.line, &f)
         }) {
             PrevState::Covered
+        } else if let Acceptance::Accepted { by, commit } = &acceptance {
+            let nearby = |a: &AcceptedSignOff| same_place(&a.file, &a.line, &f);
+            if !accepted_sign_offs[..accepted_fresh].iter().any(nearby) {
+                accepted_sign_offs.push(accepted_sign_off(&f, by.clone(), commit.clone()));
+            }
+            PrevState::Accepted
         } else if f.is_sign_off() {
             // Only a person's reply or a fresh judgement of the list settles it.
-            if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
+            if says_answered
+                && accepted_list.reply_may_answer(&acceptance)
+                && replies.can_answer(&who, &f)
+            {
                 PrevState::Answered
             } else if sign_off_cleared {
                 PrevState::SignOffCleared
@@ -515,7 +685,7 @@ pub fn aggregate(
             PrevState::Fixed
         } else if status_is("fixed") && settled_elsewhere {
             PrevState::FixedElsewhere
-        } else if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
+        } else if says_answered && replies.can_answer(&who, &f) {
             PrevState::Answered
         } else if status_is("unverified") {
             if (file_changed && looked_again.is_some()) || settled_elsewhere {
@@ -644,7 +814,10 @@ pub fn aggregate(
                 reason: one_line_reason(&c.reason),
                 message: strip_carry(&c.f.message),
             }),
-            PrevState::Covered | PrevState::Fixed | PrevState::SignOffCleared => {}
+            PrevState::Covered
+            | PrevState::Fixed
+            | PrevState::SignOffCleared
+            | PrevState::Accepted => {}
         }
     }
 
@@ -798,6 +971,12 @@ pub fn aggregate(
         }
         s
     };
+    if !accepted_sign_offs.is_empty() {
+        summary += &format!(
+            " {} sign-off finding(s) about tests a person accepted; not blocking.",
+            accepted_sign_offs.len()
+        );
+    }
     let carried_from = if carried.is_empty() {
         None
     } else {
@@ -823,6 +1002,7 @@ pub fn aggregate(
         nonblocking_warnings: nonblocking,
         unverified_findings: unverified,
         fixed_elsewhere_findings: fixed_elsewhere,
+        accepted_sign_offs,
         overall_approved: approved,
         context: summary.clone(),
         summary,
@@ -1074,6 +1254,8 @@ fn trusted_replies(parsed: Option<&Object>) -> Vec<TrustedReply> {
             author_type: text(r, "author_type"),
             path: text(r, "path"),
             body: text(r, "body"),
+            at: text(r, "at"),
+            url: text(r, "url"),
         })
         .collect()
 }
@@ -1085,32 +1267,138 @@ struct Replies<'a> {
 impl Replies<'_> {
     /// A trusted author actually replied about the file.
     fn trusted_answer(&self, who: &str, file: &str) -> bool {
-        !who.is_empty()
-            && !file.is_empty()
-            && self
-                .trusted
-                .iter()
-                .any(|r| r.author == who && names_file(r, file))
+        self.last_reply(who, file, |_| true).is_some()
     }
 
     /// A person (not an app) with write access replied about the file: the only author whose
     /// reply can answer a Security or critical finding (#3624).
     fn person_answer(&self, who: &str, file: &str) -> bool {
-        !who.is_empty()
-            && !file.is_empty()
-            && self
-                .trusted
-                .iter()
-                .any(|r| r.author == who && r.author_type != "Bot" && names_file(r, file))
+        self.last_reply(who, file, |r| r.author_type != "Bot")
+            .is_some()
     }
 
-    fn can_answer(&self, who: &str, file: &str, severity: Severity, reviewer: &str) -> bool {
-        if needs_person(reviewer, severity) {
-            self.person_answer(who, file)
+    /// The last reply about the file that `who` wrote themselves: what a sign-off finding
+    /// needs.
+    fn own_answer(&self, who: &str, file: &str) -> Option<&TrustedReply> {
+        self.last_reply(who, file, TrustedReply::is_persons_own)
+    }
+
+    /// The last reply by `who` about `file` that `extra` accepts. None for an empty `who` or
+    /// `file`.
+    fn last_reply(
+        &self,
+        who: &str,
+        file: &str,
+        extra: impl Fn(&TrustedReply) -> bool,
+    ) -> Option<&TrustedReply> {
+        if who.is_empty() || file.is_empty() {
+            return None;
+        }
+        self.trusted
+            .iter()
+            .rfind(|r| r.author == who && extra(r) && names_file(r, file))
+    }
+
+    fn can_answer(&self, who: &str, f: &Finding) -> bool {
+        if f.is_sign_off() {
+            self.own_answer(who, &f.file).is_some()
+        } else if needs_person(&f.reviewer, f.severity) {
+            self.person_answer(who, &f.file)
         } else {
-            self.trusted_answer(who, file)
+            self.trusted_answer(who, &f.file)
         }
     }
+}
+
+/// A person's reply that answers a sign-off finding in `file` (#4312).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignOffReply {
+    pub file: String,
+    pub author: String,
+    pub at: String,
+    pub url: String,
+}
+
+/// This round's [`SignOffReply`]s, one per file and author.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignOffReplies {
+    /// The commit of the last review, which the replies are about; "" when it isn't known.
+    pub commit: String,
+    pub replies: Vec<SignOffReply>,
+}
+
+/// The replies of review-pr's `prior_contexts` that accept the removed or flipped tests of a
+/// file: review-reply-check says a reply answers a sign-off finding in it, and that person, with
+/// write access, wrote a reply that names it. An answer to an ordinary finding doesn't count, nor
+/// does one at a place that holds both kinds.
+pub fn sign_off_replies(prior_contexts: &str) -> Result<SignOffReplies, String> {
+    let entries = parse_prior_contexts(prior_contexts).ok_or_else(|| NOT_AN_ARRAY.to_string())?;
+    let all: Vec<PriorContextEntry> = entries
+        .iter()
+        .filter_map(PriorContextEntry::from_value)
+        .collect();
+    let last_of = |step: &str| all.iter().rev().find(|e| e.is_step(step));
+    let parsed_of = |step: &str| last_of(step).and_then(PriorContextEntry::parsed);
+
+    let check = parsed_of("review-reply-check").unwrap_or_default();
+    let fetched = parsed_of("fetch-pr-replies").unwrap_or_default();
+    let previous_round = parsed_of("fetch-previous-round").unwrap_or_default();
+    let trusted = trusted_replies(Some(&fetched));
+    let replies = Replies { trusted: &trusted };
+
+    let coverage =
+        last_of(&reviewer_step(TEST_COVERAGE_REVIEWER)).and_then(ReviewerOutput::from_entry);
+    let fresh: Vec<&Object> = iter_values(coverage.as_ref().and_then(|o| alt(Some(&o.findings))))
+        .into_iter()
+        .filter_map(Value::as_object)
+        .collect();
+    let previous: Vec<&Object> = objects(Some(&previous_round), "previous_blocking")
+        .into_iter()
+        .filter(|p| text(p, "reviewer") == TEST_COVERAGE_REVIEWER)
+        .collect();
+    // The findings an answer is about: Some(true) when all of them need a sign-off.
+    let sign_off_at = |findings: &[&Object], a: &Object| {
+        let at: Vec<bool> = findings
+            .iter()
+            .filter(|f| {
+                text(f, "file") == text(a, "file")
+                    && num(&number(f, "line")) == num(&number(a, "line"))
+            })
+            .map(|f| sign_off_of(f).is_some() && iter_values(field(f, "also_raised_by")).is_empty())
+            .collect();
+        (!at.is_empty()).then(|| at.iter().all(|s| *s))
+    };
+
+    let from_coverage = |a: &&Object| same_reviewer(&text(a, "reviewer"), TEST_COVERAGE_REVIEWER);
+    let answered = objects(Some(&check), "answered")
+        .into_iter()
+        .filter(from_coverage)
+        .filter(|a| sign_off_at(&fresh, a).or_else(|| sign_off_at(&previous, a)) == Some(true));
+    let settled = objects(Some(&check), "previous")
+        .into_iter()
+        .filter(from_coverage)
+        .filter(|a| text(a, "status") == "answered" && sign_off_at(&previous, a) == Some(true));
+
+    let mut out = SignOffReplies {
+        commit: text(&fetched, "replies_review_commit"),
+        replies: Vec::new(),
+    };
+    for a in answered.chain(settled) {
+        let file = text(a, "file");
+        let Some(reply) = replies.own_answer(&text(a, "answered_by"), &file) else {
+            continue;
+        };
+        let found = SignOffReply {
+            file,
+            author: reply.author.clone(),
+            at: reply.at.clone(),
+            url: reply.url.clone(),
+        };
+        if !out.replies.contains(&found) {
+            out.replies.push(found);
+        }
+    }
+    Ok(out)
 }
 
 /// A reply is about a file when it is an inline comment on it or its body names it, by full

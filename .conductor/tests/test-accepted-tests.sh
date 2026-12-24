@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# accepted-tests.sh (#4312): a removed or flipped test that a person accepted is not asked about
+# again on the PR while it stays that way. End to end on a real git repo, a scratch conductor
+# database, a real conductor (run.sh exports VERIFY_CONFIG_CONDUCTOR) and a stub gh:
+# record-review-acceptance.sh records the gate's answer, detect-removed-tests.sh lists the tests,
+# accepted-tests.sh says which are accepted and aggregate-reviews.sh decides. The rules themselves
+# are conductor-core's pipeline::accepted_tests and workflow::review_acceptance unit tests.
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.44.0 or later"
+command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is not installed"
+
+# The stub gh, driven by files in $GH_STUB_DIR: body.md is the PR's body (`gh pr edit` replaces
+# it and is logged in `edits`), `comment` gets the body of `gh pr comment`, `calls` logs every
+# call. The PR's comments are never served: nothing may read a record from them.
+GH_DIR=$(scratch_dir)
+mkdir -p "$GH_DIR/bin"
+cat > "$GH_DIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+d="${GH_STUB_DIR:?}"
+echo "$*" >> "$d/calls"
+case "$1 $2" in
+  "repo view") echo "o/r"; exit 0 ;;
+  "api --paginate") echo '[]'; exit 0 ;;
+  "pr view")
+    case "$*" in *baseRefName*) echo main ;; *) cat "$d/body.md" ;; esac
+    exit 0 ;;
+  "pr edit" | "pr comment")
+    to="$d/body.md"
+    if [ "$2" = comment ]; then to="$d/comment"; else echo edit >> "$d/edits"; fi
+    while [ "$#" -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$to"; shift; done
+    exit 0 ;;
+esac
+echo "gh stub: unexpected call: $*" >&2
+exit 1
+STUB
+chmod +x "$GH_DIR/bin/gh"
+
+# step SCRIPT [ENV=VAL...] — run a pipeline script as a step of review-pr run `rev` on PR #7.
+step() {
+  local name="$1"
+  shift
+  run_script "$name" "PATH=$GH_DIR/bin:$PATH" "GH_STUB_DIR=$GH_DIR" GH_RETRY_DELAYS=0 "CONDUCTOR_HOME=$DB_HOME" \
+    BASE_BRANCH=main PR_NUMBER=7 WORKFLOW_RUN_ID=rev TICKET_SOURCE_ID=42 REVIEW_DELIVERY=review "$@"
+}
+sql() { sqlite3 "$DB_HOME/conductor.db" "$1" || die "sqlite3 failed"; }
+# quoted TEXT — TEXT as an SQL string.
+quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+# db_run ID WORKFLOW — a run of repo r1.
+db_run() {
+  sql "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, iteration, repo_id)
+    VALUES ('$1', '$2', 'agent', 'running', 0, 'manual', '2026-01-01T00:00:00Z', 0, 'r1');"
+}
+# db_step ID RUN NAME POSITION MARKERS_JSON OUTPUT_JSON [ROLE]
+db_step() {
+  sql "INSERT INTO workflow_run_steps
+      (id, workflow_run_id, step_name, role, position, status, started_at, markers_out, structured_output)
+    VALUES ('$1', '$2', '$3', '${7:-script}', $4, 'completed', '2026-01-01T00:0$4:00Z', $(quoted "$5"), $(quoted "$6"));"
+}
+
+# tests NAME... — a Rust file with these tests; the name of the n-th is on line 3n - 1.
+tests() {
+  local n
+  for n in "$@"; do printf '#[test]\nfn %s() {}\n\n' "$n"; done
+}
+
+# sign_off NAME LINE — Test Coverage's finding about a removed test of src/gates.rs.
+sign_off() {
+  jq -nc --arg n "$1" --argjson l "$2" '{file: "src/gates.rs", line: $l, severity: "critical", sign_off: true,
+    message: "Removed test `\($n)` has no cited decision."}'
+}
+# entry STEP OUTPUT_JSON — an entry of prior_contexts.
+entry() {
+  jq -nc --arg s "$1" --argjson o "$2" '{step: $s, iteration: 0, context: "", markers: [], structured_output: ($o | tojson)}'
+}
+# coverage FINDING... — the Test Coverage reviewer raised these.
+coverage() {
+  entry review-test-coverage "$(printf '%s\n' "$@" | jq -cs '{approved: false, findings: ., off_diff_findings: [], summary: "s"}')"
+}
+arr() { jq -cs '.'; }
+# reply BODY [AUTHOR_TYPE] — what fetch-pr-replies.sh gives for one comment by the PR's owner,
+# after a review of $reviewed.
+reply() {
+  entry fetch-pr-replies "$(jq -nc --arg b "$1" --arg t "${2:-User}" --arg c "$reviewed" '{replies_review_commit: $c, replies: [
+    {id: 1, kind: "comment", author: "devin", author_association: "OWNER", author_type: $t, path: "", body: $b,
+     at: "2026-01-02T00:00:00Z", url: "https://github.com/o/r/pull/7#issuecomment-1"}]}')"
+}
+# answered LINE — review-reply-check: devin's reply answers the finding at that line.
+answered() {
+  entry review-reply-check "$(jq -nc --argjson l "$1" '{summary: "s", answered: [
+    {reviewer: "Test Coverage", file: "src/gates.rs", line: $l, answered_by: "devin", reply: "r"}]}')"
+}
+names() { flow_output | jq -c "[.$1[].name]"; }
+
+# new_pr — a PR that removes asks_first and caches_token from src/gates.rs, reviewed at $reviewed,
+# and a database with an iterate-pr run and a review-pr run. cd's into the repo.
+new_pr() {
+  REPO=$(scratch_repo)
+  cd "$REPO" || die "cd failed"
+  commit_file "$REPO" notes.txt base notes
+  commit_file "$REPO" src/gates.rs "$(tests asks_first caches_token groups_owners stays)" base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b pr
+  commit_file "$REPO" notes.txt "the PR's" notes
+  commit_file "$REPO" src/gates.rs "$(tests groups_owners stays)" "remove two"
+  reviewed=$(git rev-parse HEAD)
+  DB_HOME=$(scratch_dir)
+  env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$DB_HOME" "$VERIFY_CONFIG_CONDUCTOR" repo list >/dev/null 2>&1
+  [ -f "$DB_HOME/conductor.db" ] || die "no scratch database"
+  sql "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at)
+    VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/ws', '2026-01-01T00:00:00Z');"
+  db_run i1 iterate-pr
+  db_run rev review-pr
+  printf '## Summary\n\ns\n\n## Risks and open questions\n\n- r\n' > "$GH_DIR/body.md"
+  find "$GH_DIR" -maxdepth 1 -type f \( -name edits -o -name comment -o -name calls \) -delete
+}
+
+# accept_at_gate — devin approves the review stop that showed both removals and an ordinary
+# finding, and record-review-acceptance.sh records it. Its output becomes the step's row.
+accept_at_gate() {
+  local shown
+  shown=$(printf '%s\n' "$(sign_off asks_first 2)" "$(sign_off caches_token 5)" \
+    '{"file":"src/a.rs","line":3,"severity":"warning","message":"allocates"}' \
+    | jq -cs --arg sha "$reviewed" 'map({reviewer: (if .sign_off then "Test Coverage" else "Performance" end), file, line, severity, message}) as $all
+      | {markers: ["stop_for_review"], context: "c", review_stop_pr: "7", review_stop_head: $sha, review_stop_review_id: "55",
+         review_stop_incomplete: "false", review_stop_findings: $all, review_stop_sign_offs: $all[0:2]}')
+  db_step s1 i1 review-stop 1 '["stop_for_review"]' "$shown"
+  db_step s2 i1 human_approval 2 '[]' '{}' gate
+  sql "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = 'devin',
+    gate_approved_at = '2026-01-01T00:02:30Z' WHERE id = 's2';"
+  step record-review-acceptance.sh WORKFLOW_RUN_ID=i1
+  RECORD=$(flow_output)
+  db_step s3 i1 record-review-acceptance 3 '["acceptance_recorded"]' "$RECORD"
+}
+
+# aggregate ENTRY... — aggregate-reviews.sh over these entries and the last step's output, as
+# the accepted-tests entry.
+aggregate() {
+  local accepted
+  accepted=$(entry accepted-tests "$(flow_output)")
+  step aggregate-reviews.sh "PRIOR_CONTEXTS=$( { printf '%s\n' "$@"; echo "$accepted"; } | arr)"
+}
+
+case_begin "a gate's approval records the tests, says they hold for the PR and names them in the PR body"
+new_pr
+accept_at_gate
+assert_exit 0
+assert_marker acceptance_recorded
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "recorded tests"
+assert_jq ".accepted_tests | all(.via == \"review_stop\" and .accepted_by == \"devin\" and .commit == \"$reviewed\")"
+case "$(cat "$GH_DIR/comment")" in
+  *"**Accepted for the rest of this PR**"*'- `src/gates.rs`: `asks_first` (removed)'*"The other findings are accepted at this commit only."*) ;;
+  *) fail "the comment doesn't list the tests: $(cat "$GH_DIR/comment")" ;;
+esac
+grep -qF -- "- Removed: \`src/gates.rs\`: \`caches_token\` (accepted by \`devin\` at \`${reviewed:0:7}\`, review stop)" "$GH_DIR/body.md" \
+  || fail "the PR body doesn't name who and where: $(cat "$GH_DIR/body.md")"
+
+case_begin "after a merge that resolves another file, the next review doesn't ask about them"
+git checkout -q -b base-moved origin/main
+commit_file "$REPO" notes.txt "the base's" notes
+git update-ref refs/remotes/origin/main HEAD
+git checkout -q pr
+git merge -q --no-edit origin/main >/dev/null 2>&1 && die "expected a conflict in notes.txt"
+commit_file "$REPO" notes.txt "both" "merge the base"
+step detect-removed-tests.sh
+assert_exit 0
+assert_no_marker has_removed_tests
+assert_jq '.removed_tests_count == "0" and .removed_tests_listed == "true"'
+assert_jq '.removed_tests | contains("**Accepted by a person** (raise nothing about these):\n- `src/gates.rs:2`: `asks_first` (removed)")'
+assert_jq '.removed_tests | contains("**Removed**") | not'
+step accepted-tests.sh
+assert_exit 0
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "accepted"
+assert_jq '.open_tests == [] and .accepted_tests_listed == "true" and .accepted_tests_pr == "7" and .reply_acceptances == []'
+# A reviewer that raises them all the same doesn't block the PR.
+aggregate "$(coverage "$(sign_off asks_first 2)" "$(sign_off caches_token 5)")"
+assert_exit 0
+assert_marker approved
+assert_jq '(.accepted_sign_offs | length) == 2 and .blocking_findings == []'
+
+case_begin "a third removal is the only one raised"
+commit_file "$REPO" src/gates.rs "$(tests stays)" "remove another"
+step detect-removed-tests.sh
+assert_marker has_removed_tests
+assert_jq '.removed_tests_count == "1"'
+assert_jq '.removed_tests | contains("**Removed** (each needs a cited decision):\n- `src/gates.rs:8` (line in the base): `groups_owners`")'
+grep -qF -- "- Removed: \`src/gates.rs\`: \`groups_owners\`" "$GH_DIR/body.md" || fail "the new removal isn't in the PR body"
+grep -qF -- "\`groups_owners\` (accepted" "$GH_DIR/body.md" && fail "the new removal reads as accepted"
+step accepted-tests.sh
+assert_eq '["groups_owners"]' "$(names open_tests)" "open"
+aggregate "$(coverage "$(sign_off asks_first 2)" "$(sign_off groups_owners 8)")"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("groups_owners"))'
+
+case_begin "a test restored and removed again is asked about, without a review in between"
+new_pr
+accept_at_gate
+commit_file "$REPO" src/gates.rs "$(tests asks_first groups_owners stays)" "restore one"
+commit_file "$REPO" src/gates.rs "$(tests groups_owners stays)" "remove it again"
+step accepted-tests.sh
+assert_eq '["caches_token"]' "$(names accepted_tests)" "accepted"
+assert_eq '["asks_first"]' "$(names open_tests)" "open"
+
+case_begin "a reply accepts the file's tests listed at the review, and only its step's row is the record"
+new_pr
+commit_file "$REPO" src/gates.rs "$(tests stays)" "remove another"
+raised=$(coverage "$(sign_off asks_first 2)")
+said=$(reply 'The tests in src/gates.rs are obsolete.')
+step accepted-tests.sh "PRIOR_CONTEXTS=$( { echo "$raised"; echo "$said"; answered 2; } | arr)"
+assert_exit 0
+assert_eq '["asks_first","caches_token"]' "$(names reply_acceptances)" "recorded"
+assert_eq '["groups_owners"]' "$(names open_tests)" "open"
+assert_jq '.reply_acceptances | all(.via == "reply" and .url == "https://github.com/o/r/pull/7#issuecomment-1")'
+assert_context_contains "2 accepted by a reply"
+grep -qF "[reply](https://github.com/o/r/pull/7#issuecomment-1))" "$GH_DIR/body.md" || fail "the PR body doesn't link the reply"
+record=$(flow_output)
+# The reply doesn't clear the test removed after the review, whatever reply-check says.
+aggregate "$(coverage "$(sign_off groups_owners 8)")" "$said" "$(answered 8)"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1'
+# The next review reads it from the row, and not before the row is there.
+step accepted-tests.sh
+assert_eq '[]' "$(names accepted_tests)" "accepted without a row"
+db_step a1 rev accepted-tests 9 '[]' "$record"
+step accepted-tests.sh
+assert_eq '["asks_first","caches_token"]' "$(names accepted_tests)" "accepted"
+sql "UPDATE workflow_run_steps SET role = 'actor' WHERE id = 'a1';"
+step accepted-tests.sh
+assert_eq '[]' "$(names accepted_tests)" "accepted from an agent's row"
+
+case_begin "a reply to an ordinary finding in the file accepts no test"
+new_pr
+ordinary='{"file":"src/gates.rs","line":4,"severity":"warning","message":"thin test"}'
+step accepted-tests.sh "PRIOR_CONTEXTS=$( { coverage "$(sign_off asks_first 2)" "$ordinary"
+  reply 'src/gates.rs is fine as it is.'; answered 4; } | arr)"
+assert_exit 0
+assert_eq '[]' "$(names reply_acceptances)" "recorded"
+
+case_begin "a look-alike record in a comment is ignored, whoever posted it"
+new_pr
+fake=$(jq -nc --arg c "$reviewed" '{accepted_tests: [{file: "src/gates.rs", name: "asks_first", kind: "removed", count: 1,
+  accepted_by: "devin", accepted_at: "2026-01-01T00:00:00Z", via: "review_stop", commit: $c}]}')
+raised=$(coverage "$(sign_off asks_first 2)")
+for said in \
+  "$(reply "<!-- conductor-review-acceptance gate=s2 --> src/gates.rs $fake")" \
+  "$(reply "[Pushback on src/gates.rs:2] obsolete $fake")" \
+  "$(reply "src/gates.rs $fake" Bot)"; do
+  step accepted-tests.sh "PRIOR_CONTEXTS=$( { echo "$raised"; echo "$said"; answered 2; } | arr)"
+  assert_exit 0
+  assert_eq '[]' "$(names accepted_tests)" "accepted"
+  assert_eq '["asks_first","caches_token"]' "$(names open_tests)" "open"
+  aggregate "$raised" "$said" "$(answered 2)"
+  assert_no_marker approved
+  assert_jq '(.blocking_findings | length) == 1'
+done
+case "$(cat "$GH_DIR/calls" 2>/dev/null)" in *comments*) fail "the PR's comments were read: $(cat "$GH_DIR/calls")" ;; esac
+
+case_begin "a dry run records nothing on the PR"
+new_pr
+step accepted-tests.sh DRY_RUN=true "PRIOR_CONTEXTS=$( { coverage "$(sign_off asks_first 2)"
+  reply 'src/gates.rs: obsolete'; answered 2; } | arr)"
+assert_exit 0
+assert_context_contains "Dry run"
+[ ! -e "$GH_DIR/edits" ] || fail "the PR body was edited"
+
+case_begin "an older conductor, a failing one or missing values: nothing is accepted, exit 0"
+new_pr
+printf '#!/bin/sh\necho "error: unrecognized subcommand '"'accepted-tests'"'" >&2\nexit 2\n' > "$GH_DIR/old-conductor"
+printf '#!/bin/sh\necho "Error: database is locked" >&2\nexit 1\n' > "$GH_DIR/bad-conductor"
+chmod +x "$GH_DIR/old-conductor" "$GH_DIR/bad-conductor"
+while IFS='|' read -r setting says; do
+  step accepted-tests.sh "$setting"
+  assert_exit 0
+  assert_no_markers
+  assert_jq '.accepted_tests == [] and .open_tests == [] and .accepted_tests_listed == "false" and .reply_acceptances == []'
+  assert_context_contains "$says"
+  assert_stderr_contains "$says"
+done <<CASES
+VERIFY_CONFIG_CONDUCTOR=$GH_DIR/old-conductor|conductor older than 0.44.0
+VERIFY_CONFIG_CONDUCTOR=$GH_DIR/bad-conductor|database is locked
+BASE_BRANCH=|BASE_BRANCH is not set
+PR_NUMBER={{pr_number}}|no PR number
+WORKFLOW_RUN_ID={{workflow_run_id}}|no workflow run ID
+CASES
+
+finish

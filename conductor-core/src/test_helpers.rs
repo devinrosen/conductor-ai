@@ -761,6 +761,57 @@ pub fn insert_test_merge_record(
     insert_test_record(conn, "record-approval", id, run_id, position, started);
 }
 
+/// One record of a removed test a person accepted, as `record-review-acceptance` (`via`
+/// `review_stop`), `record-pushback-acceptance` (`pushback`) and `accepted-tests` (`reply`)
+/// write it (#4312).
+pub fn test_accepted_test(name: &str, via: &str, commit: &str) -> serde_json::Value {
+    serde_json::json!({
+        "file": "src/gates.rs", "name": name, "kind": "removed", "count": 1,
+        "accepted_by": "devin", "accepted_at": "2026-01-01T00:05:30Z",
+        "via": via, "commit": commit,
+    })
+}
+
+/// Give a record step ([`insert_test_acceptance_record`], [`insert_test_pushback_record`]) the
+/// tests its acceptance covers.
+pub fn set_test_accepted_tests(conn: &Connection, step_id: &str, tests: &[serde_json::Value]) {
+    let output = serde_json::json!({ "accepted_tests": tests }).to_string();
+    let changed = conn
+        .execute(
+            "UPDATE workflow_run_steps SET structured_output = ?2 WHERE id = ?1",
+            rusqlite::params![step_id, output],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no step {step_id}");
+}
+
+/// The `accepted-tests` script step of a review-pr run of PR `pr`, with what replies accepted.
+pub fn insert_test_reply_acceptances(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    pr: u64,
+    started: &str,
+    tests: &[serde_json::Value],
+) {
+    let output = serde_json::json!({
+        "markers": [], "context": "c", "accepted_tests": [], "open_tests": [],
+        "accepted_tests_listed": "true", "accepted_tests_pr": pr.to_string(),
+        "reply_acceptances": tests,
+    });
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "accepted-tests",
+        "script",
+        9,
+        started,
+        "[]",
+        &output.to_string(),
+    );
+}
+
 fn insert_test_record(
     conn: &Connection,
     step: &str,

@@ -59,7 +59,10 @@
 #   or a bot listed in TRUSTED_REVIEW_BOTS (lib-trusted-review.sh) and its body carries a
 #   readable conductor-review-data payload (see submit-review.sh). The scope
 #   fields then carry that review's own scope, for a pushback-only re-review.
-#   FORCE_REVIEW=true, or any failed check, gives a full review instead.
+#   FORCE_REVIEW=true, or any failed check, gives a full review instead. So does a review with
+#   a sign-off finding (a removed or flipped test) whose findings a person accepted at HEAD
+#   (#4312): reusing it would raise the accepted tests again, and a new review doesn't. That
+#   needs WORKFLOW_RUN_ID, the run that asks; without it the review is reused.
 # The reviews are formal PR reviews or, with `[review] delivery = "comment"`, marked review
 # comments (lib-review-delivery.sh, #3626): a folded comment counts as DISMISSED, its commit
 # comes from its conductor-review-commit marker and reuse_review_id is the comment's id.
@@ -75,6 +78,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
 
 # review-pr mode: SCOPE is review-pr's scope input. An unfilled placeholder counts as unset.
 REVIEW_PR_MODE=false
@@ -135,6 +140,20 @@ resolution_paths() {
   jq -cn --argjson now "${now}" --argjson at "${at}" --argjson merged "${merged}" \
     --argjson changed "${changed}" \
     '($now + $at + $merged | unique) as $cand | [$changed[] | select(. as $f | $cand | index([$f]))] | unique'
+}
+
+# sign_offs_accepted PAYLOAD HEAD — whether the review data has a sign-off finding and a person
+# accepted the review's findings at HEAD, with the acceptance posted on the PR (#4312). No on any
+# doubt.
+sign_offs_accepted() {
+  printf '%s' "$1" | jq -e 'any((.blocking_findings // [])[]; type == "object" and .sign_off == true)' >/dev/null 2>&1 \
+    || return 1
+  [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || return 1
+  if ! pipeline_conductor pipeline review-acceptance --for-run "${WORKFLOW_RUN_ID}" --pr "${PR_NUMBER}" --head "$2"; then
+    echo "Note: could not look up whether the review's findings were accepted (exit ${PC_RC}); reusing the review." >&2
+    return 1
+  fi
+  printf '%s' "${PC_OUT}" | jq -e '.accepted == true and .recorded == true' >/dev/null 2>&1
 }
 
 if [ "${REVIEW_PR_MODE}" = "true" ]; then
@@ -237,6 +256,10 @@ if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${SINCE}")" ]; then
   PAYLOAD=$(echo "${LATEST}" | jq -c "$(review_payload_jq)" 2>/dev/null || true)
   if [ -z "${REVIEW_ID}" ] || [ -z "${PAYLOAD}" ]; then
     emit full "" "The last conductor review (${SINCE:0:8}) has no reusable review data; reviewing the full PR."
+    exit 0
+  fi
+  if sign_offs_accepted "${PAYLOAD}" "$(git rev-parse HEAD)"; then
+    emit full "" "A person accepted the removed or flipped tests of the last conductor review (${SINCE:0:8}); reviewing the full PR, which doesn't ask about them again."
     exit 0
   fi
   R_SCOPE=$(echo "${PAYLOAD}" | jq -r '.scope // "full"')

@@ -12,6 +12,10 @@ SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 #   lookup_fail    the conductor exits 1
 #   comments.json  the PR's comments (default [])
 #   comment        written: the body of `gh pr comment` (comment_fail makes it fail)
+#   tests.json     what `conductor pipeline accepted-tests` prints; without it the subcommand is
+#                  unknown (#4312)
+#   body           the PR's body; `gh pr edit` writes `edited` (edit_fail makes it fail)
+#   base_fail      the PR's base branch can't be read
 new_case() {
   stub=$(scratch_dir)
   mkdir -p "$stub/bin"
@@ -22,6 +26,16 @@ case "$1 $2" in
   "repo view") echo "o/r"; exit 0 ;;
   "api --paginate")
     case "$*" in *repos/o/r/issues/7/comments*) cat "$d/comments.json" 2>/dev/null || echo '[]'; exit 0 ;; esac ;;
+  "pr view")
+    case "$*" in
+      *baseRefName*) [ -f "$d/base_fail" ] && { echo "gh stub: HTTP 404" >&2; exit 1; }; echo main ;;
+      *) cat "$d/body" ;;
+    esac
+    exit 0 ;;
+  "pr edit")
+    [ -f "$d/edit_fail" ] && { echo "gh stub: HTTP 403 forbidden" >&2; exit 1; }
+    while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/edited"; shift; done
+    exit 0 ;;
   "pr comment")
     [ "$3" = 7 ] || { echo "gh stub: wrong PR $3" >&2; exit 1; }
     [ -f "$d/comment_fail" ] && { echo "gh stub: HTTP 403 forbidden" >&2; exit 1; }
@@ -36,6 +50,12 @@ STUB
 d="${GH_STUB_DIR:?}"
 [ -f "$d/old_conductor" ] && { echo "error: unrecognized subcommand 'review-acceptance'" >&2; exit 2; }
 [ -f "$d/lookup_fail" ] && { echo "Error: database is locked" >&2; exit 1; }
+case "$*" in
+  "pipeline accepted-tests --gate-run 01ITER --base origin/main --patterns-from origin/main")
+    [ -f "$d/tests.json" ] || { echo "error: unrecognized subcommand 'accepted-tests'" >&2; exit 2; }
+    cat "$d/tests.json"; exit 0 ;;
+  "pipeline pr-body --section removed-tests"*) echo "new body"; exit 0 ;;
+esac
 [ "$*" = "pipeline review-acceptance --gate-run 01ITER" ] || { echo "conductor stub: unexpected call: $*" >&2; exit 1; }
 cat "$d/answer.json"
 STUB
@@ -178,6 +198,61 @@ run_record WORKFLOW_RUN_ID='{{workflow_run_id}}'
 assert_exit 1
 assert_stderr_contains "no valid workflow run ID"
 assert_commented no
+
+# signed_off — the acceptance's first finding is about removed tests, and accepted-tests lists two.
+signed_off() {
+  answer '.sign_offs = [.findings[0]] | .via = "review_stop"'
+  echo "old body" > "$stub/body"
+  jq -nc --arg sha "$SHA" '{head: $sha, open_tests: [], section: "## Removed or changed tests", warnings: [],
+    new_acceptances: [
+      {file: "src/a.rs", name: "gone", kind: "removed", count: 1, accepted_by: "devin", via: "review_stop", commit: $sha},
+      {file: "src/a.rs", name: "allows <!-- x", new_name: "denies x", kind: "flipped", count: 1, accepted_by: "devin", via: "review_stop", commit: $sha}]}
+    | .accepted_tests = .new_acceptances' > "$stub/tests.json"
+}
+
+case_begin "accepted tests are recorded, listed apart and written to the PR body (#4312)"
+new_case
+signed_off
+run_record
+assert_exit 0
+assert_marker acceptance_recorded
+assert_jq '[.accepted_tests[].name] == ["gone", "allows <!-- x"]'
+assert_context_contains "2 removed or flipped test(s) are accepted for the rest of the PR"
+assert_comment_has "**Accepted for the rest of this PR**"
+assert_comment_has '- `src/a.rs`: `gone` (removed)'
+assert_comment_has '- `src/a.rs`: `allows &lt;!-- x` → `denies x` (flipped)'
+assert_comment_has "The other findings are accepted at this commit only."
+assert_eq "new body" "$(cat "$stub/edited" 2>/dev/null)" "the PR body"
+
+case_begin "an acceptance without a sign-off finding records no test (#4312)"
+new_case
+run_record
+assert_exit 0
+assert_jq '.accepted_tests == []'
+case "$(cat "$stub/comment")" in *"rest of this PR"*) fail "the comment speaks of tests" ;; esac
+
+case_begin "tests that can't be listed don't stop the acceptance (#4312)"
+for broken in old base edit; do
+  new_case
+  signed_off
+  case "$broken" in
+    old) rm "$stub/tests.json" ;;
+    base) touch "$stub/base_fail" ;;
+    edit) touch "$stub/edit_fail" ;;
+  esac
+  run_record
+  assert_exit 0
+  assert_marker acceptance_recorded
+  assert_commented yes
+  if [ "$broken" = edit ]; then
+    # Only the body is left alone; the record is the step's output.
+    assert_jq '(.accepted_tests | length) == 2'
+    assert_stderr_contains "PR body not updated"
+  else
+    assert_jq '.accepted_tests == []'
+    assert_stderr_contains "the next review asks about them again"
+  fi
+done
 
 case_begin "dry run prints instead of posting"
 new_case

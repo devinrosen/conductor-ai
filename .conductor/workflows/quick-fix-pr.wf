@@ -118,6 +118,7 @@ workflow quick-fix-pr {
       env = {
         PR_NUMBER           = "{{pr_number}}"
         FORCE_REVIEW        = "{{force_review}}"
+        WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
         TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
       }
     }
@@ -233,6 +234,7 @@ workflow quick-fix-pr {
           env = {
             PR_NUMBER           = "{{pr_number}}"
             FORCE_REVIEW        = "{{force_review}}"
+            WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
             TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
           }
         }

@@ -122,14 +122,16 @@ workflow review-pr {
   // The tests the PR removes, renames, moves or flips (#3986), always over the whole PR diff:
   // exported as {{removed_tests}} for review-test-coverage, which asks for a cited decision for
   // each removed or flipped test, and kept in the PR body's `## Removed or changed tests`
-  // section. Never fails the review. Never name it review-*: aggregate-reviews.sh counts every
-  // review-* step as a reviewer.
+  // section. A test a person already accepted on this PR is marked as such in both (#4312);
+  // WORKFLOW_RUN_ID says in which repo to look for acceptances. Never fails the review. Never name
+  // it review-*: aggregate-reviews.sh counts every review-* step as a reviewer.
   script detect-removed-tests {
     run = ".conductor/scripts/detect-removed-tests"
     env = {
       BASE_BRANCH      = "{{base_branch}}"
       PR_NUMBER        = "{{pr_number}}"
       TICKET_SOURCE_ID = "{{ticket_source_id}}"
+      WORKFLOW_RUN_ID  = "{{workflow_run_id}}"
       DRY_RUN          = "{{dry_run}}"
     }
   }
@@ -261,6 +263,23 @@ workflow review-pr {
   // cited file didn't change, the aggregator accepts "fixed" only under its own conditions.
   if fetch-pr-replies.needs_reply_check {
     call review-reply-check { output = "review-reply-check" retries = 1 }
+  }
+
+  // Which removed or flipped tests a person accepted on this PR (#4312): the ones recorded at
+  // iterate-pr's gates and by earlier replies, plus what this round's replies accept, each
+  // checked in git history. The aggregator drops the sign-off findings about them. The step's
+  // own row is the record of a reply's acceptance, which conductor finds by this name, so keep
+  // it. Never fails the review. Never name it review-*: aggregate-reviews.sh counts every
+  // review-* step as a reviewer.
+  script accepted-tests {
+    run = ".conductor/scripts/accepted-tests"
+    env = {
+      BASE_BRANCH     = "{{base_branch}}"
+      PR_NUMBER       = "{{pr_number}}"
+      WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+      PRIOR_CONTEXTS  = "{{prior_contexts}}"
+      DRY_RUN         = "{{dry_run}}"
+    }
   }
 
   // Deterministic: approval, blocking and off-diff findings and labels come

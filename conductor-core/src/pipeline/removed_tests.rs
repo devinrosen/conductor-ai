@@ -35,6 +35,7 @@ use std::sync::OnceLock;
 use regex_lite::Regex;
 use serde::Serialize;
 
+use super::accepted_tests::{short, HeldAcceptance, TestChange};
 use super::verify_config::{parse_verify_config, TestPattern, VERIFY_CONFIG_PATH};
 use super::verify_plan::{git, path_glob_matches};
 
@@ -97,6 +98,12 @@ impl RemovedTestsReport {
 
     /// The PR body's `## Removed or changed tests` section, "" when nothing is listed.
     pub fn section(&self) -> String {
+        self.section_with(&[])
+    }
+
+    /// [`Self::section`], naming who accepted each test in `accepted` and at which commit
+    /// (#4312).
+    pub fn section_with(&self, accepted: &[HeldAcceptance]) -> String {
         if self.is_empty() {
             return String::new();
         }
@@ -114,17 +121,31 @@ impl RemovedTestsReport {
              expectation and don't block."
                 .to_string()
         });
+        if !accepted.is_empty() {
+            out.push(String::new());
+            out.push(
+                "A test that a person accepted needs no other decision on this PR while it stays \
+                 removed or flipped."
+                    .to_string(),
+            );
+        }
         out.push(String::new());
         for t in &self.flipped {
             out.push(format!(
-                "- Flipped: {}: {} → {}",
+                "- Flipped: {}: {} → {}{}",
                 code(&t.file),
                 code(&t.old_name),
-                code(&t.new_name)
+                code(&t.new_name),
+                accepted_note(accepted, &t.file, &t.old_name, Some(&t.new_name))
             ));
         }
         for t in &self.removed {
-            out.push(format!("- Removed: {}: {}", code(&t.file), code(&t.name)));
+            out.push(format!(
+                "- Removed: {}: {}{}",
+                code(&t.file),
+                code(&t.name),
+                accepted_note(accepted, &t.file, &t.name, None)
+            ));
         }
         for t in &self.renamed {
             out.push(format!(
@@ -144,6 +165,38 @@ impl RemovedTestsReport {
         }
         out.join("\n")
     }
+}
+
+/// ` (accepted by … at …, …)` for a listed test that `accepted` holds, else "". `new_name` is a
+/// flipped test's.
+fn accepted_note(
+    accepted: &[HeldAcceptance],
+    file: &str,
+    name: &str,
+    new_name: Option<&str>,
+) -> String {
+    let kind = match new_name {
+        Some(_) => TestChange::Flipped,
+        None => TestChange::Removed,
+    };
+    let Some(a) = accepted.iter().map(|a| &a.test).find(|a| {
+        a.kind == kind && a.file == file && a.name == name && a.new_name.as_deref() == new_name
+    }) else {
+        return String::new();
+    };
+    let plain_url = |u: &&str| {
+        u.starts_with("https://") && !u.contains(|c: char| c.is_whitespace() || "()<>".contains(c))
+    };
+    let how = match a.url.as_deref().filter(plain_url) {
+        Some(url) => format!("[{}]({url})", a.via.label()),
+        None => a.via.label().to_string(),
+    };
+    let who = a.accepted_by.split_whitespace().collect::<Vec<_>>();
+    format!(
+        " (accepted by {} at {}, {how})",
+        code(&who.join(" ")),
+        code(short(&a.commit))
+    )
 }
 
 /// `s` as a markdown code span.
@@ -725,17 +778,38 @@ pub fn removed_tests(
     head: &str,
     patterns_from: Option<&str>,
 ) -> Result<RemovedTestsReport, String> {
-    let merge_base = git(repo, &["merge-base", base, head])?.trim().to_string();
-    if merge_base.is_empty() {
-        return Err(format!("git merge-base {base} {head} printed nothing"));
-    }
-    let (patterns, config_error) = match patterns_from {
+    let (patterns, config_error) = base_patterns(repo, patterns_from);
+    let mut report = list_tests(repo, base, head, &patterns)?;
+    report.config_error = config_error;
+    Ok(report)
+}
+
+/// The compiled `[[test_pattern]]` entries at `patterns_from`, and the config error when they
+/// can't be used.
+pub(super) fn base_patterns(
+    repo: &Path,
+    patterns_from: Option<&str>,
+) -> (Vec<CompiledPattern>, String) {
+    match patterns_from {
         None => (Vec::new(), String::new()),
         Some(rev) => match patterns_at(repo, rev).and_then(|p| compile_patterns(&p)) {
             Ok(p) => (p, String::new()),
             Err(e) => (Vec::new(), e),
         },
-    };
+    }
+}
+
+/// [`removed_tests`] with the patterns already compiled; `config_error` is left empty.
+pub(super) fn list_tests(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    patterns: &[CompiledPattern],
+) -> Result<RemovedTestsReport, String> {
+    let merge_base = git(repo, &["merge-base", base, head])?.trim().to_string();
+    if merge_base.is_empty() {
+        return Err(format!("git merge-base {base} {head} printed nothing"));
+    }
     let diff = git(
         repo,
         &["diff", "--name-status", "-M", "-z", &merge_base, head],
@@ -745,7 +819,7 @@ pub fn removed_tests(
         let wanted = old_path
             .iter()
             .chain(new_path.iter())
-            .any(|p| is_candidate(p, &patterns));
+            .any(|p| is_candidate(p, patterns));
         if !wanted {
             continue;
         }
@@ -764,9 +838,7 @@ pub fn removed_tests(
             new,
         });
     }
-    let mut report = classify(&changes, &patterns);
-    report.config_error = config_error;
-    Ok(report)
+    Ok(classify(&changes, patterns))
 }
 
 #[cfg(test)]

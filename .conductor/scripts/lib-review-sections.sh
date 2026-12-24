@@ -68,6 +68,7 @@
 #                 its own file didn't change and the fix would be in another one (#3783)
 #     Fixed       in fixed_elsewhere_findings: fixed in another file, with the reply check's
 #                 reason (#3783), or a commit since the review changed the finding's own line
+#     Accepted    in accepted_sign_offs: a removed or flipped test a person accepted (#4312)
 #     Resolved    no longer reported; says whether a commit changed other lines of the file,
 #                 none touched it, or the lookup failed
 
@@ -264,7 +265,10 @@ since_review_entry() {
       | ([(.decided_findings // [])[] | select(exact(.))] | first) as $d
       | ([(.unverified_findings // [])[] | select(exact(.))] | first) as $u
       | ([(.fixed_elsewhere_findings // [])[] | select(exact(.))] | first) as $e
-      | if $e != null then "elsewhere\t\(($e.reason // "") | tostring | gsub("\\s+"; " "))"
+      | ([(.accepted_sign_offs // [])[] | select((.file // "") == $f.file and same_reviewer(.) and near(.))] | first) as $s
+      | if $f.sign_off == true and $s != null
+          then "accepted\t\(($s.accepted_by // "") | tostring) at \(($s.accepted_commit // "") | tostring)"
+        elif $e != null then "elsewhere\t\(($e.reason // "") | tostring | gsub("\\s+"; " "))"
         elif $a != null then "answered\t\(($a.answered_by // "") | tostring)"
         elif $d != null then "decided\t\(($d.decision // "") | tostring)"
         elif $u != null and $u.in_other_file == true
@@ -293,6 +297,10 @@ since_review_entry() {
       local from="${state#maybe-elsewhere}"
       from="${from#$'\t'}"
       echo "- **Possibly fixed, not re-raised:** ${f_label} — may be fixed in another file${from:+ since ${from}}"
+      return 0 ;;
+    accepted*)
+      local accepted="${state#accepted}"
+      echo "- **Accepted by a person:** ${f_label} — by ${accepted#$'\t'}"
       return 0 ;;
     answered*)
       local who="${state#answered}"

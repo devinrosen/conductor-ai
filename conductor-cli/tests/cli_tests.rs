@@ -4397,6 +4397,214 @@ fn pipeline_review_acceptance_never_creates_or_migrates_the_database() {
     }
 }
 
+/// The JSON `pipeline accepted-tests` prints with `args` in `repo`.
+fn accepted_tests(
+    home: &std::path::Path,
+    repo: &std::path::Path,
+    args: &[&str],
+) -> serde_json::Value {
+    let out = conductor_cmd(home)
+        .current_dir(repo)
+        .args(["pipeline", "accepted-tests", "--base", "main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn pipeline_accepted_tests_reads_gates_and_replies() {
+    use conductor_core::test_helpers::{
+        git_fixture, git_rev, insert_test_acceptance_record, insert_test_approval_gate,
+        insert_test_repo, insert_test_review_stop, insert_test_wf_run, open_test_db_file,
+        set_test_accepted_tests, write_fixture,
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    let tests = |names: &[&str]| -> String {
+        names
+            .iter()
+            .map(|n| format!("#[test]\nfn {n}() {{}}\n"))
+            .collect()
+    };
+    let commit = |names: &[&str]| {
+        write_fixture(dir, "src/gates.rs", tests(names));
+        git_fixture(dir, &["add", "-A"]);
+        git_fixture(dir, &["commit", "-q", "-m", "c"]);
+        git_rev(dir, "HEAD")
+    };
+    git_fixture(dir, &["init", "-q"]);
+    commit(&["caches_the_token", "groups_by_owner", "stays"]);
+    git_fixture(dir, &["checkout", "-q", "-b", "pr"]);
+    let head = commit(&["groups_by_owner", "stays"]);
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "i1", "iterate-pr", "running", None);
+    insert_test_wf_run(&conn, "rev", "review-pr", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let finding = serde_json::json!({"reviewer": "Test Coverage", "file": "src/gates.rs", "line": 2,
+        "severity": "critical", "message": "`caches_the_token` was removed"});
+    let shown = serde_json::json!({"markers": ["stop_for_review"], "context": "c",
+        "review_stop_pr": "7", "review_stop_head": head, "review_stop_review_id": "55",
+        "review_stop_incomplete": "false", "review_stop_findings": [finding],
+        "review_stop_sign_offs": [finding]});
+    insert_test_review_stop(
+        &conn,
+        "s1",
+        "i1",
+        1,
+        "2026-01-01T00:01:00Z",
+        &shown.to_string(),
+    );
+    let for_pr = |pr: &str| accepted_tests(home.path(), dir, &["--for-run", "rev", "--pr", pr]);
+    let gate = [
+        "pipeline",
+        "accepted-tests",
+        "--base",
+        "main",
+        "--gate-run",
+        "i1",
+    ];
+
+    // No approval yet: nothing to record, which is an error for the step that asks.
+    conductor_cmd(home.path())
+        .current_dir(dir)
+        .args(gate)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty());
+    insert_test_approval_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        None,
+    );
+    let covered = accepted_tests(home.path(), dir, &["--gate-run", "i1"]);
+    let new = covered["new_acceptances"].as_array().unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0]["name"], "caches_the_token");
+    assert_eq!(new[0]["via"], "review_stop");
+    assert_eq!(new[0]["commit"], head);
+    assert_eq!(covered["accepted_tests"].as_array().unwrap().len(), 1);
+    // Not recorded yet, so no other run sees it.
+    assert_eq!(for_pr("7")["accepted_tests"], serde_json::json!([]));
+
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+    set_test_accepted_tests(&conn, "s3", new);
+    commit(&["stays"]);
+    let state = for_pr("7");
+    assert_eq!(state["head"], git_rev(dir, "HEAD"));
+    assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
+    assert_eq!(state["open_tests"].as_array().unwrap().len(), 1);
+    assert_eq!(state["open_tests"][0]["name"], "groups_by_owner");
+    assert_eq!(state["new_acceptances"], serde_json::json!([]));
+    assert!(state["section"]
+        .as_str()
+        .unwrap()
+        .contains("(accepted by `devin` at `"));
+    assert_eq!(for_pr("8")["accepted_tests"], serde_json::json!([]));
+
+    // A reply covers what was listed at the reviewed commit, not the later removal.
+    let output = |step: &str, o: serde_json::Value| {
+        serde_json::json!({"step": step, "context": "", "markers": [],
+                           "structured_output": o.to_string()})
+    };
+    let raised = serde_json::json!({"file": "src/gates.rs", "line": 2, "severity": "critical",
+        "sign_off": true, "message": "`caches_the_token` was removed"});
+    let prior = serde_json::json!([
+        output(
+            "review-test-coverage",
+            serde_json::json!({"approved": false, "findings": [raised]})
+        ),
+        output(
+            "fetch-pr-replies",
+            serde_json::json!({"replies_review_commit": head, "replies": [
+            {"author": "devin", "author_association": "OWNER", "author_type": "User",
+             "path": "src/gates.rs", "body": "accepted", "at": "2026-01-03T00:00:00Z",
+             "url": "https://github.com/o/r/pull/8#issuecomment-1"}]})
+        ),
+        output(
+            "review-reply-check",
+            serde_json::json!({"answered": [
+            {"reviewer": "Test Coverage", "file": "src/gates.rs", "line": 2,
+             "answered_by": "devin"}]})
+        ),
+    ]);
+    let out = conductor_cmd(home.path())
+        .current_dir(dir)
+        .env("PRIOR_CONTEXTS", prior.to_string())
+        .args([
+            "pipeline",
+            "accepted-tests",
+            "--base",
+            "main",
+            "--for-run",
+            "rev",
+            "--pr",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        state["new_acceptances"].as_array().unwrap().len(),
+        1,
+        "{state}"
+    );
+    assert_eq!(state["new_acceptances"][0]["via"], "reply");
+    assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
+    assert_eq!(state["open_tests"][0]["name"], "groups_by_owner");
+}
+
+#[test]
+fn pipeline_accepted_tests_never_creates_or_migrates_the_database() {
+    use conductor_core::test_helpers::git_fixture;
+    let repo = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    git_fixture(repo.path(), &["commit", "-q", "--allow-empty", "-m", "c"]);
+    let home = tempfile::tempdir().unwrap();
+    let args = ["--for-run", "rev", "--pr", "7"];
+    let state = accepted_tests(home.path(), repo.path(), &args);
+    assert_eq!(state["accepted_tests"], serde_json::json!([]));
+    assert!(!home.path().join("conductor.db").exists());
+
+    // One form or the other, and always a base.
+    let bad: [&[&str]; 4] = [
+        &["--base", "main"],
+        &["--base", "main", "--for-run", "rev"],
+        &[
+            "--base",
+            "main",
+            "--gate-run",
+            "i1",
+            "--for-run",
+            "rev",
+            "--pr",
+            "7",
+        ],
+        &["--gate-run", "i1"],
+    ];
+    for args in bad {
+        conductor_cmd(home.path())
+            .args(["pipeline", "accepted-tests"])
+            .args(args)
+            .assert()
+            .code(2);
+    }
+}
+
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {

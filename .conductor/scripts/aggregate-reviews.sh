@@ -40,6 +40,9 @@
 #   association) can, and the entry then has answered_by_person (#3624;
 #   submit-review keeps only those). A reply counts when it is an inline comment on the
 #   file or names it by full path or by basename as a whole token (`queries.rs:181`).
+# - A sign-off finding (a removed or flipped test, #3986) whose tests a person accepted, as the
+#   accepted-tests step says from conductor's records, moves to accepted_sign_offs and doesn't
+#   block (#4312). A test that isn't accepted is asked about as before.
 # - Every blocking finding of the previous review (fetch-previous-round's previous_blocking,
 #   #3587) is accounted for, so the aggregate can't approve while one is neither fixed nor
 #   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
@@ -104,7 +107,7 @@
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
 # answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, unverified_findings,
-# fixed_elsewhere_findings (when not empty),
+# fixed_elsewhere_findings and accepted_sign_offs (each when not empty),
 # overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.

@@ -397,6 +397,20 @@ pub struct FixedElsewhereFinding {
     pub message: String,
 }
 
+/// A sign-off finding whose tests a person already accepted (#4312): listed, not blocking.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AcceptedSignOff {
+    pub reviewer: String,
+    pub file: String,
+    pub line: Number,
+    pub severity: Severity,
+    pub message: String,
+    /// Who accepted the tests, comma separated.
+    pub accepted_by: String,
+    /// The short SHAs of the commits they were accepted at, comma separated.
+    pub accepted_commit: String,
+}
+
 /// A finding about code outside the diff, deduplicated by (file, line).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OffDiffFinding {
@@ -431,6 +445,9 @@ pub struct Aggregate {
     pub unverified_findings: Vec<UnverifiedFinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixed_elsewhere_findings: Vec<FixedElsewhereFinding>,
+    /// Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_sign_offs: Vec<AcceptedSignOff>,
     pub overall_approved: bool,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]

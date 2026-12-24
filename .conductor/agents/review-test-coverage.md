@@ -44,6 +44,8 @@ review-pr's detect-removed-tests step listed, from the whole PR diff, the tests 
 
 If the list above is `None.`, or a literal `{{removed_tests}}` placeholder (the step didn't run), skip this section. If it says no list could be made, apply the weakened-test rule above to the diff by hand.
 
+An item under **Accepted by a person** is settled: a person accepted it earlier on this PR. Raise nothing about it, neither a sign-off finding nor a weakened-test one.
+
 For each **Removed** or **Flipped** item, look for a cited decision:
 
 1. Read the PR description with `gh pr view {{pr_number}} --json body`. Ignore its `## Removed or changed tests` section: review-pr writes it, so it is never a citation.

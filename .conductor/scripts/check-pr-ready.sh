@@ -144,6 +144,8 @@
 # and points to iterate-pr. When the commits are only merges of the base changed by hand,
 # rereview_scope is [review] rereview_after_conflict, so the base's own files aren't reviewed. The
 # acceptance can also come from the human_review gate of an earlier prepare-merge (#4301). A
+# review that then runs doesn't ask again about a removed or flipped test accepted at a gate
+# (#4312): that decision holds for the rest of the PR, but only a new review applies it. A
 # conductor that can't answer counts as no acceptance.
 #
 # With WAIT_FOR_CHECKS=true an approved head whose only blocker is still-running required
