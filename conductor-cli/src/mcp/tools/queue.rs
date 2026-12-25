@@ -100,14 +100,13 @@ fn cost_cap_arg(args: &serde_json::Map<String, Value>) -> Result<Option<f64>, St
         None | Some(Value::Null) => return Ok(None),
         Some(value) => value,
     };
-    let cap = match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
+    let text = match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     };
-    cap.filter(|cap| cap.is_finite() && *cap >= 0.0)
+    conductor_core::queue::parse_cost_cap(&text)
         .map(Some)
-        .ok_or_else(|| format!("cost_cap must be a number of US dollars, 0 or more, not {value}"))
+        .map_err(|e| format!("cost_cap: {e}"))
 }
 
 /// Start the detached queue runner, or report the live one (and cancel its pending stop and
@@ -1726,7 +1725,7 @@ mod tests {
             let call = json!({"timeout_secs": 0, "cost_cap": bad});
             let refused = tool_queue_wait(&c, &args(call), None);
             let msg = err_text(&refused);
-            assert!(msg.contains("cost_cap must be a number"), "{msg}");
+            assert!(msg.contains("cost_cap: "), "{msg}");
         }
     }
 

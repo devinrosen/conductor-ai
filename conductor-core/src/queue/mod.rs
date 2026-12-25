@@ -191,9 +191,9 @@ pub use store::{get_item, list_items};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use test_setters::*;
 pub use wait::{
-    format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
-    QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress,
-    QueueWaitSummary, UsageHoldReport,
+    format_queue_wait, format_queue_wait_progress, parse_cost_cap, wait_for_queue, wait_json,
+    QueueWaitCause, QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome,
+    QueueWaitProgress, QueueWaitSummary, UsageHoldReport,
 };
 
 /// The workflow a queue item runs when none is given.

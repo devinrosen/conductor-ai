@@ -444,7 +444,7 @@ pub enum QueueCommands {
         /// Return over_cost (8) when a running, gated, preparing or merging item's runs, with
         /// their child runs, have recorded more than this many US dollars: the sum `workflow
         /// run-stats` reports. It only reports [default: no cap]
-        #[arg(long, value_name = "USD", value_parser = parse_cost_cap)]
+        #[arg(long, value_name = "USD", value_parser = conductor_core::queue::parse_cost_cap)]
         cost_cap: Option<f64>,
         /// Don't end the wait for what this ticket needs a person for now: its open gate, its
         /// failure or sign-off, or its ready-check hold (repeat for more tickets). `<repo>#<n>`, a
@@ -2497,18 +2497,6 @@ pub enum VerifyConfigFormat {
     Sh,
     /// The settings as JSON
     Json,
-}
-
-/// A `--cost-cap`: a finite number of US dollars, not below zero.
-fn parse_cost_cap(value: &str) -> Result<f64, String> {
-    let cap: f64 = value
-        .trim()
-        .parse()
-        .map_err(|_| format!("`{value}` isn't a number of US dollars"))?;
-    if !cap.is_finite() || cap < 0.0 {
-        return Err(format!("`{value}` isn't a cost: give 0 or more US dollars"));
-    }
-    Ok(cap)
 }
 
 #[cfg(test)]

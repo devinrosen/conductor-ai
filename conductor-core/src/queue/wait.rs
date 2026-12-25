@@ -272,6 +272,19 @@ pub struct QueueWaitOptions {
     pub cost_cap: Option<f64>,
 }
 
+/// Read a cost cap (#3998): a finite number of US dollars, not below zero. The one check behind
+/// `--cost-cap` and the MCP `cost_cap`; the error is the text to show.
+pub fn parse_cost_cap(value: &str) -> std::result::Result<f64, String> {
+    let cap: f64 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{value}` isn't a number of US dollars"))?;
+    if !cap.is_finite() || cap < 0.0 {
+        return Err(format!("`{value}` isn't a cost: give 0 or more US dollars"));
+    }
+    Ok(cap)
+}
+
 impl Default for QueueWaitOptions {
     fn default() -> Self {
         Self {
@@ -3021,6 +3034,15 @@ mod tests {
             listed(&s),
             [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
         );
+    }
+
+    #[test]
+    fn parse_cost_cap_takes_zero_or_more_finite_dollars() {
+        assert_eq!(parse_cost_cap(" 20 "), Ok(20.0));
+        assert_eq!(parse_cost_cap("0"), Ok(0.0));
+        for bad in ["-1", "inf", "NaN", "lots", ""] {
+            assert!(parse_cost_cap(bad).is_err(), "{bad} was taken");
+        }
     }
 
     #[test]
