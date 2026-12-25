@@ -9,7 +9,38 @@ use serde_json::json;
 
 use super::*;
 use crate::github_deps::{IssueKey, IssueState};
-use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
+use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket, StubTicketFetch};
+
+/// [`super::enqueue`] with a fetch that never runs `gh` and knows no tickets.
+#[allow(clippy::too_many_arguments)]
+fn enqueue(
+    conn: &Connection,
+    repo: &Repo,
+    source: AddSource<'_>,
+    base: Option<&str>,
+    workflow: Option<&str>,
+    force: bool,
+    force_base: bool,
+    lookup: &dyn MergeLookup,
+    check: bool,
+    at: Option<&QueuePlace>,
+) -> Result<AddReport> {
+    enqueue_listing(
+        conn,
+        &Config::default(),
+        repo,
+        source,
+        base,
+        workflow,
+        force,
+        force_base,
+        lookup,
+        check,
+        at,
+        &list_milestone_tickets,
+        &StubTicketFetch::default(),
+    )
+}
 
 /// Answers from fixtures; never calls `gh`.
 #[derive(Default)]
@@ -743,6 +774,7 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
     let failure = |base: Option<&str>| {
         let err = enqueue_listing(
             &f.conn,
+            &f.config,
             &repo,
             AddSource::Milestone("9.9.9"),
             base,
@@ -753,6 +785,7 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
             false,
             None,
             &|_, _| panic!("the milestone must not be listed"),
+            &StubTicketFetch::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ConductorError::Git(_)), "{err}");
@@ -773,6 +806,149 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
         "{msg}"
     );
     assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+/// Add the tickets `specs` of alpha (whose remote is `test/repo`) with `fetch`.
+fn add_syncing(f: &Fixture, specs: &[&str], fetch: &StubTicketFetch) -> Result<AddReport> {
+    let specs: Vec<String> = specs.iter().map(|s| s.to_string()).collect();
+    enqueue_listing(
+        &f.conn,
+        &f.config,
+        &f.repo("alpha"),
+        AddSource::Tickets(&specs),
+        None,
+        None,
+        false,
+        false,
+        &FakeLookup::default(),
+        false,
+        None,
+        &|_, _| panic!("no milestone is listed"),
+        fetch,
+    )
+}
+
+fn queued(conn: &Connection) -> Vec<String> {
+    list_items(conn)
+        .unwrap()
+        .iter()
+        .map(QueueItem::label)
+        .collect()
+}
+
+#[test]
+fn an_unknown_ticket_syncs_its_repo_and_is_queued() {
+    let f = Fixture::new();
+    let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
+    let report = add_syncing(&f, &["7"], &fetch).unwrap();
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(fetch.fetches(), 1);
+    assert_eq!(queued(&f.conn), ["alpha#7"]);
+}
+
+#[test]
+fn two_unknown_tickets_of_one_repo_sync_it_once() {
+    let f = Fixture::new();
+    let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7", "8"]);
+    let report = add_syncing(&f, &["7", "#8"], &fetch).unwrap();
+    assert_eq!(report.added.len(), 2, "{report:?}");
+    assert_eq!(fetch.fetches(), 1);
+    assert_eq!(queued(&f.conn), ["alpha#7", "alpha#8"]);
+}
+
+#[test]
+fn a_known_ticket_causes_no_sync() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1"]);
+    let report = add_syncing(&f, &["1"], &fetch).unwrap();
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(fetch.fetches(), 0);
+}
+
+#[test]
+fn a_ticket_that_does_not_exist_is_refused_after_the_sync_and_nothing_is_queued() {
+    let f = Fixture::new();
+    let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
+    let err = add_syncing(&f, &["7", "99"], &fetch).unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+    assert_eq!(
+        err.to_string(),
+        not_found_after_sync("alpha", "99", None).to_string()
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("ticket 99 not found in alpha: its tickets were synced just now")
+            && message.contains("no open ticket 99")
+            && message.contains("nothing was added"),
+        "{message}"
+    );
+    assert_eq!(fetch.fetches(), 1);
+    assert!(queued(&f.conn).is_empty());
+}
+
+#[test]
+fn a_failed_sync_is_in_the_refusal_and_nothing_is_queued() {
+    let f = Fixture::new();
+    let fetch = StubTicketFetch::default().failing("test/repo", "no access to test/repo");
+    let message = add_syncing(&f, &["7"], &fetch).unwrap_err().to_string();
+    assert!(
+        message.contains("ticket 7 not found in alpha, and syncing its tickets failed: github: ")
+            && message.contains("no access to test/repo")
+            && message.contains("nothing was added"),
+        "{message}"
+    );
+    assert!(queued(&f.conn).is_empty());
+}
+
+#[test]
+fn unknown_tickets_lists_only_the_ones_the_database_lacks() {
+    let f = Fixture::new();
+    let known = f.ticket("alpha", "1");
+    let specs = ["1", " #2 ", known.id.as_str(), "3"].map(String::from);
+    let unknown = unknown_tickets(&f.conn, &f.repo("alpha"), &specs).unwrap();
+    assert_eq!(unknown, ["#2", "3"]);
+}
+
+#[test]
+fn no_write_lock_is_held_while_queue_add_fetches() {
+    let (db, conn) = crate::test_helpers::TestDb::open();
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-sync-alpha");
+    let path = db.path().to_path_buf();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let counted = probes.clone();
+    let fetch = StubTicketFetch::default()
+        .with_tickets("test/repo", &["7"])
+        .during_fetch(move |_| {
+            let other = Connection::open(&path).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            other
+                .execute_batch(
+                    "BEGIN IMMEDIATE; UPDATE repos SET slug = slug WHERE id = 'r1'; COMMIT;",
+                )
+                .expect("another connection can take the write lock during the fetch");
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+    let config = Config::default();
+    let repo = find_repo(&conn, &config, "alpha").unwrap();
+    let report = enqueue_listing(
+        &conn,
+        &config,
+        &repo,
+        AddSource::Tickets(&["7".to_string()]),
+        None,
+        None,
+        false,
+        false,
+        &FakeLookup::default(),
+        false,
+        None,
+        &|_, _| panic!("no milestone is listed"),
+        &fetch,
+    )
+    .unwrap();
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
 }
 
 #[test]

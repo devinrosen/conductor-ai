@@ -7,8 +7,9 @@ mod unresolved;
 
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub use sync_all::{
-    sync_all_repos, sync_all_repos_with, sync_repo_sources, sync_timer_period, LiveFetch,
-    RepoTarget, SourceCounts, SourceSync, SyncErrorLog, SyncRound, TicketFetch,
+    sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_timer_period,
+    LiveFetch, RepoSyncSummary, RepoTarget, SourceCounts, SourceSync, SyncErrorLog, SyncRound,
+    TicketFetch,
 };
 pub(crate) use syncer::{
     build_part_index, find_other_repo_by_remote, find_repo_by_remote, spec_in_repo, PartIndex,

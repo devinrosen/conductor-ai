@@ -84,7 +84,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::tickets::{Ticket, TicketInput, TicketSyncer};
+use crate::tickets::{LiveFetch, RepoSyncSummary, Ticket, TicketFetch, TicketInput, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
 use crate::workflow::step_delay::RunningStep;
 use crate::workflow::{
@@ -1121,9 +1121,13 @@ pub fn milestone_base(
 /// ([`Config::queue_check_enabled`]). With `at` ([`resolve_place`]), the added tickets go
 /// as one block before or after the anchor, first or last ([`QueuePlace`]) instead of at the
 /// end.
+///
+/// A ticket the database doesn't know syncs the repo's tickets once, then is added
+/// ([`enqueue_listing`]).
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
+    config: &Config,
     repo: &Repo,
     source: AddSource<'_>,
     base: Option<&str>,
@@ -1136,6 +1140,7 @@ pub fn enqueue(
 ) -> Result<AddReport> {
     enqueue_listing(
         conn,
+        config,
         repo,
         source,
         base,
@@ -1146,6 +1151,7 @@ pub fn enqueue(
         check,
         at,
         &list_milestone_tickets,
+        &LiveFetch,
     )
 }
 
@@ -1161,10 +1167,17 @@ pub fn list_milestone_tickets(repo: &Repo, title: &str) -> Result<Vec<TicketInpu
     crate::github::fetch_milestone_issues(&owner, &name, number, None)
 }
 
-/// [`enqueue`], with the milestone listing given by the caller, so tests run without `gh`.
+/// [`enqueue`], with the milestone listing and the ticket fetch given by the caller, so tests run
+/// without `gh`.
+///
+/// When tickets are given and some aren't known, the repo's tickets are synced with `fetch` once,
+/// however many there are, and then all are resolved. One still unknown refuses the add
+/// ([`not_found_after_sync`]). Known tickets cause no sync. The sync opens no transaction while it
+/// fetches.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_listing(
     conn: &Connection,
+    config: &Config,
     repo: &Repo,
     source: AddSource<'_>,
     base: Option<&str>,
@@ -1175,6 +1188,7 @@ pub fn enqueue_listing(
     check: bool,
     at: Option<&QueuePlace>,
     list_milestone: &dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
+    fetch: &dyn TicketFetch,
 ) -> Result<AddReport> {
     // A milestone's base is chosen first, so a refusal lists and writes nothing.
     let chosen = match source {
@@ -1198,10 +1212,30 @@ pub fn enqueue_listing(
                 .map(|t| syncer.get_by_source_id(&repo.id, &t.source_id))
                 .collect::<Result<_>>()?
         }
-        AddSource::Tickets(specs) => specs
-            .iter()
-            .map(|s| resolve_ticket(&syncer, repo, s))
-            .collect::<Result<_>>()?,
+        AddSource::Tickets(specs) => {
+            let unknown = unknown_tickets(conn, repo, specs)?;
+            if unknown.is_empty() {
+                specs
+                    .iter()
+                    .map(|s| resolve_ticket(&syncer, repo, s))
+                    .collect::<Result<_>>()?
+            } else {
+                // Once for all of them.
+                let sources = crate::tickets::sync_repo(conn, config, repo, fetch);
+                let synced = RepoSyncSummary::from_sources(&repo.id, &repo.slug, &sources);
+                specs
+                    .iter()
+                    .map(|s| match find_ticket(&syncer, repo, s)? {
+                        Some(ticket) => Ok(ticket),
+                        None => Err(not_found_after_sync(
+                            &repo.slug,
+                            s.trim(),
+                            synced.error.as_deref(),
+                        )),
+                    })
+                    .collect::<Result<_>>()?
+            }
+        }
     };
     // An umbrella never belongs in a milestone run. A named one is refused unless forced.
     let umbrellas = match source {
@@ -1428,25 +1462,62 @@ pub fn add_resolved_placed(
 
 fn resolve_ticket(syncer: &TicketSyncer<'_>, repo: &Repo, spec: &str) -> Result<Ticket> {
     let spec = spec.trim();
-    let not_found = || {
+    find_ticket(syncer, repo, spec)?.ok_or_else(|| {
         ConductorError::InvalidInput(format!(
             "ticket {spec} not found in {}; sync the repo's tickets first (`conductor tickets sync {}`)",
             repo.slug, repo.slug
         ))
-    };
+    })
+}
+
+/// The ticket `spec` (a ULID, a source ID or `#n`) of `repo`, or `None` when the database doesn't
+/// know it.
+fn find_ticket(syncer: &TicketSyncer<'_>, repo: &Repo, spec: &str) -> Result<Option<Ticket>> {
+    let spec = spec.trim();
     if spec.len() == 26 {
         if let Ok(t) = syncer.get_by_id(spec) {
             if t.repo_id == repo.id {
-                return Ok(t);
+                return Ok(Some(t));
             }
         }
     }
-    syncer
-        .get_by_source_id(&repo.id, spec.trim_start_matches('#'))
-        .map_err(|e| match e {
-            ConductorError::TicketNotFound { .. } => not_found(),
-            other => other,
-        })
+    match syncer.get_by_source_id(&repo.id, spec.trim_start_matches('#')) {
+        Ok(ticket) => Ok(Some(ticket)),
+        Err(ConductorError::TicketNotFound { .. }) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// Those of `specs` that the database doesn't know as tickets of `repo`, trimmed, in order: the
+/// ones a sync of the repo may find.
+pub fn unknown_tickets(conn: &Connection, repo: &Repo, specs: &[String]) -> Result<Vec<String>> {
+    let syncer = TicketSyncer::new(conn);
+    let mut unknown = Vec::new();
+    for spec in specs {
+        if find_ticket(&syncer, repo, spec)?.is_none() {
+            unknown.push(spec.trim().to_string());
+        }
+    }
+    Ok(unknown)
+}
+
+/// The refusal of a ticket still unknown after its repo's tickets were synced just now, with the
+/// sync's error when it had one. The CLI, the MCP tool and `POST /api/queue` say the same.
+pub fn not_found_after_sync(
+    repo_slug: &str,
+    spec: &str,
+    sync_error: Option<&str>,
+) -> ConductorError {
+    ConductorError::InvalidInput(match sync_error {
+        None => format!(
+            "ticket {spec} not found in {repo_slug}: its tickets were synced just now and it has \
+             no open ticket {spec}; nothing was added"
+        ),
+        Some(error) => format!(
+            "ticket {spec} not found in {repo_slug}, and syncing its tickets failed: {error}; \
+             nothing was added"
+        ),
+    })
 }
 
 /// Look up a registered repo by slug, with its resolved default branch.

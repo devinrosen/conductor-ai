@@ -5,7 +5,7 @@ use conductor_core::queue::{
     self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
 };
 use conductor_core::repo::Repo;
-use conductor_core::tickets::TicketInput;
+use conductor_core::tickets::{LiveFetch, TicketFetch, TicketInput};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -299,23 +299,23 @@ pub(super) fn tool_queue_add(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    queue_add(conductor, args, &GhMergeLookup::new())
+    queue_add_listing(
+        conductor,
+        args,
+        &GhMergeLookup::new(),
+        &queue::list_milestone_tickets,
+        &LiveFetch,
+    )
 }
 
-fn queue_add(
-    conductor: &Conductor,
-    args: &serde_json::Map<String, Value>,
-    lookup: &dyn MergeLookup,
-) -> CallToolResult {
-    queue_add_listing(conductor, args, lookup, &queue::list_milestone_tickets)
-}
-
-/// [`queue_add`], with the milestone listing given by the caller.
+/// [`tool_queue_add`], with the merge lookup, the milestone listing and the ticket fetch given by
+/// the caller. A ticket the database doesn't know syncs the repo's tickets once with `fetch`.
 fn queue_add_listing(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
     lookup: &dyn MergeLookup,
     list_milestone: &dyn Fn(&Repo, &str) -> conductor_core::error::Result<Vec<TicketInput>>,
+    fetch: &dyn TicketFetch,
 ) -> CallToolResult {
     let repo_slug = require_arg!(args, "repo");
     let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
@@ -348,6 +348,7 @@ fn queue_add_listing(
     };
     match queue::enqueue_listing(
         &conductor.conn,
+        &conductor.config,
         &repo,
         source,
         base,
@@ -358,6 +359,7 @@ fn queue_add_listing(
         check,
         at.as_ref(),
         list_milestone,
+        fetch,
     ) {
         Ok(mut report) => {
             let (conn, config) = (&conductor.conn, &conductor.config);
@@ -552,9 +554,39 @@ mod tests {
     use crate::mcp::tools::test_helpers::{err_text, make_test_conductor};
     use conductor_core::error::Result;
     use conductor_core::repo::Repo;
-    use conductor_core::test_helpers::{insert_test_repo, make_ticket, TestDb};
+    use conductor_core::test_helpers::{insert_test_repo, make_ticket, StubTicketFetch, TestDb};
     use conductor_core::tickets::TicketSyncer;
     use serde_json::json;
+
+    /// A fetch that knows no tickets and never runs `gh`.
+    fn no_fetch() -> StubTicketFetch {
+        StubTicketFetch::default()
+    }
+
+    /// [`tool_queue_add`] with `lookup` and without `gh`: a sync finds no tickets.
+    fn queue_add(
+        conductor: &Conductor,
+        args: &serde_json::Map<String, Value>,
+        lookup: &dyn MergeLookup,
+    ) -> CallToolResult {
+        queue_add_with(conductor, args, lookup, &no_fetch())
+    }
+
+    /// [`tool_queue_add`] with `lookup` and `fetch`.
+    fn queue_add_with(
+        conductor: &Conductor,
+        args: &serde_json::Map<String, Value>,
+        lookup: &dyn MergeLookup,
+        fetch: &StubTicketFetch,
+    ) -> CallToolResult {
+        queue_add_listing(
+            conductor,
+            args,
+            lookup,
+            &queue::list_milestone_tickets,
+            fetch,
+        )
+    }
 
     /// Nothing is merged or closed.
     struct NothingMerged;
@@ -783,10 +815,11 @@ mod tests {
 
     /// A milestone add of one open ticket, without `gh`.
     fn add_milestone(c: &Conductor, v: Value) -> Value {
-        let added = queue_add_listing(c, &args(v), &NothingMerged, &|_, title| {
+        let list = |_: &Repo, title: &str| -> Result<Vec<TicketInput>> {
             assert_eq!(title, "9.9.9");
             Ok(vec![make_ticket("1", "one")])
-        });
+        };
+        let added = queue_add_listing(c, &args(v), &NothingMerged, &list, &no_fetch());
         serde_json::from_str(&text(&added)).unwrap()
     }
 
@@ -819,6 +852,71 @@ mod tests {
         );
         assert_eq!(report["added"][0]["base_branch"], base.as_str());
         assert_eq!(queue::list_items(&c.conn).unwrap()[0].base_branch, base);
+    }
+
+    #[test]
+    fn an_unknown_ticket_is_synced_and_queued_in_one_call() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2", "7"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["7"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["added"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(order(&c), ["alpha#7"]);
+    }
+
+    #[test]
+    fn two_unknown_tickets_of_one_repo_cause_one_sync() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2", "7", "8"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["7", "8"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(order(&c), ["alpha#7", "alpha#8"]);
+    }
+
+    #[test]
+    fn a_known_ticket_causes_no_sync() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        assert!(text(&added).contains("alpha"));
+        assert_eq!(fetch.fetches(), 0);
+        assert_eq!(order(&c), ["alpha#1"]);
+    }
+
+    #[test]
+    fn a_ticket_that_does_not_exist_is_refused_after_a_sync_and_nothing_is_queued() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2"]);
+        let refused = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1", "99"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let message = err_text(&refused);
+        let expected = queue::not_found_after_sync("alpha", "99", None).to_string();
+        assert!(message.contains(&expected), "{message}");
+        assert!(message.contains("synced just now"), "{message}");
+        assert_eq!(fetch.fetches(), 1);
+        assert!(order(&c).is_empty());
     }
 
     #[test]

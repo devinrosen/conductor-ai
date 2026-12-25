@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::events::EventBus;
 use crate::milestone_sync::MilestoneSyncs;
 use crate::routes::sessions::OpenedSessions;
+use crate::ticket_sync::TicketSyncs;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +26,9 @@ pub struct AppState {
     pub timelines: Arc<TimelineCache>,
     /// The repos whose milestones are being synced: one sync per repo at a time.
     pub milestone_syncs: Arc<MilestoneSyncs>,
+    /// The ticket syncs of the repos: one per repo at a time, which a caller asking meanwhile
+    /// joins. The timer, `POST /api/tickets/sync` and `POST /api/queue` go through it.
+    pub ticket_syncs: Arc<TicketSyncs>,
 }
 
 impl AppState {
@@ -38,6 +42,16 @@ impl AppState {
             opened_sessions: Default::default(),
             timelines: Default::default(),
             milestone_syncs: Default::default(),
+            ticket_syncs: Default::default(),
         }
+    }
+
+    /// This state, with ticket syncs that fetch with `fetch` instead of `gh`: for tests.
+    pub fn with_ticket_fetch(
+        mut self,
+        fetch: Arc<dyn conductor_core::tickets::TicketFetch + Send + Sync>,
+    ) -> Self {
+        self.ticket_syncs = Arc::new(TicketSyncs::new(fetch));
+        self
     }
 }

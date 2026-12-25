@@ -36,8 +36,9 @@ fn retries() -> Router<AppState> {
         .route("/api/queue/{item_id}/recheck", post(recheck_queue_item))
 }
 
-/// Middleware: refuse a request that may not change the queue.
-async fn check(State(access): State<Arc<WebAccess>>, request: Request, next: Next) -> Response {
+/// Middleware: refuse a request that may not change the queue. `POST /api/tickets/sync` has the
+/// same rule.
+pub(crate) async fn check(State(access): State<Arc<WebAccess>>, request: Request, next: Next) -> Response {
     match access.check(request.headers(), request.extensions(), false) {
         Ok(()) => next.run(request).await,
         Err(refusal) => access.refusal_response(refusal),

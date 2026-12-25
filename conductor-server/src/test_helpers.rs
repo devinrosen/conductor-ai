@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use conductor_core::config::Config;
-use conductor_core::test_helpers::TestDb;
+use conductor_core::test_helpers::{StubTicketFetch, TestDb};
 
 use crate::state::AppState;
 
-/// Create an AppState backed by a temporary on-disk SQLite database.
+/// Create an AppState backed by a temporary on-disk SQLite database, whose ticket syncs fetch no
+/// tickets ([`AppState::with_ticket_fetch`] gives a test its own fetch).
 /// Both `state.db` and `state.db_path` point to the same file so that
 /// `spawn_blocking` closures opening their own connection see the same data.
 ///
@@ -14,7 +17,9 @@ fn state_with_file_db(setup: impl FnOnce(&rusqlite::Connection)) -> (TestDb, App
     let conn = conductor_core::db::open_database(tmp.path()).expect("open temp db");
     setup(&conn);
     let db_path = tmp.path().to_path_buf();
-    let state = AppState::new(conn, Config::default(), db_path, 1);
+    // No test runs `gh`: a ticket sync finds no tickets.
+    let state = AppState::new(conn, Config::default(), db_path, 1)
+        .with_ticket_fetch(Arc::new(StubTicketFetch::default()));
     (tmp, state)
 }
 

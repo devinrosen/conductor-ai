@@ -11,9 +11,10 @@ use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, NeedsPerson, ParkKind, QueueState, RunnerStatus,
-    StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, MergeLookup, NeedsPerson, ParkKind, QueueState,
+    RunnerStatus, StatusEntry,
 };
+use conductor_core::tickets::{LiveFetch, TicketFetch};
 use conductor_core::usage::ClaudeProber;
 
 use crate::color::{self, Painter};
@@ -21,6 +22,64 @@ use crate::commands::{PoolCommands, QueueCommands};
 use crate::helpers::{repo_for_dir, truncate_str};
 use crate::queue_host::{start_runner, stop_message};
 use crate::queue_launcher::CliQueueLauncher;
+
+/// What `conductor queue add` was given.
+struct AddOptions {
+    repo: String,
+    tickets: Vec<String>,
+    milestone: Option<String>,
+    base: Option<String>,
+    workflow: Option<String>,
+    force: bool,
+    force_base: bool,
+    no_check: bool,
+    before: Option<String>,
+    after: Option<String>,
+    first: bool,
+    last: bool,
+}
+
+/// `conductor queue add`, with the merge lookup and the ticket fetch given. A ticket the database
+/// doesn't know syncs the repo's tickets once with `fetch`, then is added.
+fn add(
+    conn: &Connection,
+    config: &Config,
+    options: &AddOptions,
+    lookup: &dyn MergeLookup,
+    fetch: &dyn TicketFetch,
+) -> Result<AddReport> {
+    let repo = queue::find_repo(conn, config, &options.repo)?;
+    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
+    let at = queue::resolve_place(
+        conn,
+        options.before.as_deref(),
+        options.after.as_deref(),
+        options.first,
+        options.last,
+    )?;
+    let check = !options.no_check && config.queue_check_enabled(&repo.slug);
+    let source = match options.milestone.as_deref() {
+        Some(title) => AddSource::Milestone(title),
+        None => AddSource::Tickets(&options.tickets),
+    };
+    let mut report = queue::enqueue_listing(
+        conn,
+        config,
+        &repo,
+        source,
+        options.base.as_deref(),
+        options.workflow.as_deref(),
+        options.force,
+        options.force_base,
+        lookup,
+        check,
+        at.as_ref(),
+        &queue::list_milestone_tickets,
+        fetch,
+    )?;
+    queue::note_unresolved_blockers(conn, config, lookup, &mut report);
+    Ok(report)
+}
 
 pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) -> Result<()> {
     match command {
@@ -38,28 +97,21 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             first,
             last,
         } => {
-            let repo = queue::find_repo(conn, config, &repo)?;
-            // A bad anchor, or two placements, refuses before any milestone or GitHub work.
-            let at = queue::resolve_place(conn, before.as_deref(), after.as_deref(), first, last)?;
-            let check = !no_check && config.queue_check_enabled(&repo.slug);
-            let source = match milestone.as_deref() {
-                Some(title) => AddSource::Milestone(title),
-                None => AddSource::Tickets(&tickets),
-            };
-            let lookup = GhMergeLookup::new();
-            let mut report = queue::enqueue(
-                conn,
-                &repo,
-                source,
-                base.as_deref(),
-                workflow.as_deref(),
+            let options = AddOptions {
+                repo,
+                tickets,
+                milestone,
+                base,
+                workflow,
                 force,
                 force_base,
-                &lookup,
-                check,
-                at.as_ref(),
-            )?;
-            queue::note_unresolved_blockers(conn, config, &lookup, &mut report);
+                no_check,
+                before,
+                after,
+                first,
+                last,
+            };
+            let report = add(conn, config, &options, &GhMergeLookup::new(), &LiveFetch)?;
             println!("{}", render_add_report(&report));
         }
         QueueCommands::Status { json, all, color } => {
@@ -701,9 +753,116 @@ mod tests {
         BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction,
         RetryOption, RetryPlan, SignOff, WaitingForMerge, WaitingForSlot,
     };
-    use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
+    use conductor_core::test_helpers::{create_test_conn, insert_test_repo, StubTicketFetch};
     use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
+
+    /// Answers that no PR merged; never calls `gh`.
+    struct NothingMerged;
+
+    impl MergeLookup for NothingMerged {
+        fn merged_pr_into(
+            &self,
+            _: &conductor_core::repo::Repo,
+            _: &str,
+            _: &str,
+        ) -> conductor_core::error::Result<Option<i64>> {
+            Ok(None)
+        }
+        fn closed_as_completed(
+            &self,
+            _: &conductor_core::repo::Repo,
+            _: &str,
+        ) -> conductor_core::error::Result<bool> {
+            Ok(false)
+        }
+        fn merged_pr_of(
+            &self,
+            _: &conductor_core::repo::Repo,
+            _: Option<i64>,
+            _: Option<&str>,
+            _: &str,
+        ) -> conductor_core::error::Result<Option<i64>> {
+            Ok(None)
+        }
+    }
+
+    /// `conductor queue add alpha <tickets>`.
+    fn add_options(tickets: &[&str]) -> AddOptions {
+        AddOptions {
+            repo: "alpha".into(),
+            tickets: tickets.iter().map(|t| t.to_string()).collect(),
+            milestone: None,
+            base: None,
+            workflow: None,
+            force: false,
+            force_base: false,
+            no_check: true,
+            before: None,
+            after: None,
+            first: false,
+            last: false,
+        }
+    }
+
+    /// A database with repo alpha, whose remote is `test/repo`.
+    fn alpha() -> (Connection, Config) {
+        let conn = create_test_conn();
+        insert_test_repo(&conn, "r1", "alpha", "/tmp/cli-queue-alpha");
+        (conn, Config::default())
+    }
+
+    fn queued(conn: &Connection) -> Vec<String> {
+        let items = queue::list_items(conn).unwrap();
+        items.iter().map(queue::QueueItem::label).collect()
+    }
+
+    #[test]
+    fn queue_add_syncs_an_unknown_ticket_and_queues_it() {
+        let (conn, config) = alpha();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
+        let report = add(&conn, &config, &add_options(&["7"]), &NothingMerged, &fetch).unwrap();
+        assert_eq!(report.added.len(), 1, "{report:?}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&conn), ["alpha#7"]);
+    }
+
+    #[test]
+    fn queue_add_syncs_a_repo_once_for_two_unknown_tickets() {
+        let (conn, config) = alpha();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7", "8"]);
+        let options = add_options(&["7", "8"]);
+        let report = add(&conn, &config, &options, &NothingMerged, &fetch).unwrap();
+        assert_eq!(report.added.len(), 2, "{report:?}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&conn), ["alpha#7", "alpha#8"]);
+    }
+
+    #[test]
+    fn queue_add_of_a_known_ticket_syncs_nothing() {
+        let (conn, config) = alpha();
+        let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+        let known = conductor_core::test_helpers::make_ticket("1", "known");
+        syncer.upsert_tickets("r1", &[known]).unwrap();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1"]);
+        let report = add(&conn, &config, &add_options(&["1"]), &NothingMerged, &fetch).unwrap();
+        assert_eq!(report.added.len(), 1, "{report:?}");
+        assert_eq!(fetch.fetches(), 0);
+    }
+
+    #[test]
+    fn queue_add_of_a_ticket_that_does_not_exist_says_the_repo_was_synced() {
+        let (conn, config) = alpha();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
+        let err = add(&conn, &config, &add_options(&["99"]), &NothingMerged, &fetch).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            queue::not_found_after_sync("alpha", "99", None).to_string()
+        );
+        assert!(err.to_string().contains("synced just now"), "{err}");
+        assert_eq!(fetch.fetches(), 1);
+        assert!(queued(&conn).is_empty());
+    }
 
     #[test]
     fn clear_removes_only_with_yes() {

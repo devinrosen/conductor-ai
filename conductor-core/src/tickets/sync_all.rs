@@ -10,6 +10,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use rusqlite::{named_params, Connection};
+use serde::{Deserialize, Serialize};
 
 use super::{TicketInput, TicketSyncer};
 use crate::config::Config;
@@ -128,7 +129,7 @@ pub fn sync_all_repos(
 pub fn sync_all_repos_with(
     conn: &Connection,
     config: &Config,
-    fetch: &impl TicketFetch,
+    fetch: &(impl TicketFetch + ?Sized),
     mut on_source: impl FnMut(&SourceSync) -> ControlFlow<()>,
 ) -> Result<SyncRound> {
     let repos = RepoManager::new(conn, config).list()?;
@@ -159,7 +160,7 @@ pub fn sync_repo_sources(
     conn: &Connection,
     config: &Config,
     repo: RepoTarget<'_>,
-    fetch: &impl TicketFetch,
+    fetch: &(impl TicketFetch + ?Sized),
     on_source: &mut impl FnMut(&SourceSync) -> ControlFlow<()>,
     out: &mut Vec<SourceSync>,
 ) -> ControlFlow<()> {
@@ -232,6 +233,78 @@ pub fn sync_repo_sources(
         }
     }
     ControlFlow::Continue(())
+}
+
+/// Sync one repo's sources, all of them: [`sync_repo_sources`] without a stop.
+pub fn sync_repo(
+    conn: &Connection,
+    config: &Config,
+    repo: &Repo,
+    fetch: &(impl TicketFetch + ?Sized),
+) -> Vec<SourceSync> {
+    let mut out = Vec::new();
+    let _ = sync_repo_sources(
+        conn,
+        config,
+        RepoTarget::from(repo),
+        fetch,
+        &mut |_: &SourceSync| ControlFlow::Continue(()),
+        &mut out,
+    );
+    out
+}
+
+/// What the sync of one repo did, for a person or a client: `POST /api/tickets/sync` answers one
+/// per repo.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSyncSummary {
+    /// The repo's slug.
+    pub repo: String,
+    pub repo_id: String,
+    /// Tickets the sources that succeeded returned and that were upserted.
+    pub synced: usize,
+    /// Tickets new to the database.
+    pub added: usize,
+    /// Tickets marked closed because their source no longer returned them.
+    pub closed: usize,
+    /// Null, or the errors of the sources that failed, each after its source type (`github: …`),
+    /// joined with `; `. The counts are those of the other sources.
+    pub error: Option<String>,
+}
+
+impl RepoSyncSummary {
+    /// The summary of the repo `repo_id` (slug `repo_slug`) from the syncs of its sources.
+    pub fn from_sources(repo_id: &str, repo_slug: &str, sources: &[SourceSync]) -> Self {
+        let mut summary = RepoSyncSummary {
+            repo: repo_slug.to_string(),
+            repo_id: repo_id.to_string(),
+            synced: 0,
+            added: 0,
+            closed: 0,
+            error: None,
+        };
+        let mut errors = Vec::new();
+        for source in sources {
+            match &source.result {
+                Ok(counts) => {
+                    summary.synced += counts.synced;
+                    summary.added += counts.added;
+                    summary.closed += counts.closed;
+                }
+                Err(e) => errors.push(format!("{}: {e}", source.source_type)),
+            }
+        }
+        if !errors.is_empty() {
+            summary.error = Some(errors.join("; "));
+        }
+        summary
+    }
+
+    /// Whether a ticket was added or closed.
+    pub fn changed(&self) -> bool {
+        self.added > 0 || self.closed > 0
+    }
 }
 
 /// Fetch one source's tickets in full, then write them: upsert, close the missing ones, and
@@ -723,6 +796,67 @@ mod tests {
             2,
             "both fetches wrote from the other connection"
         );
+    }
+
+    // ── sync_repo and RepoSyncSummary ─────────────────────────────────
+
+    #[test]
+    fn sync_repo_syncs_one_repo_only() {
+        let conn = create_test_conn();
+        two_repos(&conn);
+        let repo = RepoManager::new(&conn, &Config::default())
+            .get_by_slug("repo-b")
+            .unwrap();
+        let fetch = StubFetch::new();
+        let sources = sync_repo(&conn, &Config::default(), &repo, &fetch);
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(fetch.fetches.get(), 1);
+        assert_eq!(ticket_count(&conn, "ra"), 0);
+        assert_eq!(ticket_count(&conn, "rb"), 1);
+    }
+
+    fn source(source_type: &str, result: std::result::Result<SourceCounts, &str>) -> SourceSync {
+        SourceSync {
+            repo_id: "ra".into(),
+            repo_slug: "repo-a".into(),
+            source_type: source_type.into(),
+            result: result.map_err(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_summary_sums_the_sources_that_succeeded_and_joins_the_errors() {
+        let counts = |synced, added, closed| SourceCounts {
+            synced,
+            added,
+            closed,
+        };
+        let summary = RepoSyncSummary::from_sources(
+            "ra",
+            "repo-a",
+            &[
+                source("github", Ok(counts(3, 1, 0))),
+                source("jira", Err("no access")),
+                source("github", Ok(counts(2, 0, 2))),
+                source("vantage", Err("removed")),
+            ],
+        );
+        assert_eq!(
+            summary,
+            RepoSyncSummary {
+                repo: "repo-a".into(),
+                repo_id: "ra".into(),
+                synced: 5,
+                added: 1,
+                closed: 2,
+                error: Some("jira: no access; vantage: removed".into()),
+            }
+        );
+        assert!(summary.changed());
+
+        let none = RepoSyncSummary::from_sources("ra", "repo-a", &[]);
+        assert_eq!((none.synced, none.error), (0, None));
+        assert!(!RepoSyncSummary::from_sources("ra", "repo-a", &[]).changed());
     }
 
     #[test]

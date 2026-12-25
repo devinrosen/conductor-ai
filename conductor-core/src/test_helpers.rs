@@ -984,6 +984,85 @@ pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
     }
 }
 
+/// A [`TicketFetch`](crate::tickets::TicketFetch) that never runs `gh`: GitHub sources return the
+/// tickets given for their repo (`owner/name`), or none, and the repos given as failing fail. A
+/// non-GitHub source returns none. It counts the fetches, and runs `during_fetch` inside each one
+/// with the source's `owner/name`, so a test can hold a fetch open or probe the database then.
+///
+/// `Send + Sync`, so a server test can hand it to the API's ticket syncs.
+#[derive(Default)]
+pub struct StubTicketFetch {
+    tickets: std::collections::HashMap<String, Vec<String>>,
+    failing: std::collections::HashMap<String, String>,
+    fetches: std::sync::atomic::AtomicUsize,
+    #[allow(clippy::type_complexity)]
+    during_fetch: Option<Box<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl StubTicketFetch {
+    /// `repo` (`owner/name`) has the open tickets `numbers`, each titled `ticket <n>`.
+    pub fn with_tickets(mut self, repo: &str, numbers: &[&str]) -> Self {
+        let numbers = numbers.iter().map(|n| n.to_string());
+        self.tickets.entry(repo.to_string()).or_default().extend(numbers);
+        self
+    }
+
+    /// The fetch of `repo` (`owner/name`) fails with `message`.
+    pub fn failing(mut self, repo: &str, message: &str) -> Self {
+        self.failing.insert(repo.to_string(), message.to_string());
+        self
+    }
+
+    /// Run `hook` inside each fetch, before it returns, with the source's `owner/name`.
+    pub fn during_fetch(mut self, hook: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.during_fetch = Some(Box::new(hook));
+        self
+    }
+
+    /// How many fetches were made.
+    pub fn fetches(&self) -> usize {
+        self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::tickets::TicketFetch for StubTicketFetch {
+    fn token(&self, _config: &crate::config::Config, _repo_owner: &str) -> Option<String> {
+        None
+    }
+
+    fn current_remote(
+        &self,
+        _conn: &Connection,
+        repo: crate::tickets::RepoTarget<'_>,
+        _token: Option<&str>,
+    ) -> String {
+        repo.remote_url.to_string()
+    }
+
+    fn fetch(
+        &self,
+        source: &crate::ticket_source::TicketSource,
+        _token: Option<&str>,
+    ) -> crate::error::Result<Vec<TicketInput>> {
+        self.fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let crate::ticket_source::TicketSource::GitHub(cfg) = source else {
+            return Ok(Vec::new());
+        };
+        let name = format!("{}/{}", cfg.owner, cfg.repo);
+        if let Some(hook) = &self.during_fetch {
+            hook(&name);
+        }
+        if let Some(message) = self.failing.get(&name) {
+            return Err(crate::error::ConductorError::TicketSync(message.clone()));
+        }
+        let numbers = self.tickets.get(&name).map(Vec::as_slice).unwrap_or_default();
+        Ok(numbers
+            .iter()
+            .map(|n| make_ticket(n, &format!("ticket {n}")))
+            .collect())
+    }
+}
+
 /// Build a `ProviderContext` for item-provider unit tests.
 pub fn make_provider_ctx<'a>(
     conn: &'a rusqlite::Connection,

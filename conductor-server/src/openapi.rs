@@ -36,8 +36,8 @@ or Caddy in front of it.
 **Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
 from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
 localhost, so the requests it forwards are accepted. The operations that change the queue \
-(under `/api/queue`) do so only while the server has no token: with one, a request that brings it \
-may come from any machine.
+(under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with \
+one, a request that brings it may come from any machine.
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
@@ -100,6 +100,8 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::routes::milestones::get_milestone_ticket,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
+        // A ticket sync now
+        crate::routes::tickets::sync_tickets,
         // Workflows
         crate::routes::workflows::list_all_workflow_runs_handler,
         crate::routes::workflows::get_workflow_run,
@@ -286,9 +288,11 @@ fn queue_description(method: &str, path: &str) -> Option<&'static str> {
         ("get", "/queue/{item}") => "The item as the list has it, also once it is finished.",
         ("post", "/queue") => {
             "\
-Each item is a ticket that conductor has synced. By default they go behind every item. A ticket \
-that is in the queue already is left out and listed in `already_queued`. When one is refused, none \
-is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR \
+Each item is a ticket. One that conductor hasn't synced yet syncs its repo's tickets first, once \
+for all the tickets of the repo, as `POST /api/tickets/sync` does. One still unknown then is \
+refused with `invalid_request`, whose message says the repo was synced. Tickets conductor knows \
+cause no sync. By default they go behind every item. A ticket that is in the queue already \
+is left out and listed in `already_queued`. When one is refused, none is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR \
 merged or whose finished item is still in the queue, and a base that doesn't fit the ticket's \
 milestone. The check that a PR merged asks GitHub. Same as `conductor queue add`, which skips the \
 tickets it refuses and adds the others."
