@@ -656,7 +656,10 @@ impl ConductorQueueHost {
             }
             if short.is_none() {
                 if let Some(hold) = state.disk_hold.take() {
-                    tracing::info!("queue: there is disk space again, after {}", hold.describe());
+                    tracing::info!(
+                        "queue: there is disk space again, after {}",
+                        hold.describe()
+                    );
                 }
                 return None;
             }

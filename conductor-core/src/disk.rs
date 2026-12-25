@@ -180,10 +180,7 @@ mod tests {
     fn a_missing_path_is_read_at_its_nearest_folder() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("not").join("yet");
-        assert_eq!(
-            free_bytes(&missing).is_ok(),
-            free_bytes(dir.path()).is_ok()
-        );
+        assert_eq!(free_bytes(&missing).is_ok(), free_bytes(dir.path()).is_ok());
         assert!(free_bytes(dir.path()).is_ok());
     }
 }

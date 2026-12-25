@@ -51,7 +51,10 @@ impl Fixture {
 }
 
 fn set_free(disk: &FakeDisk, path: &Path, gb: u64) {
-    disk.lock().unwrap().free.insert(path.to_path_buf(), gb * GB);
+    disk.lock()
+        .unwrap()
+        .free
+        .insert(path.to_path_buf(), gb * GB);
 }
 
 #[test]
@@ -231,7 +234,13 @@ fn the_compute_pool_gives_no_new_place_while_the_disk_is_short() {
     // Other pools give places as before.
     let agent = PoolKey::new(AGENT_POOL);
     assert!(held
-        .acquire(&agent, &Holder::run("agent-run", "implement"), 0, lease, now)
+        .acquire(
+            &agent,
+            &Holder::run("agent-run", "implement"),
+            0,
+            lease,
+            now
+        )
         .unwrap()
         .is_some());
 
@@ -263,7 +272,9 @@ fn a_step_that_failed_on_a_full_disk_is_named_as_that() {
         "{reason}"
     );
     assert!(
-        reason.ends_with("free disk space, then `conductor queue retry` resumes the run where it stopped"),
+        reason.ends_with(
+            "free disk space, then `conductor queue retry` resumes the run where it stopped"
+        ),
         "{reason}"
     );
 
@@ -271,7 +282,12 @@ fn a_step_that_failed_on_a_full_disk_is_named_as_that() {
     let f = Fixture::new(1);
     f.settle();
     let run = f.run_of(1);
-    f.fail_step(&run, "build", "Script 'build' exited with code 1\nlint failed", 0);
+    f.fail_step(
+        &run,
+        "build",
+        "Script 'build' exited with code 1\nlint failed",
+        0,
+    );
     f.settle();
     assert_eq!(f.reason(1), "failed at build: lint failed");
 }

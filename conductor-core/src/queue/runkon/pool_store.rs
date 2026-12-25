@@ -140,7 +140,10 @@ impl RunPoolStore {
         if let User::Runner(conn) = &self.user {
             return read(&conn.lock().unwrap_or_else(PoisonError::into_inner));
         }
-        let mut cached = self.disk_held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cached = self
+            .disk_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some((at, held)) = *cached {
             if at.elapsed() < DISK_HOLD_READ_EVERY {
                 return held;
