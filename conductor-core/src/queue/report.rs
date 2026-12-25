@@ -1,4 +1,4 @@
-//! `queue report`: how long a milestone took, and where the time went (#4250).
+//! `queue milestone-report`: how long a milestone took, and where the time went (#4250).
 //!
 //! `runkon-stats` works out when the milestone's runs were running, waiting and working, so runs
 //! and waits that overlap count once. This module says which runs those are, and adds what only
@@ -36,8 +36,8 @@ use crate::workflow::{
 /// runner acts only at its polls, so neither is exact.
 const TOLERANCE: Duration = Duration::seconds(60);
 
-/// How long a milestone took and where the time went, as `conductor queue report --json`,
-/// `conductor_queue_report` and `GET /api/queue/report` return it. An absent value is `null`,
+/// How long a milestone took and where the time went, as `conductor queue milestone-report --json`,
+/// `conductor_queue_milestone_report` and `GET /api/queue/milestone-report` return it. An absent value is `null`,
 /// never a missing key. Every length is in milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -339,7 +339,7 @@ fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
 }
 
 /// The run history on the connection of `stores`, which it must not outlive.
-fn history(stores: &Stores<'_>) -> Result<ConductorHistory> {
+pub(super) fn history(stores: &Stores<'_>) -> Result<ConductorHistory> {
     let runner = SqliteQueueStore::open_checked(stores.shared())?;
     let holds = move |pool: &PoolKey, span: Interval| {
         usage_holds(&runner, pool, span).map_err(|e| StatsError::Source(e.to_string()))

@@ -33,6 +33,7 @@ fn enqueue(
         force_base,
         check,
         at,
+        after_release: None,
     };
     let io = AddIo {
         fetch: &StubTicketFetch::default(),
@@ -779,11 +780,14 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
             force_base: false,
             check: false,
             at: None,
+            after_release: None,
         };
         let io = AddIo {
             lookup: &lookup,
             list_milestone: &|_, _| panic!("the milestone must not be listed"),
             fetch: &StubTicketFetch::default(),
+            branch_exists: &|_, _| panic!("no branch is probed"),
+            release_known: &|_, _| panic!("no release is probed"),
         };
         let err = enqueue_listing(&f.conn, &f.config, &repo, &listing, &io).unwrap_err();
         assert!(matches!(err, ConductorError::Git(_)), "{err}");
@@ -823,11 +827,14 @@ fn add_with_fetch(
         force_base: false,
         check: false,
         at: None,
+        after_release: None,
     };
     let io = AddIo {
         lookup: &FakeLookup::default(),
         list_milestone: &|_, _| panic!("no milestone is listed"),
         fetch,
+        branch_exists: &|_, _| panic!("no branch is probed"),
+        release_known: &|_, _| panic!("no release is probed"),
     };
     enqueue_listing(conn, config, repo, &listing, &io)
 }
@@ -2116,9 +2123,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert_eq!(item.merge_run_id, None);
 
     // Not parked: refused, with its state.
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("is pending, not waiting for a sign-off"),
         "{err}"
@@ -2132,9 +2145,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
         Some("checks failing"),
     )
     .unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("it failed for another reason (checks failing)"),
         "{err}"
@@ -2151,9 +2170,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("has no `sign_off` input"), "{err}");
     assert_eq!(
         resolve_item(&f.conn, "alpha#1").unwrap().state,
@@ -2170,7 +2195,14 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let approval = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default()).unwrap();
+    let approval = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert!(!approval.check_overridden && approval.passed_over.is_empty());
     let approved = approval.item;
     assert_eq!(approved.state, QueueState::Approved);
@@ -2178,9 +2210,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert_eq!(approved.parked_reason, None);
 
     // A second approve finds it approved already.
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("is approved"), "{err}");
 }
 
@@ -2795,6 +2833,7 @@ fn status_json_has_exactly_these_keys() {
             "pools_set_live": [],
             "pool_processes": [],
             "pause": null,
+            "releases": [],
         })
     );
     let item = &json["items"][0];
@@ -3298,7 +3337,13 @@ mod unresolved_blockers {
     }
 
     fn approve(f: &Fixture) -> Result<Approval> {
-        approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
+        approve_item(
+            &f.conn,
+            &f.config,
+            "alpha#1",
+            &FakeLookup::default(),
+            crate::queue::Actor::Person,
+        )
     }
 
     #[test]
@@ -3511,4 +3556,205 @@ mod unresolved_blockers {
         assert!(!stored[0].passed_over);
         assert_eq!(f.state_of("alpha#1"), QueueState::Pending);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// `--after-release`, and a `--base` origin doesn't have (#3819)
+// ---------------------------------------------------------------------------------------
+
+/// A request to add `source` of alpha with nothing else set.
+fn add_request<'a>(source: AddSource<'a>) -> AddRequest<'a> {
+    AddRequest {
+        repo: "alpha",
+        source,
+        base: None,
+        workflow: None,
+        force: false,
+        force_base: false,
+        no_check: true,
+        before: None,
+        after: None,
+        first: false,
+        last: false,
+        after_release: None,
+    }
+}
+
+/// Add `request` where origin has only `branches` and knows only releases `releases`, and the
+/// milestone lists tickets 5 and 6.
+fn add_on_origin(
+    f: &Fixture,
+    request: &AddRequest<'_>,
+    branches: &[&str],
+    releases: &[&str],
+) -> Result<AddReport> {
+    let lookup = FakeLookup::default();
+    let branch_exists = |_: &Repo, b: &str| Ok(branches.contains(&b));
+    let release_known = |_: &Repo, v: &str| Ok(releases.contains(&v));
+    let io = AddIo {
+        lookup: &lookup,
+        list_milestone: &|_, _| Ok(vec![make_ticket("5", "five"), make_ticket("6", "six")]),
+        fetch: &StubTicketFetch::default(),
+        branch_exists: &branch_exists,
+        release_known: &release_known,
+    };
+    add_to_queue(&f.conn, &f.config, request, &io)
+}
+
+#[test]
+fn a_milestone_added_after_an_unshipped_release_waits_on_a_branch_that_neednt_exist() {
+    let f = Fixture::new();
+    let request = AddRequest {
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Milestone("0.30.1"))
+    };
+    let report = add_on_origin(&f, &request, &[], &["0.30.0"]).unwrap();
+    assert_eq!(report.added.len(), 2, "{report:?}");
+    assert_eq!(report.base_branch, "release/0.30.1");
+    assert_eq!(report.after_release.as_deref(), Some("0.30.0"));
+    assert!(report
+        .base_note
+        .as_deref()
+        .is_some_and(|n| n.contains("cut when release/0.30.0 ships")));
+    let items = list_items(&f.conn).unwrap();
+    assert_eq!(items.len(), 2);
+    for item in &items {
+        assert_eq!(item.base_branch, "release/0.30.1");
+        let wait = item.after_release.as_ref().unwrap();
+        assert_eq!(wait.version, "0.30.0");
+        assert!(!wait.shipped);
+    }
+}
+
+#[test]
+fn after_release_with_a_release_base_names_that_branch() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let specs = ["1".to_string()];
+    let request = AddRequest {
+        base: Some("release/0.30.1"),
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let report = add_on_origin(&f, &request, &[], &["0.30.0"]).unwrap();
+    assert_eq!(report.added.len(), 1, "{report:?}");
+    assert_eq!(report.added[0].base_branch, "release/0.30.1");
+    assert_eq!(
+        report.added[0].after_release.as_ref().unwrap().version,
+        "0.30.0"
+    );
+}
+
+#[test]
+fn after_together_with_after_release_is_refused_and_nothing_is_added() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let specs = ["1".to_string()];
+    let request = AddRequest {
+        base: Some("release/0.30.1"),
+        after: Some("2"),
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let err = add_on_origin(&f, &request, &[], &["0.30.0"]).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("--after-release")
+            && msg.contains("--after")
+            && msg.contains("nothing was added"),
+        "{msg}"
+    );
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn after_release_without_a_release_to_go_into_or_of_an_unknown_release_is_refused() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let specs = ["1".to_string()];
+    let refused = |request: &AddRequest<'_>| {
+        let err = add_on_origin(&f, request, &[], &["0.30.0"]).unwrap_err();
+        assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+        err.to_string()
+    };
+    let no_base = AddRequest {
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    assert!(refused(&no_base).contains("pass --milestone <version> or --base release/<version>"));
+    let not_a_release = AddRequest {
+        base: Some("develop"),
+        ..no_base
+    };
+    assert!(refused(&not_a_release).contains("develop isn't one"));
+    let unknown = AddRequest {
+        after_release: Some("0.29.9"),
+        ..add_request(AddSource::Milestone("0.30.1"))
+    };
+    assert!(refused(&unknown).contains("release 0.29.9 is unknown"));
+    let itself = AddRequest {
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Milestone("0.30.0"))
+    };
+    assert!(refused(&itself).contains("is the release the tickets go into"));
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn a_base_origin_doesnt_have_is_refused_without_after_release() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let specs = ["1".to_string()];
+    let request = AddRequest {
+        base: Some("release/0.30.1"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let err = add_on_origin(&f, &request, &[], &[]).unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("has no branch release/0.30.1")
+            && msg.contains("--after-release")
+            && msg.contains("nothing was added"),
+        "{msg}"
+    );
+    assert!(list_items(&f.conn).unwrap().is_empty());
+
+    // The branch on origin, or the default branch, which isn't asked about, is taken.
+    add_on_origin(&f, &request, &["release/0.30.1"], &[]).unwrap();
+    f.ticket("alpha", "2");
+    let specs = ["2".to_string()];
+    let main = AddRequest {
+        base: Some("main"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let lookup = FakeLookup::default();
+    let io = AddIo {
+        lookup: &lookup,
+        list_milestone: &|_, _| panic!("no milestone is listed"),
+        fetch: &StubTicketFetch::default(),
+        branch_exists: &|_, _| panic!("the default branch isn't probed"),
+        release_known: &|_, _| panic!("no release is probed"),
+    };
+    add_to_queue(&f.conn, &f.config, &main, &io).unwrap();
+    assert_eq!(queued(&f.conn), ["alpha#1", "alpha#2"]);
+}
+
+#[test]
+fn after_a_ticket_places_as_before_without_after_release() {
+    let f = Fixture::new();
+    for n in ["1", "2", "3"] {
+        f.ticket("alpha", n);
+    }
+    let first = ["1".to_string(), "2".to_string()];
+    add_on_origin(&f, &add_request(AddSource::Tickets(&first)), &[], &[]).unwrap();
+    let third = ["3".to_string()];
+    let request = AddRequest {
+        after: Some("1"),
+        ..add_request(AddSource::Tickets(&third))
+    };
+    let report = add_on_origin(&f, &request, &[], &[]).unwrap();
+    assert!(report.placed.is_some(), "{report:?}");
+    assert!(report.after_release.is_none());
+    assert_eq!(queued(&f.conn), ["alpha#1", "alpha#3", "alpha#2"]);
 }

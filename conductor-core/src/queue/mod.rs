@@ -93,6 +93,7 @@ use crate::workflow::{
     DelayLevel, LimitSource, StepDelay, StepProgress, WaitGateSummary, WorkflowRunStatus,
 };
 
+pub mod actor;
 pub mod after;
 pub mod already_fixed;
 pub mod assignments;
@@ -116,7 +117,9 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod recap;
 pub mod recheck;
+pub mod release_wait;
 pub mod report;
 pub mod retry;
 pub(crate) mod run_ops;
@@ -133,16 +136,17 @@ pub mod wait;
 #[cfg(test)]
 mod tests;
 
+pub use actor::{actions_between, Actor, QueueActionKind, StoredAction};
 pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
 pub use change::{
-    add_items, add_items_at, add_items_checked, clear, clear_fixing, drop_pause_exceptions,
-    mark_fixing, move_items_to, pause_queue, pause_queue_reporting, remove_item, remove_items,
-    restore_pause, resume_queue, resume_queue_reporting, retry_item, retry_item_after,
-    retry_item_after_at, retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed,
-    QUEUE_PAUSE_BY,
+    add_items, add_items_at, add_items_checked, add_items_waiting, clear, clear_fixing,
+    drop_pause_exceptions, mark_fixing, move_items_to, pause_queue, pause_queue_reporting,
+    remove_item, remove_items, restore_pause, resume_queue, resume_queue_reporting, retry_item,
+    retry_item_after, retry_item_after_at, retry_item_by_id, ClearReport, FailedResume,
+    QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};
@@ -166,6 +170,10 @@ pub use pool_wait::WaitingForSlot;
 pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
+};
+pub use recap::{
+    format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
+    RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
 };
 pub use recheck::{
     recheck_item, recheck_item_at, recheck_item_by_id, RecheckOutcome, RecheckRefusal,
@@ -510,6 +518,14 @@ pub struct QueueItem {
     /// matched: why a person merges its PR. Not in the JSON when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handed_off: Option<String>,
+    /// Set by `queue add --after-release` (#3819): the release the item waits for, and whether it
+    /// shipped. Not in the JSON when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_release: Option<runkon::item::AfterRelease>,
+    /// The milestone the ticket is in now, when that isn't its base's (#3819): `none` for no
+    /// milestone. The item keeps its base. Not in the JSON when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_mismatch: Option<String>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -740,6 +756,10 @@ pub struct AddReport {
     pub held_by: Vec<Skipped>,
     /// References in an added ticket that hold nothing, but are probably a typo (#4324).
     pub blocker_warnings: Vec<Skipped>,
+    /// The release the added items wait for (`--after-release`, #3819): they don't start until
+    /// it ships and the runner has created or accepted `base_branch`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_release: Option<String>,
 }
 
 /// Where a placed add put its items: `before` or `after` the queue item `anchor`
@@ -1180,6 +1200,7 @@ pub fn enqueue(
         force_base,
         check,
         at,
+        after_release: None,
     };
     enqueue_listing(conn, config, repo, &listing, &AddIo::live(lookup))
 }
@@ -1195,26 +1216,42 @@ pub struct Listing<'a> {
     /// The runner checks each new ticket is ready before it starts it.
     pub check: bool,
     pub at: Option<&'a QueuePlace>,
+    /// The release the new items wait for (`--after-release`, #3819). A milestone's release
+    /// branch is then its base whether or not it exists yet.
+    pub after_release: Option<&'a str>,
 }
 
 /// What an add asks of the outside, which tests stub: GitHub's merged PRs, a milestone's tickets,
-/// and the ticket sync.
+/// the ticket sync, and whether origin has a branch or a release.
 #[derive(Clone, Copy)]
 pub struct AddIo<'a> {
     pub lookup: &'a dyn MergeLookup,
     pub list_milestone: &'a dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
     pub fetch: &'a dyn TicketFetch,
+    /// Whether origin has the branch (#3819).
+    pub branch_exists: &'a dyn Fn(&Repo, &str) -> Result<bool>,
+    /// Whether origin knows release `version`: its branch `release/<version>` or its tag
+    /// `v<version>` (#3819).
+    pub release_known: &'a dyn Fn(&Repo, &str) -> Result<bool>,
 }
 
 impl<'a> AddIo<'a> {
-    /// `gh` for the merge lookup (`lookup`), the milestone listing and the ticket sync.
+    /// `gh` for the merge lookup (`lookup`), the milestone listing and the ticket sync, and `git`
+    /// for origin's branches and tags.
     pub fn live(lookup: &'a dyn MergeLookup) -> Self {
         AddIo {
             lookup,
             list_milestone: &list_milestone_tickets,
             fetch: &LiveFetch,
+            branch_exists: &origin_has_branch,
+            release_known: &release_wait::live_release_known,
         }
     }
+}
+
+/// Whether `repo`'s origin has `branch`.
+fn origin_has_branch(repo: &Repo, branch: &str) -> Result<bool> {
+    crate::worktree::remote_branch_exists(std::path::Path::new(&repo.local_path), branch)
 }
 
 /// What `conductor queue add` and `conductor_queue_add` were asked, before the repo is found, the
@@ -1233,6 +1270,9 @@ pub struct AddRequest<'a> {
     pub after: Option<&'a str>,
     pub first: bool,
     pub last: bool,
+    /// `--after-release X.Y.Z` (#3819): the items wait for release `X.Y.Z` to ship, on a base
+    /// `release/<version>` that needn't exist yet. Refused together with `after`.
+    pub after_release: Option<&'a str>,
 }
 
 /// The whole of an add, for the CLI and the MCP tool: find the repo, resolve the placement, queue
@@ -1245,6 +1285,15 @@ pub fn add_to_queue(
     io: &AddIo<'_>,
 ) -> Result<AddReport> {
     let repo = find_repo(conn, config, request.repo)?;
+    // A release wait or a base that can't be, refuses before anything is listed or written.
+    let after_release = request
+        .after_release
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    match after_release {
+        Some(after) => check_after_release(&repo, request, after, io)?,
+        None => check_base_exists(&repo, request.base, io)?,
+    }
     // A bad anchor, or two placements, refuses before any milestone or GitHub work.
     let at = resolve_place(
         conn,
@@ -1262,10 +1311,108 @@ pub fn add_to_queue(
         // On unless `no_check`, or the repo's `queue_check = false` (#3872).
         check: !request.no_check && config.queue_check_enabled(&repo.slug),
         at: at.as_ref(),
+        after_release,
     };
     let mut report = enqueue_listing(conn, config, &repo, &listing, io)?;
     note_unresolved_blockers(conn, config, io.lookup, &mut report);
     Ok(report)
+}
+
+/// Refuse an `--after-release` add that can't wait for that release (#3819): one that also
+/// places its items `--after` a ticket, an unsafe or unknown version, and a base that isn't the
+/// branch of a later release, `release/<version>`: `--milestone <version>` without `--base`, or
+/// `--base release/<version>`.
+fn check_after_release(
+    repo: &Repo,
+    request: &AddRequest<'_>,
+    after: &str,
+    io: &AddIo<'_>,
+) -> Result<()> {
+    let refuse = |why: String| {
+        Err(ConductorError::InvalidInput(format!(
+            "{why}; nothing was added"
+        )))
+    };
+    if request.after.is_some() {
+        return refuse(
+            "--after-release (MCP: after_release) waits for a release and --after (MCP: after) \
+             places the tickets after a queued one; give one of them"
+                .to_string(),
+        );
+    }
+    if !release_wait::version_is_safe(after) {
+        return refuse(format!(
+            "--after-release '{after}' can't name a release: use its version, such as 0.30.0"
+        ));
+    }
+    let target = match (request.base.map(str::trim), request.source) {
+        (Some(base), _) => match release_wait::release_version(base) {
+            Some(version) => version.to_string(),
+            None => {
+                return refuse(format!(
+                    "with --after-release the base must be a release branch, \
+                     release/<version>; {base} isn't one"
+                ))
+            }
+        },
+        (None, AddSource::Milestone(title)) => title.trim().to_string(),
+        (None, AddSource::Tickets(_)) => {
+            return refuse(
+                "with --after-release, pass --milestone <version> or --base release/<version> \
+                 (MCP: milestone or base) to name the release the tickets go into"
+                    .to_string(),
+            )
+        }
+    };
+    if !release_wait::version_is_safe(&target) {
+        return refuse(format!(
+            "milestone '{target}' can't name a release branch to wait on"
+        ));
+    }
+    if target == after {
+        return refuse(format!(
+            "--after-release {after} is the release the tickets go into; name the release \
+             before it"
+        ));
+    }
+    let known = (io.release_known)(repo, after).map_err(|e| branch_probe_error(e, repo, after))?;
+    if !known {
+        return refuse(format!(
+            "origin of {} has neither release/{after} nor tag v{after}, so release {after} is \
+             unknown; check the version",
+            repo.slug
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a `--base` that origin doesn't have (#3819): the item would fail at its start. The
+/// default branch isn't asked about. `--after-release` lets a release branch not exist yet.
+fn check_base_exists(repo: &Repo, base: Option<&str>, io: &AddIo<'_>) -> Result<()> {
+    let Some(base) = base.map(str::trim).filter(|b| *b != repo.default_branch) else {
+        return Ok(());
+    };
+    if (io.branch_exists)(repo, base).map_err(|e| branch_probe_error(e, repo, base))? {
+        return Ok(());
+    }
+    Err(ConductorError::InvalidInput(format!(
+        "origin of {} has no branch {base}; pass --after-release <version> (MCP: \
+         after_release) to wait for a release, or create the branch first; nothing was added",
+        repo.slug
+    )))
+}
+
+/// A failed lookup of `what` on `repo`'s origin, saying that nothing was added.
+fn branch_probe_error(error: ConductorError, repo: &Repo, what: &str) -> ConductorError {
+    let ConductorError::Git(mut failure) = error else {
+        return error;
+    };
+    failure.stderr = format!(
+        "couldn't check origin for {what} in {}: {}; nothing was added",
+        repo.local_path,
+        failure.stderr.trim()
+    );
+    ConductorError::Git(failure)
 }
 
 /// Lists a milestone's open tickets on GitHub, by the milestone's title.
@@ -1302,18 +1449,29 @@ pub fn enqueue_listing(
         force_base,
         check,
         at,
+        after_release,
     } = *listing;
     let AddIo {
         lookup,
         list_milestone,
         fetch,
+        branch_exists: _,
+        release_known: _,
     } = *io;
-    // A milestone's base is chosen first, so a refusal lists and writes nothing.
-    let chosen = match source {
-        AddSource::Milestone(title) => {
+    // A milestone's base is chosen first, so a refusal lists and writes nothing. Waiting for a
+    // release, its release branch is the base, cut once that release ships (#3819).
+    let chosen = match (source, after_release) {
+        (AddSource::Milestone(title), Some(after)) if base.is_none() => Some(ChosenBase {
+            branch: release_branch(title.trim()),
+            note: Some(format!(
+                "{RELEASE_BRANCH_NOTE}, cut when release/{after} ships"
+            )),
+        }),
+        (AddSource::Milestone(_), Some(_)) => None,
+        (AddSource::Milestone(title), None) => {
             Some(milestone_base_on_origin(repo, title, base, force_base)?)
         }
-        AddSource::Tickets(_) => None,
+        (AddSource::Tickets(_), _) => None,
     };
     let base = match &chosen {
         Some(c) => Some(c.branch.as_str()),
@@ -1362,9 +1520,19 @@ pub fn enqueue_listing(
         AddSource::Tickets(_) => UmbrellaRule::Refuse,
     };
     let mut report = add_resolved_placed(
-        conn, repo, &tickets, base, workflow, umbrellas, lookup, check, at,
+        conn,
+        repo,
+        &tickets,
+        base,
+        workflow,
+        umbrellas,
+        lookup,
+        check,
+        at,
+        after_release,
     )?;
     report.base_note = chosen.and_then(|c| c.note);
+    report.after_release = after_release.map(str::to_string);
     Ok(report)
 }
 
@@ -1512,11 +1680,12 @@ pub fn add_resolved(
     check: bool,
 ) -> Result<AddReport> {
     add_resolved_placed(
-        conn, repo, tickets, base, workflow, umbrellas, lookup, check, None,
+        conn, repo, tickets, base, workflow, umbrellas, lookup, check, None, None,
     )
 }
 
-/// [`add_resolved`], with `at`: see [`add_items_at`].
+/// [`add_resolved`], with `at`: see [`add_items_at`]; and `after_release`, the release the new
+/// items wait for (#3819).
 #[allow(clippy::too_many_arguments)]
 pub fn add_resolved_placed(
     conn: &Connection,
@@ -1528,6 +1697,7 @@ pub fn add_resolved_placed(
     lookup: &dyn MergeLookup,
     check: bool,
     at: Option<&QueuePlace>,
+    after_release: Option<&str>,
 ) -> Result<AddReport> {
     let umbrella_map = if umbrellas == UmbrellaRule::Allow {
         HashMap::new()
@@ -1570,7 +1740,16 @@ pub fn add_resolved_placed(
         }
         to_add.push(ticket.clone());
     }
-    let mut report = add_items_at(conn, repo, &to_add, base, workflow, check, at)?;
+    let mut report = add_items_waiting(
+        conn,
+        repo,
+        &to_add,
+        base,
+        workflow,
+        check,
+        at,
+        after_release,
+    )?;
     skipped.extend(report.skipped);
     report.skipped = skipped;
     report.lookup_failed = lookup_failed;
@@ -1812,6 +1991,21 @@ pub struct QueueStatusItem {
     /// `[[queue.finish_on_approve]]` rule it matched. Absent for any other item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handed_off: Option<String>,
+    /// What a `pending` item added with `conductor queue add --after-release` waits for (#3819):
+    /// the earlier release to ship, and what the runner last found of it, such as
+    /// `release/0.30.0 to ship: merged, waiting for tag v0.30.0`. Absent once it shipped, and for
+    /// any other item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for_release: Option<String>,
+    /// The item's pipeline base needs a newer conductor than the runner's (#3819): which one to
+    /// install, then `conductor queue run`. The item doesn't start until then. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_conductor: Option<String>,
+    /// The milestone the ticket is in now, when it moved out of the milestone of its
+    /// `release/<version>` base while queued (#3819); `none` when it has no milestone. The item
+    /// still targets its base: remove and add it again if the move was meant. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_mismatch: Option<String>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -2002,6 +2196,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown in `display.detail`.
             waiting_external: _,
             cost_usd,
+            waiting_for_release,
+            needs_conductor,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let stage = display::stage(e);
@@ -2050,6 +2246,9 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Left out of `waiting_on` already.
             done_blockers: _,
             handed_off,
+            // Shown as `waiting_for_release` while it waits.
+            after_release: _,
+            milestone_mismatch,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -2097,6 +2296,9 @@ impl From<&StatusEntry> for QueueStatusItem {
             send_backs,
             cost_usd: *cost_usd,
             handed_off,
+            waiting_for_release: waiting_for_release.clone(),
+            needs_conductor: needs_conductor.clone(),
+            milestone_mismatch,
         }
     }
 }

@@ -34,7 +34,8 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_usage",
     "conductor_needs_you",
     "conductor_queue_pool_list",
-    "conductor_queue_report",
+    "conductor_queue_milestone_report",
+    "conductor_queue_recap",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -1012,7 +1013,14 @@ fn all_tools() -> Vec<Tool> {
              skipped with reasons, `base_branch` and, when the add chose the base itself, \
              `base_note`. `held_by` lists the blockers of added tickets that aren't synced \
              tickets, with why each holds its ticket, and `blocker_warnings` the references that \
-             are probably a typo and hold nothing.",
+             are probably a typo and hold nothing. A `base` other than the default branch that \
+             isn't on origin is refused, adding nothing, unless `after_release` is given. With \
+             `after_release` (a release version, such as 0.30.0) the tickets wait for that \
+             release to ship, on the base release/<milestone> (or `base`, which must be \
+             release/<version>) even before it exists: they stay pending until the release's PR \
+             into the default branch has merged and tag v<version> is on that branch, then the \
+             runner creates and pushes the base from the default branch and they start. \
+             `after_release` with `after` is refused.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -1031,8 +1039,9 @@ fn all_tools() -> Vec<Tool> {
                     "base",
                     "string",
                     "Branch the PRs target (default: with milestone, the milestone's release \
-                     branch release/<milestone>, refused when it doesn't exist; otherwise the \
-                     repo's default branch)",
+                     branch release/<milestone>, refused when it doesn't exist unless \
+                     after_release is given; otherwise the repo's default branch). Refused when \
+                     origin doesn't have it, unless after_release is given",
                     false,
                 ),
                 (
@@ -1087,6 +1096,15 @@ fn all_tools() -> Vec<Tool> {
                     "last",
                     "boolean",
                     "Put the new tickets behind every item (the default; makes it explicit)",
+                    false,
+                ),
+                (
+                    "after_release",
+                    "string",
+                    "Wait for this release (X.Y.Z) to ship before the tickets start: its PR into \
+                     the default branch merged and tag vX.Y.Z on that branch. The base \
+                     (release/<milestone>, or base release/<version>) may not exist yet; the \
+                     runner creates it then. Not with after",
                     false,
                 ),
             ]),
@@ -1468,7 +1486,7 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
-            "conductor_queue_report",
+            "conductor_queue_milestone_report",
             "How long a milestone took and where the time went, for the queue's tickets whose base \
              is `release/<milestone>`. Lengths are in milliseconds. `wall_ms` runs from the first \
              ticket queued to the last merge (to now while none is merged); `running_ms` is the \
@@ -1481,11 +1499,36 @@ fn all_tools() -> Vec<Tool> {
              `item` is the ticket it names or null; `unknown` when no record explains it). \
              `tickets` has `ticket`, `queued_at`, `started_at`, `merged_at` (each null when \
              unknown) and `working_ms`. `chain` is the tickets that set the end, first to last: \
-             each blocked the next. Reads only the database. Same JSON as `conductor queue report \
-             --json`.",
+             each blocked the next. Reads only the database. Same JSON as `conductor queue \
+             milestone-report --json`.",
             schema(&[
                 ("milestone", "The milestone, such as 1.2.0", true),
                 ("repo", "Repo slug (e.g. my-repo)", true),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_recap",
+            "What happened in the queue since a time, from the database only. `merged`: the \
+             items whose merge ended in the window, each with `pr_number`, `merged_at` and the \
+             cost of its ticket, prepare and merge runs with their child runs (`*_cost_usd`, null \
+             without that run; `cost_usd` the sum). `waiting`: the items that need a person now, \
+             by the rule of `conductor queue wait` (`kind` gate, failed, sign_off, already_fixed \
+             or not_ready, `reason`, `detail`, `since`); cost and usage outcomes aren't listed. \
+             `agent_actions`: what agents did in the window (`kind` gate_approve, gate_reject, \
+             approve, retry, fixing, fixing_clear or recheck, with `detail` and `note`). \
+             `not_recorded`: gate answers from before conductor recorded who answered; say that \
+             who answered isn't known, never guess it. `events`: added, runner_started (the \
+             latest start only), usage_hold and failure_fixed. `totals`: `cost_usd` and \
+             `run_ms` of the window, and the count `merged`. Times are RFC 3339. Same JSON as \
+             `conductor queue recap --json`.",
+            schema(&[
+                (
+                    "since",
+                    "The start of the window: a duration back in m, h or d (8h), or an RFC 3339 \
+                     time. Default 12h",
+                    false,
+                ),
+                ("repo", "Only this repo's items and actions (e.g. my-repo). Default every repo", false),
             ]),
         ),
         Tool::new(
@@ -2111,7 +2154,8 @@ pub(super) fn dispatch_tool(
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_queue_pause" => queue::tool_queue_pause(conductor, args),
         "conductor_queue_resume" => queue::tool_queue_resume(conductor),
-        "conductor_queue_report" => queue::tool_queue_report(conductor, args),
+        "conductor_queue_milestone_report" => queue::tool_queue_milestone_report(conductor, args),
+        "conductor_queue_recap" => queue::tool_queue_recap(conductor, args),
         "conductor_queue_pool_list" => queue::tool_queue_pool_list(conductor),
         "conductor_queue_pool_set" => queue::tool_queue_pool_set(conductor, args),
         "conductor_queue_pool_reset" => queue::tool_queue_pool_reset(conductor, args),

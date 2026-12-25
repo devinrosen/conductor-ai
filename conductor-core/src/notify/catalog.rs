@@ -27,6 +27,9 @@ pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
 pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
 pub const QUEUE_DISK_HOLD: &str = "queue.disk_hold";
+pub const QUEUE_RELEASE_READY: &str = "queue.release_ready";
+pub const QUEUE_RELEASE_STARTED: &str = "queue.release_started";
+pub const QUEUE_NEEDS_CONDUCTOR: &str = "queue.needs_conductor";
 pub const POOL_GRANTED: &str = "pool.granted";
 pub const POOL_WAITING: &str = "pool.waiting";
 pub const RUN_SUSPENDED: &str = "run.suspended";
@@ -410,6 +413,43 @@ const QUEUE_DISK_HOLD_FIELDS: &[EventField] = &[
     f("since", "RFC 3339 time the hold began"),
     TIMESTAMP,
 ];
+const QUEUE_RELEASE_READY_FIELDS: &[EventField] = &[
+    f("repo_slug", "Repository slug"),
+    f("version", "The release, such as `0.30.0`"),
+    f(
+        "milestone_url",
+        "The GitHub milestone's issues; empty for a repo without a milestone",
+    ),
+    f("merged", "How many queue items for its branch merged"),
+    TIMESTAMP,
+];
+
+const QUEUE_RELEASE_STARTED_FIELDS: &[EventField] = &[
+    f("repo_slug", "Repository slug"),
+    f("version", "The release that shipped"),
+    f(
+        "branch",
+        "The next release's branch, which its items now start from",
+    ),
+    f(
+        "open_issues",
+        "The shipped milestone's issues that were still open, `#n title`, separated by `; `",
+    ),
+    TIMESTAMP,
+];
+
+const QUEUE_NEEDS_CONDUCTOR_FIELDS: &[EventField] = &[
+    f("repo_slug", "Repository slug"),
+    f("base_branch", "The branch whose items wait"),
+    f("base_version", "The pipeline base that branch pins"),
+    f("min_conductor", "The conductor that base needs: install it"),
+    f("build", "The conductor the queue runner is"),
+    f(
+        "items",
+        "Comma-separated `<repo>#<n>` of the items that wait",
+    ),
+    TIMESTAMP,
+];
 
 const POOL_REPO_SLUG: EventField = f(
     "repo_slug",
@@ -595,6 +635,24 @@ pub const EVENTS: &[EventSpec] = &[
         description: "The queue runner holds new work: the file system of the worktrees or of the temp folder has less free space than `[queue] min_free_disk_gb`, so no new ticket run and no new `compute` step starts until there is room; runs in flight go on; fires once per hold",
         is_workflow: false,
         fields: QUEUE_DISK_HOLD_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_RELEASE_READY,
+        description: "A release the milestone queue targets is ready to ship: its milestone has no open issue left (for a repo without a milestone, every queue item for its branch merged), even while other items wait in the queue; fires again if an issue is added and closed before it ships",
+        is_workflow: false,
+        fields: QUEUE_RELEASE_READY_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_RELEASE_STARTED,
+        description: "A release shipped with issues of its milestone still open, and the items queued `--after-release` for it start on the next release's branch anyway: a warning that names the open issues",
+        is_workflow: false,
+        fields: QUEUE_RELEASE_STARTED_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_NEEDS_CONDUCTOR,
+        description: "Queued items wait because their pipeline base needs a newer conductor than the queue runner: install it, then `conductor queue run`; fires once per version needed and runner build",
+        is_workflow: false,
+        fields: QUEUE_NEEDS_CONDUCTOR_FIELDS,
     },
     EventSpec {
         name: POOL_GRANTED,

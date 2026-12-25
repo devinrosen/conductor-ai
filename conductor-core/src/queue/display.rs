@@ -404,6 +404,12 @@ pub fn waits_on_at(e: &StatusEntry, now: DateTime<Utc>) -> Option<String> {
         "the queue pause (`conductor queue resume`)".to_string()
     } else if let Some(Wait::Resource(ResourceWait::StartHeld { reason })) = &e.wait {
         held_start(i, reason)
+    } else if let Some(release) = &e.waiting_for_release {
+        // Added `--after-release` (#3819): its base is cut once that release ships.
+        format!("waiting for {release}")
+    } else if let Some(install) = &e.needs_conductor {
+        // Its pipeline base needs a newer conductor than the runner (#3819).
+        install.clone()
     } else if let Some(m) = &e.waiting_for_merge {
         // A ready item waits for one in its own repo, a merge for one in any repo.
         let repo = if m.repo_slug == i.repo_slug {
@@ -584,6 +590,8 @@ mod tests {
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
             handed_off: None,
+            after_release: None,
+            milestone_mismatch: None,
         }
     }
 
@@ -606,6 +614,8 @@ mod tests {
             running_step: None,
             waiting_external: None,
             cost_usd: None,
+            waiting_for_release: None,
+            needs_conductor: None,
         }
     }
 

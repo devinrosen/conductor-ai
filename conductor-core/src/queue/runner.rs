@@ -30,6 +30,7 @@ use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
 use super::pools::{live_sizes, pool_processes, LivePoolSize, PoolProcess};
+use super::release_wait::{NeedsConductor, QueueRelease};
 use super::store::Stores;
 use super::{readiness, MergeLookup, QueueItem, QueueState, SignOff};
 use crate::config::Config;
@@ -185,6 +186,11 @@ pub struct RunnerStatus {
     /// The process that serves runs started outside the queue that wait for a place, while no
     /// queue runner does (#4086). It starts no queued work. `null` when there is none.
     pub outside_runner: Option<OutsideRunner>,
+    /// The releases that queued items wait for (`conductor queue add --after-release`) or target
+    /// (`release/<version>`), as the runner last found them (#3819): whether each shipped, its
+    /// milestone's open issues, those not queued, and whether it is ready to ship. Empty when
+    /// there are none.
+    pub releases: Vec<QueueRelease>,
     /// The disk space hold in force (#4449), `null` when there is none: a file system the queue
     /// builds on has less free space than `[queue] min_free_disk_gb`. While it is set the runner
     /// starts no new ticket run and gives no new `compute` place; runs in flight go on. It ends by
@@ -260,6 +266,12 @@ pub(super) struct RunnerNotes {
     /// `compute` places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) disk_hold: Option<DiskHold>,
+    /// The releases the queue's items wait for or target (#3819), as the runner last found them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) releases: Vec<QueueRelease>,
+    /// The branches whose pipeline base needs a newer conductor than the runner (#3819).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) needs_conductor: Vec<NeedsConductor>,
 }
 
 /// The stored notes; notes that can't be read count as none.
@@ -307,6 +319,7 @@ pub fn runner_status_with(
         queue_stopped_at: read_stopped(conn)?,
         outside_runner: outside_runner_with(conn, now, alive)?,
         disk_hold: notes.disk_hold,
+        releases: notes.releases,
         ..RunnerStatus::default()
     };
     if let Some(record) = record {

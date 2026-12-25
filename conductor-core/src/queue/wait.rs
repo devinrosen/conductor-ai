@@ -1654,7 +1654,15 @@ mod tests {
 
         // A failure marked as being fixed: a failed request with a claim, which needs no person
         // until the mark runs out.
-        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, t0()).unwrap();
+        crate::queue::mark_fixing(
+            &f.conn,
+            "alpha#1",
+            "fixing it",
+            None,
+            t0(),
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         assert!(!needs(&f, "alpha#1"));
         let request = person_request_of(&f, "alpha#1").unwrap();
         assert_eq!(request.kind, crate::waits::PersonRequestKind::Failed);
@@ -2570,7 +2578,15 @@ mod tests {
         f.park("alpha#1", ParkedFrom::Run, None);
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Parked);
 
-        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, t0()).unwrap();
+        crate::queue::mark_fixing(
+            &f.conn,
+            "alpha#1",
+            "fixing it",
+            None,
+            t0(),
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         // Neither parked nor nothing to run: the item is left to run while it is fixed.
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
@@ -2918,7 +2934,15 @@ mod tests {
                         crate::queue::change::move_items_to_at(&f.conn, ids, &last, t0()).unwrap();
                     }
                     2 => {
-                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, t0()).unwrap();
+                        crate::queue::mark_fixing(
+                            &f.conn,
+                            "alpha#1",
+                            "on it",
+                            None,
+                            t0(),
+                            crate::queue::Actor::Person,
+                        )
+                        .unwrap();
                     }
                     3 => edit_item(&f.conn, &id, |item| {
                         let mark = item.being_fixed.as_mut().unwrap();
@@ -2987,7 +3011,15 @@ mod tests {
         f.set(QueueState::Running, &["alpha#1"]);
         f.set(QueueState::Merged, &["beta#9"]);
         f.park("alpha#2", ParkedFrom::Run, None);
-        crate::queue::mark_fixing(&f.conn, "alpha#2", "on it", None, t0()).unwrap();
+        crate::queue::mark_fixing(
+            &f.conn,
+            "alpha#2",
+            "on it",
+            None,
+            t0(),
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
 
         // Each form of a ticket, and one named twice.
         let s = wait_ignoring(&f, &["alpha#1", "#9", "2", "1"]);

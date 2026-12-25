@@ -398,6 +398,13 @@ pub fn seed_disk_hold(conn: &Connection, hold: Option<super::DiskHold>) {
     write_notes(conn, &notes).unwrap();
 }
 
+/// Note `releases` as the ones the runner last found (#3819).
+pub fn seed_releases(conn: &Connection, releases: Vec<super::release_wait::QueueRelease>) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.releases = releases;
+    write_notes(conn, &notes).unwrap();
+}
+
 /// The runner's last poll failed with `error`.
 pub fn seed_runner_error(conn: &Connection, error: &str) {
     let mut notes = read_notes(conn).unwrap();

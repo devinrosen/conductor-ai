@@ -407,6 +407,8 @@ mod tests {
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
             handed_off: None,
+            after_release: None,
+            milestone_mismatch: None,
         }
     }
 
@@ -434,6 +436,8 @@ mod tests {
             running_step: None,
             waiting_external: None,
             cost_usd: None,
+            waiting_for_release: None,
+            needs_conductor: None,
         }
     }
 

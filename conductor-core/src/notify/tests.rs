@@ -1421,6 +1421,35 @@ fn every_produced_event_matches_registry() {
         }),
         "queue_disk_hold_event",
     );
+    check(
+        crate::notify::queue::release_ready_event(&crate::notify::ReleaseReadyArgs {
+            repo_slug: "repo",
+            version: "0.30.0",
+            milestone_url: "u",
+            merged: 1,
+        }),
+        "release_ready_event",
+    );
+    check(
+        crate::notify::queue::release_started_event(&crate::notify::ReleaseStartedArgs {
+            repo_slug: "repo",
+            version: "0.30.0",
+            branch: "release/0.30.1",
+            open_issues: &["#1 t".to_string()],
+        }),
+        "release_started_event",
+    );
+    check(
+        crate::notify::queue::needs_conductor_event(&crate::notify::NeedsConductorArgs {
+            repo_slug: "repo",
+            base_branch: "release/0.31.0",
+            base_version: "0.31.0",
+            min_conductor: "0.31.0",
+            build: "0.30.0",
+            items: &["repo#1".to_string()],
+        }),
+        "needs_conductor_event",
+    );
     for name in [
         "pool.granted",
         "pool.waiting",

@@ -581,6 +581,14 @@ pub struct StatusEntry {
     /// for an item that is `running`, `gated`, `approved`, `preparing`, `prepared`, `merging` or
     /// `merged`, else `None`. Worked out each time, never stored.
     pub cost_usd: Option<f64>,
+    /// What a `pending` item added with `queue add --after-release` waits for (#3819): the release
+    /// to ship, with what the runner last found of it, such as `release/0.30.0 to ship: release
+    /// PR #12 is open`. `None` once it shipped. Read from the item and the runner's notes.
+    pub waiting_for_release: Option<String>,
+    /// The conductor to install before the item starts, when its pipeline base needs a newer one
+    /// than the runner (#3819): `install conductor 0.31.0, then `conductor queue run``. Read from
+    /// the runner's notes.
+    pub needs_conductor: Option<String>,
 }
 
 impl StatusEntry {

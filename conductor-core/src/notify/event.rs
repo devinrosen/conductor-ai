@@ -257,6 +257,32 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 since: "2026-01-01T00:00:00Z",
             })
         }
+        catalog::QUEUE_RELEASE_READY => {
+            super::queue::release_ready_event(&super::queue::ReleaseReadyArgs {
+                repo_slug: "test-repo",
+                version: "0.30.0",
+                milestone_url: "https://github.com/example-org/example-repo/milestone/7",
+                merged: 3,
+            })
+        }
+        catalog::QUEUE_RELEASE_STARTED => {
+            super::queue::release_started_event(&super::queue::ReleaseStartedArgs {
+                repo_slug: "test-repo",
+                version: "0.30.0",
+                branch: "release/0.30.1",
+                open_issues: &["#42 an umbrella".to_string()],
+            })
+        }
+        catalog::QUEUE_NEEDS_CONDUCTOR => {
+            super::queue::needs_conductor_event(&super::queue::NeedsConductorArgs {
+                repo_slug: "test-repo",
+                base_branch: "release/0.31.0",
+                base_version: "0.31.0",
+                min_conductor: "0.31.0",
+                build: "0.30.0",
+                items: &["test-repo#42".to_string()],
+            })
+        }
         catalog::POOL_GRANTED
         | catalog::POOL_WAITING
         | catalog::RUN_SUSPENDED

@@ -82,25 +82,47 @@ pub struct RunCost {
 /// run's parent agent row is left out (see [`super::counted_agent_run`]): its
 /// steps already carry the same spend.
 pub fn load_run_costs(conn: &Connection, since: DateTime<Utc>) -> Result<Vec<RunCost>> {
+    load_repo_run_costs(conn, since, None)
+}
+
+/// [`load_run_costs`] of the runs of the repo `repo_id` only, when one is given (`queue recap
+/// --repo`, #4004).
+pub fn load_repo_run_costs(
+    conn: &Connection,
+    since: DateTime<Utc>,
+    repo_id: Option<&str>,
+) -> Result<Vec<RunCost>> {
     // Coarse SQL bound on the date only (formats differ in their zone suffix);
     // the exact filtering happens on the parsed times.
     let bound = (since - Duration::days(1)).format("%Y-%m-%d").to_string();
+    let in_repo = if repo_id.is_some() {
+        " AND a.repo_id = ?2"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
         "SELECT a.started_at, a.ended_at, a.cost_usd FROM agent_runs a \
          WHERE a.cost_usd IS NOT NULL AND a.ended_at IS NOT NULL AND a.ended_at >= ?1 \
-         AND {}",
+         AND {}{in_repo}",
         super::counted_agent_run("a")
     ))?;
-    let rows = stmt.query_map([bound], |r| {
+    let read = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, f64>(2)?,
         ))
-    })?;
+    };
+    let rows = match repo_id {
+        Some(repo_id) => stmt
+            .query_map(rusqlite::params![bound, repo_id], read)?
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        None => stmt
+            .query_map([bound], read)?
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+    };
     let mut out = Vec::new();
-    for row in rows {
-        let (s, e, cost_usd) = row?;
+    for (s, e, cost_usd) in rows {
         if let (Some(started), Some(ended)) = (parse_time(&s), parse_time(&e)) {
             if cost_usd > 0.0 {
                 out.push(RunCost {

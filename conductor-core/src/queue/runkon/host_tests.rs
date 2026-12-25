@@ -19,6 +19,7 @@ mod merges;
 mod notices;
 mod prepared_base;
 mod prepares;
+mod releases;
 mod retries;
 mod scenarios;
 mod ticket_runs;
@@ -47,6 +48,7 @@ use crate::config::{Config, HookConfig};
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::queue::check;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
+use crate::queue::release_wait::{BaseNeeds, BranchOutcome, MilestoneIssue, ReleasePr};
 use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
 use crate::queue::{
     find_repo, merge_def, park_kind, suspend_for_place_at, AfterAnswer, CheckState, GateAnswer,
@@ -119,6 +121,22 @@ struct Fake {
     remote_head_fails: bool,
     /// The worktrees whose cleanup was asked for after a merge, once per attempt.
     cleaned: Vec<String>,
+    /// The release PR of each version (#3819); one missing here has none.
+    release_prs: HashMap<String, ReleasePr>,
+    /// The tags on a commit of the default branch, with that commit.
+    tags_on_default: HashMap<String, String>,
+    /// The branches that exist already, and what making sure of them finds; any other is created.
+    existing_branches: HashMap<String, BranchOutcome>,
+    /// Each branch the runner made sure of, in order.
+    ensured: Vec<String>,
+    /// The GitHub milestones by title; one missing here doesn't exist.
+    milestones: HashMap<String, Vec<MilestoneIssue>>,
+    /// The pipeline base that every branch pins, and the conductor it needs.
+    base_needs: Option<BaseNeeds>,
+    /// How many times the pipeline base was read.
+    base_needs_reads: usize,
+    /// Reading the pipeline base fails.
+    base_needs_fails: bool,
 }
 
 /// What happens while a worktree is made.
@@ -439,6 +457,43 @@ impl QueueLauncher for FakeLauncher {
         self.fake().base_checks.push(item.id.clone());
         Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
     }
+    fn release_pr(&self, _: &Repo, version: &str) -> Result<ReleasePr> {
+        Ok(self
+            .fake()
+            .release_prs
+            .get(version)
+            .copied()
+            .unwrap_or(ReleasePr::None))
+    }
+
+    fn tag_on_default(&self, _: &Repo, tag: &str) -> Result<Option<String>> {
+        Ok(self.fake().tags_on_default.get(tag).cloned())
+    }
+
+    fn ensure_branch(&self, _: &Repo, branch: &str, _: &str) -> Result<BranchOutcome> {
+        let mut fake = self.fake();
+        fake.ensured.push(branch.into());
+        let outcome = fake.existing_branches.get(branch).cloned();
+        // Created once, it exists from then on.
+        fake.existing_branches
+            .entry(branch.into())
+            .or_insert(BranchOutcome::Accepted);
+        Ok(outcome.unwrap_or(BranchOutcome::Created))
+    }
+
+    fn milestone_issues(&self, _: &Repo, title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
+        Ok(self.fake().milestones.get(title).cloned())
+    }
+
+    fn pipeline_min_conductor(&self, _: &Repo, _: &str) -> Result<Option<BaseNeeds>> {
+        let mut fake = self.fake();
+        fake.base_needs_reads += 1;
+        if fake.base_needs_fails {
+            return Err(ConductorError::InvalidInput("base unreachable".into()));
+        }
+        Ok(fake.base_needs.clone())
+    }
+
     fn remote_head(&self, _: &Repo, base: &str) -> Result<Option<String>> {
         let mut fake = self.fake();
         fake.remote_head_reads.push(base.into());
@@ -480,9 +535,16 @@ fn answer_open_gate(conn: &Connection, run_id: &str, approve: bool) -> AfterAnsw
         }
     };
     let step = format!("{run_id}-gate");
-    crate::queue::answer_gate(conn, run_id, Some(&step), "test", answer)
-        .unwrap()
-        .after
+    crate::queue::answer_gate(
+        conn,
+        run_id,
+        Some(&step),
+        "test",
+        answer,
+        crate::queue::Actor::Person,
+    )
+    .unwrap()
+    .after
 }
 
 /// What GitHub says about PRs. Only the issues in `closed_completed` are closed.

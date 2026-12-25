@@ -52,6 +52,8 @@ flowchart TD
         QE["queue.empty"]
         QNR["queue.items_not_ready"]
         QDH["queue.disk_hold"]
+        QRL["queue.release_ready / queue.release_started"]
+        QNC["queue.needs_conductor"]
         QP["pool.granted / pool.waiting"]
         QR["run.suspended / run.resumed"]
     end
@@ -595,6 +597,44 @@ The queue runner holds new work: the file system of the worktrees or of the temp
 | `RUNKON_NOTIFY_FIELD_SINCE` | yes | RFC 3339 time the hold began |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `queue.release_ready`
+
+A release the milestone queue targets is ready to ship: its milestone has no open issue left (for a repo without a milestone, every queue item for its branch merged), even while other items wait in the queue; fires again if an issue is added and closed before it ships.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_VERSION` | yes | The release, such as `0.30.0` |
+| `RUNKON_NOTIFY_FIELD_MILESTONE_URL` | yes | The GitHub milestone's issues; empty for a repo without a milestone |
+| `RUNKON_NOTIFY_FIELD_MERGED` | yes | How many queue items for its branch merged |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `queue.release_started`
+
+A release shipped with issues of its milestone still open, and the items queued `--after-release` for it start on the next release's branch anyway: a warning that names the open issues.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_VERSION` | yes | The release that shipped |
+| `RUNKON_NOTIFY_FIELD_BRANCH` | yes | The next release's branch, which its items now start from |
+| `RUNKON_NOTIFY_FIELD_OPEN_ISSUES` | yes | The shipped milestone's issues that were still open, `#n title`, separated by `; ` |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `queue.needs_conductor`
+
+Queued items wait because their pipeline base needs a newer conductor than the queue runner: install it, then `conductor queue run`; fires once per version needed and runner build.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_BASE_BRANCH` | yes | The branch whose items wait |
+| `RUNKON_NOTIFY_FIELD_BASE_VERSION` | yes | The pipeline base that branch pins |
+| `RUNKON_NOTIFY_FIELD_MIN_CONDUCTOR` | yes | The conductor that base needs: install it |
+| `RUNKON_NOTIFY_FIELD_BUILD` | yes | The conductor the queue runner is |
+| `RUNKON_NOTIFY_FIELD_ITEMS` | yes | Comma-separated `<repo>#<n>` of the items that wait |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 #### `pool.granted`
 
 A queue item or a waiting run got its place in a pool. (not sent to a hook with `on = "*"`)
@@ -659,6 +699,8 @@ The queue resumed a run. (not sent to a hook with `on = "*"`)
 `queue.items_not_ready` fires from the queue runner once it has checked every new ticket and some are held as not ready (#3872). One event lists all the held tickets: the body gives each one's first question, `tickets` and `ticket_urls` list them. Held tickets get no `queue.item_parked` of their own. It is deduped on the held items and the version of each ticket that was checked, so a restart says nothing new, and a ticket that changed and is held again is announced again. See [Checking tickets before they start](queue.md#checking-tickets-before-they-start).
 
 `queue.disk_hold` fires from the queue runner when free space on the file system of `[general] workspace_root`, or of the runner's temp folder, falls below `[queue] min_free_disk_gb` (#4449). `path` names the folder that is short, `free_gb` how much it has left. Until there is room again the runner starts no new ticket run and no new `compute` step; runs in flight go on. It fires once per hold: deduped on the time the hold began, which a restarted runner carries over, so neither a poll nor a restart announces it again. Once the hold ends by itself, the next one is announced again. See [Disk space holds](queue.md#disk-space-holds).
+
+`queue.release_ready`, `queue.release_started` and `queue.needs_conductor` fire from the queue runner about releases (#3819; [Waiting for a release to ship](queue.md#waiting-for-a-release-to-ship)). `queue.release_ready` says a release is ready to ship: its milestone's last open issue closed (without a milestone, all its items merged or were closed), even with other items waiting in the queue. It is deduped on the release and its milestone's issues, so an issue added later and closed announces it again. `queue.release_started` warns that a release shipped with open issues, which `open_issues` names, and that the items queued after it start anyway; it is deduped on the release and the new branch. `queue.needs_conductor` says the pipeline base of a branch with queued items needs a newer conductor than the runner: `min_conductor` is the one to install, then `conductor queue run`. It is deduped on that version and the runner's.
 
 `pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are the queue runner's events about places in the queue's pools and resumed runs (#4020, #4021; [Gates and slots](queue.md#gates-and-slots)). They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped. `run.resumed` with the reason `died` also fires for a run outside the queue, and takes the place of `workflow_run.orphan_resumed` and `workflow_run.reaped`: only the queue runner resumes a dead run now ([After a restart](queue.md#after-a-restart)).
 

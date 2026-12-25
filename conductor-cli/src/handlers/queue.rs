@@ -23,6 +23,33 @@ use crate::helpers::{repo_for_dir, truncate_str};
 use crate::queue_host::{start_runner, stop_message};
 use crate::queue_launcher::CliQueueLauncher;
 
+/// `queue milestone-report`, and its old name `queue report`.
+fn milestone_report(
+    conn: &Connection,
+    config: &Config,
+    args: crate::commands::MilestoneReportArgs,
+) -> Result<()> {
+    let crate::commands::MilestoneReportArgs {
+        milestone,
+        repo,
+        json,
+    } = args;
+    let repo = match repo {
+        Some(slug) => slug,
+        None => repo_for_dir(conn, config, &std::env::current_dir()?)?
+            .map(|repo| repo.slug)
+            .context("the current directory is in no registered repo; pass --repo <slug>")?,
+    };
+    let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
+        .with_context(|| queue::nothing_to_report(&repo, &milestone))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", queue::format_report(&report));
+    }
+    Ok(())
+}
+
 /// What `conductor queue add` was given.
 struct AddOptions {
     repo: String,
@@ -37,6 +64,7 @@ struct AddOptions {
     after: Option<String>,
     first: bool,
     last: bool,
+    after_release: Option<String>,
 }
 
 /// `conductor queue add`, with the merge lookup and the ticket fetch given. A ticket the database
@@ -64,6 +92,7 @@ fn add(
         after: options.after.as_deref(),
         first: options.first,
         last: options.last,
+        after_release: options.after_release.as_deref(),
     };
     let io = AddIo {
         fetch,
@@ -87,6 +116,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             after,
             first,
             last,
+            after_release,
         } => {
             let options = AddOptions {
                 repo,
@@ -101,6 +131,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 after,
                 first,
                 last,
+                after_release,
             };
             let report = add(conn, config, &options, &GhMergeLookup::new(), &LiveFetch)?;
             println!("{}", render_add_report(&report));
@@ -155,25 +186,19 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 std::process::exit(code);
             }
         }
-        QueueCommands::Report {
-            milestone,
-            repo,
-            json,
-        } => {
-            let repo = match repo {
-                Some(slug) => slug,
-                None => repo_for_dir(conn, config, &std::env::current_dir()?)?
-                    .map(|repo| repo.slug)
-                    .context(
-                        "the current directory is in no registered repo; pass --repo <slug>",
-                    )?,
-            };
-            let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
-                .with_context(|| queue::nothing_to_report(&repo, &milestone))?;
+        QueueCommands::MilestoneReport(args) => milestone_report(conn, config, args)?,
+        QueueCommands::Report(args) => {
+            eprintln!("`conductor queue report` is now `conductor queue milestone-report`");
+            milestone_report(conn, config, args)?
+        }
+        QueueCommands::Recap { since, repo, json } => {
+            let now = Utc::now();
+            let since = queue::parse_recap_since(since.as_deref(), now)?;
+            let recap = queue::queue_recap(conn, config, since, repo.as_deref(), now)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", serde_json::to_string_pretty(&recap)?);
             } else {
-                println!("{}", queue::format_report(&report));
+                println!("{}", queue::format_recap(&recap));
             }
         }
         QueueCommands::Remove { tickets } => {
@@ -206,8 +231,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 last
             )?
         ),
-        QueueCommands::Approve { ticket } => {
-            println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
+        QueueCommands::Approve { ticket, actor } => {
+            let actor = actor.resolve();
+            println!(
+                "{}",
+                crate::queue_host::approve(conn, config, &ticket, actor)?
+            )
         }
         QueueCommands::Retry {
             ticket,
@@ -216,6 +245,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             start_over,
             fix_from_note,
             after,
+            actor,
         } => {
             let action = if close_as_fixed {
                 Some(queue::RetryAction::CloseAsFixed)
@@ -230,21 +260,35 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
-                crate::queue_host::retry(conn, &ticket, &request, after.as_deref())?
+                crate::queue_host::retry(
+                    conn,
+                    &ticket,
+                    &request,
+                    after.as_deref(),
+                    actor.resolve()
+                )?
             )
         }
-        QueueCommands::Recheck { ticket } => {
-            println!("{}", crate::queue_host::recheck(conn, config, &ticket)?)
+        QueueCommands::Recheck { ticket, actor } => {
+            let actor = actor.resolve();
+            println!(
+                "{}",
+                crate::queue_host::recheck(conn, config, &ticket, actor)?
+            )
         }
         QueueCommands::Fixing {
             ticket,
             note,
             hours,
             clear,
-        } => println!(
-            "{}",
-            crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear)?
-        ),
+            actor,
+        } => {
+            let actor = actor.resolve();
+            println!(
+                "{}",
+                crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear, actor)?
+            )
+        }
         QueueCommands::Hold {
             ticket,
             after,
@@ -548,7 +592,38 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
     if let Some(e) = &r.last_error {
         out.push_str(&format!("\n  last error: {e}"));
     }
+    for line in release_lines(&r.releases) {
+        out.push_str(&format!("\n{line}"));
+    }
     out
+}
+
+/// The releases the queue waits for or targets (#3819), as the runner last found them: one line
+/// each, then its open issues and those not queued.
+fn release_lines(releases: &[queue::release_wait::QueueRelease]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for release in releases {
+        let ready = if release.ready { "; ready to ship" } else { "" };
+        let waiting = if release.waiting.is_empty() {
+            String::new()
+        } else {
+            format!("; {} waiting for it", release.waiting.join(", "))
+        };
+        lines.push(format!(
+            "Release {} {}: {}{ready}{waiting}",
+            release.repo, release.version, release.state
+        ));
+        if !release.open_issues.is_empty() {
+            lines.push(format!("  open issues: {}", release.open_issues.join("; ")));
+        }
+        if !release.not_queued.is_empty() {
+            lines.push(format!(
+                "  open but not queued: {} (run `conductor queue add` again to queue them)",
+                release.not_queued.join("; ")
+            ));
+        }
+    }
+    lines
 }
 
 pub(crate) fn render_add_report(report: &AddReport) -> String {
@@ -597,6 +672,15 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
             "The queue runner checks that each of the {n} tickets is ready before it starts it, \
              one check at a time (see `conductor queue status`)."
         )),
+    }
+    // Added `--after-release` (#3819): they wait for that release to ship.
+    if let (Some(after), false) = (&report.after_release, report.added.is_empty()) {
+        lines.push(format!(
+            "They wait for release/{after} to ship: once its PR has merged and tag v{after} is \
+             on the default branch, the runner creates {} from it and starts them (see \
+             `conductor queue status`).",
+            report.base_branch
+        ));
     }
     if lines.is_empty() {
         lines.push("Nothing to queue.".to_string());
@@ -716,6 +800,14 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
         for warning in &e.blocker_warnings {
             out.push_str(&format!("     Warning: {warning}\n"));
         }
+        // A ticket moved to another milestone while queued (#3819): flagged, not moved.
+        if let Some(milestone) = i.milestone_mismatch.as_deref() {
+            out.push_str(&format!(
+                "     Warning: the ticket is now in milestone {milestone}, but its item still \
+                 targets {}; remove and add it again if the move was meant\n",
+                i.base_branch
+            ));
+        }
         // Why an unfinished item is prepared again (#4351).
         let sent_back = i.sent_back_text().filter(|_| !i.state.is_finished());
         if let Some(line) = sent_back {
@@ -777,6 +869,7 @@ mod tests {
             after: None,
             first: false,
             last: false,
+            after_release: None,
         }
     }
 
@@ -1310,6 +1403,8 @@ mod tests {
                 send_backs: Vec::new(),
                 done_blockers: Vec::new(),
                 handed_off: None,
+                after_release: None,
+                milestone_mismatch: None,
             },
             waiting_on: vec![],
             blocker_warnings: vec![],
@@ -1325,6 +1420,8 @@ mod tests {
             running_step: None,
             waiting_external: None,
             cost_usd: None,
+            waiting_for_release: None,
+            needs_conductor: None,
         })
     }
 

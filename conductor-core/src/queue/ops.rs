@@ -42,6 +42,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
+use super::actor::{record_on_item_id, Actor, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -54,19 +55,20 @@ use super::readiness::{
     start_held_by_merge, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry, WaitingForMerge,
     WaitingOn,
 };
+use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
     apply_action, check_resumable, resume_step, retry_plan, unparked_labels, RetryAction,
     RetryOutcome,
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{
-    phases, plan, run_kind, ticket_blockers, unassigned_pool, CheckRecord, ConductorItem,
-    MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
+    phases, plan, run_kind, ticket_blockers, unassigned_pool, AfterRelease, CheckRecord,
+    ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
 };
 use super::runkon::mapping::{
     in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
 };
-use super::runner::{runner_status_with, RunnerStatus};
+use super::runner::{read_notes, runner_status_with, RunnerNotes, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{
     after, cost, find_repo, get_item, merged_reason, milestone_base_on_origin, pause,
@@ -252,6 +254,32 @@ pub(super) struct RetryMade {
 /// read only once the operation succeeded.
 pub(super) type MadeRetry = Arc<Mutex<Option<RetryMade>>>;
 
+/// A change of an item that is recorded as an action (#4004): a retry or a fixing mark that one
+/// of runkon's routes made. Noted on each try, as [`MadeRetry`] is, and recorded once the
+/// operation succeeded ([`SettledQueue::finish_retry`]). The CLI and MCP record their own.
+#[derive(Debug, Clone)]
+pub(super) struct ChangeMade {
+    kind: QueueActionKind,
+    item_id: String,
+    detail: Option<String>,
+    note: Option<String>,
+}
+
+impl ChangeMade {
+    /// Record it as `actor`'s action. A failure is logged.
+    fn record(&self, conn: &Connection, actor: Actor, now: DateTime<Utc>) {
+        record_on_item_id(
+            conn,
+            actor,
+            self.kind,
+            &self.item_id,
+            self.detail.clone(),
+            self.note.as_deref(),
+            now,
+        );
+    }
+}
+
 /// What conductor adds to a person's change through runkon's hooks, for both hosts that change
 /// the queue: the retries a parked item offers, its own edit of a retry in runkon's write, the
 /// limits of a pause and its notes about a stop.
@@ -262,6 +290,8 @@ pub(super) struct Changes {
     /// runkon has no option for.
     fix_from_note: bool,
     made: MadeRetry,
+    /// The last change that is recorded as an action, if it was one.
+    noted: Arc<Mutex<Option<ChangeMade>>>,
 }
 
 impl Changes {
@@ -270,12 +300,18 @@ impl Changes {
             conn,
             fix_from_note,
             made: MadeRetry::default(),
+            noted: Arc::default(),
         }
     }
 
     /// The retry the last change made, if it was one.
     pub(super) fn made(&self) -> Option<RetryMade> {
         lock(&self.made).clone()
+    }
+
+    /// The last change that is recorded as an action, if it was one.
+    fn noted(&self) -> Option<ChangeMade> {
+        lock(&self.noted).clone()
     }
 
     /// [`OpsHost::retry_options`]: those of conductor's plan, none for an item that waits for a
@@ -298,6 +334,19 @@ impl Changes {
         before: &OpsItem,
         after: &mut OpsItem,
     ) -> std::result::Result<(), OpError> {
+        let noted = |kind, note: Option<&String>| ChangeMade {
+            kind,
+            item_id: before.id.to_string(),
+            detail: None,
+            note: note.cloned(),
+        };
+        *lock(&self.noted) = match action {
+            ItemAction::MarkBeingFixed { note, .. } => {
+                Some(noted(QueueActionKind::Fixing, Some(note)))
+            }
+            ItemAction::ClearBeingFixed => Some(noted(QueueActionKind::FixingClear, None)),
+            _ => None,
+        };
         let StoredPayload::Item(payload) = &mut after.payload else {
             return Ok(());
         };
@@ -330,6 +379,11 @@ impl Changes {
         let conn = lock(&self.conn);
         let (item, made) = retried(&conn, &parked, &changed, self.fix_from_note, Utc::now())
             .map_err(OpError::failed)?;
+        // A mark that a retry ends is the retry's.
+        *lock(&self.noted) = Some(ChangeMade {
+            detail: Some(made.action.as_str().to_string()),
+            ..noted(QueueActionKind::Retry, None)
+        });
         *lock(&self.made) = Some(made);
         let payload = StoredPayload::Item(Box::new(item.payload.clone()));
         *after = item.with_payload(payload);
@@ -557,6 +611,9 @@ struct Shared {
     /// The merging items that wait for a person, and hold nothing meanwhile.
     at_gate: HashSet<String>,
     awake: Option<Duration>,
+    /// What the runner last noted: the releases it watches and the conductor that pipeline
+    /// bases need (#3819).
+    notes: RunnerNotes,
 }
 
 impl Shared {
@@ -605,7 +662,42 @@ impl Shared {
             external,
             at_gate,
             awake: crate::process_utils::awake_for(),
+            notes: read_notes(conn).unwrap_or_else(|e| {
+                tracing::warn!("reading the queue runner's notes: {e}");
+                RunnerNotes::default()
+            }),
         })
+    }
+
+    /// What `item` waits for, if it was added `--after-release` and that release hasn't shipped:
+    /// the release, with what the runner last found of it (#3819).
+    fn release_wait(&self, item: &QueueItem) -> Option<String> {
+        let wait = item
+            .after_release
+            .as_ref()
+            .filter(|w| w.waiting(item.state.is_finished()))?;
+        let found = self
+            .notes
+            .releases
+            .iter()
+            .find(|r| r.repo == item.repo_slug && r.version == wait.version)
+            .map(|r| r.state.as_str());
+        Some(waiting_text(&wait.version, found))
+    }
+
+    /// What to install before `item` starts, when its base's pipeline needs a newer conductor
+    /// than the runner (#3819). Only for an item not started yet.
+    fn needs_conductor(&self, item: &QueueItem) -> Option<String> {
+        if !matches!(item.state, QueueState::Pending | QueueState::Ready)
+            || item.workflow_run_id.is_some()
+        {
+            return None;
+        }
+        self.notes
+            .needs_conductor
+            .iter()
+            .find(|n| n.repo_id == item.repo_id && n.base_branch == item.base_branch)
+            .map(NeedsConductor::text)
     }
 
     /// Put `row`, read on its own, in its item's place.
@@ -714,7 +806,12 @@ impl State<'_> {
             return Ok(None);
         };
         let now = self.now;
-        let item = shared.items[at].clone();
+        let mut item = shared.items[at].clone();
+        // An item that waits for a release to ship stays `pending`, whatever its blockers (#3819).
+        let waiting_for_release = shared.release_wait(&item);
+        if waiting_for_release.is_some() && item.state == QueueState::Ready {
+            item.state = QueueState::Pending;
+        }
         let ItemFacts {
             waiting_gate,
             waiting_for_slot,
@@ -753,6 +850,8 @@ impl State<'_> {
                 tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
                 None
             }),
+            waiting_for_release,
+            needs_conductor: shared.needs_conductor(&item),
             item,
         }))
     }
@@ -970,12 +1069,23 @@ impl SettledQueue {
     /// behind it, and forget a verdict it checks again. A failure is logged: the retry stands, and
     /// the runner releases the items at its next poll. Done once a request, and before the queue is
     /// read for the answer, which shows the item without the forgotten verdict.
+    ///
+    /// A retry or fixing mark is also recorded here, as a person's (#4004): runkon's routes are
+    /// the apps'.
     pub fn finish_retry(&self) {
-        let Some(made) = self.changes.made() else {
+        let noted = self.changes.noted();
+        let made = self.changes.made();
+        if noted.is_none() && made.is_none() {
             return;
-        };
+        }
         self.finished.get_or_init(|| {
             let conn = lock(&self.conn);
+            if let Some(noted) = &noted {
+                noted.record(&conn, Actor::Person, self.clock());
+            }
+            let Some(made) = made else {
+                return;
+            };
             if let Err(e) = super::retry::after_retried(&conn, &made) {
                 tracing::warn!(
                     "queue: finishing the retry of ticket {}: {e}",
@@ -1290,6 +1400,9 @@ pub(super) struct ResolvedAdd {
     pub(super) base_branch: String,
     pub(super) workflow: String,
     pub(super) check: bool,
+    /// The release the item waits for (`--after-release`, #3819).
+    #[serde(default)]
+    pub(super) after_release: Option<String>,
 }
 
 /// The ticket that `request` names and what to run it with, by the rules of `queue add`: an umbrella
@@ -1342,6 +1455,7 @@ fn resolve_add(
         workflow: request
             .workflow
             .unwrap_or_else(|| DEFAULT_WORKFLOW.to_string()),
+        after_release: None,
     })
 }
 
@@ -1362,6 +1476,11 @@ fn queue_item(conn: &Connection, add: &ResolvedAdd) -> Result<NewItem<StoredPayl
         &add.base_branch,
         &add.workflow,
     );
+    payload.after_release = add.after_release.as_ref().map(|version| AfterRelease {
+        version: version.clone(),
+        shipped: false,
+        open_at_ship: Vec::new(),
+    });
     // `due` follows from the item's first phase.
     payload.check = check_state
         .filter(|state| *state != CheckState::Due)

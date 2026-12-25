@@ -20,6 +20,7 @@ use super::{
 };
 use crate::config::{Config, HookConfig};
 use crate::queue::check::{upsert_verdict, StoredVerdict, Verdict};
+use crate::queue::release_wait::QueueRelease;
 use crate::queue::runkon::item::{AGENT_POOL, MERGE_PHASE};
 use crate::queue::runner::{ParkedBuckets, QueueEmptySummary};
 use crate::queue::{
@@ -335,9 +336,24 @@ pub fn seed_at(conn: &Connection, now: DateTime<Utc>) -> QueueFixture {
     queue::seed_runner_at(conn, 1, "test-build", ahead, now);
     queue::seed_usage_hold(conn, now + ahead, "the 5-hour window is at 93%");
     queue::seed_runner_error(conn, "could not list merged PRs");
+    queue::seed_releases(conn, vec![release()]);
     let held = format!("{MERGING} is merging");
     queue::seed_start_hold_at(conn, fixture.item(APPROVED), MERGE_PHASE, &held, now);
     fixture
+}
+
+/// The release of [`READY_HELD_BY_USAGE`]'s base, as the runner found it (#3819).
+fn release() -> QueueRelease {
+    QueueRelease {
+        repo: "alpha".into(),
+        version: "9.9".into(),
+        state: "release PR #99 is open".into(),
+        shipped: false,
+        ready: false,
+        open_issues: vec!["#4 Ticket 4".into(), "#98 Not queued yet".into()],
+        not_queued: vec!["#98 Not queued yet".into()],
+        waiting: vec![BLOCKED.into()],
+    }
 }
 
 /// The items of [`seed`], at [`t0`](super::t0). No runner is live.

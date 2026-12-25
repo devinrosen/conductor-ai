@@ -289,6 +289,25 @@
         "pool_processes": [],
         "pools_set_live": [],
         "queue_stopped_at": null,
+        "releases": [
+          {
+            "not_queued": [
+              "#98 Not queued yet"
+            ],
+            "open_issues": [
+              "#4 Ticket 4",
+              "#98 Not queued yet"
+            ],
+            "ready": false,
+            "repo": "alpha",
+            "shipped": false,
+            "state": "release PR #99 is open",
+            "version": "9.9",
+            "waiting": [
+              "alpha#2"
+            ]
+          }
+        ],
         "running": true,
         "started_at": "<time>",
         "stop_requested_at": null
