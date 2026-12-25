@@ -4,7 +4,7 @@
 //! that has no size there: it gets one place, recorded the first time a run asks for it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
@@ -31,9 +31,6 @@ pub(crate) struct RunPoolStore {
     db: PathBuf,
     config: QueueConfig,
     user: User,
-    /// The connection `inner` is on, for the tests to read its settings.
-    #[cfg(test)]
-    conn: Arc<Mutex<Connection>>,
 }
 
 /// Who uses a [`RunPoolStore`].
@@ -64,14 +61,12 @@ const SERVER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(3
 impl RunPoolStore {
     /// Opened with no sizes: the queue's runner recorded those it knows in the database.
     pub(crate) fn open(db: &Path, config: &QueueConfig) -> Result<Self, PoolError> {
-        let (inner, _conn) = pool_store_on(db, Vec::new())?;
+        let inner = pool_store_on(db, Vec::new())?;
         Ok(Self {
             inner,
             db: db.to_path_buf(),
             config: config.clone(),
             user: User::QueueRun,
-            #[cfg(test)]
-            conn: _conn,
         })
     }
 
@@ -141,16 +136,11 @@ impl RunPoolStore {
 }
 
 /// runkon's pool store on the database file `db`, on a connection of its own that conductor
-/// configured ([`db::open_store_connection`], `synchronous = NORMAL`), which it also gives back.
-/// Opening it records `specs` as the sizes their pools have when none is set live, as runkon's
-/// `open` does.
-pub(crate) fn pool_store_on(
-    db: &Path,
-    specs: Vec<PoolSpec>,
-) -> Result<(SqlitePoolStore, Arc<Mutex<Connection>>), PoolError> {
+/// configured ([`db::open_store_connection`], `synchronous = NORMAL`). Opening it records `specs`
+/// as the sizes their pools have when none is set live, as runkon's `open` does.
+pub(crate) fn pool_store_on(db: &Path, specs: Vec<PoolSpec>) -> Result<SqlitePoolStore, PoolError> {
     let conn = db::open_store_connection(db).map_err(|e| backend("opening the pools", e))?;
-    let store = SqlitePoolStore::open_checked(Arc::clone(&conn), specs)?;
-    Ok((store, conn))
+    SqlitePoolStore::open_checked(conn, specs)
 }
 
 /// A conductor error as runkon's pool store reports a failure of its backend.
@@ -389,21 +379,17 @@ mod tests {
         status.find(|s| s.pool == *pool)?.capacity
     }
 
-    /// The store of the runs and the runner commits at `synchronous = NORMAL`, in WAL mode.
+    /// The connection a pool store opens on is in WAL mode at `synchronous = NORMAL`, and the
+    /// store opened on one records its sizes.
     #[test]
-    fn the_run_pool_store_is_on_a_wal_connection_at_normal() {
+    fn a_pool_store_on_a_conductor_connection_is_at_normal_and_records_sizes() {
         let (_dir, db) = started(&config(&[]));
-        let store = RunPoolStore::open(&db, &config(&[])).unwrap();
-        crate::db::assert_wal_and_normal(&store.conn.lock().unwrap());
-    }
-
-    #[test]
-    fn a_pool_store_on_its_own_connection_is_at_normal_and_records_sizes() {
-        let (_dir, db) = started(&config(&[]));
-        let (store, conn) = pool_store_on(&db, vec![PoolSpec::new("simulator", 3)]).unwrap();
+        let conn = db::open_store_connection(&db).unwrap();
         crate::db::assert_wal_and_normal(&conn.lock().unwrap());
+        let store = SqlitePoolStore::open_checked(conn, vec![PoolSpec::new("simulator", 3)]);
+        drop(store.unwrap());
         assert_eq!(size(&db, &PoolKey::new("simulator")), Some(3));
-        drop(store);
+        drop(pool_store_on(&db, Vec::new()).unwrap());
     }
 
     #[test]

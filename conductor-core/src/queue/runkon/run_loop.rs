@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use runkon_pool::{PoolStore, SqlitePoolStore, SqliteWakeSignal};
+use runkon_pool::{PoolStore, SqliteWakeSignal};
 use runkon_queue::{QueueError, Runner, RunnerConfig, RunnerStores, SqliteQueueStore};
 use rusqlite::Connection;
 
@@ -176,9 +176,9 @@ pub(super) fn start_driver(
         ConductorError::InvalidInput("the queue runner needs a database file".into())
     })?;
     let now = Utc::now();
-    let (queue, _) = queue_store(&path)?;
+    let queue = queue_store(&path)?;
     let queue = Arc::new(queue);
-    let (sized, _) = sized_pools(&path, config)?;
+    let sized = pool_store_on(&path, pool_specs(&config.queue))?;
     reset_unlisted_pools(&path, &sized, &config.queue, now)?;
     let pools: Arc<dyn PoolStore> =
         Arc::new(RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?));
@@ -226,17 +226,11 @@ pub(super) fn start_driver(
 }
 
 /// The runner's queue store, which renews its leases, on a connection of its own that conductor
-/// configured ([`db::open_store_connection`], `synchronous = NORMAL`), which it also gives back.
-fn queue_store(path: &Path) -> Result<(SqliteQueueStore, Arc<Mutex<Connection>>)> {
-    let conn = db::open_store_connection(path)?;
-    let store = SqliteQueueStore::open_checked(Arc::clone(&conn))?;
-    Ok((store, conn))
-}
-
-/// The pool store that records the size of each pool in `[queue.pools]`, and its connection
-/// ([`pool_store_on`]).
-fn sized_pools(path: &Path, config: &Config) -> Result<(SqlitePoolStore, Arc<Mutex<Connection>>)> {
-    Ok(pool_store_on(path, pool_specs(&config.queue))?)
+/// configured ([`db::open_store_connection`], `synchronous = NORMAL`).
+fn queue_store(path: &Path) -> Result<SqliteQueueStore> {
+    Ok(SqliteQueueStore::open_checked(db::open_store_connection(
+        path,
+    )?)?)
 }
 
 /// The runner's settings: the leases outlast a few polls, and `[general] auto_resume_limit` says
@@ -269,10 +263,10 @@ mod tests {
     #[test]
     fn the_runners_queue_and_pool_stores_are_on_wal_connections_at_normal() {
         let (db, _conn) = crate::test_helpers::TestDb::open();
-        let (_queue, conn) = queue_store(db.path()).unwrap();
+        let conn = db::open_store_connection(db.path()).unwrap();
         db::assert_wal_and_normal(&conn.lock().unwrap());
-        let (_pools, conn) = sized_pools(db.path(), &Config::default()).unwrap();
-        db::assert_wal_and_normal(&conn.lock().unwrap());
+        drop(SqliteQueueStore::open_checked(conn).unwrap());
+        drop(queue_store(db.path()).unwrap());
     }
 
     #[test]
