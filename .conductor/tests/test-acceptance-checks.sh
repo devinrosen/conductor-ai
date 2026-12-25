@@ -499,6 +499,200 @@ checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
 assert_exit 1
 assert_stderr_contains "install conductor 0.44.0 or later"
 
+# --- the wait for CI and the checks in two steps (#4400) ------------------------------------------
+
+# two_steps [ENV=VAL...] — part checks as prepare-merge runs it: the wait step (SPLIT=wait), then,
+# when it leaves checks, the checks step (SPLIT=run) with the wait step's ci_evidence. STDOUT,
+# STDERR and EXIT are the last step's; on_wait and on_run switch to either. WAIT_CALLS is the
+# number of lines of calls the wait step made: wait_calls and run_calls print each step's.
+two_steps() {
+  checks checks SPLIT=wait "$@"
+  W_OUT=$STDOUT W_ERR=$STDERR W_EXIT=$EXIT
+  WAIT_CALLS=$(wc -l < "$STUB/calls" | tr -d ' ')
+  R_OUT="" R_ERR="" R_EXIT=""
+  [ "$EXIT" -eq 0 ] && flow_output | jq -e '.markers | index("checks_left")' > /dev/null 2>&1 || return 0
+  checks checks SPLIT=run CI_EVIDENCE="$(field ci_evidence)" "$@"
+  R_OUT=$STDOUT R_ERR=$STDERR R_EXIT=$EXIT
+}
+on_wait() { STDOUT=$W_OUT STDERR=$W_ERR EXIT=$W_EXIT; }
+on_run() { STDOUT=$R_OUT STDERR=$R_ERR EXIT=$R_EXIT; }
+wait_calls() { head -n "${WAIT_CALLS}" "$STUB/calls"; }
+run_calls() { tail -n "+$((WAIT_CALLS + 1))" "$STUB/calls"; }
+assert_no_run_step() { [ -z "$R_EXIT" ] || fail "the checks step ran: $(on_run; flow_output)"; }
+assert_no_progress() { case "$STDERR" in *"<<<PROGRESS>>> {\"doing\":\"waiting for CI"*) fail "a progress line: $STDERR" ;; esac; }
+# same_result — the fields of the step's result that the workflow reads, as one JSON.
+same_result() { flow_output | jq -cS '{markers, context, suite_report, checks_report, device_report, checks_evidence, proof_tests, device_proof_tests}'; }
+
+case_begin "two steps, every check covered: the wait step ends the checks, nothing waits for a compute place, and the report is the one of one step"
+for covered in record ci; do
+  new_repo
+  if [ "$covered" = record ]; then
+    record "$HEAD_SHA" "$NAMES"
+  else
+    # verify ran all but fmt on this commit, and CI passed fmt.
+    record "$HEAD_SHA" '["test targets compile","cargo clippy -p core","cargo nextest -p core"]'
+    ci completed "$FMT_OK"
+  fi
+  checks checks
+  assert_exit 0
+  one=$(same_result)
+  : > "$STUB/calls"
+  two_steps
+  assert_exit 0
+  assert_no_run_step
+  assert_no_marker checks_left
+  assert_eq "" "$(cat "$STUB/calls")" "commands run ($covered)"
+  assert_eq "$one" "$(same_result)" "the report of the wait step ($covered)"
+  assert_jq '.ci_evidence == ""'
+done
+
+case_begin "two steps, CI still running at the limit: the progress line in the wait step, then the check runs once in the checks step"
+new_repo
+ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+two_steps ACCEPTANCE_CI_WAIT=1
+on_wait
+assert_exit 0
+assert_marker checks_left
+assert_stderr_contains '<<<PROGRESS>>> {"doing":"waiting for CI: cargo fmt, tests","done":0,"total":2}'
+assert_jq '.checks_report == "" and .suite_report == "" and (.ci_evidence | fromjson | .head) != null'
+assert_eq "" "$(wait_calls)" "commands of the wait step"
+on_run
+assert_exit 0
+assert_no_markers
+assert_no_progress
+assert_eq 1 "$(run_calls | grep -c '^fmt ')" "fmt runs in the checks step"
+assert_row "cargo fmt" "CI hadn't finished it when the wait ended"
+assert_jq '.ci_evidence == ""'
+
+case_begin "two steps, no CI run on the commit: the grace in the wait step, then everything runs in the checks step"
+new_repo
+two_steps ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+on_wait
+assert_marker checks_left
+assert_eq "" "$(wait_calls)" "commands of the wait step"
+on_run
+assert_exit 0
+assert_all_ran
+assert_row "cargo fmt" "CI has no run on this commit"
+
+case_begin "two steps, a check that failed in CI: the checks step fails without a run, or the wait step when nothing else is left"
+new_repo
+ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+two_steps
+on_wait
+assert_marker checks_left
+on_run
+assert_exit 0
+assert_marker suites_failed
+assert_not_ran '^fmt '
+assert_not_ran '^nextest '
+assert_row "cargo fmt" "**failed**"
+assert_row "cargo nextest -p core" "not run: an earlier stage failed"
+assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo fmt" and .result == "fail" and (.excerpt | contains("https://ci/job")))'
+# Only fmt was left, and CI failed it: the wait step reports it as one step does.
+new_repo
+record "$HEAD_SHA" '["test targets compile","cargo clippy -p core","cargo nextest -p core"]'
+ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+checks checks
+assert_marker suites_failed
+one=$(same_result)
+: > "$STUB/calls"
+two_steps
+assert_no_run_step
+assert_marker suites_failed
+assert_no_marker checks_left
+assert_eq "" "$(cat "$STUB/calls")" "commands run"
+assert_eq "$one" "$(same_result)" "the wait step's failure report"
+
+case_begin "two steps, a check CI doesn't cover runs once, in the checks step"
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\ncore m::two\n' ""
+machine m::one m::two mac::only
+two_steps
+on_wait
+assert_marker checks_left
+assert_eq "" "$(wait_calls)" "commands of the wait step"
+on_run
+assert_exit 0
+assert_no_markers
+assert_eq 1 "$(run_calls | grep -c '^nextest run ')" "test runs in the checks step"
+assert_eq 1 "$(run_calls | grep -c '^clippy -p core ')" "clippy runs in the checks step"
+assert_not_ran '^fmt '
+grep -qF -- '-E package(core) & ((binary_id(=core) & (test(=mac::only))))' "$STUB/calls" || fail "the filter: $(cat "$STUB/calls")"
+assert_row "cargo nextest -p core" "1 of 3 tests aren't in CI's list of passed tests"
+assert_row "cargo fmt" 'CI job `Checks` passed it on this commit'
+
+case_begin "two steps: a dry run, no verify.toml, a fork or an older conductor ends the wait at once, without CI"
+new_repo
+two_steps DRY_RUN=true
+assert_no_run_step
+assert_no_markers
+assert_ci_not_read
+assert_no_progress
+new_repo ""
+two_steps
+assert_no_run_step
+assert_no_markers
+assert_ci_not_read
+for kind in fork old; do
+  new_repo
+  ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+  if [ "$kind" = fork ]; then
+    echo true > "$STUB/fork"
+    two_steps ACCEPTANCE_CI_WAIT=60
+  else
+    old_conductor
+    two_steps ACCEPTANCE_CI_WAIT=60 VERIFY_CONFIG_CONDUCTOR=old-conductor
+  fi
+  on_wait
+  assert_exit 0
+  assert_marker checks_left
+  assert_no_progress
+  assert_eq "" "$(wait_calls)" "commands of the wait step ($kind)"
+  on_run
+  assert_exit 0
+  assert_all_ran
+  assert_ci_not_read
+done
+
+case_begin "two steps: the checks step without usable evidence reads CI once, without waiting"
+new_repo
+ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+for evidence in "" '{{ci_evidence}}' '{"head":"0123456"}'; do
+  : > "$STUB/gh"
+  : > "$STUB/calls"
+  checks checks SPLIT=run CI_EVIDENCE="$evidence" ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=60
+  assert_exit 0
+  assert_stderr_contains "no usable evidence from the wait step"
+  assert_no_progress
+  assert_eq 1 "$(grep -c 'actions/runs?head_sha' "$STUB/gh")" "CI reads"
+  assert_ran '^fmt '
+  assert_row "cargo fmt" "CI hadn't finished it when the wait ended"
+done
+# CI's list of tests is gone from the git dir: it is read again.
+new_repo
+ci completed "$FMT_OK"
+ci_tests $'core m::one\ncore m::two\n' ""
+machine m::one m::two mac::only
+checks checks SPLIT=wait
+evidence=$(field ci_evidence)
+rm -rf "$(git rev-parse --absolute-git-dir)/conductor-acceptance-ci"
+checks checks SPLIT=run CI_EVIDENCE="$evidence"
+assert_exit 0
+assert_stderr_contains "no usable evidence from the wait step"
+assert_eq 1 "$(ran '^nextest run ')" "test runs"
+assert_row "cargo nextest -p core" "1 of 3 tests aren't in CI's list of passed tests"
+
+case_begin "two steps, a bad SPLIT fails the step"
+new_repo
+checks checks SPLIT=both
+assert_exit 1
+assert_stderr_contains "SPLIT must be empty, wait or run"
+checks device SPLIT=wait
+assert_exit 1
+assert_stderr_contains "SPLIT is for PART checks only"
+
 # --- the tests listed as proof (#4365) ---------------------------------------------------------------
 
 source "$SCRIPTS/lib-criteria-proof.sh"
@@ -635,5 +829,21 @@ checks checks VERIFY_CONFIG_CONDUCTOR=early-conductor
 assert_exit 0
 assert_no_markers
 assert_state m::one "unknown: this conductor's"
+
+
+case_begin "two steps, a Rust test listed as proof with nothing left: the wait step hands over, and builds nothing (#4400)"
+proof_repo
+record "$HEAD_SHA" "$NAMES"
+proof m::one
+machine m::one
+two_steps
+on_wait
+assert_exit 0
+assert_marker checks_left
+assert_context_contains "lists a Rust test as proof"
+assert_eq "" "$(wait_calls)" "commands of the wait step"
+on_run
+assert_exit 0
+assert_jq '.proof_tests | fromjson | length > 0'
 
 finish

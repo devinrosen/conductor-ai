@@ -41,11 +41,14 @@ use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL}
 ///
 /// `quick-check` (iterate-pr, ci-at-approval) builds and runs the tests near a review fix (#4367).
 ///
-/// `acceptance-checks` (prepare-merge), `fixed-checks` (reverify-acceptance-fix), `approval-checks`
-/// (ci-at-approval) and `merged-checks` (merge-prepared) aren't here
-/// although they build and test (#4364): they may wait up to 30 minutes for CI's result, and a
-/// step that waits must not hold a place. `merged-suites` and `fixed-suites` run what needs the
-/// device, only when it is left to run, and never wait.
+/// `acceptance-checks` (prepare-merge) and `fixed-checks` (reverify-acceptance-fix) run the checks
+/// of verify.toml that are left with the evidence their wait step gathered, and never wait for CI
+/// (#4400): their waits, `wait-for-acceptance-checks` and `wait-for-fixed-checks`, are in
+/// [`BASE_EXTERNAL_STEPS`]. `approval-checks` (ci-at-approval) and `merged-checks`
+/// (merge-prepared) aren't here although they build and test (#4364): they may wait up to 30
+/// minutes for CI's result in the same step, and a step that waits must not hold a place.
+/// `merged-suites` and `fixed-suites` run what needs the device, only when it is left to run, and
+/// never wait.
 pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "verify",
     "verify-build",
@@ -56,6 +59,8 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "reanalyze-lint",
     "precheck-tests",
     "quick-check",
+    "acceptance-checks",
+    "fixed-checks",
     "merged-suites",
     "synced-suites",
     "fixed-suites",
@@ -82,6 +87,9 @@ pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     "wait-for-note-fix-checks",
     "wait-for-rereview-checks",
     "wait-for-start-conflict-checks",
+    "wait-for-acceptance-checks",
+    // reverify-acceptance-fix.wf
+    "wait-for-fixed-checks",
     // release.wf
     "wait-for-release-checks",
 ];
@@ -625,11 +633,68 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(device, ["merged-suites"]);
-        // It may wait for CI, so it holds no place at all (#4364).
-        assert!(
-            got.contains(&("acceptance-checks".to_string(), None)),
-            "{got:?}"
+        // The wait for CI and the checks are two steps (#4400): the wait in `external`, the checks
+        // in `compute`.
+        for (step, pool) in [
+            ("wait-for-acceptance-checks", EXTERNAL_POOL),
+            ("acceptance-checks", COMPUTE_POOL),
+        ] {
+            assert!(
+                got.contains(&(step.to_string(), Some(pool.to_string()))),
+                "{step}: {got:?}"
+            );
+        }
+    }
+
+    fn real_workflow(name: &str) -> WorkflowDef {
+        let src = std::fs::read_to_string(format!(
+            "{}/../.conductor/workflows/{name}.wf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        runkon_flow::dsl::parse_workflow_str(&src, &format!("{name}.wf")).unwrap()
+    }
+
+    /// The pool `resources` give the step `step` of `def`; "" for none.
+    fn pool_in(def: &WorkflowDef, resources: &BTreeMap<String, String>, step: &str) -> String {
+        let mut def = def.clone();
+        apply_step_resources(&mut def, resources);
+        pools(&def.body)
+            .into_iter()
+            .find(|(name, _)| name == step)
+            .unwrap_or_else(|| panic!("no step {step} in {}", def.name))
+            .1
+            .unwrap_or_default()
+    }
+
+    /// The wait for CI of acceptance-checks and fixed-checks is a step of its own, in `external`,
+    /// and the checks step is in `compute` (#4400); a repo's `[resources]` moves either.
+    #[test]
+    fn the_acceptance_checks_wait_in_external_and_run_in_compute() {
+        let base = base_step_resources();
+        let prepare = real_workflow("prepare-merge");
+        let reverify = real_workflow("reverify-acceptance-fix");
+        for (def, wait, checks) in [
+            (&prepare, "wait-for-acceptance-checks", "acceptance-checks"),
+            (&reverify, "wait-for-fixed-checks", "fixed-checks"),
+        ] {
+            let pool = |step| pool_in(def, &base, step);
+            assert_eq!(pool(wait), EXTERNAL_POOL, "{wait}");
+            assert_eq!(pool(checks), COMPUTE_POOL, "{checks}");
+        }
+
+        let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_fixture(
+            repo.path(),
+            PIN_FILE,
+            "[resources]\nacceptance-checks = \"x\"\nwait-for-fixed-checks = \"y\"\n",
         );
+        let table = effective_step_resources(wt.path(), repo.path()).unwrap();
+        let pool = |def: &WorkflowDef, step: &str| pool_in(def, &table, step);
+        assert_eq!(pool(&prepare, "acceptance-checks"), "x");
+        assert_eq!(pool(&prepare, "wait-for-acceptance-checks"), EXTERNAL_POOL);
+        assert_eq!(pool(&reverify, "wait-for-fixed-checks"), "y");
+        assert_eq!(pool(&reverify, "fixed-checks"), COMPUTE_POOL);
     }
 
     #[test]

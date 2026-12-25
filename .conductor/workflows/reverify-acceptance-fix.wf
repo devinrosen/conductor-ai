@@ -22,38 +22,50 @@ workflow reverify-acceptance-fix {
   }
 
   // Every check of verify.toml the PR needs on this head, before the criteria, as prepare-merge's
-  // acceptance-checks and merged-suites (#4364): fixed-suites runs the device stage, only when one
-  // of its checks is left. suites_from is the head before the base merge, whose files count as
-  // changed too (#3980). A failure skips verify-acceptance, and post-fixed-verification reports
-  // it as a failed verification.
-  script fixed-checks {
+  // wait-for-acceptance-checks, acceptance-checks and merged-suites (#4364, #4400):
+  // wait-for-fixed-checks (the `external` pool) waits for CI's results, fixed-checks (the
+  // `compute` pool) runs what is left, and is skipped when nothing is, and fixed-suites runs the
+  // device stage, only when one of its checks is left. suites_from is the head before the base
+  // merge, whose files count as changed too (#3980). A failure skips verify-acceptance, and
+  // post-fixed-verification reports it as a failed verification.
+  script wait-for-fixed-checks {
     run     = ".conductor/scripts/acceptance-checks"
-    env     = { PART = "checks" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
-    timeout = 9000
+    env     = { PART = "checks" SPLIT = "wait" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 3000
   }
 
-  unless fixed-checks.suites_failed {
-    if fixed-checks.device_checks_left {
-      script fixed-suites {
-        run     = ".conductor/scripts/acceptance-checks"
-        env     = { PART = "device" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
-        timeout = 5400
-      }
+  if wait-for-fixed-checks.checks_left {
+    script fixed-checks {
+      run     = ".conductor/scripts/acceptance-checks"
+      env     = { PART = "checks" SPLIT = "run" CI_EVIDENCE = "{{ci_evidence}}" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 7200
     }
+  }
 
-    unless fixed-suites.suites_failed {
-      // As prepare-merge's check-proof (#4365): the PR's list of tests that prove the criteria,
-      // for the agent; a listed test that failed skips it.
-      script check-fixed-proof {
-        run = ".conductor/scripts/check-proof"
-        env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+  unless wait-for-fixed-checks.suites_failed {
+    unless fixed-checks.suites_failed {
+      if wait-for-fixed-checks.device_checks_left {
+        script fixed-suites {
+          run     = ".conductor/scripts/acceptance-checks"
+          env     = { PART = "device" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+          timeout = 5400
+        }
       }
 
-      unless check-fixed-proof.suites_failed {
-        call verify-acceptance {
-          output  = "verify-acceptance"
-          as      = "developer"
-          retries = 1
+      unless fixed-suites.suites_failed {
+        // As prepare-merge's check-proof (#4365): the PR's list of tests that prove the criteria,
+        // for the agent; a listed test that failed skips it.
+        script check-fixed-proof {
+          run = ".conductor/scripts/check-proof"
+          env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+        }
+
+        unless check-fixed-proof.suites_failed {
+          call verify-acceptance {
+            output  = "verify-acceptance"
+            as      = "developer"
+            retries = 1
+          }
         }
       }
     }
