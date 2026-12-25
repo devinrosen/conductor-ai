@@ -15,6 +15,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
+use chrono::{DateTime, Utc};
 use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
 use conductor_core::queue::{self, CheckState, QueueState};
@@ -44,29 +45,35 @@ struct Server<F = QueueFixture> {
     conn: Connection,
     fixture: F,
     state: AppState,
+    /// The time the database was seeded at. runkon-http's routes read the real clock themselves,
+    /// so this is the real clock, read once: the fixture's leases, holds and marks end hours after
+    /// it, which a slow test or a clock set back by seconds doesn't reach (#4448).
+    now: DateTime<Utc>,
 }
 
 impl Server {
     fn new() -> Self {
-        Server::over(|db_path| {
+        Server::over(|db_path, now| {
             let conn = open_test_db_file(db_path);
-            let fixture = fx::seed(&conn);
+            let fixture = fx::seed_at(&conn, now);
             (conn, fixture)
         })
     }
 }
 
 impl<F> Server<F> {
-    /// The API over the database that `seed` makes at the path it is given.
-    fn over(seed: impl FnOnce(&Path) -> (Connection, F)) -> Self {
+    /// The API over the database that `seed` makes at the path and the time it is given.
+    fn over(seed: impl FnOnce(&Path, DateTime<Utc>) -> (Connection, F)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("conductor.db");
-        let (conn, fixture) = seed(&db_path);
+        let now = Utc::now();
+        let (conn, fixture) = seed(&db_path, now);
         let state_conn = conductor_core::db::open_database(&db_path).unwrap();
         Server {
             _dir: dir,
             conn,
             fixture,
+            now,
             // An add of a ticket the database doesn't know syncs its repo: never with `gh` here.
             state: AppState::new(state_conn, Config::default(), db_path, 64)
                 .with_ticket_fetch(std::sync::Arc::new(StubTicketFetch::default())),
@@ -127,12 +134,12 @@ async fn get_queue() {
     assert_eq!(status, 200, "{queue}");
     goldens.check("queue", "GET /api/queue", &queue);
 
-    fx::pause(&server.conn);
+    fx::pause_at(&server.conn, server.now);
     let (status, paused) = server.json("GET", "/api/queue", LOCALHOST, "").await;
     assert_eq!(status, 200, "{paused}");
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
 
-    fx::pause_except(&server.conn);
+    fx::pause_except_at(&server.conn, server.now);
     let (status, except) = server.json("GET", "/api/queue", LOCALHOST, "").await;
     assert_eq!(status, 200, "{except}");
     let except = &except["runner_status"]["pause"];
@@ -152,7 +159,7 @@ async fn get_queue() {
 #[tokio::test]
 async fn get_queue_has_the_fields_of_the_cli() {
     let server = Server::new();
-    fx::pause(&server.conn);
+    fx::pause_at(&server.conn, server.now);
     let (status, queue) = server
         .json("GET", "/api/queue?items=all", LOCALHOST, "")
         .await;
@@ -430,7 +437,7 @@ async fn runkons_changes_of_the_queue_are_served() {
 
     // Marked again, within conductor's limits.
     let path = server.item_path(fx::BEING_FIXED, "/fixing");
-    let until = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let until = (server.now + chrono::Duration::hours(2)).to_rfc3339();
     let mark = json!({"note": "on it again", "until": until});
     let marked = server.change("POST", &path, mark).await;
     let note = &marked["item"]["detail"]["being_fixed"]["note"];
@@ -543,7 +550,7 @@ async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
 
     let after = |other: &str| json!({"other": id(other)});
     let note = json!({"note": "n", "until": "2099-01-01T00:00:00Z"});
-    let soon = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let soon = (server.now + chrono::Duration::hours(1)).to_rfc3339();
     let long_note = json!({"note": "x".repeat(201), "until": soon});
     for (method, label, change, body, status, code) in [
         // One that merged already, and the item itself.
@@ -611,7 +618,7 @@ async fn the_report_is_still_its_own_route() {
 /// The queue that 0.35 left shows the same after the upgrade that drops the tables of 0.34 (#4033).
 #[tokio::test]
 async fn get_queue_of_a_database_of_0_35() {
-    let server = Server::over(|db_path| {
+    let server = Server::over(|db_path, _| {
         drop(database_of_0_35(db_path));
         (conductor_core::db::open_database(db_path).unwrap(), ())
     });
@@ -840,7 +847,7 @@ async fn conductors_own_retries() {
         Some(at),
         Some("say why in the log"),
     );
-    queue::edit_item(&server.conn, &noted.id, |item| {
+    queue::edit_item_at(&server.conn, &noted.id, server.now, |item| {
         item.parked_reason = Some("not merged: rejected at human_review".to_string());
     })
     .unwrap();
@@ -982,7 +989,7 @@ async fn queue_changed_event() {
 #[tokio::test]
 async fn get_pools() {
     let server = Server::new();
-    fx::pools(&server.conn, &server.fixture);
+    fx::pools_at(&server.conn, &server.fixture, server.now);
     let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-core");
     let mut goldens = Goldens::compare_only(core, "queue_contract");
     goldens.know(&server.fixture.names);
@@ -1019,8 +1026,8 @@ async fn get_pools() {
 #[tokio::test]
 async fn get_pool_assignments() {
     let server = Server::new();
-    fx::pools(&server.conn, &server.fixture);
-    fx::assignments(&server.conn);
+    fx::pools_at(&server.conn, &server.fixture, server.now);
+    fx::assignments_at(&server.conn, server.now);
     let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-core");
     let mut goldens = Goldens::compare_only(core, "queue_contract");
     let path = "/api/pool-assignments";
@@ -1037,10 +1044,10 @@ async fn get_pool_assignments() {
 #[tokio::test]
 async fn change_pool_size() {
     let server = Server::new();
-    fx::pools(&server.conn, &server.fixture);
+    fx::pools_at(&server.conn, &server.fixture, server.now);
     let mut goldens = goldens();
     goldens.know(&server.fixture.names);
-    let until = chrono::Utc::now() + chrono::Duration::hours(1);
+    let until = server.now + chrono::Duration::hours(1);
     let size = json!({"capacity": 2, "until": until}).to_string();
     for (golden, method, path, body, expected) in [
         (
@@ -1074,7 +1081,7 @@ async fn change_pool_size() {
 async fn pools_changed_event() {
     let mut goldens = goldens();
     let server = Server::new();
-    fx::pools(&server.conn, &server.fixture);
+    fx::pools_at(&server.conn, &server.fixture, server.now);
     let mut body = server
         .send("GET", "/api/events", LOCALHOST, "")
         .await
@@ -1089,7 +1096,7 @@ async fn pools_changed_event() {
     ));
     // The pools were read once, so a change from here on is seen.
     assert!(live.subscribe().next().await.is_some());
-    set_pool_size(&pools, "check", 2, None, chrono::Utc::now()).unwrap();
+    set_pool_size(&pools, "check", 2, None, server.now).unwrap();
 
     goldens.check(
         "event-pools-changed",

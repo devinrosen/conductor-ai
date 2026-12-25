@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use runkon_flow::traits::persistence::RunStatusWrite;
 use runkon_queue::cancel::is_held;
 use rusqlite::{named_params, Connection, OptionalExtension};
@@ -27,7 +27,31 @@ pub fn create_workflow_run(
     trigger: &str,
     definition_snapshot: Option<&str>,
 ) -> Result<ConductorWorkflowRun> {
-    create_workflow_run_with_targets(
+    create_workflow_run_at(
+        conn,
+        workflow_name,
+        worktree_id,
+        parent_run_id,
+        dry_run,
+        trigger,
+        definition_snapshot,
+        Utc::now(),
+    )
+}
+
+/// [`create_workflow_run`], started at `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_workflow_run_at(
+    conn: &Connection,
+    workflow_name: &str,
+    worktree_id: Option<&str>,
+    parent_run_id: &str,
+    dry_run: bool,
+    trigger: &str,
+    definition_snapshot: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ConductorWorkflowRun> {
+    create_workflow_run_with_targets_at(
         conn,
         workflow_name,
         worktree_id,
@@ -39,6 +63,7 @@ pub fn create_workflow_run(
         definition_snapshot,
         None,
         None,
+        now,
     )
 }
 
@@ -56,8 +81,40 @@ pub fn create_workflow_run_with_targets(
     parent_workflow_run_id: Option<&str>,
     target_label: Option<&str>,
 ) -> Result<ConductorWorkflowRun> {
+    create_workflow_run_with_targets_at(
+        conn,
+        workflow_name,
+        worktree_id,
+        ticket_id,
+        repo_id,
+        parent_run_id,
+        dry_run,
+        trigger,
+        definition_snapshot,
+        parent_workflow_run_id,
+        target_label,
+        Utc::now(),
+    )
+}
+
+/// [`create_workflow_run_with_targets`], started at `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_workflow_run_with_targets_at(
+    conn: &Connection,
+    workflow_name: &str,
+    worktree_id: Option<&str>,
+    ticket_id: Option<&str>,
+    repo_id: Option<&str>,
+    parent_run_id: &str,
+    dry_run: bool,
+    trigger: &str,
+    definition_snapshot: Option<&str>,
+    parent_workflow_run_id: Option<&str>,
+    target_label: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ConductorWorkflowRun> {
     let id = crate::new_id();
-    let now = Utc::now().to_rfc3339();
+    let now = now.to_rfc3339();
 
     let workflow_title = extract_workflow_title(definition_snapshot);
     conn.execute(
@@ -282,8 +339,18 @@ pub(crate) const RESUME_GRACE_LEASE_SECS: i64 = 60;
 /// is written here, in the same transaction: the gap since a `failed` or `stopped` run ended, and
 /// the end of the waits that are still open.
 pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()> {
+    mark_run_resuming_at(conn, workflow_run_id, Utc::now())
+}
+
+/// [`mark_run_resuming`] at `now`.
+pub fn mark_run_resuming_at(
+    conn: &Connection,
+    workflow_run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let now = Utc::now().to_rfc3339();
+    let lease_now = now.to_rfc3339();
+    let now = lease_now.as_str();
     // First, while the row still has the status and the end the run ended with.
     record_stopped_gap(&tx, workflow_run_id, &now)?;
     let changed = tx.execute(
@@ -307,11 +374,15 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     tx.execute(
         &format!(
             "UPDATE workflow_runs SET owner_token = NULL, \
-                 lease_until = datetime('now', '+' || :grace || ' seconds'), \
+                 lease_until = datetime(:now, '+' || :grace || ' seconds'), \
                  {CLEAR_USAGE_LIMIT_SET} \
              WHERE id = :id"
         ),
-        named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
+        named_params![
+            ":now": now,
+            ":grace": RESUME_GRACE_LEASE_SECS,
+            ":id": workflow_run_id
+        ],
     )?;
     // The pause for a usage limit ends here, and so does the wait of a run that was suspended for
     // a pool place, or whose engine died in one.
@@ -353,8 +424,35 @@ pub fn update_workflow_status(
     result_summary: Option<&str>,
     error: Option<&str>,
 ) -> Result<()> {
+    update_workflow_status_at(
+        conn,
+        workflow_run_id,
+        status,
+        result_summary,
+        error,
+        Utc::now(),
+    )
+}
+
+/// [`update_workflow_status`] at `now`.
+pub fn update_workflow_status_at(
+    conn: &Connection,
+    workflow_run_id: &str,
+    status: WorkflowRunStatus,
+    result_summary: Option<&str>,
+    error: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     reject_waiting_status(&status)?;
-    write_status(conn, workflow_run_id, &status, result_summary, error, None)?;
+    write_status(
+        conn,
+        workflow_run_id,
+        &status,
+        result_summary,
+        error,
+        None,
+        now,
+    )?;
     Ok(())
 }
 
@@ -367,8 +465,9 @@ fn write_status(
     result_summary: Option<&str>,
     error: Option<&str>,
     only_from: Option<&WorkflowRunStatus>,
+    now: DateTime<Utc>,
 ) -> Result<usize> {
-    let now = Utc::now().to_rfc3339();
+    let now = now.to_rfc3339();
     let ended_at = status.is_terminal().then_some(now.as_str());
 
     // Always clear blocked_on — the only way to enter Waiting (which sets
@@ -412,6 +511,25 @@ pub fn update_workflow_status_guarded(
     result_summary: Option<&str>,
     error: Option<&str>,
 ) -> Result<RunStatusWrite> {
+    update_workflow_status_guarded_at(
+        conn,
+        workflow_run_id,
+        status,
+        result_summary,
+        error,
+        Utc::now(),
+    )
+}
+
+/// [`update_workflow_status_guarded`] at `now`.
+pub fn update_workflow_status_guarded_at(
+    conn: &Connection,
+    workflow_run_id: &str,
+    status: WorkflowRunStatus,
+    result_summary: Option<&str>,
+    error: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<RunStatusWrite> {
     reject_waiting_status(&status)?;
     // A few tries, in case another writer changes the status between the read and the write.
     for _ in 0..3 {
@@ -435,6 +553,7 @@ pub fn update_workflow_status_guarded(
             result_summary,
             error,
             Some(&current),
+            now,
         )?;
         if changed > 0 {
             return Ok(RunStatusWrite::Applied);
@@ -844,13 +963,24 @@ pub fn fail_workflow_run(
     workflow_run_id: &str,
     error_msg: &str,
 ) -> Result<FailedRunWrite> {
+    fail_workflow_run_at(conn, workflow_run_id, error_msg, Utc::now())
+}
+
+/// [`fail_workflow_run`] at `now`.
+pub fn fail_workflow_run_at(
+    conn: &Connection,
+    workflow_run_id: &str,
+    error_msg: &str,
+    now: DateTime<Utc>,
+) -> Result<FailedRunWrite> {
     let write = |status| {
-        update_workflow_status_guarded(
+        update_workflow_status_guarded_at(
             conn,
             workflow_run_id,
             status,
             Some(error_msg),
             Some(error_msg),
+            now,
         )
     };
     let (status, written) = match write(WorkflowRunStatus::Failed)? {

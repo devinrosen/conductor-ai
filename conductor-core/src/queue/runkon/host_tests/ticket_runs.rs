@@ -196,7 +196,7 @@ fn finish_at_gate(f: &Fixture, pushback: bool) -> String {
     );
     let output = test_review_stop_output(42, &"a".repeat(40), "false");
     // After the review: it started just now.
-    let at = (Utc::now() + Duration::seconds(5)).to_rfc3339();
+    let at = (crate::test_helpers::t0() + Duration::seconds(5)).to_rfc3339();
     let id = |step: &str| format!("{iterate}-{step}");
     let (stop, gate, record) = if pushback {
         (
@@ -315,7 +315,7 @@ fn a_newer_review_after_an_approved_review_stop_decides() {
         let f = Fixture::new(1);
         let run = finish_at_gate(&f, false);
         f.review(&run, approved);
-        let later = (Utc::now() + Duration::seconds(60)).to_rfc3339();
+        let later = (crate::test_helpers::t0() + Duration::seconds(60)).to_rfc3339();
         f.conn
             .execute(
                 "UPDATE workflow_runs SET started_at = ?1 WHERE id = \
@@ -821,7 +821,7 @@ fn the_readers_and_the_host_name_the_same_pool() {
         capacity: Some(1),
         for_: None,
     };
-    assign(&f.conn, &f.config.queue, &request, Utc::now()).unwrap();
+    assign(&f.conn, &f.config.queue, &request, f.now.get()).unwrap();
 
     let mut of_the_ticket_run = Vec::new();
     for stored in f.store.list().unwrap() {
@@ -830,7 +830,7 @@ fn the_readers_and_the_host_name_the_same_pool() {
         for name in &item.phases {
             let phase = f.host.phases().get(name).unwrap();
             let pool = f.host.pool(&item, phase).unwrap();
-            let shown = shown_pool(&f.conn, &f.config, &read, phase, Utc::now());
+            let shown = shown_pool(&f.conn, &f.config, &read, phase, f.now.get());
             assert_eq!(shown, pool, "{name} of item {}", item.id);
             if name.as_str() == RUN_PHASE {
                 of_the_ticket_run.push(pool);

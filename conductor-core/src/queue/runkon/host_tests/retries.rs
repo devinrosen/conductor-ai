@@ -55,7 +55,7 @@ fn a_resume_that_fails_again_parks_the_item_again() {
     f.conn
         .execute(
             "UPDATE workflow_runs SET status = 'failed', ended_at = ?2 WHERE id = ?1",
-            [&run, &(Utc::now() + Duration::seconds(5)).to_rfc3339()],
+            [&run, &(crate::test_helpers::t0() + Duration::seconds(5)).to_rfc3339()],
         )
         .unwrap();
     f.settle();

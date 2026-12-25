@@ -780,7 +780,7 @@ mod tests {
                 conn,
                 config: QueueConfig::default(),
                 // In whole milliseconds, as the events' times are compared.
-                now: DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap(),
+                now: crate::test_helpers::t0(),
             };
             f.run("live", "ticket-to-pr", Some("r1"), "running", 0.0);
             f

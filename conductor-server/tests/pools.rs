@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 use axum::Router;
+use chrono::{DateTime, Utc};
 use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, PoolOps};
 use conductor_core::test_helpers::open_test_db_file;
@@ -39,6 +40,10 @@ struct Db {
     state: AppState,
     /// The ID of one queue item.
     item: String,
+    /// The time the database was seeded at. The routes read the real clock themselves (runkon-http
+    /// for the pools and the queue), so this is the real clock, read once: what the fixture seeds
+    /// ends hours after it, which a slow test or a clock set back by seconds doesn't reach (#4448).
+    now: DateTime<Utc>,
 }
 
 impl Db {
@@ -46,11 +51,17 @@ impl Db {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("conductor.db");
         let conn = open_test_db_file(&path);
-        let fixture = fx::seed(&conn);
-        fx::pools(&conn, &fixture);
+        let now = Utc::now();
+        let fixture = fx::seed_at(&conn, now);
+        fx::pools_at(&conn, &fixture, now);
         let item = fixture.item(fx::GATED).to_string();
         let state = AppState::new(conn, Config::default(), path, 64);
-        Db { dir, state, item }
+        Db {
+            dir,
+            state,
+            item,
+            now,
+        }
     }
 
     /// The pools as another process sees them.
@@ -59,7 +70,7 @@ impl Db {
     }
 
     fn agent_places(&self) -> u32 {
-        let agent = self.pools().get("agent", chrono::Utc::now()).unwrap();
+        let agent = self.pools().get("agent", self.now).unwrap();
         agent.capacity.expect("the agents' pool has a size")
     }
 
@@ -68,8 +79,7 @@ impl Db {
         use conductor_core::queue::assignments::{resolve, Runs};
         let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
         let queue = Config::default().queue;
-        let now = chrono::Utc::now();
-        let found = resolve(&conn, &queue, "review-pr", None, Runs::Outside, now);
+        let found = resolve(&conn, &queue, "review-pr", None, Runs::Outside, self.now);
         found.unwrap().pool
     }
 
@@ -138,7 +148,7 @@ async fn a_command_with_a_place_is_listed_with_its_label() {
     let db = Db::new();
     let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
     // Its paused variant has such a command.
-    fx::pause(&conn);
+    fx::pause_at(&conn, db.now);
     let addr = db.serve(&[], None).await;
     let url = format!("http://{addr}/api/pools");
     let list: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
@@ -355,7 +365,7 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
         assert_eq!(retry.0, 409, "from {peer}: {}", retry.1);
         assert!(paused(), "from {peer}");
         let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
-        conductor_core::queue::resume_queue(&conn, chrono::Utc::now()).unwrap();
+        conductor_core::queue::resume_queue(&conn, db.now).unwrap();
     }
 }
 
@@ -569,13 +579,19 @@ async fn the_pool_list_names_the_queue_item_of_a_holder_and_a_waiter() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("conductor.db");
     let conn = open_test_db_file(&path);
-    let fixture = fx::seed(&conn);
-    fx::pools(&conn, &fixture);
-    let (preparing, prepare_run) = fx::prepare_waiter(&conn, &fixture);
+    let now = Utc::now();
+    let fixture = fx::seed_at(&conn, now);
+    fx::pools_at(&conn, &fixture, now);
+    let (preparing, prepare_run) = fx::prepare_waiter_at(&conn, &fixture, now);
     let merging = fixture.item(fx::MERGING).to_string();
     let state = AppState::new(conn, Config::default(), path, 64);
     let item = merging.clone();
-    let db = Db { dir, state, item };
+    let db = Db {
+        dir,
+        state,
+        item,
+        now,
+    };
     let addr = db.serve(&[], None).await;
     let list: Value = reqwest::get(format!("http://{addr}/api/pools"))
         .await
@@ -626,16 +642,19 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("conductor.db");
     let conn = open_test_db_file(&path);
-    let fixture = fx::seed(&conn);
+    let now = Utc::now();
+    let fixture = fx::seed_at(&conn, now);
     let item = fixture.item(fx::RUNNING).to_string();
     let run = conductor_core::queue::get_item(&conn, &item).unwrap();
     let run = run.workflow_run_id.unwrap();
-    conductor_core::queue::give_step_an_external_place(&conn, &run, "wait-for-pr-checks");
+    let step = "wait-for-pr-checks";
+    conductor_core::queue::give_step_an_external_place_at(&conn, &run, step, now);
     let state = AppState::new(conn, Config::default(), path, 64);
     let db = Db {
         dir,
         state,
         item: item.clone(),
+        now,
     };
     let addr = db.serve(&[], None).await;
 
@@ -676,9 +695,9 @@ async fn events_until(stream: &mut reqwest::Response, name: &str) -> String {
     text
 }
 
-fn set_size(db: &Path, capacity: u32) {
+fn set_size(db: &Path, capacity: u32, now: DateTime<Utc>) {
     let pools = open_pools(db).unwrap();
-    set_pool_size(&pools, "agent", capacity, None, chrono::Utc::now()).unwrap();
+    set_pool_size(&pools, "agent", capacity, None, now).unwrap();
 }
 
 #[tokio::test]
@@ -698,7 +717,7 @@ async fn a_size_set_by_another_process_reaches_the_event_stream() {
     // The pools were read once, so a change from here on is seen.
     assert!(live.subscribe().next().await.is_some());
 
-    set_size(&db.dir.path().join("conductor.db"), 4);
+    set_size(&db.dir.path().join("conductor.db"), 4, db.now);
     let seen = events_until(&mut stream, "pools_changed").await;
     assert!(
         seen.contains(r#"{"event":"pools_changed","data":{}}"#),

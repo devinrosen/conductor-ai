@@ -11,8 +11,8 @@ use crate::queue::runner::{
 };
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
-    mark_fixing, needs_person, park_item, parking, recommended_command, refresh, remove_item,
-    retry_item, retry_item_after, retry_item_by_id, retry_plan, set_sign_off, set_state, snapshot,
+    mark_fixing, needs_person, park_item, park_kind_at, parking, recommended_command, refresh, remove_item,
+    retry_item, retry_item_after, retry_item_after_at, retry_item_by_id, retry_plan, set_sign_off, set_state, snapshot,
     status_json, AlreadyFixed, IssueCloser, QueueStatusItem, RetryAction, RetryOutcome,
     RetryRequest, RunnerStatus, StatusEntry,
 };
@@ -37,7 +37,7 @@ fn retry_spec(f: &Fixture, spec: &str, from_step: Option<&str>) -> Result<RetryO
 /// `conductor queue retry <spec> --after <after>`.
 fn retry_spec_after(f: &Fixture, spec: &str, after: &str) -> Result<RetryOutcome> {
     let request = RetryRequest::Default;
-    retry_item_after(&f.conn, spec, &request, &NoClose, Some(after))
+    retry_item_after_at(&f.conn, spec, &request, &NoClose, Some(after), f.now.get())
 }
 
 /// Item `n` as the commands show it.
@@ -653,7 +653,7 @@ fn retry_after_refuses_what_it_cannot_wait_for() {
         "{message}"
     );
     // ... but one being fixed is fine.
-    mark_fixing(&f.conn, "alpha#2", "fixing CI", None, Utc::now()).unwrap();
+    mark_fixing(&f.conn, "alpha#2", "fixing CI", None, f.now.get()).unwrap();
     retry_spec_after(&f, "alpha#1", "alpha#2").unwrap();
     assert_eq!(shown(&f, 1).state, QueueState::Pending);
 
@@ -664,7 +664,10 @@ fn retry_after_refuses_what_it_cannot_wait_for() {
         "{message}"
     );
     // Nothing changed.
-    assert_eq!(park_kind(&shown(&f, 2)), Some(ParkKind::BeingFixed));
+    assert_eq!(
+        park_kind_at(&shown(&f, 2), f.now.get()),
+        Some(ParkKind::BeingFixed)
+    );
 }
 
 #[test]
@@ -726,7 +729,7 @@ fn a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge() {
 #[test]
 fn a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed() {
     let f = Fixture::new(4);
-    let now = Utc::now();
+    let now = f.now.get();
     let mark = |spec: &str, note: &str, hours| mark_fixing(&f.conn, spec, note, hours, now);
     let refused = |r: Result<QueueItem>| r.unwrap_err().to_string();
     fail(&f, 1);
@@ -1040,7 +1043,7 @@ fn the_queue_empty_summary_counts_closed_and_lists_already_fixed_items() {
     f.settle();
     assert_eq!(f.notices(EMPTY), 1);
     let items = list_items(&f.conn).unwrap();
-    let summary = empty_summary(&items, Utc::now()).unwrap();
+    let summary = empty_summary(&items, f.now.get()).unwrap();
     assert_eq!((summary.closed, summary.parked), (1, 2));
     assert_eq!(summary.buckets.already_fixed, ["alpha#1", "alpha#2"]);
     assert!(summary.buckets.failed.is_empty());
@@ -1063,7 +1066,7 @@ fn the_queue_empty_buckets_come_from_each_items_person_request() {
     let (four, from) = (f.item(4).id, ParkedFrom::Dependency);
     park_item(&f.conn, &four, "waits", from, Some(&root), None, None).unwrap();
     fail(&f, 5);
-    let now = Utc::now();
+    let now = f.now.get();
     mark_fixing(&f.conn, "alpha#5", "on it", None, now).unwrap();
 
     let items = list_items(&f.conn).unwrap();
@@ -1083,7 +1086,7 @@ fn the_queue_empty_buckets_come_from_each_items_person_request() {
     f.fails_check("Which API?");
     let held = shown(&f, 1);
     assert_eq!(park_kind(&held), Some(ParkKind::NotReady));
-    let buckets = ParkedBuckets::of(&[&held], Utc::now());
+    let buckets = ParkedBuckets::of(&[&held], f.now.get());
     assert_eq!(buckets, ParkedBuckets::default());
 }
 

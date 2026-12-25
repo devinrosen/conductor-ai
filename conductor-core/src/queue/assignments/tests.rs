@@ -1,6 +1,6 @@
 use super::*;
 use crate::queue::pools;
-use crate::test_helpers::{create_test_conn, insert_test_repo};
+use crate::test_helpers::{create_test_conn, insert_test_repo, t0};
 
 /// The repos `alpha` (`r1`) and `beta` (`r2`).
 fn db() -> Connection {
@@ -39,13 +39,13 @@ fn request(workflow: &str, pool: &str) -> AssignRequest {
 }
 
 fn set(conn: &Connection, request: &AssignRequest) -> Assigned {
-    assign(conn, &config(&[]), request, Utc::now()).unwrap()
+    assign(conn, &config(&[]), request, t0()).unwrap()
 }
 
 fn refused(conn: &Connection, request: &AssignRequest) -> String {
-    let before = list_assignments(conn, &config(&[]), Utc::now()).unwrap();
-    let e = assign(conn, &config(&[]), request, Utc::now()).unwrap_err();
-    let after = list_assignments(conn, &config(&[]), Utc::now()).unwrap();
+    let before = list_assignments(conn, &config(&[]), t0()).unwrap();
+    let e = assign(conn, &config(&[]), request, t0()).unwrap_err();
+    let after = list_assignments(conn, &config(&[]), t0()).unwrap();
     assert_eq!(before, after, "a refused assignment changes nothing");
     e.to_string()
 }
@@ -58,14 +58,14 @@ fn outside(conn: &Connection, config: &QueueConfig, workflow: &str) -> (String, 
         workflow,
         Some("r1"),
         Runs::Outside,
-        Utc::now(),
+        t0(),
     )
     .unwrap();
     (found.pool_name().to_string(), found.source)
 }
 
 fn capacity(conn: &Connection, pool: &str) -> Option<u32> {
-    let views = Stores::on(conn).unwrap().pool_views(Utc::now()).unwrap();
+    let views = Stores::on(conn).unwrap().pool_views(t0()).unwrap();
     let of_pool = views.iter().find(|view| view.key.as_str() == pool);
     of_pool.and_then(|view| view.capacity)
 }
@@ -75,7 +75,7 @@ fn without_a_change_every_run_has_the_pool_it_always_had() {
     let conn = db();
     let key = |workflow: &str, runs| {
         let config = QueueConfig::default();
-        let found = resolve(&conn, &config, workflow, Some("r1"), runs, Utc::now()).unwrap();
+        let found = resolve(&conn, &config, workflow, Some("r1"), runs, t0()).unwrap();
         assert_eq!(found.source, Source::BuiltIn);
         let pool = found.key_for_item("alpha", "main");
         pool.map(|pool| pool.as_str().to_string())
@@ -138,7 +138,7 @@ fn the_most_specific_assignment_wins_and_then_the_nearest_source() {
 fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
     let conn = db();
     let config = config(&[("review-pr", None, RunsChoice::Outside, "small")]);
-    let now = Utc::now();
+    let now = t0();
     assert_eq!(
         outside(&conn, &config, "review-pr"),
         ("small".into(), Source::Config)
@@ -192,7 +192,7 @@ fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
 fn a_time_limit_ends_in_the_config_or_the_built_in_assignment() {
     let conn = db();
     let config = config(&[("review-pr", None, RunsChoice::Outside, "small")]);
-    let start = Utc::now();
+    let start = t0();
     for workflow in ["review-pr", "qa-handoff"] {
         assign(&conn, &config, &request(workflow, "none"), start).unwrap();
         let for_two_hours = AssignRequest {
@@ -288,7 +288,7 @@ fn an_assignment_for_one_repo_goes_and_stays_by_itself() {
         "review-pr",
         None,
         Some(RunsChoice::All),
-        Utc::now(),
+        t0(),
     )
     .unwrap();
     assert_eq!(gone.removed.len(), 1);
@@ -312,7 +312,7 @@ fn each_kind_of_run_is_assigned_and_unassigned_alone() {
     };
     assert_eq!(set(&conn, &all).assigned.len(), 2);
     let config = config(&[]);
-    let now = Utc::now();
+    let now = t0();
     unassign(
         &conn,
         &config,
@@ -414,7 +414,7 @@ fn a_new_pool_is_made_with_its_capacity_and_resized_later() {
     let ops = PoolOps::new(std::sync::Arc::new(
         Stores::on(&conn).unwrap().pools().unwrap(),
     ));
-    pools::reset_pool_size(&ops, "reviews", Utc::now()).unwrap();
+    pools::reset_pool_size(&ops, "reviews", t0()).unwrap();
     assert_eq!(capacity(&conn, "reviews"), Some(3));
 }
 
@@ -483,7 +483,7 @@ fn the_assignments_of_a_removed_repo_go_with_it() {
     );
     conn.execute("DELETE FROM repos WHERE id = 'r2'", [])
         .unwrap();
-    assert!(live(&conn, Utc::now()).unwrap().is_empty());
+    assert!(live(&conn, t0()).unwrap().is_empty());
 }
 
 #[test]
@@ -502,6 +502,6 @@ fn runs_left_out_assigns_outside_runs_and_unassigns_both() {
         ..request("review-pr", "check")
     };
     set(&conn, &queue);
-    let gone = unassign(&conn, &config(&[]), "review-pr", None, None, Utc::now()).unwrap();
+    let gone = unassign(&conn, &config(&[]), "review-pr", None, None, t0()).unwrap();
     assert_eq!(gone.removed.len(), 2);
 }

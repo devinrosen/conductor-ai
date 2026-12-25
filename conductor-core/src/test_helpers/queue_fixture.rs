@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use runkon_pool::{Holder, PoolKey, PoolStore as _};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -175,6 +175,8 @@ impl QueueFixture {
 
 struct Seeder<'a> {
     conn: &'a Connection,
+    /// The time the fixture is seeded at.
+    now: DateTime<Utc>,
     names: IdNames,
     rows: Vec<QueueItem>,
     items: BTreeMap<String, String>,
@@ -223,7 +225,8 @@ impl Seeder<'_> {
         let ticket = self.ticket(repo, "github", n);
         let label = format!("{}#{n}", repo.slug);
         let id = crate::new_id();
-        queue::insert_item_in_state(self.conn, &id, &repo.id, &ticket.id, base, change).unwrap();
+        queue::insert_item_in_state_at(self.conn, &id, &repo.id, &ticket.id, base, self.now, change)
+            .unwrap();
         self.rows.push(queue::get_item(self.conn, &id).unwrap());
         self.names.insert(id.clone(), format!("<item {label}>"));
         self.items.insert(label, id.clone());
@@ -237,13 +240,11 @@ impl Seeder<'_> {
         let error = (status == "failed").then_some("the run failed");
         insert_test_wf_run(self.conn, &id, workflow, status, error);
         if matches!(status, "running" | "waiting") {
+            let lease_until = self.now + chrono::Duration::hours(AHEAD_HOURS);
             self.conn
                 .execute(
-                    &format!(
-                        "UPDATE workflow_runs SET \
-                         lease_until = datetime('now', '+{AHEAD_HOURS} hours') WHERE id = ?1"
-                    ),
-                    [&id],
+                    "UPDATE workflow_runs SET lease_until = ?2 WHERE id = ?1",
+                    rusqlite::params![id, lease_until.format("%Y-%m-%d %H:%M:%S").to_string()],
                 )
                 .unwrap();
         }
@@ -306,29 +307,42 @@ impl Seeder<'_> {
     }
 }
 
-/// Fill the empty database `conn` with the fixture. Like [`insert_test_wf_run`], it leaves
-/// foreign keys off on `conn`.
+/// Fill the empty database `conn` with the fixture, seeded at [`t0`](super::t0). Like
+/// [`insert_test_wf_run`], it leaves foreign keys off on `conn`.
 pub fn seed(conn: &Connection) -> QueueFixture {
-    let fixture = seed_items(conn);
+    seed_at(conn, super::t0())
+}
+
+/// [`seed`] at `now`. A test whose code under test reads the real clock seeds at that clock: the
+/// fixture's leases, holds and marks end [`AHEAD_HOURS`] later, so a slow test or a clock set back
+/// by seconds doesn't change what it shows.
+pub fn seed_at(conn: &Connection, now: DateTime<Utc>) -> QueueFixture {
+    let fixture = seed_items_at(conn, now);
 
     let answered = queue::get_item(conn, fixture.item(ANSWERED)).unwrap();
     let run = answered.workflow_run_id.unwrap();
-    queue::suspend_for_place(conn, &run, &PoolKey::new(AGENT_POOL), "implement");
+    queue::suspend_for_place_at(conn, &run, &PoolKey::new(AGENT_POOL), "implement", now);
 
     // PID 1 is always alive, and the lease outlasts a slow test.
     let ahead = chrono::Duration::hours(AHEAD_HOURS);
-    queue::seed_runner(conn, 1, "test-build", ahead);
-    queue::seed_usage_hold(conn, Utc::now() + ahead, "the 5-hour window is at 93%");
+    queue::seed_runner_at(conn, 1, "test-build", ahead, now);
+    queue::seed_usage_hold(conn, now + ahead, "the 5-hour window is at 93%");
     queue::seed_runner_error(conn, "could not list merged PRs");
     let held = format!("{MERGING} is merging");
-    queue::seed_start_hold(conn, fixture.item(APPROVED), MERGE_PHASE, &held);
+    queue::seed_start_hold_at(conn, fixture.item(APPROVED), MERGE_PHASE, &held, now);
     fixture
 }
 
-/// The items of [`seed`]. No runner is live.
+/// The items of [`seed`], at [`t0`](super::t0). No runner is live.
 pub fn seed_items(conn: &Connection) -> QueueFixture {
+    seed_items_at(conn, super::t0())
+}
+
+/// [`seed_items`] at `now`.
+pub fn seed_items_at(conn: &Connection, now: DateTime<Utc>) -> QueueFixture {
     let mut s = Seeder {
         conn,
+        now,
         names: IdNames::new(),
         rows: Vec::new(),
         items: BTreeMap::new(),
@@ -346,7 +360,7 @@ pub fn seed_items(conn: &Connection) -> QueueFixture {
 /// `alpha`: one item in every state. Returns the ID of [`FAILED`].
 fn seed_alpha(s: &mut Seeder<'_>) -> String {
     let conn = s.conn;
-    let now = Utc::now();
+    let now = s.now;
     let now_text = now.to_rfc3339();
     let ahead = (now + chrono::Duration::hours(AHEAD_HOURS)).to_rfc3339();
     let alpha = s.repo("alpha");
@@ -728,7 +742,11 @@ fn already_fixed(run_id: &str) -> AlreadyFixed {
 /// Hold item `item_id` as the runner holds a ticket found ready but edited during its check
 /// (#4220): parked by its check, settling until `until` (RFC 3339).
 pub fn mark_settling(conn: &Connection, item_id: &str, until: &str) {
-    let now = Utc::now();
+    mark_settling_at(conn, item_id, until, super::t0());
+}
+
+/// [`mark_settling`], as the runner holds it at `now`.
+pub fn mark_settling_at(conn: &Connection, item_id: &str, until: &str, now: DateTime<Utc>) {
     queue::park_item(
         conn,
         item_id,
@@ -739,7 +757,7 @@ pub fn mark_settling(conn: &Connection, item_id: &str, until: &str) {
         None,
     )
     .unwrap();
-    queue::edit_item(conn, item_id, |item| {
+    queue::edit_item_at(conn, item_id, now, |item| {
         item.check = Some(check(CheckState::Held));
     })
     .unwrap();
@@ -828,7 +846,12 @@ pub fn assert_gates_can_be_answered(
 
 /// Leave the runner record as a runner that exited does: no process holds the claim.
 pub fn stop_runner(conn: &Connection) {
-    queue::stop_seeded_runner(conn);
+    stop_runner_at(conn, super::t0());
+}
+
+/// [`stop_runner`], with the runner exiting at `now`.
+pub fn stop_runner_at(conn: &Connection, now: DateTime<Utc>) {
+    queue::stop_seeded_runner_at(conn, now);
 }
 
 /// The merge lane [`MERGING`] holds.
@@ -836,9 +859,8 @@ const MERGE_LANE: &str = "merge:alpha/main";
 
 /// The sizes a runner with two agent slots records, and that of the agents set live to one for
 /// two hours.
-fn size_pools(conn: &Connection) {
+fn size_pools(conn: &Connection, now: DateTime<Utc>) {
     let sizes = [(AGENT_POOL, 2), ("check", 1), ("merge:*", 1)];
-    let now = Utc::now();
     let until = now + chrono::Duration::hours(2);
     queue::pool_store(conn, &sizes)
         .set_capacity(&PoolKey::new(AGENT_POOL), 1, Some(until), now)
@@ -848,9 +870,13 @@ fn size_pools(conn: &Connection) {
 /// The fixture's variant for `queue pool` (#4038): the agents' pool has a live size, a holder
 /// ([`RUNNING`]'s run) and a waiter ([`ANSWERED`]'s), and [`MERGING`] holds its merge lane.
 pub fn pools(conn: &Connection, fixture: &QueueFixture) {
-    size_pools(conn);
+    pools_at(conn, fixture, super::t0());
+}
+
+/// [`pools`] at `now`.
+pub fn pools_at(conn: &Connection, fixture: &QueueFixture, now: DateTime<Utc>) {
+    size_pools(conn, now);
     let store = queue::pool_store(conn, &[]);
-    let now = Utc::now();
     let lease = chrono::Duration::hours(AHEAD_HOURS);
     // A run names its ticket only when it is linked to one, as the queue's runs are.
     let run = |label: &str| {
@@ -875,6 +901,15 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
 /// [`APPROVED`] prepares its PR (#4217), and its `prepare-merge` run waits in the agents' line,
 /// as no golden shows (#4264). Returns the item's id and the run's.
 pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, String) {
+    prepare_waiter_at(conn, fixture, super::t0())
+}
+
+/// [`prepare_waiter`], joining the line at `now`.
+pub fn prepare_waiter_at(
+    conn: &Connection,
+    fixture: &QueueFixture,
+    now: DateTime<Utc>,
+) -> (String, String) {
     let item = fixture.item(APPROVED).to_string();
     let run = "01PREPAREWAITER".to_string();
     insert_test_wf_run(conn, &run, "prepare-merge", "waiting", None);
@@ -882,7 +917,7 @@ pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, Str
     queue::set_prepare_run(conn, &item, Some(&run)).unwrap();
     let agent = PoolKey::new(AGENT_POOL);
     let waiter = Holder::run(&run, "rebase");
-    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, None, Utc::now());
+    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, None, now);
     assert!(
         joined.unwrap(),
         "the prepare run didn't join the agents' line"
@@ -894,36 +929,52 @@ pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, Str
 /// a command with a pool place (`queue pool run`), a runner asked to stop, and a process that
 /// serves the runs started outside the queue.
 pub fn pause(conn: &Connection) {
+    pause_at(conn, super::t0());
+}
+
+/// [`pause`] at `now`.
+pub fn pause_at(conn: &Connection, now: DateTime<Utc>) {
     let request = queue::PauseRequest {
         reason: Some("cutting a release".into()),
         for_: Some("2h".into()),
         let_merges_finish: false,
         ..Default::default()
     };
-    queue::pause_queue(conn, &request, Utc::now()).unwrap();
-    size_pools(conn);
+    queue::pause_queue(conn, &request, now).unwrap();
+    size_pools(conn, now);
     let simulator = PoolKey::new("simulator");
     let process = Holder::process("01PROCESS", "ui-test.sh (pid 4242)");
-    queue::fill_pool(conn, &simulator, &process);
-    queue::runner::request_stop(conn).unwrap();
-    queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));
+    queue::fill_pool_at(conn, &simulator, &process, now);
+    queue::runner::request_stop_at(conn, now).unwrap();
+    let lease = chrono::Duration::hours(AHEAD_HOURS);
+    queue::seed_outside_server_at(conn, 1, "test-build", lease, now);
 }
 
 /// A pause with both of conductor's options (#3911): it leaves out a ticket and pauses the runs
 /// under way. It replaces the one of [`pause`].
 pub fn pause_except(conn: &Connection) {
+    pause_except_at(conn, super::t0());
+}
+
+/// [`pause_except`] at `now`.
+pub fn pause_except_at(conn: &Connection, now: DateTime<Utc>) {
     let request = queue::PauseRequest {
         reason: Some("one ticket first".into()),
         in_flight: true,
         except: vec![READY.into()],
         ..Default::default()
     };
-    queue::pause_queue(conn, &request, Utc::now()).unwrap();
+    queue::pause_queue(conn, &request, now).unwrap();
 }
 
 /// Assignments set live (#4086): `review-pr` runs started outside the queue use the agents' pool
 /// for two hours, and those in `alpha` none.
 pub fn assignments(conn: &Connection) {
+    assignments_at(conn, super::t0());
+}
+
+/// [`assignments`] at `now`.
+pub fn assignments_at(conn: &Connection, now: DateTime<Utc>) {
     use queue::assignments::{assign, AssignRequest, RunsChoice};
     for (pool, repo, for_) in [("agent", None, Some("2h")), ("none", Some("alpha"), None)] {
         let request = AssignRequest {
@@ -938,7 +989,7 @@ pub fn assignments(conn: &Connection) {
             conn,
             &crate::config::QueueConfig::default(),
             &request,
-            Utc::now(),
+            now,
         )
         .unwrap();
     }

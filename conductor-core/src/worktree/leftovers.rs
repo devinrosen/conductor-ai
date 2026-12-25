@@ -569,7 +569,7 @@ mod tests {
         }
 
         fn list(&self) -> Vec<Leftover> {
-            self.at(Utc::now())
+            self.at(days(0))
         }
 
         /// The only leftover.
@@ -590,6 +590,10 @@ mod tests {
         }
     }
 
+    /// `n` days from the real clock. The one clock read of these tests (#4448): git stamps the
+    /// fixture's commits and the file system its files at the real time, and the code under test
+    /// reads those, so `now` has to be the real time too. Every comparison has a margin of a day
+    /// or more, so a clock set back by seconds or minutes can't change a result.
     fn days(n: i64) -> DateTime<Utc> {
         Utc::now() + Duration::days(n)
     }
@@ -803,7 +807,7 @@ mod tests {
                     }
                     Ok(HashMap::new())
                 },
-                Utc::now(),
+                days(0),
             )
             .unwrap();
 

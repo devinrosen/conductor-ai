@@ -4,14 +4,15 @@
 use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use runkon_pool::{Holder, Place, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
 
 use super::pending_runs::{
-    conn, env, params, resume_params, verifies_started, verify_in_a_pool, write, Env, VERIFY_STEP,
+    conn, env, held_long, params, resume_params, verifies_started, verify_in_a_pool, write, Env,
+    VERIFY_STEP,
 };
 use super::*;
 use crate::queue::assignments::{assign, AssignRequest, Runs, RunsChoice};
+use crate::test_helpers::{at, t0};
 use crate::workflow::types::WorkflowExecStandalone;
 use crate::workflow::{
     create_pending_run, execute_workflow_standalone, get_run_place, resume_workflow_standalone,
@@ -33,7 +34,7 @@ fn assign_reviews(e: &Env, repo: Option<&str>) {
         capacity: Some(1),
         for_: None,
     };
-    assign(&conn(e), &Config::default().queue, &request, Utc::now()).unwrap();
+    assign(&conn(e), &Config::default().queue, &request, t0()).unwrap();
 }
 
 fn store(e: &Env) -> SqlitePoolStore {
@@ -42,9 +43,8 @@ fn store(e: &Env) -> SqlitePoolStore {
 
 fn take_the_place(e: &Env) -> Place {
     let holder = Holder::run("other", "review");
-    let day = chrono::Duration::days(1);
     store(e)
-        .acquire(&PoolKey::new(POOL), &holder, 0, day, Utc::now())
+        .acquire(&PoolKey::new(POOL), &holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place")
 }
@@ -87,7 +87,7 @@ fn last_run(e: &Env) -> Option<String> {
 }
 
 fn waiters(e: &Env) -> usize {
-    let status = store(e).status(Utc::now()).unwrap();
+    let status = store(e).status(t0()).unwrap();
     status.iter().map(|pool| pool.waiters.len()).sum()
 }
 
@@ -178,7 +178,7 @@ fn a_run_suspends_while_its_pool_is_full() {
         run_status_of(&conn(&e), &run_id).as_deref(),
         Some("waiting")
     );
-    let status = store(&e).status(Utc::now()).unwrap();
+    let status = store(&e).status(t0()).unwrap();
     let line = status.iter().flat_map(|pool| &pool.waiters);
     let line: Vec<_> = line.map(|w| (w.holder.id(), w.priority)).collect();
     let expected = [(run_id.as_str(), crate::queue::outside::OUTSIDE_PRIORITY)];
@@ -206,9 +206,8 @@ fn fill(e: &Env, pool: &str) -> Place {
     let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new(pool, 1)]).unwrap();
     store.migrate().unwrap();
     let holder = Holder::run("other", "verify");
-    let day = chrono::Duration::days(1);
     store
-        .acquire(&PoolKey::new(pool), &holder, 0, day, Utc::now())
+        .acquire(&PoolKey::new(pool), &holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place")
 }
@@ -219,7 +218,7 @@ fn release(e: &Env, place: &Place) {
 
 /// The run's pool wait: the pool, and who waits in line for it with which priority.
 fn line_of(e: &Env) -> Vec<(String, String, i64)> {
-    let status = store(e).status(Utc::now()).unwrap();
+    let status = store(e).status(t0()).unwrap();
     let waiters = status.iter().flat_map(|pool| {
         let key = pool.pool.as_str().to_string();
         pool.waiters
@@ -311,7 +310,7 @@ fn the_base_compute_defaults_count_for_an_outside_run() {
 fn listed_holders(e: &Env, pool: &str) -> Vec<Holder> {
     let c = conn(e);
     let overview =
-        crate::queue::pools::pool_overview(&c, &Config::default().queue, Utc::now()).unwrap();
+        crate::queue::pools::pool_overview(&c, &Config::default().queue, t0()).unwrap();
     let json = serde_json::to_value(&overview).unwrap();
     let pools = json["pools"].as_array().expect("a list of pools").iter();
     let view = pools.into_iter().find(|view| view["key"] == pool);
@@ -391,7 +390,7 @@ fn a_pool_run_inside_an_outside_runs_step_runs_under_its_place() {
         let turn = |caller: &Caller| {
             let pool = PoolKey::new(compute);
             let mut line = PoolLine::new(&c, &config, pool, caller, &command).unwrap();
-            let turn = line.try_start(Utc::now()).unwrap();
+            let turn = line.try_start(t0()).unwrap();
             line.leave().unwrap();
             turn
         };
@@ -420,7 +419,7 @@ fn a_workflow_assigned_to_none_takes_no_place_for_its_script_steps() {
         capacity: None,
         for_: None,
     };
-    assign(&conn(&e), &Config::default().queue, &request, Utc::now()).unwrap();
+    assign(&conn(&e), &Config::default().queue, &request, t0()).unwrap();
     fill(&e, "simulator");
     fill(&e, crate::queue::runkon::item::COMPUTE_POOL);
 
@@ -488,8 +487,9 @@ fn an_outside_run_from_before_the_upgrade_takes_no_place_for_its_script_steps() 
     verify_in_a_pool(&e, e.ws.path());
     std::fs::write(e.ws.path().join("go"), "").unwrap();
     fill(&e, "simulator");
-    // The first run of the new build comes after this one.
-    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    // The first run of the new build comes after this one. The run's id comes from the real
+    // clock, so the mark is a fixed time long after it.
+    let later = std::time::SystemTime::from(at("2100-01-01T00:00:00Z"));
     conn(&e)
         .execute(
             "INSERT INTO _conductor_meta (key, value) VALUES (?1, ?2)",

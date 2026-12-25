@@ -1862,6 +1862,8 @@ workflow agentic {
                     None,
                 )
                 .expect("register repo");
+            // The real clock, read once (#4448): `tool_run_workflow` reads it to decide whether
+            // the reading is fresh. Its windows reset hours past it, so seconds don't matter.
             let now = chrono::Utc::now();
             let reading = conductor_core::usage::parse_rate_limit_event(&serde_json::json!({
                 "type": "rate_limit_event",

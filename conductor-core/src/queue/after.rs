@@ -167,12 +167,13 @@ pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusA
 
 /// The queue item `spec` names, which a retry of the failed `item` with `action` may wait for.
 /// Refused when that item isn't queued ([`check_target`]), and for an `action` that can't wait
-/// ([`check_action`]).
+/// ([`check_action`]). Whether a being-fixed mark counts is read at `now`.
 pub(super) fn wait_target(
     conn: &Connection,
     item: &QueueItem,
     action: RetryAction,
     spec: &str,
+    now: DateTime<Utc>,
 ) -> Result<QueueItem> {
     check_action(item, action)?;
     let target = resolve_item(conn, spec).map_err(|e| match e {
@@ -182,7 +183,7 @@ pub(super) fn wait_target(
         )),
         e => e,
     })?;
-    check_target(conn, item, &target)?;
+    check_target(conn, item, &target, now)?;
     Ok(target)
 }
 
@@ -211,8 +212,14 @@ pub(super) fn check_action(item: &QueueItem, action: RetryAction) -> Result<()> 
 /// Refuse to let a retry of `item` wait for `target`: when that is `item` itself or cancelled,
 /// can't merge before it (a cycle through other waits or `blocks` edges), or needs a person now.
 /// An item that is being fixed is accepted, and so is one that is done: the retry is then made at
-/// the runner's next poll, after it merged the new base into the item's worktree.
-pub(super) fn check_target(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
+/// the runner's next poll, after it merged the new base into the item's worktree. A being-fixed
+/// mark counts at `now`.
+pub(super) fn check_target(
+    conn: &Connection,
+    item: &QueueItem,
+    target: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let (label, target_label) = (item.label(), target.label());
     if target.state == QueueState::Cancelled {
         return Err(unavailable(format!(
@@ -230,7 +237,7 @@ pub(super) fn check_target(conn: &Connection, item: &QueueItem, target: &QueueIt
             path.join(" -> ")
         )));
     }
-    let needs = match park_kind(target) {
+    let needs = match park_kind_at(target, now) {
         Some(ParkKind::Failed) => format!(
             "{target_label} failed; retry it, or mark it with `conductor queue fixing \
              {target_label} --note <text>`, first"

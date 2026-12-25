@@ -44,10 +44,15 @@ fn unset_in_wait() -> Vec<&'static str> {
 }
 
 /// A conductor home with the seeded fixture, and a `gh` that knows no merged PR.
+///
+/// The `conductor` it runs reads the real clock, so the fixture is seeded at that clock, read
+/// once (`now`): its leases, holds and marks end hours later, so neither a slow test nor a clock
+/// set back by seconds changes what the binary shows (#4448).
 struct Home {
     dir: tempfile::TempDir,
     conn: Connection,
     fixture: QueueFixture,
+    now: chrono::DateTime<chrono::Utc>,
 }
 
 impl Home {
@@ -63,8 +68,14 @@ impl Home {
         .unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let conn = open_test_db_file(&dir.path().join("conductor.db"));
-        let fixture = fx::seed(&conn);
-        Home { dir, conn, fixture }
+        let now = chrono::Utc::now();
+        let fixture = fx::seed_at(&conn, now);
+        Home {
+            dir,
+            conn,
+            fixture,
+            now,
+        }
     }
 
     fn command(&self) -> Command {
@@ -100,7 +111,7 @@ fn queue_status_json() {
     let status = home.queue_json(&["status", "--json"], 0);
     goldens.check("status", "conductor queue status --json", &status);
 
-    fx::pause(&home.conn);
+    fx::pause_at(&home.conn, home.now);
     let paused = home.queue_json(&["status", "--json"], 0);
     goldens.check(
         "status-paused",
@@ -108,7 +119,7 @@ fn queue_status_json() {
         &paused,
     );
 
-    fx::pause_except(&home.conn);
+    fx::pause_except_at(&home.conn, home.now);
     let except = home.queue_json(&["status", "--json"], 0);
     goldens.check(
         "pause-except",
@@ -187,7 +198,7 @@ fn queue_wait_json() {
     let mut seen = vec![ignored];
     for (name, repo, code) in WAITS {
         if name == "runner-gone" {
-            fx::stop_runner(&home.conn);
+            fx::stop_runner_at(&home.conn, home.now);
         }
         let args = ["wait", "--json", "--repo", repo, "--timeout", "0"];
         let json = home.queue_json(&args, code);
@@ -229,7 +240,7 @@ fn mcp_queue_status_and_wait() {
     let mut waits = vec![ignored["content"][0].clone()];
     for (name, repo, _) in WAITS {
         if name == "runner-gone" {
-            fx::stop_runner(&home.conn);
+            fx::stop_runner_at(&home.conn, home.now);
         }
         let reply = mcp.call(WAIT, json!({"repo": repo, "timeout_secs": 0}));
         goldens.check(&format!("mcp-wait-{name}"), &surface(WAIT, name), &reply);
@@ -460,8 +471,8 @@ fn queue_pools() {
     const ASSIGN: &str = "conductor_queue_pool_assign";
     const UNASSIGN: &str = "conductor_queue_pool_unassign";
     let home = Home::new();
-    fx::pools(&home.conn, &home.fixture);
-    fx::assignments(&home.conn);
+    fx::pools_at(&home.conn, &home.fixture, home.now);
+    fx::assignments_at(&home.conn, home.now);
     let mut goldens = goldens();
     let mut core = core_goldens();
     goldens.know(&home.fixture.names);

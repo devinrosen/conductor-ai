@@ -271,20 +271,28 @@ pub async fn get_agent_run_timeline(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
 ) -> Result<Json<AgentRunTimeline>, ApiError> {
-    // Its own connection, opened on the blocking thread: it never waits for the shared one.
-    let db_path = state.db_path.clone();
-    let timelines = state.timelines.clone();
-    let timeline = tokio::task::spawn_blocking(move || -> CoreResult<AgentRunTimeline> {
-        let run = {
-            let conn = conductor_core::db::open_database(&db_path)?;
-            AgentManager::new(&conn).get_run(&run_id)?
-        }
-        .ok_or(ConductorError::AgentRunNotFound { id: run_id })?;
-        let now = Utc::now();
-        Ok(run_timeline(&run, timelines.load(&run, now)?, now))
-    })
-    .await??;
+    let timeline =
+        tokio::task::spawn_blocking(move || agent_run_timeline_at(&state, &run_id, Utc::now()))
+            .await??;
     Ok(Json(timeline))
+}
+
+/// The timeline of agent run `run_id` at `now`, as [`get_agent_run_timeline`] sends it. Blocks:
+/// it reads the database and the log.
+fn agent_run_timeline_at(
+    state: &AppState,
+    run_id: &str,
+    now: DateTime<Utc>,
+) -> CoreResult<AgentRunTimeline> {
+    // Its own connection, opened on the blocking thread: it never waits for the shared one.
+    let run = {
+        let conn = conductor_core::db::open_database(&state.db_path)?;
+        AgentManager::new(&conn).get_run(run_id)?
+    }
+    .ok_or_else(|| ConductorError::AgentRunNotFound {
+        id: run_id.to_string(),
+    })?;
+    Ok(run_timeline(&run, state.timelines.load(&run, now)?, now))
 }
 
 // ── Feedback (human-in-the-loop) ──────────────────────────────────────
@@ -486,11 +494,18 @@ mod tests {
         get_json(&format!("/api/agent/runs/{id}/timeline"), state.clone()).await
     }
 
+    /// The timeline of run `id` at `now`, as the route sends it: the route reads the real clock.
+    fn timeline_at(id: &str, state: &AppState, now: DateTime<Utc>) -> Value {
+        let timeline = super::agent_run_timeline_at(state, id, now).unwrap();
+        serde_json::to_value(timeline).unwrap()
+    }
+
     #[tokio::test]
     async fn timeline_of_a_running_run_counts_overlapping_calls_once() {
         let id = "01K0000000000000000000TMA1";
         let (_tmp, state) = state_with_run(id).await;
-        let start = Utc::now() - Duration::seconds(100);
+        let now = conductor_core::test_helpers::t0();
+        let start = now - Duration::seconds(100);
         let at = |secs| start + Duration::seconds(secs);
         write_log(
             id,
@@ -505,13 +520,16 @@ mod tests {
             .concat(),
         );
 
-        let body = get_timeline(id, &state).await;
+        // The route answers for this run; its numbers are checked at a fixed time.
+        let routed = get_timeline(id, &state).await;
+        assert_eq!((&routed["run_id"], &routed["log"]), (&json!(id), &json!("found")));
+        let body = timeline_at(id, &state, now);
         assert_eq!(body["run_id"], id);
         assert_eq!(body["status"], "running");
         assert_eq!(body["log"], "found");
         assert_eq!(body["started_at"], stamp(at(0)));
         let ms = |key: &str| body[key].as_i64().unwrap();
-        assert!(ms("total_ms") >= 100_000, "{body}");
+        assert_eq!(ms("total_ms"), 100_000, "{body}");
         // From the first call until now. The calls add up to 30 + 48 + 89 s or more.
         assert_eq!(ms("commands_ms"), ms("total_ms") - 10_000, "{body}");
         assert_eq!((ms("model_ms"), ms("idle_ms")), (10_000, 0));
@@ -528,7 +546,8 @@ mod tests {
     async fn timeline_of_a_finished_run_has_the_numbers_of_the_core_timeline() {
         let id = "01K0000000000000000000TMA2";
         let (_tmp, state) = state_with_run(id).await;
-        let start = Utc::now() - Duration::seconds(1000);
+        let now = conductor_core::test_helpers::t0();
+        let start = now - Duration::seconds(1000);
         let at = |secs| start + Duration::seconds(secs);
         write_log(
             id,
@@ -544,11 +563,13 @@ mod tests {
         );
         set_run(&state, id, "completed", &stamp(at(0)), Some(&stamp(at(31)))).await;
 
-        let body = get_timeline(id, &state).await;
+        let routed = get_timeline(id, &state).await;
+        assert_eq!(routed["status"], "completed", "{routed}");
+        let body = timeline_at(id, &state, now);
         let core = {
             let db = state.db.lock().await;
             let run = AgentManager::new(&db).get_run(id).unwrap().unwrap();
-            serde_json::to_value(load_timeline(&run, Utc::now()).unwrap()).unwrap()
+            serde_json::to_value(load_timeline(&run, now).unwrap()).unwrap()
         };
         assert_eq!(body["status"], "completed");
         assert_eq!(body["commands_ms"], 20_000);
@@ -582,7 +603,8 @@ mod tests {
     async fn timeline_tells_a_missing_log_from_a_run_that_just_started() {
         let id = "01K0000000000000000000TMA3";
         let (_tmp, state) = state_with_run(id).await;
-        let now = stamp(Utc::now());
+        let at = conductor_core::test_helpers::t0();
+        let now = stamp(at);
         let long_ago = "2024-01-01T00:00:00Z";
         for (status, started, ended, log) in [
             ("running", now.as_str(), None, "starting"),
@@ -591,14 +613,14 @@ mod tests {
             ("failed", now.as_str(), Some(now.as_str()), "missing"),
         ] {
             set_run(&state, id, status, started, ended).await;
-            let body = get_timeline(id, &state).await;
+            let body = timeline_at(id, &state, at);
             assert_eq!(body["log"], log, "{status} since {started}");
             assert_eq!(body["total_ms"], 0);
         }
 
         write_log(id, "");
         set_run(&state, id, "running", long_ago, None).await;
-        let body = get_timeline(id, &state).await;
+        let body = timeline_at(id, &state, at);
         assert_eq!(body["log"], "found");
         assert!(body["started_at"].is_null());
         assert_eq!(body["sections"], json!([]));
@@ -608,18 +630,19 @@ mod tests {
     async fn repeated_timeline_request_does_not_read_the_start_of_the_log() {
         let id = "01K0000000000000000000TMA4";
         let (_tmp, state) = state_with_run(id).await;
-        let start = Utc::now() - Duration::seconds(100);
+        let now = conductor_core::test_helpers::t0();
+        let start = now - Duration::seconds(100);
         let old = text(start, "Old");
         let middle = text(start + Duration::seconds(1), "Middle");
         write_log(id, &format!("{old}{middle}"));
-        get_timeline(id, &state).await;
+        timeline_at(id, &state, now);
 
         // Whoever reads the first line again no longer finds its section.
         let junk = "x".repeat(old.len() - 1);
         let new = text(start + Duration::seconds(2), "New");
         write_log(id, &format!("{junk}\n{middle}{new}"));
 
-        let body = get_timeline(id, &state).await;
+        let body = timeline_at(id, &state, now);
         let headings: Vec<&str> = body["sections"]
             .as_array()
             .unwrap()

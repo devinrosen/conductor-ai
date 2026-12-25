@@ -113,7 +113,7 @@ macro_rules! changes_hooks {
         }
 
         fn may_change_queue(&$host, action: &QueueAction) -> std::result::Result<(), Refusal> {
-            may_change_queue(action)
+            may_change_queue(action, $host.change_time())
         }
 
         fn queue_changed(&$host, action: &QueueAction) {
@@ -337,11 +337,17 @@ impl Changes {
     }
 }
 
-/// [`OpsHost::may_change_queue`]: a pause has conductor's limits.
-fn may_change_queue(action: &QueueAction) -> std::result::Result<(), Refusal> {
+/// [`OpsHost::may_change_queue`]: a pause has conductor's limits, checked at `now`, the time of
+/// the change. runkon doesn't pass that time to the hook, so the host carries it: a pause of
+/// exactly 30 days, whose `until` was computed from that `now`, isn't refused when the clock went
+/// back since (#4448).
+fn may_change_queue(
+    action: &QueueAction,
+    now: DateTime<Utc>,
+) -> std::result::Result<(), Refusal> {
     match action {
         QueueAction::Pause { request } => {
-            match pause::over_limit(&request.reason, request.until, Utc::now()) {
+            match pause::over_limit(&request.reason, request.until, now) {
                 Some(why) => Err(Refusal::new(RefusalCode::InvalidPause, why)),
                 None => Ok(()),
             }
@@ -765,7 +771,18 @@ pub fn read_queue(
     filter: ItemFilter,
     limits: &mut StepLimits,
 ) -> Result<QueueRead> {
-    read_with(conn, config, filter, limits, None)
+    read_queue_at(conn, config, filter, limits, Utc::now())
+}
+
+/// [`read_queue`] at `now`.
+pub fn read_queue_at(
+    conn: &Connection,
+    config: &Config,
+    filter: ItemFilter,
+    limits: &mut StepLimits,
+    now: DateTime<Utc>,
+) -> Result<QueueRead> {
+    read_with(conn, config, filter, limits, None, now)
 }
 
 /// Every item, given as `evaluated` already.
@@ -775,7 +792,7 @@ pub(super) fn read_evaluated(
     evaluated: Evaluated,
 ) -> Result<QueueRead> {
     let limits = &mut StepLimits::default();
-    read_with(conn, config, ItemFilter::All, limits, Some(evaluated))
+    read_with(conn, config, ItemFilter::All, limits, Some(evaluated), Utc::now())
 }
 
 fn read_with(
@@ -784,8 +801,8 @@ fn read_with(
     filter: ItemFilter,
     limits: &mut StepLimits,
     evaluated: Option<Evaluated>,
+    now: DateTime<Utc>,
 ) -> Result<QueueRead> {
-    let now = Utc::now();
     // Declared before what is made on its connection, so dropped after it.
     let stores = Stores::on(conn)?;
     let shared_conn = stores.shared();
@@ -887,6 +904,9 @@ pub struct SettledQueue {
     changes: Changes,
     /// Set once that retry is finished ([`SettledQueue::finish_retry`]).
     finished: Arc<OnceLock<()>>,
+    /// The time the host reads the queue and checks changes at. `None` reads the clock; only a
+    /// test sets it.
+    now: Option<DateTime<Utc>>,
 }
 
 impl SettledQueue {
@@ -904,7 +924,22 @@ impl SettledQueue {
             filter,
             read: Arc::default(),
             finished: Arc::default(),
+            now: None,
         }
+    }
+
+    /// This queue with the host reading it and checking changes at `now`, for a test.
+    #[cfg(test)]
+    fn at(self, now: DateTime<Utc>) -> Self {
+        SettledQueue {
+            now: Some(now),
+            ..self
+        }
+    }
+
+    /// The time the host reads the queue and checks changes at.
+    fn clock(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
     }
 
     /// runkon's operations on the queue.
@@ -969,7 +1004,7 @@ impl SettledQueue {
         self.read.get_or_init(|| {
             self.finish_retry();
             let conn = lock(&self.conn);
-            settle(&conn, &self.config, self.filter).map_err(|e| e.to_string())
+            settle(&conn, &self.config, self.filter, self.clock()).map_err(|e| e.to_string())
         })
     }
 
@@ -977,11 +1012,23 @@ impl SettledQueue {
         let read = self.settled().as_ref().ok()?;
         read.entries.get(&item.id.to_string())
     }
+
+    /// The time the queue's checks of this request's change use. runkon-http reads its own clock
+    /// for the change and doesn't pass it on, and an API client sends a pause's `until` from its
+    /// own clock, so this reads the clock (unless a test set the time).
+    fn change_time(&self) -> DateTime<Utc> {
+        self.clock()
+    }
 }
 
-fn settle(conn: &Connection, config: &Config, filter: ItemFilter) -> Result<SettledRead> {
+fn settle(
+    conn: &Connection,
+    config: &Config,
+    filter: ItemFilter,
+    now: DateTime<Utc>,
+) -> Result<SettledRead> {
     let QueueRead { entries, runner } =
-        read_queue(conn, config, filter, &mut StepLimits::default())?;
+        read_queue_at(conn, config, filter, &mut StepLimits::default(), now)?;
     let QueueStatus {
         runner: runner_status,
         items: _,
@@ -1014,7 +1061,7 @@ impl OpsHost<StoredPayload> for SettledQueue {
 
     fn pool(&self, item: &OpsItem, phase: &PhaseDef) -> PoolKey {
         let conn = lock(&self.conn);
-        shown_pool(&conn, &self.config, item, phase, Utc::now())
+        shown_pool(&conn, &self.config, item, phase, self.clock())
     }
 
     fn new_item(
@@ -1031,7 +1078,7 @@ impl OpsHost<StoredPayload> for SettledQueue {
             // Read now: the answer shows the item as it was, and it is gone by then.
             let _ = self.settled();
         }
-        may_change(&lock(&self.conn), item, action, &Caller::Unchecked)
+        may_change(&lock(&self.conn), item, action, &Caller::Unchecked, self.clock())
     }
 
     changes_hooks!(self);
@@ -1066,6 +1113,7 @@ fn may_change(
     item: &OpsItem,
     action: &ItemAction,
     caller: &Caller,
+    now: DateTime<Utc>,
 ) -> std::result::Result<(), Refusal> {
     let refused =
         |code, why: String| Refusal::new(code, why).about(IdKind::Item, item.id.to_string());
@@ -1075,7 +1123,7 @@ fn may_change(
             return Err(refused(RefusalCode::ChangedMeanwhile, why));
         }
     }
-    check_change(conn, item, action, caller)
+    check_change(conn, item, action, caller, now)
         .map_err(|e| refused(RefusalCode::NotAllowed, in_words(e)))
 }
 
@@ -1084,6 +1132,7 @@ fn check_change(
     item: &OpsItem,
     action: &ItemAction,
     caller: &Caller,
+    now: DateTime<Utc>,
 ) -> Result<()> {
     let removes = matches!(action, ItemAction::Remove);
     // Order is no matter of the item's own.
@@ -1110,7 +1159,7 @@ fn check_change(
         return refuse("the item's stored data can't be read, so it can only be moved or removed");
     };
     match action {
-        ItemAction::Remove => check_removal(conn, &view),
+        ItemAction::Remove => check_removal(conn, &view, now),
         ItemAction::Retry { option } => {
             let (action, step) = retry_action(option, &item.phase);
             check_retry(conn, &view, action, step.as_deref())
@@ -1137,7 +1186,7 @@ fn check_change(
             let (action, step) = retry_action(option, &item.phase);
             check_action(&view, action)?;
             check_retry(conn, &view, action, step.as_deref())?;
-            check_target(conn, &view, &get_item(conn, &other.to_string())?)
+            check_target(conn, &view, &get_item(conn, &other.to_string())?, now)
         }
         ItemAction::SetAfter { then: None, .. } => refuse(
             "only a retry of a failed item can wait for another item; hold an item's merge with \
@@ -1150,7 +1199,7 @@ fn check_change(
              with `conductor queue retry`",
         ),
         ItemAction::MarkBeingFixed { note, until, .. } => {
-            check_mark(conn, &view, note, *until, Utc::now())
+            check_mark(conn, &view, note, *until, now)
         }
         ItemAction::ClearBeingFixed => Ok(()),
         _ => refuse("conductor doesn't know this change"),
@@ -1311,6 +1360,9 @@ pub(super) struct CommandHost {
     conn: Arc<Mutex<Connection>>,
     caller: Caller,
     changes: Changes,
+    /// The time of the change this host was made for, which its checks use. `None` reads the
+    /// clock when a check asks.
+    now: Option<DateTime<Utc>>,
 }
 
 impl CommandHost {
@@ -1321,7 +1373,13 @@ impl CommandHost {
             conn,
             caller: Caller::Unchecked,
             changes,
+            now: None,
         }
+    }
+
+    /// The time the queue's checks of this change use.
+    fn change_time(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
     }
 }
 
@@ -1339,7 +1397,7 @@ impl OpsHost<StoredPayload> for CommandHost {
     }
 
     fn may(&self, item: &OpsItem, action: &ItemAction) -> std::result::Result<(), Refusal> {
-        may_change(&lock(&self.conn), item, action, &self.caller)
+        may_change(&lock(&self.conn), item, action, &self.caller, self.change_time())
     }
 
     changes_hooks!(self);
@@ -1375,6 +1433,26 @@ pub(super) fn command<'c>(
     seen: Option<&QueueItem>,
     retry: Option<RetryAction>,
 ) -> Result<CommandOps<'c>> {
+    command_with(conn, seen, retry, None)
+}
+
+/// [`command`] for a change made at `now`: the host's checks of it (a pause's limit) use that
+/// time, not a second reading of the clock (#4448).
+pub(super) fn command_at<'c>(
+    conn: &'c Connection,
+    seen: Option<&QueueItem>,
+    retry: Option<RetryAction>,
+    now: DateTime<Utc>,
+) -> Result<CommandOps<'c>> {
+    command_with(conn, seen, retry, Some(now))
+}
+
+fn command_with<'c>(
+    conn: &'c Connection,
+    seen: Option<&QueueItem>,
+    retry: Option<RetryAction>,
+    now: Option<DateTime<Utc>>,
+) -> Result<CommandOps<'c>> {
     let stores = Stores::on(conn)?;
     let shared = stores.shared();
     let changes = Changes::new(Arc::clone(&shared), retry == Some(RetryAction::FixFromNote));
@@ -1384,6 +1462,7 @@ pub(super) fn command<'c>(
             seen: seen.map(|item| item.updated_at.clone()),
         },
         changes: changes.clone(),
+        now,
     };
     Ok(CommandOps {
         ops: QueueOps::new(runner_stores(&shared)?, phases(), host),
@@ -1409,10 +1488,10 @@ mod tests {
     use super::*;
     use crate::queue::runkon::item::MERGE_PHASE;
     use crate::queue::test_setters::{edit_item, insert_item, park_item, seed_runner, set_state};
-    use crate::queue::{snapshot, AlreadyFixed, ItemHold, ParkedFrom, SignOff};
+    use crate::queue::{snapshot_at, AlreadyFixed, ItemHold, ParkedFrom, SignOff};
     use crate::repo::Repo;
     use crate::test_helpers::queue_fixture::check;
-    use crate::test_helpers::{create_test_conn, insert_blocks_edge};
+    use crate::test_helpers::{create_test_conn, insert_blocks_edge, t0};
 
     /// Items 1 and 2 of the repo `r1`, 2 blocked by 1, and a runner that is this process.
     fn blocked_queue() -> (Connection, String, String) {
@@ -1428,7 +1507,7 @@ mod tests {
 
     fn read(conn: &Connection, filter: ItemFilter) -> Result<QueueRead> {
         let limits = &mut StepLimits::default();
-        read_queue(conn, &Config::default(), filter, limits)
+        read_queue_at(conn, &Config::default(), filter, limits, t0())
     }
 
     fn ids(read: &QueueRead) -> Vec<&str> {
@@ -1445,7 +1524,7 @@ mod tests {
         })
         .unwrap();
 
-        let entries = snapshot(&conn, &Config::default()).unwrap();
+        let entries = snapshot_at(&conn, &Config::default(), t0()).unwrap();
         let blockers: Vec<&str> = entries[1]
             .waiting_on
             .iter()
@@ -1454,8 +1533,8 @@ mod tests {
         assert_eq!(blockers, ["1"]);
 
         let label = entries[0].item.label();
-        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open);
-        let view = queue.ops().unwrap().get(&second, Utc::now()).unwrap();
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
+        let view = queue.ops().unwrap().get(&second, t0()).unwrap();
         match view.wait {
             Some(RunkonWait::Blocker { blockers }) => assert_eq!(blockers[0].label, label),
             other => panic!("waits for {other:?}"),
@@ -1488,11 +1567,11 @@ mod tests {
             [second.as_str()]
         );
 
-        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open);
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
         let list = queue
             .ops()
             .unwrap()
-            .list(ItemFilter::Open, Utc::now())
+            .list(ItemFilter::Open, t0())
             .unwrap();
         let shown: Vec<(String, bool)> = list
             .items
@@ -1512,9 +1591,9 @@ mod tests {
         conn.execute_batch("ALTER TABLE ticket_dependencies RENAME TO gone")
             .unwrap();
         assert!(read(&conn, ItemFilter::Open).is_err());
-        assert!(snapshot(&conn, &Config::default()).is_err());
+        assert!(snapshot_at(&conn, &Config::default(), t0()).is_err());
 
-        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open);
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
         assert!(queue.summary().is_err());
     }
 
@@ -1522,18 +1601,18 @@ mod tests {
     #[test]
     fn a_settled_item_has_the_entry_of_the_read() {
         let (conn, ..) = blocked_queue();
-        let entries = snapshot(&conn, &Config::default()).unwrap();
+        let entries = snapshot_at(&conn, &Config::default(), t0()).unwrap();
         let expected: Vec<Value> = entries
             .iter()
             .map(|entry| serde_json::to_value(QueueStatusItem::from(entry)).unwrap())
             .collect();
         assert!(expected.iter().all(|item| !item["wait"].is_null()));
 
-        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open);
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
         let list = queue
             .ops()
             .unwrap()
-            .list(ItemFilter::Open, Utc::now())
+            .list(ItemFilter::Open, t0())
             .unwrap();
         let shown: Vec<Value> = list
             .items
@@ -1549,7 +1628,7 @@ mod tests {
 
     /// The queue's operations as the API server has them, on `conn`.
     fn served(conn: Connection) -> (SettledQueue, QueueOps<StoredPayload, SettledQueue>) {
-        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::All);
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::All).at(t0());
         let ops = queue.ops().unwrap();
         (queue, ops)
     }
@@ -1573,7 +1652,7 @@ mod tests {
 
     #[test]
     fn only_a_retry_that_was_made_has_a_message() {
-        let now = Utc::now();
+        let now = t0();
         let conn = create_test_conn();
         let failed = insert_item(&conn, "r1", "1");
         fail(&conn, &failed, None);
@@ -1602,14 +1681,14 @@ mod tests {
         fail(&conn, &failed, None);
         let other = insert_item(&conn, "r1", "2");
         let (queue, ops) = served(conn);
-        ops.set_after(&failed, &SetAfter::on(&other), Utc::now())
+        ops.set_after(&failed, &SetAfter::on(&other), t0())
             .unwrap();
         assert_eq!(queue.retry_message(true), None);
     }
 
     #[test]
     fn a_removal_is_refused_while_the_merge_may_start_or_a_resume_is_due() {
-        let now = Utc::now();
+        let now = t0();
         let conn = create_test_conn();
         let id = insert_item(&conn, "r1", "1");
         set_state(&conn, &id, QueueState::Approved, None).unwrap();
@@ -1648,7 +1727,7 @@ mod tests {
 
     #[test]
     fn the_web_marks_and_holds_with_conductors_limits() {
-        let now = Utc::now();
+        let now = t0();
         let (conn, first, second) = blocked_queue();
         let third = insert_item(&conn, "r1", "3");
         fail(&conn, &first, None);
@@ -1701,7 +1780,7 @@ mod tests {
 
     #[test]
     fn a_retry_that_waits_keeps_the_rules_of_the_command() {
-        let now = Utc::now();
+        let now = t0();
         let (conn, first, second) = blocked_queue();
         let third = insert_item(&conn, "r1", "3");
         let done = insert_item(&conn, "r1", "4");
@@ -1748,7 +1827,7 @@ mod tests {
 
     #[test]
     fn a_retry_waits_for_an_item_and_remembers_its_ticket() {
-        let now = Utc::now();
+        let now = t0();
         let (conn, first, _) = blocked_queue();
         let other = insert_item(&conn, "r1", "3");
         fail(&conn, &first, None);
@@ -1763,7 +1842,7 @@ mod tests {
 
     #[test]
     fn a_resume_needs_a_step_of_the_run_and_a_close_has_its_own_route() {
-        let now = Utc::now();
+        let now = t0();
         let conn = create_test_conn();
         let id = insert_item(&conn, "r1", "1");
         let found = AlreadyFixed {
@@ -1813,7 +1892,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_item_can_only_be_moved_and_removed() {
-        let now = Utc::now();
+        let now = t0();
         let (conn, first, _) = blocked_queue();
         fail(&conn, &first, None);
         conn.execute(

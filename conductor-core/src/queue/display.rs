@@ -4,10 +4,11 @@
 //! Conductor says what a state means; the client decides how to draw it. The `WAITS ON` text of
 //! `conductor queue status` comes from [`waits_on`] here, so the table and `display.detail` agree.
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::check::{self, CheckState};
-use super::parking::{park_kind, ParkKind};
+use super::parking::{park_kind_at, ParkKind};
 use super::readiness::{StatusEntry, ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use super::{NeedsPerson, QueueItem, QueueState};
 use crate::pipeline::resources::BASE_EXTERNAL_STEPS;
@@ -226,18 +227,23 @@ fn check_runs(i: &QueueItem) -> bool {
 
 /// The item's stage.
 pub fn stage(e: &StatusEntry) -> QueueStage {
+    stage_at(e, Utc::now())
+}
+
+/// [`stage`] at `now`.
+pub fn stage_at(e: &StatusEntry, now: DateTime<Utc>) -> QueueStage {
     let i = &e.item;
     match i.state {
         QueueState::Merged | QueueState::Closed => return QueueStage::Done,
         QueueState::Cancelled => return QueueStage::Cancelled,
         _ => {}
     }
-    match e.needs_person_reason() {
+    match e.needs_person_reason_at(now) {
         Some(NeedsPerson::Failure) => return QueueStage::Failed,
         Some(_) => return QueueStage::NeedsYou,
         None => {}
     }
-    if let Some(kind) = park_kind(i) {
+    if let Some(kind) = park_kind_at(i, now) {
         return park_stage(kind);
     }
     if check_runs(i) {
@@ -256,14 +262,19 @@ pub fn stage(e: &StatusEntry) -> QueueStage {
 
 /// The item's label, from the word `queue status` prints in its STATE column.
 pub fn label(e: &StatusEntry) -> &'static str {
+    label_at(e, Utc::now())
+}
+
+/// [`label`] at `now`.
+fn label_at(e: &StatusEntry, now: DateTime<Utc>) -> &'static str {
     let i = &e.item;
-    if let Some(kind) = park_kind(i) {
+    if let Some(kind) = park_kind_at(i, now) {
         return park_label(kind);
     }
     if check_runs(i) {
         return "Checking the ticket";
     }
-    if e.shown_state() == QueueState::Ready.as_str() {
+    if e.shown_state_at(now) == QueueState::Ready.as_str() {
         return state_default(QueueState::Ready).1;
     }
     state_default(i.state).1
@@ -298,10 +309,15 @@ fn icon(e: &StatusEntry, stage: QueueStage) -> DisplayIcon {
 
 /// What a client shows for the item.
 pub fn display(e: &StatusEntry) -> QueueDisplay {
-    let stage = stage(e);
+    display_at(e, Utc::now())
+}
+
+/// [`display`] at `now`.
+pub fn display_at(e: &StatusEntry, now: DateTime<Utc>) -> QueueDisplay {
+    let stage = stage_at(e, now);
     QueueDisplay {
-        label: label(e).to_string(),
-        detail: waits_on(e),
+        label: label_at(e, now).to_string(),
+        detail: waits_on_at(e, now),
         tone: tone(e, stage),
         icon: icon(e, stage),
     }
@@ -354,6 +370,11 @@ fn with_step_progress(text: String, step: &str, e: &StatusEntry) -> String {
 /// `None` where that column shows `-`. An item that waits on nothing, or whose step waits on
 /// something outside or is delayed, also says what its running script reported.
 pub fn waits_on(e: &StatusEntry) -> Option<String> {
+    waits_on_at(e, Utc::now())
+}
+
+/// [`waits_on`] at `now`.
+pub fn waits_on_at(e: &StatusEntry, now: DateTime<Utc>) -> Option<String> {
     let i = &e.item;
     // What the run did that the stored state doesn't show yet goes first (#3951).
     let text = if let Some(lag) = e.run_lag() {
@@ -409,23 +430,23 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         } else {
             format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
         }
-    } else if let Some(b) = i.being_fixed_now() {
+    } else if let Some(b) = i.being_fixed_at(now) {
         format!("being fixed: {} (until {})", b.note, b.until_local())
     } else if let Some(at) = i
         .transient_retry_local()
-        .filter(|_| e.shown_state() == ParkKind::TransientRetry.as_str())
+        .filter(|_| e.shown_state_at(now) == ParkKind::TransientRetry.as_str())
     {
         // The runner merges it again itself (#4265), not a person.
         format!("a transient GitHub error: the merge runs again at {at}")
     } else if let Some(until) = i
         .check
         .as_ref()
-        .filter(|_| e.shown_state() == ParkKind::Settling.as_str())
+        .filter(|_| e.shown_state_at(now) == ParkKind::Settling.as_str())
         .and_then(|c| c.settling_until_local())
     {
         // Held only until its edits settle (#4220): the runner checks it again, not a person.
         format!("changed during its check: checked again at {until}")
-    } else if e.shown_state() == ParkKind::NotReady.as_str() {
+    } else if e.shown_state_at(now) == ParkKind::NotReady.as_str() {
         let label = i.label();
         format!(
             "{}; answer on the ticket, `conductor queue recheck {label}` to check it again, or \
@@ -510,12 +531,11 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-
     use super::*;
     use crate::queue::person::person_request;
     use crate::queue::{AlreadyFixed, BeingFixed, ParkedFrom, SignOff, MERGE_HOLD_PREFIX};
     use crate::test_helpers::queue_fixture::check;
+    use crate::test_helpers::t0;
     use crate::workflow::step_delay::RunningStep;
     use crate::workflow::{
         DelayLevel, LimitSource, StepDelay, StepLimit, StepProgress, WaitGateSummary,
@@ -562,7 +582,7 @@ mod tests {
 
     /// An entry for `item` with its person request worked out, as `snapshot` does.
     fn entry_with_gate(item: QueueItem, gate: Option<WaitGateSummary>) -> StatusEntry {
-        let person_request = person_request(&item, gate.as_ref(), None, None, Utc::now());
+        let person_request = person_request(&item, gate.as_ref(), None, None, t0());
         StatusEntry {
             item,
             waiting_on: vec![],
@@ -609,8 +629,8 @@ mod tests {
     }
 
     fn shown(e: &StatusEntry) -> (QueueStage, DisplayTone, DisplayIcon, String) {
-        let d = display(e);
-        (stage(e), d.tone, d.icon, d.label)
+        let d = display_at(e, t0());
+        (stage_at(e, t0()), d.tone, d.icon, d.label)
     }
 
     #[test]
@@ -717,11 +737,11 @@ mod tests {
         let mut i = parked(ParkedFrom::Run);
         i.being_fixed = Some(BeingFixed {
             note: "on it".into(),
-            since: Utc::now().to_rfc3339(),
-            until: (Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+            since: t0().to_rfc3339(),
+            until: (t0() + chrono::Duration::hours(2)).to_rfc3339(),
         });
         let e = entry(i);
-        assert!(!e.needs_person());
+        assert!(!e.needs_person_at(t0()));
         assert_eq!(
             shown(&e),
             (
@@ -766,7 +786,7 @@ mod tests {
         // Settling: the runner checks it again.
         let mut i = parked(ParkedFrom::Run);
         let mut c = check(CheckState::Held);
-        c.settling_until = Some((Utc::now() + chrono::Duration::minutes(5)).to_rfc3339());
+        c.settling_until = Some((t0() + chrono::Duration::minutes(5)).to_rfc3339());
         i.check = Some(c);
         assert_eq!(
             shown(&entry(i)),

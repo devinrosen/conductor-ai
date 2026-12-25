@@ -139,14 +139,14 @@ mod tests {
     use super::*;
     use crate::agent::AgentManager;
     use crate::queue::{self, ParkedFrom, PauseRequest};
-    use crate::test_helpers::{insert_test_agent_run, make_ticket, setup_db};
+    use crate::test_helpers::{insert_test_agent_run, make_ticket, setup_db, t0};
     use crate::tickets::TicketSyncer;
     use crate::waits::test_support::{gate, run};
 
     const RUNNER_PID: u32 = 4242;
 
     fn counts(conn: &Connection) -> StatuslineCounts {
-        read_counts_at(conn, &Config::default(), Utc::now(), &|pid| {
+        read_counts_at(conn, &Config::default(), t0(), &|pid| {
             pid == RUNNER_PID
         })
         .unwrap()
@@ -172,7 +172,7 @@ mod tests {
         id
     }
 
-    /// A runner that heartbeated just now, with process `pid`.
+    /// A runner that heartbeated at [`t0`], with process `pid`.
     fn runner(conn: &Connection, pid: u32) {
         queue::seed_runner(conn, pid, "test", chrono::Duration::hours(1));
     }
@@ -182,7 +182,7 @@ mod tests {
     }
 
     fn pause(conn: &Connection) {
-        queue::pause_queue(conn, &PauseRequest::default(), Utc::now()).unwrap();
+        queue::pause_queue(conn, &PauseRequest::default(), t0()).unwrap();
     }
 
     #[test]
@@ -268,9 +268,9 @@ mod tests {
         runner(&conn, RUNNER_PID);
         assert_eq!(word(&conn), RunnerWord::Running);
 
-        hold(&conn, Utc::now() - chrono::Duration::hours(1));
+        hold(&conn, t0() - chrono::Duration::hours(1));
         assert_eq!(word(&conn), RunnerWord::Running, "the hold has passed");
-        hold(&conn, Utc::now() + chrono::Duration::hours(1));
+        hold(&conn, t0() + chrono::Duration::hours(1));
         assert_eq!(word(&conn), RunnerWord::Held);
 
         pause(&conn);

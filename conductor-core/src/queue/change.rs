@@ -18,14 +18,14 @@ use serde::Serialize;
 
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
-use super::ops::{command, CommandOps, ResolvedAdd};
+use super::ops::{command, command_at, CommandOps, ResolvedAdd};
 use super::retry::{
     after_retried, check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels,
     IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
 use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
-use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status};
+use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
 use super::{
     find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
@@ -209,6 +209,16 @@ fn runkon_place(place: &QueuePlace) -> Result<runkon_queue::Placement> {
 /// once. Refused when the anchor is one of the moved items or an id isn't queued. Order matters
 /// only for items not yet started.
 pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace) -> Result<()> {
+    move_items_to_at(conn, item_ids, place, Utc::now())
+}
+
+/// [`move_items_to`], made at `now`.
+pub fn move_items_to_at(
+    conn: &Connection,
+    item_ids: &[String],
+    place: &QueuePlace,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let mut block: Vec<&str> = Vec::with_capacity(item_ids.len());
     for id in item_ids {
         if !block.contains(&id.as_str()) {
@@ -227,8 +237,8 @@ pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace)
             ));
         }
     }
-    command(conn, None, None)?
-        .move_items(&block, runkon_place(place)?, Utc::now())
+    command_at(conn, None, None, now)?
+        .move_items(&block, runkon_place(place)?, now)
         .map_err(in_words)?;
     Ok(())
 }
@@ -243,8 +253,13 @@ pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace)
 /// is removed whatever its stored state, even with the runner stopped and before it notices (#3952).
 /// An item a live runner starts meanwhile is kept and the call fails. Returns the removed item.
 pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
+    remove_item_at(conn, item_id, Utc::now())
+}
+
+/// [`remove_item`], made at `now`.
+pub fn remove_item_at(conn: &Connection, item_id: &str, now: DateTime<Utc>) -> Result<QueueItem> {
     let item = get_item(conn, item_id)?;
-    remove_all(conn, std::slice::from_ref(&item))?;
+    remove_all(conn, std::slice::from_ref(&item), now)?;
     Ok(item)
 }
 
@@ -253,6 +268,15 @@ pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
 /// whose own run has ended is removed whatever its stored state (see [`remove_item`]). A spec naming
 /// an item another spec already named is ignored.
 pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
+    remove_items_at(conn, specs, Utc::now())
+}
+
+/// [`remove_items`], made at `now`.
+pub fn remove_items_at(
+    conn: &Connection,
+    specs: &[String],
+    now: DateTime<Utc>,
+) -> Result<Vec<QueueItem>> {
     let items = list_items(conn)?;
     let mut chosen: Vec<QueueItem> = Vec::new();
     for spec in specs {
@@ -261,16 +285,16 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
             chosen.push(item);
         }
     }
-    remove_all(conn, &chosen)?;
+    remove_all(conn, &chosen, now)?;
     Ok(chosen)
 }
 
-/// Remove `items`, all or none.
-fn remove_all(conn: &Connection, items: &[QueueItem]) -> Result<()> {
+/// Remove `items` at `now`, all or none.
+fn remove_all(conn: &Connection, items: &[QueueItem], now: DateTime<Utc>) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let Err(error) = try_remove(conn, items)? else {
+    let Err(error) = try_remove(conn, items, now)? else {
         return Ok(());
     };
     let code = error.refusal().map(|r| r.code);
@@ -278,16 +302,20 @@ fn remove_all(conn: &Connection, items: &[QueueItem]) -> Result<()> {
     Err(match (code, in_flight) {
         // Read again: a runner may have started it since.
         (Some(RefusalCode::ItemInFlight), Some(id)) => {
-            in_flight_error(conn, &get_item(conn, &id)?)?
+            in_flight_error(conn, &get_item(conn, &id)?, now)?
         }
         (Some(RefusalCode::ChangedMeanwhile), _) => kept_changing(),
         _ => in_words(error),
     })
 }
 
-fn try_remove(conn: &Connection, items: &[QueueItem]) -> Result<std::result::Result<(), OpError>> {
+fn try_remove(
+    conn: &Connection,
+    items: &[QueueItem],
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<(), OpError>> {
     let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
-    let removed = command(conn, None, None)?.remove(&ids, Utc::now());
+    let removed = command_at(conn, None, None, now)?.remove(&ids, now);
     Ok(removed.map(|_| ()))
 }
 
@@ -323,6 +351,17 @@ pub fn clear(
     repo: Option<&str>,
     dry_run: bool,
 ) -> Result<ClearReport> {
+    clear_at(conn, config, repo, dry_run, Utc::now())
+}
+
+/// [`clear`], made at `now`.
+pub fn clear_at(
+    conn: &Connection,
+    config: &Config,
+    repo: Option<&str>,
+    dry_run: bool,
+    now: DateTime<Utc>,
+) -> Result<ClearReport> {
     let repo_id = match repo {
         Some(slug) => Some(find_repo(conn, config, slug)?.id),
         None => None,
@@ -339,7 +378,7 @@ pub fn clear(
             ..ClearReport::default()
         };
         for row in rows {
-            if refused.contains(&row.view.id) || in_flight(conn, &row)? {
+            if refused.contains(&row.view.id) || in_flight(conn, &row, now)? {
                 report.in_flight.push(row.view);
             } else {
                 report.removed.push(row.view);
@@ -348,7 +387,7 @@ pub fn clear(
         if dry_run || report.removed.is_empty() {
             return Ok(report);
         }
-        let Err(error) = try_remove(conn, &report.removed)? else {
+        let Err(error) = try_remove(conn, &report.removed, now)? else {
             return Ok(report);
         };
         match error.refusal().map(|r| r.code) {
@@ -403,7 +442,19 @@ pub fn retry_item_after(
     closer: &dyn IssueCloser,
     after: Option<&str>,
 ) -> Result<RetryOutcome> {
-    retry_loaded(conn, &resolve_item(conn, spec)?, request, closer, after)
+    retry_item_after_at(conn, spec, request, closer, after, Utc::now())
+}
+
+/// [`retry_item_after`], made at `now`.
+pub fn retry_item_after_at(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<RetryOutcome> {
+    retry_loaded_at(conn, &resolve_item(conn, spec)?, request, closer, after, now)
 }
 
 /// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
@@ -435,15 +486,27 @@ pub(super) fn retry_loaded(
     closer: &dyn IssueCloser,
     after: Option<&str>,
 ) -> Result<RetryOutcome> {
+    retry_loaded_at(conn, item, request, closer, after, Utc::now())
+}
+
+/// [`retry_loaded`], made at `now`.
+pub(super) fn retry_loaded_at(
+    conn: &Connection,
+    item: &QueueItem,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<RetryOutcome> {
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
     let option = runkon_option(action, step.as_deref(), item.workflow_run_id.as_deref());
     let target = after
-        .map(|spec| wait_target(conn, item, action, spec))
+        .map(|spec| wait_target(conn, item, action, spec, now))
         .transpose()?;
     let issue_closed = action == RetryAction::CloseAsFixed && close_issue(conn, item, closer)?;
     let unparked = unparked_labels(conn, item)?;
-    let ops = command(conn, Some(item), Some(action))?;
+    let ops = command_at(conn, Some(item), Some(action), now)?;
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
         // after it merged the new base into the worktree.
@@ -452,9 +515,9 @@ pub(super) fn retry_loaded(
             &SetAfter::on(&target.id)
                 .with_option(option)
                 .accepting_done(),
-            Utc::now(),
+            now,
         ),
-        None => ops.retry(&item.id, Some(option), Utc::now()),
+        None => ops.retry(&item.id, Some(option), now),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
     if let Some(made) = ops.made() {
@@ -630,9 +693,10 @@ pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
 // The runner: pause, stop and holds
 // ---------------------------------------------------------------------------------------
 
-/// The operations for a change that isn't about one item.
-fn on_queue(conn: &Connection) -> Result<CommandOps<'_>> {
-    command(conn, None, None)
+/// The operations for a change that isn't about one item, made at `now`: its checks (a pause's
+/// limit) use that time.
+fn on_queue(conn: &Connection, now: DateTime<Utc>) -> Result<CommandOps<'_>> {
+    command_at(conn, None, None, now)
 }
 
 /// Who a queue pause's `--in-flight` pauses runs as (#3911): `queue resume` resumes the runs
@@ -707,7 +771,7 @@ pub fn pause_queue_reporting(
         .collect();
     let mut own = super::pause::read_own_pause(conn)?;
     let pause = if except.is_empty() {
-        let paused = on_queue(conn)?.pause(&runkon_request, now).map_err(|e| {
+        let paused = on_queue(conn, now)?.pause(&runkon_request, now).map_err(|e| {
             let limit = e
                 .refusal()
                 .filter(|r| r.code == RefusalCode::InvalidPause)
@@ -726,7 +790,7 @@ pub fn pause_queue_reporting(
             return Err(ConductorError::InvalidInput(why));
         }
         // runkon's runner doesn't ask about an item its pause holds, so it mustn't hold one.
-        on_queue(conn)?.resume(now).map_err(in_words)?;
+        on_queue(conn, now)?.resume(now).map_err(in_words)?;
         own.except = except.clone();
         own.reason = request
             .reason
@@ -805,7 +869,7 @@ pub fn restore_pause(
     before: Option<&QueuePause>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let ops = on_queue(conn)?;
+    let ops = on_queue(conn, now)?;
     match before.filter(|p| p.except.is_empty()) {
         Some(pause) => ops.pause(&pause.to_runkon_request()?, now).map(drop),
         None => ops.resume(now).map(drop),
@@ -860,7 +924,7 @@ pub fn resume_queue_reporting(conn: &Connection, now: DateTime<Utc>) -> Result<Q
         ..Default::default()
     };
     super::pause::write_own_pause(conn, &kept)?;
-    let resumed = on_queue(conn)?.resume(now).map_err(in_words)?;
+    let resumed = on_queue(conn, now)?.resume(now).map_err(in_words)?;
     let pause = resumed
         .cleared
         .as_ref()
@@ -880,13 +944,18 @@ pub fn resume_queue_reporting(conn: &Connection, now: DateTime<Utc>) -> Result<Q
 /// Ask the live runner to stop starting items and exit, and keep that the queue is stopped.
 /// Returns its PID, or `None` when no runner is live (then no stop is pending for the next one).
 pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
-    let status = runner_status(conn)?;
+    request_stop_at(conn, Utc::now())
+}
+
+/// [`request_stop`], asked at `now`.
+pub fn request_stop_at(conn: &Connection, now: DateTime<Utc>) -> Result<Option<u32>> {
+    let status = runner_status_with(conn, now, &crate::process_utils::pid_is_alive)?;
     let Some(pid) = status.pid.filter(|_| status.running) else {
         // A runner that was killed still has its lease, so runkon would take it for a live one.
-        note_stopped(conn, Utc::now())?;
+        note_stopped(conn, now)?;
         return Ok(None);
     };
-    let asked = on_queue(conn)?.stop_runner(Utc::now()).map_err(in_words)?;
+    let asked = on_queue(conn, now)?.stop_runner(now).map_err(in_words)?;
     Ok(asked.runner_live.then_some(pid))
 }
 
@@ -902,7 +971,12 @@ pub enum StopWithdrawn {
 /// Withdraw a stop the live runner hasn't been told of yet (`queue run` on a live runner does
 /// this).
 pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
-    match on_queue(conn)?.cancel_stop(Utc::now()) {
+    withdraw_stop_at(conn, Utc::now())
+}
+
+/// [`withdraw_stop`] at `now`.
+pub fn withdraw_stop_at(conn: &Connection, now: DateTime<Utc>) -> Result<StopWithdrawn> {
+    match on_queue(conn, now)?.cancel_stop(now) {
         Ok(cancelled) if cancelled.runner_live => Ok(StopWithdrawn::GoesOn),
         Ok(_) => Ok(StopWithdrawn::Exiting),
         Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::StopAlreadyDelivered) => {
@@ -915,8 +989,13 @@ pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
 /// Clear the usage hold, so the next launch of either kind is checked again (`queue run` does
 /// this). It forces nothing: the check still decides. Returns whether a hold was set.
 pub fn clear_holds(conn: &Connection) -> Result<bool> {
+    clear_holds_at(conn, Utc::now())
+}
+
+/// [`clear_holds`] at `now`.
+pub fn clear_holds_at(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
     let held = read_notes(conn)?.hold_until.is_some();
-    let dropped = on_queue(conn)?.drop_holds(Utc::now()).map_err(in_words)?;
+    let dropped = on_queue(conn, now)?.drop_holds(now).map_err(in_words)?;
     // With no runner live, runkon writes nothing and tells conductor nothing, but the next runner
     // reads the note.
     if !dropped.runner_live {

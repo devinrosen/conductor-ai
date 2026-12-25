@@ -2087,18 +2087,20 @@ mod tests {
                 None,
             )
             .unwrap();
-            let started = (chrono::Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+            let ended = conductor_core::test_helpers::t0();
+            let started = (ended - chrono::Duration::seconds(90)).to_rfc3339();
             db.execute(
                 "UPDATE workflow_runs SET started_at = ?1 WHERE id = ?2",
                 rusqlite::params![started, run.id],
             )
             .unwrap();
-            conductor_core::workflow::update_workflow_status(
+            conductor_core::workflow::update_workflow_status_at(
                 &db,
                 &run.id,
                 WorkflowRunStatus::Completed,
                 None,
                 None,
+                ended,
             )
             .unwrap();
             run.id.clone()
@@ -2109,7 +2111,7 @@ mod tests {
         let duration = body["total_duration_ms"]
             .as_i64()
             .unwrap_or_else(|| panic!("no total_duration_ms: {body}"));
-        assert!(duration >= 90_000, "{duration}");
+        assert_eq!(duration, 90_000, "{body}");
     }
 
     #[tokio::test]
@@ -2374,11 +2376,8 @@ mod tests {
         let db = Arc::clone(&state.db);
         let notifications = test_notification_config();
 
-        let bucket = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / 60;
+        // The minute the key names: only part of the key, which the code under test doesn't read.
+        let bucket = conductor_core::test_helpers::t0().timestamp() / 60;
         let key = format!("wf-err:my-workflow:repo/wt:{bucket}");
 
         // First call — simulates one web process observing the failure

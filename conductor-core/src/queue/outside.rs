@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::runkon::launcher::{ResumeReason, RunResume};
 use super::runkon::QueueLauncher;
-use super::runner::{runner_lease_secs, runner_status, runner_status_with};
+use super::runner::{runner_lease_secs, runner_status_with};
 use super::store::Stores;
 use crate::config::Config;
 use crate::db::{self, immediate, query_collect};
@@ -190,7 +190,11 @@ fn suspended(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<Waiter>> {
 
 /// Whether a run started outside the queue waits for a place.
 pub fn outside_run_waits(conn: &Connection) -> Result<bool> {
-    let now = Utc::now();
+    outside_run_waits_at(conn, Utc::now())
+}
+
+/// [`outside_run_waits`] at `now`.
+pub fn outside_run_waits_at(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
     if !suspended(conn, now)?.is_empty() {
         return Ok(true);
     }
@@ -314,22 +318,32 @@ pub(super) fn outside_runner_with(
 /// the server for a run started outside the queue. Starts the server for such a run when nothing
 /// does.
 pub(crate) fn serves_run(conn: &Connection, root_run_id: &str) -> Result<bool> {
-    let status = runner_status(conn)?;
+    serves_run_at(conn, root_run_id, Utc::now())
+}
+
+/// [`serves_run`] at `now`.
+pub(crate) fn serves_run_at(
+    conn: &Connection,
+    root_run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let status = runner_status_with(conn, now, &pid_is_alive)?;
     if !get_run_place(conn, root_run_id)?.is_outside() {
         return Ok(status.running);
     }
     if status.outside_runner.is_some() {
         return Ok(true);
     }
-    if let Err(e) = ensure_server_beside(conn) {
+    let exe = std::env::current_exe().ok();
+    if let Err(e) = ensure_server_at(conn, exe.as_deref().and_then(Path::parent), now) {
         tracing::warn!("a run waits for a pool place, and nothing could be started for it: {e}");
     }
     Ok(status.running)
 }
 
-/// Whether a queue runner is live and stays: it then serves the outside runs too.
-fn queue_runner_stays(conn: &Connection) -> Result<bool> {
-    let status = runner_status(conn)?;
+/// Whether a queue runner is live at `now` and stays: it then serves the outside runs too.
+fn queue_runner_stays(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
+    let status = runner_status_with(conn, now, &pid_is_alive)?;
     Ok(status.running && status.stop_requested_at.is_none())
 }
 
@@ -340,8 +354,13 @@ fn queue_runner_stays(conn: &Connection) -> Result<bool> {
 /// Start the server of `conn`'s database when a run waits that nothing serves. `bin_dir` has the
 /// `conductor` to start; without it, the one on `PATH` is. Returns whether one was needed.
 pub fn ensure_server(conn: &Connection, bin_dir: Option<&Path>) -> Result<bool> {
-    let live = outside_runner_with(conn, Utc::now(), &pid_is_alive)?.is_some();
-    if live || queue_runner_stays(conn)? || !outside_run_waits(conn)? {
+    ensure_server_at(conn, bin_dir, Utc::now())
+}
+
+/// [`ensure_server`] at `now`.
+pub fn ensure_server_at(conn: &Connection, bin_dir: Option<&Path>, now: DateTime<Utc>) -> Result<bool> {
+    let live = outside_runner_with(conn, now, &pid_is_alive)?.is_some();
+    if live || queue_runner_stays(conn, now)? || !outside_run_waits_at(conn, now)? {
         return Ok(false);
     }
     let Some(db) = db::connection_db_path(conn) else {

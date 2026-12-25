@@ -333,12 +333,21 @@ pub fn describe_pause(pause: &queue::QueuePause) -> String {
 /// `queue pause` (#4040): store the pause and say what it does. The one path the CLI and
 /// `conductor_queue_pause` share. Returns the message to print.
 pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result<String> {
+    pause_at(conn, request, Utc::now())
+}
+
+/// [`pause`] at `now`.
+pub fn pause_at(
+    conn: &Connection,
+    request: &queue::PauseRequest,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
     let queue::QueuePaused {
         pause,
         paused,
         kept,
         unknown_except,
-    } = queue::pause_queue_reporting(conn, request, Utc::now())?;
+    } = queue::pause_queue_reporting(conn, request, now)?;
     let merges = if pause.let_merges_finish {
         "approved items still merge"
     } else {
@@ -394,7 +403,12 @@ pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result
 /// `queue resume` (#4040): end the pause. The one path the CLI and `conductor_queue_resume`
 /// share. Returns the message to print.
 pub fn resume(conn: &Connection) -> anyhow::Result<String> {
-    let resumed = queue::resume_queue_reporting(conn, Utc::now())?;
+    resume_at(conn, Utc::now())
+}
+
+/// [`resume`] at `now`.
+pub fn resume_at(conn: &Connection, now: DateTime<Utc>) -> anyhow::Result<String> {
+    let resumed = queue::resume_queue_reporting(conn, now)?;
     let mut message = match &resumed.pause {
         Some(pause) => format!(
             "Queue resumed (it was paused {}); the runner's next poll starts the next item.",
@@ -431,7 +445,12 @@ fn failed_runs_note(failed_runs: &[queue::FailedResume]) -> String {
 /// The note `queue run` adds while the queue is paused, so starting the runner doesn't look
 /// like it resumes the queue.
 pub fn paused_note(conn: &Connection) -> anyhow::Result<Option<String>> {
-    Ok(queue::read_pause(conn)?.map(|p| {
+    paused_note_at(conn, Utc::now())
+}
+
+/// [`paused_note`] at `now`.
+pub fn paused_note_at(conn: &Connection, now: DateTime<Utc>) -> anyhow::Result<Option<String>> {
+    Ok(queue::read_pause_at(conn, now)?.map(|p| {
         format!(
             "The queue is paused {}; nothing new starts until `conductor queue resume`.",
             describe_pause(&p)
@@ -641,7 +660,19 @@ pub fn set_pool(
     for_: Option<&str>,
     prober: &dyn UsageProber,
 ) -> anyhow::Result<String> {
-    let now = Utc::now();
+    set_pool_at(conn, config, key, capacity, for_, prober, Utc::now())
+}
+
+/// [`set_pool`] at `now`.
+pub fn set_pool_at(
+    conn: &Connection,
+    config: &Config,
+    key: &str,
+    capacity: u32,
+    for_: Option<&str>,
+    prober: &dyn UsageProber,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
     let ops = pools::open_pools_of(conn)?;
     let set = pools::set_pool_size(&ops, key, capacity, for_, now)?;
     let key = key.trim();
@@ -655,7 +686,7 @@ pub fn set_pool(
     } else {
         " The size stays until `conductor queue pool reset`."
     });
-    message.push_str(&after_a_change(conn, &set.pools)?);
+    message.push_str(&after_a_change(conn, &set.pools, now)?);
     if pools::is_agent_pool(key) {
         // The size is set already, so a reading that fails is only a note.
         let reading = usage_report_with_estimate(conn, &config.usage, now, ProbeMode::Auto, prober);
@@ -670,8 +701,13 @@ pub fn set_pool(
 /// `queue pool reset` (#4038): give the pool or pattern `key` its size from the config back.
 /// Returns the message to print.
 pub fn reset_pool(conn: &Connection, key: &str) -> anyhow::Result<String> {
+    reset_pool_at(conn, key, Utc::now())
+}
+
+/// [`reset_pool`] at `now`.
+pub fn reset_pool_at(conn: &Connection, key: &str, now: DateTime<Utc>) -> anyhow::Result<String> {
     let ops = pools::open_pools_of(conn)?;
-    let reset = pools::reset_pool_size(&ops, key, Utc::now())?;
+    let reset = pools::reset_pool_size(&ops, key, now)?;
     let key = key.trim();
     let mut message = if reset.had_override {
         format!("`{key}` has its size from the config again.")
@@ -689,13 +725,17 @@ pub fn reset_pool(conn: &Connection, key: &str) -> anyhow::Result<String> {
             None => format!("`{key}` had no live size."),
         }
     };
-    message.push_str(&after_a_change(conn, &reset.pools)?);
+    message.push_str(&after_a_change(conn, &reset.pools, now)?);
     Ok(message)
 }
 
 /// What follows the first line of a change: the pools it touched, as they are now, and what the
-/// change waits for.
-fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<String> {
+/// change waits for, at `now`.
+fn after_a_change(
+    conn: &Connection,
+    pools: &[PoolView],
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
     let mut text = String::new();
     if !pools.is_empty() {
         text.push_str(&format!("\n{}", render_pools(pools)));
@@ -709,7 +749,8 @@ fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<Strin
             ));
         }
     }
-    if !runner::runner_status(conn)?.running {
+    let alive = conductor_core::process_utils::pid_is_alive;
+    if !runner::runner_status_with(conn, now, &alive)?.running {
         text.push_str(
             "\nNo queue runner is running; queued items use the size once one starts (`conductor \
              queue run`).",
@@ -750,24 +791,36 @@ pub fn start_runner(
     config: &Config,
     exe: &Path,
 ) -> anyhow::Result<StartOutcome> {
-    let mut status = runner::runner_status(conn)?;
+    start_runner_with(conn, config, exe, &Utc::now)
+}
+
+/// [`start_runner`], reading the time from `clock` each time it looks at the runner.
+pub fn start_runner_with(
+    conn: &Connection,
+    config: &Config,
+    exe: &Path,
+    clock: &dyn Fn() -> DateTime<Utc>,
+) -> anyhow::Result<StartOutcome> {
+    let alive = conductor_core::process_utils::pid_is_alive;
+    let status_now = || runner::runner_status_with(conn, clock(), &alive);
+    let mut status = status_now()?;
     if let (true, Some(pid)) = (status.running, status.pid) {
-        match runner::withdraw_stop(conn)? {
+        match runner::withdraw_stop_at(conn, clock())? {
             StopWithdrawn::GoesOn => {
-                let cleared_hold = runner::clear_holds(conn)?;
+                let cleared_hold = runner::clear_holds_at(conn, clock())?;
                 return Ok(StartOutcome::AlreadyRunning {
                     pid,
                     heartbeat_at: status.heartbeat_at,
                     cleared_hold,
                 });
             }
-            StopWithdrawn::Exiting => match wait_for_exit(conn, pid, CLAIM_WAIT)? {
+            StopWithdrawn::Exiting => match wait_for_exit(conn, pid, CLAIM_WAIT, clock)? {
                 Some(stopped) => status = stopped,
                 None => return Ok(StartOutcome::StillExiting { pid }),
             },
         }
     }
-    let dead = dead_runner(&status, config, Utc::now());
+    let dead = dead_runner(&status, config, clock());
     let db_path = conductor_core::db::connection_db_path(conn);
     let log = conductor_core::config::conductor_dir()
         .join("logs")
@@ -779,7 +832,7 @@ pub fn start_runner(
 
     let started = Instant::now();
     while started.elapsed() < CLAIM_WAIT {
-        let status = runner::runner_status(conn)?;
+        let status = status_now()?;
         if status.running && status.pid == Some(pid) {
             return Ok(StartOutcome::Started { pid });
         }
@@ -788,16 +841,18 @@ pub fn start_runner(
     Ok(StartOutcome::NoClaim { pid, log })
 }
 
-/// Wait up to `limit` for the runner `pid` to give the queue up. Its state then, or `None` when it
-/// still has it.
+/// Wait up to `limit` for the runner `pid` to give the queue up, reading the time from `clock`.
+/// Its state then, or `None` when it still has it.
 fn wait_for_exit(
     conn: &Connection,
     pid: u32,
     limit: Duration,
+    clock: &dyn Fn() -> DateTime<Utc>,
 ) -> anyhow::Result<Option<RunnerStatus>> {
+    let alive = conductor_core::process_utils::pid_is_alive;
     let started = Instant::now();
     loop {
-        let status = runner::runner_status(conn)?;
+        let status = runner::runner_status_with(conn, clock(), &alive)?;
         if !status.running || status.pid != Some(pid) {
             return Ok(Some(status));
         }
@@ -866,6 +921,7 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
 mod tests {
     use super::*;
     use conductor_core::test_helpers::queue_fixture as fx;
+    use conductor_core::test_helpers::t0;
 
     #[test]
     fn queue_resume_names_the_runs_it_could_not_resume_and_says_to_retry() {
@@ -947,13 +1003,13 @@ mod tests {
         let conn = create_test_conn();
         let pid = std::process::id();
         queue::seed_runner(&conn, pid, "0.35.0 abc1234", chrono::Duration::hours(1));
-        let until = Utc::now() + chrono::Duration::hours(1);
+        let until = t0() + chrono::Duration::hours(1);
         queue::seed_usage_hold(&conn, until, "the window is full");
-        assert_eq!(runner::request_stop(&conn).unwrap(), Some(pid));
+        assert_eq!(runner::request_stop_at(&conn, t0()).unwrap(), Some(pid));
 
         // Never started: a live runner is there.
         let exe = Path::new("/nonexistent/conductor-under-test");
-        let outcome = start_runner(&conn, &Config::default(), exe).unwrap();
+        let outcome = start_runner_with(&conn, &Config::default(), exe, &t0).unwrap();
         assert!(
             matches!(
                 outcome,
@@ -965,7 +1021,8 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let status = runner::runner_status(&conn).unwrap();
+        let alive = conductor_core::process_utils::pid_is_alive;
+        let status = runner::runner_status_with(&conn, t0(), &alive).unwrap();
         assert!(status.running);
         assert_eq!(status.build.as_deref(), Some("0.35.0 abc1234"));
         assert_eq!(status.stop_requested_at, None);
@@ -979,15 +1036,19 @@ mod tests {
         let conn = create_test_conn();
         let pid = std::process::id();
         queue::seed_runner(&conn, pid, "test", chrono::Duration::hours(1));
-        assert!(wait_for_exit(&conn, pid, Duration::ZERO).unwrap().is_none());
+        assert!(wait_for_exit(&conn, pid, Duration::ZERO, &t0)
+            .unwrap()
+            .is_none());
         queue::stop_seeded_runner(&conn);
-        let stopped = wait_for_exit(&conn, pid, Duration::ZERO).unwrap().unwrap();
+        let stopped = wait_for_exit(&conn, pid, Duration::ZERO, &t0)
+            .unwrap()
+            .unwrap();
         assert!(!stopped.running);
     }
 
     #[test]
     fn only_a_dead_runner_with_time_left_on_its_lease_is_waited_for() {
-        let now = Utc::now();
+        let now = t0();
         let config = Config::default();
         let lease = i64::try_from(runner::runner_lease_secs(&config)).unwrap();
         let at = |ago: i64, running: bool, pid: Option<u32>| RunnerStatus {
@@ -1033,7 +1094,8 @@ mod tests {
 
     fn set(conn: &Connection, key: &str, capacity: u32, for_: Option<&str>) -> (String, u32) {
         let prober = NoReading::default();
-        let text = set_pool(conn, &Config::default(), key, capacity, for_, &prober).unwrap();
+        let config = Config::default();
+        let text = set_pool_at(conn, &config, key, capacity, for_, &prober, t0()).unwrap();
         (text, prober.0.get())
     }
 
@@ -1041,7 +1103,7 @@ mod tests {
     fn the_pool_list_shows_sizes_holders_and_waiters() {
         let (_dir, conn) = pools_db();
         let ops = pools::open_pools_of(&conn).unwrap();
-        let text = render_pools(&pools::list_pools(&ops, Utc::now()).unwrap().pools);
+        let text = render_pools(&pools::list_pools(&ops, t0()).unwrap().pools);
         for part in [
             "agent: 1 place (set live until ",
             "; config: 2)\n  has a place: alpha#5 (ticket-to-pr) at implement since ",
@@ -1062,7 +1124,7 @@ mod tests {
             conductor_core::queue::give_step_an_external_place(&conn, run, step);
         }
         let ops = pools::open_pools_of(&conn).unwrap();
-        let text = render_pools(&pools::list_pools(&ops, Utc::now()).unwrap().pools);
+        let text = render_pools(&pools::list_pools(&ops, t0()).unwrap().pools);
         for part in [
             "\nexternal: no limit (built in)\n  has a place: run ",
             "run ONE waiting on GitHub: wait-for-pr-checks since ",
@@ -1071,10 +1133,11 @@ mod tests {
             assert!(text.contains(part), "{part:?} in {text}");
         }
         let prober = NoReading::default();
-        let refused = set_pool(&conn, &Config::default(), "external", 2, None, &prober);
+        let config = Config::default();
+        let refused = set_pool_at(&conn, &config, "external", 2, None, &prober, t0());
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("has no limit"), "{refused}");
-        assert!(reset_pool(&conn, "external").is_err());
+        assert!(reset_pool_at(&conn, "external", t0()).is_err());
     }
 
     #[test]
@@ -1082,7 +1145,7 @@ mod tests {
         use conductor_core::queue::priority::{combine, RankKey};
         let (_dir, conn) = pools_db();
         let queue = Config::default().queue;
-        let mut overview = pools::pool_overview(&conn, &queue, Utc::now()).unwrap();
+        let mut overview = pools::pool_overview(&conn, &queue, t0()).unwrap();
         let agent = overview
             .pools
             .pools
@@ -1166,7 +1229,7 @@ mod tests {
         assert!(text.contains("more holders (1) than places"), "{text}");
 
         fx::stop_runner(&conn);
-        let text = reset_pool(&conn, "agent").unwrap();
+        let text = reset_pool_at(&conn, "agent", t0()).unwrap();
         assert!(text.contains("size from the config again"), "{text}");
         assert!(text.contains("No queue runner is running"), "{text}");
     }
@@ -1174,10 +1237,10 @@ mod tests {
     #[test]
     fn a_reset_of_nothing_names_the_pattern_with_the_live_size() {
         let (_dir, conn) = pools_db();
-        let text = reset_pool(&conn, "check").unwrap();
+        let text = reset_pool_at(&conn, "check", t0()).unwrap();
         assert!(text.starts_with("`check` had no live size."), "{text}");
         set(&conn, "merge:*", 2, None);
-        let text = reset_pool(&conn, "merge:alpha/main").unwrap();
+        let text = reset_pool_at(&conn, "merge:alpha/main", t0()).unwrap();
         assert!(text.contains("reset 'merge:*'"), "{text}");
     }
 
@@ -1228,7 +1291,7 @@ mod tests {
         let conn = conductor_core::test_helpers::open_test_db_file(&path);
         let config = Config::default();
         let overview = || {
-            let overview = pools::pool_overview(&conn, &config.queue, Utc::now()).unwrap();
+            let overview = pools::pool_overview(&conn, &config.queue, t0()).unwrap();
             render_overview(&overview)
         };
         // A merge pool is named by its pattern.

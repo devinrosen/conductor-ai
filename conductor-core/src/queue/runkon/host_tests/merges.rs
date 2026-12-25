@@ -55,7 +55,7 @@ fn an_approved_item_is_merged_and_its_dependent_starts() {
 fn a_merge_asks_for_a_milestone_sync_of_its_repo_only() {
     let requested = |f: &Fixture| {
         let requested = crate::milestones::SyncReason::Requested;
-        crate::milestones::repos_to_sync(&f.conn, requested, Utc::now()).unwrap()
+        crate::milestones::repos_to_sync(&f.conn, requested, f.now.get()).unwrap()
     };
     let f = Fixture::new(2);
     f.add_beta();

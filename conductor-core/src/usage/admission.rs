@@ -461,7 +461,18 @@ pub fn admit(
     req: &AdmissionRequest<'_>,
     prober: &dyn UsageProber,
 ) -> Result<AdmissionDecision> {
-    let d = decide(conn, config, req, Utc::now(), ProbeMode::Auto, prober)?;
+    admit_at(conn, config, req, prober, Utc::now())
+}
+
+/// [`admit`] at `now`.
+pub fn admit_at(
+    conn: &Connection,
+    config: &Config,
+    req: &AdmissionRequest<'_>,
+    prober: &dyn UsageProber,
+    now: DateTime<Utc>,
+) -> Result<AdmissionDecision> {
+    let d = decide(conn, config, req, now, ProbeMode::Auto, prober)?;
     if d.admitted {
         Ok(d)
     } else {
@@ -481,18 +492,38 @@ pub fn admit_workflow(
     working_dir: &str,
     force: bool,
 ) -> Result<AdmissionDecision> {
+    admit_workflow_at(
+        conn,
+        config,
+        workflow,
+        repo_id,
+        repo_path,
+        working_dir,
+        force,
+        Utc::now(),
+    )
+}
+
+/// [`admit_workflow`] at `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_workflow_at(
+    conn: &Connection,
+    config: &Config,
+    workflow: &runkon_flow::dsl::WorkflowDef,
+    repo_id: Option<&str>,
+    repo_path: &str,
+    working_dir: &str,
+    force: bool,
+    now: DateTime<Utc>,
+) -> Result<AdmissionDecision> {
     let req = AdmissionRequest {
         workflow_name: &workflow.name,
         repo_id,
         has_agent_steps: workflow_has_agent_steps(workflow, repo_path, working_dir),
         force,
     };
-    admit(
-        conn,
-        config,
-        &req,
-        &super::ClaudeProber::from_config(config),
-    )
+    let prober = super::ClaudeProber::from_config(config);
+    admit_at(conn, config, &req, &prober, now)
 }
 
 /// What a resume's admission check needs: the run's definition and where it runs.
@@ -559,10 +590,21 @@ pub fn admit_run_resume(
     run: &crate::workflow::ConductorWorkflowRun,
     force: bool,
 ) -> Result<Option<AdmissionDecision>> {
+    admit_run_resume_at(conn, config, run, force, Utc::now())
+}
+
+/// [`admit_run_resume`] at `now`.
+pub fn admit_run_resume_at(
+    conn: &Connection,
+    config: &Config,
+    run: &crate::workflow::ConductorWorkflowRun,
+    force: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<AdmissionDecision>> {
     let Some(t) = resume_admission_target(conn, config, run)? else {
         return Ok(None);
     };
-    admit_workflow(
+    admit_workflow_at(
         conn,
         config,
         &t.def,
@@ -570,6 +612,7 @@ pub fn admit_run_resume(
         &t.repo_path,
         &t.working_dir,
         force,
+        now,
     )
     .map(Some)
 }

@@ -359,6 +359,8 @@ async fn test_list_runs_remaining_estimate_covers_unstarted_steps() {
             .create_run(Some("w1"), "workflow", None)
             .unwrap()
             .id;
+        // The real clock (#4448): the route works out the run's elapsed time from its own
+        // `Utc::now()`, which this test can't set.
         let now = chrono::Utc::now();
         let ago = |min: i64| (now - chrono::Duration::minutes(min)).to_rfc3339();
         // `start` is minutes ago; steps are `(name, start, end)` in minutes since the run's start.
@@ -1538,8 +1540,9 @@ async fn contract_queue_report_is_cores() {
 
     let (status, body) = get_json(url("milestone=1.2.0&repo=alpha")).await;
     assert_eq!(status, 200, "{body}");
-    // It is merged, so the time of the call changes nothing.
-    let (config, now) = (Config::default(), chrono::Utc::now());
+    // It is merged, so the time of the call changes nothing: the route reads the real clock, and
+    // core's answer at a fixed time is the same.
+    let (config, now) = (Config::default(), conductor_core::test_helpers::t0());
     let core = queue::milestone_report(&server.conn(), &config, "alpha", "1.2.0", now).unwrap();
     assert_eq!(body, serde_json::to_value(core.unwrap()).unwrap());
     assert_eq!(body["chain"], json!(["7"]));
@@ -2398,6 +2401,9 @@ async fn delete_pause(base: &str) -> (u16, Value) {
 
 #[tokio::test]
 async fn contract_queue_shows_a_pause() {
+    // The real clock, read once (#4448): the GET reads the pause at runkon-http's own
+    // `Utc::now()`, so a fixed past `since` would show it as over. The pause lasts 30 days, and
+    // its limit is checked against this same `since`, so no clock step changes the result.
     let since = chrono::Utc::now();
     let request = queue::PauseRequest {
         reason: Some("cutting 0.34.2".into()),
@@ -2450,6 +2456,8 @@ async fn contract_queue_pause_and_resume_round_trip() {
         seed_three_queued(conn);
     })
     .await;
+    // runkon-http checks `until` against its own `Utc::now()` (#4448): two hours ahead, which no
+    // slow test or clock step reaches.
     let until = chrono::Utc::now() + chrono::Duration::hours(2);
     let body = json!({"reason": "release", "until": until, "allow": "started_runs"});
     let (status, body) = put_pause(&server.base, &body.to_string()).await;
@@ -2499,6 +2507,8 @@ async fn contract_queue_pause_bad_body_is_refused() {
         seed_three_queued(conn);
     })
     .await;
+    // runkon-http checks `until` against its own `Utc::now()` (#4448): a day before it, and a day
+    // past the 30-day limit, which no slow test or clock step reaches.
     let after = |days: i64| chrono::Utc::now() + chrono::Duration::days(days);
     let cases = [
         (json!({}), "invalid_body"),
@@ -2537,7 +2547,8 @@ async fn contract_queue_pause_from_another_machine_changes_nothing() {
             reason: Some("held".into()),
             ..Default::default()
         },
-        chrono::Utc::now(),
+        // A pause without an end, so the time it starts at changes nothing the routes read.
+        conductor_core::test_helpers::t0(),
     )
     .unwrap();
     let app = app_over(tmp.path(), conn);
@@ -3315,7 +3326,8 @@ async fn spawn_paused() -> (TestServer, queue::QueuePause) {
                 reason: Some("release".into()),
                 ..Default::default()
             },
-            chrono::Utc::now(),
+            // A pause without an end, so the time it starts at changes nothing the routes read.
+            conductor_core::test_helpers::t0(),
         )
         .unwrap();
     })

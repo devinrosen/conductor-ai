@@ -338,9 +338,12 @@ mod tests {
         /// Claude Code's session file for this test process.
         fn connect_remote_control(&self) {
             let pid = std::process::id();
+            // A fixed time after this process started, however long ago it did: the file only
+            // has to be no older than its process.
+            let started = conductor_core::test_helpers::at("2100-01-01T00:00:00Z");
             let file = json!({
                 "pid": pid,
-                "startedAt": chrono::Utc::now().timestamp_millis(),
+                "startedAt": started.timestamp_millis(),
                 "bridgeSessionId": "session_mine",
             });
             std::fs::write(

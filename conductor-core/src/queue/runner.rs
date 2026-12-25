@@ -22,7 +22,10 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::already_fixed::AlreadyFixed;
-pub use super::change::{clear_holds, request_stop, withdraw_stop, StopWithdrawn};
+pub use super::change::{
+    clear_holds, clear_holds_at, request_stop, request_stop_at, withdraw_stop, withdraw_stop_at,
+    StopWithdrawn,
+};
 use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;

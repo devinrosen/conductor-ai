@@ -720,7 +720,7 @@ mod tests {
     fn a_failure_names_the_files_of_the_base_conflict() {
         let mark = runkon_queue::BaseConflict {
             files: vec!["a.rs".to_string(), "b.rs".to_string()],
-            since: chrono::Utc::now(),
+            since: crate::test_helpers::t0(),
         };
         assert_eq!(
             with_base_conflict_note("a check failed", "main", Some(&mark)),

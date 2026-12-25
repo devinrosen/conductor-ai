@@ -455,9 +455,9 @@ fn evaluate(
     delays: &mut StepDelays<'_>,
     awake: AwakeFor<'_>,
     exit_on: &[QueueWaitEvent],
+    now: DateTime<Utc>,
 ) -> Result<Evaluation> {
     let on = |event: QueueWaitEvent| exit_on.contains(&event);
-    let now = Utc::now();
     // An item the queue pause holds (#4040) isn't left to run while the pause lasts: a paused
     // queue with nothing in flight has nothing to run. That includes an `approved` item whose
     // merge is held after one the pause keeps from starting, and a settling item (#4220), whose
@@ -612,8 +612,8 @@ fn claim_delays(
     conn: &Connection,
     config: &QueueConfig,
     delayed: Vec<(QueueWaitItem, Vec<StepDelay>)>,
+    now: DateTime<Utc>,
 ) -> Vec<QueueWaitItem> {
-    let now = Utc::now();
     let mut reported = Vec::new();
     for (mut item, steps) in delayed {
         let step = steps.into_iter().find(|step| {
@@ -664,18 +664,20 @@ pub fn wait_for_queue(
         opts,
         &crate::process_utils::pid_is_alive,
         &crate::process_utils::awake_for,
+        &Utc::now,
         on_progress,
     )
 }
 
-/// [`wait_for_queue`], with `alive` deciding whether the runner's PID is a live process, and
-/// `awake` saying how long the machine has been awake.
+/// [`wait_for_queue`], with `alive` deciding whether the runner's PID is a live process, `awake`
+/// saying how long the machine has been awake, and `clock` giving the time of each poll.
 fn wait_with(
     conn: &Connection,
     config: &Config,
     opts: &QueueWaitOptions,
     alive: &dyn Fn(u32) -> bool,
     awake: AwakeFor<'_>,
+    clock: &dyn Fn() -> DateTime<Utc>,
     on_progress: &mut dyn FnMut(&QueueWaitProgress),
 ) -> Result<QueueWaitSummary> {
     let mut scope = HashSet::new();
@@ -687,7 +689,7 @@ fn wait_with(
         }
     }
     let scope = (!scope.is_empty()).then_some(scope);
-    let mut ignores = Ignores::resolve(conn, scope.as_ref(), &opts.ignore, Utc::now())?;
+    let mut ignores = Ignores::resolve(conn, scope.as_ref(), &opts.ignore, clock())?;
 
     let started = Instant::now();
     let mut last_progress = started;
@@ -703,7 +705,8 @@ fn wait_with(
         if let Some(ids) = &scope {
             items.retain(|i| ids.contains(&i.repo_id));
         }
-        let runner = runner_status_with(conn, Utc::now(), alive)?;
+        let now = clock();
+        let runner = runner_status_with(conn, now, alive)?;
         let evaluation = evaluate(
             conn,
             items,
@@ -712,8 +715,9 @@ fn wait_with(
             &mut delays,
             awake,
             &opts.exit_on,
+            now,
         )?;
-        let reported = claim_delays(conn, &config.queue, evaluation.delayed);
+        let reported = claim_delays(conn, &config.queue, evaluation.delayed, now);
         let silent = !runner.running && runner.pid.is_some_and(alive);
         let held = if silent {
             silent_since.get_or_insert_with(Instant::now).elapsed() < opts.silent_grace
@@ -983,12 +987,13 @@ mod tests {
     use crate::queue::check::{upsert_verdict, StoredVerdict};
     use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
-        add_items, edit_item, inherit_wait, park_item, remove_item, resolve_item, seed_runner_at,
+        add_items, edit_item, inherit_wait, park_item, resolve_item, seed_runner_at,
         set_merge_run, set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState,
         ItemCheck, ItemHold, SignOff, Verdict, DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
+        t0,
     };
     use crate::tickets::TicketSyncer;
 
@@ -1032,7 +1037,7 @@ mod tests {
         }
 
         fn runner_of(&self, pid: u32, age_secs: i64) {
-            let at = Utc::now() - chrono::Duration::seconds(age_secs);
+            let at = t0() - chrono::Duration::seconds(age_secs);
             seed_runner_at(&self.conn, pid, "test", chrono::Duration::minutes(1), at);
         }
 
@@ -1099,7 +1104,17 @@ mod tests {
             let alive = |pid| pid == RUNNER_PID;
             // Not asleep lately, whatever this machine did.
             let awake = || -> Option<Duration> { None };
-            wait_with(&self.conn, &self.config, opts, &alive, &awake, on_progress)
+            // Every poll is at `t0()`, the time the fixture seeds at.
+            let clock = t0;
+            wait_with(
+                &self.conn,
+                &self.config,
+                opts,
+                &alive,
+                &awake,
+                &clock,
+                on_progress,
+            )
         }
     }
 
@@ -1160,7 +1175,7 @@ mod tests {
         assert!(s.items.is_empty());
 
         for item in list_items(&f.conn).unwrap() {
-            remove_item(&f.conn, &item.id).unwrap();
+            crate::queue::change::remove_item_at(&f.conn, &item.id, t0()).unwrap();
         }
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::NothingToRun);
     }
@@ -1243,7 +1258,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+            let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
             let json = crate::queue::status_json(&entries, &RunnerStatus::default());
             let item = json["items"]
                 .as_array()
@@ -1341,7 +1356,7 @@ mod tests {
 
     /// The person request of the item in a snapshot; `None` when it isn't listed (finished).
     fn person_request_of(f: &Fixture, spec: &str) -> Option<PersonRequest> {
-        crate::queue::snapshot(&f.conn, &f.config)
+        crate::queue::snapshot_at(&f.conn, &f.config, t0())
             .unwrap()
             .into_iter()
             .find(|e| e.item.label() == spec)
@@ -1385,7 +1400,7 @@ mod tests {
 
         // A failure marked as being fixed: a failed request with a claim, which needs no person
         // until the mark runs out.
-        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, Utc::now()).unwrap();
+        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, t0()).unwrap();
         assert!(!needs(&f, "alpha#1"));
         let request = person_request_of(&f, "alpha#1").unwrap();
         assert_eq!(request.kind, crate::waits::PersonRequestKind::Failed);
@@ -1420,7 +1435,7 @@ mod tests {
         use crate::test_helpers::queue_fixture::mark_settling;
         let f = Fixture::new();
         f.set(QueueState::Merged, &["alpha#3"]);
-        let until = (Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+        let until = (t0() + chrono::Duration::seconds(90)).to_rfc3339();
         mark_settling(&f.conn, &f.id("alpha#1"), &until);
         mark_settling(&f.conn, &f.id("alpha#2"), "2000-01-01T00:00:00Z");
         for spec in ["alpha#1", "alpha#2"] {
@@ -1459,7 +1474,7 @@ mod tests {
     fn a_paused_queue_does_not_wait_for_a_settling_item() {
         let f = Fixture::new();
         f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
-        let until = (Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+        let until = (t0() + chrono::Duration::seconds(90)).to_rfc3339();
         crate::test_helpers::queue_fixture::mark_settling(&f.conn, &f.id("alpha#1"), &until);
         pause(&f, false);
         let s = f.wait(&["alpha"]);
@@ -1474,7 +1489,7 @@ mod tests {
     fn an_answered_gate_waiting_for_a_slot_shows_ready_and_keeps_gated() {
         let f = Fixture::new();
         f.gate("alpha#1", "run1", "human_approval", false);
-        let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+        let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
         let open = entries
             .iter()
             .find(|e| e.item.label() == "alpha#1")
@@ -1485,7 +1500,7 @@ mod tests {
 
         answer(&f, "run1");
         suspend_for_place(&f.conn, "run1", &PoolKey::new(AGENT_POOL), "implement");
-        let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+        let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
         let (pos, held) = entries
             .iter()
             .enumerate()
@@ -1532,7 +1547,7 @@ mod tests {
                 in_flight: false,
                 except: Vec::new(),
             },
-            Utc::now(),
+            t0(),
         )
         .unwrap();
     }
@@ -1587,7 +1602,7 @@ mod tests {
         assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::Timeout);
 
         // Resumed: the pending items are left to run again.
-        crate::queue::resume_queue(&f.conn, Utc::now()).unwrap();
+        crate::queue::resume_queue(&f.conn, t0()).unwrap();
         f.set(QueueState::Merged, &["alpha#2"]);
         let s = f.wait(&["alpha"]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
@@ -1828,7 +1843,7 @@ mod tests {
             "script" => "verify",
             _ => "implement",
         };
-        let started = Utc::now() - chrono::Duration::minutes(minutes);
+        let started = t0() - chrono::Duration::minutes(minutes);
         insert_test_wf_step(
             &f.conn,
             &format!("{run}-step"),
@@ -1890,7 +1905,7 @@ mod tests {
         // The next wait, of this watcher or another, goes on.
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
         // `queue status` shows it all the same.
-        let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+        let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
         let json = crate::queue::status_json(&entries, &RunnerStatus::default());
         let levels: Vec<_> = json["items"]
             .as_array()
@@ -1963,7 +1978,7 @@ mod tests {
             "script",
             "running",
             0,
-            &(Utc::now() - chrono::Duration::minutes(600)).to_rfc3339(),
+            &(t0() - chrono::Duration::minutes(600)).to_rfc3339(),
             None,
             None,
         );
@@ -2081,7 +2096,7 @@ mod tests {
 
     /// The `run_lag` of `spec` as `queue status` works it out.
     fn status_lag(f: &Fixture, spec: &str) -> Option<String> {
-        crate::queue::snapshot(&f.conn, &f.config)
+        crate::queue::snapshot_at(&f.conn, &f.config, t0())
             .unwrap()
             .into_iter()
             .find(|e| e.item.label() == spec)
@@ -2302,7 +2317,7 @@ mod tests {
         f.park("alpha#1", ParkedFrom::Run, None);
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Parked);
 
-        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, Utc::now()).unwrap();
+        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, t0()).unwrap();
         // Neither parked nor nothing to run: the item is left to run while it is fixed.
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
@@ -2339,7 +2354,7 @@ mod tests {
             verdict: Verdict::NotReady,
             questions: Some("1. Which API?\n2. Which version?".into()),
             run_id: None,
-            checked_at: Utc::now().to_rfc3339(),
+            checked_at: t0().to_rfc3339(),
         };
         upsert_verdict(&f.conn, &ticket_id, &verdict).unwrap();
         f.gate("alpha#2", "run2", "human_approval", false);
@@ -2646,11 +2661,12 @@ mod tests {
                 match remaining.len() {
                     1 => {
                         let last = crate::queue::QueuePlace::Last;
-                        crate::queue::move_items_to(&f.conn, std::slice::from_ref(&id), &last)
+                        let ids = std::slice::from_ref(&id);
+                        crate::queue::change::move_items_to_at(&f.conn, ids, &last, t0())
                             .unwrap();
                     }
                     2 => {
-                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, Utc::now())
+                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, t0())
                             .unwrap();
                     }
                     3 => edit_item(&f.conn, &id, |item| {
@@ -2720,7 +2736,7 @@ mod tests {
         f.set(QueueState::Running, &["alpha#1"]);
         f.set(QueueState::Merged, &["beta#9"]);
         f.park("alpha#2", ParkedFrom::Run, None);
-        crate::queue::mark_fixing(&f.conn, "alpha#2", "on it", None, Utc::now()).unwrap();
+        crate::queue::mark_fixing(&f.conn, "alpha#2", "on it", None, t0()).unwrap();
 
         // Each form of a ticket, and one named twice.
         let s = wait_ignoring(&f, &["alpha#1", "#9", "2", "1"]);
@@ -2791,7 +2807,7 @@ mod tests {
             "actor",
             "running",
             1,
-            &(Utc::now() - chrono::Duration::minutes(600)).to_rfc3339(),
+            &(t0() - chrono::Duration::minutes(600)).to_rfc3339(),
             None,
             None,
         );

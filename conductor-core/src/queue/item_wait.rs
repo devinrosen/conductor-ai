@@ -1785,7 +1785,7 @@ mod tests {
         assert_eq!(r.asker, Some(Subject::Run { id: "run1".into() }));
         assert!(one.needs_person());
 
-        let got = item_waits(&entries, &[], Some(&running()), &[], Utc::now());
+        let got = item_waits(&entries, &[], Some(&running()), &[], now());
         let two = crate::queue::resolve_item(&conn, "alpha#2").unwrap();
         assert_eq!(got.len(), 2);
         assert!(is_plan(got[0].as_ref().unwrap()));
@@ -1849,7 +1849,7 @@ mod tests {
             until: "2099-01-01T00:00:00Z".into(),
         });
         let mut e = entry(fixing.clone());
-        e.person_request = person_request(&fixing, None, None, None, Utc::now());
+        e.person_request = person_request(&fixing, None, None, None, now());
         assert!(e.person_request.is_some());
         assert!(!e.needs_person());
     }

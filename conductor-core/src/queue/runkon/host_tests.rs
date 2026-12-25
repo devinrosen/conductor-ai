@@ -167,7 +167,7 @@ fn decision(workflow: &str, admitted: bool, resets_at: Option<DateTime<Utc>>) ->
             resets_at_local: None,
         }),
         seven_day: None,
-        checked_at: Utc::now().to_rfc3339(),
+        checked_at: crate::test_helpers::t0().to_rfc3339(),
         probed: false,
         probe_error: None,
         message: "over the 5-hour threshold".into(),
@@ -216,7 +216,7 @@ impl FakeLauncher {
                 place,
                 &Holder::run(run_id, "start"),
                 Duration::days(30),
-                Utc::now(),
+                crate::test_helpers::t0(),
             )
             .unwrap();
         assert!(taken.is_applied(), "run {run_id}'s place was gone");
@@ -383,7 +383,7 @@ impl QueueLauncher for FakeLauncher {
         set_status(conn, run_id, "running");
         // The runner has the place already when it resumes a run because it got one.
         if let (Some(gate), ResumeReason::Died) = (&resume.gate_place, &resume.reason) {
-            take_gate_place(conn, &self.pools, run_id, gate, Utc::now());
+            take_gate_place(conn, &self.pools, run_id, gate, crate::test_helpers::t0());
         }
         Ok(())
     }
@@ -725,7 +725,7 @@ impl Fixture {
             max_rounds: 1,
             ..RunnerConfig::default()
         };
-        Self::build_on(config, runner, Utc::now())
+        Self::build_on(config, runner, crate::test_helpers::t0())
     }
 
     /// [`Self::build`] with the runner's settings `runner`, its clock starting at `now`.
@@ -1285,7 +1285,7 @@ impl Fixture {
     }
 
     fn end_run(&self, run_id: &str, status: &str, error: &str, ago_secs: i64) {
-        let ended = Utc::now() - Duration::seconds(ago_secs);
+        let ended = self.now.get() - Duration::seconds(ago_secs);
         self.conn
             .execute(
                 "UPDATE workflow_runs SET status = ?2, error = ?3, ended_at = ?4 WHERE id = ?1",
@@ -1326,7 +1326,7 @@ impl Fixture {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let reset = (Utc::now() + Duration::hours(1)).timestamp();
+        let reset = (self.now.get() + Duration::hours(1)).timestamp();
         let at = DateTime::parse_from_rfc3339(&started).unwrap() + Duration::seconds(1);
         insert_test_agent_run_with(
             &self.conn,

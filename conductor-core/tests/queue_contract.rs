@@ -15,7 +15,7 @@ use conductor_core::notify::{
 };
 use conductor_core::queue::pools;
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
-use conductor_core::test_helpers::open_test_db_file;
+use conductor_core::test_helpers::{open_test_db_file, t0};
 use conductor_core::test_helpers::queue_fixture as fx;
 
 conductor_core::isolate_test_home!();
@@ -111,7 +111,7 @@ fn queue_pools() {
     goldens.know(&fixture.names);
 
     let ops = pools::open_pools_of(&conn).unwrap();
-    let list = pools::list_pools(&ops, chrono::Utc::now()).unwrap();
+    let list = pools::list_pools(&ops, t0()).unwrap();
     let mut list = serde_json::to_value(&list).unwrap();
     // The running steps in no pool (#4189) have tests of their own; the golden is runkon's list.
     let unpooled = list.as_object_mut().unwrap().remove("unpooled");
@@ -131,7 +131,7 @@ fn pool_assignments() {
     let mut goldens = Goldens::new(env!("CARGO_MANIFEST_DIR"), "queue_contract");
 
     let queue = Config::default().queue;
-    let overview = pools::pool_overview(&conn, &queue, chrono::Utc::now()).unwrap();
+    let overview = pools::pool_overview(&conn, &queue, t0()).unwrap();
     let mut overview = serde_json::to_value(&overview).unwrap();
     assert!(overview["pools"].is_array(), "the pools are beside them");
     assert!(overview["unpooled"].is_array(), "and the steps in no pool");
