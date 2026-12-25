@@ -22,6 +22,7 @@ pub mod server;
 pub mod state;
 pub mod step_progress;
 pub mod tailscale;
+pub mod ticket_sync;
 
 #[cfg(test)]
 pub mod test_helpers;
