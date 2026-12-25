@@ -196,9 +196,14 @@ pub fn sync_repo_sources(
     let syncer = TicketSyncer::new(conn).with_hooks(config.notify_hooks());
     for (source_type, source) in sources {
         let result = source.and_then(|ts| {
-            apply_source(conn, &syncer, repo.id, repo.slug, ts.source_type_str(), || {
-                fetch.fetch(&ts, token)
-            })
+            apply_source(
+                conn,
+                &syncer,
+                repo.id,
+                repo.slug,
+                ts.source_type_str(),
+                || fetch.fetch(&ts, token),
+            )
         });
         let sync = SourceSync {
             repo_id: repo.id.to_string(),
@@ -422,9 +427,14 @@ mod tests {
         // No repo registered: the foreign key fails.
         let conn = create_test_conn();
         let syncer = TicketSyncer::new(&conn);
-        let result = apply_source(&conn, &syncer, "nonexistent-repo", "test-repo", "github", || {
-            Ok(vec![make_ticket("1", "Test")])
-        });
+        let result = apply_source(
+            &conn,
+            &syncer,
+            "nonexistent-repo",
+            "test-repo",
+            "github",
+            || Ok(vec![make_ticket("1", "Test")]),
+        );
         assert!(result.is_err());
     }
 
@@ -569,10 +579,14 @@ mod tests {
         let conn = create_test_conn();
         two_repos(&conn);
         let fetch = StubFetch::new();
-        let round = sync_all_repos_with(&conn, &Config::default(), &fetch, |_| {
-            ControlFlow::Break(())
-        })
-        .unwrap();
+        let round =
+            sync_all_repos_with(
+                &conn,
+                &Config::default(),
+                &fetch,
+                |_| ControlFlow::Break(()),
+            )
+            .unwrap();
         assert_eq!(round.sources.len(), 1);
         assert_eq!(fetch.fetches.get(), 1);
     }
@@ -588,8 +602,8 @@ mod tests {
         fetch.fail_owner_repo = vec!["a"];
         fetch.message = "no access to acme/a".into();
 
-        let round = sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(()))
-            .unwrap();
+        let round =
+            sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(())).unwrap();
         log.record(&round);
         assert_eq!(ticket_count(&conn, "ra"), 0);
         assert_eq!(ticket_count(&conn, "rb"), 1, "repo-b is synced");
@@ -597,8 +611,8 @@ mod tests {
         assert!(!log.is_failing("rb"));
 
         // The same error again: no second WARN.
-        let round = sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(()))
-            .unwrap();
+        let round =
+            sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(())).unwrap();
         log.record(&round);
         logs_assert(|lines: &[&str]| {
             match warns_of(lines, "ticket sync of repo-a (github) failed: ") {
@@ -609,11 +623,14 @@ mod tests {
 
         // Another error warns again.
         fetch.message = "rate limited".into();
-        let round = sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(()))
-            .unwrap();
+        let round =
+            sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(())).unwrap();
         log.record(&round);
         logs_assert(|lines: &[&str]| {
-            match warns_of(lines, "ticket sync of repo-a (github) failed: ticket sync error: rate limited") {
+            match warns_of(
+                lines,
+                "ticket sync of repo-a (github) failed: ticket sync error: rate limited",
+            ) {
                 1 => Ok(()),
                 n => Err(format!("{n} WARN lines for the new error, not 1")),
             }
@@ -621,19 +638,22 @@ mod tests {
 
         // A success clears it, so the old error warns again after it.
         fetch.fail_owner_repo.clear();
-        let round = sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(()))
-            .unwrap();
+        let round =
+            sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(())).unwrap();
         log.record(&round);
         assert!(!log.is_failing("ra"));
         assert_eq!(ticket_count(&conn, "ra"), 1);
 
         fetch.fail_owner_repo = vec!["a"];
         fetch.message = "no access to acme/a".into();
-        let round = sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(()))
-            .unwrap();
+        let round =
+            sync_all_repos_with(&conn, &config, &fetch, |_| ControlFlow::Continue(())).unwrap();
         log.record(&round);
         logs_assert(|lines: &[&str]| {
-            match warns_of(lines, "ticket sync of repo-a (github) failed: ticket sync error: no access to acme/a") {
+            match warns_of(
+                lines,
+                "ticket sync of repo-a (github) failed: ticket sync error: no access to acme/a",
+            ) {
                 2 => Ok(()),
                 n => Err(format!("{n} WARN lines for the first error, not 2")),
             }
@@ -664,7 +684,11 @@ mod tests {
         })
         .unwrap();
         assert!(round.sources.iter().all(|s| s.result.is_ok()), "{round:?}");
-        assert_eq!(writes.get(), 2, "both fetches wrote from the other connection");
+        assert_eq!(
+            writes.get(),
+            2,
+            "both fetches wrote from the other connection"
+        );
     }
 
     #[test]
