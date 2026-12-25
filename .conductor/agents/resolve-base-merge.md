@@ -25,15 +25,18 @@ Rules:
 - **Merge, never rebase.** Don't amend, squash or force-push, and don't run `git pull` or `git fetch`. The result must be exactly one new commit, a merge of `origin/{{base_branch}}` into the current head.
 - **Change only the files that conflict.** If the two sides no longer fit together somewhere else (a renamed function, a changed signature), change another file only where the code wouldn't build otherwise, and say so in your context. The renumbering under *Migration versions* is the other exception.
 - **Migration versions.** When both sides add a migration with the same version, the base keeps its version: the migration already on `origin/{{base_branch}}` stays as it is. This branch's migration is renumbered to the next free version, the first one above every version on either side. Renumber it everywhere it is named, conflicting or not: the version constant, the migration's file or function name and the version it records, tests that assert the version or the version history, docs that list the versions, and changelog fragments. This holds for any versioned schema, not only conductor's own: numbered migration files, a schema-version constant such as runkon's `QUEUE_SCHEMA_VERSION`, or a `user_version` a store sets. Keep both migrations, and name the old and new version in your context.
+- **Take the conflicts from git, never from a search for markers.** The conflicting files are those `git diff --name-only --diff-filter=U` lists, and the conflicts are the hunks git wrote in them. Never find a conflict by searching for lines like `<<<<<<<`, `=======` or `>>>>>>>`: a file can hold such lines as data, test fixtures for example, and an edit that runs from one of those to a real conflict deletes everything between them. Edit only inside the hunks git reports.
+- **Name every removal outside a conflict.** The next step compares your merge with git's automatic merge and refuses one that loses more than 20 lines outside the conflicts in one file, or deletes a file outside a conflict. Smaller changes there go on to the review with a list of their files.
 - **Don't push.** The next step checks the commit and pushes it. The result is then reviewed and verified again.
 
 Steps:
 1. If `git status` shows a merge in progress, an earlier attempt was cut short: run `git merge --abort` first.
 2. Run `git merge --no-edit origin/{{base_branch}}`.
-3. For each conflicting file, read both sides and what each was for (`git log --merge -p -- <file>`). Keep the intent of both, and remove every conflict marker. Then `git add <file>`.
+3. List the conflicting files with `git diff --name-only --diff-filter=U`. For each, read both sides and what each was for (`git log --merge -p -- <file>`). Resolve only the hunks git marked, keep the intent of both, and remove the conflict markers git wrote. Then `git add <file>`.
 4. Build or check the affected code if the repo has a quick way to do it.
-5. Commit with `git commit --no-edit`, and check that `git status` is clean.
-6. Emit no markers. List in your context each file you resolved and how.
+5. Before committing, compare the result with git's automatic merge: run `auto=$(git merge-tree --write-tree HEAD MERGE_HEAD | head -n 1)`, then `git diff "$auto"`. Every `-` line outside a conflict hunk is a removal you made: undo it unless the two sides can't fit together without it.
+6. Commit with `git commit --no-edit`, and check that `git status` is clean.
+7. Emit no markers. List in your context each file you resolved and how, and name every removal outside a conflict: the file and what was removed.
 
 If a conflict is too ambiguous to resolve safely, run `git merge --abort`, commit nothing, and emit the `failed` marker with the files and the reason.
 

@@ -3,6 +3,8 @@
 
 Usage: passed-tests.py OUT_DIR JUNIT...
 
+One JUnit file per CI test partition, any number of them.
+
 Writes OUT_DIR/passed-tests.txt and OUT_DIR/failed-tests.txt, one `<binary ID> <test name>` per
 line, sorted. CI uploads the folder as the `passed-tests` artifact, and
 .conductor/scripts/ci-check-result.sh --report reads it (pipeline/README.md, "What CI already

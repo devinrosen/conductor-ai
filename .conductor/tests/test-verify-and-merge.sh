@@ -964,6 +964,26 @@ assert_jq ".head_sha == \"$merged\" and .head_sha != \"$head\" and .pr_number ==
 assert_jq '.required_checks == "Clippy,Test,Docs" and .linked_issues == "1 2"'
 assert_eq "$merged" "$(git rev-parse HEAD)" "local head unchanged"
 
+case_begin "a base merge made at approval: check-pr-ready pushes nothing and the review counts for the merged head"
+new_case
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+# ci-at-approval's own step (#4417), on the reviewed commit.
+run_script merge-base-at-approval.sh FEATURE_BASE_BRANCH=release/0.22.2 HEAD_SHA="$head" DRY_RUN=false
+assert_exit 0
+assert_marker base_merged
+merged=$(git rev-parse HEAD)
+[ "$merged" != "$head" ] || fail "merge-base-at-approval made no merge"
+pushed=$(git -C "$origin" rev-parse refs/heads/feature)
+assert_eq "$merged" "$pushed" "origin's feature after the approval's merge"
+set_pr ".headRefOid = \"$merged\""
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker base_merged
+assert_no_marker needs_rereview
+assert_jq ".head_sha == \"$merged\" and .merged_from == \"$head\""
+assert_eq "$pushed" "$(git -C "$origin" rev-parse refs/heads/feature)" "origin's feature after check-pr-ready"
+assert_eq "$merged" "$(git rev-parse HEAD)" "local head"
+
 case_begin "earlier base merge, AUTO_REREVIEW=false: still predates head"
 merged_head_case
 run_ready
@@ -4940,6 +4960,7 @@ assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 merge_base
 run_push_merge DRY_RUN=true
 assert_exit 0
+assert_jq '.outside_conflicts == ""'
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 
 case_begin "sync-base: a git failure is an error, not a force-push"
@@ -5120,6 +5141,168 @@ run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
 assert_exit 0
 assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
 assert_pushed
+
+# --- push-base-merge.sh: lines lost outside the conflicts git reported (#4407) ---
+
+# data_t_sh VERSION_LINE [DROP] — t.sh: three marker lines kept as test data, 40 filler lines
+# (without the first DROP of them) and a version line.
+data_t_sh() {
+  local i
+  printf '%s\n' '<<<<<<< HEAD' '=======' '>>>>>>> base"'
+  for ((i = 1; i <= 40; i++)); do [ "$i" -le "${2:-0}" ] || echo "case $i"; done
+  printf '%s\n' "$1"
+}
+# data_conflict_case — sync_case with t.sh (data_t_sh), VERSION and gone.txt on both sides.
+# Then feature sets the version to v3 and edits gone.txt, and the base sets it to v2 and deletes
+# gone.txt: one real conflict at the end of t.sh, below its data markers, and a modify/delete
+# conflict on gone.txt. VERSION and README.md have none. Sets $head to feature's reviewed head.
+data_conflict_case() {
+  sync_case
+  git checkout -q main
+  printf '%s\n' "$(data_t_sh "version v1")" > t.sh
+  echo 1.0 > VERSION
+  echo gone > gone.txt
+  git add -A && git commit -q -m "base: t.sh" && git push -q origin main:release/0.22.2 \
+    && git checkout -q feature && git merge -q --no-edit main >/dev/null || die "data_conflict_case failed"
+  printf '%s\n' "$(data_t_sh "version v3")" > t.sh
+  echo edited > gone.txt
+  git add -A && git commit -q -m "feature: v3"
+  review_head
+  git checkout -q main
+  printf '%s\n' "$(data_t_sh "version v2")" > t.sh
+  git rm -q gone.txt
+  git commit -q -am "base: v2" && git push -q origin main:release/0.22.2 && git checkout -q feature \
+    || die "data_conflict_case failed"
+}
+# resolve_data T_SH [COMMAND] — merge origin's base into feature, write T_SH as t.sh, keep the
+# base's deletion of gone.txt, run COMMAND (more of the resolution) and commit.
+resolve_data() {
+  git fetch -q origin
+  git merge -q --no-commit --no-ff "origin/$BASE" >/dev/null 2>&1
+  printf '%s\n' "$1" > t.sh
+  git rm -q --ignore-unmatch gone.txt >/dev/null 2>&1
+  rm -f gone.txt
+  [ -z "${2:-}" ] || eval "$2"
+  git add -A && git commit -q --no-edit || die "resolve_data failed"
+}
+
+case_begin "push-base-merge: marker data with one real conflict further down, everything between them removed: refused, naming the file and the lines (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 40)"
+run_push_merge
+assert_refused
+assert_stderr_contains "the merge of $BASE removes lines outside the conflicts git reported: t.sh (40 lines)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a resolution that only edits the conflict is pushed, the data markers kept (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")"
+run_push_merge
+assert_exit 0
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+assert_jq '.outside_conflicts == ""'
+assert_pushed
+[ ! -e gone.txt ] || fail "gone.txt is back"
+
+case_begin "push-base-merge: a version change in a file without conflicts is pushed and listed (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")" 'echo 1.1 > VERSION'
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == "VERSION (1 line removed)"'
+assert_context_contains "It also changed lines outside the conflicts in: VERSION (1 line removed)."
+assert_pushed
+
+case_begin "push-base-merge: a file deleted outside a conflict is refused; one a parent deleted is not (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")" 'git rm -q README.md'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: README.md (deleted)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+git reset -q --hard "$head"
+resolve_data "$(data_t_sh "version v2+v3")"
+git cat-file -e "HEAD^1:gone.txt" || fail "feature lacks gone.txt"
+if git cat-file -e HEAD:gone.txt 2>/dev/null; then fail "the resolution kept gone.txt"; fi
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == ""'
+assert_pushed
+
+case_begin "push-base-merge: RESTORE_ON_REFUSE restores the checkout after lines lost outside the conflicts (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 40)"
+run_push_merge CONFLICT_FILES="gone.txt, t.sh" RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "outside the conflicts git reported: t.sh (40 lines) (conflicts in: gone.txt, t.sh)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
+
+case_begin "push-base-merge: 20 lines lost outside the conflicts are pushed and listed, 21 are refused (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 20)"
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == "t.sh (20 lines removed)"'
+assert_pushed
+git reset -q --hard "$head"
+git push -q -f origin feature
+resolve_data "$(data_t_sh "version v2+v3" 21)"
+run_push_merge
+assert_refused
+assert_stderr_contains "t.sh (21 lines)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: an agent's own markers are refused beside marker data (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "<<<<<<< HEAD
+version v3
+=======
+version v2
+>>>>>>> origin/$BASE")"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in t.sh"
+git reset -q --hard "$head"
+resolve_data "$(data_t_sh '>>>>>>> base"')"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in t.sh"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a failing merge-tree is an error and pushes nothing (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")"
+real_git=$(command -v git)
+printf '#!/bin/sh\nfor a; do [ "$a" != merge-tree ] || exit 128; done\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "could not compare the merge of $BASE with git's own"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+rm "$stub/bin/git"
+
+case_begin "hand_changed_files: a failing diff-tree keeps its exit code in BASE_MERGE_ERROR (#4407)"
+hc=$(mktemp -d "${TMPDIR:-/tmp}/hand_changed_case.XXXXXX")
+(
+  cd "$hc" && git init -q -b main . && git config user.email t@t && git config user.name t
+  echo a > f && git add f && git commit -qm base
+  git checkout -qb side && echo b > g && git add g && git commit -qm side
+  git checkout -q main && echo c > h && git add h && git commit -qm main
+  git merge -q --no-ff -m merge side
+  real_git=$(command -v git)
+  mkdir bin && printf '#!/bin/sh\n[ "$1" != diff-tree ] || exit 128\nexec "%s" "$@"\n' "$real_git" > bin/git
+  chmod +x bin/git
+  PATH="$hc/bin:$PATH"
+  # shellcheck source=/dev/null
+  . "$SCRIPTS/lib-base-merge.sh"
+  hand_changed_files HEAD && echo "unexpected success" && exit 1
+  printf '%s' "$BASE_MERGE_ERROR"
+) > "$hc.out" 2>&1
+assert_eq "git diff-tree exited 128" "$(cat "$hc.out")" "BASE_MERGE_ERROR"
+rm -rf "$hc" "$hc.out"
 
 # --- acceptance-fix.sh: the one fix after a failed verification (#3876) ---
 
@@ -6194,8 +6377,8 @@ grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conf
 grep -qE '^    ask_sign_off default = "false"$' "$child" || fail "resolve-base-conflict.wf: no ask_sign_off input defaulting to false (#4301)"
 grep -qF 'ASK_SIGN_OFF = "{{ask_sign_off}}"' "$child" || fail "resolve-base-conflict.wf: rereview-outcome doesn't get ASK_SIGN_OFF (#4301)"
 review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
-grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
-grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
+grep -qE 'scope += "\{\{rereview_scope\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
+grep -qE 'since += "\{\{rereview_since\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
@@ -6240,12 +6423,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.10.0 since #4412, a verify that passed with nothing to push (1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.11.0 since #4407, the lines lost outside a base conflict (1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.3.0 since #4410 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 #4367,
 # the branch where CI tests the merged head; 1.3.0 each suite once, and nothing after a failed one).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.10.0 merge-prepared:1.3.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.11.0 merge-prepared:1.3.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6471,7 +6654,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.10.0 merge-prepared:1.3.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.11.0 merge-prepared:1.3.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
