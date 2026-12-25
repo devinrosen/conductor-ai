@@ -51,6 +51,7 @@ flowchart TD
         QIP["queue.item_parked"]
         QE["queue.empty"]
         QNR["queue.items_not_ready"]
+        QDH["queue.disk_hold"]
         QP["pool.granted / pool.waiting"]
         QR["run.suspended / run.resumed"]
     end
@@ -582,6 +583,18 @@ The milestone queue checked its new tickets, and some aren't ready: each is held
 | `RUNKON_NOTIFY_FIELD_TICKET_URLS` | yes | Space-separated URLs of the held tickets, in the order of `tickets` |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `queue.disk_hold`
+
+The queue runner holds new work: the file system of the worktrees or of the temp folder has less free space than `[queue] min_free_disk_gb`, so no new ticket run and no new `compute` step starts until there is room; runs in flight go on; fires once per hold.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_PATH` | yes | The folder whose file system is short of space: `[general] workspace_root` or the temp folder |
+| `RUNKON_NOTIFY_FIELD_FREE_GB` | yes | The free space on it, in GB, to one decimal |
+| `RUNKON_NOTIFY_FIELD_MIN_FREE_GB` | yes | The limit, `[queue] min_free_disk_gb` |
+| `RUNKON_NOTIFY_FIELD_SINCE` | yes | RFC 3339 time the hold began |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 #### `pool.granted`
 
 A queue item or a waiting run got its place in a pool. (not sent to a hook with `on = "*"`)
@@ -644,6 +657,8 @@ The queue resumed a run. (not sent to a hook with `on = "*"`)
 `queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, closed as already fixed, failed, waiting or cancelled). The body counts the failed items, the sign-offs, the already-fixed items to confirm and the items waiting on another apart; `parked` and `parked_tickets` hold them together, and `closed` counts the items closed as already fixed. A runner started on an idle queue says nothing. An item marked as being fixed counts as left to run, so the event waits until its mark ends. Each parked item is sorted by its person request: a failure, a sign-off or an already-fixed item; a failure being fixed or a dependency park waits; a ticket held as not ready is in none of the lists. See [queue.md](queue.md).
 
 `queue.items_not_ready` fires from the queue runner once it has checked every new ticket and some are held as not ready (#3872). One event lists all the held tickets: the body gives each one's first question, `tickets` and `ticket_urls` list them. Held tickets get no `queue.item_parked` of their own. It is deduped on the held items and the version of each ticket that was checked, so a restart says nothing new, and a ticket that changed and is held again is announced again. See [Checking tickets before they start](queue.md#checking-tickets-before-they-start).
+
+`queue.disk_hold` fires from the queue runner when free space on the file system of `[general] workspace_root`, or of the runner's temp folder, falls below `[queue] min_free_disk_gb` (#4449). `path` names the folder that is short, `free_gb` how much it has left. Until there is room again the runner starts no new ticket run and no new `compute` step; runs in flight go on. It fires once per hold: deduped on the time the hold began, which a restarted runner carries over, so neither a poll nor a restart announces it again. Once the hold ends by itself, the next one is announced again. See [Disk space holds](queue.md#disk-space-holds).
 
 `pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are the queue runner's events about places in the queue's pools and resumed runs (#4020, #4021; [Gates and slots](queue.md#gates-and-slots)). They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped. `run.resumed` with the reason `died` also fires for a run outside the queue, and takes the place of `workflow_run.orphan_resumed` and `workflow_run.reaped`: only the queue runner resumes a dead run now ([After a restart](queue.md#after-a-restart)).
 

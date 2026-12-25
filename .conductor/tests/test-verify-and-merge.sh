@@ -3881,6 +3881,32 @@ assert_jq ".first_verification | fromjson | .head == \"$head\""
 assert_comment_has 'Verdict: `fail`'
 assert_comment_has "$FIX_LINE"
 
+case_begin "post-verification: a failure on a full disk posts the report and stops without a fix, even with AUTO_FIX=true (#4449)"
+for report in \
+  '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"cargo test: No space left on device"}],"summary":"the build broke"}' \
+  '{"verified":false,"issues":[1],"criteria":[],"checks":[{"command":"cargo nextest","result":"fail","excerpt":"error: could not write (os error 28)"}],"summary":"a check failed"}'; do
+  new_case
+  run_post "$report" AUTO_FIX=true
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "the disk is full (No space left on device) during verification"
+  assert_stderr_contains "no fix was tried: free disk space, then resume the run from the step that ran the checks"
+  assert_eq "" "$(flow_output)" "flow output"
+  assert_comment_has 'Verdict: `fail`'
+  assert_comment_lacks "$FIX_LINE"
+done
+
+case_begin "post-verification: a full disk named only in CHECKS_REPORT stops without a fix; a passing criterion that mentions it doesn't (#4449)"
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true CHECKS_REPORT='| `cargo build` | fail | `abc1234` | No space left on device |'
+assert_exit 1
+assert_stderr_contains "the disk is full"
+assert_eq "" "$(flow_output)" "flow output"
+new_case
+run_post "$(echo "$BAD_REPORT" | jq -c '.criteria += [{"criterion":"disk errors are named","status":"pass","evidence":"prints No space left on device"}]')" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+
 case_begin "post-verification: try_fix carries failed checks and defects, cut short; defects render (#3876)"
 new_case
 long=$(jq -nr '"x" * 2000')

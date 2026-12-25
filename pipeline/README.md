@@ -2756,8 +2756,15 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   before. The command takes `--stage`, `--summary`, `--defer`, `--passed-suites`, `--base`,
   `--repo` and `--config` for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
-  The one exception is a runner too old to have `pipeline verify` (conductor older than
-  0.38.0): no result, and a non-zero exit.
+  There are two exceptions, both with no result and a non-zero exit. A runner too old to have
+  `pipeline verify` (conductor older than 0.38.0). And a check that failed on a full disk
+  (#4449), whose output says `No space left on device` or `os error 28`. The command then stops
+  and exits 75, with a stderr line that says the disk is full. It records no stage result, so the
+  stage step fails and no fix agent starts. Once there is space, a plain resume runs the stage
+  again. `pipeline acceptance-checks` does the same, and `acceptance-checks.sh` fails its step
+  with a line that says so. `post-verification.sh` starts no `fix-failed-verification` for a
+  report whose failure shows a full disk (`lib-disk-full.sh`). An override that wraps the command
+  must pass exit 75 on.
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,

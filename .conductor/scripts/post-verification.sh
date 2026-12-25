@@ -65,6 +65,12 @@
 # skipped, with why (#4364), shown under "Checks before the verification". Unset, empty or an
 # unfilled `{{...}}` placeholder shows nothing.
 #
+# A full disk (#4449): when a failed criterion's evidence, or a failed or incomplete check's
+# command or excerpt (of the report, which a SUITE_REPORT is), or CHECKS_REPORT, says `No space
+# left on device` or `os error 28` (lib-disk-full.sh), the failure isn't the change's. The report
+# is posted, no fix is tried (no try_fix, even with AUTO_FIX), and the run stops with a reason
+# that says the disk is full and from which step to resume once there is space.
+#
 # A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
 # a person before the merge and those that can only be checked after it (#3778); neither stops
 # the first check. merge-gate.sh opens the gate for the first kind.
@@ -85,6 +91,8 @@ source "$(lib_path lib-dirty-tree.sh)"
 source "$(lib_path lib-check-text.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
+# shellcheck source=lib-disk-full.sh
+source "$(lib_path lib-disk-full.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -168,10 +176,23 @@ VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
        and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "incomplete")] | length) > 0
   then "incomplete"
   else "fail" end')
+# A failure on a full disk (#4449) is nobody's to fix: a person frees space and resumes.
+DISK_FULL=""
+if [ "${VERDICT}" != "pass" ]; then
+  FAILED_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
+    [ (.criteria[] | select(crit_status == "fail") | (.evidence // "")),
+      ((.checks // [])[] | select(type == "object")
+        | select((.result // "") | tostring | ascii_downcase | IN("fail", "incomplete"))
+        | "\(.command // "") \(.excerpt // "")") ]
+    | map(tostring) | join("\n")') || FAILED_TEXT=""
+  if disk_full_in "${FAILED_TEXT}" "${CHECKS_REPORT:-}"; then
+    DISK_FULL=1
+  fi
+fi
 # One fix attempt: only for a real failure (a criterion or a check failed), never in a dry run,
-# after a fix, or after a conflicting base merge (SHOWN_CRITERIA).
+# after a fix, after a conflicting base merge (SHOWN_CRITERIA), or on a full disk.
 TRY_FIX=false
-if [ "${VERDICT}" = "fail" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" != "true" ] \
+if [ "${VERDICT}" = "fail" ] && [ -z "${DISK_FULL}" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" != "true" ] \
   && [ "${DRY_RUN}" != "true" ] && [ -z "${SHOWN_CRITERIA+set}" ] \
   && echo "${PRIOR_OUTPUT}" | jq -e "${CRITERIA_JQ_DEFS}"'
     ([.criteria[] | select(crit_status == "fail")] | length)
@@ -273,6 +294,9 @@ else
   fi
 fi
 
+if [ -n "${DISK_FULL}" ]; then
+  refuse "the disk is full (No space left on device) during verification on ${HEAD_SHA:0:7}; nothing failed in the change and no fix was tried: free disk space, then resume the run from the step that ran the checks (a resume of this step stops here again); PR #${PR_NUMBER} left open"
+fi
 if [ "${VERDICT}" = "incomplete" ]; then
   # The brief starts such a summary with "verification incomplete:"; don't say it twice.
   refuse "verification incomplete: $(echo "${PRIOR_OUTPUT}" | jq -r '(.summary // "see the report") | tostring | sub("^verification incomplete:\\s*"; ""; "i")'); nothing failed, so a resume or a hand merge is safe once the cut-short check passes; PR #${PR_NUMBER} left open"

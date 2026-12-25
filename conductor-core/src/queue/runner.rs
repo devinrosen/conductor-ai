@@ -185,6 +185,45 @@ pub struct RunnerStatus {
     /// The process that serves runs started outside the queue that wait for a place, while no
     /// queue runner does (#4086). It starts no queued work. `null` when there is none.
     pub outside_runner: Option<OutsideRunner>,
+    /// The disk space hold in force (#4449), `null` when there is none: a file system the queue
+    /// builds on has less free space than `[queue] min_free_disk_gb`. While it is set the runner
+    /// starts no new ticket run and gives no new `compute` place; runs in flight go on. It ends by
+    /// itself at the first poll with enough room.
+    pub disk_hold: Option<DiskHold>,
+}
+
+/// The queue holds new work because a file system it builds on is nearly full (#4449).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DiskHold {
+    /// The folder whose file system is short: `[general] workspace_root` or the runner's temp
+    /// folder.
+    pub path: String,
+    /// Its free space in GB, rounded down to one decimal.
+    pub free_gb: f64,
+    pub free_bytes: u64,
+    /// The limit, `[queue] min_free_disk_gb`.
+    pub min_free_gb: u64,
+    /// When the hold began (RFC 3339).
+    pub since: String,
+}
+
+// `free_gb` is always a finite reading.
+impl Eq for DiskHold {}
+
+impl DiskHold {
+    /// `<path> has 12.3 GB free, below [queue] min_free_disk_gb = 20`
+    pub fn describe(&self) -> String {
+        format!(
+            "{} has {:.1} GB free, below [queue] min_free_disk_gb = {}",
+            self.path, self.free_gb, self.min_free_gb
+        )
+    }
+
+    /// Why an item doesn't start while it holds.
+    pub fn reason(&self) -> String {
+        format!("waits for disk space: {}", self.describe())
+    }
 }
 
 /// How long the runner's lease lasts. The runner renews it at every poll and during a long one,
@@ -217,6 +256,10 @@ pub(super) struct RunnerNotes {
     pub(super) hold_message: Option<String>,
     /// The first error of the last poll.
     pub(super) last_error: Option<String>,
+    /// The disk space hold in force (#4449). Runs in their own processes read it to hold their
+    /// `compute` places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) disk_hold: Option<DiskHold>,
 }
 
 /// The stored notes; notes that can't be read count as none.
@@ -263,6 +306,7 @@ pub fn runner_status_with(
         pool_processes: pool_processes(&views),
         queue_stopped_at: read_stopped(conn)?,
         outside_runner: outside_runner_with(conn, now, alive)?,
+        disk_hold: notes.disk_hold,
         ..RunnerStatus::default()
     };
     if let Some(record) = record {
@@ -549,6 +593,12 @@ pub(super) fn handoff_end(
     }
 }
 
+/// How a park reason starts when the step failed on a full disk (#4449).
+pub(crate) const FULL_DISK: &str = "the disk is full (No space left on device)";
+/// What a person does about it.
+const FULL_DISK_RETRY: &str =
+    "free disk space, then `conductor queue retry` resumes the run where it stopped";
+
 /// How a run that ended badly is worded: its reason and the step it failed at. `workflow` names
 /// a hand-off's workflow; `None` is a ticket run. `None` for a class that isn't a failure.
 fn run_failure(
@@ -568,6 +618,12 @@ fn run_failure(
         let reason = match &step {
             Some(step) => format!("{at}{what} at {step}: {why}"),
             None => format!("{run} {what}: {why}"),
+        };
+        // The failure isn't the ticket's own (#4449).
+        let reason = if crate::disk::mentions_full_disk(why) {
+            format!("{FULL_DISK}: {reason}; {FULL_DISK_RETRY}")
+        } else {
+            reason
         };
         Some((reason, step))
     };

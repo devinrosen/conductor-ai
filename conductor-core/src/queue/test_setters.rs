@@ -391,6 +391,13 @@ pub fn seed_usage_hold(conn: &Connection, until: DateTime<Utc>, message: &str) {
     write_notes(conn, &notes).unwrap();
 }
 
+/// The runner holds new work for disk space (#4449), as `hold` says.
+pub fn seed_disk_hold(conn: &Connection, hold: Option<super::DiskHold>) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.disk_hold = hold;
+    write_notes(conn, &notes).unwrap();
+}
+
 /// The runner's last poll failed with `error`.
 pub fn seed_runner_error(conn: &Connection, error: &str) {
     let mut notes = read_notes(conn).unwrap();

@@ -4,6 +4,7 @@
 //! [`QueueDriver::poll`] runs them in the live queue's order. Before the poll, so that it starts
 //! nothing they would have stopped:
 //!
+//! 0. The free disk space is read (#4449): below `[queue] min_free_disk_gb` nothing new starts.
 //! 1. An item parked at merge whose PR a person merged is done (#3880), and a held one whose PR
 //!    was closed is a failed merge (#3920).
 //! 2. The items behind a parked one say so, or stop saying it.
@@ -316,7 +317,8 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 11] = [
+        let before: [(&str, Pass); 12] = [
+            ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -412,6 +414,7 @@ impl QueueDriver {
             hold_until: until.map(|t| t.to_rfc3339()),
             hold_message: message,
             last_error,
+            disk_hold: self.host.disk_hold(),
         };
         if notes != self.notes {
             write_notes(conn, &notes).map_err(host_error)?;
@@ -430,6 +433,28 @@ impl QueueDriver {
         if let Err(e) = noted {
             tracing::warn!("queue: noting the failed poll: {e}");
         }
+    }
+
+    /// Read the free disk space, and hold new work while it is short (#4449). A hold that began is
+    /// announced, and noted at once, so that the `compute` pool holds its places in this poll.
+    fn check_disk(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let began = host.check_disk(now, || {
+            read_notes(conn).ok().and_then(|notes| notes.disk_hold)
+        });
+        if let Some(hold) = &began {
+            host.announce_disk_hold(conn, hold);
+        }
+        if host.disk_hold() != self.notes.disk_hold {
+            let last_error = self.notes.last_error.clone();
+            self.write_notes(conn, now, last_error)?;
+        }
+        Ok(())
     }
 
     fn drop_dead_waiters(

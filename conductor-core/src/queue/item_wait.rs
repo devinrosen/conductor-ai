@@ -271,6 +271,10 @@ fn resource_wait(
     }
     let ready = item.state == QueueState::Ready;
     if ready {
+        // Nothing new starts on a nearly full disk (#4449), whatever the usage.
+        if let Some(hold) = runner.disk_hold.as_ref().filter(|_| runner.running) {
+            return Some(ResourceWait::start_held(&hold.reason()));
+        }
         if let Some(hold) = admission_hold(runner.admission_hold_until.as_deref(), now) {
             return Some(hold);
         }
@@ -1133,6 +1137,44 @@ mod tests {
         let stopped = RunnerStatus {
             running: false,
             ..held_runner("2026-12-16T13:00:00Z")
+        };
+        assert_eq!(
+            resource(&entries, &stopped, "r"),
+            Some(ResourceWait::RunnerStopped)
+        );
+    }
+
+    #[test]
+    fn a_ready_item_waits_for_disk_space_while_the_runner_holds_it() {
+        let entries = [
+            entry(item("r", "1", QueueState::Ready)),
+            entry(item("p", "2", QueueState::Pending)),
+        ];
+        let hold = crate::queue::DiskHold {
+            path: "/tmp".into(),
+            free_gb: 3.5,
+            free_bytes: 3_758_096_384,
+            min_free_gb: 20,
+            since: "2026-12-16T11:30:00Z".into(),
+        };
+        let held = RunnerStatus {
+            disk_hold: Some(hold),
+            ..held_runner("2026-12-16T13:00:00Z")
+        };
+        // Before the usage hold, with the path and the free space.
+        assert_eq!(
+            resource(&entries, &held, "r"),
+            Some(ResourceWait::StartHeld {
+                reason: "waits for disk space: /tmp has 3.5 GB free, below [queue] \
+                         min_free_disk_gb = 20"
+                    .into()
+            })
+        );
+        assert_eq!(resource(&entries, &held, "p"), None);
+        // A stopped runner wins: a new runner reads the disk again.
+        let stopped = RunnerStatus {
+            running: false,
+            ..held
         };
         assert_eq!(
             resource(&entries, &stopped, "r"),

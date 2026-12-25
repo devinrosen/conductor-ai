@@ -537,6 +537,14 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
                 .unwrap_or("usage admission refused")
         ));
     }
+    if let Some(hold) = &r.disk_hold {
+        out.push_str(&format!(
+            "\n  nothing new starts: waiting for disk space since {}: {}; runs in flight go on, \
+             and it starts again by itself once there is room",
+            hold.since,
+            hold.describe()
+        ));
+    }
     if let Some(e) = &r.last_error {
         out.push_str(&format!("\n  last error: {e}"));
     }
@@ -940,6 +948,34 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("last error: boom"));
+    }
+
+    #[test]
+    fn runner_lines_show_the_disk_space_hold_with_its_path_and_free_space() {
+        let now = t0();
+        let held = RunnerStatus {
+            running: true,
+            pid: Some(77),
+            heartbeat_at: Some(now.to_rfc3339()),
+            disk_hold: Some(queue::DiskHold {
+                path: "/tmp".into(),
+                free_gb: 12.3,
+                free_bytes: 13_207_024_435,
+                min_free_gb: 20,
+                since: "2026-12-25T10:00:00+00:00".into(),
+            }),
+            ..Default::default()
+        };
+        let text = render_runner(&held, now);
+        assert!(
+            text.contains(
+                "\n  nothing new starts: waiting for disk space since 2026-12-25T10:00:00+00:00: \
+                 /tmp has 12.3 GB free, below [queue] min_free_disk_gb = 20; runs in flight go \
+                 on"
+            ),
+            "{text}"
+        );
+        assert!(!render_runner(&RunnerStatus::default(), now).contains("disk space"));
     }
 
     #[test]

@@ -2788,6 +2788,7 @@ fn status_json_has_exactly_these_keys() {
             "stop_requested_at": null,
             "queue_stopped_at": null,
             "outside_runner": null,
+            "disk_hold": null,
             "admission_hold_until": null,
             "admission_message": null,
             "last_error": null,

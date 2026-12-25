@@ -1998,6 +1998,7 @@
         "admission_hold_until": "<time>",
         "admission_message": "the 5-hour window is at 93%",
         "build": "test-build",
+        "disk_hold": null,
         "heartbeat_at": "<time>",
         "last_error": "could not list merged PRs",
         "outside_runner": null,

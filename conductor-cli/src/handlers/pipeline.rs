@@ -1090,9 +1090,14 @@ fn compute_places() -> Option<u32> {
     }
 }
 
+/// The exit code of a verify, acceptance or quick check that a full disk stopped (#4449):
+/// `EX_TEMPFAIL`. The step fails with no result, so no fix agent starts, and a resume runs it
+/// again.
+const DISK_FULL_EXIT: i32 = 75;
+
 /// Run the checks that haven't run on HEAD yet (#4364) and print the result as one line of
-/// JSON. Exit 0 with a result, 1 when nothing could be decided, 143 when a signal cancelled
-/// the run.
+/// JSON. Exit 0 with a result, 1 when nothing could be decided, 75 when a check failed on a
+/// full disk, 143 when a signal cancelled the run.
 fn handle_acceptance_checks(opts: &pipeline::AcceptanceOptions) -> Result<i32> {
     pipeline::verify_run::exec::install_cancel_handlers();
     match pipeline::run_acceptance(opts) {
@@ -1103,6 +1108,13 @@ fn handle_acceptance_checks(opts: &pipeline::AcceptanceOptions) -> Result<i32> {
         pipeline::AcceptanceOutcome::Cancelled => {
             eprintln!("acceptance-checks: cancelled; the commands it started were ended");
             Ok(143)
+        }
+        pipeline::AcceptanceOutcome::DiskFull { command } => {
+            eprintln!(
+                "acceptance-checks: {}",
+                pipeline::verify_run::disk_full_message(&command)
+            );
+            Ok(DISK_FULL_EXIT)
         }
         pipeline::AcceptanceOutcome::Error(m) => {
             eprintln!("acceptance-checks: {m}");
@@ -1144,6 +1156,13 @@ fn handle_quick_check(
             eprintln!("quick-check: cancelled; the commands it started were ended");
             Ok(143)
         }
+        pipeline::QuickOutcome::DiskFull { command } => {
+            eprintln!(
+                "quick-check: {}",
+                pipeline::verify_run::disk_full_message(&command)
+            );
+            Ok(DISK_FULL_EXIT)
+        }
         pipeline::QuickOutcome::Error(m) => {
             eprintln!("quick-check: {m}");
             Ok(1)
@@ -1155,7 +1174,8 @@ fn handle_quick_check(
 /// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
-/// schema, 2 for `--defer` without `--stage device`, 143 when a signal cancelled the run.
+/// schema, 2 for `--defer` without `--stage device`, 75 when a check failed on a full disk
+/// (#4449), 143 when a signal cancelled the run.
 /// `--passed-suites` is checked against the run in `$CONDUCTOR_WORKFLOW_RUN_ID` (#4410).
 pub fn handle_verify(
     stage: Option<VerifyStageArg>,
@@ -1199,6 +1219,13 @@ pub fn handle_verify(
         pipeline::VerifyOutcome::Cancelled => {
             eprintln!("verify: cancelled; the commands it started were ended");
             Ok(143)
+        }
+        pipeline::VerifyOutcome::DiskFull { command } => {
+            eprintln!(
+                "verify: {}",
+                pipeline::verify_run::disk_full_message(&command)
+            );
+            Ok(DISK_FULL_EXIT)
         }
         pipeline::VerifyOutcome::Misfit(m) => {
             eprintln!("{m}");

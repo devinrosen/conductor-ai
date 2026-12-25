@@ -21,7 +21,8 @@ use crate::process_utils::awake_for;
 use crate::queue::outside::ensure_server_beside;
 use crate::queue::readiness::{GhMergeLookup, MergeLookup};
 use crate::queue::runner::{
-    clear_stopped, runner_info, runner_lease_secs, runner_of_label, write_notes, RunnerNotes,
+    clear_stopped, read_notes, runner_info, runner_lease_secs, runner_of_label, write_notes,
+    RunnerNotes,
 };
 use crate::queue::store::forget_deleted_tickets;
 use crate::workflow::engine_store::ConductorPersistence;
@@ -217,8 +218,19 @@ pub(super) fn start_driver(
         }
         Err(e) => return Err(e.into()),
     };
-    // A new runner holds nothing: it asks the usage check again.
-    write_notes(conn, &RunnerNotes::default())?;
+    // A new runner holds nothing for usage: it asks the usage check again. A disk space hold
+    // stays for its first poll to read the disk again, so that one hold keeps the time it began
+    // and is announced once (#4449).
+    let disk_hold = read_notes(conn)
+        .map(|notes| notes.disk_hold)
+        .unwrap_or_default();
+    write_notes(
+        conn,
+        &RunnerNotes {
+            disk_hold,
+            ..RunnerNotes::default()
+        },
+    )?;
     clear_stopped(conn)?;
     // An item that was in flight when its ticket was deleted is still there.
     forget_deleted_tickets(conn, "the runner's start");

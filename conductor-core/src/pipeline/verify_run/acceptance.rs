@@ -123,6 +123,8 @@ pub enum AcceptanceOutcome {
     Result(Box<AcceptanceResult>),
     /// A cancel signal ended the run and its commands (exit 143).
     Cancelled,
+    /// A check failed on a full disk (#4449): the run stopped there, with no result (exit 75).
+    DiskFull { command: String },
     /// Nothing could be decided: a bad config, or no commit to test (exit 1).
     Error(String),
 }
@@ -309,6 +311,7 @@ pub(super) fn run_acceptance_with(
         build_failed: None,
         validate_status: None,
         cancelled: false,
+        disk_full: None,
         gate: Some(Gate::new(evidence, narrow, opts.list)),
         near: None,
         passed: Default::default(),
@@ -331,6 +334,9 @@ pub(super) fn run_acceptance_with(
             run.stage(stage, &mut rec);
         } else {
             run.guarded_stage(stage, &mut rec);
+        }
+        if let Some(command) = run.disk_full.take() {
+            return AcceptanceOutcome::DiskFull { command };
         }
         if run.cancelled {
             return AcceptanceOutcome::Cancelled;
@@ -375,6 +381,9 @@ pub(super) fn run_acceptance_with(
             }
         },
     };
+    if let Some(command) = run.disk_full.take() {
+        return AcceptanceOutcome::DiskFull { command };
+    }
     if run.cancelled {
         return AcceptanceOutcome::Cancelled;
     }

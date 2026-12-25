@@ -6375,6 +6375,36 @@ fn queue_wait_exit_codes_and_json() {
         .unwrap();
     assert_eq!(shown["cost_usd"], 21.5);
 
+    // A disk space hold (#4449) ends the wait with exit 10 once per hold, with its path and
+    // free space, and `queue status --json` shows it on the runner.
+    queue::seed_disk_hold(
+        &conn,
+        Some(queue::DiskHold {
+            path: "/var/tmp".to_string(),
+            free_gb: 4.2,
+            free_bytes: 4_500_000_000,
+            min_free_gb: 20,
+            since: "2026-01-01T00:00:00+00:00".to_string(),
+        }),
+    );
+    let json = wait("alpha", 10);
+    assert_eq!(json["outcome"], "disk_hold");
+    assert_eq!(json["disk_hold"]["path"], "/var/tmp");
+    assert_eq!(json["disk_hold"]["free_gb"], 4.2);
+    assert_eq!(json["disk_hold"]["min_free_gb"], 20);
+    assert_eq!(wait("alpha", 2)["outcome"], "timeout");
+    let out = conductor_cmd(home.path())
+        .args(["queue", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(status["runner"]["disk_hold"]["path"], "/var/tmp");
+    assert_eq!(status["runner"]["disk_hold"]["free_gb"], 4.2);
+    queue::seed_disk_hold(&conn, None);
+
     queue::stop_seeded_runner(&conn);
     let json = wait("alpha", 6);
     assert_eq!(json["outcome"], "runner_gone");

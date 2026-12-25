@@ -1,6 +1,7 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
 //! person (#3496, #3497, #3891), or has nothing left to run (#3497). `queue.items_not_ready`:
-//! the queue's check held new tickets as not ready, all announced together (#3872). `pool.*` and
+//! the queue's check held new tickets as not ready, all announced together (#3872).
+//! `queue.disk_hold`: the runner starts nothing new while the build disk is nearly full (#4449). `pool.*` and
 //! `run.*`: places in the queue's pools, for the queue on runkon-queue (#4020).
 
 use std::sync::Arc;
@@ -11,8 +12,8 @@ use crate::config::NotificationConfig;
 use crate::waits::PersonRequestKind;
 
 use super::catalog::{
-    POOL_GRANTED, POOL_WAITING, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED, RUN_RESUMED,
-    RUN_SUSPENDED,
+    POOL_GRANTED, POOL_WAITING, QUEUE_DISK_HOLD, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY,
+    QUEUE_ITEM_PARKED, RUN_RESUMED, RUN_SUSPENDED,
 };
 use super::{notification_sink_configured, NotifyHooks};
 
@@ -226,6 +227,39 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
     }
 }
 
+/// What a `queue.disk_hold` event describes (#4449): the file system that is short of space.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueDiskHoldArgs<'a> {
+    pub path: &'a str,
+    pub free_gb: f64,
+    pub min_free_gb: u64,
+    /// When the hold began (RFC 3339).
+    pub since: &'a str,
+}
+
+/// Build the `queue.disk_hold` event: the queue starts nothing new until there is room.
+pub(crate) fn queue_disk_hold_event(args: &QueueDiskHoldArgs<'_>) -> Event {
+    Event {
+        kind: QUEUE_DISK_HOLD.into(),
+        title: "Conductor \u{2014} Queue holds new work".into(),
+        body: format!(
+            "Queue holds new work: {} has {:.1} GB free (limit {} GB). Runs in flight go on; it \
+             starts again by itself once there is room.",
+            args.path, args.free_gb, args.min_free_gb
+        ),
+        severity: Severity::Warning,
+        fields: [
+            ("path".to_string(), args.path.to_string()),
+            ("free_gb".into(), format!("{:.1}", args.free_gb)),
+            ("min_free_gb".into(), args.min_free_gb.to_string()),
+            ("since".into(), args.since.to_string()),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
 /// What a `pool.*` or `run.*` event describes (#4020): where a run or a queue item stands with
 /// the places of the queue's pools. A value that doesn't apply is empty.
 #[derive(Debug, Clone, Copy)]
@@ -391,5 +425,28 @@ pub fn fire_queue_items_not_ready(
         dedup_key,
         &event,
         QUEUE_ITEMS_NOT_READY,
+    );
+}
+
+/// Fire `queue.disk_hold` for `args`, deduped on `(dedup_key, "queue.disk_hold")` so one hold is
+/// announced once, whatever the runner's polls or restarts. Does nothing when no notification
+/// sink is configured.
+pub fn fire_queue_disk_hold(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &QueueDiskHoldArgs<'_>,
+) {
+    let event = queue_disk_hold_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_DISK_HOLD,
     );
 }

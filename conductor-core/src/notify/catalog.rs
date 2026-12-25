@@ -26,6 +26,7 @@ pub const WORKTREE_REMOVED: &str = "worktree.removed";
 pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
 pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
+pub const QUEUE_DISK_HOLD: &str = "queue.disk_hold";
 pub const POOL_GRANTED: &str = "pool.granted";
 pub const POOL_WAITING: &str = "pool.waiting";
 pub const RUN_SUSPENDED: &str = "run.suspended";
@@ -399,6 +400,17 @@ const QUEUE_ITEMS_NOT_READY_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const QUEUE_DISK_HOLD_FIELDS: &[EventField] = &[
+    f(
+        "path",
+        "The folder whose file system is short of space: `[general] workspace_root` or the temp folder",
+    ),
+    f("free_gb", "The free space on it, in GB, to one decimal"),
+    f("min_free_gb", "The limit, `[queue] min_free_disk_gb`"),
+    f("since", "RFC 3339 time the hold began"),
+    TIMESTAMP,
+];
+
 const POOL_REPO_SLUG: EventField = f(
     "repo_slug",
     "Repository slug of the queue item; empty when the run isn't one's",
@@ -577,6 +589,12 @@ pub const EVENTS: &[EventSpec] = &[
         description: "The milestone queue checked its new tickets, and some aren't ready: each is held with its questions until it changes or a person starts it anyway (`conductor queue approve`); fires once per set of held tickets",
         is_workflow: false,
         fields: QUEUE_ITEMS_NOT_READY_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_DISK_HOLD,
+        description: "The queue runner holds new work: the file system of the worktrees or of the temp folder has less free space than `[queue] min_free_disk_gb`, so no new ticket run and no new `compute` step starts until there is room; runs in flight go on; fires once per hold",
+        is_workflow: false,
+        fields: QUEUE_DISK_HOLD_FIELDS,
     },
     EventSpec {
         name: POOL_GRANTED,
