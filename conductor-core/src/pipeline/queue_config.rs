@@ -343,7 +343,11 @@ mod tests {
         assert!(bad.validate().unwrap_err().contains("`source_type`"));
     }
 
-    fn finish(source_type: Option<&str>, base: &str, workflow: Option<&str>) -> FinishOnApproveRule {
+    fn finish(
+        source_type: Option<&str>,
+        base: &str,
+        workflow: Option<&str>,
+    ) -> FinishOnApproveRule {
         FinishOnApproveRule {
             source_type: source_type.map(str::to_string),
             base: base.to_string(),
@@ -395,7 +399,10 @@ mod tests {
     #[test]
     fn read_queue_rules_reads_both_lists() {
         let root = tempfile::tempdir().unwrap();
-        assert_eq!(read_queue_rules(root.path()).unwrap(), QueueRules::default());
+        assert_eq!(
+            read_queue_rules(root.path()).unwrap(),
+            QueueRules::default()
+        );
         write_pipeline_toml(
             root.path(),
             "[[queue.hold_merge]]\nbase = \"main\"\nreason = \"a person merges it\"\n\n\

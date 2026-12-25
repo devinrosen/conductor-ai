@@ -235,9 +235,7 @@ pub fn stage(e: &StatusEntry) -> QueueStage {
 pub fn stage_at(e: &StatusEntry, now: DateTime<Utc>) -> QueueStage {
     let i = &e.item;
     match i.state {
-        QueueState::Merged | QueueState::Closed | QueueState::HandedOff => {
-            return QueueStage::Done
-        }
+        QueueState::Merged | QueueState::Closed | QueueState::HandedOff => return QueueStage::Done,
         QueueState::Cancelled => return QueueStage::Cancelled,
         _ => {}
     }

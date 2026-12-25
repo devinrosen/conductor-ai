@@ -1227,7 +1227,11 @@ pub(in crate::queue) fn in_handoff(item: &RunkonItem) -> bool {
 /// never prepares, so nothing is pushed to its branch. With a `workflow` it waits in the `handoff`
 /// phase for that workflow to run; without one it is handed off now, waiting in `merge`, which the
 /// host never starts for it.
-pub(in crate::queue) fn add_handoff(item: &mut RunkonItem, reason: String, workflow: Option<String>) {
+pub(in crate::queue) fn add_handoff(
+    item: &mut RunkonItem,
+    reason: String,
+    workflow: Option<String>,
+) {
     let finished = workflow.is_none();
     item.phases.retain(|p| p.as_str() != PREPARE_PHASE);
     if !finished && !item.phases.iter().any(|p| p.as_str() == HANDOFF_PHASE) {

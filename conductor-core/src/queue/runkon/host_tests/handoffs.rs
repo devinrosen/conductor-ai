@@ -115,9 +115,15 @@ fn queue_status_lists_a_handed_off_item_with_the_finished_ones_and_its_reason() 
     f.settle();
     assert_handed_off(&f, 1, "QA merges it");
     let entries = snapshot(&f.conn, &f.config).unwrap();
-    let entry = entries.iter().find(|e| e.item.label() == "alpha#1").unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| e.item.label() == "alpha#1")
+        .unwrap();
     assert!(entry.item.state.is_finished());
-    assert!(!entry.item.state.is_done(), "its dependents wait for the PR");
+    assert!(
+        !entry.item.state.is_done(),
+        "its dependents wait for the PR"
+    );
     assert!(!entry.item.state.is_left_to_run());
     assert!(!entry.needs_person());
     let shown = display(entry);
@@ -144,7 +150,10 @@ fn with_a_workflow_it_runs_on_the_worktree_first_then_the_item_is_handed_off() {
     let item = f.item(1);
     assert_eq!(launch.item, item.id);
     assert_eq!(run_worktree(&f, &launch.run), item.worktree_id);
-    assert_eq!(launch.inputs.get("pr_number").map(String::as_str), Some("42"));
+    assert_eq!(
+        launch.inputs.get("pr_number").map(String::as_str),
+        Some("42")
+    );
     assert_eq!(
         launch.inputs.get("ticket_id").map(String::as_str),
         Some(item.ticket_id.as_str())
@@ -175,7 +184,10 @@ fn a_failed_handoff_workflow_parks_a_failed_run_that_a_retry_resumes() {
     f.fail_step(&handoff_run, "notify-qa", "the QA board is down", 0);
     f.settle();
     let reason = f.reason(1);
-    assert!(reason.contains("qa-handoff failed at notify-qa"), "{reason}");
+    assert!(
+        reason.contains("qa-handoff failed at notify-qa"),
+        "{reason}"
+    );
     let one = f.item(1);
     assert_eq!(park_kind(&one), Some(ParkKind::Failed));
     assert_eq!(one.parked_from, Some(ParkedFrom::Run));
@@ -257,7 +269,10 @@ fn the_dependent_of_a_handed_off_item_starts_only_after_its_pr_merged() {
     assert_eq!(f.runs(), 1);
     // `queue status` names the PR it waits for.
     let entries = snapshot(&f.conn, &f.config).unwrap();
-    let entry = entries.iter().find(|e| e.item.label() == "alpha#2").unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| e.item.label() == "alpha#2")
+        .unwrap();
     match &entry.wait {
         Some(Wait::Resource(ResourceWait::Merge { ticket, pr })) => {
             assert_eq!((ticket.as_str(), *pr), ("alpha#1", Some(42)));
