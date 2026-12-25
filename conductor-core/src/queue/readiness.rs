@@ -783,9 +783,7 @@ pub(super) fn evaluate_unresolved(
         };
         let key = issue.to_string();
         // GitHub said it was done when last asked (#4399). A person's answer stands anyway.
-        if !blocker.passed_over
-            && lookup.uses_stored_answers()
-            && item.done_blockers.iter().any(|done| *done == key)
+        if !blocker.passed_over && lookup.uses_stored_answers() && item.done_blockers.contains(&key)
         {
             continue;
         }
