@@ -2801,6 +2801,7 @@ fn status_json_has_exactly_these_keys() {
             "pools_set_live": [],
             "pool_processes": [],
             "pause": null,
+            "releases": [],
         })
     );
     let item = &json["items"][0];

@@ -274,11 +274,14 @@ fn fetch_branch(dir: &Path, branch: &str) -> Result<()> {
 /// when origin has no such tag.
 fn remote_tag(dir: &Path, tag: &str) -> Result<Option<String>> {
     let reference = format!("refs/tags/{tag}");
+    // `refs/tags/<tag>` alone doesn't match the peeled line of an annotated tag.
+    let peeled = format!("{reference}^{{}}");
     let output = crate::git::check_output(crate::git::git_in(dir).args([
         "ls-remote",
         "--tags",
         "origin",
         &reference,
+        &peeled,
     ]))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let mut plain = None;
@@ -287,7 +290,7 @@ fn remote_tag(dir: &Path, tag: &str) -> Result<Option<String>> {
             continue;
         };
         let name = name.trim();
-        if name == format!("{reference}^{{}}") {
+        if name == peeled {
             return Ok(Some(sha.trim().to_string()));
         }
         if name == reference {
