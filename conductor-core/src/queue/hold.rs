@@ -245,6 +245,16 @@ pub struct HoldOutcome {
 /// holds) or needs a person now. An item that already merged is accepted, and the hold
 /// doesn't keep the merge back. A second hold replaces the first.
 pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<HoldOutcome> {
+    hold_item_at(conn, spec, after_spec, Utc::now())
+}
+
+/// [`hold_item`], as a change made at `now`.
+pub fn hold_item_at(
+    conn: &Connection,
+    spec: &str,
+    after_spec: &str,
+    now: DateTime<Utc>,
+) -> Result<HoldOutcome> {
     let item = resolve_item(conn, spec)?;
     may_hold_item(&item)?;
     let target = match resolve_item(conn, after_spec) {
@@ -256,14 +266,14 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
         }
         Err(e) => return Err(e),
     };
-    check_hold(conn, &item, &target)?;
+    check_hold(conn, &item, &target, now)?;
     let target_label = target.label();
 
     let replaced = match &item.hold {
         Some(old) if old.item_id != target.id => Some(ticket_label(conn, &old.ticket_id)?),
         _ => None,
     };
-    super::change::hold_merge(conn, &item, &target)?;
+    super::change::hold_merge(conn, &item, &target, now)?;
     Ok(HoldOutcome {
         item: get_item(conn, &item.id)?,
         after: target_label,
@@ -299,7 +309,12 @@ fn may_hold_item(item: &QueueItem) -> Result<()> {
 /// before it (a cycle through `blocks` edges, `retry --after` waits and other holds) or needs a
 /// person now, and an item that waits to be retried after another. A `target` that is done is
 /// accepted. The CLI, MCP and `POST /api/queue/{item}/after` all ask this.
-pub(super) fn check_hold(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
+pub(super) fn check_hold(
+    conn: &Connection,
+    item: &QueueItem,
+    target: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<()> {
     may_hold_item(item)?;
     let (label, target_label) = (item.label(), target.label());
     if target.state == QueueState::Cancelled {
@@ -319,7 +334,7 @@ pub(super) fn check_hold(conn: &Connection, item: &QueueItem, target: &QueueItem
             path.join(" -> ")
         )));
     }
-    let needs = match judge(target_status(Some(target), Utc::now())) {
+    let needs = match judge(target_status(Some(target), now)) {
         HoldVerdict::Wait | HoldVerdict::Release => None,
         HoldVerdict::End(EndCause::Left) => Some(format!("{target_label} isn't queued")),
         HoldVerdict::End(EndCause::Failed(_)) => Some(format!(

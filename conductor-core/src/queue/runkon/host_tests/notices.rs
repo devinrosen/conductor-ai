@@ -25,6 +25,7 @@ fn the_notices_match_the_golden_payloads() {
         Arc::new(SqliteQueueStore::open(&path).unwrap()),
         Arc::new(FakeLauncher {
             pools: Arc::new(pools),
+            clock: Mutex::new(crate::test_helpers::t0()),
             fake: Mutex::default(),
             base_check: Arc::default(),
             on_worktree: Mutex::default(),

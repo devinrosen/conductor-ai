@@ -13,7 +13,7 @@
 //!
 //! [`RetryAction::CheckAgain`]: super::RetryAction::CheckAgain
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -107,7 +107,17 @@ impl RecheckOutcome {
 /// Check the ticket of the item `spec` names (see [`resolve_item`]) again (`conductor queue
 /// recheck`, `conductor_queue_recheck`).
 pub fn recheck_item(conn: &Connection, config: &Config, spec: &str) -> Result<RecheckOutcome> {
-    recheck_loaded(conn, config, &resolve_item(conn, spec)?)
+    recheck_item_at(conn, config, spec, Utc::now())
+}
+
+/// [`recheck_item`], as a change made at `now`.
+pub fn recheck_item_at(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    now: DateTime<Utc>,
+) -> Result<RecheckOutcome> {
+    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now)
 }
 
 /// [`recheck_item`] for the item whose ID is exactly `item_id`.
@@ -122,11 +132,15 @@ pub fn recheck_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    recheck_loaded(conn, config, &item)
+    recheck_loaded(conn, config, &item, Utc::now())
 }
 
-fn recheck_loaded(conn: &Connection, config: &Config, item: &QueueItem) -> Result<RecheckOutcome> {
-    let now = Utc::now();
+fn recheck_loaded(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<RecheckOutcome> {
     let check_on = config.queue_check_enabled(&item.repo_slug);
     // Judged on the item as it is at the write: the runner may have moved it since it was read.
     let written = Stores::on(conn)?.try_update_row(conn, &item.id, now, |stored, view| {

@@ -467,7 +467,7 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
         assert_eq!(wait_name(wait.as_ref()), want, "{label}");
         assert_eq!(
             matches!(wait, Some(Wait::Person(_))),
-            entry.needs_person(),
+            entry.needs_person_at(now),
             "{label}: whether it needs a person"
         );
 

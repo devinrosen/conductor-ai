@@ -369,7 +369,7 @@ mod tests {
     use crate::agent::status::AgentRunStatus;
     use crate::test_helpers::t0;
     use crate::workflow::manager::lease::test_support::{
-        assert_reaps_only_what_is_its_own, get_run_status, just_woke, long_awake, set_lease,
+        assert_reaps_only_what_is_its_own_at, get_run_status, just_woke, long_awake, set_lease,
         SLEPT_LEASE,
     };
     use rusqlite::named_params;
@@ -1108,13 +1108,14 @@ mod tests {
     /// the dead-parent reaper's.
     #[test]
     fn the_dead_parent_reaper_ends_only_runs_nobody_owns() {
-        assert_reaps_only_what_is_its_own(
+        assert_reaps_only_what_is_its_own_at(
+            t0(),
             |conn| {
                 setup_dead_parent_with_wf_run(conn, &AgentManager::new(conn), "failed", "running")
             },
             |conn| {
                 AgentManager::new(conn)
-                    .reap_workflow_runs_with_dead_parent_gated(long_awake())
+                    .reap_workflow_runs_with_dead_parent_gated_at(long_awake(), t0())
                     .unwrap()
             },
         );
@@ -1123,7 +1124,8 @@ mod tests {
     /// The same for the runs of an agent run that was just reaped.
     #[test]
     fn reaping_an_agent_run_ends_only_the_workflow_runs_nobody_owns() {
-        assert_reaps_only_what_is_its_own(
+        assert_reaps_only_what_is_its_own_at(
+            t0(),
             |conn| {
                 setup_dead_parent_with_wf_run(conn, &AgentManager::new(conn), "failed", "running")
             },
@@ -1132,7 +1134,7 @@ mod tests {
                     .query_row("SELECT parent_run_id FROM workflow_runs", [], |r| r.get(0))
                     .unwrap();
                 AgentManager::new(conn)
-                    .fail_child_workflow_runs(&parent)
+                    .fail_child_workflow_runs(&parent, t0())
                     .unwrap()
             },
         );
@@ -1485,7 +1487,7 @@ mod tests {
             return;
         }
         assert_reaps(
-            |mgr| mgr.fail_runs_that_never_started().unwrap(),
+            |mgr| mgr.fail_runs_that_never_started(t0()).unwrap(),
             |parent, status| !has_ended(parent) && status == "pending",
         );
     }
@@ -1521,7 +1523,7 @@ mod tests {
         if super::ExpiredLeases::from_system() == super::ExpiredLeases::Deferred {
             return;
         }
-        assert_eq!(mgr.fail_runs_that_never_started().unwrap(), 1);
+        assert_eq!(mgr.fail_runs_that_never_started(t0()).unwrap(), 1);
         assert_eq!(get_run_status(&conn, &pending), "failed");
         assert_eq!(get_run_status(&conn, &running), "running");
     }

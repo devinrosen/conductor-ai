@@ -1831,6 +1831,17 @@ pub fn get_workflow_spike_baseline(
     days: u32,
     min_runs: usize,
 ) -> crate::error::Result<Option<crate::workflow::SpikeBaseline>> {
+    get_workflow_spike_baseline_at(conn, workflow_name, days, min_runs, chrono::Utc::now())
+}
+
+/// [`get_workflow_spike_baseline`] of the `days` days before `now`.
+pub fn get_workflow_spike_baseline_at(
+    conn: &Connection,
+    workflow_name: &str,
+    days: u32,
+    min_runs: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::error::Result<Option<crate::workflow::SpikeBaseline>> {
     let mut stmt = conn.prepare_cached(
             "WITH ranked AS ( \
                SELECT \
@@ -1843,7 +1854,7 @@ pub fn get_workflow_spike_baseline(
                  AND status = 'completed' \
                  AND parent_workflow_run_id IS NULL \
                  AND dry_run = 0 \
-                 AND started_at >= datetime('now', '-' || :days || ' days') \
+                 AND started_at >= datetime(:now, '-' || :days || ' days') \
                  AND total_duration_ms IS NOT NULL \
              ) \
              SELECT \
@@ -1853,7 +1864,7 @@ pub fn get_workflow_spike_baseline(
              FROM ranked",
         )?;
     let row = stmt.query_row(
-        named_params! { ":workflow_name": workflow_name, ":days": days },
+        named_params! { ":workflow_name": workflow_name, ":days": days, ":now": now.to_rfc3339() },
         |row| {
             Ok((
                 row.get::<_, Option<f64>>("avg_cost_usd")?,

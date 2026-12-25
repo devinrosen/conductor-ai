@@ -4,7 +4,7 @@
 use runkon_pool::PoolKey;
 
 use super::*;
-use crate::queue::{retry_plan, snapshot, RetryAction, WaitingForMerge};
+use crate::queue::{retry_plan, snapshot, snapshot_at, RetryAction, WaitingForMerge};
 use crate::test_helpers::write_merge_def_that_asks;
 use crate::waits::{ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
@@ -524,7 +524,7 @@ impl Fixture {
     /// What `queue status` says item `n` waits on. It reads another connection than the runner's.
     pub(super) fn shown_wait(&self, n: usize) -> Option<Wait> {
         let id = self.item(n).id;
-        let entries = snapshot(&self.conn, &self.config).unwrap();
+        let entries = snapshot_at(&self.conn, &self.config, self.now.get()).unwrap();
         entries.into_iter().find(|e| e.item.id == id).unwrap().wait
     }
 }

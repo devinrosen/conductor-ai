@@ -1181,7 +1181,7 @@ fn check_change(
             phase: Some(phase),
             ..
         } if phase.as_str() == MERGE_PHASE => {
-            check_hold(conn, &view, &get_item(conn, &other.to_string())?)
+            check_hold(conn, &view, &get_item(conn, &other.to_string())?, now)
         }
         // Conductor shows no other hold of one phase.
         ItemAction::SetAfter { phase: Some(_), .. } => refuse(

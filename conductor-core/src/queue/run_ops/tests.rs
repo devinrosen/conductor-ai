@@ -59,7 +59,7 @@ fn resume(
     run_id: &str,
     options: &ResumeOptions,
 ) -> std::result::Result<ResumedRun, ResumeError> {
-    resume_run(conn, &no_probe(), run_id, options)
+    resume_run_at(conn, &no_probe(), run_id, options, t0())
 }
 
 /// What the caller is told to start.
@@ -129,22 +129,21 @@ fn a_failed_or_stopped_run_is_the_callers_to_resume_with_what_was_asked() {
 #[test]
 fn a_running_run_is_resumed_only_when_its_engine_is_gone() {
     let conn = with_run("running");
-    set(
-        &conn,
-        "owner_token = 'engine', lease_until = datetime('now', '-60 seconds')",
-    );
+    let lease = |secs: i64| (t0() + Duration::seconds(secs)).format("%Y-%m-%d %H:%M:%S");
+    let ran_out = format!("owner_token = 'engine', lease_until = '{}'", lease(-60));
+    set(&conn, &ran_out);
     assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
 
-    for lease in [
+    for held in [
         // A live engine.
-        "owner_token = 'engine', lease_until = datetime('now', '+60 seconds')",
+        format!("owner_token = 'engine', lease_until = '{}'", lease(60)),
         // Just started or resumed, and not taken by its engine yet.
-        "owner_token = NULL, lease_until = datetime('now', '+60 seconds')",
-        "owner_token = NULL, lease_until = NULL",
+        format!("owner_token = NULL, lease_until = '{}'", lease(60)),
+        "owner_token = NULL, lease_until = NULL".to_string(),
     ] {
-        set(&conn, lease);
+        set(&conn, &held);
         let (reason, message) = refused(&conn, "run1", &plain());
-        assert_eq!(reason, ResumeRefusal::Held, "{lease}");
+        assert_eq!(reason, ResumeRefusal::Held, "{held}");
         assert!(message.contains("already running"), "{message}");
     }
 }

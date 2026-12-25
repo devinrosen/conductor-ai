@@ -1305,7 +1305,10 @@ mod tests {
                 let lease = chrono::Duration::minutes(5);
                 seed_runner(&conn, std::process::id(), "test", lease);
                 seed_start_hold(&conn, &id, held, "not yet");
-                let entry = snapshot(&conn, &Config::default()).unwrap().remove(0);
+                let entry =
+                    crate::queue::snapshot_at(&conn, &Config::default(), crate::test_helpers::t0())
+                        .unwrap()
+                        .remove(0);
                 assert_eq!(
                     entry.wait == Some(Wait::Resource(ResourceWait::start_held("not yet"))),
                     held == phase,
@@ -1413,7 +1416,10 @@ mod tests {
         let conn = crate::test_helpers::create_test_conn();
         let id = insert_item(&conn, "r1", "1");
         let wait = || {
-            let entry = snapshot(&conn, &Config::default()).unwrap().remove(0);
+            let entry =
+                crate::queue::snapshot_at(&conn, &Config::default(), crate::test_helpers::t0())
+                    .unwrap()
+                    .remove(0);
             match entry.wait {
                 Some(Wait::Resource(wait)) => wait,
                 other => panic!("waits on {other:?}"),
@@ -1433,7 +1439,7 @@ mod tests {
 
         // Its lease ran out.
         conn.execute(
-            "UPDATE runkon_queue_runner SET lease_until = '2026-01-01T00:00:00.000000Z'",
+            "UPDATE runkon_queue_runner SET lease_until = '2025-12-31T23:59:59.000000Z'",
             [],
         )
         .unwrap();

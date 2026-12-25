@@ -30,7 +30,7 @@ use runkon_ops::MarkBeingFixed;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::parking::{self, park_kind, park_kind_at, ParkKind};
+use super::parking::{self, park_kind_at, ParkKind};
 use super::retry::{unavailable, RetryAction};
 use super::store::find_state;
 use super::{clear_park, list_live_items, resolve_item, QueueItem, QueueState, QueueStatusAfter};

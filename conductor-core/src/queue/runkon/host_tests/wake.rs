@@ -198,7 +198,7 @@ fn an_approved_ticket_run_starts_its_merge_within_2_seconds() {
     assert_eq!(f.merges().len(), 0);
     let driven = f.drive_while(move |w| {
         let since = Instant::now();
-        write_review(&w.conn(), &run, true);
+        write_review(&w.conn(), &run, true, Utc::now());
         w.end_run(&run, WorkflowRunStatus::Completed);
         w.until(since, |fake| launches_of(fake, MERGE_WORKFLOW) == 1)
     });

@@ -6,8 +6,8 @@ use super::*;
 use crate::queue::change::retry_loaded;
 use crate::queue::readiness::StoredLookup;
 use crate::queue::runner::{
-    clear_holds, empty_summary, request_stop, runner_status, start_failure_is_transient,
-    withdraw_stop, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
+    clear_holds, empty_summary, request_stop_at, runner_status, start_failure_is_transient,
+    withdraw_stop_at, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
 };
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
@@ -202,14 +202,23 @@ fn clearing_the_holds_ends_a_live_runners_merge_hold() {
 #[test]
 fn a_stop_is_withdrawn_until_the_runner_was_told_of_it() {
     let f = Fixture::new(1);
-    assert_eq!(request_stop(&f.conn).unwrap(), Some(std::process::id()));
-    assert_eq!(withdraw_stop(&f.conn).unwrap(), StopWithdrawn::GoesOn);
+    assert_eq!(
+        request_stop_at(&f.conn, f.now.get()).unwrap(),
+        Some(std::process::id())
+    );
+    assert_eq!(
+        withdraw_stop_at(&f.conn, f.now.get()).unwrap(),
+        StopWithdrawn::GoesOn
+    );
     assert!(!f.poll().poll.stop);
     assert_eq!(f.runs(), 1);
 
-    request_stop(&f.conn).unwrap();
+    request_stop_at(&f.conn, f.now.get()).unwrap();
     assert!(f.poll().poll.stop);
-    assert_eq!(withdraw_stop(&f.conn).unwrap(), StopWithdrawn::Exiting);
+    assert_eq!(
+        withdraw_stop_at(&f.conn, f.now.get()).unwrap(),
+        StopWithdrawn::Exiting
+    );
 }
 
 #[test]
@@ -1104,7 +1113,7 @@ fn a_stop_and_a_cleared_hold_wake_the_runner() {
     assert!(crate::queue::clear_hold(&f.conn, "alpha#1").is_err());
     assert_eq!(wake_count(&f.conn), before + 1);
 
-    request_stop(&f.conn).unwrap();
+    request_stop_at(&f.conn, f.now.get()).unwrap();
     assert_eq!(wake_count(&f.conn), before + 2);
 }
 
@@ -1119,6 +1128,9 @@ fn when_the_wake_raise_fails_a_stop_succeeds_and_a_cleared_hold_changes_nothing(
 
     assert!(crate::queue::clear_hold(&f.conn, "alpha#1").is_err());
     assert!(f.item(1).hold.is_some());
-    assert_eq!(request_stop(&f.conn).unwrap(), Some(std::process::id()));
+    assert_eq!(
+        request_stop_at(&f.conn, f.now.get()).unwrap(),
+        Some(std::process::id())
+    );
     assert!(f.poll().poll.stop);
 }

@@ -328,7 +328,10 @@ fn an_item_being_fixed_holds_its_dependents_until_its_retry() {
     f.mark_fixing(1, "fixing the test on the PR");
     f.settle();
     let one = f.item(1);
-    assert_eq!(park_kind(&one), Some(ParkKind::BeingFixed));
+    assert_eq!(
+        crate::queue::park_kind_at(&one, f.now.get()),
+        Some(ParkKind::BeingFixed)
+    );
     assert_eq!(one.being_fixed.unwrap().note, "fixing the test on the PR");
     assert_eq!(
         f.item(2).parked_reason.as_deref(),

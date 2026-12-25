@@ -604,8 +604,7 @@ mod tests {
         let err = crate::queue::ops::command_at(&conn, None, None, now)
             .unwrap()
             .pause(&request(longest + Duration::seconds(1)), now)
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         let refusal = err.refusal().expect("a refusal");
         assert_eq!(refusal.code, runkon_ops::RefusalCode::InvalidPause);
         assert!(

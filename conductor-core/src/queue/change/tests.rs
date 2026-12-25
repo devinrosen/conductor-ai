@@ -98,14 +98,14 @@ fn an_item_that_changed_since_it_was_read_keeps_the_others() {
 fn a_retry_of_an_item_the_runner_wrote_since_is_refused() {
     let conn = crate::test_helpers::create_test_conn();
     let id = insert_item(&conn, "r1", "1");
-    let park = |reason: &str| {
-        let from = ParkedFrom::Run;
-        crate::queue::park_item(&conn, &id, reason, from, None, None, None).unwrap();
-    };
-    park("boom");
+    let from = ParkedFrom::Run;
+    crate::queue::park_item(&conn, &id, "boom", from, None, None, None).unwrap();
     let seen = get_item(&conn, &id).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    park("another reason");
+    let later = t0() + chrono::Duration::seconds(1);
+    crate::queue::edit_item_at(&conn, &id, later, |item| {
+        item.parked_reason = Some("another reason".into());
+    })
+    .unwrap();
     let before = get_item(&conn, &id).unwrap();
 
     let error = retry_refusal(&conn, &seen);

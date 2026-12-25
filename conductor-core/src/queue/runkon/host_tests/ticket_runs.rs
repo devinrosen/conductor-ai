@@ -194,9 +194,10 @@ fn finish_at_gate(f: &Fixture, pushback: bool) -> String {
         Some(&run),
         None,
     );
+    set_started_at(&f.conn, &iterate, f.now.get());
     let output = test_review_stop_output(42, &"a".repeat(40), "false");
     // After the review: it started just now.
-    let at = (crate::test_helpers::t0() + Duration::seconds(5)).to_rfc3339();
+    let at = (f.now.get() + Duration::seconds(5)).to_rfc3339();
     let id = |step: &str| format!("{iterate}-{step}");
     let (stop, gate, record) = if pushback {
         (
@@ -315,7 +316,7 @@ fn a_newer_review_after_an_approved_review_stop_decides() {
         let f = Fixture::new(1);
         let run = finish_at_gate(&f, false);
         f.review(&run, approved);
-        let later = (crate::test_helpers::t0() + Duration::seconds(60)).to_rfc3339();
+        let later = (f.now.get() + Duration::seconds(60)).to_rfc3339();
         f.conn
             .execute(
                 "UPDATE workflow_runs SET started_at = ?1 WHERE id = \
@@ -660,7 +661,12 @@ fn an_answered_run_goes_before_every_ticket_not_yet_started() {
         let mut told = told.lock().unwrap();
         if told.is_none() {
             *told = Some(answer_open_gate(conn, &answered, true));
-            suspend_for_place(conn, &answered, &PoolKey::new(AGENT_POOL), "implement");
+            crate::queue::suspend_for_place(
+                conn,
+                &answered,
+                &PoolKey::new(AGENT_POOL),
+                "implement",
+            );
         }
     });
     f.settle();

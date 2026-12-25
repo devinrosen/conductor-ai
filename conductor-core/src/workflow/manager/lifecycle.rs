@@ -352,7 +352,7 @@ pub fn mark_run_resuming_at(
     let lease_now = now.to_rfc3339();
     let now = lease_now.as_str();
     // First, while the row still has the status and the end the run ended with.
-    record_stopped_gap(&tx, workflow_run_id, &now)?;
+    record_stopped_gap(&tx, workflow_run_id, now)?;
     let changed = tx.execute(
         "UPDATE workflow_runs SET status = :status, result_summary = NULL, ended_at = NULL, \
              blocked_on = CASE WHEN json_valid(blocked_on) \
@@ -386,8 +386,8 @@ pub fn mark_run_resuming_at(
     )?;
     // The pause for a usage limit ends here, and so does the wait of a run that was suspended for
     // a pool place, or whose engine died in one.
-    close_usage_waits(&tx, workflow_run_id, &now)?;
-    close_pool_waits(&tx, workflow_run_id, &now)?;
+    close_usage_waits(&tx, workflow_run_id, now)?;
+    close_pool_waits(&tx, workflow_run_id, now)?;
     tx.commit()?;
     Ok(())
 }

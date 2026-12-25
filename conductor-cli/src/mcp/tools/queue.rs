@@ -1294,9 +1294,15 @@ mod tests {
         let (_f, c) = make_test_conductor();
         assert!(text(&tool_queue_stop(&c)).contains("No queue runner is running"));
 
-        // This (live) process is the runner.
+        // This (live) process is the runner. The tools read the real clock (#4448).
         let lease = chrono::Duration::hours(1);
-        queue::seed_runner(&c.conn, std::process::id(), "test", lease);
+        queue::seed_runner_at(
+            &c.conn,
+            std::process::id(),
+            "test",
+            lease,
+            chrono::Utc::now(),
+        );
         let status = status_json(&c, false);
         assert_eq!(status["runner"]["running"], true);
         assert_eq!(status["runner"]["pid"], std::process::id());

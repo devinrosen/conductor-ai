@@ -170,7 +170,26 @@ pub(crate) mod test_support {
         seed: impl Fn(&Connection) -> String,
         reap: impl Fn(&Connection) -> usize,
     ) {
+        assert_reaps_only_its_own("now", seed, reap);
+    }
+
+    /// [`assert_reaps_only_what_is_its_own`] for a `reap` that takes the time: the leases are set
+    /// around `now` instead of around SQLite's clock.
+    pub(crate) fn assert_reaps_only_what_is_its_own_at(
+        now: chrono::DateTime<chrono::Utc>,
+        seed: impl Fn(&Connection) -> String,
+        reap: impl Fn(&Connection) -> usize,
+    ) {
+        assert_reaps_only_its_own(&now.to_rfc3339(), seed, reap);
+    }
+
+    fn assert_reaps_only_its_own(
+        now: &str,
+        seed: impl Fn(&Connection) -> String,
+        reap: impl Fn(&Connection) -> usize,
+    ) {
         for (kind, assignments) in NOT_REAPABLE {
+            let assignments = assignments.replace("'now'", &format!("'{now}'"));
             let conn = crate::test_helpers::setup_db();
             let run = seed(&conn);
             conn.execute(

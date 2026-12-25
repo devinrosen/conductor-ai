@@ -447,6 +447,7 @@ type AwakeFor<'a> = &'a dyn Fn() -> Option<Duration>;
 /// Only the events of `exit_on` give an outcome or a delayed step (#4174). An item that needs a
 /// person for an event left out is dropped, and a delayed step of a level left out isn't kept,
 /// so it isn't claimed and its report stays for a watcher that asks for it.
+#[allow(clippy::too_many_arguments)]
 fn evaluate(
     conn: &Connection,
     items: Vec<QueueItem>,
@@ -1341,13 +1342,13 @@ mod tests {
     fn needs(f: &Fixture, spec: &str) -> bool {
         let item = resolve_item(&f.conn, spec).unwrap();
         let gate = crate::queue::readiness::try_waiting_gate(&f.conn, &item).unwrap();
-        let needs = crate::queue::needs_person(&item, gate.as_ref());
+        let needs = crate::queue::person::needs_person_at(&item, gate.as_ref(), t0());
         let request = person_request_of(f, spec);
         if request.as_ref().is_none_or(|r| r.claim.is_none()) {
             assert_eq!(request.is_some(), needs, "{spec}: {request:?}");
         }
         assert_eq!(
-            request.as_ref().is_some_and(PersonRequest::needs_person),
+            request.as_ref().is_some_and(|r| r.needs_person_at(t0())),
             needs,
             "{spec}: {request:?}"
         );
@@ -1951,9 +1952,8 @@ mod tests {
         // Half an hour later it is still stalled, which is news again.
         f.conn
             .execute(
-                "UPDATE step_delay_reports SET \
-                 stalled_reported_at = datetime('now', '-31 minutes')",
-                [],
+                "UPDATE step_delay_reports SET stalled_reported_at = ?1",
+                [(t0() - chrono::Duration::minutes(31)).to_rfc3339()],
             )
             .unwrap();
         let s = f.wait(&[]);

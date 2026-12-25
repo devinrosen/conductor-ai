@@ -55,11 +55,13 @@ fn seed(home: &Path) -> Connection {
         .added;
     let from = queue::ParkedFrom::Run;
     queue::park_item(&conn, &added[0].id, "boom", from, None, None, None).unwrap();
-    queue::seed_runner(
+    // The binary reads the real clock (#4448).
+    queue::seed_runner_at(
         &conn,
         std::process::id(),
         "test",
         chrono::Duration::hours(1),
+        chrono::Utc::now(),
     );
 
     insert_test_wf_run(&conn, "running", "my-flow", "running", None);

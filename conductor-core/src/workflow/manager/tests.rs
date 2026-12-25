@@ -3161,9 +3161,15 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     add_agent_cost(&conn, &dry, 100.0);
     complete_now(&conn, &dry.id);
 
-    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
-        .unwrap()
-        .expect("five recorded runs give a baseline");
+    let baseline = crate::workflow::get_workflow_spike_baseline_at(
+        &conn,
+        "spiky-wf",
+        30,
+        5,
+        crate::test_helpers::t0(),
+    )
+    .unwrap()
+    .expect("five recorded runs give a baseline");
     assert_eq!(baseline.run_count, 5);
     assert!((baseline.avg_cost_usd - 1.0).abs() < 1e-9, "{baseline:?}");
     // p75 of five runs is the fourth shortest: 90 seconds.
@@ -3178,9 +3184,15 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     add_agent_cost(&conn, &expensive, 5.0);
     started_ms_ago(&conn, &expensive.id, 30_000);
     complete_now(&conn, &expensive.id);
-    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
-        .unwrap()
-        .unwrap();
+    let baseline = crate::workflow::get_workflow_spike_baseline_at(
+        &conn,
+        "spiky-wf",
+        30,
+        5,
+        crate::test_helpers::t0(),
+    )
+    .unwrap()
+    .unwrap();
     assert!(
         (baseline.avg_cost_usd - 10.0 / 6.0).abs() < 1e-9,
         "{baseline:?}"
@@ -3218,13 +3230,14 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
         format!("echo $RUNKON_NOTIFY_FIELD_RUN_ID >> {}", out.display()),
     )];
     let fire = |t: &crate::notify::WorkflowTerminalTransition, run: &ConductorWorkflowRun| {
-        crate::notify::fire_spike_notifications(
+        crate::notify::fire_spike_notifications_at(
             &conn,
             &crate::config::NotificationConfig::default(),
             crate::notify::NotifyHooks::user_only(&hooks),
             dedup.clone(),
             t,
             &run.run,
+            crate::test_helpers::t0(),
         );
     };
     // Runs that aren't compared fire nothing. Each has its own run ID, so dedup can't hide

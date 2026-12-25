@@ -583,11 +583,16 @@ fn not_retried(
 /// Hold the merge of `item` until `target` is done (`queue hold --after`): runkon's `after` on the
 /// merge phase, which accepts a `target` that is done already and releases it at the runner's next
 /// poll. Conductor's own refusals are [`super::hold::hold_item`]'s.
-pub(super) fn hold_merge(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
+pub(super) fn hold_merge(
+    conn: &Connection,
+    item: &QueueItem,
+    target: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let request = SetAfter::on(&target.id)
         .at_phase(MERGE_PHASE)
         .accepting_done();
-    let held = command(conn, Some(item), None)?.set_after(&item.id, &request, Utc::now());
+    let held = command(conn, Some(item), None)?.set_after(&item.id, &request, now);
     held.map_err(|e| match e.refusal() {
         Some(r) if !has_changed(&e) && r.code == RefusalCode::InvalidAfter => {
             ConductorError::InvalidInput(format!(

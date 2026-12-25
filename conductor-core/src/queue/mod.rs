@@ -148,7 +148,7 @@ pub use gate_answer::{
     answer_gate, answer_held_gate, answer_item_gate, AfterAnswer, AnsweredGate, GateAnswer,
     GateHolder,
 };
-pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
+pub use hold::{clear_hold, hold_item, hold_item_at, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use ops::{read_queue, read_queue_at, ItemFilter, QueueRead};
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
@@ -163,8 +163,8 @@ pub use readiness::{
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use recheck::{
-    recheck_item, recheck_item_by_id, RecheckOutcome, RecheckRefusal, RecheckRefusalReason,
-    RecheckStatus,
+    recheck_item, recheck_item_at, recheck_item_by_id, RecheckOutcome, RecheckRefusal,
+    RecheckRefusalReason, RecheckStatus,
 };
 pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,

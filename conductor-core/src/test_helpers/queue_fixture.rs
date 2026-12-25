@@ -641,7 +641,8 @@ fn seed_others(s: &mut Seeder<'_>, failed: &str) {
         "script",
         "running",
         1,
-        "2026-01-01T00:00:00Z",
+        // A day before `t0()`, so it is slow then too.
+        "2025-12-31T00:00:00Z",
         None,
         None,
     );
@@ -1122,8 +1123,8 @@ impl HookCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::{park_kind, ParkKind};
-    use crate::test_helpers::create_test_conn;
+    use crate::queue::{park_kind_at, ParkKind};
+    use crate::test_helpers::{create_test_conn, t0};
     use crate::waits::{ResourceWait, Wait};
 
     #[test]
@@ -1157,7 +1158,7 @@ mod tests {
             (HELD_FOR_PERSON, ParkKind::Held),
         ] {
             let item = items.iter().find(|i| i.label() == label).unwrap();
-            assert_eq!(park_kind(item), Some(kind), "{label}");
+            assert_eq!(park_kind_at(item, t0()), Some(kind), "{label}");
         }
     }
 
@@ -1165,7 +1166,7 @@ mod tests {
     fn the_fixture_has_every_kind_of_wait_it_is_meant_to() {
         let conn = create_test_conn();
         let fixture = seed(&conn);
-        let entries = queue::snapshot(&conn, &Config::default()).unwrap();
+        let entries = queue::snapshot_at(&conn, &Config::default(), t0()).unwrap();
         let entry = |label: &str| {
             entries
                 .iter()
@@ -1199,7 +1200,7 @@ mod tests {
         assert!(entry(ANSWERED).waiting_for_slot.is_some());
         assert!(entry(MERGE_HELD_AFTER).waiting_after.as_ref().unwrap().hold);
         assert!(!entry(RETRY_AFTER).waiting_after.as_ref().unwrap().hold);
-        assert!(entry(BEING_FIXED).item.being_fixed_now().is_some());
+        assert!(entry(BEING_FIXED).item.being_fixed_at(t0()).is_some());
         assert_eq!(entry(FAILED).retry.as_ref().unwrap().options.len(), 2);
         let delayed: Vec<String> = entries
             .iter()
