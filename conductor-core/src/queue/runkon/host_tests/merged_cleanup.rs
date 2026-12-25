@@ -1,6 +1,7 @@
 //! The cleanup of an item's worktree after its merge (#4352). Only the queue runs here: no server
 //! and no TUI is registered on the tests' home.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -12,6 +13,21 @@ use crate::test_helpers::{git_fixture, git_rev};
 /// The id the launcher gives alpha#1's worktree.
 const WORKTREE: &str = "w-alpha-1";
 const BRANCH: &str = "feat/test";
+
+/// Conductor's own cleanup, with the PR of [`BRANCH`] merged at `head`.
+fn real_cleanup(
+    head: String,
+) -> impl Fn(&Connection, &Config, &str) -> Result<MergedWorktreeCleanup> + Send + Sync + 'static {
+    move |conn, config, id| {
+        WorktreeManager::new(conn, config).cleanup_merged_worktree_stubbed(id, |_, _| {
+            let pr = MergedPr {
+                head_oid: head.clone(),
+                ..MergedPr::default()
+            };
+            HashMap::from([(BRANCH.to_string(), pr)])
+        })
+    }
+}
 
 impl Fixture {
     /// Make alpha's checkout a git repo with an `origin`, and alpha#1's worktree a real one whose
@@ -32,16 +48,7 @@ impl Fixture {
         git_fixture(&folder, &["push", "-q", "origin", BRANCH]);
         insert_test_worktree(&self.conn, WORKTREE, "r1", "feat-1", folder_arg);
 
-        let head = git_rev(&folder, "HEAD");
-        self.on_clean(move |conn, config, id| {
-            WorktreeManager::new(conn, config).cleanup_merged_worktree_stubbed(id, |_, _| {
-                let pr = MergedPr {
-                    head_oid: head.clone(),
-                    ..MergedPr::default()
-                };
-                HashMap::from([(BRANCH.to_string(), pr)])
-            })
-        });
+        self.on_clean(real_cleanup(git_rev(&folder, "HEAD")));
         folder
     }
 
@@ -146,6 +153,43 @@ fn a_merged_items_worktree_is_removed_by_the_queue_alone() {
 }
 
 #[test]
+fn the_fixture_waits_for_a_cleanup_held_back_after_the_removal() {
+    let f = Fixture::new(1);
+    let folder = f.with_real_worktree();
+    let clean = real_cleanup(git_rev(&folder, "HEAD"));
+    let returned = Arc::new(AtomicBool::new(false));
+    let seen = returned.clone();
+    // After `f`, so that a failing assertion drops it first and the hook's `recv` returns.
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    f.on_clean(move |conn, config, id| {
+        let outcome = clean(conn, config, id);
+        let _ = wait.lock().unwrap().recv();
+        seen.store(true, Ordering::SeqCst);
+        outcome
+    });
+
+    f.merge_first();
+    f.assert_removed(&folder);
+
+    // The folder and the branch are gone, and the thread, with its connection, is still there.
+    assert_eq!(
+        f.driver.borrow().merged_cleanup_thread_finished(),
+        Some(false)
+    );
+    assert!(!returned.load(Ordering::SeqCst));
+
+    release.send(()).unwrap();
+    f.wait_for_cleanup();
+
+    assert!(returned.load(Ordering::SeqCst));
+    assert_eq!(
+        f.driver.borrow().merged_cleanup_thread_finished(),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_worktree_merged_outside_the_queue_is_removed_too() {
     let f = Fixture::new(1);
     let folder = f.with_real_worktree();
@@ -237,7 +281,7 @@ fn a_slow_cleanup_doesnt_hold_up_the_polls() {
     let (release, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     f.on_clean(move |_, _, _| {
-        // Ends when the test does, at the latest.
+        // Ends when the test does, at the latest, and the fixture waits for it.
         let _ = wait.lock().unwrap().recv();
         Ok(MergedWorktreeCleanup::Cleaned)
     });
