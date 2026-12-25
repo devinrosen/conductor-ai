@@ -93,6 +93,7 @@ use crate::workflow::{
     DelayLevel, LimitSource, StepDelay, StepProgress, WaitGateSummary, WorkflowRunStatus,
 };
 
+pub mod actor;
 pub mod after;
 pub mod already_fixed;
 pub mod assignments;
@@ -116,6 +117,7 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod recap;
 pub mod recheck;
 pub mod release_wait;
 pub mod report;
@@ -134,6 +136,7 @@ pub mod wait;
 #[cfg(test)]
 mod tests;
 
+pub use actor::{actions_between, Actor, QueueActionKind, StoredAction};
 pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };
@@ -167,6 +170,10 @@ pub use pool_wait::WaitingForSlot;
 pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
+};
+pub use recap::{
+    format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
+    RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
 };
 pub use recheck::{
     recheck_item, recheck_item_at, recheck_item_by_id, RecheckOutcome, RecheckRefusal,

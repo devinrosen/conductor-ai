@@ -34,7 +34,8 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_usage",
     "conductor_needs_you",
     "conductor_queue_pool_list",
-    "conductor_queue_report",
+    "conductor_queue_milestone_report",
+    "conductor_queue_recap",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -1481,7 +1482,7 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
-            "conductor_queue_report",
+            "conductor_queue_milestone_report",
             "How long a milestone took and where the time went, for the queue's tickets whose base \
              is `release/<milestone>`. Lengths are in milliseconds. `wall_ms` runs from the first \
              ticket queued to the last merge (to now while none is merged); `running_ms` is the \
@@ -1494,11 +1495,36 @@ fn all_tools() -> Vec<Tool> {
              `item` is the ticket it names or null; `unknown` when no record explains it). \
              `tickets` has `ticket`, `queued_at`, `started_at`, `merged_at` (each null when \
              unknown) and `working_ms`. `chain` is the tickets that set the end, first to last: \
-             each blocked the next. Reads only the database. Same JSON as `conductor queue report \
-             --json`.",
+             each blocked the next. Reads only the database. Same JSON as `conductor queue \
+             milestone-report --json`.",
             schema(&[
                 ("milestone", "The milestone, such as 1.2.0", true),
                 ("repo", "Repo slug (e.g. my-repo)", true),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_recap",
+            "What happened in the queue since a time, from the database only. `merged`: the \
+             items whose merge ended in the window, each with `pr_number`, `merged_at` and the \
+             cost of its ticket, prepare and merge runs with their child runs (`*_cost_usd`, null \
+             without that run; `cost_usd` the sum). `waiting`: the items that need a person now, \
+             by the rule of `conductor queue wait` (`kind` gate, failed, sign_off, already_fixed \
+             or not_ready, `reason`, `detail`, `since`); cost and usage outcomes aren't listed. \
+             `agent_actions`: what agents did in the window (`kind` gate_approve, gate_reject, \
+             approve, retry, fixing, fixing_clear or recheck, with `detail` and `note`). \
+             `not_recorded`: gate answers from before conductor recorded who answered; say that \
+             who answered isn't known, never guess it. `events`: added, runner_started (the \
+             latest start only), usage_hold and failure_fixed. `totals`: `cost_usd` and \
+             `run_ms` of the window, and the count `merged`. Times are RFC 3339. Same JSON as \
+             `conductor queue recap --json`.",
+            schema(&[
+                (
+                    "since",
+                    "The start of the window: a duration back in m, h or d (8h), or an RFC 3339 \
+                     time. Default 12h",
+                    false,
+                ),
+                ("repo", "Only this repo's items and actions (e.g. my-repo). Default every repo", false),
             ]),
         ),
         Tool::new(
@@ -2124,7 +2150,8 @@ pub(super) fn dispatch_tool(
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_queue_pause" => queue::tool_queue_pause(conductor, args),
         "conductor_queue_resume" => queue::tool_queue_resume(conductor),
-        "conductor_queue_report" => queue::tool_queue_report(conductor, args),
+        "conductor_queue_milestone_report" => queue::tool_queue_milestone_report(conductor, args),
+        "conductor_queue_recap" => queue::tool_queue_recap(conductor, args),
         "conductor_queue_pool_list" => queue::tool_queue_pool_list(conductor),
         "conductor_queue_pool_set" => queue::tool_queue_pool_set(conductor, args),
         "conductor_queue_pool_reset" => queue::tool_queue_pool_reset(conductor, args),

@@ -716,7 +716,14 @@ mod fix_from_note {
             "conductor queue retry alpha#1 --fix-from-note"
         );
 
-        let outcome = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        let outcome = retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         assert_eq!(outcome.action, RetryAction::FixFromNote);
         assert!(
             outcome.message(true).contains("prepare-merge runs again"),
@@ -742,7 +749,14 @@ mod fix_from_note {
         assert_ne!(again, prepare);
         f.rejects(&again, &again, None);
         assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain]);
-        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::MergeAgain,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         f.settle();
         let launches = f.launches_of(PREPARE_WORKFLOW);
         assert_eq!(launches.len(), 3);
@@ -755,9 +769,15 @@ mod fix_from_note {
         for note in [None, Some(""), Some("  \n ")] {
             let (f, _) = Fixture::rejected_in_prepare(note, true);
             assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain], "{note:?}");
-            let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
-                .unwrap_err()
-                .to_string();
+            let err = retry_item(
+                &f.conn,
+                "alpha#1",
+                &RetryRequest::FixFromNote,
+                &NoClose,
+                crate::queue::Actor::Person,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("the rejection has no note to fix from"),
                 "{note:?}: {err}"
@@ -771,7 +791,14 @@ mod fix_from_note {
         let (f, _) = Fixture::rejected_in_prepare(Some(NOTE), true);
         // The same gate, but the item parked for another reason, as after a declined fix.
         let prepare = f.prepare_run_of(1);
-        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::MergeAgain,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         f.settle();
         let again = f.prepare_run_of(1);
         assert_ne!(again, prepare);
@@ -783,9 +810,15 @@ mod fix_from_note {
         f.settle();
         assert_eq!(f.state(1), QueueState::Parked);
         assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain]);
-        let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
-            .unwrap_err()
-            .to_string();
+        let err = retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("the rejection has no note to fix from"),
             "{err}"
@@ -795,9 +828,15 @@ mod fix_from_note {
     #[test]
     fn a_ticket_run_failure_refuses_the_fix() {
         let f = parked_chain();
-        let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
-            .unwrap_err()
-            .to_string();
+        let err = retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("didn't fail in its merge"), "{err}");
     }
 
@@ -810,6 +849,7 @@ mod fix_from_note {
             &RetryRequest::FixFromNote,
             &NoClose,
             Some("alpha#1"),
+            crate::queue::Actor::Person,
         )
         .unwrap_err()
         .to_string();
@@ -821,7 +861,14 @@ mod fix_from_note {
     #[test]
     fn a_prepare_merge_without_the_note_input_parks_the_item_again() {
         let (f, _) = Fixture::rejected_in_prepare(Some(NOTE), false);
-        retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         f.settle();
         assert_eq!(f.state(1), QueueState::Parked);
         let reason = f.reason(1);
@@ -832,7 +879,14 @@ mod fix_from_note {
             "no plain merge again"
         );
         // A merge again still runs, and the fix is forgotten.
-        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::MergeAgain,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         assert_eq!(f.item(1).fix_from_note, None);
         f.settle();
         assert_eq!(f.state(1), QueueState::Preparing);
@@ -859,7 +913,14 @@ mod fix_from_note {
             [RetryAction::FixFromNote, RetryAction::MergeAgain]
         );
 
-        retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        retry_item(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         assert_eq!(
             f.item(1).fix_from_note.map(|n| n.run_id),
             Some(merge.clone())

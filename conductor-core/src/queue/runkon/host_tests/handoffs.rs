@@ -197,7 +197,14 @@ fn a_failed_handoff_workflow_parks_a_failed_run_that_a_retry_resumes() {
 
     // `queue retry --from-step` resumes the hand-off's run, not the ticket run.
     let request = RetryRequest::new(None, Some("notify-qa".into())).unwrap();
-    retry_item(&f.conn, "alpha#1", &request, &NoClose).unwrap();
+    retry_item(
+        &f.conn,
+        "alpha#1",
+        &request,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     f.settle();
     assert_eq!(f.resumed(), std::slice::from_ref(&handoff_run));
     assert_eq!(f.state(1), QueueState::Running);
@@ -379,14 +386,26 @@ fn a_handed_off_item_is_neither_retried_nor_approved_but_can_be_removed() {
     f.settle();
     f.finish_approved(1);
     f.settle();
-    let err = retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose)
-        .unwrap_err()
-        .to_string();
+    let err = retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("handed off"), "{err}");
     let lookup = FakeLookup(f.github.clone());
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &lookup)
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &lookup,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("handed off"), "{err}");
     assert_handed_off(&f, 1, "QA merges it");
     remove_item(&f.conn, &f.item(1).id).unwrap();

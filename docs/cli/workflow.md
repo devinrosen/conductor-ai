@@ -566,6 +566,9 @@ Options:
       --step-id <STEP_ID>
           Step ID of the gate to approve (required)
 
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
   -h, --help
           Print help
 
@@ -597,6 +600,9 @@ Options:
       --feedback <FEEDBACK>
           Feedback to record with the rejection
 
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
   -h, --help
           Print help
 
@@ -625,6 +631,9 @@ Arguments:
 Options:
       --step-id <STEP_ID>
           Step ID of the gate to approve (required)
+
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
 
   -h, --help
           Print help

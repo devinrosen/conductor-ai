@@ -6129,7 +6129,7 @@ fn queue_recheck_checks_a_passed_ticket_again() {
     assert_eq!(item.check_state(), Some(CheckState::Passed));
 }
 
-/// `queue report --json` prints what core returns, for `--repo` or the repo of the current
+/// `queue milestone-report --json` prints what core returns, for `--repo` or the repo of the current
 /// directory (#4250).
 #[test]
 fn queue_report_prints_the_milestones_report() {
@@ -6144,7 +6144,7 @@ fn queue_report_prints_the_milestones_report() {
     let report = |dir: &std::path::Path, args: &[&str]| {
         conductor_cmd(home.path())
             .current_dir(dir)
-            .args(["queue", "report", "--milestone"])
+            .args(["queue", "milestone-report", "--milestone"])
             .args(args)
             .assert()
     };
@@ -6175,6 +6175,145 @@ fn queue_report_prints_the_milestones_report() {
     report(&path, &["9.9.9"])
         .failure()
         .stderr(predicate::str::contains("release/9.9.9 in alpha"));
+
+    // The old name still works, gives the same output, and says the new one on stderr (#4004).
+    for args in [&["1.2.0", "--json"][..], &["1.2.0"][..]] {
+        let new = report(&path, args).success().get_output().stdout.clone();
+        let old = conductor_cmd(home.path())
+            .current_dir(&path)
+            .args(["queue", "report", "--milestone"])
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "`conductor queue report` is now `conductor queue milestone-report`\n",
+            ));
+        assert_eq!(old.get_output().stdout, new, "{args:?}");
+    }
+}
+
+/// A queue item of `r` (`r#8`) that failed, in a new home.
+fn home_with_a_failed_item() -> (tempfile::TempDir, tempfile::TempDir, rusqlite::Connection) {
+    use conductor_core::queue;
+    use conductor_core::test_helpers::make_ticket;
+    use conductor_core::tickets::TicketSyncer;
+
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let config = conductor_core::config::Config::default();
+    let repo = conductor_core::repo::RepoManager::new(&conn, &config)
+        .register(
+            "r",
+            checkout.path().to_str().unwrap(),
+            "https://github.com/example/r.git",
+            None,
+        )
+        .unwrap();
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets(&repo.id, &[make_ticket("8", "Issue 8")])
+        .unwrap();
+    let t8 = syncer.get_by_source_id(&repo.id, "8").unwrap();
+    queue::add_items(&conn, &repo, &[t8], "main", "ticket-to-pr").unwrap();
+    let item = queue::resolve_item(&conn, "r#8").unwrap();
+    let (reason, from) = ("verify failed", queue::ParkedFrom::Run);
+    queue::park_item(&conn, &item.id, reason, from, None, None, None).unwrap();
+    (home, checkout, conn)
+}
+
+/// The CLI records a person, an agent under `CLAUDECODE=1`, and what `--actor` says over the
+/// variable (#4004).
+#[test]
+fn queue_fixing_records_who_did_it() {
+    let (home, _checkout, conn) = home_with_a_failed_item();
+    let cases: [(Option<&str>, &[&str], &str); 4] = [
+        (None, &[], "person"),
+        (Some("1"), &[], "agent"),
+        (Some("1"), &["--actor", "person"], "person"),
+        (None, &["--actor", "agent"], "agent"),
+    ];
+    for (claudecode, actor, expected) in cases {
+        for change in [&["--note", "on it"][..], &["--clear"][..]] {
+            let mut cmd = conductor_cmd(home.path());
+            if let Some(value) = claudecode {
+                cmd.env("CLAUDECODE", value);
+            }
+            cmd.args(["queue", "fixing", "r#8"])
+                .args(change)
+                .args(actor)
+                .assert()
+                .success();
+        }
+        let recorded: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT actor, kind, note FROM queue_actions ORDER BY rowid DESC LIMIT 2")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |kind: &str, note: Option<&str>| {
+            (
+                expected.to_string(),
+                kind.to_string(),
+                note.map(str::to_string),
+            )
+        };
+        let want = [row("fixing_clear", None), row("fixing", Some("on it"))];
+        assert_eq!(recorded, want, "CLAUDECODE={claudecode:?} {actor:?}");
+    }
+}
+
+/// `queue recap --json` prints core's recap, and the text lists the same items (#4004).
+#[test]
+fn queue_recap_prints_cores_recap() {
+    use conductor_core::queue;
+    let (home, _checkout, conn) = home_with_a_failed_item();
+    // An agent marked it, so the recap lists an agent action with its note.
+    conductor_cmd(home.path())
+        .env("CLAUDECODE", "1")
+        .args(["queue", "fixing", "r#8", "--note", "on it"])
+        .assert()
+        .success();
+    conductor_cmd(home.path())
+        .args(["queue", "fixing", "r#8", "--clear"])
+        .assert()
+        .success();
+
+    let since = "2026-01-01T00:00:00Z";
+    let out = conductor_cmd(home.path())
+        .args(["queue", "recap", "--since", since, "--repo", "r", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let until = shown["until"].as_str().unwrap().to_string();
+    let now = chrono::DateTime::parse_from_rfc3339(&until)
+        .unwrap()
+        .to_utc();
+    let config = conductor_core::config::Config::default();
+    let core = queue::queue_recap(&conn, &config, since.parse().unwrap(), Some("r"), now);
+    let core = serde_json::to_value(core.unwrap()).unwrap();
+    assert_eq!(shown, core);
+    let actions = shown["agent_actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1, "only the agent's action: {shown:#}");
+    assert_eq!(actions[0]["note"], "on it");
+    assert_eq!(shown["waiting"][0]["ticket"], "8", "{shown:#}");
+
+    conductor_cmd(home.path())
+        .args(["queue", "recap", "--since", since])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Waiting for you"))
+        .stdout(predicate::str::contains("agent: "))
+        .stdout(predicate::str::contains("on it"));
+    conductor_cmd(home.path())
+        .args(["queue", "recap", "--since", "soon"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("soon"));
 }
 
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
@@ -6709,7 +6848,16 @@ fn needs_you_lists_every_open_request() {
     queue::park_item(&conn, &item.id, reason, from, None, None, None).unwrap();
     // The real clock (#4448): `needs-you` reads it, and the mark lasts two hours from it, which
     // no slow test or clock step reaches.
-    queue::mark_fixing(&conn, "r#8", "to be named", Some(2), chrono::Utc::now()).unwrap();
+    let now = chrono::Utc::now();
+    queue::mark_fixing(
+        &conn,
+        "r#8",
+        "to be named",
+        Some(2),
+        now,
+        queue::Actor::Person,
+    )
+    .unwrap();
     let at = "2026-12-16T10:00:00Z".parse().unwrap();
     queue::edit_item_at(&conn, &item.id, at, |item| {
         item.being_fixed.as_mut().unwrap().note = "lint".into();

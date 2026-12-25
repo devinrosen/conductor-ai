@@ -534,9 +534,16 @@ fn answer_open_gate(conn: &Connection, run_id: &str, approve: bool) -> AfterAnsw
         }
     };
     let step = format!("{run_id}-gate");
-    crate::queue::answer_gate(conn, run_id, Some(&step), "test", answer)
-        .unwrap()
-        .after
+    crate::queue::answer_gate(
+        conn,
+        run_id,
+        Some(&step),
+        "test",
+        answer,
+        crate::queue::Actor::Person,
+    )
+    .unwrap()
+    .after
 }
 
 /// What GitHub says about PRs. Only the issues in `closed_completed` are closed.
