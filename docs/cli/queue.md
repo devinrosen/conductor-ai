@@ -44,7 +44,7 @@ Arguments:
           Repo slug
 
   [TICKETS]...
-          Tickets to queue (source id, `#n` or ULID), in order
+          Tickets to queue (source id, `#n` or ULID), in order. A ticket conductor doesn't know yet syncs the repo's tickets first, once for all of them; one still unknown after the sync is refused, adding nothing
 
 Options:
       --milestone <MILESTONE>
