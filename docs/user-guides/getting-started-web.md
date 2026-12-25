@@ -317,6 +317,17 @@ The routes of 0.42 are gone:
 - **The queue's own state** is in `/api/queue`: join it by `ticket_id`, which is `null` for an issue that the ticket sync hasn't seen. What the queue waits for comes from the [ticket sync](../queue.md#when-a-blocker-counts-as-done), not from here.
 - **Servers with these routes** have an `api` of 5 or more in `GET /health`.
 
+## Ticket sync
+
+The server syncs the tickets of every registered repo from its issue sources, as `conductor tickets sync` does: new tickets, edits, "blocked by" links and closed tickets. Nobody has to open the TUI for it.
+
+- **When.** The first round runs 10 seconds after the server starts, then one every `sync_interval_minutes` under `[general]` in `~/.conductor/config.toml`. The default is 15. The value is read when the server starts.
+- **`sync_interval_minutes = 0`** turns the timer off, in the server and in the TUI. `conductor tickets sync` and the TUI's `s` key still sync.
+- **One round at a time.** A round that takes longer than the interval delays the next one; two never run side by side.
+- **A failing repo stops nothing.** The other repos are synced, and the error is logged with the repo. The same error of the same repo is logged at WARN once, and again only when it changes or after the repo has synced.
+- **Live event.** A round that added or closed a ticket is followed by `milestones_changed` on `/api/events`, since `/api/milestones` is the response built from the tickets. There is no ticket event of its own.
+- **The TUI stands down.** While a server runs on this conductor home, the TUI's timer syncs nothing; without one, it syncs on the same interval. Its `s` key works either way.
+
 ## Moving from conductor-web
 
 Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it is part of `conductor`, under a new name:
