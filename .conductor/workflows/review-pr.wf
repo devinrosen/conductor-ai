@@ -30,6 +30,10 @@ workflow review-pr {
     // still blocking in it) run and the others are carried from it; otherwise, and when
     // empty, every reviewer runs.
     only_reviewers default = ""
+    // resolve-base-conflict passes push-base-merge's list of the files the resolution of a base
+    // conflict changed outside the conflicts git reported, for the shared review-diff-scope
+    // prompt (#4407). Empty for every other review.
+    outside_conflicts default = ""
   }
 
   // Resolve the PR's base branch once at workflow start. Exposes it to all
