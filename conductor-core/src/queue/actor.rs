@@ -1,0 +1,386 @@
+//! Who answered a gate or changed a queue item (#4004): a person or an agent, with the time and
+//! the note, one row of `queue_actions` (migration 116) for each action.
+//!
+//! The actor comes from where the action was taken: an MCP tool is an agent's, a web route's and
+//! the TUI's are a person's, and the CLI's is an agent's when `CLAUDECODE=1` (which Claude Code
+//! sets in the shells it starts), else a person's, unless `--actor` says which. What the queue
+//! runner or a workflow does by itself comes through none of the entry points that record, so it
+//! is neither. `queue recap` lists the agents' actions ([`super::recap`]).
+//!
+//! A record that fails is logged and the action stands: it was made already.
+
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{named_params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use super::QueueItem;
+use crate::db::query_collect;
+use crate::error::{ConductorError, Result};
+
+/// The environment variable that Claude Code sets to `1` in the shells it starts.
+pub const AGENT_ENV: &str = "CLAUDECODE";
+
+/// Who took an action: a person or an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Actor {
+    Person,
+    Agent,
+}
+
+impl Actor {
+    /// The forms `--actor` takes.
+    pub const ACCEPTED: &'static str = "person or agent";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Actor::Person => "person",
+            Actor::Agent => "agent",
+        }
+    }
+
+    /// The actor of a CLI command: `flag` (`--actor`) when given, else an agent when the
+    /// environment has `CLAUDECODE=1`, else a person.
+    pub fn from_cli(flag: Option<Actor>) -> Actor {
+        Self::from_cli_env(flag, std::env::var(AGENT_ENV).ok().as_deref())
+    }
+
+    /// [`Actor::from_cli`] with the value of `CLAUDECODE` given, so a test needn't change the
+    /// process's environment.
+    pub fn from_cli_env(flag: Option<Actor>, env_value: Option<&str>) -> Actor {
+        match flag {
+            Some(actor) => actor,
+            None if env_value.map(str::trim) == Some("1") => Actor::Agent,
+            None => Actor::Person,
+        }
+    }
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Actor {
+    type Err = ConductorError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "person" => Ok(Actor::Person),
+            "agent" => Ok(Actor::Agent),
+            other => Err(ConductorError::InvalidInput(format!(
+                "unknown actor `{other}`: give {}",
+                Actor::ACCEPTED
+            ))),
+        }
+    }
+}
+
+/// What kind of action a row records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum QueueActionKind {
+    /// A gate approved (`workflow gate-approve`, `conductor_approve_gate`, the apps, the TUI).
+    GateApprove,
+    /// A gate rejected.
+    GateReject,
+    /// `queue approve`: a sign-off, or a start anyway (`detail` says which).
+    Approve,
+    /// `queue retry` (`detail` is the retry's action).
+    Retry,
+    /// `queue fixing`: the item marked as being fixed, with the note.
+    Fixing,
+    /// `queue fixing --clear`.
+    FixingClear,
+    /// `queue recheck` (`detail` is what came of it).
+    Recheck,
+}
+
+impl QueueActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueActionKind::GateApprove => "gate_approve",
+            QueueActionKind::GateReject => "gate_reject",
+            QueueActionKind::Approve => "approve",
+            QueueActionKind::Retry => "retry",
+            QueueActionKind::Fixing => "fixing",
+            QueueActionKind::FixingClear => "fixing_clear",
+            QueueActionKind::Recheck => "recheck",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        [
+            QueueActionKind::GateApprove,
+            QueueActionKind::GateReject,
+            QueueActionKind::Approve,
+            QueueActionKind::Retry,
+            QueueActionKind::Fixing,
+            QueueActionKind::FixingClear,
+            QueueActionKind::Recheck,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
+    }
+}
+
+/// An action to record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ActionRecord {
+    pub(crate) repo_id: Option<String>,
+    pub(crate) item_id: Option<String>,
+    pub(crate) ticket: Option<String>,
+    pub(crate) run_id: Option<String>,
+    pub(crate) step_id: Option<String>,
+    pub(crate) step_name: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) note: Option<String>,
+}
+
+impl ActionRecord {
+    /// An action on `item`.
+    pub(crate) fn on_item(item: &QueueItem) -> Self {
+        ActionRecord {
+            repo_id: Some(item.repo_id.clone()),
+            item_id: Some(item.id.clone()),
+            ticket: Some(item.ticket_source_id.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// With `note`, when one was given: a blank note is none.
+    pub(crate) fn with_note(mut self, note: Option<&str>) -> Self {
+        self.note = note
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_string);
+        self
+    }
+}
+
+/// A stored action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredAction {
+    pub id: String,
+    /// RFC 3339.
+    pub at: String,
+    pub actor: Actor,
+    pub kind: QueueActionKind,
+    pub repo_id: Option<String>,
+    pub item_id: Option<String>,
+    pub ticket: Option<String>,
+    pub run_id: Option<String>,
+    pub step_id: Option<String>,
+    pub step_name: Option<String>,
+    pub detail: Option<String>,
+    pub note: Option<String>,
+}
+
+/// How `queue_actions.at` is written: one form, so that the window's bounds compare as text.
+pub(crate) fn stored_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Record that `actor` took the action `kind` at `at`. A failure is logged, never returned: the
+/// action has been made already.
+pub(crate) fn record_action(
+    conn: &Connection,
+    actor: Actor,
+    kind: QueueActionKind,
+    record: ActionRecord,
+    at: DateTime<Utc>,
+) {
+    if let Err(e) = insert_action(conn, actor, kind, &record, at) {
+        tracing::warn!(
+            kind = kind.as_str(),
+            item = record.item_id.as_deref().unwrap_or_default(),
+            run = record.run_id.as_deref().unwrap_or_default(),
+            "queue: recording who took the action: {e}"
+        );
+    }
+}
+
+fn insert_action(
+    conn: &Connection,
+    actor: Actor,
+    kind: QueueActionKind,
+    record: &ActionRecord,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO queue_actions \
+         (id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, detail, note) \
+         VALUES (:id, :at, :actor, :kind, :repo_id, :item_id, :ticket, :run_id, :step_id, \
+                 :step_name, :detail, :note)",
+        named_params! {
+            ":id": crate::new_id(),
+            ":at": stored_time(at),
+            ":actor": actor.as_str(),
+            ":kind": kind.as_str(),
+            ":repo_id": record.repo_id,
+            ":item_id": record.item_id,
+            ":ticket": record.ticket,
+            ":run_id": record.run_id,
+            ":step_id": record.step_id,
+            ":step_name": record.step_name,
+            ":detail": record.detail,
+            ":note": record.note,
+        },
+    )?;
+    Ok(())
+}
+
+/// The actions taken in `[from, to]`, oldest first, of the repo `repo_id` when one is given.
+pub fn actions_between(
+    conn: &Connection,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    repo_id: Option<&str>,
+) -> Result<Vec<StoredAction>> {
+    let rows: Vec<(String, String, String, String, [Option<String>; 8])> = query_collect(
+        conn,
+        "SELECT id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, \
+                detail, note \
+         FROM queue_actions \
+         WHERE at >= :from AND at <= :to AND (:repo IS NULL OR repo_id = :repo) \
+         ORDER BY at, id",
+        named_params! {
+            ":from": stored_time(from),
+            ":to": stored_time(to),
+            ":repo": repo_id,
+        },
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                [
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                ],
+            ))
+        },
+    )?;
+    let mut actions = Vec::with_capacity(rows.len());
+    for (id, at, actor, kind, fields) in rows {
+        let (Ok(actor), Some(kind)) = (actor.parse::<Actor>(), QueueActionKind::parse(&kind)) else {
+            tracing::warn!(id, actor, kind, "queue: an action row that can't be read");
+            continue;
+        };
+        let [repo_id, item_id, ticket, run_id, step_id, step_name, detail, note] = fields;
+        actions.push(StoredAction {
+            id,
+            at,
+            actor,
+            kind,
+            repo_id,
+            item_id,
+            ticket,
+            run_id,
+            step_id,
+            step_name,
+            detail,
+            note,
+        });
+    }
+    Ok(actions)
+}
+
+/// When `queue_actions` was made (migration 116): an action before it has no row. `None` when
+/// the time can't be read.
+pub(crate) fn recorded_since(conn: &Connection) -> Result<Option<DateTime<Utc>>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = 'queue_actions_since'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value
+        .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
+        .map(|at| at.with_timezone(&Utc)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::create_test_conn;
+    use chrono::TimeZone;
+
+    #[test]
+    fn the_cli_actor_is_a_person_without_the_variable() {
+        assert_eq!(Actor::from_cli_env(None, None), Actor::Person);
+    }
+
+    #[test]
+    fn the_cli_actor_is_an_agent_with_claudecode_1() {
+        assert_eq!(Actor::from_cli_env(None, Some("1")), Actor::Agent);
+    }
+
+    #[test]
+    fn the_cli_actor_is_a_person_with_claudecode_0() {
+        assert_eq!(Actor::from_cli_env(None, Some("0")), Actor::Person);
+        assert_eq!(Actor::from_cli_env(None, Some("")), Actor::Person);
+    }
+
+    #[test]
+    fn the_actor_flag_wins_over_the_variable() {
+        assert_eq!(
+            Actor::from_cli_env(Some(Actor::Person), Some("1")),
+            Actor::Person
+        );
+        assert_eq!(Actor::from_cli_env(Some(Actor::Agent), None), Actor::Agent);
+    }
+
+    #[test]
+    fn an_actor_is_read_from_its_name() {
+        assert_eq!("person".parse::<Actor>().unwrap(), Actor::Person);
+        assert_eq!("Agent".parse::<Actor>().unwrap(), Actor::Agent);
+        assert!("tui-user".parse::<Actor>().is_err());
+    }
+
+    #[test]
+    fn a_recorded_action_is_read_back_within_its_window() {
+        let conn = create_test_conn();
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 8, 0, 0).unwrap();
+        let record = ActionRecord {
+            repo_id: Some("r1".into()),
+            item_id: Some("item".into()),
+            ticket: Some("7".into()),
+            ..ActionRecord::default()
+        }
+        .with_note(Some("  fixing the test  "));
+        record_action(&conn, Actor::Agent, QueueActionKind::Fixing, record, at);
+        let window = |from: DateTime<Utc>, to: DateTime<Utc>, repo: Option<&str>| {
+            actions_between(&conn, from, to, repo).unwrap()
+        };
+        let hour = chrono::Duration::hours(1);
+        let found = window(at - hour, at + hour, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].actor, Actor::Agent);
+        assert_eq!(found[0].kind, QueueActionKind::Fixing);
+        assert_eq!(found[0].note.as_deref(), Some("fixing the test"));
+        assert_eq!(found[0].at, "2026-12-25T08:00:00.000Z");
+        assert_eq!(window(at - hour, at + hour, Some("r1")).len(), 1);
+        assert!(window(at - hour, at + hour, Some("r2")).is_empty());
+        assert!(window(at + hour, at + hour + hour, None).is_empty());
+    }
+}

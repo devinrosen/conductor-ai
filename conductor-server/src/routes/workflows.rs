@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
-use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
@@ -1276,7 +1276,7 @@ pub async fn approve_gate(
         feedback: req.feedback.as_deref(),
         selections: req.selections.as_deref(),
     };
-    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &approved_by, answer)?;
+    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &approved_by, answer, Actor::Person)?;
 
     state
         .events
@@ -1340,7 +1340,7 @@ pub async fn reject_gate(
     let answer = GateAnswer::Reject {
         feedback: req.feedback.as_deref(),
     };
-    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &rejected_by, answer)?;
+    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &rejected_by, answer, Actor::Person)?;
 
     state
         .events

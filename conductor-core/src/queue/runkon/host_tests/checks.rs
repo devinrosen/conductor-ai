@@ -1058,7 +1058,7 @@ fn a_check_that_ended_without_a_verdict_is_made_again_when_readded() {
 
 /// `conductor queue recheck alpha#<n>`.
 fn recheck(f: &Fixture, n: usize) -> Result<RecheckOutcome> {
-    recheck_item(&f.conn, &f.config, &format!("alpha#{n}"))
+    recheck_item(&f.conn, &f.config, &format!("alpha#{n}"), crate::queue::Actor::Person)
 }
 
 fn stored_verdict(f: &Fixture, n: usize) -> Option<check::StoredVerdict> {
@@ -1202,7 +1202,7 @@ fn a_recheck_works_on_a_held_a_settling_a_failed_and_an_overridden_check() {
     f.hold_runs();
     f.settle();
     f.fails_check("Which API?");
-    approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup).unwrap();
+    approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup, crate::queue::Actor::Person).unwrap();
     f.settle();
     assert_eq!(f.check_state(1), Some(CheckState::Overridden));
     assert_checked_again(&f, "overridden");
@@ -1213,7 +1213,7 @@ fn a_recheck_works_on_a_held_a_settling_a_failed_and_an_overridden_check() {
 #[track_caller]
 fn assert_recheck_refused(f: &Fixture, config: &Config, code: &str) -> String {
     let before = (f.raw(1), stored_verdict(f, 1));
-    let refused = match recheck_item(&f.conn, config, "alpha#1") {
+    let refused = match recheck_item(&f.conn, config, "alpha#1", crate::queue::Actor::Person) {
         Err(ConductorError::QueueRecheckRefused(refused)) => refused,
         other => panic!("not a recheck refusal: {other:?}"),
     };
@@ -1276,7 +1276,7 @@ fn a_recheck_by_an_unknown_id_is_refused_as_not_found() {
     let f = passed_and_ready();
     let id = f.item(1).id;
     f.remove(1);
-    match recheck_item_by_id(&f.conn, &f.config, &id) {
+    match recheck_item_by_id(&f.conn, &f.config, &id, crate::queue::Actor::Person) {
         Err(ConductorError::QueueRecheckRefused(refused)) => {
             assert_eq!(refused.reason, RecheckRefusalReason::NotFound)
         }
@@ -1323,7 +1323,7 @@ fn a_recheck_of_a_ticket_being_started_is_refused() {
     let answer = Arc::new(Mutex::new(None));
     let (told, config) = (answer.clone(), f.config.clone());
     f.on_worktree(move |conn| {
-        let answer = recheck_item_at(conn, &config, "alpha#1", crate::test_helpers::t0());
+        let answer = recheck_item_at(conn, &config, "alpha#1", crate::test_helpers::t0(), crate::queue::Actor::Person);
         *told.lock().unwrap() = Some(answer.map(|o| o.status));
     });
     f.end_usage_hold();

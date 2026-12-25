@@ -452,7 +452,7 @@ fn the_send_backs_survive_commands_and_a_persons_retry_starts_the_limit_over() {
     let action = "it was sent back 3 times in a row, so look at the PR, then retry it";
     assert!(reason.contains(action), "{reason}");
 
-    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose, crate::queue::Actor::Person).unwrap();
     assert_eq!(f.item(1).send_backs.len(), 4);
     assert_eq!(f.counted_send_backs(1), 0);
     f.settle();

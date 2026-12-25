@@ -42,6 +42,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
+use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -252,6 +253,35 @@ pub(super) struct RetryMade {
 /// read only once the operation succeeded.
 pub(super) type MadeRetry = Arc<Mutex<Option<RetryMade>>>;
 
+/// A change of an item that is recorded as an action (#4004): a retry or a fixing mark that one
+/// of runkon's routes made. Noted on each try, as [`MadeRetry`] is, and recorded once the
+/// operation succeeded ([`SettledQueue::finish_retry`]). The CLI and MCP record their own.
+#[derive(Debug, Clone)]
+pub(super) struct ChangeMade {
+    kind: QueueActionKind,
+    item_id: String,
+    detail: Option<String>,
+    note: Option<String>,
+}
+
+impl ChangeMade {
+    /// Record it as `actor`'s action. A failure is logged.
+    fn record(&self, conn: &Connection, actor: Actor, now: DateTime<Utc>) {
+        let mut record = match get_item(conn, &self.item_id) {
+            Ok(item) => ActionRecord::on_item(&item),
+            Err(e) => {
+                tracing::warn!("queue: the item {} of a recorded change: {e}", self.item_id);
+                ActionRecord {
+                    item_id: Some(self.item_id.clone()),
+                    ..ActionRecord::default()
+                }
+            }
+        };
+        record.detail = self.detail.clone();
+        record_action(conn, actor, self.kind, record.with_note(self.note.as_deref()), now);
+    }
+}
+
 /// What conductor adds to a person's change through runkon's hooks, for both hosts that change
 /// the queue: the retries a parked item offers, its own edit of a retry in runkon's write, the
 /// limits of a pause and its notes about a stop.
@@ -262,6 +292,8 @@ pub(super) struct Changes {
     /// runkon has no option for.
     fix_from_note: bool,
     made: MadeRetry,
+    /// The last change that is recorded as an action, if it was one.
+    noted: Arc<Mutex<Option<ChangeMade>>>,
 }
 
 impl Changes {
@@ -270,12 +302,18 @@ impl Changes {
             conn,
             fix_from_note,
             made: MadeRetry::default(),
+            noted: Arc::default(),
         }
     }
 
     /// The retry the last change made, if it was one.
     pub(super) fn made(&self) -> Option<RetryMade> {
         lock(&self.made).clone()
+    }
+
+    /// The last change that is recorded as an action, if it was one.
+    fn noted(&self) -> Option<ChangeMade> {
+        lock(&self.noted).clone()
     }
 
     /// [`OpsHost::retry_options`]: those of conductor's plan, none for an item that waits for a
@@ -298,6 +336,17 @@ impl Changes {
         before: &OpsItem,
         after: &mut OpsItem,
     ) -> std::result::Result<(), OpError> {
+        let noted = |kind, note: Option<&String>| ChangeMade {
+            kind,
+            item_id: before.id.to_string(),
+            detail: None,
+            note: note.cloned(),
+        };
+        *lock(&self.noted) = match action {
+            ItemAction::MarkBeingFixed { note, .. } => Some(noted(QueueActionKind::Fixing, Some(note))),
+            ItemAction::ClearBeingFixed => Some(noted(QueueActionKind::FixingClear, None)),
+            _ => None,
+        };
         let StoredPayload::Item(payload) = &mut after.payload else {
             return Ok(());
         };
@@ -330,6 +379,11 @@ impl Changes {
         let conn = lock(&self.conn);
         let (item, made) = retried(&conn, &parked, &changed, self.fix_from_note, Utc::now())
             .map_err(OpError::failed)?;
+        // A mark that a retry ends is the retry's.
+        *lock(&self.noted) = Some(ChangeMade {
+            detail: Some(made.action.as_str().to_string()),
+            ..noted(QueueActionKind::Retry, None)
+        });
         *lock(&self.made) = Some(made);
         let payload = StoredPayload::Item(Box::new(item.payload.clone()));
         *after = item.with_payload(payload);
@@ -970,12 +1024,23 @@ impl SettledQueue {
     /// behind it, and forget a verdict it checks again. A failure is logged: the retry stands, and
     /// the runner releases the items at its next poll. Done once a request, and before the queue is
     /// read for the answer, which shows the item without the forgotten verdict.
+    ///
+    /// A retry or fixing mark is also recorded here, as a person's (#4004): runkon's routes are
+    /// the apps'.
     pub fn finish_retry(&self) {
-        let Some(made) = self.changes.made() else {
+        let noted = self.changes.noted();
+        let made = self.changes.made();
+        if noted.is_none() && made.is_none() {
             return;
-        };
+        }
         self.finished.get_or_init(|| {
             let conn = lock(&self.conn);
+            if let Some(noted) = &noted {
+                noted.record(&conn, Actor::Person, self.clock());
+            }
+            let Some(made) = made else {
+                return;
+            };
             if let Err(e) = super::retry::after_retried(&conn, &made) {
                 tracing::warn!(
                     "queue: finishing the retry of ticket {}: {e}",

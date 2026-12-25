@@ -123,7 +123,7 @@ fn retry_refusal(conn: &Connection, seen: &QueueItem) -> String {
             panic!("closed an issue")
         }
     }
-    retry_loaded(conn, seen, &RetryRequest::StartOver, &NoClose, None)
+    retry_loaded(conn, seen, &RetryRequest::StartOver, &NoClose, None, crate::queue::Actor::Person)
         .unwrap_err()
         .to_string()
 }

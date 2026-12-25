@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 115;
+pub const LATEST_SCHEMA_VERSION: u32 = 116;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -360,7 +360,8 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_run_list_indexes(conn)?;
     add_ticket_unresolved_blockers(conn)?;
     add_milestones(conn)?;
-    add_runkon_flow_schema_10(conn)
+    add_runkon_flow_schema_10(conn)?;
+    add_queue_actions(conn)
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -400,6 +401,22 @@ fn add_indexes_if_columns_exist(
         }
         if indexable {
             tx.execute_batch(sql)?;
+        }
+        Ok(())
+    })
+}
+
+/// Migration 116: who answered a gate or changed a queue item, and when (#4004), and the index
+/// `queue recap` reads the gate answers of a window by. Only a partial schema (in a test) lacks
+/// `workflow_run_steps`, and it gets no index.
+fn add_queue_actions(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 116, |tx| {
+        tx.execute_batch(include_str!("migrations/116_queue_actions.sql"))?;
+        if column_exists(tx, "workflow_run_steps", "gate_approved_at")? {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_workflow_run_steps_gate_approved_at \
+                 ON workflow_run_steps(gate_approved_at) WHERE gate_approved_at IS NOT NULL;",
+            )?;
         }
         Ok(())
     })
@@ -6275,5 +6292,54 @@ mod tests {
         assert!(conn
             .execute("INSERT INTO conductor_queue_pause (id) VALUES (2)", [])
             .is_err());
+    }
+
+    // ── Migration 116 (queue actions) ───────────────────────────────────────
+
+    #[test]
+    fn test_migration_116_adds_the_queue_actions_table_to_a_database_of_0_42_0() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 116) };
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert!(!table_exists(&conn, "queue_actions").unwrap());
+        run(&conn).expect("116 must migrate a database of 0.42.0");
+        assert!(table_exists(&conn, "queue_actions").unwrap());
+        for column in ["actor", "kind", "note", "run_id", "step_id"] {
+            assert!(column_exists(&conn, "queue_actions", column).unwrap(), "{column}");
+        }
+        assert_eq!(crate::test_helpers::count_rows(&conn, "queue_actions"), 0, "it starts empty");
+        let since: String = conn
+            .query_row(
+                "SELECT value FROM _conductor_meta WHERE key = 'queue_actions_since'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&since).is_ok(),
+            "{since}"
+        );
+
+        // Again with the table there.
+        set_version(&conn, 115);
+        run(&conn).expect("116 must tolerate what is there");
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_116_checks_the_actor() {
+        let conn = crate::test_helpers::create_test_conn();
+        let insert = |actor: &str| {
+            conn.execute(
+                "INSERT INTO queue_actions (id, at, actor, kind) VALUES (?1, 't', ?1, 'retry')",
+                rusqlite::params![actor],
+            )
+        };
+        insert("person").unwrap();
+        insert("agent").unwrap();
+        assert!(insert("tui-user").is_err());
     }
 }

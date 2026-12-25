@@ -17,12 +17,13 @@ use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
+use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
-use super::{resolve_item, QueueItem, QueueState};
+use super::{list_live_items, resolve_item, QueueItem, QueueState};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::waits::{parse_since, root_run_id};
@@ -46,6 +47,14 @@ pub enum GateAnswer<'a> {
 }
 
 impl GateAnswer<'_> {
+    /// The answer's kind of action, and its note.
+    fn action(&self) -> (QueueActionKind, Option<&str>) {
+        match *self {
+            GateAnswer::Approve { feedback, .. } => (QueueActionKind::GateApprove, feedback),
+            GateAnswer::Reject { feedback } => (QueueActionKind::GateReject, feedback),
+        }
+    }
+
     fn request(&self) -> AnswerGate {
         let (answer, feedback) = match *self {
             GateAnswer::Approve {
@@ -103,7 +112,8 @@ impl AfterAnswer {
     }
 }
 
-/// Answer the gate `step_id` of run `run_id` as `by`. The CLI, MCP, API and TUI all come here.
+/// Answer the gate `step_id` of run `run_id` as `by`, for `actor`. The CLI, MCP, API and TUI all
+/// come here. A recorded answer is also recorded as `actor`'s action (#4004).
 ///
 /// The answer has to name its gate, so it can't land on a later one (#3822). Without a
 /// `step_id`, or when that step isn't a waiting gate of this run (any more), it is refused
@@ -118,8 +128,10 @@ pub fn answer_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
+    actor: Actor,
 ) -> Result<AnsweredGate> {
     let (step_id, step_name) = record(conn, run_id, step_id, by, answer)?;
+    record_gate_action(conn, run_id, &step_id, &step_name, answer, actor);
     // The answer stands, whatever this lookup does.
     let after = after_answer(conn, run_id).unwrap_or_else(|e| {
         tracing::warn!(run_id, "what the answered run waits for: {e}");
@@ -167,10 +179,11 @@ pub fn answer_held_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
+    actor: Actor,
 ) -> Result<AnsweredGate> {
     match holder {
-        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer),
-        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer),
+        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer, actor),
+        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer, actor),
     }
 }
 
@@ -186,6 +199,7 @@ pub fn answer_item_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
+    actor: Actor,
 ) -> Result<AnsweredGate> {
     let item = resolve_item(conn, ticket)?;
     let step_id = step_id.map(str::trim).filter(|id| !id.is_empty());
@@ -195,7 +209,7 @@ pub fn answer_item_gate(
         None => GateRefusalReason::StepIdMissing,
         Some(step_id) => match gate_run(conn, &item, step_id)? {
             Err(reason) => reason,
-            Ok(run_id) => match answer_gate(conn, &run_id, Some(step_id), by, answer) {
+            Ok(run_id) => match answer_gate(conn, &run_id, Some(step_id), by, answer, actor) {
                 Err(ConductorError::GateAnswerRefused(refusal)) => refusal.reason,
                 other => return other,
             },
@@ -258,6 +272,56 @@ fn item_gates(conn: &Connection, item: &QueueItem) -> Result<Vec<OpenGate>> {
     }
     gates.sort_by_key(|g| g.waiting_since.as_deref().and_then(parse_since));
     Ok(gates.into_iter().map(OpenGate::from).collect())
+}
+
+/// Record `actor`'s answer to the gate `step_id` (`step_name`) of run `run_id`, with the repo of
+/// the run and the queue item whose runs hold it, if one does. A failure is logged.
+fn record_gate_action(
+    conn: &Connection,
+    run_id: &str,
+    step_id: &str,
+    step_name: &str,
+    answer: GateAnswer<'_>,
+    actor: Actor,
+) {
+    let (kind, note) = answer.action();
+    let mut record = match gate_item(conn, run_id) {
+        Ok(Some(item)) => ActionRecord::on_item(&item),
+        Ok(None) => ActionRecord::default(),
+        Err(e) => {
+            tracing::warn!(run_id, "the queue item of an answered gate: {e}");
+            ActionRecord::default()
+        }
+    };
+    if record.repo_id.is_none() {
+        record.repo_id = run_repo(conn, run_id).unwrap_or_else(|e| {
+            tracing::warn!(run_id, "the repo of an answered gate's run: {e}");
+            None
+        });
+    }
+    record.run_id = Some(run_id.to_string());
+    record.step_id = Some(step_id.to_string());
+    record.step_name = Some(step_name.to_string());
+    record_action(conn, actor, kind, record.with_note(note), Utc::now());
+}
+
+/// The live queue item whose runs, or their child runs, include `run_id`.
+fn gate_item(conn: &Connection, run_id: &str) -> Result<Option<QueueItem>> {
+    let tree = ancestors(conn, run_id)?;
+    Ok(list_live_items(conn)?
+        .into_iter()
+        .find(|item| item.run_ids().iter().any(|run| tree.contains(run))))
+}
+
+/// The repo of the run `run_id`.
+fn run_repo(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    let repos: Vec<Option<String>> = query_collect(
+        conn,
+        "SELECT repo_id FROM workflow_runs WHERE id = :run",
+        named_params! { ":run": run_id },
+        |r| r.get(0),
+    )?;
+    Ok(repos.into_iter().next().flatten())
 }
 
 /// Write the answer. Returns the gate's step and its name.
@@ -496,7 +560,7 @@ mod tests {
             feedback: None,
             selections: None,
         };
-        answer_gate(conn, run, Some(step), "cli", answer)
+        answer_gate(conn, run, Some(step), "cli", answer, Actor::Person)
             .unwrap()
             .after
     }
@@ -581,8 +645,8 @@ mod tests {
     /// every step as it was.
     fn refused_by_ticket(conn: &Connection, ticket: &str, step_id: Option<&str>) -> ConductorError {
         let before = steps(conn);
-        let rejected = answer_item_gate(conn, ticket, step_id, "cli", REJECT).unwrap_err();
-        let approved = answer_item_gate(conn, ticket, step_id, "cli", APPROVE).unwrap_err();
+        let rejected = answer_item_gate(conn, ticket, step_id, "cli", REJECT, Actor::Person).unwrap_err();
+        let approved = answer_item_gate(conn, ticket, step_id, "cli", APPROVE, Actor::Person).unwrap_err();
         assert_eq!(rejected.to_string(), approved.to_string());
         assert_eq!(steps(conn), before);
         approved
@@ -643,7 +707,7 @@ mod tests {
                 .unwrap();
 
                 let named = Some(" the-gate ");
-                let gate = answer_item_gate(&conn, "repo-r1#1", named, "me", answer).unwrap();
+                let gate = answer_item_gate(&conn, "repo-r1#1", named, "me", answer, Actor::Person).unwrap();
                 assert_eq!(gate.run_id, holder);
                 assert_eq!(gate.step_id, "the-gate");
                 let answered = step("the-gate", status, Some("me"));
@@ -660,7 +724,7 @@ mod tests {
         ] {
             let conn = create_test_conn();
             at_two_gates(&conn);
-            let gate = answer_item_gate(&conn, "1", Some(named), "me", APPROVE).unwrap();
+            let gate = answer_item_gate(&conn, "1", Some(named), "me", APPROVE, Actor::Person).unwrap();
             assert_eq!(gate.run_id, holder);
             assert!(steps(&conn).contains(&step(other, "waiting", None)));
         }
@@ -674,11 +738,11 @@ mod tests {
                 let conn = create_test_conn();
                 run(&conn, "run1", "wf", "waiting", None);
                 gate(&conn, "ci", "run1", gate_type, "waiting");
-                answer_gate(&conn, "run1", Some("ci"), "me", answer).unwrap();
+                answer_gate(&conn, "run1", Some("ci"), "me", answer, Actor::Person).unwrap();
                 let answered = step("ci", status, Some("me"));
                 assert_eq!(steps(&conn), [answered], "{gate_type}");
 
-                let late = answer_gate(&conn, "run1", Some("ci"), "you", APPROVE).unwrap_err();
+                let late = answer_gate(&conn, "run1", Some("ci"), "you", APPROVE, Actor::Person).unwrap_err();
                 assert_eq!(refusal(late).code(), "gate_already_answered");
             }
         }
@@ -700,7 +764,7 @@ mod tests {
                 feedback: None,
                 selections: Some(selections),
             };
-            answer_gate(&conn, "run1", Some("pick"), "me", answer)
+            answer_gate(&conn, "run1", Some("pick"), "me", answer, Actor::Person)
         };
         let open = pick(&wrong).unwrap_err();
         assert!(matches!(open, ConductorError::InvalidInput(_)), "{open}");
@@ -716,7 +780,7 @@ mod tests {
     #[test]
     fn an_answer_to_a_missing_run_says_so() {
         let conn = create_test_conn();
-        let err = answer_gate(&conn, "nope", Some("s1"), "me", APPROVE).unwrap_err();
+        let err = answer_gate(&conn, "nope", Some("s1"), "me", APPROVE, Actor::Person).unwrap_err();
         assert!(
             matches!(&err, ConductorError::WorkflowRunNotFound { id } if id == "nope"),
             "{err}"
@@ -734,7 +798,7 @@ mod tests {
         run(&conn, "ended", "iterate-pr", "failed", Some("ticket"));
         gate(&conn, "ended-gate", "ended", "human_review", "waiting");
         gate(&conn, "answered", "ticket", "human_review", "waiting");
-        answer_gate(&conn, "ticket", Some("answered"), "alice", APPROVE).unwrap();
+        answer_gate(&conn, "ticket", Some("answered"), "alice", APPROVE, Actor::Person).unwrap();
 
         for (step_id, code, says) in [
             (None, "gate_step_id_required", "must name its gate"),
@@ -780,7 +844,7 @@ mod tests {
         run(&conn, "r5", "ticket-to-pr", "waiting", None);
         gate(&conn, "g5", "r5", "human_review", "waiting");
         queue_item(&conn, "5", "gated", Some("r5"), None);
-        answer_item_gate(&conn, "5", Some("g5"), "me", APPROVE).unwrap();
+        answer_item_gate(&conn, "5", Some("g5"), "me", APPROVE, Actor::Person).unwrap();
         crate::queue::suspend_for_slot(&conn, "r5", "implement");
 
         for (n, step_id, state) in [
@@ -810,6 +874,62 @@ mod tests {
         let err = refused_by_ticket(&conn, "repo-r1#99", Some("merge-gate"));
         let retry = resolve_item(&conn, "repo-r1#99").unwrap_err();
         assert_eq!(err.to_string(), retry.to_string());
+    }
+
+    /// A recorded action: actor, kind, item, run, step and note.
+    type Action = (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    );
+
+    fn actions(conn: &Connection) -> Vec<Action> {
+        query_collect(
+            conn,
+            "SELECT actor, kind, item_id, run_id, step_id, note FROM queue_actions ORDER BY id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_answer_records_its_actor_kind_and_note() {
+        for (answer, actor, kind, note) in [
+            (
+                GateAnswer::Approve {
+                    feedback: Some("looks right"),
+                    selections: None,
+                },
+                Actor::Agent,
+                "gate_approve",
+                Some("looks right".to_string()),
+            ),
+            (REJECT, Actor::Person, "gate_reject", Some("no".to_string())),
+            (APPROVE, Actor::Person, "gate_approve", None),
+        ] {
+            let conn = create_test_conn();
+            let (item, run, step) = at_gate(&conn, QueueState::Gated);
+            answer_gate(&conn, &run, Some(&step), "cli", answer, actor).unwrap();
+            assert_eq!(
+                actions(&conn),
+                [(actor.as_str().to_string(), kind.to_string(), Some(item), run, step, note)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_answer_records_nothing() {
+        let conn = create_test_conn();
+        let (_, run, step) = at_gate(&conn, QueueState::Gated);
+        answer_gate(&conn, &run, Some(&step), "cli", APPROVE, Actor::Agent).unwrap();
+        let late = answer_gate(&conn, &run, Some(&step), "cli", REJECT, Actor::Agent);
+        assert!(late.is_err());
+        assert!(answer_gate(&conn, &run, None, "cli", APPROVE, Actor::Agent).is_err());
+        assert_eq!(actions(&conn).len(), 1, "only the first answer");
     }
 }
 

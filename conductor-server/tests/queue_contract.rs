@@ -436,6 +436,10 @@ async fn runkons_changes_of_the_queue_are_served() {
     assert_eq!(item["detail"]["waiting_after"]["item_id"], ready, "{item}");
 
     // Marked again, within conductor's limits.
+    let before: i64 = server
+        .conn
+        .query_row("SELECT COALESCE(MAX(rowid), 0) FROM queue_actions", [], |r| r.get(0))
+        .unwrap();
     let path = server.item_path(fx::BEING_FIXED, "/fixing");
     let until = (server.now + chrono::Duration::hours(2)).to_rfc3339();
     let mark = json!({"note": "on it again", "until": until});
@@ -445,6 +449,22 @@ async fn runkons_changes_of_the_queue_are_served() {
     let cleared = server.change("DELETE", &path, json!({})).await;
     assert_eq!(cleared["cleared"], true, "{cleared}");
     assert!(cleared["item"]["detail"]["being_fixed"].is_null());
+    // A web route's change is a person's (#4004).
+    let recorded: Vec<(String, String, Option<String>)> = server
+        .conn
+        .prepare("SELECT actor, kind, note FROM queue_actions WHERE rowid > ?1 ORDER BY rowid")
+        .unwrap()
+        .query_map([before], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let person = |kind: &str, note: Option<&str>| {
+        ("person".to_string(), kind.to_string(), note.map(str::to_string))
+    };
+    assert_eq!(
+        recorded,
+        [person("fixing", Some("on it again")), person("fixing_clear", None)]
+    );
 
     let items = json!({"items": [server.fixture.item(fx::BEING_FIXED), failed]});
     let removed = server.change("POST", "/api/queue/remove", items).await;
@@ -608,7 +628,7 @@ async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
 #[tokio::test]
 async fn the_report_is_still_its_own_route() {
     let server = Server::new();
-    let path = "/api/queue/report?milestone=9.9.9&repo=nope";
+    let path = "/api/queue/milestone-report?milestone=9.9.9&repo=nope";
     let (status, body) = server.json("GET", path, LOCALHOST, "").await;
     assert_eq!(status, 404, "{body}");
     assert!(body["error"].is_string(), "{body}");

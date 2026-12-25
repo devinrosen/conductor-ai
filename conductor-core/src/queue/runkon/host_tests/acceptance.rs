@@ -1012,7 +1012,7 @@ impl World {
             feedback: None,
             selections: None,
         };
-        answer_gate(&self.conn, run_id, Some(step), "me", answer)
+        answer_gate(&self.conn, run_id, Some(step), "me", answer, crate::queue::Actor::Person)
             .unwrap()
             .after
     }
@@ -1022,7 +1022,7 @@ impl World {
         let answer = GateAnswer::Reject {
             feedback: Some("another round"),
         };
-        answer_gate(&self.conn, run_id, Some(step), "me", answer)
+        answer_gate(&self.conn, run_id, Some(step), "me", answer, crate::queue::Actor::Person)
             .unwrap()
             .after
     }

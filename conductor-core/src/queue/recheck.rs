@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
 use super::retry::{picked_up, refusal_reasons};
@@ -70,6 +71,17 @@ pub enum RecheckStatus {
     Checking,
 }
 
+impl RecheckStatus {
+    /// Its name in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecheckStatus::Due => "due",
+            RecheckStatus::AlreadyDue => "already_due",
+            RecheckStatus::Checking => "checking",
+        }
+    }
+}
+
 /// What [`recheck_item`] did, and the item after it.
 #[derive(Debug, Clone)]
 pub struct RecheckOutcome {
@@ -105,9 +117,15 @@ impl RecheckOutcome {
 }
 
 /// Check the ticket of the item `spec` names (see [`resolve_item`]) again (`conductor queue
-/// recheck`, `conductor_queue_recheck`).
-pub fn recheck_item(conn: &Connection, config: &Config, spec: &str) -> Result<RecheckOutcome> {
-    recheck_item_at(conn, config, spec, Utc::now())
+/// recheck`, `conductor_queue_recheck`). A recheck that isn't refused is recorded as `actor`'s
+/// action (#4004), with what came of it as the detail.
+pub fn recheck_item(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    actor: Actor,
+) -> Result<RecheckOutcome> {
+    recheck_item_at(conn, config, spec, Utc::now(), actor)
 }
 
 /// [`recheck_item`], as a change made at `now`.
@@ -116,8 +134,9 @@ pub fn recheck_item_at(
     config: &Config,
     spec: &str,
     now: DateTime<Utc>,
+    actor: Actor,
 ) -> Result<RecheckOutcome> {
-    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now)
+    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now, actor)
 }
 
 /// [`recheck_item`] for the item whose ID is exactly `item_id`.
@@ -125,6 +144,7 @@ pub fn recheck_item_by_id(
     conn: &Connection,
     config: &Config,
     item_id: &str,
+    actor: Actor,
 ) -> Result<RecheckOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
@@ -132,10 +152,23 @@ pub fn recheck_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    recheck_loaded(conn, config, &item, Utc::now())
+    recheck_loaded(conn, config, &item, Utc::now(), actor)
 }
 
 fn recheck_loaded(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    now: DateTime<Utc>,
+    actor: Actor,
+) -> Result<RecheckOutcome> {
+    let outcome = recheck_unrecorded(conn, config, item, now)?;
+    let record = ActionRecord::on_item(item).with_detail(outcome.status.as_str());
+    record_action(conn, actor, QueueActionKind::Recheck, record, now);
+    Ok(outcome)
+}
+
+fn recheck_unrecorded(
     conn: &Connection,
     config: &Config,
     item: &QueueItem,

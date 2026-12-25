@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use conductor_core::queue::{answer_gate, GateAnswer};
+use conductor_core::queue::{answer_gate, Actor, GateAnswer};
 use conductor_core::worktree::WorktreeManager;
 
 /// (target_label, ticket_id) resolved from a worktree.
@@ -1419,7 +1419,7 @@ impl App {
                         feedback: fb.as_deref(),
                         selections: selections.as_deref(),
                     };
-                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer)
+                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer, Actor::Person)
                         .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();
@@ -1502,7 +1502,7 @@ impl App {
                     let answer = GateAnswer::Reject {
                         feedback: fb.as_deref(),
                     };
-                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer)
+                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer, Actor::Person)
                         .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();

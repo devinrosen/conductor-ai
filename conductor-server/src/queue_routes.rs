@@ -32,7 +32,8 @@ use crate::state::{AppState, DbWorkError};
 /// The list. `?items=all` also lists the finished items.
 pub(crate) const LIST: &str = "/api/queue";
 /// One item, open or finished. runkon's own routes of this length (`/api/queue/move`, `/remove` and
-/// `/pause`) are reached through it too. `/api/queue/report` is another route, which wins over it.
+/// `/pause`) are reached through it too. `/api/queue/milestone-report`, `/api/queue/report` and
+/// `/api/queue/recap` are other routes, which win over it.
 pub(crate) const ITEM: &str = "/api/queue/{item_id}";
 /// A change of one item, or of the runner (`/api/queue/runner/stop`). Conductor's three routes of
 /// this length win over it.

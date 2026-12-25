@@ -23,6 +23,33 @@ use crate::helpers::{repo_for_dir, truncate_str};
 use crate::queue_host::{start_runner, stop_message};
 use crate::queue_launcher::CliQueueLauncher;
 
+/// `queue milestone-report`, and its old name `queue report`.
+fn milestone_report(
+    conn: &Connection,
+    config: &Config,
+    args: crate::commands::MilestoneReportArgs,
+) -> Result<()> {
+    let crate::commands::MilestoneReportArgs {
+        milestone,
+        repo,
+        json,
+    } = args;
+    let repo = match repo {
+        Some(slug) => slug,
+        None => repo_for_dir(conn, config, &std::env::current_dir()?)?
+            .map(|repo| repo.slug)
+            .context("the current directory is in no registered repo; pass --repo <slug>")?,
+    };
+    let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
+        .with_context(|| queue::nothing_to_report(&repo, &milestone))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", queue::format_report(&report));
+    }
+    Ok(())
+}
+
 /// What `conductor queue add` was given.
 struct AddOptions {
     repo: String,
@@ -155,25 +182,19 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 std::process::exit(code);
             }
         }
-        QueueCommands::Report {
-            milestone,
-            repo,
-            json,
-        } => {
-            let repo = match repo {
-                Some(slug) => slug,
-                None => repo_for_dir(conn, config, &std::env::current_dir()?)?
-                    .map(|repo| repo.slug)
-                    .context(
-                        "the current directory is in no registered repo; pass --repo <slug>",
-                    )?,
-            };
-            let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
-                .with_context(|| queue::nothing_to_report(&repo, &milestone))?;
+        QueueCommands::MilestoneReport(args) => milestone_report(conn, config, args)?,
+        QueueCommands::Report(args) => {
+            eprintln!("`conductor queue report` is now `conductor queue milestone-report`");
+            milestone_report(conn, config, args)?
+        }
+        QueueCommands::Recap { since, repo, json } => {
+            let now = Utc::now();
+            let since = queue::parse_recap_since(since.as_deref(), now)?;
+            let recap = queue::queue_recap(conn, config, since, repo.as_deref(), now)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", serde_json::to_string_pretty(&recap)?);
             } else {
-                println!("{}", queue::format_report(&report));
+                println!("{}", queue::format_recap(&recap));
             }
         }
         QueueCommands::Remove { tickets } => {
@@ -206,8 +227,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 last
             )?
         ),
-        QueueCommands::Approve { ticket } => {
-            println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
+        QueueCommands::Approve { ticket, actor } => {
+            let actor = queue::Actor::from_cli(actor);
+            println!(
+                "{}",
+                crate::queue_host::approve(conn, config, &ticket, actor)?
+            )
         }
         QueueCommands::Retry {
             ticket,
@@ -216,6 +241,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             start_over,
             fix_from_note,
             after,
+            actor,
         } => {
             let action = if close_as_fixed {
                 Some(queue::RetryAction::CloseAsFixed)
@@ -230,21 +256,35 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
-                crate::queue_host::retry(conn, &ticket, &request, after.as_deref())?
+                crate::queue_host::retry(
+                    conn,
+                    &ticket,
+                    &request,
+                    after.as_deref(),
+                    queue::Actor::from_cli(actor)
+                )?
             )
         }
-        QueueCommands::Recheck { ticket } => {
-            println!("{}", crate::queue_host::recheck(conn, config, &ticket)?)
+        QueueCommands::Recheck { ticket, actor } => {
+            let actor = queue::Actor::from_cli(actor);
+            println!(
+                "{}",
+                crate::queue_host::recheck(conn, config, &ticket, actor)?
+            )
         }
         QueueCommands::Fixing {
             ticket,
             note,
             hours,
             clear,
-        } => println!(
-            "{}",
-            crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear)?
-        ),
+            actor,
+        } => {
+            let actor = queue::Actor::from_cli(actor);
+            println!(
+                "{}",
+                crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear, actor)?
+            )
+        }
         QueueCommands::Hold {
             ticket,
             after,

@@ -1360,6 +1360,18 @@ async fn contract_gate_approve_and_reject() {
             )
             .unwrap();
         assert_eq!(row, (stored.to_string(), Some("a note".to_string())));
+        // A web route's answer is a person's (#4004).
+        let recorded: (String, String, Option<String>, Option<String>) = server
+            .conn()
+            .query_row(
+                "SELECT actor, kind, step_id, note FROM queue_actions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let kind = format!("gate_{action}");
+        let expected = ("person".into(), kind, Some("g1".into()), Some("a note".into()));
+        assert_eq!(recorded, expected);
     }
 }
 
@@ -1536,10 +1548,13 @@ async fn contract_queue_report_is_cores() {
         queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
     })
     .await;
-    let url = |query: &str| format!("{}/api/queue/report?{query}", server.base);
+    let url = |query: &str| format!("{}/api/queue/milestone-report?{query}", server.base);
 
     let (status, body) = get_json(url("milestone=1.2.0&repo=alpha")).await;
     assert_eq!(status, 200, "{body}");
+    // The old path gives the same answer (#4004).
+    let old = format!("{}/api/queue/report?milestone=1.2.0&repo=alpha", server.base);
+    assert_eq!(get_json(old).await, (200, body.clone()));
     // It is merged, so the time of the call changes nothing: the route reads the real clock, and
     // core's answer at a fixed time is the same.
     let (config, now) = (Config::default(), conductor_core::test_helpers::t0());
@@ -1557,6 +1572,45 @@ async fn contract_queue_report_is_cores() {
     }
     let missing = reqwest::get(url("repo=alpha")).await.unwrap();
     assert_eq!(missing.status(), 400);
+}
+
+#[tokio::test]
+async fn contract_queue_recap_is_cores() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/queue-recap");
+        let queued = utc("2026-01-10T10:00:00Z");
+        queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
+    })
+    .await;
+    let url = |query: &str| format!("{}/api/queue/recap?{query}", server.base);
+
+    // A fixed window, so the route's clock and the test's agree on everything but `until`.
+    let since = "2026-01-01T00:00:00Z";
+    let (status, mut body) = get_json(url(&format!("since={since}&repo=alpha"))).await;
+    assert_eq!(status, 200, "{body}");
+    let until = body["until"].as_str().unwrap().to_string();
+    let now = chrono::DateTime::parse_from_rfc3339(&until).unwrap().to_utc();
+    let config = Config::default();
+    let core = queue::queue_recap(&server.conn(), &config, utc(since), Some("alpha"), now);
+    let mut core = serde_json::to_value(core.unwrap()).unwrap();
+    // The runs' time ends at `until`, which is the same in both, so only rounding may differ.
+    for value in [&mut body, &mut core] {
+        value["totals"]["run_ms"].take();
+    }
+    assert_eq!(body, core);
+    assert_eq!(body["merged"][0]["ticket"], "7", "{body}");
+
+    let (status, body) = get_json(url("since=12h")).await;
+    assert_eq!(status, 200, "{body}");
+    for (query, status) in [
+        ("since=soon", 400),
+        ("since=2999-01-01T00:00:00Z", 400),
+        ("repo=nope", 404),
+        ("other=1", 400),
+    ] {
+        let response = reqwest::get(url(query)).await.unwrap();
+        assert_eq!(response.status(), status, "{query}");
+    }
 }
 
 #[tokio::test]
@@ -1990,7 +2044,7 @@ async fn contract_queue_retry_does_what_the_cli_does() {
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
         let done =
-            queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser).unwrap();
+            queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser, queue::Actor::Person).unwrap();
         // No runner is running, which the message says as the CLI does.
         let message = done.message(false);
         let runner = "The queue runner isn't running";
@@ -2024,6 +2078,7 @@ async fn contract_queue_retry_without_an_option_refuses_a_run_that_cannot_be_res
         "test-repo#1",
         &queue::RetryRequest::Default,
         &queue::GhIssueCloser,
+        queue::Actor::Person,
     )
     .unwrap_err()
     .to_string();
@@ -2646,7 +2701,9 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
     ("get", "/api/queue/{item_id}"),
+    ("get", "/api/queue/milestone-report"),
     ("get", "/api/queue/report"),
+    ("get", "/api/queue/recap"),
     ("post", "/api/queue"),
     ("post", "/api/queue/move"),
     ("post", "/api/queue/remove"),

@@ -230,8 +230,13 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   `dry_run`. A removed failed item's worktree stays, as with `queue remove`.
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
-- `conductor queue report --milestone X.Y.Z [--repo <slug>] [--json]` shows how long a milestone took
-  and where the time went (see [How long a milestone took](#how-long-a-milestone-took)).
+- `conductor queue milestone-report --milestone X.Y.Z [--repo <slug>] [--json]` shows how long a
+  milestone took and where the time went (see [How long a milestone took](#how-long-a-milestone-took)).
+  `conductor queue report` is its old name: it still works, gives the same output and says the new
+  name on stderr.
+- `conductor queue recap [--since <duration|time>] [--repo <slug>] [--json]` shows what happened
+  since a time: what merged and what it cost, what waits for you, and what agents did (see
+  [What happened since](#what-happened-since)).
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
   Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
   the answer to that gate is the sign-off (see [Sign-off](#sign-off)). It also starts a ticket that
@@ -256,7 +261,7 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
   `let_merges_finish`, `in_flight`, `except`), `conductor_queue_resume`, `conductor_pause_run`,
   `conductor_queue_wait`,
-  `conductor_queue_report` (`milestone`, `repo`),
+  `conductor_queue_milestone_report` (`milestone`, `repo`), `conductor_queue_recap` (`since`, `repo`),
   `conductor_queue_pool_list`, `conductor_queue_pool_set` (`pool`, `capacity`, `for`),
   `conductor_queue_pool_reset` (`pool`), `conductor_queue_pool_assign` (`workflow`, `pool`, `repo`,
   `runs`, `capacity`, `for`), `conductor_queue_pool_unassign` (`workflow`, `repo`, `runs`),
@@ -773,12 +778,19 @@ change.
 ## How long a milestone took
 
 ```bash
-conductor queue report --milestone 0.42.0                 # in the repo's checkout or a worktree of it
-conductor queue report --milestone 0.42.0 --repo alpha --json
+conductor queue milestone-report --milestone 0.42.0                 # in the repo's checkout or a worktree of it
+conductor queue milestone-report --milestone 0.42.0 --repo alpha --json
 ```
 
-The first line of the text is a summary. MCP `conductor_queue_report` (`milestone`, `repo`) and
-`GET /api/queue/report?milestone=X.Y.Z&repo=<slug>` return the JSON that `--json` prints. The report
+The first line of the text is a summary. MCP `conductor_queue_milestone_report` (`milestone`,
+`repo`) and `GET /api/queue/milestone-report?milestone=X.Y.Z&repo=<slug>` return the JSON that
+`--json` prints.
+
+**The old names (#4004).** Before 0.46.0 the command was `conductor queue report`. That name still
+works: it takes the same options, prints the same output, and prints one line on stderr naming the
+new command. `GET /api/queue/report` still answers as the new route does, and is marked
+deprecated in the OpenAPI document. The MCP tool `conductor_queue_report` is gone: use
+`conductor_queue_milestone_report`. The report
 only reads the database, and works while the milestone is still going. The run times and waits come
 from `runkon-stats` (#4250).
 
@@ -833,6 +845,60 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
 **`usage limit` doesn't show up yet.** The label reads runkon's log of pool holds, and conductor doesn't
 write its usage holds there: it keeps only the current one. Such a stretch gets one of the other
 labels until it does.
+
+## What happened since
+
+```bash
+conductor queue recap                                  # the last 12 hours, every repo
+conductor queue recap --since 8h --repo alpha
+conductor queue recap --since 2026-12-24T22:00:00Z --json
+```
+
+What the queue did while you were away (#4004). `--since` is a duration back from now in minutes,
+hours or days (`30m`, `8h`, `2d`), or an RFC 3339 time; it is `12h` when left out. A time in the
+future, or a value of another form, is refused. `--repo` keeps one repo's items, actions and
+cost. MCP `conductor_queue_recap` (`since`, `repo`) and `GET /api/queue/recap?since=&repo=` return
+the JSON that `--json` prints.
+
+The recap reads only stored rows: it asks GitHub and git nothing, and changes nothing. Its text
+has a summary line, then these sections, each with its JSON field:
+
+| Field | What it is |
+|---|---|
+| `since`, `until`, `repo` | The window (RFC 3339) and the repo asked for, or `null` for every repo |
+| `merged` | The items merged in the window: `item_id`, `repo`, `ticket`, `title`, `pr_number`, `merged_at` (the end of the merge run, else the item's last change), and the cost of the ticket, prepare and merge runs (`ticket_run_cost_usd`, `prepare_run_cost_usd`, `merge_run_cost_usd`, each `null` without a run) with their sum in `cost_usd` |
+| `waiting` | The items waiting for a person now, whatever the window: `kind` (`gate`, `failed`, `sign_off`, `already_fixed` or `not_ready`), `reason` (what is asked, as `needs-you` says it), `detail` (the gate's step, or the reason it failed) and `since` |
+| `agent_actions` | What an agent did in the window, oldest first: `at`, `kind`, `actor` (`agent`), `repo`, `ticket`, `item_id`, `run_id`, `step_name` (of a gate), `detail` and the `note` it gave |
+| `not_recorded` | Gate answers from before conductor recorded who answered, in the window: as `agent_actions`, with `actor` `not_recorded` |
+| `events` | The other events: `added` (an item queued), `runner_started`, `usage_hold` (the agent pool held for usage, with its reason and end) and `failure_fixed` (a failed attempt of an item that went on), each with `at`, `kind`, `repo`, `ticket` and `detail` |
+| `totals` | `cost_usd`: the cost of the agent runs in the window, of the repo with `--repo`, a run that crosses an edge counted for its part inside (as `conductor usage rate` counts it). `run_ms`: the time any of the queue items' runs was going in the window, runs that overlap counted once. `merged`: how many merged |
+
+`runner_started` and `usage_hold` are the machine's, not a repo's, so `--repo` keeps them.
+
+**Who did it.** These actions are stored in the `queue_actions` table with whether a person or an
+agent did them, their time and their note:
+
+| `kind` | The action |
+|---|---|
+| `gate_approve`, `gate_reject` | A gate answered: `workflow gate-approve`, `gate-reject` or `gate-feedback`, the MCP tool, the web route or the TUI. The feedback is the note |
+| `approve` | `queue approve`; `detail` says what it did (`start_anyway`, `pass_over` or `sign_off`) |
+| `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, ...) and its `after:` ticket |
+| `fixing`, `fixing_clear` | `queue fixing` setting the mark (its note is the note) and clearing it |
+| `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking` |
+
+- An MCP tool records an agent.
+- The CLI records an agent when `CLAUDECODE=1` is set, as it is in a Claude Code session, and a
+  person otherwise. `--actor person` or `--actor agent` on `queue approve`, `retry`, `recheck`,
+  `fixing` and `workflow gate-approve`, `gate-reject` and `gate-feedback` wins over the variable.
+- The web routes and the TUI record a person.
+- What the runner and workflows do on their own (a gate a resolver answers, a retry the runner
+  makes, `workflow resume`) records nothing. A refused change records nothing.
+
+The recap lists only an agent's actions: a person knows their own. A gate answered before the
+migration that added the table (116, in 0.46.0) has no row, so it is listed under `not_recorded`.
+Retries, sign-offs, fixing marks and rechecks from before it left nothing to read, so they aren't
+shown, and neither are an item removed from the queue, a runner start before the last one, or
+holds and failures the database no longer keeps.
 
 ## Config
 

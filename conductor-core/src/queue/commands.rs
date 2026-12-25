@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
+use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};
@@ -175,7 +176,31 @@ pub struct Approval {
 /// them: the answer is stored for exactly those, so one added later holds the item again. The same
 /// goes for a not-ready item with only such blockers, in one call. A blocker that is a synced
 /// ticket is never passed over: it refuses a `pending` item. `lookup` says which blockers are done.
+///
+/// An approval is recorded as `actor`'s action (#4004), with what it did as the detail:
+/// `sign_off`, `start_anyway` or `pass_over`.
 pub fn approve_item(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    lookup: &dyn MergeLookup,
+    actor: Actor,
+) -> Result<Approval> {
+    let approval = approve_unrecorded(conn, config, spec, lookup)?;
+    let detail = if approval.check_overridden {
+        "start_anyway"
+    } else if !approval.passed_over.is_empty() {
+        "pass_over"
+    } else {
+        "sign_off"
+    };
+    let record = ActionRecord::on_item(&approval.item).with_detail(detail);
+    record_action(conn, actor, QueueActionKind::Approve, record, Utc::now());
+    Ok(approval)
+}
+
+/// [`approve_item`] without the record of who approved.
+fn approve_unrecorded(
     conn: &Connection,
     config: &Config,
     spec: &str,
