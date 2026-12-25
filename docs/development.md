@@ -116,7 +116,7 @@ Each runkon milestone is tried in conductor before runkon publishes it: conducto
 
 ## CI and branch rules
 
-GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers. The jobs that use Rust or nextest print their versions in the `Rust version` and `nextest version` steps ([Rust and nextest versions](#rust-and-nextest-versions)).
+GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers. The jobs that use Rust or nextest print their versions in the `Rust version` and `nextest version` steps ([Rust and nextest versions](#rust-and-nextest-versions)). Every job in `.github/workflows/` sets `timeout-minutes`, so a hung job stops long before GitHub's default of 6 hours.
 
 | Job | What it runs |
 |---|---|
