@@ -1161,9 +1161,7 @@ fn handle_quick_check(
             eprintln!("quick-check: cancelled; the commands it started were ended");
             Ok(143)
         }
-        pipeline::QuickOutcome::DiskFull { command } => {
-            Ok(disk_full_exit("quick-check", &command))
-        }
+        pipeline::QuickOutcome::DiskFull { command } => Ok(disk_full_exit("quick-check", &command)),
         pipeline::QuickOutcome::Error(m) => {
             eprintln!("quick-check: {m}");
             Ok(1)
@@ -1221,9 +1219,7 @@ pub fn handle_verify(
             eprintln!("verify: cancelled; the commands it started were ended");
             Ok(143)
         }
-        pipeline::VerifyOutcome::DiskFull { command } => {
-            Ok(disk_full_exit("verify", &command))
-        }
+        pipeline::VerifyOutcome::DiskFull { command } => Ok(disk_full_exit("verify", &command)),
         pipeline::VerifyOutcome::Misfit(m) => {
             eprintln!("{m}");
             Ok(1)
