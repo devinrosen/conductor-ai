@@ -2139,12 +2139,7 @@ fn another_head_a_dirty_tree_or_another_run_runs_the_suite() {
     for own in [Some("run-2"), None] {
         let sc = passed_scratch();
         let head = sc.head();
-        let r = run_passed(
-            &sc,
-            Stage::Test,
-            &passed_record("run-1", &head, &[UI]),
-            own,
-        );
+        let r = run_passed(&sc, Stage::Test, &passed_record("run-1", &head, &[UI]), own);
         assert_eq!(sc.ran("ui"), 1, "run {own:?}");
         assert_eq!(check(&r, UI).summary, "ok");
     }

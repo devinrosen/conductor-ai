@@ -1852,11 +1852,9 @@ impl Run<'_> {
                 .as_ref()
                 .is_some_and(|c| c.device.iter().any(|d| !d.is_empty()));
         commands
-            || self
-                .plan
-                .test_when
-                .iter()
-                .any(|t| t.stage == Stage::Device && t.matched && !self.passed.contains_key(&t.name))
+            || self.plan.test_when.iter().any(|t| {
+                t.stage == Stage::Device && t.matched && !self.passed.contains_key(&t.name)
+            })
     }
 
     /// The device stage's checks recorded as skipped with `note`, an unmatched
