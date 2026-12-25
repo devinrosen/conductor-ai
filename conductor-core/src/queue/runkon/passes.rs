@@ -56,6 +56,7 @@ use super::mapping::{
 };
 use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
+use crate::notify::{NeedsConductorArgs, ReleaseReadyArgs, ReleaseStartedArgs};
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key, throttle_due_every};
@@ -66,17 +67,16 @@ use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, 
 use crate::queue::readiness::{
     evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
 };
+use crate::queue::release_wait::{
+    is_ready, lacks_reason, needs_newer, ready_key, release_tag, release_version, ticket_milestone,
+    BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr, ReleaseState,
+    RELEASE_PREFIX,
+};
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
     approved_ending, closed_unmerged, empty_summary, outside_end, read_notes,
     unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, RunnerNotes,
     SendBackKind, READINESS_EVERY,
-};
-use crate::notify::{NeedsConductorArgs, ReleaseReadyArgs, ReleaseStartedArgs};
-use crate::queue::release_wait::{
-    is_ready, lacks_reason, needs_newer, ready_key, release_tag, release_version,
-    ticket_milestone, BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr,
-    ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::transient_retry;
 use crate::queue::{
@@ -1084,10 +1084,7 @@ impl QueueDriver {
         let issues = match launcher.milestone_issues(repo, version) {
             Ok(issues) => Ok(issues),
             Err(e) => {
-                report.note(format!(
-                    "reading milestone {version} of {}: {e}",
-                    repo.slug
-                ));
+                report.note(format!("reading milestone {version} of {}: {e}", repo.slug));
                 Err(())
             }
         };
@@ -1150,17 +1147,16 @@ impl QueueDriver {
                 Some(issues) => issues.iter().map(|i| i.number.clone()).collect(),
                 None => for_base.iter().map(|(_, view)| view.id.clone()).collect(),
             };
-            let milestone_url = match (&issues, crate::github::parse_github_remote(&repo.remote_url))
-            {
-                (Some(_), Some((owner, name))) => format!(
-                    "https://github.com/{owner}/{name}/issues?q=milestone%3A{version}"
-                ),
+            let milestone_url = match (
+                &issues,
+                crate::github::parse_github_remote(&repo.remote_url),
+            ) {
+                (Some(_), Some((owner, name))) => {
+                    format!("https://github.com/{owner}/{name}/issues?q=milestone%3A{version}")
+                }
                 _ => String::new(),
             };
-            let merged = states
-                .iter()
-                .filter(|s| **s == QueueState::Merged)
-                .count();
+            let merged = states.iter().filter(|s| **s == QueueState::Merged).count();
             host.announce_release_ready(
                 conn,
                 &ready_key(&repo.id, version, &members),

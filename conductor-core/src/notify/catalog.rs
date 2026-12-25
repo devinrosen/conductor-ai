@@ -416,7 +416,10 @@ const QUEUE_RELEASE_READY_FIELDS: &[EventField] = &[
 const QUEUE_RELEASE_STARTED_FIELDS: &[EventField] = &[
     f("repo_slug", "Repository slug"),
     f("version", "The release that shipped"),
-    f("branch", "The next release's branch, which its items now start from"),
+    f(
+        "branch",
+        "The next release's branch, which its items now start from",
+    ),
     f(
         "open_issues",
         "The shipped milestone's issues that were still open, `#n title`, separated by `; `",
@@ -430,7 +433,10 @@ const QUEUE_NEEDS_CONDUCTOR_FIELDS: &[EventField] = &[
     f("base_version", "The pipeline base that branch pins"),
     f("min_conductor", "The conductor that base needs: install it"),
     f("build", "The conductor the queue runner is"),
-    f("items", "Comma-separated `<repo>#<n>` of the items that wait"),
+    f(
+        "items",
+        "Comma-separated `<repo>#<n>` of the items that wait",
+    ),
     TIMESTAMP,
 ];
 

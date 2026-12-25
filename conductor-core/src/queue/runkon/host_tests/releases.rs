@@ -159,7 +159,11 @@ fn once_the_release_ships_the_branch_is_created_and_the_first_item_starts_from_i
     assert_eq!(f.ensured(), ["release/0.30.1"]);
     let launches = f.launches_of(DEFAULT_WORKFLOW);
     assert_eq!(launches.len(), 1, "one slot");
-    assert_eq!(launches[0].item, f.item(1).id, "the first item starts first");
+    assert_eq!(
+        launches[0].item,
+        f.item(1).id,
+        "the first item starts first"
+    );
     assert_eq!(f.item(1).base_branch, "release/0.30.1");
     assert!(f.item(1).after_release.unwrap().shipped);
     assert!(f.entry_of("alpha#2").waiting_for_release.is_none());
@@ -246,10 +250,7 @@ fn a_release_that_ships_with_open_issues_doesnt_hold_the_next_one_and_the_warnin
     let f = Fixture::new(0);
     f.set_milestone(
         "0.30.0",
-        vec![
-            issue("7", "an umbrella", true),
-            issue("8", "done", false),
-        ],
+        vec![issue("7", "an umbrella", true), issue("8", "done", false)],
     );
     f.add_after_release(1, "release/0.30.1", "0.30.0");
     f.ship("0.30.0");

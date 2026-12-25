@@ -566,10 +566,7 @@ fn release_lines(releases: &[queue::release_wait::QueueRelease]) -> Vec<String> 
             release.repo, release.version, release.state
         ));
         if !release.open_issues.is_empty() {
-            lines.push(format!(
-                "  open issues: {}",
-                release.open_issues.join("; ")
-            ));
+            lines.push(format!("  open issues: {}", release.open_issues.join("; ")));
         }
         if !release.not_queued.is_empty() {
             lines.push(format!(

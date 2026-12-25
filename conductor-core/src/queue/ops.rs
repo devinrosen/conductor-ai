@@ -54,6 +54,7 @@ use super::readiness::{
     start_held_by_merge, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry, WaitingForMerge,
     WaitingOn,
 };
+use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
     apply_action, check_resumable, resume_step, retry_plan, unparked_labels, RetryAction,
     RetryOutcome,
@@ -66,7 +67,6 @@ use super::runkon::item::{
 use super::runkon::mapping::{
     in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
 };
-use super::release_wait::{waiting_text, NeedsConductor};
 use super::runner::{read_notes, runner_status_with, RunnerNotes, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{

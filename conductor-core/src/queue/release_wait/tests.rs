@@ -235,7 +235,10 @@ fn a_milestone_is_ready_once_it_has_no_open_issue() {
 #[test]
 fn without_a_milestone_the_queues_items_for_the_base_decide_and_a_handed_off_one_isnt_merged() {
     assert!(is_ready(None, &[QueueState::Merged, QueueState::Closed]));
-    assert!(!is_ready(None, &[QueueState::Merged, QueueState::HandedOff]));
+    assert!(!is_ready(
+        None,
+        &[QueueState::Merged, QueueState::HandedOff]
+    ));
     assert!(!is_ready(None, &[QueueState::Merged, QueueState::Parked]));
     assert!(!is_ready(None, &[]), "nothing to count");
 }

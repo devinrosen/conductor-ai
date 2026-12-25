@@ -856,13 +856,19 @@ mod tests {
         let (_f, c) = seeded();
         let both = queue_add_with(
             &c,
-            &args(json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.9",
-                         "after_release": "9.9.8", "after": "alpha#2", "check": false})),
+            &args(
+                json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.9",
+                         "after_release": "9.9.8", "after": "alpha#2", "check": false}),
+            ),
             &NothingMerged,
             &no_fetch(),
         );
         assert_eq!(both.is_error, Some(true));
-        assert!(err_text(&both).contains("--after-release"), "{}", err_text(&both));
+        assert!(
+            err_text(&both).contains("--after-release"),
+            "{}",
+            err_text(&both)
+        );
         assert!(queue::list_items(&c.conn).unwrap().is_empty());
     }
 

@@ -225,10 +225,7 @@ pub fn is_ready(issues: Option<&[MilestoneIssue]>, item_states: &[QueueState]) -
 pub fn ready_key(repo_id: &str, version: &str, members: &[String]) -> String {
     let mut members = members.to_vec();
     members.sort();
-    format!(
-        "release-ready:{repo_id}:{version}:{}",
-        members.join(",")
-    )
+    format!("release-ready:{repo_id}:{version}:{}", members.join(","))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -456,8 +453,9 @@ pub fn live_milestone_issues(repo: &Repo, title: &str) -> Result<Option<Vec<Mile
 fn json_pages(raw: &str) -> Result<Vec<serde_json::Value>> {
     let mut all = Vec::new();
     for page in serde_json::Deserializer::from_str(raw).into_iter::<Vec<serde_json::Value>>() {
-        let page = page
-            .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh api output: {e}")))?;
+        let page = page.map_err(|e| {
+            ConductorError::TicketSync(format!("failed to parse gh api output: {e}"))
+        })?;
         all.extend(page);
     }
     Ok(all)

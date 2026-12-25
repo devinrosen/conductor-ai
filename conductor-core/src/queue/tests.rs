@@ -3620,7 +3620,9 @@ fn after_together_with_after_release_is_refused_and_nothing_is_added() {
     let err = add_on_origin(&f, &request, &[], &["0.30.0"]).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("--after-release") && msg.contains("--after") && msg.contains("nothing was added"),
+        msg.contains("--after-release")
+            && msg.contains("--after")
+            && msg.contains("nothing was added"),
         "{msg}"
     );
     assert!(list_items(&f.conn).unwrap().is_empty());

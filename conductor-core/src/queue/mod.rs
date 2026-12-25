@@ -139,11 +139,11 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use change::{
-    add_items, add_items_at, add_items_checked, add_items_waiting, clear, clear_fixing, drop_pause_exceptions,
-    mark_fixing, move_items_to, pause_queue, pause_queue_reporting, remove_item, remove_items,
-    restore_pause, resume_queue, resume_queue_reporting, retry_item, retry_item_after,
-    retry_item_after_at, retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed,
-    QUEUE_PAUSE_BY,
+    add_items, add_items_at, add_items_checked, add_items_waiting, clear, clear_fixing,
+    drop_pause_exceptions, mark_fixing, move_items_to, pause_queue, pause_queue_reporting,
+    remove_item, remove_items, restore_pause, resume_queue, resume_queue_reporting, retry_item,
+    retry_item_after, retry_item_after_at, retry_item_by_id, ClearReport, FailedResume,
+    QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};
@@ -1321,7 +1321,11 @@ fn check_after_release(
     after: &str,
     io: &AddIo<'_>,
 ) -> Result<()> {
-    let refuse = |why: String| Err(ConductorError::InvalidInput(format!("{why}; nothing was added")));
+    let refuse = |why: String| {
+        Err(ConductorError::InvalidInput(format!(
+            "{why}; nothing was added"
+        )))
+    };
     if request.after.is_some() {
         return refuse(
             "--after-release (MCP: after_release) waits for a release and --after (MCP: after) \
