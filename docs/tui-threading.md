@@ -31,7 +31,7 @@ graph LR
         T0["crossterm input reader\nblocks until a terminal event\n→ Wake::Input, or Action::Resize"]
         T1["tick timer\nevery 200ms → Action::Tick"]
         T2["spawn_db_poller\nevery 5s → Action::DataRefreshed"]
-        T3["spawn_ticket_sync\nevery config×60s → TicketSyncComplete/Failed/Done\n(staleness guard: skip if synced within 300s)"]
+        T3["spawn_ticket_sync\nevery sync_interval_minutes, only with no API server; off at 0\n→ TicketSyncComplete/Failed/Done"]
         T4["spawn_workflow_in_background\non-demand, shutdown via Arc&lt;AtomicBool&gt;\n→ WorkflowStarted / WorkflowCompleted / BackgroundError"]
         T5["spawn_pr_fetch_once\none-shot, PrFetchGuard AtomicBool dedup\n→ Action::PrsRefreshed"]
         T6["spawn_main_health_check\none-shot on worktree create\n→ Action::MainHealthCheckComplete"]
@@ -111,6 +111,12 @@ graph TD
 The API server owns the cleanup of merged worktrees (#4352). The TUI does it only while no server is
 registered on this conductor home (`process_registry::running_server()`), and logs which of the two
 does it whenever that changes.
+
+The ticket sync timer works the same way: the API server syncs every repo's tickets every
+`[general] sync_interval_minutes` (`conductor-server/src/ticket_sync.rs`), and the TUI's
+`spawn_ticket_sync` syncs only while no server is registered. `0` turns both off. The manual sync
+(`spawn_ticket_sync_once`, the `s` key) and the per-repo sync (`spawn_ticket_sync_for_repo`, with
+its staleness guard of `TICKET_SYNC_STALE_SECS`) run either way.
 
 ---
 

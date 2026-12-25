@@ -1,7 +1,7 @@
 ---
 name: review-pr
 description: Run a parallel review swarm across multiple dimensions and aggregate findings into a PR comment
-version: "1.4.0"
+version: "1.5.0"
 target_types:
   - pr
   - worktree
@@ -12,6 +12,7 @@ hints:
   - Look at the repo's existing test patterns to calibrate what "good test coverage" means here
   - "The submit-review script embeds the final verdict, findings and scope in a hidden base64 <!-- conductor-review-data:v1 ... --> payload at the end of the review body, so iterate-pr can reuse the review when HEAD hasn't moved. It is read back only from non-dismissed reviews by OWNER/MEMBER/COLLABORATOR authors"
   - "A paths input and the resolution scope (1.4.0, #4211): review-pr takes paths (default \"\"), a JSON array of files that limits an incremental review, and scope resolution, the re-review after a base conflict, which the resolve-scope step (review-scope.sh, with BASE_BRANCH and PATHS in its env) resolves to incremental since `since`, limited to the PR's files that changed since then (plus the files a merge changed by hand), or to full when it can't tell. It emits scope_paths, which goes to the detect steps and submit-review as SCOPE_PATHS (lib-diff-range.sh limits their diff to it) and to the shared review-diff-scope prompt as {{scope_paths}}, and to a hook-reviewers call as its scope_paths input. submit-review counts the scope line's files within it and records paths in the review data, which review-scope.sh returns as review_paths when it reuses the review. Copy those scripts and the prompt of the same version together; a copy that leaves SCOPE_PATHS out reviews the whole incremental diff, and an override of review-scope.sh that doesn't take scope resolution fails the re-review after a conflict (set [review] rereview_after_conflict = \"full\" then)"
+  - "The changes outside a base conflict (1.5.0, #4407): review-pr takes outside_conflicts (default \"\"), which prepare-merge's resolve-base-conflict.wf passes from push-base-merge.sh's outside_conflicts output: the files the resolution changed outside the conflicts git reported. Show it to the reviewers in the shared review-diff-scope prompt, inside {{#if outside_conflicts}}, asking them to check every change there, especially removals. The resolve-base-conflict.wf that goes with prepare-merge 1.11.0 or later calls review-pr with this input, so a review-pr without it fails that call"
   - Check if there's a .github/PULL_REQUEST_TEMPLATE.md — the submit-review script should post a comment that complements the PR template
   - If the repo has multiple services or packages, the review agents may need to be scoped per-service
   - Consider whether performance review makes sense for this repo type (e.g. skip for pure docs repos)
@@ -39,6 +40,7 @@ workflow review-pr {
     scope default = "full"
     since default = ""
     plan_decisions default = ""
+    outside_conflicts default = ""
   }
 
   // Exports {{base_branch}}, the PR's base, for the steps below and for hook-reviewers.
