@@ -24,6 +24,8 @@ set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 fail() { printf 'approval-outcome: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
@@ -46,7 +48,10 @@ if [ "${OUTCOME}" = "fixed" ]; then
 fi
 [ "${OUTCOME}" = "checks" ] || fail "OUTCOME must be checks or fixed, got '${OUTCOME}'"
 
-CTX="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so nothing says whether CI passed"
+CTX="${PRIOR_CONTEXTS}"
 jq -e 'type == "array"' <<< "${CTX}" > /dev/null 2>&1 \
   || fail "could not read prior_contexts, so nothing says whether CI passed"
 

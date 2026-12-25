@@ -27,13 +27,17 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-reviewers.sh)"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 emit() { # ONLY_REVIEWERS CONTEXT
   jq -cn --arg only "$1" --arg context "$2" '{markers: [], context: $context, only_reviewers: $only}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as no history: the full review runs.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   emit "" "No prior contexts to read the disputed reviewers from; running the full review."
   exit 0

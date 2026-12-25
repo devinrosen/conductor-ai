@@ -8,7 +8,8 @@
 # every review-* step as a reviewer.
 #
 # Env:
-#   PRIOR_CONTEXTS     the engine's prior_contexts JSON array
+#   PRIOR_CONTEXTS     the engine's prior_contexts JSON array (or PRIOR_CONTEXTS_FILE, a file
+#                      holding it, when it is too large for the environment: #4413)
 #   MAX_REVIEW_ROUNDS  the round cap, a positive integer counting the first review. Empty, a
 #                      placeholder the engine left literal, or anything else falls back to 3.
 #   PR_NUMBER          the PR under review; recorded with the stop (below)
@@ -68,17 +69,23 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 DEFAULT_MAX_REVIEW_ROUNDS=3
 
 emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT [BLOCKING REPEATED MAX_ROUNDS SHOWN_JSON]
   local shown="${9:-}"
   [ -n "${shown}" ] || shown="${NO_REVIEW_RECORD}"
-  jq -cn --argjson markers "$1" --arg context "$2" --arg reason "$3" --arg rounds "$4" --arg prompt "$5" \
-    --arg blocking "${6:-}" --arg repeated "${7:-}" --arg max_rounds "${8:-}" --argjson shown "${shown}" \
+  # The prompt and the record list findings from the history, so they go in through files, not
+  # as arguments (#4413).
+  jq -cn --argjson markers "$1" --arg context "$2" --arg reason "$3" --arg rounds "$4" \
+    --rawfile prompt <(printf '%s' "$5") \
+    --arg blocking "${6:-}" --arg repeated "${7:-}" --arg max_rounds "${8:-}" \
+    --slurpfile shown <(printf '%s' "${shown}") \
     '{markers: $markers, context: $context, review_stop_reason: $reason, review_rounds: $rounds,
       review_blocking: $blocking, review_repeated: $repeated, review_max_rounds: $max_rounds,
-      review_stop_prompt: $prompt} + $shown' \
+      review_stop_prompt: $prompt} + $shown[0]' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -97,7 +104,12 @@ fi
 PR="${PR_NUMBER:-}"
 [[ "${PR}" =~ ^[0-9]+$ ]] || PR=""
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read fails the step: the history is there but unknown, so the round cap can't be kept.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "review-stop: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the review rounds aren't known" >&2
+  exit 1
+}
 if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   emit '[]' "No prior contexts to check for a repeated finding or the round cap; no stop." "" "" ""
   exit 0

@@ -836,6 +836,14 @@ case "$body" in *"- **Decided at the plan gate:** \`src/f.txt:1\` (Test Coverage
 case "$body" in *"- **Fixed:** \`src/d.txt:2\` (Performance) — in ${fix}"*) ;; *) fail "fixed: $body" ;; esac
 case "$body" in *"- **Resolved:** \`src/e.txt:1\` (DRY Abstraction) — no longer reported, and no commit since the last review touched that file"*) ;; *) fail "resolved: $body" ;; esac
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE. Each run posts
+# to a fresh stub, so both post the same review.
+case_begin "since the last review: a history of 300,000 bytes in PRIOR_CONTEXTS_FILE gives the same review as in PRIOR_CONTEXTS"
+BIG_RESET='stub=$(scratch_dir); write_stub "$stub"; echo bob > "$stub/author"' BIG_SNAPSHOT='last_body' \
+  big_compare "$CTX" run_submit PRIOR_OUTPUT="$SINCE_PRIOR"
+assert_exit 0
+case "$(last_body)" in *"- **Fixed:** \`src/d.txt:2\` (Performance) — in ${fix}"*) ;; *) fail "no since section: $(last_body)" ;; esac
+
 case_begin "since the last review: off, a placeholder or no previous round leaves the section out"
 no_since_section() { # WHAT
   assert_exit 0

@@ -109,11 +109,20 @@ fi
 # called workflow, so this repeats check-acceptance-fix's accept_unverified marker from the
 # last such entry of PRIOR_CONTEXTS. Pure: it changes nothing.
 if [ "${STAGE}" = "status" ]; then
+  # The history may arrive as PRIOR_CONTEXTS_FILE when it is too large for the environment
+  # (#4413); a file that can't be read fails, as unreadable JSON does.
+  # shellcheck source=lib-path.sh
+  source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+    || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+  # shellcheck source=lib-env-value.sh
+  source "$(lib_path lib-env-value.sh)"
+  PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+    || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the check-acceptance-fix output can't be read"
   # jq -e: 0 = marker present, 1 = absent, 4 = no input (no earlier contexts). Anything else
   # (2 usage or parse error, 3 and 5 runtime errors) means the marker can't be read, and
   # treating that as "absent" would silently drop it, so fail.
   status_rc=0
-  status_err=$(printf '%s' "${PRIOR_CONTEXTS:-}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
+  status_err=$(printf '%s' "${PRIOR_CONTEXTS}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
       | (.markers // []) | type == "array" and any(.[]; . == "accept_unverified")' 2>&1 >/dev/null) || status_rc=$?
   case "${status_rc}" in
     0)

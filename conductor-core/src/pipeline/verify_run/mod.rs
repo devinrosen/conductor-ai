@@ -629,12 +629,17 @@ fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, Str
     Ok(plan)
 }
 
-/// `--summary`: merge each stage's result for HEAD, from `PRIOR_CONTEXTS` when a
+/// `--summary`: merge each stage's result for HEAD, from `PRIOR_CONTEXTS` (or the file
+/// `PRIOR_CONTEXTS_FILE` names, #4413) when a
 /// `verify-<stage>` step left one there, else from the store. Inside verify.wf's stage loop
 /// only the current round's entries count, in the order they ran ([`store::round_order`],
 /// #4115): no record, and no earlier round's entry.
 fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> VerifyOutcome {
-    let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
+    // $PRIOR_CONTEXTS, or the file $PRIOR_CONTEXTS_FILE names when it is too large (#4413).
+    let prior = match crate::pipeline::env_value("PRIOR_CONTEXTS") {
+        Ok(p) => p,
+        Err(m) => return VerifyOutcome::Misfit(m),
+    };
     let store = Store::open(&opts.repo);
     let source =
         schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {

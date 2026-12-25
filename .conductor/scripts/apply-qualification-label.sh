@@ -9,7 +9,14 @@
 # ticket_ready, so a conflict resolves to the more conservative verdict.
 set -euo pipefail
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read is an error, as an empty history is.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
 TICKET_URL="${TICKET_URL:-}"
 
 # Parse owner, repo, and issue number from TICKET_URL
@@ -87,9 +94,6 @@ else
   exit 0
 fi
 
-# shellcheck source=lib-path.sh
-source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-labels.sh
 source "$(lib_path lib-labels.sh)"
 apply_exclusive_label "$OWNER" "$REPO" "$ISSUE_NUMBER" "$TARGET_LABEL" "$LABEL_COLOR" "$LABEL_DESC"

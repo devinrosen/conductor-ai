@@ -755,7 +755,8 @@ fn pr_accepted_tests(
         Some(conn) => recorded_tests(&conn, run_id, pr)?,
         None => Vec::new(),
     };
-    let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
+    // $PRIOR_CONTEXTS, or the file $PRIOR_CONTEXTS_FILE names when it is too large (#4413).
+    let prior = pipeline::env_value("PRIOR_CONTEXTS").map_err(anyhow::Error::msg)?;
     let mut warnings = Vec::new();
     let mut new = Vec::new();
     if !prior.trim().is_empty() {
@@ -1243,7 +1244,7 @@ pub fn handle_verify_result(
 }
 
 /// The prior_contexts text: `--input` (a file, or `-` for stdin), else $PRIOR_CONTEXTS
-/// (empty when unset).
+/// (empty when unset), or the file $PRIOR_CONTEXTS_FILE names when that is set (#4413).
 fn read_prior_contexts(input: Option<&Path>) -> Result<String> {
     match input {
         Some(p) if p == Path::new("-") => {
@@ -1255,7 +1256,7 @@ fn read_prior_contexts(input: Option<&Path>) -> Result<String> {
         Some(p) => {
             std::fs::read_to_string(p).with_context(|| format!("could not read {}", p.display()))
         }
-        None => Ok(std::env::var("PRIOR_CONTEXTS").unwrap_or_default()),
+        None => pipeline::env_value("PRIOR_CONTEXTS").map_err(anyhow::Error::msg),
     }
 }
 

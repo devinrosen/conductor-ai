@@ -110,8 +110,9 @@ PR="${PR_NUMBER:-}"
 # The tests a person accepted earlier on this PR (#4312).
 ACCEPTED="[]"
 if [ "${COUNT}" -gt 0 ] && [[ "${PR}" =~ ^[0-9]+$ ]] && [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then
-  # Without PRIOR_CONTEXTS: this round's replies aren't read yet.
-  if PRIOR_CONTEXTS="" load_accepted_tests --for-run "${WORKFLOW_RUN_ID}" --pr "${PR}" --base "origin/${BASE}" \
+  # Without PRIOR_CONTEXTS: this round's replies aren't read yet. PRIOR_CONTEXTS_FILE is cleared
+  # too, or the command would read the history from the file the engine wrote for it (#4413).
+  if PRIOR_CONTEXTS="" PRIOR_CONTEXTS_FILE="" load_accepted_tests --for-run "${WORKFLOW_RUN_ID}" --pr "${PR}" --base "origin/${BASE}" \
        --patterns-from "origin/${BASE}"; then
     ACCEPTED=$(jq -c '.accepted_tests' <<< "${ACCEPTED_STATE}")
     COUNT=$(jq -r '.open_tests | length' <<< "${ACCEPTED_STATE}")

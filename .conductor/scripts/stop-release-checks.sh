@@ -7,8 +7,17 @@
 # The reason is the context of the last wait-for-release-checks entry. A plain resume would start
 # after that step and read its old result, so the message names --from-step.
 #
-# Env: PRIOR_CONTEXTS, WORKFLOW_RUN_ID. Always exits 1.
+# Env: PRIOR_CONTEXTS (or PRIOR_CONTEXTS_FILE, a file holding it, when it is too large for the
+# environment, #4413), WORKFLOW_RUN_ID. Always exits 1.
 set -uo pipefail
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# A file that can't be read gives the general reason below; the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 
 clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 RUN_ID=$(clean WORKFLOW_RUN_ID)

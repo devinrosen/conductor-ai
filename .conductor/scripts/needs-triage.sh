@@ -19,7 +19,8 @@
 # with feedback), since exported variables persist across loop iterations.
 #
 # Env:
-#   PRIOR_CONTEXTS  the engine's prior_contexts JSON array.
+#   PRIOR_CONTEXTS  the engine's prior_contexts JSON array (or PRIOR_CONTEXTS_FILE, a file
+#                   holding it, when it is too large for the environment).
 #   GATE_FEEDBACK   the human_approval gate's feedback ({{human_approval.feedback}}); a
 #                   placeholder the engine left literal counts as empty.
 set -uo pipefail
@@ -29,8 +30,12 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as no history, as unreadable JSON does; the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi

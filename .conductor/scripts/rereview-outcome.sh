@@ -27,12 +27,17 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 emit() { # MARKERS(JSON) CONTEXT
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$(jq -cn --argjson m "$1" --arg c "$2" '{markers: $m, context: $c}')"
   exit 0
 }
 
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as contexts that can't be read.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS="not readable"
 contexts="${PRIOR_CONTEXTS:-[]}"
 case "${contexts}" in
   '{{'*'}}' | '') contexts="[]" ;;

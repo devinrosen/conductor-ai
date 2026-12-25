@@ -59,6 +59,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-criteria.sh)"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 # An error, not a refusal: no FLOW_STOP marker, so the run shows as failed.
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -83,6 +85,9 @@ fi
 [[ "${PR_URL:-}" =~ ^https://[^[:space:]]+$ ]] && URL="${PR_URL}"
 
 HEAD_SHA="${HEAD_SHA:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
 # SIGN_OFF: {findings, review_id, head} of the last check of the PR (header).
 SIGN_OFF=$(jq -ce '
   [ .[] | objects | [ .structured_output, .context ]

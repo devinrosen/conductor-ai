@@ -365,4 +365,21 @@ run_stop "$( { agg_entry "[$(bf Performance src/a.rs 1 'allocates')]"; submitted
 assert_jq '.review_stop_sign_offs == []'
 assert_jq '.review_stop_prompt | contains("not asked about again") | not'
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE.
+case_begin "a history of 300,000 bytes in PRIOR_CONTEXTS_FILE stops at the gate as in PRIOR_CONTEXTS"
+H="$( { agg_entry "[$(bf Performance src/a.rs 10 'allocates per call')]"
+  triage_entry "[$(tr_item Performance src/a.rs 10 pushback 'only ASCII reaches this path')]"
+  agg_entry "[$(bf Performance src/a.rs 12 'still allocates for non-ASCII text')]"; } | arr)"
+big_compare "$H" run_script review-stop.sh
+assert_exit 0
+assert_marker stop_for_review
+assert_jq '.review_stop_reason == "repeat" and .review_rounds == "2"'
+
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails the step and names the file"
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_script review-stop.sh
+assert_exit 1
+assert_stderr_contains "$D/missing.json"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+
 finish

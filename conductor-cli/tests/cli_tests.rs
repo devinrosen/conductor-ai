@@ -3624,6 +3624,59 @@ fn pipeline_verify_reports_progress_on_stderr_only() {
     );
 }
 
+/// `pipeline verify --summary` reads the stage results from PRIOR_CONTEXTS_FILE when it is set
+/// (#4413), over $PRIOR_CONTEXTS; a file that can't be read is an error naming it.
+#[test]
+fn pipeline_verify_summary_reads_prior_contexts_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_fixture(&repo, &["init", "-q", "-b", "main"]);
+    write_fixture(&repo, "src/x.c", "int x;\n");
+    git_fixture(&repo, &["add", "-A"]);
+    git_fixture(&repo, &["commit", "-q", "-m", "base"]);
+    // A verify-lint entry whose output isn't JSON: --summary refuses it, naming the step.
+    let prior = serde_json::json!([
+        {"step": "verify-lint", "context": "x", "structured_output": "not json"}
+    ])
+    .to_string();
+    let summary = |envs: &[(&str, &std::ffi::OsStr)]| {
+        let mut cmd = conductor_cmd(home.path());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.args(["pipeline", "verify", "--summary", "--base", "main", "--repo"])
+            .arg(&repo)
+            .output()
+            .unwrap()
+    };
+    let from_env = summary(&[("PRIOR_CONTEXTS", std::ffi::OsStr::new(&prior))]);
+    assert_eq!(from_env.status.code(), Some(1), "{from_env:?}");
+    let stderr = String::from_utf8_lossy(&from_env.stderr).into_owned();
+    assert!(stderr.contains("verify-lint"), "{stderr}");
+
+    let file = dir.path().join("prior.json");
+    std::fs::write(&file, &prior).unwrap();
+    let from_file = summary(&[
+        ("PRIOR_CONTEXTS", std::ffi::OsStr::new("[]")),
+        ("PRIOR_CONTEXTS_FILE", file.as_os_str()),
+    ]);
+    assert_eq!(from_file.status.code(), Some(1), "{from_file:?}");
+    assert_eq!(String::from_utf8_lossy(&from_file.stderr), stderr);
+    assert_eq!(from_file.stdout, from_env.stdout);
+
+    let missing = dir.path().join("missing.json");
+    let out = summary(&[
+        ("PRIOR_CONTEXTS", std::ffi::OsStr::new("[]")),
+        ("PRIOR_CONTEXTS_FILE", missing.as_os_str()),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(missing.to_str().unwrap()), "{stderr}");
+}
+
 #[test]
 fn pipeline_verify_config_errors_name_the_file_and_line() {
     let home = tempfile::tempdir().unwrap();
@@ -4173,6 +4226,65 @@ fn pipeline_pr_body_prints_the_description_and_keeps_the_exit_contract() {
     assert!(!home.path().join("conductor.db").exists());
 }
 
+/// A history too large for the environment arrives as PRIOR_CONTEXTS_FILE (#4413):
+/// read_prior_contexts (pr-body, hook-context, review-state) takes the file over $PRIOR_CONTEXTS,
+/// and a file that can't be read is an error naming it.
+#[test]
+fn pipeline_pr_body_reads_prior_contexts_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let plan = serde_json::json!({"summary": "Plan summary.", "risks": []});
+    let prior = serde_json::json!([
+        {"step": "plan", "context": "x", "structured_output": plan.to_string()},
+        {"step": "implement", "context": "Did it."}
+    ])
+    .to_string();
+    let from_env = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .args(["pipeline", "pr-body"])
+        .output()
+        .unwrap();
+    assert_eq!(from_env.status.code(), Some(0), "{from_env:?}");
+    assert!(String::from_utf8_lossy(&from_env.stdout).contains("Plan summary."));
+
+    let file = dir.path().join("prior.json");
+    std::fs::write(&file, &prior).unwrap();
+    let from_file = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", "[]")
+        .env("PRIOR_CONTEXTS_FILE", &file)
+        .args(["pipeline", "pr-body"])
+        .output()
+        .unwrap();
+    assert_eq!(from_file.status.code(), Some(0), "{from_file:?}");
+    assert_eq!(from_file.stdout, from_env.stdout);
+
+    // An empty PRIOR_CONTEXTS_FILE counts as unset.
+    let empty = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .env("PRIOR_CONTEXTS_FILE", "")
+        .args(["pipeline", "pr-body"])
+        .output()
+        .unwrap();
+    assert_eq!(empty.stdout, from_env.stdout);
+
+    let missing = dir.path().join("missing.json");
+    conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .env("PRIOR_CONTEXTS_FILE", &missing)
+        .args(["pipeline", "pr-body"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(missing.to_str().unwrap()));
+    // hook-context reads it the same way.
+    conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS_FILE", &missing)
+        .args(["pipeline", "hook-context", "--format", "json"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(missing.to_str().unwrap()));
+}
+
 #[test]
 fn pipeline_pr_body_replaces_the_smokes_section_of_a_body() {
     let home = tempfile::tempdir().unwrap();
@@ -4566,6 +4678,41 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
     assert_eq!(state["new_acceptances"][0]["via"], "reply");
     assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
     assert_eq!(state["open_tests"][0]["name"], "groups_by_owner");
+
+    // The same history in PRIOR_CONTEXTS_FILE (#4413), which wins over PRIOR_CONTEXTS, gives the
+    // same answer; a file that can't be read is an error naming it.
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("prior.json");
+    std::fs::write(&file, prior.to_string()).unwrap();
+    let for_run = [
+        "pipeline",
+        "accepted-tests",
+        "--base",
+        "main",
+        "--for-run",
+        "rev",
+        "--pr",
+        "8",
+    ];
+    let from_file = conductor_cmd(home.path())
+        .current_dir(dir)
+        .env("PRIOR_CONTEXTS", "[]")
+        .env("PRIOR_CONTEXTS_FILE", &file)
+        .args(for_run)
+        .output()
+        .unwrap();
+    assert_eq!(from_file.status.code(), Some(0), "{from_file:?}");
+    assert_eq!(from_file.stdout, out.stdout);
+    let missing = files.path().join("missing.json");
+    conductor_cmd(home.path())
+        .current_dir(dir)
+        .env("PRIOR_CONTEXTS", prior.to_string())
+        .env("PRIOR_CONTEXTS_FILE", &missing)
+        .args(for_run)
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(missing.to_str().unwrap()));
 }
 
 #[test]

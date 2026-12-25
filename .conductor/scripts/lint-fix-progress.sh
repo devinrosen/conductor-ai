@@ -41,8 +41,17 @@
 # workflow:lint-fix). Under verify-and-merge, push the fix and start a new run instead.
 #
 # Env: LINT_FIX_MODE (snapshot | check | done), PRIOR_CONTEXTS (JSON array of
-# {step, iteration, context, structured_output, ...}).
+# {step, iteration, context, structured_output, ...}; or PRIOR_CONTEXTS_FILE, a file holding it,
+# when it is too large for the environment, #4413).
 set -uo pipefail
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# A file that can't be read counts as malformed input: the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 
 emit() {
   # $1 = markers JSON, $2 = context, $3 = extra fields JSON object
@@ -69,7 +78,7 @@ fingerprint() {
 
 # prior_field JQ — evaluate JQ over PRIOR_CONTEXTS, printing "" on any error.
 prior_field() {
-  printf '%s' "${PRIOR_CONTEXTS:-}" | jq -r "
+  printf '%s' "${PRIOR_CONTEXTS}" | jq -r "
     def so: (.structured_output | if type == \"string\" then (try fromjson catch null) else . end);
     def entries(\$s): [.[]? | select(type == \"object\" and .step == \$s)];
     $1 // \"\"" 2>/dev/null || true

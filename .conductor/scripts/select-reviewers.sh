@@ -53,8 +53,12 @@ source "$(lib_path lib-trusted-review.sh)"
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-reviewers.sh
 source "$(lib_path lib-reviewers.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as no history, as unreadable JSON does; the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi

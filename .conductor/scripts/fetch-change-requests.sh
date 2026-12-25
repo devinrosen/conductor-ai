@@ -18,11 +18,14 @@
 #     entry in an earlier triage-reviews output in PRIOR_CONTEXTS).
 # Triage decides which candidates actually ask for a change.
 #
-# Env: PR_NUMBER, PRIOR_CONTEXTS. Failures are non-fatal: emits an empty list.
+# Env: PR_NUMBER, PRIOR_CONTEXTS (or PRIOR_CONTEXTS_FILE, a file holding it, when it is too large
+# for the environment, #4413). Failures are non-fatal: emits an empty list.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 emit() {
   # $1 = context string, $2 = change requests JSON array
@@ -31,7 +34,8 @@ emit() {
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# A file that can't be read counts as no history, as unreadable JSON does.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi
@@ -44,9 +48,11 @@ if [ -z "${REPLIES}" ]; then
   exit 0
 fi
 
-if ! CRS=$(jq -cn --argjson replies "${REPLIES}" --argjson prior "${PRIOR_CONTEXTS}" '
+# The history goes in on stdin, never as an argument: it may be over the per-argument limit.
+if ! CRS=$(jq -c --argjson replies "${REPLIES}" '
   def json_obj: strings | try fromjson catch empty | objects;
-  ([ $prior[] | select(.step == "triage-reviews")
+  . as $prior
+  | ([ $prior[] | select(.step == "triage-reviews")
      | ((.structured_output // empty) | json_obj) | (.triaged // [])[]?
      | select(.source == "change-request") | .comment_id ]) as $seen
   | [ $replies[]
@@ -54,7 +60,8 @@ if ! CRS=$(jq -cn --argjson replies "${REPLIES}" --argjson prior "${PRIOR_CONTEX
       | select((.author_type // "") != "Bot")
       | select((.body // "") | (startswith("[Pushback on") or startswith("[Clarify on")) | not)
       | select((.body // "") | contains("<!-- conductor-") | not)
-      | select(.id != null and ((.id as $i | $seen | index($i)) == null)) ]' 2>/dev/null); then
+      | select(.id != null and ((.id as $i | $seen | index($i)) == null)) ]' 2>/dev/null \
+    <<< "${PRIOR_CONTEXTS}"); then
   emit "Could not filter PR replies; no change requests." "[]"
   exit 0
 fi
