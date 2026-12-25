@@ -498,9 +498,12 @@ mod tests {
         assert_eq!(fk, 1);
     }
 
+    /// A named database opener, as a function from a path to a connection.
+    type NamedOpener = (&'static str, fn(&Path) -> Result<Connection>);
+
     #[test]
     fn each_read_write_opener_gives_wal_at_normal() {
-        let openers: [(&str, fn(&Path) -> Result<Connection>); 4] = [
+        let openers: [NamedOpener; 4] = [
             ("open_database", open_database),
             ("open_database_compat", open_database_compat),
             ("open_database_compat_with_busy_timeout", |p| {
@@ -532,7 +535,7 @@ mod tests {
     /// Migrations, runkon's included, commit at FULL (2); the connection is at NORMAL afterward.
     #[test]
     fn migrations_run_at_full_and_the_connection_is_at_normal_afterward() {
-        let openers: [(&str, fn(&Path) -> Result<Connection>); 3] = [
+        let openers: [NamedOpener; 3] = [
             ("open_database", open_database),
             ("open_database_compat", open_database_compat),
             ("open_database_compat_with_busy_timeout", |p| {
