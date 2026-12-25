@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tells a merge of the PR's base branch from any other commit. Shared by check-pr-ready.sh
-# (#3452) and sync-base.sh (#3855).
+# (#3452), sync-base.sh (#3855) and push-base-merge.sh (#4407).
 # Source this file after lib-path.sh: source "$(lib_path lib-base-merge.sh)"
 #
 # base_merges_since FROM HEAD BASE
@@ -26,10 +26,26 @@
 #   line: every file git couldn't merge by itself, also when one side was taken whole, and every
 #   file that differs from git's own merge. Empty for a clean merge. Returns 1 when git can't
 #   tell (before 2.38, or not two parents); BASE_MERGE_ERROR says why.
+#
+# outside_conflict_changes COMMIT
+#   Compares a merge commit with git's own merge of its two parents (#4407): what did the person
+#   or agent who made it change outside the conflicts git reported? The conflicts are the regions
+#   between the markers git writes in the files it reports as conflicted, which carry the parents'
+#   SHAs as labels, so lines that only look like markers (test data, say) are never taken for
+#   one. Sets, one line per file, `path<TAB>N` or `path<TAB>deleted`:
+#   - OUTSIDE_LOST: the files that lose lines git's merge has outside a conflict, with how many,
+#     and the files git merged without a conflict that are gone ("deleted"). A conflicted file
+#     that a parent doesn't have may go: that keeps one side of a modify/delete conflict. A
+#     conflicted file both parents have loses all its lines outside the conflicts when it goes.
+#   - OUTSIDE_CHANGED: every file changed outside a conflict, with the lines it lost (0 when it
+#     only gained some, or is binary, or new).
+#   Returns 1 when git can't tell (before 2.38, or not two parents); BASE_MERGE_ERROR says why.
 
 BASE_MERGES=""
 BASE_MERGE_ERROR=""
 HAND_CHANGED_FILES=""
+OUTSIDE_LOST=""
+OUTSIDE_CHANGED=""
 
 is_ancestor() {
   local out rc=0
@@ -75,35 +91,167 @@ is_clean_base_merge() {
   [ "${tree}" = "$(git rev-parse "$1^{tree}")" ]
 }
 
-# File names are read NUL-terminated, so git doesn't quote unusual ones; a newline in a name
-# becomes "?".
-hand_changed_files() {
-  local parents out tree conflicted changed rc=0
-  HAND_CHANGED_FILES=""
+# _merge_of COMMIT — git's own merge of the two parents of COMMIT. Sets MERGE_PARENTS (the
+# commit and its two parents), MERGE_TREE and MERGE_CONFLICTED (the conflicted file names, one
+# per line), or BASE_MERGE_ERROR and returns 1. File names are read NUL-terminated, so git
+# doesn't quote unusual ones; a newline in a name becomes "?". The merge style keeps git's
+# regions to the two labelled markers and the separator; it changes no file name.
+_merge_of() {
+  local out rc=0
+  MERGE_TREE=""
+  MERGE_CONFLICTED=""
   BASE_MERGE_ERROR=""
-  parents=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${parents}"; return 1; }
-  read -r -a parents <<<"${parents}"
-  if [ "${#parents[@]}" -ne 3 ]; then
+  out=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${out}"; return 1; }
+  read -r -a MERGE_PARENTS <<<"${out}"
+  if [ "${#MERGE_PARENTS[@]}" -ne 3 ]; then
     BASE_MERGE_ERROR="${1:0:7} is not a merge of two commits"
     return 1
   fi
   # Prints the tree, then the conflicted files. Exits 1 on a conflict and higher on an error.
   out=$(set -o pipefail
-    git merge-tree --write-tree -z --name-only --no-messages "${parents[1]}" "${parents[2]}" 2>/dev/null \
-      | tr '\n\0' '?\n') || rc=$?
-  tree="${out%%$'\n'*}"
-  if [ "${rc}" -gt 1 ] || ! [[ "${tree}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    git -c merge.conflictStyle=merge merge-tree --write-tree -z --name-only --no-messages \
+      "${MERGE_PARENTS[1]}" "${MERGE_PARENTS[2]}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
+  MERGE_TREE="${out%%$'\n'*}"
+  if [ "${rc}" -gt 1 ] || ! [[ "${MERGE_TREE}" =~ ^[0-9a-f]{40,64}$ ]]; then
     BASE_MERGE_ERROR="git merge-tree exited ${rc} (this needs git 2.38 or later)"
     return 1
   fi
-  conflicted=""
-  [ "${out}" = "${tree}" ] || conflicted="${out#*$'\n'}"
-  rc=0
-  changed=$(set -o pipefail
-    git diff-tree -r -z --no-renames --name-only "${tree}" "$1^{tree}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
+  [ "${out}" = "${MERGE_TREE}" ] || MERGE_CONFLICTED="${out#*$'\n'}"
+}
+
+# _merge_diff_z FORMAT COMMIT — git's merge (MERGE_TREE) against COMMIT's tree, NUL-terminated;
+# FORMAT is --name-only or --name-status. Sets BASE_MERGE_ERROR and returns 1 on a failure.
+_merge_diff_z() {
+  local rc=0
+  git diff-tree -r -z --no-renames "$1" "${MERGE_TREE}" "$2^{tree}" 2>/dev/null || rc=$?
   if [ "${rc}" -ne 0 ]; then
     BASE_MERGE_ERROR="git diff-tree exited ${rc}"
     return 1
   fi
-  HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${conflicted}" "${changed}" | awk 'NF' | sort -u)
+}
+
+hand_changed_files() {
+  local changed scratch
+  HAND_CHANGED_FILES=""
+  _merge_of "$1" || return 1
+  scratch=$(mktemp "${TMPDIR:-/tmp}/hand_changed.XXXXXX") || { BASE_MERGE_ERROR="mktemp failed"; return 1; }
+  # Not a pipe into tr: that would run _merge_diff_z in a subshell and lose its BASE_MERGE_ERROR.
+  _merge_diff_z --name-only "$1" > "${scratch}" || { rm -f "${scratch}"; return 1; }
+  changed=$(tr '\n\0' '?\n' < "${scratch}")
+  rm -f "${scratch}"
+  HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${MERGE_CONFLICTED}" "${changed}" | awk 'NF' | sort -u)
+}
+
+# _outside_count P1 P2 MODE REGIONS_FILE [DIFF_FILE] — prints "LOST CHANGED BINARY" for one
+# file. REGIONS_FILE is git's merge of the file (/dev/null when it had no conflict); a region
+# runs from a line of 7 or more "<" labelled P1 to the next of ">" labelled P2. MODE "diff" reads
+# DIFF_FILE, a -U0 diff from git's merge to the commit's; MODE "all" counts every line outside
+# the regions, for a conflicted file that is gone. Portable awk: macOS has BSD awk.
+_outside_count() {
+  LC_ALL=C awk -v p1="$1" -v p2="$2" -v mode="$3" '
+    function marker(line, ch, lab,   n, s) {
+      n = 0
+      while (substr(line, n + 1, 1) == ch) n++
+      if (n < 7) return 0
+      s = substr(line, n + 1)
+      return s == " " lab || substr(s, 1, length(lab) + 2) == " " lab ":"
+    }
+    # A line of git merge is inside a region, markers included.
+    function inside(k,   i) {
+      for (i = 1; i <= nr; i++) if (rs[i] <= k && (re[i] == "" || k <= re[i])) return 1
+      return 0
+    }
+    # An insertion after line k of git merge falls inside a region.
+    function inserted_inside(k,   i) {
+      for (i = 1; i <= nr; i++) if (rs[i] <= k && (re[i] == "" || k < re[i])) return 1
+      return 0
+    }
+    FILENAME == ARGV[1] {
+      lines = FNR
+      if (!open && marker($0, "<", p1)) { open = 1; rs[++nr] = FNR; re[nr] = "" }
+      else if (open && marker($0, ">", p2)) { open = 0; re[nr] = FNR }
+      next
+    }
+    /^@@ / {
+      cnt = split(substr($2, 2), o, ","); a = o[1] + 0; b = (cnt > 1) ? o[2] + 0 : 1
+      cnt = split(substr($3, 2), n, ","); d = (cnt > 1) ? n[2] + 0 : 1
+      touched = 0
+      if (b == 0) touched = inserted_inside(a)
+      else for (k = a; k < a + b; k++) { if (inside(k)) touched = 1; else lost++ }
+      if (!touched && d > 0) changed = 1
+      next
+    }
+    /^Binary files / { binary = 1 }
+    END {
+      if (mode == "all") for (k = 1; k <= lines; k++) if (!inside(k)) lost++
+      print lost + 0, (changed || lost > 0) + 0, binary + 0
+    }' "$4" "${5:-/dev/null}"
+}
+
+outside_conflict_changes() {
+  local parents tree conflicted status path name blob diff lost changed binary
+  local nl=$'\n' tab=$'\t' scratch
+  OUTSIDE_LOST=""
+  OUTSIDE_CHANGED=""
+  _merge_of "$1" || return 1
+  parents=("${MERGE_PARENTS[@]}")
+  tree="${MERGE_TREE}"
+  conflicted="${MERGE_CONFLICTED}"
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/outside_conflicts.XXXXXX") || { BASE_MERGE_ERROR="mktemp failed"; return 1; }
+  _merge_diff_z --name-status "$1" > "${scratch}/status" || { rm -rf "${scratch}"; return 1; }
+  while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+    name=$(printf '%s' "${path}" | tr '\n' '?')
+    lost=0 changed=0 binary=0
+    blob=/dev/null
+    case "${nl}${conflicted}${nl}" in
+      *"${nl}${name}${nl}"*)
+        blob="${scratch}/blob"
+        if ! git cat-file blob "${tree}:${path}" > "${blob}" 2>/dev/null; then
+          rm -rf "${scratch}"
+          BASE_MERGE_ERROR="could not read ${name} in git's merge"
+          return 1
+        fi
+        ;;
+    esac
+    case "${status}" in
+      A)
+        [ "${blob}" != /dev/null ] || changed=1
+        ;;
+      D)
+        if [ "${blob}" = /dev/null ]; then
+          OUTSIDE_LOST="${OUTSIDE_LOST}${name}${tab}deleted${nl}"
+          OUTSIDE_CHANGED="${OUTSIDE_CHANGED}${name}${tab}deleted${nl}"
+          continue
+        fi
+        git cat-file -e "${parents[1]}:${path}" 2>/dev/null && git cat-file -e "${parents[2]}:${path}" 2>/dev/null \
+          || continue
+        read -r lost changed binary <<<"$(_outside_count "${parents[1]}" "${parents[2]}" all "${blob}")"
+        ;;
+      *)
+        diff="${scratch}/diff"
+        if ! git diff -U0 --no-color --no-ext-diff --no-textconv --no-renames "${tree}" "$1^{tree}" \
+            -- ":(literal)${path}" > "${diff}" 2>/dev/null; then
+          rm -rf "${scratch}"
+          BASE_MERGE_ERROR="git diff of ${name} failed"
+          return 1
+        fi
+        read -r lost changed binary <<<"$(_outside_count "${parents[1]}" "${parents[2]}" diff "${blob}" "${diff}")"
+        ;;
+    esac
+    if ! [[ "${lost}" =~ ^[0-9]+$ && "${changed}" =~ ^[01]$ && "${binary}" =~ ^[01]$ ]]; then
+      rm -rf "${scratch}"
+      BASE_MERGE_ERROR="could not compare ${name} with git's merge"
+      return 1
+    fi
+    # A binary file has no lines to place; one git merged by itself was changed outside.
+    if [ "${binary}" -eq 1 ]; then
+      lost=0 changed=0
+      [ "${blob}" != /dev/null ] || changed=1
+    fi
+    [ "${lost}" -eq 0 ] || OUTSIDE_LOST="${OUTSIDE_LOST}${name}${tab}${lost}${nl}"
+    [ "${changed}" -eq 0 ] || OUTSIDE_CHANGED="${OUTSIDE_CHANGED}${name}${tab}${lost}${nl}"
+  done < "${scratch}/status"
+  rm -rf "${scratch}"
+  OUTSIDE_LOST="${OUTSIDE_LOST%$'\n'}"
+  OUTSIDE_CHANGED="${OUTSIDE_CHANGED%$'\n'}"
 }
