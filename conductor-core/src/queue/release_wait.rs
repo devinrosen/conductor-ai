@@ -1,0 +1,522 @@
+//! Waiting for a release to ship (#3819).
+//!
+//! `conductor queue add --after-release X.Y.Z` queues items against the next release's branch,
+//! `release/<next>`, which needn't exist yet. Such an item stays `pending` until release `X.Y.Z`
+//! has shipped: its PR from `release/X.Y.Z` into the default branch has merged, **and** tag
+//! `vX.Y.Z` is on a commit of the default branch (not necessarily the `release:` commit, the rule
+//! `finish.sh` uses). The runner then creates `release/<next>` from the updated default branch and
+//! pushes it, or takes an existing one that contains the tag, and the items start as usual. An
+//! existing branch without the tag parks them, as nothing is ever force-pushed.
+//!
+//! The same pass of the runner ([`QueueDriver`](super::runkon::passes::QueueDriver)) watches each
+//! release the queue targets for readiness: a GitHub milestone with no open issue left is ready
+//! to ship (`queue.release_ready`), and a release that ships with issues still open warns with
+//! their names (`queue.release_started`). For a repo without a GitHub milestone the queue's own
+//! items count: ready once every item for the base merged or was closed. A shipped release is no
+//! longer watched: the tag decides what has shipped.
+//!
+//! This module has the rules and the live `git` and `gh` calls; the launcher
+//! ([`QueueLauncher`](super::runkon::launcher::QueueLauncher)) puts them behind a seam that tests
+//! fake.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConductorError, Result, SubprocessFailure};
+use crate::queue::QueueState;
+use crate::repo::Repo;
+
+/// The prefix of a release branch.
+pub const RELEASE_PREFIX: &str = "release/";
+
+/// Whether `version` can name a release branch and its tag: alphanumerics, `.`, `-` and `_`.
+pub fn version_is_safe(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The version of the release branch `base` (`release/0.30.0` → `0.30.0`), or `None` when `base`
+/// isn't one.
+pub fn release_version(base: &str) -> Option<&str> {
+    base.strip_prefix(RELEASE_PREFIX)
+        .filter(|v| version_is_safe(v))
+}
+
+/// The tag a release `version` ships with: `v<version>`.
+pub fn release_tag(version: &str) -> String {
+    format!("v{version}")
+}
+
+/// The release's PR from `release/<version>` into the default branch, as GitHub has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleasePr {
+    /// No such PR, or the repo has no GitHub remote.
+    None,
+    Open(i64),
+    ClosedUnmerged(i64),
+    Merged(i64),
+}
+
+/// What the runner found of a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseState {
+    pub pr: ReleasePr,
+    /// The commit tag `v<version>` points at, when it is on a commit of the default branch.
+    pub tag_sha: Option<String>,
+}
+
+impl ReleaseState {
+    /// The release has shipped: its PR merged and its tag is on the default branch.
+    pub fn shipped(&self) -> bool {
+        matches!(self.pr, ReleasePr::Merged(_)) && self.tag_sha.is_some()
+    }
+
+    /// The state in words, for `queue status`: `release PR #12 is open`, `release PR #12 merged,
+    /// waiting for tag v0.30.0 on main` and so on.
+    pub fn describe(&self, version: &str, default_branch: &str) -> String {
+        let tag = release_tag(version);
+        match (self.pr, &self.tag_sha) {
+            (ReleasePr::Merged(_), Some(_)) => "shipped".to_string(),
+            (ReleasePr::Merged(n), None) => {
+                format!("release PR #{n} merged, waiting for tag {tag} on {default_branch}")
+            }
+            (ReleasePr::Open(n), _) => format!("release PR #{n} is open"),
+            (ReleasePr::ClosedUnmerged(n), _) => {
+                format!("release PR #{n} was closed without merging; still waiting")
+            }
+            (ReleasePr::None, _) => {
+                format!("no release PR from release/{version} into {default_branch} yet")
+            }
+        }
+    }
+}
+
+/// What making sure of the next release's branch found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchOutcome {
+    /// The branch didn't exist, and was pushed from the default branch.
+    Created,
+    /// The branch exists and contains the shipped release: it was created before, by `finish.sh`,
+    /// another runner, or a person.
+    Accepted,
+    /// The branch exists and lacks the shipped release: its head.
+    Lacks { head: String },
+}
+
+/// The reason an item parks when its base `branch` exists but lacks the shipped release `version`.
+pub fn lacks_reason(branch: &str, version: &str, head: &str, default_branch: &str) -> String {
+    let tag = release_tag(version);
+    let head: String = head.chars().take(12).collect();
+    format!(
+        "{branch} exists but lacks the shipped release {tag} (its head is {head}); merge \
+         origin/{default_branch} into it, or delete it so the runner cuts it again, then \
+         `conductor queue retry`"
+    )
+}
+
+/// One issue of a GitHub milestone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneIssue {
+    /// The issue's number, as a ticket's source id.
+    pub number: String,
+    pub title: String,
+    pub open: bool,
+}
+
+impl MilestoneIssue {
+    /// `#12 title`.
+    pub fn label(&self) -> String {
+        format!("#{} {}", self.number, self.title)
+    }
+}
+
+/// A release the runner watches, as `queue status` shows it (`runner.releases`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueRelease {
+    /// The repo's slug.
+    pub repo: String,
+    /// The release (`0.30.0`): its branch is `release/<version>`, its tag `v<version>`.
+    pub version: String,
+    /// What the runner last found, in words: `release PR #12 is open`, `release PR #12 merged,
+    /// waiting for tag v0.30.0 on main`, `shipped`, or why it couldn't be checked.
+    pub state: String,
+    /// Its PR merged and its tag is on the default branch.
+    pub shipped: bool,
+    /// Its milestone has no open issue left (for a repo without one, every queue item for its
+    /// branch merged or was closed): it is ready to ship.
+    pub ready: bool,
+    /// The milestone's open issues, `#n title`. A release shouldn't ship with any.
+    pub open_issues: Vec<String>,
+    /// Those of `open_issues` that have no queue item: run `conductor queue add` again to queue
+    /// them.
+    pub not_queued: Vec<String>,
+    /// The `<repo>#<n>` of the items added with `--after-release` that wait for it to ship.
+    pub waiting: Vec<String>,
+}
+
+/// An item's pipeline base needs a newer conductor than the runner (#3819).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsConductor {
+    pub repo_id: String,
+    pub base_branch: String,
+    /// The pipeline base the items on that branch run with.
+    pub base_version: String,
+    /// The conductor it needs.
+    pub min_conductor: String,
+    /// The runner's own build.
+    pub build: String,
+}
+
+impl NeedsConductor {
+    /// What a person does: `install conductor 0.31.0, then `conductor queue run``, and why.
+    pub fn text(&self) -> String {
+        format!(
+            "install conductor {}, then `conductor queue run` (pipeline base {} on {} needs it; \
+             the runner is {})",
+            self.min_conductor, self.base_version, self.base_branch, self.build
+        )
+    }
+}
+
+/// The pipeline base a branch pins, and the conductor it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseNeeds {
+    pub base_version: String,
+    pub min_conductor: String,
+}
+
+/// Whether `needs` asks for a newer conductor than `build`.
+pub fn needs_newer(needs: &BaseNeeds, build: &str) -> bool {
+    crate::pipeline::compare_versions(&needs.min_conductor, build) == std::cmp::Ordering::Greater
+}
+
+/// What a `pending` item waiting for release `version` shows: `release/0.30.0 to ship`, with
+/// what the runner last found of it.
+pub fn waiting_text(version: &str, state: Option<&str>) -> String {
+    match state {
+        Some(state) => format!("{RELEASE_PREFIX}{version} to ship: {state}"),
+        None => format!("{RELEASE_PREFIX}{version} to ship"),
+    }
+}
+
+/// Whether a release is ready to ship. With its GitHub milestone's issues: none is open. Without
+/// one (a Jira repo, or tickets queued with no milestone), by the queue's own items for its
+/// branch: there is one, and every one merged or was closed. A `handed_off` item doesn't count as
+/// merged: its PR is still a person's to merge.
+pub fn is_ready(issues: Option<&[MilestoneIssue]>, item_states: &[QueueState]) -> bool {
+    match issues {
+        Some(issues) => !issues.iter().any(|i| i.open),
+        None => {
+            !item_states.is_empty()
+                && item_states
+                    .iter()
+                    .all(|s| matches!(s, QueueState::Merged | QueueState::Closed))
+        }
+    }
+}
+
+/// The key the `queue.release_ready` alert is deduped on: the release and the issues of its
+/// milestone in every state (else its items). An issue added after an alert changes it, so the
+/// release is announced again once that issue closes too, and a restart doesn't announce it twice.
+pub fn ready_key(repo_id: &str, version: &str, members: &[String]) -> String {
+    let mut members = members.to_vec();
+    members.sort();
+    format!(
+        "release-ready:{repo_id}:{version}:{}",
+        members.join(",")
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// The live calls
+// ---------------------------------------------------------------------------------------
+
+fn git_failure(what: &str, output: &std::process::Output) -> ConductorError {
+    ConductorError::Git(SubprocessFailure::from_message(
+        "git",
+        format!("{what}: {}", String::from_utf8_lossy(&output.stderr).trim()),
+    ))
+}
+
+/// Whether commit `ancestor` is on `of`: `git merge-base --is-ancestor`.
+fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> Result<bool> {
+    let output = crate::git::git_in(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, of])
+        .output()
+        .map_err(|e| ConductorError::Git(SubprocessFailure::from_message("git", e.to_string())))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failure(
+            &format!("merge-base --is-ancestor {ancestor} {of}"),
+            &output,
+        )),
+    }
+}
+
+/// Whether `sha` is a commit the checkout has.
+fn has_commit(dir: &Path, sha: &str) -> bool {
+    crate::git::git_in(dir)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Fetch `branch` from origin into `refs/remotes/origin/<branch>`.
+fn fetch_branch(dir: &Path, branch: &str) -> Result<()> {
+    let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    crate::git::check_output(crate::git::git_in(dir).args(["fetch", "--quiet", "origin", &spec]))?;
+    Ok(())
+}
+
+/// The commit that tag `tag` points at on origin (the peeled one for an annotated tag), or `None`
+/// when origin has no such tag.
+fn remote_tag(dir: &Path, tag: &str) -> Result<Option<String>> {
+    let reference = format!("refs/tags/{tag}");
+    let output = crate::git::check_output(crate::git::git_in(dir).args([
+        "ls-remote",
+        "--tags",
+        "origin",
+        &reference,
+    ]))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut plain = None;
+    for line in text.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name == format!("{reference}^{{}}") {
+            return Ok(Some(sha.trim().to_string()));
+        }
+        if name == reference {
+            plain = Some(sha.trim().to_string());
+        }
+    }
+    Ok(plain)
+}
+
+/// Whether `repo`'s origin knows release `version`: it has its branch `release/<version>`, or its
+/// tag `v<version>` once the branch is gone. `queue add --after-release` refuses a release it
+/// doesn't know, so a typo can't make items wait for ever.
+pub fn live_release_known(repo: &Repo, version: &str) -> Result<bool> {
+    let dir = Path::new(&repo.local_path);
+    let branch = format!("{RELEASE_PREFIX}{version}");
+    if crate::worktree::remote_branch_exists(dir, &branch)? {
+        return Ok(true);
+    }
+    Ok(remote_tag(dir, &release_tag(version))?.is_some())
+}
+
+/// The release's PR on GitHub: `gh pr list --head release/<version> --base <default>`. A PR from
+/// a fork's branch of the same name doesn't count. `None` for a repo without a GitHub remote.
+pub fn live_release_pr(repo: &Repo, version: &str) -> Result<ReleasePr> {
+    let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
+        return Ok(ReleasePr::None);
+    };
+    let slug = format!("{owner}/{name}");
+    let head = format!("{RELEASE_PREFIX}{version}");
+    let output = crate::github::run_gh_with_token(
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &slug,
+            "--head",
+            &head,
+            "--base",
+            &repo.default_branch,
+            "--state",
+            "all",
+            "--json",
+            "number,state,isCrossRepository",
+        ],
+        None,
+    )?;
+    parse_release_prs(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The release PR in `gh pr list --json number,state,isCrossRepository` output: a merged one
+/// first, then an open one, then one closed without merging.
+pub fn parse_release_prs(json: &str) -> Result<ReleasePr> {
+    let prs: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| {
+        ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}"))
+    })?;
+    let mut found = ReleasePr::None;
+    for pr in prs
+        .iter()
+        .filter(|pr| !pr["isCrossRepository"].as_bool().unwrap_or(false))
+    {
+        let Some(n) = pr["number"].as_i64() else {
+            continue;
+        };
+        let this = match pr["state"].as_str().unwrap_or("") {
+            "MERGED" => ReleasePr::Merged(n),
+            "OPEN" => ReleasePr::Open(n),
+            _ => ReleasePr::ClosedUnmerged(n),
+        };
+        let rank = |p: &ReleasePr| match p {
+            ReleasePr::Merged(_) => 3,
+            ReleasePr::Open(_) => 2,
+            ReleasePr::ClosedUnmerged(_) => 1,
+            ReleasePr::None => 0,
+        };
+        if rank(&this) > rank(&found) {
+            found = this;
+        }
+    }
+    Ok(found)
+}
+
+/// The commit of tag `tag` when it is on origin's default branch: on its head or on any commit
+/// before it, so a tag put on a later commit than the `release:` one counts (the rule `finish.sh`
+/// uses). Fetches the default branch first. `None` when origin has no such tag, or it is on
+/// another branch only.
+pub fn live_tag_on_default(repo: &Repo, tag: &str) -> Result<Option<String>> {
+    let dir = Path::new(&repo.local_path);
+    let Some(sha) = remote_tag(dir, tag)? else {
+        return Ok(None);
+    };
+    let default = &repo.default_branch;
+    fetch_branch(dir, default)?;
+    // A commit the default branch has is in the checkout once that is fetched.
+    if !has_commit(dir, &sha) {
+        return Ok(None);
+    }
+    let on_default = is_ancestor(dir, &sha, &format!("refs/remotes/origin/{default}"))?;
+    Ok(on_default.then_some(sha))
+}
+
+/// Make sure origin has the next release's `branch`, containing the shipped release's commit
+/// `tag_sha`. A branch that exists is taken as it is when it contains that commit, and reported
+/// when it doesn't; otherwise it is pushed from origin's default branch with a plain push. A push
+/// that fails because the branch appeared meanwhile (`finish.sh`, another runner) takes the branch
+/// by the same rule. Nothing is ever force-pushed.
+pub fn live_ensure_branch(repo: &Repo, branch: &str, tag_sha: &str) -> Result<BranchOutcome> {
+    let dir = Path::new(&repo.local_path);
+    let default = &repo.default_branch;
+    // The shipped release's commit is on the default branch.
+    fetch_branch(dir, default)?;
+    let take_existing = |head: String| -> Result<BranchOutcome> {
+        fetch_branch(dir, branch)?;
+        Ok(if is_ancestor(dir, tag_sha, &head)? {
+            BranchOutcome::Accepted
+        } else {
+            BranchOutcome::Lacks { head }
+        })
+    };
+    if let Some(head) = crate::queue::base_check::remote_head(dir, branch)? {
+        return take_existing(head);
+    }
+    let spec = format!("refs/remotes/origin/{default}:refs/heads/{branch}");
+    let pushed = crate::git::git_in(dir)
+        .args(["push", "--quiet", "origin", &spec])
+        .output()
+        .map_err(|e| ConductorError::Git(SubprocessFailure::from_message("git", e.to_string())))?;
+    if pushed.status.success() {
+        fetch_branch(dir, branch)?;
+        return Ok(BranchOutcome::Created);
+    }
+    match crate::queue::base_check::remote_head(dir, branch)? {
+        Some(head) => take_existing(head),
+        None => Err(git_failure(&format!("push origin {spec}"), &pushed)),
+    }
+}
+
+/// The issues of `repo`'s GitHub milestone titled `title`, open or closed (pull requests left
+/// out). `None` when the repo has no GitHub remote or no milestone of that title, open or closed.
+pub fn live_milestone_issues(repo: &Repo, title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
+    let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
+        return Ok(None);
+    };
+    let endpoint = format!("/repos/{owner}/{name}/milestones?state=all&per_page=100");
+    let output = crate::github::run_gh_with_token(&["api", "--paginate", &endpoint], None)?;
+    let milestones = json_pages(&String::from_utf8_lossy(&output.stdout))?;
+    let want = title.trim();
+    let Some(number) = milestones
+        .iter()
+        .find(|m| m["title"].as_str().map(str::trim) == Some(want))
+        .and_then(|m| m["number"].as_u64())
+    else {
+        return Ok(None);
+    };
+    let endpoint =
+        format!("/repos/{owner}/{name}/issues?milestone={number}&state=all&per_page=100");
+    let output = crate::github::run_gh_with_token(&["api", "--paginate", &endpoint], None)?;
+    Ok(Some(parse_milestone_issues(&String::from_utf8_lossy(
+        &output.stdout,
+    ))?))
+}
+
+/// Every JSON array page that `gh api --paginate` printed, concatenated.
+fn json_pages(raw: &str) -> Result<Vec<serde_json::Value>> {
+    let mut all = Vec::new();
+    for page in serde_json::Deserializer::from_str(raw).into_iter::<Vec<serde_json::Value>>() {
+        let page = page
+            .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh api output: {e}")))?;
+        all.extend(page);
+    }
+    Ok(all)
+}
+
+/// The issues in `gh api --paginate /repos/../issues?milestone=N&state=all` output. The REST
+/// endpoint returns pull requests too, which carry a `pull_request` key: they aren't issues.
+pub fn parse_milestone_issues(raw: &str) -> Result<Vec<MilestoneIssue>> {
+    Ok(json_pages(raw)?
+        .into_iter()
+        .filter(|issue| issue.get("pull_request").is_none())
+        .filter_map(|issue| {
+            Some(MilestoneIssue {
+                number: issue["number"].as_u64()?.to_string(),
+                title: issue["title"].as_str().unwrap_or("").to_string(),
+                open: issue["state"].as_str() == Some("open"),
+            })
+        })
+        .collect())
+}
+
+/// The pipeline base that `base` pins on origin, or in the checkout when origin's copy can't be
+/// read, and the conductor it needs. `None` when it pins no base, or the base names no
+/// `min_conductor`. Finding the base may download it into the cache.
+pub fn live_min_conductor(repo: &Repo, base: &str) -> Result<Option<BaseNeeds>> {
+    let dir = Path::new(&repo.local_path);
+    let pin = match crate::pipeline::read_pin_at_ref(dir, &format!("origin/{base}")) {
+        Ok(pin) => pin,
+        Err(_) => crate::pipeline::read_pin(dir)?,
+    };
+    let Some(base_version) = pin else {
+        return Ok(None);
+    };
+    let min = crate::pipeline::resolve::base_min_conductor(&base_version)?;
+    Ok(min.map(|min_conductor| BaseNeeds {
+        base_version,
+        min_conductor,
+    }))
+}
+
+/// The milestone of the synced ticket `ticket_id`, as its tracker last said: `none` when it has
+/// none, `None` when the ticket can't be read.
+pub fn ticket_milestone(conn: &rusqlite::Connection, ticket_id: &str) -> Option<String> {
+    let raw: String = conn
+        .query_row(
+            "SELECT raw_json FROM tickets WHERE id = :id",
+            rusqlite::named_params! { ":id": ticket_id },
+            |r| r.get(0),
+        )
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let milestone = &value["milestone"];
+    let title = milestone["title"]
+        .as_str()
+        .or_else(|| milestone.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    Some(title.unwrap_or("none").to_string())
+}
+
+#[cfg(test)]
+mod tests;

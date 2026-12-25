@@ -242,6 +242,24 @@ pub struct HandOff {
     pub finished: bool,
 }
 
+/// The release an item added with `queue add --after-release` waits for (#3819). Its base is the
+/// next release's branch, which may not exist yet: the item doesn't start until the release
+/// `version` has shipped and the runner has created or accepted that branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfterRelease {
+    /// The release it waits for (`0.30.0`): its PR `release/<version>` into the default branch
+    /// has to merge, and tag `v<version>` be on a commit of the default branch.
+    pub version: String,
+    /// The release shipped and the item's base branch was created or accepted: it starts as any
+    /// other item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shipped: bool,
+    /// The milestone's issues that were still open when the release shipped, `#n title`. The
+    /// warning of `queue.release_started` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_at_ship: Vec<String>,
+}
+
 /// The payload of a runkon queue item: conductor's data that runkon has no field for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConductorItem {
@@ -321,6 +339,14 @@ pub struct ConductorItem {
     /// Set once a `[[queue.finish_on_approve]]` rule matched the approved item (#4076).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_off: Option<HandOff>,
+    /// Set by `queue add --after-release` (#3819): the item waits for that release to ship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_release: Option<AfterRelease>,
+    /// The milestone the ticket is in now, when that isn't the one of the item's `release/<v>`
+    /// base (`none` for no milestone, #3819). The runner sets and clears it; the item still
+    /// targets its base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_mismatch: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -360,6 +386,8 @@ impl ConductorItem {
             transient_retry_at: None,
             fix_from_note: None,
             handed_off: None,
+            after_release: None,
+            milestone_mismatch: None,
         }
     }
 }

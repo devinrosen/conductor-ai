@@ -1,6 +1,8 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
 //! person (#3496, #3497, #3891), or has nothing left to run (#3497). `queue.items_not_ready`:
-//! the queue's check held new tickets as not ready, all announced together (#3872). `pool.*` and
+//! the queue's check held new tickets as not ready, all announced together (#3872).
+//! `queue.release_ready`, `queue.release_started` and `queue.needs_conductor`: a release is ready
+//! to ship, one shipped with issues still open, and items wait for a newer conductor (#3819). `pool.*` and
 //! `run.*`: places in the queue's pools, for the queue on runkon-queue (#4020).
 
 use std::sync::Arc;
@@ -11,8 +13,8 @@ use crate::config::NotificationConfig;
 use crate::waits::PersonRequestKind;
 
 use super::catalog::{
-    POOL_GRANTED, POOL_WAITING, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED, RUN_RESUMED,
-    RUN_SUSPENDED,
+    POOL_GRANTED, POOL_WAITING, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED,
+    QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY, QUEUE_RELEASE_STARTED, RUN_RESUMED, RUN_SUSPENDED,
 };
 use super::{notification_sink_configured, NotifyHooks};
 
@@ -226,6 +228,126 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
     }
 }
 
+/// What a `queue.release_ready` event describes (#3819).
+#[derive(Debug, Clone, Copy)]
+pub struct ReleaseReadyArgs<'a> {
+    pub repo_slug: &'a str,
+    pub version: &'a str,
+    /// Empty for a repo without a GitHub milestone.
+    pub milestone_url: &'a str,
+    pub merged: usize,
+}
+
+/// Build the `queue.release_ready` event: the release has no open issue left.
+pub(crate) fn release_ready_event(args: &ReleaseReadyArgs<'_>) -> Event {
+    Event {
+        kind: QUEUE_RELEASE_READY.into(),
+        title: "Conductor \u{2014} Release ready to ship".into(),
+        body: format!(
+            "{} {} is ready to ship: its milestone has no open issue left ({} queue item{} \
+             merged). Run the release steps; the items queued after it wait until it ships.",
+            args.repo_slug,
+            args.version,
+            args.merged,
+            if args.merged == 1 { "" } else { "s" }
+        ),
+        severity: Severity::Info,
+        fields: [
+            ("repo_slug".to_string(), args.repo_slug.to_string()),
+            ("version".into(), args.version.to_string()),
+            ("milestone_url".into(), args.milestone_url.to_string()),
+            ("merged".into(), args.merged.to_string()),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// What a `queue.release_started` event describes (#3819).
+#[derive(Debug, Clone, Copy)]
+pub struct ReleaseStartedArgs<'a> {
+    pub repo_slug: &'a str,
+    /// The release that shipped.
+    pub version: &'a str,
+    /// The next release's branch.
+    pub branch: &'a str,
+    /// The shipped milestone's open issues, `#n title`.
+    pub open_issues: &'a [String],
+}
+
+/// Build the `queue.release_started` event: a release shipped with open issues, and the next one
+/// starts anyway.
+pub(crate) fn release_started_event(args: &ReleaseStartedArgs<'_>) -> Event {
+    Event {
+        kind: QUEUE_RELEASE_STARTED.into(),
+        title: "Conductor \u{2014} Release shipped with open issues".into(),
+        body: format!(
+            "{} {} shipped with {} open issue{} in its milestone: {}. The items queued after it \
+             start on {} anyway; move those issues to a later milestone.",
+            args.repo_slug,
+            args.version,
+            args.open_issues.len(),
+            if args.open_issues.len() == 1 { "" } else { "s" },
+            args.open_issues.join("; "),
+            args.branch
+        ),
+        severity: Severity::Warning,
+        fields: [
+            ("repo_slug".to_string(), args.repo_slug.to_string()),
+            ("version".into(), args.version.to_string()),
+            ("branch".into(), args.branch.to_string()),
+            ("open_issues".into(), args.open_issues.join("; ")),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// What a `queue.needs_conductor` event describes (#3819).
+#[derive(Debug, Clone, Copy)]
+pub struct NeedsConductorArgs<'a> {
+    pub repo_slug: &'a str,
+    pub base_branch: &'a str,
+    pub base_version: &'a str,
+    pub min_conductor: &'a str,
+    /// The runner's build.
+    pub build: &'a str,
+    /// `<repo>#<n>` of the items that wait.
+    pub items: &'a [String],
+}
+
+/// Build the `queue.needs_conductor` event: items wait for a newer conductor to be installed.
+pub(crate) fn needs_conductor_event(args: &NeedsConductorArgs<'_>) -> Event {
+    Event {
+        kind: QUEUE_NEEDS_CONDUCTOR.into(),
+        title: "Conductor \u{2014} Queue needs a newer conductor".into(),
+        body: format!(
+            "Install conductor {}, then `conductor queue run`: pipeline base {} on {} {} needs \
+             it, and the queue runner is {}. Waiting: {}.",
+            args.min_conductor,
+            args.base_version,
+            args.repo_slug,
+            args.base_branch,
+            args.build,
+            args.items.join(", ")
+        ),
+        severity: Severity::Warning,
+        fields: [
+            ("repo_slug".to_string(), args.repo_slug.to_string()),
+            ("base_branch".into(), args.base_branch.to_string()),
+            ("base_version".into(), args.base_version.to_string()),
+            ("min_conductor".into(), args.min_conductor.to_string()),
+            ("build".into(), args.build.to_string()),
+            ("items".into(), args.items.join(",")),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
 /// What a `pool.*` or `run.*` event describes (#4020): where a run or a queue item stands with
 /// the places of the queue's pools. A value that doesn't apply is empty.
 #[derive(Debug, Clone, Copy)]
@@ -391,5 +513,72 @@ pub fn fire_queue_items_not_ready(
         dedup_key,
         &event,
         QUEUE_ITEMS_NOT_READY,
+    );
+}
+
+/// Fire `queue.release_ready` for `args`, deduped on `(dedup_key, "queue.release_ready")`: the key
+/// names the milestone's issues, so the release is announced again only when they changed. Does
+/// nothing when no notification sink is configured.
+pub fn fire_release_ready(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &ReleaseReadyArgs<'_>,
+) {
+    let event = release_ready_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_RELEASE_READY,
+    );
+}
+
+/// Fire `queue.release_started` for `args`, deduped on `(dedup_key, "queue.release_started")`.
+/// Does nothing when no notification sink is configured.
+pub fn fire_release_started(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &ReleaseStartedArgs<'_>,
+) {
+    let event = release_started_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_RELEASE_STARTED,
+    );
+}
+
+/// Fire `queue.needs_conductor` for `args`, deduped on `(dedup_key, "queue.needs_conductor")`.
+/// Does nothing when no notification sink is configured.
+pub fn fire_needs_conductor(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &NeedsConductorArgs<'_>,
+) {
+    let event = needs_conductor_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_NEEDS_CONDUCTOR,
     );
 }

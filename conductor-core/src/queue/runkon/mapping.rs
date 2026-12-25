@@ -171,6 +171,8 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             workflow: None,
             finished: true,
         }),
+        after_release: item.after_release.clone(),
+        milestone_mismatch: item.milestone_mismatch.clone(),
     };
     let mut mapped = RunkonItem {
         id,
@@ -877,6 +879,8 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             .as_ref()
             .filter(|h| state == QueueState::HandedOff && !h.reason.is_empty())
             .map(|h| h.reason.clone()),
+        after_release: payload.after_release.clone(),
+        milestone_mismatch: payload.milestone_mismatch.clone(),
     })
 }
 

@@ -60,13 +60,14 @@ use super::retry::{
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{
-    phases, plan, run_kind, ticket_blockers, unassigned_pool, CheckRecord, ConductorItem,
-    MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
+    phases, plan, run_kind, ticket_blockers, unassigned_pool, AfterRelease, CheckRecord,
+    ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
 };
 use super::runkon::mapping::{
     in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
 };
-use super::runner::{runner_status_with, RunnerStatus};
+use super::release_wait::{waiting_text, NeedsConductor};
+use super::runner::{read_notes, runner_status_with, RunnerNotes, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{
     after, cost, find_repo, get_item, merged_reason, milestone_base_on_origin, pause,
@@ -557,6 +558,9 @@ struct Shared {
     /// The merging items that wait for a person, and hold nothing meanwhile.
     at_gate: HashSet<String>,
     awake: Option<Duration>,
+    /// What the runner last noted: the releases it watches and the conductor that pipeline
+    /// bases need (#3819).
+    notes: RunnerNotes,
 }
 
 impl Shared {
@@ -605,7 +609,42 @@ impl Shared {
             external,
             at_gate,
             awake: crate::process_utils::awake_for(),
+            notes: read_notes(conn).unwrap_or_else(|e| {
+                tracing::warn!("reading the queue runner's notes: {e}");
+                RunnerNotes::default()
+            }),
         })
+    }
+
+    /// What `item` waits for, if it was added `--after-release` and that release hasn't shipped:
+    /// the release, with what the runner last found of it (#3819).
+    fn release_wait(&self, item: &QueueItem) -> Option<String> {
+        let wait = item.after_release.as_ref().filter(|w| !w.shipped)?;
+        if item.state.is_finished() {
+            return None;
+        }
+        let found = self
+            .notes
+            .releases
+            .iter()
+            .find(|r| r.repo == item.repo_slug && r.version == wait.version)
+            .map(|r| r.state.as_str());
+        Some(waiting_text(&wait.version, found))
+    }
+
+    /// What to install before `item` starts, when its base's pipeline needs a newer conductor
+    /// than the runner (#3819). Only for an item not started yet.
+    fn needs_conductor(&self, item: &QueueItem) -> Option<String> {
+        if !matches!(item.state, QueueState::Pending | QueueState::Ready)
+            || item.workflow_run_id.is_some()
+        {
+            return None;
+        }
+        self.notes
+            .needs_conductor
+            .iter()
+            .find(|n| n.repo_id == item.repo_id && n.base_branch == item.base_branch)
+            .map(NeedsConductor::text)
     }
 
     /// Put `row`, read on its own, in its item's place.
@@ -714,7 +753,12 @@ impl State<'_> {
             return Ok(None);
         };
         let now = self.now;
-        let item = shared.items[at].clone();
+        let mut item = shared.items[at].clone();
+        // An item that waits for a release to ship stays `pending`, whatever its blockers (#3819).
+        let waiting_for_release = shared.release_wait(&item);
+        if waiting_for_release.is_some() && item.state == QueueState::Ready {
+            item.state = QueueState::Pending;
+        }
         let ItemFacts {
             waiting_gate,
             waiting_for_slot,
@@ -753,6 +797,8 @@ impl State<'_> {
                 tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
                 None
             }),
+            waiting_for_release,
+            needs_conductor: shared.needs_conductor(&item),
             item,
         }))
     }
@@ -1290,6 +1336,9 @@ pub(super) struct ResolvedAdd {
     pub(super) base_branch: String,
     pub(super) workflow: String,
     pub(super) check: bool,
+    /// The release the item waits for (`--after-release`, #3819).
+    #[serde(default)]
+    pub(super) after_release: Option<String>,
 }
 
 /// The ticket that `request` names and what to run it with, by the rules of `queue add`: an umbrella
@@ -1342,6 +1391,7 @@ fn resolve_add(
         workflow: request
             .workflow
             .unwrap_or_else(|| DEFAULT_WORKFLOW.to_string()),
+        after_release: None,
     })
 }
 
@@ -1362,6 +1412,11 @@ fn queue_item(conn: &Connection, add: &ResolvedAdd) -> Result<NewItem<StoredPayl
         &add.base_branch,
         &add.workflow,
     );
+    payload.after_release = add.after_release.as_ref().map(|version| AfterRelease {
+        version: version.clone(),
+        shipped: false,
+        open_at_ship: Vec::new(),
+    });
     // `due` follows from the item's first phase.
     payload.check = check_state
         .filter(|state| *state != CheckState::Due)

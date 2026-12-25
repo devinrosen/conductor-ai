@@ -55,6 +55,7 @@ use crate::queue::priority::{
     MAX_RANK,
 };
 use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer};
+use crate::queue::release_wait::waiting_text;
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
     merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
@@ -312,6 +313,13 @@ pub(super) struct HostState {
     pr_runs: HashSet<String>,
     /// Each item's repo slug, which picks its `[repos.<slug>.queue.priority]`.
     repo_slugs: HashMap<ItemId, String>,
+    /// What the release watch last found of each release that items wait for (#3819), in words,
+    /// by repo id and version. The start check reads it; only the driver's throttled pass asks
+    /// `gh` and `git`.
+    pub(super) release_states: HashMap<(String, String), String>,
+    /// What to do before the items of each branch start, by repo id and base, when the branch's
+    /// pipeline base needs a newer conductor than the runner (#3819).
+    pub(super) needs_conductor: HashMap<(String, String), String>,
     /// The queue pause as this poll read it (#3911), read once in
     /// [`ConductorQueueHost::begin_poll`] so neither the start check nor the pool ranking reads
     /// it per item. `None` until a poll has read it. A failed read is kept as its message.
@@ -2109,6 +2117,34 @@ impl ConductorQueueHost {
 
     /// Why `item`, which waits to merge, doesn't yet: one stored before the `prepare` phase, in a
     /// repo that has `merge-prepared` now, is prepared first. The driver moves it after the poll.
+    /// Why `item` may not start `phase` yet for a release (#3819): the release it was added
+    /// `--after-release` hasn't shipped, or the pipeline base of its branch needs a newer
+    /// conductor than this runner. Only the phases that start an item are held: its check, and
+    /// its run unless one ran already. Read from what the driver's release watch found.
+    fn release_hold(&self, item: &RunkonItem, phase: &PhaseDef) -> Option<String> {
+        if !matches!(phase.name.as_str(), CHECK_PHASE | RUN_PHASE) {
+            return None;
+        }
+        let payload = &item.payload;
+        let state = self.state();
+        if let Some(wait) = payload.after_release.as_ref().filter(|w| !w.shipped) {
+            let found = state
+                .release_states
+                .get(&(payload.repo_id.clone(), wait.version.clone()));
+            return Some(format!(
+                "waits for {}",
+                waiting_text(&wait.version, found.map(String::as_str))
+            ));
+        }
+        if payload.runs.run.is_some() {
+            return None;
+        }
+        state
+            .needs_conductor
+            .get(&(payload.repo_id.clone(), payload.base_branch.clone()))
+            .cloned()
+    }
+
     fn merge_order(&self, conn: &Connection, item: &RunkonItem) -> HostResult<Option<String>> {
         if has_prepare(item) || !self.has_split(conn, item)? {
             return Ok(None);
@@ -2231,6 +2267,12 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             return Ok(StartGate::NotYet {
                 reason: handed_off_text(&handoff.reason),
             });
+        }
+        // An item added with `--after-release` waits for that release to ship, and one whose
+        // pipeline base needs a newer conductor waits for it to be installed (#3819), before
+        // either its check or its run starts it.
+        if let Some(reason) = self.release_hold(item, phase) {
+            return Ok(StartGate::NotYet { reason });
         }
         let conn = self.conn()?;
         let snapshot = self.snapshot(&conn)?;

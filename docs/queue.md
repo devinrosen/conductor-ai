@@ -181,7 +181,11 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   chosen before the milestone is listed, so a refusal writes nothing. Named tickets (no
   `--milestone`) still default to the repo's default branch, and `--force-base` does nothing
   for them. Every add report has `base_branch`, the base used; `base_note` is there only when
-  the add chose the base itself.
+  the add chose the base itself. A `--base` that origin doesn't have, other than the default
+  branch, is refused, adding nothing, unless `--after-release` is given (#3819).
+- **After a release** (#3819). `conductor queue add <repo> --milestone X.Y.Z --after-release
+  X.Y.W` (MCP `after_release`) queues the next release's tickets to wait until release X.Y.W
+  ships; see [Waiting for a release to ship](#waiting-for-a-release-to-ship).
 - **Order** (#4023, #4036). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
   `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
   order given (a milestone in issue order), directly before or after a queued ticket instead of at
@@ -274,6 +278,65 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   [What needs you](user-guides/getting-started-cli.md#what-needs-you)). A request that a gate asks
   has a `gate` object with the `run_id` and `step_id` to answer, `null` otherwise; it is the same
   object in an item's `person_request`.
+
+## Waiting for a release to ship
+
+While a release is finishing, the next milestone's tickets can be queued already (#3819):
+
+```bash
+conductor queue add conductor-ai --milestone 0.47.0 --after-release 0.46.0
+```
+
+MCP: `conductor_queue_add` with `milestone` and `after_release`. Named tickets take
+`--base release/<version>` instead of `--milestone`. The base is `release/<the milestone>` and
+needn't exist yet: the add prints `base: release/0.47.0 (the milestone's release branch, cut
+when release/0.46.0 ships)` and its report has `after_release`. Refused, adding nothing:
+
+- `--after-release` together with `--after <ticket>`: give one of them. `--after` places the
+  tickets after a queued one, as before.
+- `--after-release` with named tickets and no `--base`, or a `--base` that isn't
+  `release/<version>`, or the release the tickets go into.
+- A release origin doesn't know: neither its branch `release/<version>` nor its tag `v<version>`.
+- Without `--after-release`, a `--base` that origin doesn't have.
+
+**Waiting.** The items stay `pending` and start nothing: no ready check, no worktree, no run.
+`queue status` shows `waiting for release/0.46.0 to ship: <where it is>`, such as `release PR #12
+is open`, `release PR #12 merged, waiting for tag v0.46.0 on main` or `no release PR from
+release/0.46.0 into main yet`; the JSON has `waiting_for_release`. Its runner section has a
+`Release <repo> <version>` line for each release it watches, and the JSON `releases`, with
+`state`, `shipped`, `ready`, `open_issues`, `not_queued` and `waiting`. They hold nothing else:
+items of other repos and other bases start as before.
+
+**Shipped** means the release PR from `release/<version>` into the default branch merged and the
+tag `v<version>` is on the default branch: the tagged commit itself or an earlier one, so a tag on
+a later commit of the default branch counts. A release PR closed without merging keeps the items
+waiting. The runner checks at most once a minute. Once it shipped, it fetches the default branch
+and pushes it as the new branch, then starts the first waiting item from it. A branch that exists
+already is taken as it is when it contains the shipped release's tag. One that lacks it is never
+moved: its items park with the reason, `release/0.47.0 exists but lacks the shipped release
+v0.46.0 (its head is ...); merge origin/main into it, or delete it so the runner cuts it again,
+then \`conductor queue retry\``.
+
+Releases chain: `--after-release 0.47.0` for the 0.48.0 milestone waits while 0.47.0's own items
+wait for 0.46.0, so two releases can be queued behind a third.
+
+**Ready to ship.** For each release branch with queued items, the runner reads its milestone. When
+its last open issue closes, `queue.release_ready` fires once, even with other items waiting in the
+queue (`queue.empty` doesn't come while they wait). Without a milestone, the release is ready once
+all its items merged or were closed. An issue added to the milestone afterwards is listed as `open
+but not queued`, and its close announces the release again.
+
+**Shipping with open issues** is a person's decision, and doesn't hold the next release: its items
+start, and `queue.release_started` warns, naming the open issues.
+
+**A ticket moved to another milestone** while queued is flagged in `queue status` (`now in
+milestone <title>`; JSON `milestone_mismatch`), not moved: remove it and add it again to move it.
+
+**A pipeline base that needs a newer conductor.** Before an item starts, the runner reads the
+`min_conductor` of the pipeline base its branch pins. When it is newer than the runner, the item
+waits, `queue status` says `install conductor <version>, then \`conductor queue run\``, and
+`queue.needs_conductor` fires once. After installing it, `conductor queue run` on that version
+starts the items.
 
 ## Showing an item: stage and display
 
@@ -1068,6 +1131,10 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
 7. **Merged worktrees.** Starts the cleanup of a merged item's worktree and takes the result of the
    last one, without waiting for either
    ([Cleaning up after a merge](#cleaning-up-after-a-merge)).
+8. **Releases.** At most once a minute, before runkon's poll, checks each release that items wait
+   for or go into: creates the next branch of one that shipped, announces one ready to ship, flags
+   tickets that left their milestone, and holds the items whose pipeline base needs a newer
+   conductor ([Waiting for a release to ship](#waiting-for-a-release-to-ship)).
 
 **Starting a `ready` item** takes the usage admission check (#3491), a place in the `agent` pool (or the
 assigned one), and a worktree cut from the freshly fetched `origin/<base>`. An item is skipped while another one with the

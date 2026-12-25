@@ -51,7 +51,7 @@ Options:
           Queue this GitHub milestone's open issues, in issue order
 
       --base <BASE>
-          Branch the PRs target [default: with --milestone, the milestone's release branch (release/<milestone>), refused when it doesn't exist; otherwise the repo's default branch]
+          Branch the PRs target [default: with --milestone, the milestone's release branch (release/<milestone>), refused when it doesn't exist unless --after-release is given; otherwise the repo's default branch]. A branch other than the default one that origin doesn't have is refused, adding nothing, unless --after-release is given
 
       --workflow <WORKFLOW>
           Workflow to run for each item [default: ticket-to-pr]
@@ -76,6 +76,9 @@ Options:
 
       --last
           Put the new tickets behind every item (the default; makes it explicit)
+
+      --after-release <VERSION>
+          Wait for release VERSION to ship before the tickets start: its PR into the default branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone> with --milestone, or --base release/<version>) may not exist yet: the runner creates it from the default branch once the release ships, and the tickets start from it. Until then they are pending, and `queue status` names the release
 
   -h, --help
           Print help

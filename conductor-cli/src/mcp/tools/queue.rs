@@ -4,8 +4,6 @@ use conductor_core::queue::runner;
 use conductor_core::queue::{
     self, AddIo, AddRequest, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
 };
-use conductor_core::repo::Repo;
-use conductor_core::tickets::{LiveFetch, TicketFetch, TicketInput};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -319,23 +317,17 @@ pub(super) fn tool_queue_add(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    queue_add_listing(
-        conductor,
-        args,
-        &GhMergeLookup::new(),
-        &queue::list_milestone_tickets,
-        &LiveFetch,
-    )
+    let lookup = GhMergeLookup::new();
+    queue_add_listing(conductor, args, &AddIo::live(&lookup))
 }
 
-/// [`tool_queue_add`], with the merge lookup, the milestone listing and the ticket fetch given by
-/// the caller. A ticket the database doesn't know syncs the repo's tickets once with `fetch`.
+/// [`tool_queue_add`], with what the add asks of the outside given by the caller: the merge
+/// lookup, the milestone listing, the ticket fetch (a ticket the database doesn't know syncs the
+/// repo's tickets once with it) and origin's branches and releases.
 fn queue_add_listing(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
-    lookup: &dyn MergeLookup,
-    list_milestone: &dyn Fn(&Repo, &str) -> conductor_core::error::Result<Vec<TicketInput>>,
-    fetch: &dyn TicketFetch,
+    io: &AddIo<'_>,
 ) -> CallToolResult {
     let repo_slug = require_arg!(args, "repo");
     let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
@@ -359,13 +351,9 @@ fn queue_add_listing(
         after: get_arg(args, "after"),
         first: get_bool_arg(args, "first"),
         last: get_bool_arg(args, "last"),
+        after_release: get_arg(args, "after_release").filter(|v| !v.trim().is_empty()),
     };
-    let io = AddIo {
-        list_milestone,
-        fetch,
-        ..AddIo::live(lookup)
-    };
-    match queue::add_to_queue(&conductor.conn, &conductor.config, &request, &io) {
+    match queue::add_to_queue(&conductor.conn, &conductor.config, &request, io) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => tool_ok(json),
             Err(e) => tool_err(e),
@@ -557,7 +545,7 @@ mod tests {
     use conductor_core::error::Result;
     use conductor_core::repo::Repo;
     use conductor_core::test_helpers::{insert_test_repo, make_ticket, StubTicketFetch, TestDb};
-    use conductor_core::tickets::TicketSyncer;
+    use conductor_core::tickets::{TicketInput, TicketSyncer};
     use serde_json::json;
 
     /// A fetch that knows no tickets and never runs `gh`.
@@ -581,13 +569,15 @@ mod tests {
         lookup: &dyn MergeLookup,
         fetch: &StubTicketFetch,
     ) -> CallToolResult {
-        queue_add_listing(
-            conductor,
-            args,
+        let io = AddIo {
             lookup,
-            &queue::list_milestone_tickets,
+            list_milestone: &queue::list_milestone_tickets,
             fetch,
-        )
+            // Origin has every branch and release asked about.
+            branch_exists: &|_, _| Ok(true),
+            release_known: &|_, _| Ok(true),
+        };
+        queue_add_listing(conductor, args, &io)
     }
 
     fn args(v: Value) -> serde_json::Map<String, Value> {
@@ -803,7 +793,15 @@ mod tests {
             assert_eq!(title, "9.9.9");
             Ok(vec![make_ticket("1", "one")])
         };
-        let added = queue_add_listing(c, &args(v), &NothingMerged, &list, &no_fetch());
+        let fetch = no_fetch();
+        let io = AddIo {
+            lookup: &NothingMerged,
+            list_milestone: &list,
+            fetch: &fetch,
+            branch_exists: &|_, _| Ok(true),
+            release_known: &|_, _| Ok(true),
+        };
+        let added = queue_add_listing(c, &args(v), &io);
         serde_json::from_str(&text(&added)).unwrap()
     }
 
@@ -836,6 +834,36 @@ mod tests {
         );
         assert_eq!(report["added"][0]["base_branch"], base.as_str());
         assert_eq!(queue::list_items(&c.conn).unwrap()[0].base_branch, base);
+    }
+
+    #[test]
+    fn a_milestone_added_after_a_release_waits_for_it() {
+        let (_f, c, _dir) = seeded_with_origin(&[]);
+        let report = add_milestone(
+            &c,
+            json!({"repo": "alpha", "milestone": "9.9.9", "after_release": "9.9.8",
+                   "check": false}),
+        );
+        assert_eq!(report["base_branch"], "release/9.9.9");
+        assert_eq!(report["after_release"], "9.9.8");
+        let items = queue::list_items(&c.conn).unwrap();
+        assert_eq!(items[0].base_branch, "release/9.9.9");
+        assert_eq!(items[0].after_release.as_ref().unwrap().version, "9.9.8");
+    }
+
+    #[test]
+    fn after_release_together_with_after_is_refused() {
+        let (_f, c) = seeded();
+        let both = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.9",
+                         "after_release": "9.9.8", "after": "alpha#2", "check": false})),
+            &NothingMerged,
+            &no_fetch(),
+        );
+        assert_eq!(both.is_error, Some(true));
+        assert!(err_text(&both).contains("--after-release"), "{}", err_text(&both));
+        assert!(queue::list_items(&c.conn).unwrap().is_empty());
     }
 
     #[test]

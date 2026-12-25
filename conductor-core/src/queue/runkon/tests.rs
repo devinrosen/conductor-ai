@@ -189,6 +189,8 @@ impl Db {
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
             handed_off: None,
+            after_release: None,
+            milestone_mismatch: None,
         };
         change(&mut row);
         row

@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::queue::base_check::{self, ThreadCheck};
 use crate::queue::follow_up::PendingCheck;
+use crate::queue::release_wait::{BaseNeeds, BranchOutcome, MilestoneIssue, ReleasePr};
 use crate::queue::{after, runner, QueueItem};
 use crate::repo::Repo;
 use crate::usage::admission::AdmissionDecision;
@@ -131,5 +132,39 @@ pub trait QueueLauncher: Send + Sync {
         worktree_id: &str,
     ) -> Result<MergedWorktreeCleanup> {
         WorktreeManager::new(conn, config).cleanup_merged_worktree(worktree_id)
+    }
+
+    // The release watch (#3819). A launcher that doesn't override these knows no GitHub and no
+    // pipeline base: nothing it is asked about has shipped, has a milestone or needs a newer
+    // conductor. `conductor-cli`'s launcher asks `gh` and `git` ([`release_wait`]'s live calls).
+
+    /// The PR from `release/<version>` into `repo`'s default branch.
+    fn release_pr(&self, _repo: &Repo, _version: &str) -> Result<ReleasePr> {
+        Ok(ReleasePr::None)
+    }
+
+    /// The commit of tag `tag` when it is on a commit of `repo`'s default branch on origin.
+    fn tag_on_default(&self, _repo: &Repo, _tag: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Make sure origin has `branch`, containing commit `tag_sha`: take an existing one that does,
+    /// report one that doesn't, or push it from the default branch. Never a force-push.
+    fn ensure_branch(&self, _repo: &Repo, branch: &str, _tag_sha: &str) -> Result<BranchOutcome> {
+        Err(crate::error::ConductorError::InvalidInput(format!(
+            "this runner can't create {branch}"
+        )))
+    }
+
+    /// The issues, open or closed, of `repo`'s GitHub milestone titled `title`; `None` when the
+    /// repo has no GitHub remote or no such milestone.
+    fn milestone_issues(&self, _repo: &Repo, _title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
+        Ok(None)
+    }
+
+    /// The pipeline base that `base` of `repo` pins and the conductor it needs; `None` when it pins
+    /// none or names no `min_conductor`. May download the base.
+    fn pipeline_min_conductor(&self, _repo: &Repo, _base: &str) -> Result<Option<BaseNeeds>> {
+        Ok(None)
     }
 }

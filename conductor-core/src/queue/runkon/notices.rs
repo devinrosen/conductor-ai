@@ -20,9 +20,10 @@ use rusqlite::Connection;
 use super::host::{host_error, ConductorQueueHost};
 use super::mapping::{park_text, AfterLabel, KIND_NOT_READY};
 use crate::notify::{
-    fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready,
+    fire_needs_conductor, fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked,
+    fire_queue_items_not_ready, fire_release_ready, fire_release_started, NeedsConductorArgs,
     NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs,
-    SqliteDedupStore,
+    ReleaseReadyArgs, ReleaseStartedArgs, SqliteDedupStore,
 };
 use crate::queue::check::held_questions;
 use crate::queue::person::park_notice_kind;
@@ -171,6 +172,57 @@ impl ConductorQueueHost {
                 waiting: &summary.buckets.waiting,
                 already_fixed: &summary.buckets.already_fixed,
             },
+        );
+    }
+
+    /// Fire `queue.release_ready` (#3819), deduped on `key`.
+    pub(super) fn announce_release_ready(
+        &self,
+        conn: &Connection,
+        key: &str,
+        args: &ReleaseReadyArgs<'_>,
+    ) {
+        fire_release_ready(
+            conn,
+            &self.config.notifications,
+            self.config.notify_hooks(),
+            self.dedup_store(),
+            key,
+            args,
+        );
+    }
+
+    /// Fire `queue.release_started` (#3819), deduped on `key`.
+    pub(super) fn announce_release_started(
+        &self,
+        conn: &Connection,
+        key: &str,
+        args: &ReleaseStartedArgs<'_>,
+    ) {
+        fire_release_started(
+            conn,
+            &self.config.notifications,
+            self.config.notify_hooks(),
+            self.dedup_store(),
+            key,
+            args,
+        );
+    }
+
+    /// Fire `queue.needs_conductor` (#3819), deduped on `key`.
+    pub(super) fn announce_needs_conductor(
+        &self,
+        conn: &Connection,
+        key: &str,
+        args: &NeedsConductorArgs<'_>,
+    ) {
+        fire_needs_conductor(
+            conn,
+            &self.config.notifications,
+            self.config.notify_hooks(),
+            self.dedup_store(),
+            key,
+            args,
         );
     }
 

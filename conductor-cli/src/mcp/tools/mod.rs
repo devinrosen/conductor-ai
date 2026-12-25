@@ -1008,7 +1008,14 @@ fn all_tools() -> Vec<Tool> {
              skipped with reasons, `base_branch` and, when the add chose the base itself, \
              `base_note`. `held_by` lists the blockers of added tickets that aren't synced \
              tickets, with why each holds its ticket, and `blocker_warnings` the references that \
-             are probably a typo and hold nothing.",
+             are probably a typo and hold nothing. A `base` other than the default branch that \
+             isn't on origin is refused, adding nothing, unless `after_release` is given. With \
+             `after_release` (a release version, such as 0.30.0) the tickets wait for that \
+             release to ship, on the base release/<milestone> (or `base`, which must be \
+             release/<version>) even before it exists: they stay pending until the release's PR \
+             into the default branch has merged and tag v<version> is on that branch, then the \
+             runner creates and pushes the base from the default branch and they start. \
+             `after_release` with `after` is refused.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -1027,8 +1034,9 @@ fn all_tools() -> Vec<Tool> {
                     "base",
                     "string",
                     "Branch the PRs target (default: with milestone, the milestone's release \
-                     branch release/<milestone>, refused when it doesn't exist; otherwise the \
-                     repo's default branch)",
+                     branch release/<milestone>, refused when it doesn't exist unless \
+                     after_release is given; otherwise the repo's default branch). Refused when \
+                     origin doesn't have it, unless after_release is given",
                     false,
                 ),
                 (
@@ -1083,6 +1091,15 @@ fn all_tools() -> Vec<Tool> {
                     "last",
                     "boolean",
                     "Put the new tickets behind every item (the default; makes it explicit)",
+                    false,
+                ),
+                (
+                    "after_release",
+                    "string",
+                    "Wait for this release (X.Y.Z) to ship before the tickets start: its PR into \
+                     the default branch merged and tag vX.Y.Z on that branch. The base \
+                     (release/<milestone>, or base release/<version>) may not exist yet; the \
+                     runner creates it then. Not with after",
                     false,
                 ),
             ]),

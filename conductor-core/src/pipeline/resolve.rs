@@ -773,6 +773,21 @@ fn cached_fallback_roots_with(
     }
 }
 
+/// The `min_conductor` of pipeline base `version` (#3819): the oldest conductor that runs it, or
+/// `None` when its manifest names none. The base is found as a run start finds it ([`locate`]), so
+/// a release missing from the cache is downloaded first. The queue runner asks this before it
+/// starts an item, off the start path.
+pub fn base_min_conductor(version: &str) -> Result<Option<String>> {
+    let base = locate(
+        version,
+        FetchPolicy::FetchIfMissing,
+        &base_cache_root(),
+        &default_release_url(),
+        &http_download,
+    )?;
+    Ok(base.min_conductor)
+}
+
 fn locate(
     version: &str,
     policy: FetchPolicy,
