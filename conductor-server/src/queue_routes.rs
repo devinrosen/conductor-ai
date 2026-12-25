@@ -81,6 +81,12 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Ok(request) => request,
         Err(response) => return *response,
     };
+    // A retry without an option of a run that can't be resumed is refused, as the CLI refuses
+    // it (#4450).
+    let request = match refuse_unresumable_default_retry(&parts, &state, request).await {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     // The pause's two options of conductor's (#3911) aren't in runkon's body, which refuses
     // unknown fields: they are taken out here, runkon answers the pause (and checks who may make
     // it), and the options are applied after.
@@ -350,6 +356,90 @@ async fn sync_unknown_before_add(
     match still_unknown {
         Some(message) => Err(Box::new(add_refusal(&message))),
         None => Ok(rebuilt()),
+    }
+}
+
+/// The item of a `POST /api/queue/{item_id}/retry`, `None` for any other request.
+fn retried_item(request: &Request) -> Option<String> {
+    if request.method() != Method::POST {
+        return None;
+    }
+    let item = request
+        .uri()
+        .path()
+        .strip_prefix("/api/queue/")?
+        .strip_suffix("/retry")?;
+    (!item.is_empty() && !item.contains('/')).then(|| item.to_string())
+}
+
+/// Whether the body of a retry asks for no option: `{}` or `{"option":null}`. A body that can't
+/// be read, an empty one too, or one with another field isn't one, for runkon to refuse.
+fn asks_for_no_option(body: &[u8]) -> bool {
+    match serde_json::from_slice(body) {
+        // A field runkon doesn't know is runkon's to refuse.
+        Ok(serde_json::Value::Object(fields)) => fields
+            .iter()
+            .all(|(name, value)| name == "option" && value.is_null()),
+        _ => false,
+    }
+}
+
+/// Before runkon retries an item (`POST /api/queue/{item_id}/retry`) without an option: a failed
+/// ticket run that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason,
+/// as `conductor queue retry` refuses it ([`conductor_core::queue::default_retry_refusal`],
+/// #4450), and nothing changes. runkon takes the recommended option otherwise, which is the
+/// resume whenever there is one, so the default is the CLI's. Every other request goes on with
+/// its body as it was, and so does this one when the check can't be made: runkon's own checks
+/// answer it then.
+///
+/// A caller that may not change the queue isn't checked: its request goes on for runkon to
+/// refuse.
+async fn refuse_unresumable_default_retry(
+    parts: &Parts,
+    state: &AppState,
+    request: Request,
+) -> Result<Request, Box<Response>> {
+    let Some(item_id) = retried_item(&request) else {
+        return Ok(request);
+    };
+    if parts
+        .access
+        .check(request.headers(), request.extensions(), false)
+        .is_err()
+    {
+        return Ok(request);
+    }
+    let (head, body) = request.into_parts();
+    let bytes = to_bytes(body, LIST_LIMIT)
+        .await
+        .map_err(|e| Box::new(failed("reading the retry", e)))?;
+    let no_option = asks_for_no_option(&bytes);
+    let rebuilt = move || {
+        let mut head = head;
+        head.headers.remove(header::CONTENT_LENGTH);
+        Request::from_parts(head, Body::from(bytes))
+    };
+    if !no_option {
+        return Ok(rebuilt());
+    }
+    let refused = crate::state::on_database(state.db_path.clone(), move |conn| {
+        conductor_core::queue::default_retry_refusal(conn, &item_id)
+    })
+    .await;
+    match refused {
+        Ok(Some(refusal)) => {
+            let body = serde_json::json!({
+                "code": refusal.reason.code(),
+                "message": refusal.message,
+                "ids": [],
+            });
+            Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+        }
+        Ok(None) => Ok(rebuilt()),
+        Err(e) => {
+            tracing::warn!("queue: checking a retry without an option: {e}");
+            Ok(rebuilt())
+        }
     }
 }
 
@@ -749,5 +839,23 @@ mod tests {
         let alpha = ("alpha".to_string(), vec!["1".to_string(), "3".to_string()]);
         assert_eq!(by_repo, [alpha, ("beta".into(), vec!["2".into()])]);
         assert!(tickets_to_add(b"{").is_empty());
+    }
+
+    /// Only a retry that asks for no option gets conductor's check (#4450); runkon reads the rest.
+    #[test]
+    fn a_retry_asks_for_no_option_only_with_an_empty_object_or_a_null_option() {
+        for body in ["{}", r#"{"option":null}"#, " { } "] {
+            assert!(asks_for_no_option(body.as_bytes()), "{body}");
+        }
+        for body in [
+            "",
+            "{",
+            "null",
+            r#"{"option":{"option":"run_phase_again"}}"#,
+            r#"{"fromstep":"verify"}"#,
+            r#"{"option":null,"action":"start_over"}"#,
+        ] {
+            assert!(!asks_for_no_option(body.as_bytes()), "{body}");
+        }
     }
 }

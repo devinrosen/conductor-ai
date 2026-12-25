@@ -88,7 +88,9 @@ pub fn person_request(
                     action: ActionKind::Retry {
                         options: vec![super::RetryAction::StartOver.as_str().to_string()],
                     },
-                    does: format!("Starts the ticket over: `conductor queue retry {label}`."),
+                    does: format!(
+                        "Starts the ticket over: `conductor queue retry {label} --start-over`."
+                    ),
                 },
             ],
             None,

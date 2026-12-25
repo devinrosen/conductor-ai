@@ -527,8 +527,10 @@ pub enum QueueCommands {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
     },
-    /// Retry a failed item: a failed ticket run starts over with a new run, or with --from-step
-    /// resumes from that step; an item that failed in its merge (prepare-merge, merge-prepared or
+    /// Retry a failed item: a failed ticket run resumes from the step `queue status` recommends,
+    /// keeping its finished steps, or from --from-step; --start-over starts it over with a new
+    /// run instead. A run that can't be resumed is refused with the reason, and nothing changes:
+    /// start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or
     /// verify-and-merge) prepares and merges again. An item
     /// whose run found it already fixed is closed with --close-as-fixed, or started over. The
     /// items waiting behind it return to pending and become ready once it merges (at once when
@@ -542,8 +544,8 @@ pub enum QueueCommands {
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
-        /// Resume the failed run from this step instead of starting a new run (not for an
-        /// item that failed in its merge)
+        /// Resume the failed run from this step instead of the recommended one (not for an item
+        /// that failed in its merge)
         #[arg(
             long,
             value_name = "STEP",
@@ -554,8 +556,8 @@ pub enum QueueCommands {
         /// with a link to the evidence, and finish the item
         #[arg(long, conflicts_with = "start_over")]
         close_as_fixed: bool,
-        /// Start the ticket over with a new run (what a retry without options does for an item
-        /// its run parked)
+        /// Start the ticket over with a new run, instead of resuming its run (a retry without
+        /// options starts over only an item whose run found it already fixed)
         #[arg(long)]
         start_over: bool,
         /// For an item whose merge stopped at the human_review gate a person rejected with a

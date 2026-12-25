@@ -663,7 +663,8 @@ async fn retry_queue_item() {
         (fx::MERGE_FAILED, None, "merge_again", merges),
         (fx::ALREADY_FIXED, Some(1), "start_over", fixed_starts_over),
         (fx::NOT_READY, None, "check_again", checks),
-        (fx::BEING_FIXED, None, "start_over", fixing_starts_over),
+        // Its run can't be resumed, so a retry without an option is refused (#4450).
+        (fx::BEING_FIXED, Some(0), "start_over", fixing_starts_over),
     ] {
         let server = Server::new();
         let parked = server.item(label).await;

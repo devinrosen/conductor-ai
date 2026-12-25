@@ -1919,7 +1919,7 @@
             },
             {
               "action": "retry",
-              "does": "Starts the ticket over: `conductor queue retry alpha#18`.",
+              "does": "Starts the ticket over: `conductor queue retry alpha#18 --start-over`.",
               "options": [
                 "start_over"
               ]
@@ -1982,7 +1982,7 @@
               },
               {
                 "action": "retry",
-                "does": "Starts the ticket over: `conductor queue retry alpha#18`.",
+                "does": "Starts the ticket over: `conductor queue retry alpha#18 --start-over`.",
                 "options": [
                   "start_over"
                 ]
@@ -2686,7 +2686,7 @@
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
-          "detail": "failed at plan: boom; retry: conductor queue retry beta#1",
+          "detail": "failed at plan: boom; retry: conductor queue retry beta#1 --start-over",
           "icon": "cross",
           "label": "Failed",
           "tone": "danger"

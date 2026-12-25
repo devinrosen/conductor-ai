@@ -34,9 +34,14 @@ fn retry_spec(f: &Fixture, spec: &str, from_step: Option<&str>) -> Result<RetryO
     retry_item(&f.conn, spec, &request, &NoClose)
 }
 
-/// `conductor queue retry <spec> --after <after>`.
+/// `conductor queue retry <spec> --start-over`.
+fn start_over(f: &Fixture, spec: &str) -> Result<RetryOutcome> {
+    retry_item(&f.conn, spec, &RetryRequest::StartOver, &NoClose)
+}
+
+/// `conductor queue retry <spec> --start-over --after <after>`.
 fn retry_spec_after(f: &Fixture, spec: &str, after: &str) -> Result<RetryOutcome> {
-    let request = RetryRequest::Default;
+    let request = RetryRequest::StartOver;
     retry_item_after_at(&f.conn, spec, &request, &NoClose, Some(after), f.now.get())
 }
 
@@ -254,7 +259,7 @@ fn retry_refuses_what_it_cannot_retry() {
     assert!(msg("alpha#1", Some("nope")).contains("step 'nope' not found"));
     edit_item(&f.conn, &f.item(1).id, |item| item.workflow_run_id = None).unwrap();
     assert!(msg("alpha#1", Some("verify")).contains("has no run to resume"));
-    retry_spec(&f, "alpha#1", None).unwrap();
+    start_over(&f, "alpha#1").unwrap();
     assert!(msg("alpha#1", None).contains("is pending, not failed"));
 
     let f = Fixture::new(1);
@@ -472,11 +477,128 @@ fn a_run_that_cannot_be_resumed_only_starts_over() {
             "{case}"
         );
         let id = f.item(1).id;
-        for step in [None, Some("verify".to_string())] {
-            let resume = RetryRequest::Resume(step);
-            assert_refused(&f, &id, &resume, "queue_retry_unavailable");
+        // A retry without options resumes, so it is refused too (#4450), with the reason and
+        // the command that starts the ticket over.
+        let requests = [
+            RetryRequest::Default,
+            RetryRequest::Resume(None),
+            RetryRequest::Resume(Some("verify".to_string())),
+        ];
+        for request in requests {
+            assert_refused(&f, &id, &request, "queue_retry_unavailable");
+            let message = retry_item_by_id(&f.conn, &id, &request, &NoClose)
+                .unwrap_err()
+                .to_string();
+            let start_over = "`conductor queue retry alpha#1 --start-over`";
+            assert!(message.contains(start_over), "{case}: {message}");
         }
+        // The web route refuses the same retry without an option.
+        let refusal = crate::queue::default_retry_refusal(&f.conn, &id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{case}: not refused"));
+        assert_eq!(refusal.reason.code(), "queue_retry_unavailable", "{case}");
+        assert!(refusal.message.contains("--start-over"), "{case}");
     }
+}
+
+/// `conductor queue retry` without options resumes a failed run from the recommended step
+/// (#4450): the run and its finished steps are kept, and the message names the step.
+#[test]
+fn a_plain_retry_resumes_a_failed_run_from_the_recommended_step() {
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    f.ended_step(&run, "plan", "completed", "planned");
+    f.fail_step(&run, "verify", "boom", 0);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    let plan = retry_plan(&f.conn, &shown(&f, 1)).unwrap().unwrap();
+    let recommended = plan.recommended().unwrap();
+    assert_eq!(recommended.action, RetryAction::Resume);
+    assert_eq!(recommended.from_step.as_deref(), Some("verify"));
+    assert_eq!(
+        crate::queue::default_retry_refusal(&f.conn, &f.item(1).id).unwrap(),
+        None
+    );
+
+    let outcome = retry_spec(&f, "alpha#1", None).unwrap();
+    assert_eq!(outcome.action, RetryAction::Resume);
+    assert_eq!(outcome.resume_from_step.as_deref(), Some("verify"));
+    let message = outcome.message(true);
+    assert!(
+        message.starts_with("Retrying alpha#1: its run resumes from step verify."),
+        "{message}"
+    );
+    let item = shown(&f, 1);
+    assert_eq!(item.state, QueueState::Ready);
+    assert_eq!(item.resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(item.workflow_run_id.as_deref(), Some(run.as_str()));
+
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.clone(), Some("verify".into()))]);
+    assert_eq!(f.run_of(1), run);
+    assert_eq!(f.runs(), 1, "no new run");
+    let steps = crate::workflow::get_workflow_steps(&f.conn, &run).unwrap();
+    let planned = steps.iter().find(|s| s.step_name == "plan").unwrap();
+    assert_eq!(planned.status, WorkflowStepStatus::Completed);
+}
+
+/// `--start-over` starts a new run of a failed run that could be resumed, as a plain retry did
+/// before #4450.
+#[test]
+fn start_over_starts_a_new_run_of_a_run_that_could_be_resumed() {
+    let f = parked_chain();
+    assert_eq!(retry_options(&f)[0].0, RetryAction::Resume);
+    let runs = f.runs();
+    let outcome = start_over(&f, "alpha#1").unwrap();
+    assert_eq!(outcome.action, RetryAction::StartOver);
+    assert_eq!(outcome.resume_from_step, None);
+    let message = outcome.message(true);
+    assert!(message.contains("it starts a new run"), "{message}");
+    let item = shown(&f, 1);
+    assert_eq!(item.state, QueueState::Pending);
+    assert_eq!(item.workflow_run_id, None);
+    assert_eq!(item.resume_from_step, None);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.runs(), runs + 1);
+    assert!(f.fake().resumes.is_empty());
+}
+
+/// A plain retry of an item marked as being fixed resumes its run too, and ends the mark.
+#[test]
+fn a_plain_retry_of_an_item_being_fixed_resumes_its_run() {
+    let f = parked_chain();
+    mark_fixing(&f.conn, "alpha#1", "fixing CI", None, f.now.get()).unwrap();
+    assert_eq!(
+        park_kind_at(&shown(&f, 1), f.now.get()),
+        Some(ParkKind::BeingFixed)
+    );
+    let outcome = retry_spec(&f, "alpha#1", None).unwrap();
+    assert_eq!(outcome.action, RetryAction::Resume);
+    assert_eq!(outcome.resume_from_step.as_deref(), Some("verify"));
+    let item = shown(&f, 1);
+    assert_eq!(item.state, QueueState::Ready);
+    assert_eq!(item.being_fixed, None);
+}
+
+/// The command `queue status` recommends does what the recommended option says: `--from-step`
+/// for a resume, `--start-over` for a start over, which a plain retry no longer does (#4450).
+#[test]
+fn the_recommended_command_names_its_option() {
+    let f = parked_chain();
+    let plan = retry_plan(&f.conn, &shown(&f, 1)).unwrap().unwrap();
+    assert_eq!(
+        plan.command("alpha#1"),
+        "conductor queue retry alpha#1 --from-step verify"
+    );
+    edit_item(&f.conn, &f.item(1).id, |item| item.workflow_run_id = None).unwrap();
+    let plan = retry_plan(&f.conn, &shown(&f, 1)).unwrap().unwrap();
+    assert_eq!(plan.recommended().unwrap().action, RetryAction::StartOver);
+    assert_eq!(
+        plan.command("alpha#1"),
+        "conductor queue retry alpha#1 --start-over"
+    );
 }
 
 #[test]
@@ -569,10 +691,10 @@ fn a_retry_request_refuses_a_step_that_does_not_fit_the_action() {
 fn a_retry_of_an_item_that_failed_again_since_is_refused() {
     let f = parked_chain();
     let seen = shown(&f, 1);
-    retry_spec(&f, "alpha#1", None).unwrap();
+    start_over(&f, "alpha#1").unwrap();
     fail(&f, 1);
     let before = shown(&f, 1);
-    let err = retry_loaded(&f.conn, &seen, &RetryRequest::Default, &NoClose, None).unwrap_err();
+    let err = retry_loaded(&f.conn, &seen, &RetryRequest::StartOver, &NoClose, None).unwrap_err();
     assert_eq!(refusal_code(err), "queue_item_changed");
     assert_eq!(shown(&f, 1), before);
 }
@@ -590,7 +712,7 @@ fn two_retries_at_once_start_one_run() {
                 s.spawn(|| {
                     let conn = crate::db::open_database(&db).unwrap();
                     start.wait();
-                    retry_item_by_id(&conn, &id, &RetryRequest::Default, &NoClose)
+                    retry_item_by_id(&conn, &id, &RetryRequest::StartOver, &NoClose)
                 })
             })
             .collect();

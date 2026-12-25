@@ -11702,7 +11702,7 @@
     },
     "/api/queue/{item_id}/retry": {
       "post": {
-        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or `fix-from-note`. The queue runner picks the retry up; `runner_live` says whether one is there. `message` says for a person what the retry does and when the ticket starts, as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Unlike this route, `conductor queue retry` without an option starts a ticket over that could be resumed.",
+        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or `fix-from-note`. The queue runner picks the retry up; `runner_live` says whether one is there. `message` says for a person what the retry does and when the ticket starts, as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Without an option, a failed ticket run resumes from the recommended step, as `conductor queue retry` does; one that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason, and nothing changes: send the `start_over` entry's option to start it over.",
         "operationId": "queue.retry",
         "parameters": [
           {
