@@ -1376,7 +1376,11 @@ mod isolate_home_tests {
         assert_eq!(
             test_process_name(
                 exe,
-                &args(&["--exact", "workflow_run_background_accepts_a_worktree_path", "--nocapture"])
+                &args(&[
+                    "--exact",
+                    "workflow_run_background_accepts_a_worktree_path",
+                    "--nocapture"
+                ])
             ),
             "cli_tests workflow_run_background_accepts_a_worktree_path"
         );
