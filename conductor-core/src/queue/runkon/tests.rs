@@ -257,6 +257,8 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         send_backs,
         done_blockers,
         handed_off,
+        after_release,
+        milestone_mismatch,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -289,6 +291,8 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("send_backs", format!("{send_backs:?}")),
         ("done_blockers", format!("{done_blockers:?}")),
         ("handed_off", format!("{handed_off:?}")),
+        ("after_release", format!("{after_release:?}")),
+        ("milestone_mismatch", format!("{milestone_mismatch:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(
