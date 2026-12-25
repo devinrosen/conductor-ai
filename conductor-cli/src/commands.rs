@@ -420,12 +420,13 @@ pub enum QueueCommands {
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
     },
-    /// Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes
-    /// longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the
+    /// Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs
+    /// more than --cost-cap, a step takes longer than usual (slow) or stopped making progress
+    /// (stalled), the runner holds new starts for the usage limit, nothing is left to run, the
     /// runner is gone, or the wait times out. Reads the database, and writes only which slow and
-    /// stalled steps it has reported
+    /// stalled steps and which usage hold it has reported
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n  8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap\n  9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -435,11 +436,16 @@ pub enum QueueCommands {
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
         /// End the wait only on these events, comma-separated: gate, parked, stalled, slow,
-        /// done, runner-gone [default: all of them]. A timeout always ends the wait. Leaving out
-        /// slow or stalled doesn't use up that step's report; leaving out done with no
-        /// --timeout can wait forever once the queue is empty
+        /// done, runner-gone, over-cost, usage-hold [default: all of them]. A timeout always
+        /// ends the wait. Leaving out slow, stalled or usage-hold doesn't use up that report;
+        /// leaving out done with no --timeout can wait forever once the queue is empty
         #[arg(long, value_name = "EVENTS", value_delimiter = ',')]
         exit_on: Vec<conductor_core::queue::QueueWaitEvent>,
+        /// Return over_cost (8) when a running, gated, preparing or merging item's runs, with
+        /// their child runs, have recorded more than this many US dollars: the sum `workflow
+        /// run-stats` reports. It only reports [default: no cap]
+        #[arg(long, value_name = "USD", value_parser = conductor_core::queue::parse_cost_cap)]
+        cost_cap: Option<f64>,
         /// Don't end the wait for what this ticket needs a person for now: its open gate, its
         /// failure or sign-off, or its ready-check hold (repeat for more tickets). `<repo>#<n>`, a
         /// bare number, a ticket ULID or a queue item id. Anything else it needs a person for later
@@ -2770,12 +2776,14 @@ mod tests {
                 timeout,
                 exit_on,
                 ignore,
+                cost_cap,
                 json,
             } => {
                 assert_eq!(repo, ["a", "b"]);
                 assert_eq!(timeout, Some(5));
                 assert!(exit_on.is_empty());
                 assert!(ignore.is_empty());
+                assert_eq!(cost_cap, None);
                 assert!(!json);
             }
             _ => panic!("expected wait"),
@@ -2807,6 +2815,29 @@ mod tests {
             .expect("an unknown event is refused")
             .to_string();
         assert!(err.contains("unknown event `nope`"), "{err}");
+
+        match queue_command(&[
+            "wait",
+            "--cost-cap",
+            "20",
+            "--exit-on",
+            "over-cost,usage-hold",
+        ]) {
+            QueueCommands::Wait {
+                cost_cap, exit_on, ..
+            } => {
+                assert_eq!(cost_cap, Some(20.0));
+                assert_eq!(
+                    exit_on,
+                    [QueueWaitEvent::OverCost, QueueWaitEvent::UsageHold]
+                );
+            }
+            _ => panic!("expected wait"),
+        }
+        for bad in ["-1", "NaN", "inf", "lots"] {
+            let parsed = Cli::try_parse_from(["conductor", "queue", "wait", "--cost-cap", bad]);
+            assert!(parsed.is_err(), "--cost-cap {bad} was taken");
+        }
     }
 
     #[test]

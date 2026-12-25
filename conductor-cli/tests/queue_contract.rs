@@ -32,6 +32,12 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     "items[].being_fixed",
     // The seeded queue has no item settling (#4220); the host tests of `queue wait` cover it.
     "items[].check.settling_until",
+    // Set only with `--cost-cap` (#3998), which no golden passes; the core tests and
+    // `queue_wait_exit_codes_and_json` in cli_tests cover it.
+    "cost_cap",
+    "items[].cost_usd",
+    // Set only for `usage_hold`, which the first wait of each test returns, outside the goldens.
+    "usage_hold",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {
@@ -174,6 +180,10 @@ fn queue_wait_json() {
     let mut goldens = goldens();
     let home = Home::new();
     goldens.know(&home.fixture.names);
+    // The fixture's runner holds new starts for the usage limit (#3998): the first wait returns
+    // it, and no later wait, of any repo, returns it again.
+    let held = home.queue_json(&["wait", "--json", "--repo", "gamma", "--timeout", "0"], 9);
+    assert_usage_hold(&held);
     let [failed, running] = IGNORED;
     let args = [
         "wait",
@@ -215,6 +225,14 @@ fn queue_wait_json() {
     assert_every_field_seen("conductor queue wait --json", &seen, &unset_in_wait());
 }
 
+/// `json` is the `usage_hold` outcome of the fixture's usage hold.
+fn assert_usage_hold(json: &Value) {
+    assert_eq!(json["outcome"], "usage_hold", "{json}");
+    assert!(json["usage_hold"]["resets_at"].is_string(), "{json}");
+    assert_eq!(json["usage_hold"]["message"], "the 5-hour window is at 93%");
+    assert!(json["items"].as_array().unwrap().is_empty(), "{json}");
+}
+
 /// How a golden failure names `tool`'s reply of the golden or case `name`.
 fn surface(tool: &str, name: &str) -> String {
     format!("MCP {tool} ({name})")
@@ -234,6 +252,9 @@ fn mcp_queue_status_and_wait() {
     let all = mcp.call(STATUS, json!({"all": true}));
     goldens.check("mcp-status-all", &surface(STATUS, "all"), &all);
 
+    // As in `queue_wait_json`, the fixture's usage hold ends the first wait only.
+    let held = mcp.call(WAIT, json!({"repo": "gamma", "timeout_secs": 0}));
+    assert_usage_hold(&held["content"][0]);
     let args = json!({"repo": ["beta", "gamma"], "ignore": IGNORED, "timeout_secs": 0});
     let ignored = mcp.call(WAIT, args);
     goldens.check("mcp-wait-ignored", &surface(WAIT, "ignored"), &ignored);
