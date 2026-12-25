@@ -93,7 +93,7 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
             .await
             {
                 Ok(pause) => pause,
-                Err(response) => return response,
+                Err(response) => return *response,
             }
         }
         None => None,
@@ -236,12 +236,15 @@ async fn take_pause_extras(
 async fn read_answer(
     answered: Response,
     what: &str,
-) -> Result<(axum::http::response::Parts, axum::body::Bytes), Response> {
+) -> Result<(axum::http::response::Parts, axum::body::Bytes), Box<Response>> {
     let (parts, body) = answered.into_parts();
     // Without a limit: the body is in memory already.
     match to_bytes(body, usize::MAX).await {
         Ok(bytes) => Ok((parts, bytes)),
-        Err(e) => Err(failed(&format!("reading runkon's answer to {what}"), e)),
+        Err(e) => Err(Box::new(failed(
+            &format!("reading runkon's answer to {what}"),
+            e,
+        ))),
     }
 }
 
@@ -251,7 +254,7 @@ async fn on_database<T: Send + 'static>(
     db_path: std::path::PathBuf,
     what: &str,
     work: impl FnOnce(&rusqlite::Connection) -> conductor_core::error::Result<T> + Send + 'static,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     let done = tokio::task::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
         work(&conn)
@@ -259,9 +262,9 @@ async fn on_database<T: Send + 'static>(
     .await;
     match done {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(ConductorError::InvalidInput(message))) => Err(refusal(&message)),
-        Ok(Err(e)) => Err(failed(what, e)),
-        Err(e) => Err(failed(&format!("{what} didn't finish"), e)),
+        Ok(Err(ConductorError::InvalidInput(message))) => Err(Box::new(refusal(&message))),
+        Ok(Err(e)) => Err(Box::new(failed(what, e))),
+        Err(e) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
     }
 }
 
@@ -291,7 +294,7 @@ async fn with_pause_extras(
 ) -> Response {
     let (parts, bytes) = match read_answer(answered, "a pause").await {
         Ok(read) => read,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let paused = on_database(db_path, "pausing the runs", move |conn| {
         let now = chrono::Utc::now();
@@ -311,7 +314,7 @@ async fn with_pause_extras(
     .await;
     let paused = match paused {
         Ok(paused) => paused,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     with_answer_fields(parts, &bytes, |answer| {
         answer.insert(
@@ -338,7 +341,7 @@ async fn without_old_exceptions(answered: Response, db_path: std::path::PathBuf)
     .await
     {
         Ok(()) => answered,
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -350,7 +353,7 @@ async fn without_old_exceptions(answered: Response, db_path: std::path::PathBuf)
 async fn with_own_pause_ended(answered: Response, db_path: std::path::PathBuf) -> Response {
     let (parts, bytes) = match read_answer(answered, "a resume").await {
         Ok(read) => read,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let resumed = on_database(db_path, "resuming the queue", |conn| {
         let resumed = conductor_core::queue::resume_queue_reporting(conn, chrono::Utc::now())?;
@@ -365,7 +368,7 @@ async fn with_own_pause_ended(answered: Response, db_path: std::path::PathBuf) -
     .await;
     let (resumed, cleared) = match resumed {
         Ok(done) => done,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     with_answer_fields(parts, &bytes, |answer| {
         let cleared_by_runkon = answer.get("cleared").is_some_and(|c| !c.is_null());
