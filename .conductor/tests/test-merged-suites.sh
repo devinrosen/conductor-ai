@@ -76,7 +76,7 @@ run_suites() { # ON_FAIL [ENV=VAL...]
 assert_noop() {
   assert_exit 0
   assert_no_markers
-  assert_jq '.suite_report == "" and .suites_passed == "" and .suites_head == ""'
+  assert_jq '.suite_report == "" and .suites_passed == "" and .suites_head == "" and .suites_passed_record == ""'
   assert_eq "" "$(calls)" "suite runs"
 }
 
@@ -304,6 +304,150 @@ base_moves ui/NewTests.swift
 run_suites maybe
 assert_exit 1
 assert_stderr_contains "ON_FAIL must be report or stop"
+
+# --- verify after merged-base-suites (#4410) ---------------------------------------------------
+# merge-prepared runs merged-suites.sh as merged-base-suites and then verify.sh with its
+# suites_passed_record as VERIFY_PASSED_SUITES, both in one run. These cases run the two scripts
+# in a row, verify with the checkout's conductor (VERIFY_CONFIG_CONDUCTOR, set by run.sh).
+SUITE='test_when: tw-suite'
+
+in_run() { # [ENV=VAL...] — merged-suites.sh as merged-base-suites of run run-1
+  run_suites report CONDUCTOR_WORKFLOW_RUN_ID=run-1 CONDUCTOR_STEP=merged-base-suites "$@"
+}
+passed_record() { flow_output | jq -r .suites_passed_record; }
+# verify_in_run RECORD [ENV=VAL...] — verify.sh as merge-prepared's verify of run run-1.
+verify_in_run() {
+  local record="$1"
+  shift
+  run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_WORKFLOW_RUN_ID=run-1 CONDUCTOR_STEP=verify \
+    "VERIFY_PASSED_SUITES=${record}" "$@"
+}
+# assert_suite_check STATUS SUMMARY — verify's check of the suite.
+assert_suite_check() {
+  assert_jq "[.checks[] | select(.name == \"${SUITE}\")] | length == 1 and .[0].status == \"$1\" and .[0].summary == \"$2\""
+}
+
+case_begin "the record of a pass names the run, the step, the head and the suites that passed"
+new_repo
+base_moves ui/NewTests.swift
+in_run
+assert_exit 0
+assert_jq ".suites_passed_record | fromjson | . == {run: \"run-1\", step: \"merged-base-suites\", head: \"${HEAD_SHA}\", suites: [\"${SUITE}\"]}"
+
+case_begin "the record is empty when nothing ran"
+new_repo
+base_moves docs/notes.md
+in_run
+assert_exit 0
+assert_jq '.suites_passed_record == ""'
+
+case_begin "the record is empty when the suite left the tracked files changed"
+cat > "$STUB_DIR/bin/tw-dirty" <<'STUB'
+#!/usr/bin/env bash
+echo "changed" >> README.md
+STUB
+chmod +x "$STUB_DIR/bin/tw-dirty"
+new_repo "${CONFIG/tw-suite/tw-dirty}"
+base_moves ui/NewTests.swift
+in_run
+assert_exit 0
+assert_jq '.suites_passed != "" and .suites_passed_record == ""'
+
+case_begin "a suite the PR's diff matches that passed in merged-base-suites runs once in the merge, and verify says where it passed"
+new_repo
+commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+FROM=$(git rev-parse HEAD)
+base_moves docs/notes.md
+in_run
+assert_exit 0
+assert_no_markers
+record=$(passed_record)
+verify_in_run "${record}"
+assert_exit 0
+assert_jq '.passed'
+assert_eq "main" "$(calls)" "suite runs in the whole merge"
+assert_suite_check pass "passed in merged-base-suites on ${HEAD_SHA:0:7}"
+
+case_begin "a suite that failed in merged-base-suites is run again by verify"
+new_repo
+commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+FROM=$(git rev-parse HEAD)
+base_moves docs/notes.md
+echo 1 > "$STUB_DIR/fail_on"
+in_run
+assert_marker suites_failed
+record=$(passed_record)
+assert_eq "" "${record}" "the record after a failure"
+verify_in_run "${record}"
+assert_exit 0
+assert_eq "main,main" "$(calls)" "suite runs"
+assert_suite_check pass "ok"
+
+case_begin "a suite the record doesn't list as passed (skipped, or none passed) is run by verify"
+for suites in '["test_when: another-suite"]' '[]'; do
+  # A new repo each time: verify remembers a pass for the commit.
+  new_repo
+  commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+  FROM=$(git rev-parse HEAD)
+  base_moves docs/notes.md
+  record=$(jq -cn --arg h "${HEAD_SHA}" --argjson s "${suites}" '{run: "run-1", step: "merged-base-suites", head: $h, suites: $s}')
+  verify_in_run "${record}"
+  assert_exit 0
+  assert_eq "main" "$(calls)" "suite runs (suites ${suites})"
+  assert_suite_check pass "ok"
+done
+
+case_begin "a suite that passed on another commit is run by verify"
+new_repo
+commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+FROM=$(git rev-parse HEAD)
+base_moves docs/notes.md
+in_run
+record=$(passed_record)
+[ -n "${record}" ] || fail "no record of the pass"
+commit_file "$repo" ui/CardView.swift "let h = 3" "fix: a commit after the suites"
+verify_in_run "${record}"
+assert_exit 0
+assert_eq "main,main" "$(calls)" "suite runs"
+assert_suite_check pass "ok"
+assert_stderr_contains "WARNING: --passed-suites not used"
+
+case_begin "a suite that passed in another run, or a hand run of verify, is run by verify"
+for own in run-2 ""; do
+  new_repo
+  commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+  FROM=$(git rev-parse HEAD)
+  base_moves docs/notes.md
+  in_run
+  record=$(passed_record)
+  verify_in_run "${record}" CONDUCTOR_WORKFLOW_RUN_ID="${own}"
+  assert_exit 0
+  assert_eq "main,main" "$(calls)" "suite runs (verify's run '${own}')"
+  assert_suite_check pass "ok"
+done
+
+case_begin "an unfilled {{suites_passed_record}} skips nothing"
+new_repo
+commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
+FROM=$(git rev-parse HEAD)
+base_moves docs/notes.md
+verify_in_run '{{suites_passed_record}}'
+assert_exit 0
+assert_eq "main" "$(calls)" "suite runs"
+assert_suite_check pass "ok"
+
+case_begin "a suite only the incoming base touches still runs, in merged-base-suites"
+new_repo
+base_moves ui/NewTests.swift
+in_run
+assert_exit 0
+assert_eq "main" "$(calls)" "suite runs in merged-base-suites"
+record=$(passed_record)
+verify_in_run "${record}"
+assert_exit 0
+assert_jq '.passed'
+assert_eq "main" "$(calls)" "suite runs in the whole merge"
+assert_suite_check skipped "skipped: no change under ui/**"
 
 # A jq that fails when an argument contains $JQ_FAIL_ON, and is the real one otherwise.
 REAL_JQ=$(command -v jq) || die "no jq"

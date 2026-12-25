@@ -77,6 +77,13 @@
 //!
 //! The quick check (#4367): `conductor pipeline quick-check` ([`quick`]) builds, lints and runs
 //! the tests near a review fix ([`near`]) with the same runner, and keeps no result.
+//!
+//! Suites an earlier step passed (#4410): with `passed_suites` (`--passed-suites`, the
+//! `suites_passed_record` of merge-prepared's `merged-base-suites`), a matched `[[test_when]]`
+//! entry it names is recorded as a pass, `passed in <step> on <sha7>`, with 0 seconds, and not
+//! run again ([`passed`]). Only when the record's head is the commit under test, the tree is
+//! clean and its run is `run_id`, verify's own run; otherwise every suite runs, with a warning.
+//! Nothing else is ever skipped this way.
 
 pub mod acceptance;
 pub mod evidence;
@@ -85,6 +92,7 @@ pub mod flaky;
 mod gate;
 pub mod memo;
 pub mod near;
+pub mod passed;
 mod progress;
 pub mod proof_tests;
 pub mod quick;
@@ -135,6 +143,12 @@ pub struct VerifyOptions {
     /// The `compute` pool's size, which the caller reads from its config; `None` when it
     /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
     pub compute_places: Option<u32>,
+    /// The `[[test_when]]` suites an earlier step of the same run passed (#4410): the JSON of
+    /// [`passed::PassedSuites`], as `--passed-suites` gives it; `None` in every other run.
+    pub passed_suites: Option<String>,
+    /// The workflow run verify belongs to (`CONDUCTOR_WORKFLOW_RUN_ID`), which
+    /// `passed_suites` must name; `None` outside a workflow.
+    pub run_id: Option<String>,
 }
 
 /// How the command ends.
@@ -340,6 +354,15 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
     for w in &plan.warnings {
         eprintln!("WARNING: {w}");
     }
+    let (passed, passed_warning) = passed::resolve(
+        opts.passed_suites.as_deref(),
+        &tested.sha,
+        tested.clean,
+        opts.run_id.as_deref(),
+    );
+    if let Some(w) = passed_warning {
+        eprintln!("WARNING: {w}");
+    }
     let logs = match tempfile::tempdir() {
         Ok(d) => d,
         Err(e) => {
@@ -364,6 +387,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         cancelled: false,
         gate: None,
         near: None,
+        passed: passed.unwrap_or_default(),
     };
     let store = Store::open(&opts.repo);
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
@@ -738,6 +762,9 @@ struct Run<'a> {
     /// The quick check's tests (#4367), which the plan of its test calls has as filters; `None`
     /// in every other run.
     near: Option<Vec<NearTests>>,
+    /// The `[[test_when]]` suites an earlier step of this run passed on this commit (#4410),
+    /// name → summary: recorded as passed without running. Empty in every other run.
+    passed: passed::PassedNotes,
 }
 
 impl Run<'_> {
@@ -1825,11 +1852,9 @@ impl Run<'_> {
                 .as_ref()
                 .is_some_and(|c| c.device.iter().any(|d| !d.is_empty()));
         commands
-            || self
-                .plan
-                .test_when
-                .iter()
-                .any(|t| t.stage == Stage::Device && t.matched)
+            || self.plan.test_when.iter().any(|t| {
+                t.stage == Stage::Device && t.matched && !self.passed.contains_key(&t.name)
+            })
     }
 
     /// The device stage's checks recorded as skipped with `note`, an unmatched
@@ -1864,8 +1889,9 @@ impl Run<'_> {
     }
 
     /// The `[[test_when]]` suites of `stage` (#3785): each matched one runs up to `repeat`
-    /// times, stopping at the first failure; an unmatched one is recorded as skipped; a failed
-    /// build skips them.
+    /// times, stopping at the first failure; an unmatched one is recorded as skipped; one an
+    /// earlier step of the run passed is recorded as passed (#4410); a failed build skips the
+    /// others.
     fn test_when(&mut self, stage: Stage, rec: &mut Recorder) {
         let entries: Vec<_> = self
             .plan
@@ -1877,6 +1903,12 @@ impl Run<'_> {
         for t in entries {
             if !t.matched {
                 rec.skip(&t.name, &t.unmatched_note());
+                continue;
+            }
+            // Passed in an earlier step of this run on this clean commit (#4410): a pass,
+            // whatever the build did, since the suite ran on exactly this tree.
+            if let Some(note) = self.passed.get(&t.name) {
+                rec.pass(&t.name, note, 0);
                 continue;
             }
             if self.build_failed.is_some() {
