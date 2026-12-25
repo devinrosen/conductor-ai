@@ -529,6 +529,12 @@ pub(crate) fn reap_stale_workflow_runs_gated(
     })
 }
 
+/// How long a run with no steps and no lease at all is left alone, at least (#4441). It was
+/// started by a process that holds no start lease ([`super::lease::StartLease`]), an older
+/// binary, so whether that process is still building the run's engine can't be known. The same
+/// limit as a never-started agent run's (`NEVER_STARTED_AFTER_MINS` in `agent/manager/orphans.rs`).
+const UNKNOWN_CREATOR_START_SECS: i64 = 600;
+
 /// Flag root runs whose steps are all terminal and whose last activity is older
 /// than `threshold_secs` as `needs_resume` (or `failed` when a step failed).
 ///
@@ -536,6 +542,12 @@ pub(crate) fn reap_stale_workflow_runs_gated(
 /// is between steps, and the queue runner resumes the run of a dead one. Right after a wake
 /// an expired lease counts only once the machine has been awake for the confirmation window
 /// ([`ExpiredLeases`], #3551).
+///
+/// A run with no steps hasn't started yet (#4441). While the process that starts it is alive it
+/// holds the run's start lease, so the run isn't reapable; once that lease has run out, the
+/// process is gone and the run is flagged after `threshold_secs` like any other. A run with no
+/// steps and no lease at all comes from a process that holds no start lease, and waits at least
+/// [`UNKNOWN_CREATOR_START_SECS`].
 pub fn reap_finalization_stuck_workflow_runs(
     conn: &Connection,
     threshold_secs: i64,
@@ -563,11 +575,20 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
     //
     // A run an engine owns is live, or the queue runner's to resume, however old its last
     // step is (#3551).
+    //
+    // A run with no steps whose creator holds its start lease isn't reapable. One with no steps
+    // and no lease at all has a creator that can't be known, and waits at least
+    // `UNKNOWN_CREATOR_START_SECS` (#4441).
     let stuck: Vec<(String, String, bool)> = query_collect(
         conn,
         &format!(
             "SELECT id, parent_run_id, has_failure FROM ( \
                SELECT wr.id, wr.parent_run_id, \
+                 wr.lease_until IS NULL AS no_lease, \
+                 NOT EXISTS ( \
+                   SELECT 1 FROM workflow_run_steps wrs4 \
+                   WHERE wrs4.workflow_run_id = wr.id \
+                 ) AS no_steps, \
                  COALESCE( \
                    (SELECT MAX(ended_at) FROM workflow_run_steps wrs2 \
                     WHERE wrs2.workflow_run_id = wr.id), \
@@ -596,10 +617,16 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
              ) \
              WHERE age_ref IS NOT NULL \
                AND (CAST(strftime('%s', 'now') AS INTEGER) \
-                    - CAST(strftime('%s', age_ref) AS INTEGER)) > :threshold_secs",
+                    - CAST(strftime('%s', age_ref) AS INTEGER)) > \
+                   CASE WHEN no_lease AND no_steps \
+                     THEN MAX(:threshold_secs, :unknown_creator_secs) \
+                     ELSE :threshold_secs END",
             reapable = leases.reapable_sql("wr")
         ),
-        named_params![":threshold_secs": threshold_secs],
+        named_params![
+            ":threshold_secs": threshold_secs,
+            ":unknown_creator_secs": UNKNOWN_CREATOR_START_SECS,
+        ],
         |row| {
             Ok((
                 row.get("id")?,
