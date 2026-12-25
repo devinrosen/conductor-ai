@@ -88,12 +88,37 @@ Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-tar
 
 ## Building on an unreleased runkon
 
-Each runkon milestone is tried in conductor before runkon publishes it: conductor builds on runkon's `release/X.Y.Z-alpha` branch, so that a gap conductor finds is fixed in runkon first. A ticket of the matching conductor milestone starts it, and a later one ends it once runkon publishes.
+Each runkon milestone is tried in conductor before runkon publishes it: conductor builds on runkon's `release/X.Y.Z-alpha` branch, so that a gap conductor finds is fixed in runkon first. The `paired-start` workflow starts it, and `paired-release` ends it once runkon publishes.
 
-**Starting it:**
+**Starting it** is `paired-start`, in a worktree cut from `main`:
+
+```bash
+conductor worktree create conductor-ai chore-paired-start-<host version> --from main
+conductor workflow run paired-start conductor-ai chore-paired-start-<host version> \
+  --input library_version=X.Y.Z-alpha --input host_version=<host version>
+```
+
+Scripts do every step, and an agent runs only when something breaks:
+
+1. **Check**, read-only: both milestones are open, conductor's says `Pairs with runkon X.Y.Z-alpha`, every issue of runkon's milestone blocks a conductor issue of it or is labelled `no-host-use` (the check `paired-release` makes too), and `main` has no `[patch.crates-io]`. It lists every reason before it refuses.
+2. **Branches:** `release/X.Y.Z-alpha` in runkon and `release/<host version>` in conductor, from `main`, when missing. The worktree's base becomes conductor's release branch.
+3. **Switch:** the `[patch.crates-io]` section and `runkon-test-support` on the branch, as below. `Cargo.lock` is edited by hand, because `cargo update -p` for runkon's crates also moves unrelated ones (`windows-sys` and `socket2` for 0.45.0): only the `runkon-*` entries change, and `cargo metadata --locked` must accept the result. A package a runkon crate on the branch newly needs may be added; any other change refuses.
+4. **Compile:** `cargo clippy --workspace --all-targets --locked -- -D warnings`, in the `compute` pool, with a scratch `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` unset. `--all-targets` builds the tests too, so changed runkon types show up in one round.
+5. **Fix,** only after a failed compile: an agent gets the errors, runkon's changelog fragments and the blocked-by links, changes only what runkon's changes need, refuses what conductor can't store yet with a message naming the ticket, and implements a new store method in conductor's wrapper. At most three rounds, then the run stops for a person.
+6. **Generated files:** `docs/api/` and `docs/cli/` are regenerated.
+7. **Database:** a copy of the live database is opened with the new build in a scratch home, and the schema versions, `quick_check` and the row counts of runs, steps, queue items and tickets are compared. The live database is only read.
+8. **PR** into `release/<host version>`, whose description has the runkon commit, each raised schema version, what an agent changed and why, and the database check.
+9. **CI:** after a failure an agent gets the failed logs and commits a fix, updating a golden file that runkon's change moved and listing it: at most two rounds.
+10. **Gate:** a person approves the merge; the prompt says whether an agent changed code, how many lines, each raised schema version and each golden file. The PR is squash-merged at exactly the approved head; a head that moved asks again.
+11. **Queue:** it syncs both repos' tickets and prints `conductor queue add conductor-ai --base release/<host version> #…` for the milestone's open issues, in the order of their blocked-by links, without umbrella and queued issues. It queues nothing.
+
+A resume goes on where it stopped and reuses the branches, the switch commit and the PR. When CI still fails after the agent's two rounds, or clippy after its three, the run stops: fix it in the worktree, commit without pushing, and resume (from CI, with `--from-step paired-start-pr`, which pushes and waits again). When `release/<host version>` already takes runkon from its branch, only step 11 is left. A dry run (`--input dry_run=true`) does steps 1, 3 and 4 in the worktree, with no branch, commit, push or PR.
+
+By hand, as the fallback:
 
 - Add a `[patch.crates-io]` section to the root `Cargo.toml` that takes every `runkon-*` crate conductor uses from `https://github.com/runkon/runkon`, branch `release/X.Y.Z-alpha`. Point the dev-dependency `runkon-test-support`, which isn't on crates.io, at the same branch in `conductor-core/Cargo.toml`.
 - Leave the version requirements as they are: the branch's crates keep the previous version until runkon's release commit.
+- Change only the `runkon-*` entries of `Cargo.lock` (source the branch's head commit, no checksum), not with `cargo update -p`, and check that no other package moved.
 
 **While it lasts:**
 
