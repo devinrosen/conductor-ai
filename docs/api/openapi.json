@@ -5161,6 +5161,48 @@
         ],
         "type": "object"
       },
+      "RepoSyncSummary": {
+        "description": "What the sync of one repo did, for a person or a client: `POST /api/tickets/sync` answers one\nper repo.",
+        "properties": {
+          "added": {
+            "description": "Tickets new to the database.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "closed": {
+            "description": "Tickets marked closed because their source no longer returned them.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "Null, or the errors of the sources that failed, each after its source type (`github: …`),\njoined with `; `. The counts are those of the other sources.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "string"
+          },
+          "synced": {
+            "description": "Tickets the sources that succeeded returned and that were upserted.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo",
+          "repo_id",
+          "synced",
+          "added",
+          "closed"
+        ],
+        "type": "object"
+      },
       "ReportWaits": {
         "description": "How long the runs waited, by kind. A wait in one run doesn't count while a step of another\nworks. Kinds can overlap, so they needn't add up to `running_ms` less `active_ms`.",
         "properties": {
@@ -6972,6 +7014,22 @@
         ],
         "type": "object"
       },
+      "TicketSyncResponse": {
+        "description": "What the sync did, repo by repo.",
+        "properties": {
+          "repos": {
+            "description": "One per repo synced, in the order of `GET /api/repos`.",
+            "items": {
+              "$ref": "#/components/schemas/RepoSyncSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repos"
+        ],
+        "type": "object"
+      },
       "TicketTimes": {
         "description": "When a ticket of the milestone was queued, started and merged.",
         "properties": {
@@ -7957,7 +8015,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`) do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, `fix-from-note` and `recheck` of an item.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, `fix-from-note` and `recheck` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -9188,7 +9246,7 @@
         ]
       },
       "post": {
-        "description": "Each item is a ticket that conductor has synced. By default they go behind every item. A ticket that is in the queue already is left out and listed in `already_queued`. When one is refused, none is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR merged or whose finished item is still in the queue, and a base that doesn't fit the ticket's milestone. The check that a PR merged asks GitHub. Same as `conductor queue add`, which skips the tickets it refuses and adds the others.",
+        "description": "Each item is a ticket. One that conductor hasn't synced yet syncs its repo's tickets first, once for all the tickets of the repo, as `POST /api/tickets/sync` does. One still unknown then is refused with `invalid_request`, whose message says the repo was synced. Tickets conductor knows cause no sync. By default they go behind every item. A ticket that is in the queue already is left out and listed in `already_queued`. When one is refused, none is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR merged or whose finished item is still in the queue, and a base that doesn't fit the ticket's milestone. The check that a PR merged asks GitHub. Same as `conductor queue add`, which skips the tickets it refuses and adds the others.",
         "operationId": "queue.add",
         "requestBody": {
           "content": {
@@ -12138,6 +12196,80 @@
         "summary": "Get a session's Remote Control link, and whether the session is still running.",
         "tags": [
           "sessions"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/tickets/sync": {
+      "post": {
+        "description": "Answers when the sync is done, with each repo's counts. The repos are synced one after another,\nas the server's timer syncs them. A repo that is being synced already, by the timer or another\nrequest, isn't synced again: the request waits for that sync and gets its result. The sync goes\non when the client stops waiting; the same request again joins it while it runs, and starts a\nnew one once it has ended. A sync that added or closed a ticket emits `milestones_changed` on\n`/api/events`. Takes no body. Same as `conductor tickets sync`.",
+        "operationId": "sync_tickets",
+        "parameters": [
+          {
+            "description": "The repo's slug. Without it, every registered repo is synced.",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketSyncResponse"
+                }
+              }
+            },
+            "description": "The sync of each repo: how many tickets were synced, added and marked closed, and `error` when a source failed. A failing repo doesn't stop the others"
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "There is an unknown parameter"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error: the repos couldn't be listed"
+          }
+        },
+        "summary": "Sync the tickets of every repo, or of one, now.",
+        "tags": [
+          "tickets"
         ],
         "x-localhost-only": true
       }

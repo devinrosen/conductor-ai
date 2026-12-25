@@ -16,6 +16,8 @@ mod pool_run;
 mod queue_host;
 mod queue_launcher;
 mod setup;
+#[cfg(test)]
+mod test_support;
 
 use commands::{
     AgentCommands, Cli, Commands, PipelineCommands, PoolCommands, QueueCommands, ServerCommands,

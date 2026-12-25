@@ -1,10 +1,11 @@
 //! The queue runner's loop: the one process per database that polls the [`QueueDriver`].
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use runkon_pool::{PoolStore, SqlitePoolStore, SqliteWakeSignal};
+use runkon_pool::{PoolStore, SqliteWakeSignal};
 use runkon_queue::{QueueError, Runner, RunnerConfig, RunnerStores, SqliteQueueStore};
 use rusqlite::Connection;
 
@@ -12,7 +13,7 @@ use super::host::ConductorQueueHost;
 use super::item::pool_specs;
 use super::launcher::QueueLauncher;
 use super::passes::QueueDriver;
-use super::pool_store::{reset_unlisted_pools, RunPoolStore};
+use super::pool_store::{pool_store_on, reset_unlisted_pools, RunPoolStore};
 use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
@@ -175,8 +176,9 @@ pub(super) fn start_driver(
         ConductorError::InvalidInput("the queue runner needs a database file".into())
     })?;
     let now = Utc::now();
-    let queue = Arc::new(SqliteQueueStore::open(&path)?);
-    let sized = SqlitePoolStore::open(&path, pool_specs(&config.queue))?;
+    let queue = queue_store(&path)?;
+    let queue = Arc::new(queue);
+    let sized = pool_store_on(&path, pool_specs(&config.queue))?;
     reset_unlisted_pools(&path, &sized, &config.queue, now)?;
     let pools: Arc<dyn PoolStore> =
         Arc::new(RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?));
@@ -205,7 +207,10 @@ pub(super) fn start_driver(
     let runner = match started {
         // Polls as soon as a store raises the wake counter, on a connection of its own so its
         // reads never wait for another's mutex (#4130).
-        Ok(runner) => runner.watch(Arc::new(SqliteWakeSignal::open(&wake_path)?)),
+        // It reads only. The file is there: this runner has connections open on it.
+        Ok(runner) => runner.watch(Arc::new(SqliteWakeSignal::open_checked(
+            db::open_store_connection(&wake_path)?,
+        )?)),
         Err(QueueError::RunnerHeld { runner }) => {
             let (pid, _) = runner_of_label(&runner.label);
             return Ok(Started::AlreadyRunning { pid });
@@ -218,6 +223,14 @@ pub(super) fn start_driver(
     // An item that was in flight when its ticket was deleted is still there.
     forget_deleted_tickets(conn, "the runner's start");
     Ok(Started::Runner(Box::new(QueueDriver::new(host, runner))))
+}
+
+/// The runner's queue store, which renews its leases, on a connection of its own that conductor
+/// configured ([`db::open_store_connection`], `synchronous = NORMAL`).
+fn queue_store(path: &Path) -> Result<SqliteQueueStore> {
+    Ok(SqliteQueueStore::open_checked(db::open_store_connection(
+        path,
+    )?)?)
 }
 
 /// The runner's settings: the leases outlast a few polls, and `[general] auto_resume_limit` says
@@ -246,6 +259,15 @@ pub(super) fn runner_config(config: &Config) -> RunnerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runners_queue_and_pool_stores_are_on_wal_connections_at_normal() {
+        let (db, _conn) = crate::test_helpers::TestDb::open();
+        let conn = db::open_store_connection(db.path()).unwrap();
+        db::assert_wal_and_normal(&conn.lock().unwrap());
+        drop(SqliteQueueStore::open_checked(conn).unwrap());
+        drop(queue_store(db.path()).unwrap());
+    }
 
     #[test]
     fn no_poll_until_live_engines_had_time_to_renew_after_a_wake() {

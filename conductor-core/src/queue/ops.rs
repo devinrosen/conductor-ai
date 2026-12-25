@@ -642,11 +642,13 @@ impl Shared {
     }
 }
 
-/// Whether `read` is still the item `listed`. The note that a ticket is unblocked, which
-/// [`super::readiness::refresh`] stores before the read, is no change: its rows have that state.
+/// Whether `read` is still the item `listed`. The notes that a ticket is unblocked and which of its
+/// blockers are done (#4399), which [`super::readiness::refresh`] stores before the read, are no
+/// change: its rows have that state, and their readiness GitHub's answer.
 fn is_same(read: &RunkonItem, listed: &RunkonItem) -> bool {
     let mut read = read.clone();
     read.payload.unblocked = listed.payload.unblocked;
+    read.payload.done_blockers = listed.payload.done_blockers.clone();
     read.revision = listed.revision;
     read.updated_at = listed.updated_at;
     read == *listed

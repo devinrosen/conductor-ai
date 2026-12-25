@@ -682,10 +682,10 @@ verify-device = "simulator"
 - **Checked by `conductor workflow validate`.** A name that an agent `call` has is an error, because
   that step would take no agent slot. A name that no `script` step of the repo's workflows has is a
   warning, as is `verify` without `verify-device` (above).
-- **Runs outside the queue take no place here,** also when `conductor queue pool assign` gives them a
-  pool: that one is for their agent steps
-  ([docs/queue.md](../docs/queue.md#which-workflows-use-which-pool)). Neither does the
-  `verify-acceptance` agent of a merge, when it runs a single test for a criterion. For those, let the script take the
+- **Runs outside the queue take their place here too,** as a queued run does, with a pool assigned for
+  their agent steps or without; only one assigned to `none` takes none
+  ([docs/queue.md](../docs/queue.md#runs-outside-the-queue-in-a-pool)). The `verify-acceptance` agent
+  of a merge takes none, when it runs a single test for a criterion. For it, let the command take the
   place itself (below).
 - A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
 - It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
@@ -902,6 +902,11 @@ rereview_after_conflict = "full"   # "resolution" (the default): only what chang
   `paths`) and `hook-reviewers` honour it.
 - **`full`** reviews the whole PR, the resolution and everything the base brought in, as before
   0.40.0. The re-review after a sign-off reply (#4141) is always full.
+
+Either way the reviewers also get `push-base-merge`'s `outside_conflicts`: the files the resolution
+changed outside the conflicts git reported, which they check change by change. A resolution that
+loses more than 20 such lines in one file, or deletes a file outside a conflict, is refused before
+the review (#4407).
 
 **One fix round.** When that review has a blocking finding, `prepare-merge` calls
 `iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the

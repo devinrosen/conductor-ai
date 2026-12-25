@@ -16,6 +16,38 @@ grep -qxF 'slow-timeout = { period = "60s", terminate-after = 5 }' "$CONFIG" \
   || fail "no such slow-timeout in $CONFIG"
 case_end
 
+# CI runs the tests in three partitions, and the Test job joins their JUnit files (#4419). Each
+# test is in one file only; one fails in partition 2 and one is skipped.
+case_begin "passed-tests.py joins three partitions' JUnit files (#4419)"
+parts=$(scratch_dir)
+cat > "$parts/1.xml" <<'XML'
+<testsuites><testsuite name="core">
+<testcase classname="conductor-core" name="a::one"/>
+<testcase classname="conductor-core" name="a::two"/>
+</testsuite></testsuites>
+XML
+cat > "$parts/2.xml" <<'XML'
+<testsuites><testsuite name="core">
+<testcase classname="conductor-core" name="b::three"><failure message="boom"/></testcase>
+<testcase classname="conductor-cli" name="b::four"/>
+</testsuite></testsuites>
+XML
+cat > "$parts/3.xml" <<'XML'
+<testsuites><testsuite name="tui">
+<testcase classname="conductor-tui" name="c::five"/>
+<testcase classname="conductor-tui" name="c::six"><skipped/></testcase>
+</testsuite></testsuites>
+XML
+out=$(python3 -I "$REPO_ROOT/scripts/passed-tests.py" "$parts/lists" "$parts/1.xml" "$parts/2.xml" "$parts/3.xml") \
+  || fail "passed-tests.py failed on three partitions' files"
+assert_eq "4 tests passed, 1 failed" "$out" "summary line"
+assert_eq "conductor-cli b::four
+conductor-core a::one
+conductor-core a::two
+conductor-tui c::five" "$(cat "$parts/lists/passed-tests.txt")" "passed tests"
+assert_eq "conductor-core b::three" "$(cat "$parts/lists/failed-tests.txt")" "failed tests"
+case_end
+
 if ! cargo nextest --version >/dev/null 2>&1; then
   echo "skipped: cargo nextest is not installed, so the limit was not run"
   finish
@@ -81,8 +113,8 @@ else
   sed 's/^/      /' "$log"
 fi
 
-# CI's halves run with the ci profile; the Test job makes the passed-tests artifact of its JUnit
-# files, which acceptance-checks.sh takes tests from.
+# CI's test partitions run with the ci profile; the Test job makes the passed-tests artifact of
+# their JUnit files, which acceptance-checks.sh takes tests from.
 case_begin "the ci profile's JUnit file gives the passed and failed tests (#4364)"
 lists="$crate/lists"
 python3 -I "$REPO_ROOT/scripts/passed-tests.py" "$lists" "$crate/target/nextest/ci/junit.xml" >/dev/null \

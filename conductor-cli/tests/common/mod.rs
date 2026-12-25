@@ -57,6 +57,91 @@ pub fn conductor_cmd(home: &Path) -> Command {
     cmd
 }
 
+/// The fd number on which [`output_and_wait_for_all`] hands its pipe to the command. High, so it
+/// is clear of the fds conductor opens or is given.
+#[cfg(unix)]
+const WAIT_FD: i32 = 200;
+
+/// Run `cmd` as [`Command::output`] does, then also wait until every process it started has
+/// ended, the detached ones included; panic after `timeout`.
+///
+/// Rule: a command that starts a detached process (`workflow run --background`, which re-execs
+/// itself in a new session) returns before that process is done with `<home>/conductor.db`. A
+/// test that removes the home after such a command runs it through this helper. Otherwise the
+/// process can make `conductor.db-wal` and `-shm` while `TempDir` removes the folder, the
+/// removal fails quietly, and the leftover check fails CI (#4431).
+///
+/// The command gets the write end of a pipe as fd [`WAIT_FD`], which every process it starts
+/// inherits, and the read end sees EOF once the last of them has exited.
+#[cfg(unix)]
+pub fn output_and_wait_for_all(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut fds = [0i32; 2];
+    // SAFETY: `pipe` writes two valid fds into `fds`; the return value is checked first.
+    assert_eq!(
+        unsafe { libc::pipe(fds.as_mut_ptr()) },
+        0,
+        "pipe() failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: both fds are valid and owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // Kept out of every process but the command's, also of those that other tests start.
+    // (`pipe2` would be atomic, but macOS has no `pipe2`.)
+    for fd in fds {
+        // SAFETY: `fd` is a valid fd from pipe().
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_ne!(rc, -1, "fcntl: {}", std::io::Error::last_os_error());
+    }
+    let raw = write.as_raw_fd();
+    // SAFETY: `dup2` and `fcntl` are async-signal-safe, which is all pre_exec allows.
+    unsafe {
+        cmd.pre_exec(move || {
+            // `dup2` clears CLOEXEC on the copy, so the command and its children inherit it.
+            let rc = if raw == WAIT_FD {
+                libc::fcntl(raw, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(raw, WAIT_FD)
+            };
+            if rc == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Only the command's processes hold the write end now, so EOF means they have all exited.
+    drop(write);
+    let output = child.wait_with_output().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = std::fs::File::from(read).read_to_end(&mut rest);
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(timeout).is_err() {
+        panic!(
+            "a process the command started is still running after {}s; stdout: {}\nstderr: {}",
+            timeout.as_secs(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    output
+}
+
 /// The stdio client of `conductor mcp serve`.
 #[cfg(unix)]
 pub mod mcp {

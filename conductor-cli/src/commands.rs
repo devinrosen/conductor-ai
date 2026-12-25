@@ -359,7 +359,9 @@ pub enum QueueCommands {
     Add {
         /// Repo slug
         repo: String,
-        /// Tickets to queue (source id, `#n` or ULID), in order
+        /// Tickets to queue (source id, `#n` or ULID), in order. A ticket conductor doesn't know
+        /// yet syncs the repo's tickets first, once for all of them; one still unknown after the
+        /// sync is refused, adding nothing
         #[arg(required_unless_present = "milestone", conflicts_with = "milestone")]
         tickets: Vec<String>,
         /// Queue this GitHub milestone's open issues, in issue order
