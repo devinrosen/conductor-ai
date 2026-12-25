@@ -31,7 +31,7 @@ use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
 use super::pools::{live_sizes, pool_processes, LivePoolSize, PoolProcess};
 use super::store::Stores;
-use super::{readiness, MergeLookup, ParkKind, QueueItem, QueueState, SignOff};
+use super::{readiness, MergeLookup, QueueItem, QueueState, SignOff};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
@@ -428,7 +428,7 @@ pub(super) fn outside_end(
     }
     // A held PR that was closed unmerged leaves the hold (#3920), and a handed-off one its
     // hand-off (#4076).
-    if super::park_kind(item) != Some(ParkKind::Held) && item.state != QueueState::HandedOff {
+    if !super::person_merges(item) {
         return Ok(Outside::Nothing);
     }
     let pr = match item.pr_number {
@@ -472,7 +472,7 @@ pub(super) fn run_end(
     base_branch: &str,
     class: crate::workflow::RunClass,
 ) -> Result<RunEnd> {
-    use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+    use crate::workflow::RunClass;
 
     let failed = |reason: &str| RunEnd::Failed {
         reason: reason.to_string(),
@@ -498,33 +498,13 @@ pub(super) fn run_end(
                 }
             }
         }
-        RunClass::Failed {
-            pending_resume: false,
-            reason,
-        } => {
-            let step = find_failed_step(conn, run_id, 0);
-            let message = failed_step_message(conn, run_id).unwrap_or(reason);
-            RunEnd::Failed {
-                reason: match &step {
-                    Some(step) => format!("failed at {step}: {message}"),
-                    None => format!("the run failed: {message}"),
-                },
-                failed_step: step,
-            }
-        }
-        // It is never a usage-limit wait, so nothing resumes it on its own.
-        RunClass::Stopped { reason } => {
-            let step = find_failed_step(conn, run_id, 0);
-            RunEnd::Failed {
-                reason: match &step {
-                    Some(step) => format!("stopped at {step}: {reason}"),
-                    None => format!("the run stopped: {reason}"),
-                },
-                failed_step: step,
-            }
-        }
-        RunClass::Cancelled => failed("the run was cancelled"),
-        RunClass::Missing => failed("the run no longer exists"),
+        class => match run_failure(conn, run_id, None, class) {
+            Some((reason, failed_step)) => RunEnd::Failed {
+                reason,
+                failed_step,
+            },
+            None => RunEnd::GoesOn,
+        },
     })
 }
 
@@ -550,12 +530,8 @@ pub(super) fn handoff_end(
     workflow: &str,
     class: crate::workflow::RunClass,
 ) -> HandoffEnd {
-    use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+    use crate::workflow::RunClass;
 
-    let failed = |reason: String| HandoffEnd::Failed {
-        reason,
-        failed_step: None,
-    };
     match class {
         RunClass::Live { .. }
         | RunClass::Failed {
@@ -563,32 +539,51 @@ pub(super) fn handoff_end(
             ..
         } => HandoffEnd::GoesOn,
         RunClass::Completed => HandoffEnd::Completed,
+        class => match run_failure(conn, run_id, Some(workflow), class) {
+            Some((reason, failed_step)) => HandoffEnd::Failed {
+                reason,
+                failed_step,
+            },
+            None => HandoffEnd::GoesOn,
+        },
+    }
+}
+
+/// How a run that ended badly is worded: its reason and the step it failed at. `workflow` names
+/// a hand-off's workflow; `None` is a ticket run. `None` for a class that isn't a failure.
+fn run_failure(
+    conn: &Connection,
+    run_id: &str,
+    workflow: Option<&str>,
+    class: crate::workflow::RunClass,
+) -> Option<(String, Option<String>)> {
+    use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+
+    let (at, run) = match workflow {
+        Some(w) => (format!("{w} "), format!("the {w} run")),
+        None => (String::new(), "the run".to_string()),
+    };
+    let with_step = |what: &str, why: &str| {
+        let step = find_failed_step(conn, run_id, 0);
+        let reason = match &step {
+            Some(step) => format!("{at}{what} at {step}: {why}"),
+            None => format!("{run} {what}: {why}"),
+        };
+        Some((reason, step))
+    };
+    match class {
         RunClass::Failed {
             pending_resume: false,
             reason,
-        } => {
-            let step = find_failed_step(conn, run_id, 0);
-            let message = failed_step_message(conn, run_id).unwrap_or(reason);
-            HandoffEnd::Failed {
-                reason: match &step {
-                    Some(step) => format!("{workflow} failed at {step}: {message}"),
-                    None => format!("the {workflow} run failed: {message}"),
-                },
-                failed_step: step,
-            }
-        }
-        RunClass::Stopped { reason } => {
-            let step = find_failed_step(conn, run_id, 0);
-            HandoffEnd::Failed {
-                reason: match &step {
-                    Some(step) => format!("{workflow} stopped at {step}: {reason}"),
-                    None => format!("the {workflow} run stopped: {reason}"),
-                },
-                failed_step: step,
-            }
-        }
-        RunClass::Cancelled => failed(format!("the {workflow} run was cancelled")),
-        RunClass::Missing => failed(format!("the {workflow} run no longer exists")),
+        } => with_step(
+            "failed",
+            &failed_step_message(conn, run_id).unwrap_or(reason),
+        ),
+        // It is never a usage-limit wait, so nothing resumes it on its own.
+        RunClass::Stopped { reason } => with_step("stopped", &reason),
+        RunClass::Cancelled => Some((format!("{run} was cancelled"), None)),
+        RunClass::Missing => Some((format!("{run} no longer exists"), None)),
+        _ => None,
     }
 }
 

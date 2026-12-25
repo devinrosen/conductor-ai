@@ -154,7 +154,9 @@ pub use gate_answer::{
 pub use hold::{clear_hold, hold_item, hold_item_at, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use ops::{read_queue, read_queue_at, ItemFilter, QueueRead};
-pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
+pub use parking::{
+    hold_reason, park_kind, park_kind_at, person_merges, ParkKind, MERGE_HOLD_PREFIX,
+};
 pub use pause::{read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
