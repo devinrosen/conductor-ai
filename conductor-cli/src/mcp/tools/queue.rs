@@ -1550,7 +1550,7 @@ mod tests {
             .unwrap();
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
-            .map(Result::unwrap)
+            .map(|row: rusqlite::Result<(String, String)>| row.unwrap())
             .collect()
     }
 
