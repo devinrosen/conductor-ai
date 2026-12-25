@@ -4040,6 +4040,19 @@
         ],
         "type": "string"
       },
+      "QueueActionKind": {
+        "description": "What kind of action a row records.",
+        "enum": [
+          "gate_approve",
+          "gate_reject",
+          "approve",
+          "retry",
+          "fixing",
+          "fixing_clear",
+          "recheck"
+        ],
+        "type": "string"
+      },
       "QueueDisplay": {
         "description": "What a client shows for an item, whatever its state: English text for now.",
         "properties": {
@@ -4114,6 +4127,75 @@
         ],
         "type": "object"
       },
+      "QueueRecap": {
+        "description": "What happened in the queue from `since` to `until`, as `conductor queue recap --json`,\n`conductor_queue_recap` and `GET /api/queue/recap` return it. An absent value is `null`, never\na missing key. Times are RFC 3339, costs US dollars and lengths milliseconds.",
+        "properties": {
+          "agent_actions": {
+            "description": "What agents did in the window, oldest first: gate answers, `queue approve`, retries,\nfixing marks and rechecks.",
+            "items": {
+              "$ref": "#/components/schemas/RecapAction"
+            },
+            "type": "array"
+          },
+          "events": {
+            "description": "The other events the database keeps, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/RecapEvent"
+            },
+            "type": "array"
+          },
+          "merged": {
+            "description": "The items whose merge ended in the window, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/RecapMerge"
+            },
+            "type": "array"
+          },
+          "not_recorded": {
+            "description": "Gate answers in the window from before conductor recorded who answered (migration 116),\noldest first. Who answered isn't known: the login a row has doesn't say whether an agent\nused it.",
+            "items": {
+              "$ref": "#/components/schemas/RecapAction"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "The repo's slug, when the recap is of one repo; `null` for every repo.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "The start of the window.",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/RecapTotals"
+          },
+          "until": {
+            "description": "Its end: when the recap was made.",
+            "type": "string"
+          },
+          "waiting": {
+            "description": "The items that need a person now, by the rule `queue wait` uses for a gate or a parked\nitem, oldest request first. Not windowed: it is what waits at `until`.",
+            "items": {
+              "$ref": "#/components/schemas/RecapWaiting"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "since",
+          "until",
+          "merged",
+          "waiting",
+          "agent_actions",
+          "not_recorded",
+          "events",
+          "totals"
+        ],
+        "type": "object"
+      },
       "QueueRecheckResponse": {
         "description": "What `recheck` did.",
         "properties": {
@@ -4142,7 +4224,7 @@
         "type": "object"
       },
       "QueueReport": {
-        "description": "How long a milestone took and where the time went, as `conductor queue report --json`,\n`conductor_queue_report` and `GET /api/queue/report` return it. An absent value is `null`,\nnever a missing key. Every length is in milliseconds.",
+        "description": "How long a milestone took and where the time went, as `conductor queue milestone-report --json`,\n`conductor_queue_milestone_report` and `GET /api/queue/milestone-report` return it. An absent value is `null`,\nnever a missing key. Every length is in milliseconds.",
         "properties": {
           "active_ms": {
             "description": "`running_ms` less the time in which the runs only waited.",
@@ -5021,6 +5103,264 @@
           "items",
           "runner_status",
           "in_flight"
+        ],
+        "type": "object"
+      },
+      "RecapAction": {
+        "description": "An action in the window.",
+        "properties": {
+          "actor": {
+            "$ref": "#/components/schemas/RecapActor"
+          },
+          "at": {
+            "type": "string"
+          },
+          "detail": {
+            "description": "What the action was within its kind: a retry's action, an approval's outcome\n(`sign_off`, `start_anyway`, `pass_over`) or a recheck's result.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/QueueActionKind"
+          },
+          "note": {
+            "description": "The gate's feedback or the fixing note; `null` when none was given.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The repo's slug; `null` when it isn't known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "For a gate answer: the run that holds the gate, and the gate's step name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "description": "The ticket of the queue item; `null` for a gate of a run that isn't an item's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at",
+          "kind",
+          "actor"
+        ],
+        "type": "object"
+      },
+      "RecapActor": {
+        "description": "Who took a listed action.",
+        "enum": [
+          "agent",
+          "not_recorded"
+        ],
+        "type": "string"
+      },
+      "RecapEvent": {
+        "description": "One of the other events.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "detail": {
+            "description": "A usage hold's reason and end, or a failure's reason.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RecapEventKind"
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RecapEventKind": {
+        "description": "What kind of event a [`RecapEvent`] is.",
+        "enum": [
+          "added",
+          "runner_started",
+          "usage_hold",
+          "failure_fixed"
+        ],
+        "type": "string"
+      },
+      "RecapMerge": {
+        "description": "An item that merged in the window, with what its runs cost (their child runs included).",
+        "properties": {
+          "cost_usd": {
+            "description": "The three together.",
+            "format": "double",
+            "type": "number"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "merge_run_cost_usd": {
+            "description": "The merge run's cost; `null` without one.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "merged_at": {
+            "description": "When the queue's merge run ended; the item's last change when it has no merge run.",
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "prepare_run_cost_usd": {
+            "description": "The `prepare-merge` run's cost; `null` without one.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "ticket": {
+            "description": "The ticket's number in its tracker.",
+            "type": "string"
+          },
+          "ticket_run_cost_usd": {
+            "description": "The ticket run's cost; `null` without one.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "repo",
+          "ticket",
+          "title",
+          "merged_at",
+          "cost_usd"
+        ],
+        "type": "object"
+      },
+      "RecapTotals": {
+        "description": "The window's totals.",
+        "properties": {
+          "cost_usd": {
+            "description": "The cost agent runs recorded in the window, each spread over its run time, as the usage\nrate counts it. Of the repo's agent runs with `--repo`.",
+            "format": "double",
+            "type": "number"
+          },
+          "merged": {
+            "description": "How many items merged in the window.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_ms": {
+            "description": "The time any of the queue items' runs was going within the window; runs that overlap\ncount once.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cost_usd",
+          "run_ms",
+          "merged"
+        ],
+        "type": "object"
+      },
+      "RecapWaiting": {
+        "description": "An item that needs a person now.",
+        "properties": {
+          "detail": {
+            "description": "The gate's step name, or why the item is parked; `null` when there is neither.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/WaitingKind"
+          },
+          "reason": {
+            "description": "One line saying what the person is asked to do.",
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "since": {
+            "description": "When the wait began.",
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "repo",
+          "ticket",
+          "title",
+          "kind",
+          "reason",
+          "since"
         ],
         "type": "object"
       },
@@ -7261,6 +7601,17 @@
           }
         ]
       },
+      "WaitingKind": {
+        "description": "What a waiting item needs a person for.",
+        "enum": [
+          "gate",
+          "failed",
+          "sign_off",
+          "already_fixed",
+          "not_ready"
+        ],
+        "type": "string"
+      },
       "WindowCheck": {
         "properties": {
           "estimated_pct": {
@@ -8031,7 +8382,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, `fix-from-note` and `recheck` of an item.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Six queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/recap`, and `close-as-fixed`, `fix-from-note` and `recheck` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -9473,6 +9824,83 @@
         "x-localhost-only": true
       }
     },
+    "/api/queue/milestone-report": {
+      "get": {
+        "description": "How long its runs were going, working and waiting, the stretches with nothing running and why,\neach ticket's times, and the chain of tickets that set the end. Read from the database alone.\nSame as `conductor queue milestone-report --json`.",
+        "operationId": "get_queue_milestone_report",
+        "parameters": [
+          {
+            "description": "The milestone, such as `1.2.0`: the tickets whose base is `release/<milestone>`.",
+            "in": "query",
+            "name": "milestone",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The repo's slug.",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReport"
+                }
+              }
+            },
+            "description": "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug, or the queue has no item and no run for the milestone"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show how long a milestone took and where the time went.",
+        "tags": [
+          "queue"
+        ]
+      }
+    },
     "/api/queue/move": {
       "post": {
         "description": "`place` is `\"first\"`, `\"last\"`, `{\"before\": \"<item id>\"}`, `{\"after\": \"<item id>\"}` or `{\"before_unstarted\": {\"preparatory\": [\"check\"]}}`. The last one is what `conductor queue move --first` does: behind the items that started, and an item whose ticket is only being checked didn't start. `\"first\"` goes ahead of the started ones too. The order matters only for items that haven't started.",
@@ -9971,6 +10399,83 @@
         "x-localhost-only": true
       }
     },
+    "/api/queue/recap": {
+      "get": {
+        "description": "The items merged, with their costs; the items waiting for a person; what agents did, with\ntheir notes; and the runner's starts, usage holds, failures fixed and items added. Read from\nthe database alone. Same as `conductor queue recap --json`.",
+        "operationId": "get_queue_recap",
+        "parameters": [
+          {
+            "description": "Where the window starts: a duration back from now (`30m`, `12h`, `2d`) or an RFC 3339\ntime. `12h` when left out.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The repo's slug. Every repo when left out.",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueRecap"
+                }
+              }
+            },
+            "description": "What happened in the window. `not_recorded` has the gate answers from before conductor recorded who answered"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`since` isn't a duration or a time, or is in the future, or there is an unknown parameter"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show what happened in the queue since a time.",
+        "tags": [
+          "queue"
+        ]
+      }
+    },
     "/api/queue/remove": {
       "post": {
         "description": "Refused with `item_in_flight` while a run of the item, or the check of its ticket, hasn't ended: wait for it, or cancel it. Refused with `not_allowed` for an approved or prepared item whose merge may start, and for one whose run stopped at the usage limit and will be resumed. The answer has each item as it was. Same as `conductor queue remove`.",
@@ -10193,7 +10698,8 @@
     },
     "/api/queue/report": {
       "get": {
-        "description": "How long its runs were going, working and waiting, the stretches with nothing running and why,\neach ticket's times, and the chain of tickets that set the end. Read from the database alone.\nSame as `conductor queue report --json`.",
+        "deprecated": true,
+        "description": "Deprecated: the route is now `/api/queue/milestone-report`, which gives the same answer.",
         "operationId": "get_queue_report",
         "parameters": [
           {
@@ -10224,7 +10730,7 @@
                 }
               }
             },
-            "description": "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`"
+            "description": "The report, as `/api/queue/milestone-report` gives it"
           },
           "400": {
             "content": {
@@ -10262,7 +10768,7 @@
             "description": "Internal error"
           }
         },
-        "summary": "Show how long a milestone took and where the time went.",
+        "summary": "Show a milestone's report under its old path.",
         "tags": [
           "queue"
         ]

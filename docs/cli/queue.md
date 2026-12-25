@@ -8,24 +8,25 @@ The machine-wide milestone queue: what to work on, in what order
 Usage: conductor queue <COMMAND>
 
 Commands:
-  add      Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
-  status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
-  wait     Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps and which usage hold it has reported
-  report   Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
-  remove   Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
-  clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate, merge or ticket check is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
-  move     Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated, preparing or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
-  approve  Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
-  retry    Retry a failed item: a failed ticket run resumes from the step `queue status` recommends, keeping its finished steps, or from --from-step; --start-over starts it over with a new run instead. A run that can't be resumed is refused with the reason, and nothing changes: start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note
-  recheck  Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
-  fixing   Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
-  hold     Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
-  run      Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
-  stop     Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
-  pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
-  resume   End the queue pause: first resume the runs `queue pause --in-flight` paused, then the runner's next poll starts the next item
-  pool     See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
-  help     Print this message or the help of the given subcommand(s)
+  add               Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
+  status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+  wait              Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps and which usage hold it has reported
+  milestone-report  Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
+  recap             Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
+  remove            Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
+  clear             Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate, merge or ticket check is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
+  move              Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated, preparing or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
+  approve           Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
+  retry             Retry a failed item: a failed ticket run resumes from the step `queue status` recommends, keeping its finished steps, or from --from-step; --start-over starts it over with a new run instead. A run that can't be resumed is refused with the reason, and nothing changes: start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note
+  recheck           Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
+  fixing            Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
+  hold              Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
+  run               Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+  stop              Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
+  pause             Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+  resume            End the queue pause: first resume the runs `queue pause --in-flight` paused, then the runner's next poll starts the next item
+  pool              See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
+  help              Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
@@ -155,12 +156,12 @@ Example:
   conductor queue wait --repo my-repo --timeout 3600 --json
 ```
 
-## conductor queue report
+## conductor queue milestone-report
 
 ```text
 Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
 
-Usage: conductor queue report [OPTIONS] --milestone <X.Y.Z>
+Usage: conductor queue milestone-report [OPTIONS] --milestone <X.Y.Z>
 
 Options:
       --milestone <X.Y.Z>
@@ -186,6 +187,41 @@ JSON (--json), with every length in milliseconds and null for an absent value:
   idle                 stretches with nothing running: from, to, label, item (the ticket)
   tickets              ticket, queued_at, started_at, merged_at, working_ms
   chain                the tickets that set the end, first to last
+```
+
+## conductor queue recap
+
+```text
+Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
+
+Usage: conductor queue recap [OPTIONS]
+
+Options:
+      --since <DURATION|TIME>
+          The start of the window: a duration back in m, h or d (8h), or an RFC 3339 time [default: 12h]
+
+      --repo <SLUG>
+          Only this repo's items and actions [default: every repo]
+
+      --json
+          Print the recap as JSON (its fields are below)
+
+  -h, --help
+          Print help
+
+JSON (--json), with times in RFC 3339, costs in US dollars, lengths in milliseconds and null for an absent value:
+  since, until, repo   the window, and the repo with --repo (null for every repo)
+  merged               item_id, repo, ticket, title, pr_number, merged_at, ticket_run_cost_usd,
+                       prepare_run_cost_usd, merge_run_cost_usd, cost_usd (with child runs)
+  waiting              items that need a person now: item_id, repo, ticket, title, kind (gate,
+                       failed, sign_off, already_fixed, not_ready), reason, detail, since
+  agent_actions        at, kind (gate_approve, gate_reject, approve, retry, fixing, fixing_clear,
+                       recheck), actor, repo, ticket, item_id, run_id, step_name, detail, note
+  not_recorded         gate answers from before conductor recorded who answered, as agent_actions
+                       with actor not_recorded
+  events               at, kind (added, runner_started, usage_hold, failure_fixed), repo, ticket,
+                       detail
+  totals               cost_usd, run_ms, merged
 ```
 
 ## conductor queue remove
@@ -258,13 +294,16 @@ Options:
 ```text
 Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
 
-Usage: conductor queue approve <TICKET>
+Usage: conductor queue approve [OPTIONS] <TICKET>
 
 Arguments:
   <TICKET>
           The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
 
 Options:
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
   -h, --help
           Print help
 ```
@@ -296,6 +335,9 @@ Options:
       --after <TICKET>
           Wait for this queued ticket to merge (or be closed as fixed) first: the item is pending until then, and needs a person again if that ticket fails or leaves the queue. Refused when that ticket already merged: retry without it
 
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
   -h, --help
           Print help
 ```
@@ -305,13 +347,16 @@ Options:
 ```text
 Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
 
-Usage: conductor queue recheck <TICKET>
+Usage: conductor queue recheck [OPTIONS] <TICKET>
 
 Arguments:
   <TICKET>
           The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
 
 Options:
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
   -h, --help
           Print help
 ```
@@ -336,6 +381,9 @@ Options:
 
       --clear
           Remove the mark: the item is failed again and needs a person
+
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
 
   -h, --help
           Print help

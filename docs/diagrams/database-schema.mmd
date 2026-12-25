@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (114 migrations)
+%% Entity-relationship diagram for conductor.db (115 migrations)
 erDiagram
 
     _conductor_meta {
@@ -164,6 +164,21 @@ erDiagram
         text auth
         text created_at
         text updated_at
+    }
+
+    queue_actions {
+        text id PK
+        text at
+        text actor
+        text kind
+        text repo_id
+        text item_id
+        text ticket
+        text run_id
+        text step_id
+        text step_name
+        text detail
+        text note
     }
 
     queue_pool_assignments {

@@ -157,7 +157,11 @@ fn a_run_paused_on_one_build_goes_on_after_a_migration_from_its_next_step() {
         .assert()
         .success();
 
-    assert_eq!(schema_version(&conn), 115, "the resume's process migrated");
+    assert_eq!(
+        schema_version(&conn),
+        i64::from(conductor_core::db::migrations::LATEST_SCHEMA_VERSION),
+        "the resume's process migrated"
+    );
     let resumed = get_workflow_run(&conn, &root).unwrap().unwrap();
     assert_eq!(resumed.run.status, WorkflowRunStatus::Completed);
     assert!(resumed.run.pause.is_none(), "the resume ends the pause");

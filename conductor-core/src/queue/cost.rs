@@ -51,7 +51,7 @@ pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f6
 }
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
-fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
+pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
     let stored: Option<(bool, Option<f64>)> = conn
         .query_row(
             &format!(
