@@ -286,6 +286,41 @@ async fn every_waiting_gate_has_its_run_and_step() {
     fx::assert_gates_can_be_answered("GET /api/queue", &queue, &server.fixture, &in_child);
 }
 
+/// A parked item's wait offers the retries its park does (runkon/runkon#467): none for an item
+/// that waits for a sign-off, and the same ones for a failed item.
+#[tokio::test]
+async fn a_waits_retry_options_are_its_parks() {
+    let server = Server::new();
+    let (status, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{queue}");
+    let items = queue["items"].as_array().unwrap();
+    let item = |label: &str| {
+        let id = server.fixture.item(label);
+        items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("GET /api/queue has no {label}: {queue}"))
+    };
+
+    let sign_off = item(fx::SIGN_OFF);
+    assert_eq!(sign_off["wait"]["options"], json!([]), "{sign_off}");
+    assert_eq!(
+        sign_off["wait"]["options"], sign_off["park"]["options"],
+        "{sign_off}"
+    );
+
+    let failed = item(fx::FAILED);
+    let options = &failed["wait"]["options"];
+    assert!(!options.as_array().unwrap().is_empty(), "{failed}");
+    assert_eq!(*options, failed["park"]["options"], "{failed}");
+
+    for item in items {
+        if item["wait"]["options"].is_array() && item["park"]["options"].is_array() {
+            assert_eq!(item["wait"]["options"], item["park"]["options"], "{item}");
+        }
+    }
+}
+
 /// Every row of the queue and of its runner, as text.
 fn stored(conn: &Connection) -> Vec<String> {
     let mut rows = Vec::new();
