@@ -17,7 +17,9 @@ ticket not ready before it started: see
 [Checking tickets before they start](#checking-tickets-before-they-start)). The database and the
 JSON store all five as the state `parked`, and the notification is `queue.item_parked` (#3848), or
 `queue.items_not_ready` for the not-ready ones. An item closed as
-already fixed is `closed`: finished, with no PR merged.
+already fixed is `closed`: finished, with no PR merged. An item a `[[queue.finish_on_approve]]` rule
+matches is `handed_off` once approved: finished for the queue, its PR left for a person to merge
+(see [Finishing without merging](#finishing-without-merging)).
 
 ## Commands
 
@@ -128,7 +130,7 @@ already fixed is `closed`: finished, with no PR merged.
     always need a person, so they never report an answered gate. `state` doesn't change when a
     gate is answered, so a client that asks whether to bother a person should read
     `needs_person`, not `state`.
-  - **Finished items** (`merged`, `closed` and `cancelled`) are hidden, and the last line counts them, for
+  - **Finished items** (`merged`, `closed`, `handed_off` and `cancelled`) are hidden, and the last line counts them, for
     example `24 finished items hidden (use --all to show them)`. `--all` shows them.
     `conductor_queue_status` leaves them out too and returns their count in `finished_hidden`;
     its input `all: true` returns every item. `--json` always has every item.
@@ -138,7 +140,7 @@ already fixed is `closed`: finished, with no PR merged.
     the default color for `ready`, `approved` and
     `prepared`, cyan in progress (`running`, `preparing`, `merging`, and `gated` at a gate conductor decides
     itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
-    `closed`, `cancelled`). Piped output and `NO_COLOR` have no
+    `closed`, `handed_off`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
 - `GET /api/queue` of `conductor server run` shows the queue for the iPhone app, from the database
@@ -292,7 +294,7 @@ fields stay as they are. Conductor says what a state means; the client decides h
   | `needs_you` | anything with `needs_person` true that didn't fail: a person gate, a sign-off, already fixed, not ready |
   | `approved` | `approved`, `preparing`, `prepared`; `gated` without a person need during prepare; parked `held` for a person to merge (it needs nothing from the queue) |
   | `merging` | `merging` |
-  | `done` | `merged`, `closed` |
+  | `done` | `merged`, `closed`, `handed_off` |
   | `failed` | `failed`, or parked from its run or merge (not a hold), also while it is being fixed |
   | `cancelled` | `cancelled` |
 
@@ -914,15 +916,16 @@ host that answers their questions about tickets.
 | the pools: who has a place, who waits, in which order | which pool a run uses and how big it is |
 | starting a phase's run once, counting failed starts, resuming a suspended or dead run | whether an item may start (blockers, usage, the base), its worktree and its inputs |
 | moving an item on when its run ends | what the end of a run means: approved, already fixed, failed, needs a sign-off |
-| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks, the retries of a merge that failed on a transient GitHub error |
+| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge` and `finish_on_approve`, the base checks, the retries of a merge that failed on a transient GitHub error |
 
-An item goes through up to four **phases**, each with a workflow run of its own:
+An item goes through up to four of these **phases**, each with a workflow run of its own:
 
 | Phase | Run | Pool | Size |
 |---|---|---|---|
 | `check` (only an item that is checked) | `qualify-ticket-comment` | `check` | 1 |
 | `run` | the item's workflow, `ticket-to-pr` by default | `agent` | `[queue] max_concurrent` |
 | `prepare` (only in a repo with `merge-prepared`) | `prepare-merge` | `agent`, a place per agent step | `[queue] max_concurrent` |
+| `handoff` (only an item a `finish_on_approve` rule with a `workflow` matches; it replaces `prepare` and `merge`) | the rule's `workflow` | `agent`, a place per agent step | `[queue] max_concurrent` |
 | `merge` | `merge-prepared`, or `verify-and-merge` in a repo without it | `merge:<repo>/<base>`, one per repo and base branch | 1 |
 
 The pools are the built-in ones: [an assignment](#which-workflows-use-which-pool) can give each
@@ -954,7 +957,7 @@ words the result (`item_wait.rs`). An item shows one wait, the first of these th
 |---|---|
 | what a person has to answer or fix | conductor |
 | another item it is parked behind, a person who merges the PR, the retry after a transient error | conductor |
-| a blocker held for a person, `queue hold --after`, `queue retry --after`, a merge ahead, its run's place in a pool, its run's usage limit | conductor |
+| a blocker held for a person or handed off (its PR's merge), `queue hold --after`, `queue retry --after`, a merge ahead, its run's place in a pool, its run's usage limit | conductor |
 | open blockers, a conflict with the base, the queue pause | runkon |
 | a stopped runner | conductor, which also checks that the runner's process is there |
 | the usage hold of a `ready` item | conductor, from the runner's notes |
@@ -1019,9 +1022,9 @@ Right after the machine wakes from sleep every lease looks expired, so the runne
 until live engines had time to renew theirs, whatever wakes it. Then, at each poll:
 
 1. **Merges made outside the queue.** Marks `merged` an item parked at merge (`verify-and-merge`
-   refused it, it needs a sign-off, or it is held for a person to merge) whose PR a person merged
-   into its base (#3880). A held item whose PR was closed without merging is parked as failed
-   instead (#3920). The PR is the item's `pr_number`, else the PR from its worktree branch, looked
+   refused it, it needs a sign-off, or it is held for a person to merge), or `handed_off`, whose PR
+   a person merged into its base (#3880, #4076). A held or handed-off item whose PR was closed
+   without merging is parked as failed instead (#3920). The PR is the item's `pr_number`, else the PR from its worktree branch, looked
    up in the base's merged PRs. A failed run isn't asked about: its PR was never reviewed. This asks
    GitHub, so it runs at most once a minute.
 2. **Dependents.** Re-derives which queued items depend on one that failed, needs a sign-off or is
@@ -1031,8 +1034,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    the new base into the worktree of an item whose
    `queue retry --after` is due, releases or ends the merge holds
    ([Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)),
-   ends the being-fixed marks that ran out, with a notification each, and holds the PRs a person
-   merges ([Merges held for a person](#merges-held-for-a-person)).
+   ends the being-fixed marks that ran out, with a notification each, and holds or hands off the
+   PRs a person merges ([Merges held for a person](#merges-held-for-a-person),
+   [Finishing without merging](#finishing-without-merging)).
 4. **Base checks.** About once a minute reads the head of each base with `prepared` items from
    `origin`, and queues checks when it moved. Acts on the check in flight and starts the next
    ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
@@ -1566,7 +1570,8 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
 - **Kept current.** A `prepared` item gets each later change of its base merged in, built and
   pushed, and a conflict or failed build sends it back to prepare, also with no person
   ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
-- **Holds.** An item a `[[queue.hold_merge]]` rule matches doesn't prepare either. One with
+- **Holds.** An item a `[[queue.hold_merge]]` or `[[queue.finish_on_approve]]` rule matches
+  doesn't prepare either. One with
   `queue hold --after` still prepares; only its merge waits. A `merging` item can't be held.
 - **Older items and repos.** An item queued before 0.40.0 that is `approved` moves into the
   `prepare` phase at the runner's next poll. A repo whose pipeline base has no `merge-prepared`
@@ -1721,6 +1726,41 @@ before its merge launches.
 - A rule that can't be read parks the item as a failed merge instead; fix `pipeline.toml`, then
   `queue retry` it.
 
+### Finishing without merging
+
+Some PRs are approved by the pipeline but merged by a person later, after a QA pass or a release
+train: `[[queue.finish_on_approve]]` rules in `.conductor/pipeline.toml`, read from the registered
+checkout like `hold_merge` ([pipeline README](../pipeline/README.md#finishing-without-merging-queue-finish_on_approve),
+#4076). A rule has `base` (a glob over the PR's base branch), `reason`, and optionally
+`source_type` (`github`, `jira`, ...) and `workflow`. When an item's ticket run finishes approved
+and a rule matches, the item never prepares or merges and the queue pushes nothing to its branch:
+
+- **Without `workflow`** it becomes `handed_off` at once, with the rule's reason.
+- **With `workflow`** that workflow first runs on the item's worktree in a `handoff` phase, which
+  takes `agent` places and the usual usage admission like a ticket run. It gets `pr_number` when it
+  declares that input. While it runs the item shows as `running`; when it completes the item is
+  `handed_off`. When it fails the item is parked as a failed run, and `queue retry` resumes that
+  run (from its failed step, or `--from-step`), or runs the workflow again; the ticket run is not
+  run again.
+
+A `handed_off` item is finished: `queue status` hides it without `--all`, its stage is `done`, and
+STATE shows `Handed off: <reason>`. It needs no person from the queue and sends no notification.
+
+- **Dependents** don't count it as done: they stay `pending`, WAITS ON names its PR's merge, and
+  they start only once that PR merged into the base (or the ticket is otherwise done, as in
+  [When a blocker counts as done](#when-a-blocker-counts-as-done)).
+- Each poll asks GitHub about its PR, like a held item. Merged: the item becomes `merged` and its
+  dependents go on. Closed without merging: it is parked as failed, which notifies and parks its
+  dependents.
+- `queue retry` and `queue approve` refuse it; `queue remove` takes it out.
+- **Both kinds of rule matching** the same PR is a mistake in the file: the item is parked as a
+  failed merge with a reason that names the `hold_merge` rule and the `finish_on_approve` rule.
+- **An invalid rule** (an empty `base` or `reason`, an unknown key, or a `workflow` that isn't a
+  workflow name or doesn't resolve in the worktree, the repo or its pipeline base) parks the item
+  as a failed merge, as an invalid `hold_merge` does. Fix `pipeline.toml`, then `queue retry` it.
+- A binary older than 0.46.0 refuses a `pipeline.toml` with the rule (the `[queue]` table allows no
+  unknown keys), so upgrade every installed binary before adding one.
+
 ### Admission holds
 
 A usage refusal holds only launches at least as big as the refused one, until the window resets.
@@ -1813,7 +1853,7 @@ one of them must be running for it to arrive.
 
 ### When a blocker counts as done
 
-A dependent becomes `ready` when each ticket that blocks it is done: its queue item is `merged` (or `closed` as already fixed), a PR that closes it merged
+A dependent becomes `ready` when each ticket that blocks it is done: its queue item is `merged` (or `closed` as already fixed; a `handed_off` one isn't done until its PR merged), a PR that closes it merged
 into the base (GitHub), its own PR merged into the base (any tracker, #3880), or it is closed
 (as completed, for GitHub). Its own PR is its queue item's `pr_number`, else the PR from its
 item's worktree branch, else from the newest worktree conductor made for the ticket. So a Jira

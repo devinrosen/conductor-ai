@@ -11,6 +11,7 @@ mod acceptance;
 mod checks;
 mod commands;
 mod failures;
+mod handoffs;
 mod holds;
 mod merged_cleanup;
 mod merges;

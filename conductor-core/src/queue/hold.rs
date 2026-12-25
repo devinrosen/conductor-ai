@@ -90,7 +90,7 @@ pub fn may_hold(state: QueueState) -> std::result::Result<(), HoldRefusal> {
         | QueueState::Prepared => Ok(()),
         QueueState::Merging => Err(HoldRefusal::FinishStarted),
         QueueState::Parked | QueueState::Failed => Err(HoldRefusal::Parked),
-        QueueState::Merged | QueueState::Closed | QueueState::Cancelled => {
+        QueueState::Merged | QueueState::Closed | QueueState::HandedOff | QueueState::Cancelled => {
             Err(HoldRefusal::Finished)
         }
     }

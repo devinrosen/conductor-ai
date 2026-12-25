@@ -1672,15 +1672,18 @@ fn only_merged_closed_and_cancelled_items_are_finished() {
         .into_iter()
         .filter(|s| s.is_finished())
         .collect();
+    // A handed-off item (#4076) is finished too: a person merges its PR.
     assert_eq!(
         finished,
         [
             QueueState::Merged,
             QueueState::Closed,
+            QueueState::HandedOff,
             QueueState::Cancelled
         ]
     );
     // Merged and closed (as already fixed, #3891) count as done for the items waiting on them.
+    // A handed-off one doesn't: they wait for its PR to merge.
     let done: Vec<_> = QueueState::ALL
         .into_iter()
         .filter(|s| s.is_done())
@@ -2585,7 +2588,8 @@ fn snapshot_leaves_out_only_finished_items() {
     let expected: Vec<String> = tickets
         .iter()
         .zip(stored_states())
-        .filter(|(_, s)| !s.is_finished())
+        // A handed-off item stays in the snapshot: its dependents wait on its PR (#4076).
+        .filter(|(_, s)| !s.is_finished() || *s == QueueState::HandedOff)
         .map(|(t, _)| t.source_id.clone())
         .collect();
     assert_eq!(shown, expected);
@@ -2940,6 +2944,7 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
             QueueState::Merging,
             QueueState::Merged,
             QueueState::Closed,
+            QueueState::HandedOff,
         ]
     );
 }
