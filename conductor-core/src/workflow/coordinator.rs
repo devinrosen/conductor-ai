@@ -17,6 +17,7 @@ use crate::schema_config::SchemaIssue;
 use crate::worktree::WorktreeManager;
 use runkon_flow::dsl::WorkflowDef;
 
+use super::manager::lease::StartLease;
 use super::types::{
     PendingRunStart, WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone,
 };
@@ -1715,15 +1716,18 @@ fn execute_workflow(
     let setup = {
         let guard = lock_shared(&shared_conn)?;
         let setup = create_run(&guard, params, &pipeline, &mut None)?;
-        crate::workflow::update_workflow_status(
-            &guard,
-            &setup.wf_run_id,
-            WorkflowRunStatus::Running,
-            None,
-            None,
-        )?;
+        // `running` and the start's grace lease in one statement, so that no reaper sees the
+        // run running with no lease (#4441). The run was just created `pending`, with no owner.
+        if !crate::workflow::claim_pending_run(&guard, &setup.wf_run_id)? {
+            return Err(ConductorError::Workflow(format!(
+                "workflow run {} was taken before it could start",
+                setup.wf_run_id
+            )));
+        }
         setup
     };
+    // Held until the engine owns the run, however long building it takes (#4441).
+    let _start_lease = StartLease::hold(&db, &setup.wf_run_id);
     run_engine(params, None, parent, &db, &shared_conn, pipeline, setup)
 }
 
@@ -1791,6 +1795,8 @@ pub fn drive_pending_run(pending: &PendingRunStart) -> Result<Option<WorkflowRes
         tracing::info!("run {run_id} is no longer pending; leaving it to its owner");
         return Ok(None);
     }
+    // Held until the engine owns the run, however long building it takes (#4441).
+    let _start_lease = StartLease::hold(&db, run_id);
     run_engine(
         &params,
         Some(&pending.start),
@@ -2853,6 +2859,9 @@ fn resume_workflow_with(
 
         fresh_children
     };
+    // The grace lease of `mark_run_resuming`, held until the engine owns the run, however long
+    // building it takes (#4441).
+    let _start_lease = StartLease::hold(&db, &wf_run.id);
 
     // -----------------------------------------------------------------------
     // Build the FlowEngine and execution state.
