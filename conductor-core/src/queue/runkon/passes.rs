@@ -337,10 +337,7 @@ impl QueueDriver {
             ),
             ("queueing base checks", Self::queue_base_checks),
             ("storing which items are ready", Self::store_unblocked),
-            (
-                "storing which blockers are done",
-                Self::store_done_blockers,
-            ),
+            ("storing which blockers are done", Self::store_done_blockers),
             (
                 "announcing the tickets that aren't ready",
                 Self::notify_held,
@@ -1185,7 +1182,8 @@ impl QueueDriver {
             };
             let done = done_after(&item.payload.done_blockers, &answers);
             if done != item.payload.done_blockers {
-                self.host.edit(&item.id, |p| p.done_blockers = done.clone())?;
+                self.host
+                    .edit(&item.id, |p| p.done_blockers = done.clone())?;
             }
         }
         Ok(())

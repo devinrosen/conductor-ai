@@ -2442,7 +2442,11 @@ fn block_from_outside(w: &World, id: &str, n: &str) {
 /// the app and the live events go by.
 fn stored_blockers(w: &World, id: &str) -> Vec<String> {
     let entry = w.entry(id);
-    entry.waiting_on.iter().map(|b| b.source_id.clone()).collect()
+    entry
+        .waiting_on
+        .iter()
+        .map(|b| b.source_id.clone())
+        .collect()
 }
 
 /// GitHub says issue `n` is closed as completed, or not.
@@ -2522,7 +2526,10 @@ fn blocker_answers_are_kept_while_the_queue_is_paused() {
     w.poll();
     w.poll_after(61);
     assert_eq!(stored_blockers(&w, &id), ["8"]);
-    assert!(w.engines.state().created.is_empty(), "a pause starts nothing");
+    assert!(
+        w.engines.state().created.is_empty(),
+        "a pause starts nothing"
+    );
     assert_eq!(w.item(&id).state, QueueState::Pending);
     assert_eq!(check_of(&w, &id), Some(crate::queue::CheckState::Due));
 }
@@ -2606,7 +2613,11 @@ fn a_failed_lookup_keeps_what_was_stored_and_a_reopened_blocker_comes_back() {
 
     w.github.lock().unwrap().failing_closed.insert("7".into());
     w.poll_after(61);
-    assert_eq!(stored_blockers(&w, &id), ["8"], "kept after a failed lookup");
+    assert_eq!(
+        stored_blockers(&w, &id),
+        ["8"],
+        "kept after a failed lookup"
+    );
 
     w.github.lock().unwrap().failing_closed.clear();
     close_completed(&w, "7", false);
