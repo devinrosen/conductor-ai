@@ -113,12 +113,32 @@ impl QueueActionKind {
 
 /// The name serde gives a unit variant: the one place a variant's name is written, so the
 /// column, the JSON and the parse can't disagree.
+///
+/// A value that serde doesn't write as a plain string (a variant that isn't a unit one, a failed
+/// serialization) is logged and named [`UNNAMED`], never stored as an empty name.
 pub(crate) fn serde_name<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(name)) => name,
-        _ => String::new(),
+        Ok(other) => {
+            tracing::error!(
+                ty = std::any::type_name::<T>(),
+                %other,
+                "queue: a name that serde doesn't write as a string"
+            );
+            UNNAMED.to_string()
+        }
+        Err(e) => {
+            tracing::error!(
+                ty = std::any::type_name::<T>(),
+                "queue: a name that serde can't write: {e}"
+            );
+            UNNAMED.to_string()
+        }
     }
 }
+
+/// The name given when serde can't name a value.
+pub(crate) const UNNAMED: &str = "unknown";
 
 /// The unit variant that serde names `name`.
 pub(crate) fn from_serde_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
@@ -426,6 +446,13 @@ mod tests {
         assert_eq!(QueueActionKind::parse("unknown"), None);
         assert_eq!(Actor::Agent.name(), "agent");
         assert_eq!(Actor::Person.to_string(), "person");
+    }
+
+    #[test]
+    fn a_value_serde_cannot_write_as_a_string_is_named_unknown_not_empty() {
+        assert_eq!(serde_name(&5), UNNAMED);
+        assert_eq!(serde_name(&(Actor::Agent, 1)), UNNAMED);
+        assert_eq!(serde_name(&Actor::Agent), "agent");
     }
 
     #[test]
