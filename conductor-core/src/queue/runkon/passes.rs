@@ -307,7 +307,10 @@ impl QueueDriver {
     /// Take `disk_hold` as the hold stored in the notes, which a start leaves for the first poll to
     /// read again. Without it the driver's notes (none) equal a poll that finds room, and the
     /// stored hold would never be cleared (#4449).
-    pub(super) fn with_stored_disk_hold(mut self, disk_hold: Option<crate::queue::DiskHold>) -> Self {
+    pub(super) fn with_stored_disk_hold(
+        mut self,
+        disk_hold: Option<crate::queue::DiskHold>,
+    ) -> Self {
         self.notes.disk_hold = disk_hold;
         self
     }

@@ -234,7 +234,9 @@ pub(super) fn start_driver(
     clear_stopped(conn)?;
     // An item that was in flight when its ticket was deleted is still there.
     forget_deleted_tickets(conn, "the runner's start");
-    Ok(Started::Runner(Box::new(QueueDriver::new(host, runner).with_stored_disk_hold(disk_hold))))
+    Ok(Started::Runner(Box::new(
+        QueueDriver::new(host, runner).with_stored_disk_hold(disk_hold),
+    )))
 }
 
 /// The runner's queue store, which renews its leases, on a connection of its own that conductor
