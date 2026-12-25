@@ -20,7 +20,10 @@
 // reach its parent, so iterate-pr's `while push.pushed_new_commits` loops again after a device
 // fix, and that cycle's review-scope gives the new commit an incremental review. When nothing was
 // pushed, the parent's latest push is its own end-of-cycle push, which pushed nothing, and the
-// loop ends. The fix is not reviewed here: iterate-pr's next cycle does it. Callers with no such
+// loop ends. A pass with nothing to push is recorded in the PR body all the same, by
+// record-verified-head (update-pr-smokes with ONLY_PR_HEAD, #4412), when it is a pass of exactly
+// the PR's head on a clean tree, so prepare-merge doesn't run the same checks again. The fix is
+// not reviewed here: iterate-pr's next cycle does it. Callers with no such
 // loop (quick-fix-pr, prepare-merge) call verify-at-approval-review.wf, which reviews the fix
 // itself; it is a separate workflow because calling review-pr from this one would nest past the
 // depth cap of 5 under iterate-pr (iterate-feature -> ticket-to-pr -> iterate-pr -> here ->
@@ -97,6 +100,20 @@ workflow verify-at-approval {
         env = {
           PR_NUMBER      = "{{pr_number}}"
           PRIOR_CONTEXTS = "{{prior_contexts}}"
+        }
+      }
+    }
+
+    // Nothing to push: verify passed on the PR's head as it is. Record that pass in the PR body
+    // so prepare-merge's acceptance-checks and merged-suites don't run the same checks again
+    // (#4412). ONLY_PR_HEAD writes only a record of exactly the PR's head on a clean tree.
+    unless unpushed-commits.has_unpushed_commits {
+      script record-verified-head {
+        run = ".conductor/scripts/update-pr-smokes"
+        env = {
+          PR_NUMBER      = "{{pr_number}}"
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+          ONLY_PR_HEAD   = "true"
         }
       }
     }

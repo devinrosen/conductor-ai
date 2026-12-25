@@ -2,7 +2,9 @@
 # update-pr-smokes.sh — put the cycle's workflow smokes (#3453), verify's record of the commit
 # it tested (#4022) and the updated proof of the criteria (#4365) in the PR description.
 #
-# iterate-pr and quick-fix-pr run this after push. verify.sh ran the dry-run smokes for a .wf/.wft change
+# iterate-pr and quick-fix-pr run this after push, and verify-at-approval(-review) after a push
+# of a device fix and, with ONLY_PR_HEAD, after a verify that passed with nothing to push (#4412).
+# verify.sh ran the dry-run smokes for a .wf/.wft change
 # in this cycle and recorded them in its structured output; pr-body.sh (PR_BODY_SECTION=smokes)
 # renders them as the `## Smokes` section. This replaces that section in the PR body, or
 # inserts it before `## Risks and open questions`, else before a trailing `Closes #N` line,
@@ -24,14 +26,22 @@
 # (PR_BODY_SECTION=proof) renders it, lib-criteria-proof.sh splices it. Without one, the list
 # in the body stays as it is. All sections go in with one `gh pr edit`.
 #
+# ONLY_PR_HEAD=true (#4412) is for a verify that passed with nothing to push: the body changes
+# only when the rendered `## Verification` carries a full verify's record (a quick check's
+# section doesn't count) whose commit is this checkout's HEAD and the PR's head on GitHub, and no
+# tracked file has changes (verify's own rule for `tested_sha`). Otherwise the whole body stays
+# as it is, smokes and proof too, and the step says why. It doesn't look at isCrossRepository:
+# every reader of the record (verified-sha.sh --pr) refuses a fork's record already.
+#
 # Since #3708 the splice is `conductor pipeline pr-body --section <s> --replace-in`
 # (conductor-core's pipeline::pr_body, conductor 0.29.0 or later; `--section verification`
 # 0.34.1), given the section pr-body.sh rendered, so a repo override of pr-body.sh still
 # decides the text. Every other line of the body is kept as it was.
 #
-# Env: PR_NUMBER, PRIOR_CONTEXTS. Never fails the run: a gh error, or a conductor that can't
-# splice, warns on stderr and exits 0 (the smokes and the record are in verify's step output
-# either way); a splice that fails for one section still lets the other through.
+# Env: PR_NUMBER, PRIOR_CONTEXTS, ONLY_PR_HEAD (true or 1 turns it on). Never fails the run: a
+# gh error, or a conductor that can't splice, warns on stderr and exits 0 (the smokes and the
+# record are in verify's step output either way); a splice that fails for one section still
+# lets the other through.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -44,6 +54,8 @@ source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 source "$(lib_path lib-check-text.sh)" || exit 1
 # shellcheck source=lib-criteria-proof.sh
 source "$(lib_path lib-criteria-proof.sh)" || exit 1
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -92,6 +104,61 @@ case "${RENDERED}" in
   "${PROOF_HEADING}"*"<!-- conductor:criteria-proof "*) proof="${RENDERED}" ;;
 esac
 
+# only_pr_head — with ONLY_PR_HEAD, exit 0 with the reason unless the record is of exactly the
+# PR's head on a clean tree (#4412).
+only_pr_head() {
+  local head tested pr_head dirty
+  head=$(git rev-parse HEAD 2>/dev/null | tr 'A-F' 'a-f')
+  if [ -z "${verification}" ] || [ "${quick}" -eq 1 ]; then
+    emit "No verify record for HEAD; PR body unchanged."
+    exit 0
+  fi
+  if [ -z "${head}" ]; then
+    echo "WARNING: git can't read HEAD; not updating the PR body" >&2
+    emit "Could not read HEAD; PR body unchanged."
+    exit 0
+  fi
+  printf '%s\n' "${verification}" > "${section_file}"
+  if ! tested=$(lib_run "$(lib_path verified-sha)" --body-file "${section_file}" --head "${head}"); then
+    tested=$(jq -r '.verified_sha // ""' <<< "${tested}" 2>/dev/null)
+    if [ -n "${tested}" ]; then
+      emit "verify tested ${tested:0:7}, not HEAD ${head:0:7}; PR body unchanged."
+    else
+      emit "verify's record names no commit; PR body unchanged."
+    fi
+    exit 0
+  fi
+  dirty=$(git status --porcelain --untracked-files=no 2>/dev/null) || dirty="git status failed"
+  if [ -n "${dirty}" ]; then
+    emit "The tree has changes ($(dirty_files --untracked-files=no)); PR body unchanged."
+    exit 0
+  fi
+  if [ -z "${pr}" ] || [ "${pr#\{\{}" != "${pr}" ]; then
+    echo "WARNING: no PR_NUMBER; not updating the PR body" >&2
+    emit "No PR number; PR body not updated."
+    exit 0
+  fi
+  if ! pr_head=$(gh_retry gh pr view "${pr}" --json headRefOid --jq .headRefOid); then
+    echo "WARNING: could not read the head of PR #${pr}; not updating its body" >&2
+    emit "Could not read the head of PR #${pr}; PR body unchanged."
+    exit 0
+  fi
+  pr_head=$(printf '%s' "${pr_head}" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+  if [ "${pr_head}" != "${head}" ]; then
+    emit "HEAD ${head:0:7} is not the head of PR #${pr} (${pr_head:0:7}); PR body unchanged."
+    exit 0
+  fi
+}
+
+pr="${PR_NUMBER:-}"
+body_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-body.XXXXXX")
+section_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-section.XXXXXX")
+trap 'rm -f "${body_file}" "${section_file}"' EXIT
+
+case "${ONLY_PR_HEAD:-}" in
+  true | 1) only_pr_head ;;
+esac
+
 if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ]; then
   if [ "${smokes_rc}" -ne 0 ]; then
     emit "Could not render smokes; PR body not updated."
@@ -101,7 +168,6 @@ if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ]; then
   exit 0
 fi
 
-pr="${PR_NUMBER:-}"
 if [ -z "${pr}" ] || [ "${pr#\{\{}" != "${pr}" ]; then
   echo "WARNING: no PR_NUMBER; not updating the PR body" >&2
   emit "No PR number; PR body not updated."
@@ -113,10 +179,6 @@ if ! body=$(gh_retry gh pr view "${pr}" --json body --jq .body); then
   emit "Could not read PR #${pr}; PR body not updated."
   exit 0
 fi
-
-body_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-body.XXXXXX")
-section_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-section.XXXXXX")
-trap 'rm -f "${body_file}" "${section_file}"' EXIT
 
 # verified-sha exits 0 when the body's record names the commit (#4367): verify passed it whole.
 if [ "${quick}" -eq 1 ]; then

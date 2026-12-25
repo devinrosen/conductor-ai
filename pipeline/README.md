@@ -2131,8 +2131,13 @@ record it reads, and the helper a recipe or script can use itself (#4022).
 - **When it is refreshed.** `ticket-to-pr` writes it when it opens the PR. After each
   `iterate-pr` and `quick-fix-pr` push, `update-pr-smokes.sh` rewrites it from the latest verify,
   in the same body edit as `## Smokes`; a round whose verify recorded no commit leaves it as it
-  was. A base merge (merge-prepared's `sync-base`, the queue's base check) doesn't rewrite it,
-  and the merge commit never equals the recorded SHA.
+  was. When `verify-at-approval.wf` or `verify-at-approval-review.wf` runs the device stage and
+  has nothing to push, its `record-verified-head` step runs `update-pr-smokes.sh` with
+  `ONLY_PR_HEAD=true` (#4412): it rewrites the section only when verify tested exactly this
+  checkout's HEAD, that is the PR's head on GitHub, and no tracked file has changes, so
+  `prepare-merge`'s `acceptance-checks` skips the checks that pass passed; otherwise it leaves
+  the whole body as it is. A base merge (merge-prepared's `sync-base`, the queue's base check)
+  doesn't rewrite it, and the merge commit never equals the recorded SHA.
 - **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`. A repo
   that pins the base has no copy under `.conductor/scripts/`: the script is in the base cache.
   In a repo without `.conductor/verify.toml`, `verify-and-merge` gives `verify-acceptance` its full
