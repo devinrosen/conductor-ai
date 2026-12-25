@@ -23,10 +23,9 @@ pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
 pub use pending::*;
 pub use queue::{
-    fire_needs_conductor, fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked,
-    fire_queue_items_not_ready, fire_release_ready, fire_release_started, NeedsConductorArgs,
-    NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs,
-    ReleaseReadyArgs, ReleaseStartedArgs,
+    fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready,
+    NeedsConductorArgs, NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs,
+    QueueParkedArgs, ReleaseReadyArgs, ReleaseStartedArgs,
 };
 pub use runkon_notify::HookRunner;
 pub use runs::*;

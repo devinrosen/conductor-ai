@@ -260,6 +260,14 @@ pub struct AfterRelease {
     pub open_at_ship: Vec<String>,
 }
 
+impl AfterRelease {
+    /// Whether the item still waits for the release: it didn't ship, and the item isn't over
+    /// (`finished`). The one place that decides it.
+    pub fn waiting(&self, finished: bool) -> bool {
+        !self.shipped && !finished
+    }
+}
+
 /// The payload of a runkon queue item: conductor's data that runkon has no field for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConductorItem {

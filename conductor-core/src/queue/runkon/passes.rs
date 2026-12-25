@@ -56,6 +56,7 @@ use super::mapping::{
 };
 use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
+use crate::notify::queue::{needs_conductor_event, release_ready_event, release_started_event};
 use crate::notify::{NeedsConductorArgs, ReleaseReadyArgs, ReleaseStartedArgs};
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
@@ -69,8 +70,8 @@ use crate::queue::readiness::{
 };
 use crate::queue::release_wait::{
     is_ready, lacks_reason, needs_newer, ready_key, release_tag, release_version, ticket_milestone,
-    BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr, ReleaseState,
-    RELEASE_PREFIX,
+    BaseNeeds, BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr,
+    ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
@@ -272,6 +273,9 @@ impl DriverReport {
 /// One pass around a poll.
 type Pass = fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
 
+/// How long what a pipeline base needs of conductor is reused before it is read again.
+const MIN_CONDUCTOR_REREAD: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// runkon's runner with the passes it has no question for. One per process, like the runner:
 /// what it remembers between polls isn't stored, and a restart starts over.
 pub struct QueueDriver {
@@ -302,6 +306,10 @@ pub struct QueueDriver {
     /// What the last release watch found, for the notes.
     releases: Vec<QueueRelease>,
     needs_conductor: Vec<NeedsConductor>,
+    /// What the pipeline base of each (repo id, base branch) needs, and when it was read. Reading
+    /// resolves the base and may download it, so a result, a failure too, is reused for
+    /// [`MIN_CONDUCTOR_REREAD`].
+    min_conductor_read: HashMap<(String, String), (DateTime<Utc>, Option<BaseNeeds>)>,
 }
 
 impl QueueDriver {
@@ -324,6 +332,7 @@ impl QueueDriver {
             shipped_releases: HashSet::new(),
             releases: Vec::new(),
             needs_conductor: Vec::new(),
+            min_conductor_read: HashMap::new(),
         }
     }
 
@@ -1108,12 +1117,11 @@ impl QueueDriver {
             .pairs()
             .filter(|(item, view)| {
                 view.repo_id == repo.id
-                    && !item.is_done()
                     && item
                         .payload
                         .after_release
                         .as_ref()
-                        .is_some_and(|w| w.version == version && !w.shipped)
+                        .is_some_and(|w| w.version == version && w.waiting(item.is_done()))
             })
             .collect();
         let mut watch = QueueRelease {
@@ -1157,15 +1165,15 @@ impl QueueDriver {
                 _ => String::new(),
             };
             let merged = states.iter().filter(|s| **s == QueueState::Merged).count();
-            host.announce_release_ready(
+            host.announce_event(
                 conn,
                 &ready_key(&repo.id, version, &members),
-                &ReleaseReadyArgs {
+                &release_ready_event(&ReleaseReadyArgs {
                     repo_slug: &repo.slug,
                     version,
                     milestone_url: &milestone_url,
                     merged,
-                },
+                }),
             );
         }
         // A ticket moved to another milestone while queued is flagged, never moved.
@@ -1236,15 +1244,15 @@ impl QueueDriver {
                             repo.slug,
                             open_issues.join("; ")
                         );
-                        host.announce_release_started(
+                        host.announce_event(
                             conn,
                             &format!("release-started:{}:{version}:{branch}", repo.id),
-                            &ReleaseStartedArgs {
+                            &release_started_event(&ReleaseStartedArgs {
                                 repo_slug: &repo.slug,
                                 version,
                                 branch,
                                 open_issues,
-                            },
+                            }),
                         );
                     }
                 }
@@ -1275,7 +1283,7 @@ impl QueueDriver {
                 .payload
                 .after_release
                 .as_ref()
-                .is_some_and(|w| !w.shipped);
+                .is_some_and(|w| w.waiting(item.is_done()));
             if !unstarted || branch_missing {
                 continue;
             }
@@ -1302,13 +1310,28 @@ impl QueueDriver {
                     continue;
                 }
             };
-            let base_needs = match host.launcher.pipeline_min_conductor(&repo, &base) {
-                Ok(Some(base_needs)) if needs_newer(&base_needs, build) => base_needs,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::warn!("queue: reading the pipeline base of {base}: {e}");
-                    continue;
+            let key = (repo_id.clone(), base.clone());
+            let now = host.now();
+            let reread = chrono::Duration::from_std(MIN_CONDUCTOR_REREAD).unwrap_or_default();
+            let found = match self.min_conductor_read.get(&key) {
+                Some((at, found)) if now - *at < reread => found.clone(),
+                _ => {
+                    // A failure is kept as "needs nothing" for the same time, so an unreachable
+                    // base isn't fetched again every poll.
+                    let found = host
+                        .launcher
+                        .pipeline_min_conductor(&repo, &base)
+                        .unwrap_or_else(|e| {
+                            tracing::warn!("queue: reading the pipeline base of {base}: {e}");
+                            None
+                        });
+                    self.min_conductor_read.insert(key, (now, found.clone()));
+                    found
                 }
+            };
+            let base_needs = match found {
+                Some(base_needs) if needs_newer(&base_needs, build) => base_needs,
+                _ => continue,
             };
             let need = NeedsConductor {
                 repo_id: repo_id.clone(),
@@ -1317,17 +1340,17 @@ impl QueueDriver {
                 min_conductor: base_needs.min_conductor.clone(),
                 build: build.to_string(),
             };
-            host.announce_needs_conductor(
+            host.announce_event(
                 conn,
                 &format!("needs-conductor:{}:{build}", base_needs.min_conductor),
-                &NeedsConductorArgs {
+                &needs_conductor_event(&NeedsConductorArgs {
                     repo_slug: &repo.slug,
                     base_branch: &base,
                     base_version: &base_needs.base_version,
                     min_conductor: &base_needs.min_conductor,
                     build,
                     items: &labels,
-                },
+                }),
             );
             held.insert((repo_id, base), need.text());
             needs.push(need);
@@ -1685,7 +1708,7 @@ fn watched_releases(
             .payload
             .after_release
             .as_ref()
-            .filter(|w| !w.shipped && !item.is_done())
+            .filter(|w| w.waiting(item.is_done()))
             .map(|w| w.version.clone());
         let targets = release_version(&view.base_branch)
             .map(str::to_string)

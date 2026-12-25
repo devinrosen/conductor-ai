@@ -619,10 +619,10 @@ impl Shared {
     /// What `item` waits for, if it was added `--after-release` and that release hasn't shipped:
     /// the release, with what the runner last found of it (#3819).
     fn release_wait(&self, item: &QueueItem) -> Option<String> {
-        let wait = item.after_release.as_ref().filter(|w| !w.shipped)?;
-        if item.state.is_finished() {
-            return None;
-        }
+        let wait = item
+            .after_release
+            .as_ref()
+            .filter(|w| w.waiting(item.state.is_finished()))?;
         let found = self
             .notes
             .releases

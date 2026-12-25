@@ -2127,7 +2127,11 @@ impl ConductorQueueHost {
         }
         let payload = &item.payload;
         let state = self.state();
-        if let Some(wait) = payload.after_release.as_ref().filter(|w| !w.shipped) {
+        if let Some(wait) = payload
+            .after_release
+            .as_ref()
+            .filter(|w| w.waiting(item.is_done()))
+        {
             let found = state
                 .release_states
                 .get(&(payload.repo_id.clone(), wait.version.clone()));

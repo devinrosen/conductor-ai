@@ -429,7 +429,7 @@ pub fn fire_pool_or_run_event(
 
 /// Fire `event` of `kind` through the configured sinks, deduped on `(dedup_key, kind)`. Does
 /// nothing when no notification sink is configured.
-fn fire_queue_event(
+pub(crate) fn fire_queue_event(
     conn: &rusqlite::Connection,
     config: &NotificationConfig,
     notify_hooks: NotifyHooks<'_>,
@@ -513,72 +513,5 @@ pub fn fire_queue_items_not_ready(
         dedup_key,
         &event,
         QUEUE_ITEMS_NOT_READY,
-    );
-}
-
-/// Fire `queue.release_ready` for `args`, deduped on `(dedup_key, "queue.release_ready")`: the key
-/// names the milestone's issues, so the release is announced again only when they changed. Does
-/// nothing when no notification sink is configured.
-pub fn fire_release_ready(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    dedup_key: &str,
-    args: &ReleaseReadyArgs<'_>,
-) {
-    let event = release_ready_event(args);
-    fire_queue_event(
-        conn,
-        config,
-        notify_hooks,
-        dedup_store,
-        dedup_key,
-        &event,
-        QUEUE_RELEASE_READY,
-    );
-}
-
-/// Fire `queue.release_started` for `args`, deduped on `(dedup_key, "queue.release_started")`.
-/// Does nothing when no notification sink is configured.
-pub fn fire_release_started(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    dedup_key: &str,
-    args: &ReleaseStartedArgs<'_>,
-) {
-    let event = release_started_event(args);
-    fire_queue_event(
-        conn,
-        config,
-        notify_hooks,
-        dedup_store,
-        dedup_key,
-        &event,
-        QUEUE_RELEASE_STARTED,
-    );
-}
-
-/// Fire `queue.needs_conductor` for `args`, deduped on `(dedup_key, "queue.needs_conductor")`.
-/// Does nothing when no notification sink is configured.
-pub fn fire_needs_conductor(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    dedup_key: &str,
-    args: &NeedsConductorArgs<'_>,
-) {
-    let event = needs_conductor_event(args);
-    fire_queue_event(
-        conn,
-        config,
-        notify_hooks,
-        dedup_store,
-        dedup_key,
-        &event,
-        QUEUE_NEEDS_CONDUCTOR,
     );
 }
