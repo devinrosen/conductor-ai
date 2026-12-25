@@ -1183,7 +1183,8 @@ impl QueueDriver {
                 }
             };
             if let Some(done) = stored_done_after(&item.payload.done_blockers, &answers) {
-                self.host.edit(&item.id, |p| p.done_blockers = done.clone())?;
+                self.host
+                    .edit(&item.id, |p| p.done_blockers = done.clone())?;
             }
         }
         Ok(())
