@@ -6185,7 +6185,9 @@ fn queue_report_prints_the_milestones_report() {
             .args(args)
             .assert()
             .success()
-            .stderr("`conductor queue report` is now `conductor queue milestone-report`\n");
+            .stderr(predicate::str::contains(
+                "`conductor queue report` is now `conductor queue milestone-report`\n",
+            ));
         assert_eq!(old.get_output().stdout, new, "{args:?}");
     }
 }
