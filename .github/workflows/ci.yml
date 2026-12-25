@@ -201,11 +201,11 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: echo "ran on this commit"
 
-  # The tests are built once (Test Build) and run in two halves (Test (1/2), Test (2/2)) from
-  # the nextest archive; the job named Test, the required check, passes only when the build
-  # succeeded and both halves passed or were skipped (#4234). The halves also record the SQL
-  # they run, and Test waits for Query Plans, which checks its query plans (#4340). Test Build
-  # builds with line tables only, which makes the archive smaller (#4419).
+  # The tests are built once (Test Build) and run in three partitions (Test (1/3) to Test (3/3),
+  # #4419) from the nextest archive; the job named Test, the required check, passes only when the
+  # build succeeded and every partition passed or was skipped (#4234). The partitions also record
+  # the SQL they run, and Test waits for Query Plans, which checks its query plans (#4340). Test
+  # Build builds with line tables only, which makes the archive smaller (#4419).
   test-build:
     name: Test Build
     needs: [changes]
@@ -285,7 +285,7 @@ jobs:
           if-no-files-found: error
 
   test-partition:
-    name: Test (${{ matrix.partition }}/2)
+    name: Test (${{ matrix.partition }}/3)
     needs: [test-build]
     if: needs.test-build.outputs.has_tests == 'true'
     runs-on: ubuntu-latest
@@ -293,7 +293,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2]
+        partition: [1, 2, 3]
     steps:
       # Tests read workspace files (docs/api, docs/cli, templates, .config/nextest.toml), so the
       # archive runs against a checkout of the same commit.
@@ -308,7 +308,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-archive
-      - name: cargo nextest run (partition ${{ matrix.partition }}/2)
+      - name: cargo nextest run (partition ${{ matrix.partition }}/3)
         run: |
           export CONDUCTOR_SQL_RECORD_DIR="$RUNNER_TEMP/sql-records"
           mkdir -p "$CONDUCTOR_SQL_RECORD_DIR"
@@ -317,7 +317,7 @@ jobs:
           mkdir "$TMPDIR"
           # The ci profile also writes the results as JUnit (#4364).
           cargo nextest run --profile ci --archive-file nextest-archive.tar.zst \
-            --workspace-remap . --partition hash:${{ matrix.partition }}/2
+            --workspace-remap . --partition hash:${{ matrix.partition }}/3
       # Also after a failure: the merge workflow then names the failed tests.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
@@ -411,18 +411,18 @@ jobs:
           overwrite: true
       # A matrix job's result is failure when any leg fails, cancelled when any leg is
       # cancelled, skipped when its `if` was false (no crate to test) and success otherwise.
-      - name: Both halves and the query plans passed or were skipped
+      - name: All partitions and the query plans passed or were skipped
         env:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.test-build.result }}
-          HALVES: ${{ needs.test-partition.result }}
+          PARTITIONS: ${{ needs.test-partition.result }}
           PLANS: ${{ needs.query-plans.result }}
         run: |
-          echo "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/2, 2/2): $HALVES, Query Plans: $PLANS"
+          echo "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/3, 2/3, 3/3): $PARTITIONS, Query Plans: $PLANS"
           ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
           [ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }
           [ "$BUILD" = success ] || { echo "Test Build did not succeed"; exit 1; }
-          ok "$HALVES" || { echo "a test partition failed or was cancelled"; exit 1; }
+          ok "$PARTITIONS" || { echo "a test partition failed or was cancelled"; exit 1; }
           ok "$PLANS" || { echo "Query Plans failed or was cancelled"; exit 1; }
 
   validate-workflows:

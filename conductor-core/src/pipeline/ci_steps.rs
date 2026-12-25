@@ -257,3 +257,77 @@ fn the_test_job_uploads_the_passed_tests_and_still_decides() {
         );
     }
 }
+
+/// The test partitions agree on their count K in the matrix, the job name and nextest's
+/// `--partition` (#4419), and the required check `Test` still waits for the build, every
+/// partition and Query Plans, so a failure of any of them fails it.
+#[test]
+fn the_test_partitions_agree_on_their_count_and_test_waits_for_them() {
+    let ci: Value = serde_yml::from_str(&ci_yml()).unwrap();
+    let job = |name: &str| ci.get("jobs").and_then(|j| j.get(name)).unwrap().clone();
+    let needs = |name: &str| {
+        job(name)
+            .get("needs")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let partition = job("test-partition");
+    let matrix: Vec<u64> = partition
+        .get("strategy")
+        .and_then(|s| s.get("matrix"))
+        .and_then(|m| m.get("partition"))
+        .and_then(Value::as_sequence)
+        .unwrap()
+        .iter()
+        .map(|p| p.as_u64().unwrap())
+        .collect();
+    let k = matrix.len() as u64;
+    assert!(k >= 2, "{matrix:?}");
+    assert_eq!(matrix, (1..=k).collect::<Vec<_>>());
+    assert_eq!(
+        text(&partition, "name"),
+        format!("Test (${{{{ matrix.partition }}}}/{k})")
+    );
+    let runs = partition
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .unwrap()
+        .iter()
+        .filter(|s| text(s, "run").contains("cargo nextest run "))
+        .map(|s| text(s, "run").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(
+        runs[0].contains(&format!("--partition hash:${{{{ matrix.partition }}}}/{k}")),
+        "{}",
+        runs[0]
+    );
+
+    for want in ["test-build", "test-partition", "query-plans"] {
+        assert!(needs("test").iter().any(|n| n == want), "test needs {want}");
+    }
+    assert!(needs("query-plans").iter().any(|n| n == "test-partition"));
+    let test = job("test");
+    assert_eq!(text(&test, "if"), "always()");
+    let verdict = test
+        .get("steps")
+        .and_then(Value::as_sequence)
+        .and_then(|s| s.last())
+        .unwrap();
+    let env = verdict.get("env").unwrap();
+    assert_eq!(text(env, "BUILD"), "${{ needs.test-build.result }}");
+    assert_eq!(text(env, "PARTITIONS"), "${{ needs.test-partition.result }}");
+    assert_eq!(text(env, "PLANS"), "${{ needs.query-plans.result }}");
+    let run = text(verdict, "run");
+    for check in [
+        r#"[ "$BUILD" = success ]"#,
+        r#"ok "$PARTITIONS" ||"#,
+        r#"ok "$PLANS" ||"#,
+    ] {
+        assert!(run.contains(check), "{check} in {run}");
+    }
+}
