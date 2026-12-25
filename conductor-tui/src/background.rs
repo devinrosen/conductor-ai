@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -10,11 +11,8 @@ use conductor_core::config::{db_path, load_config, Config};
 use conductor_core::db::open_database;
 use conductor_core::error::ConductorError;
 use conductor_core::github;
-use conductor_core::github_app;
-use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::repo::RepoManager;
-use conductor_core::ticket_source::TicketSource;
-use conductor_core::tickets::{TicketInput, TicketSyncer};
+use conductor_core::tickets::{LiveFetch, RepoTarget, SourceSync, TicketSyncer};
 use conductor_core::workflow::WorkflowHistory;
 use conductor_core::worktree::{MergedCleanup, WorktreeManager};
 use rusqlite::Connection;
@@ -863,12 +861,52 @@ pub fn spawn_stale_process_poller(tx: BackgroundSender, interval: Duration) {
     });
 }
 
-/// Spawn the ticket sync timer. Syncs all repos every `interval`.
-pub fn spawn_ticket_sync(tx: BackgroundSender, interval: Duration) {
-    thread::spawn(move || loop {
-        thread::sleep(interval);
-        sync_all_tickets(&tx);
-    });
+/// Spawn the ticket sync timer: every `minutes`, sync all repos, unless an API server runs on
+/// this home, whose own timer syncs them. No thread, and `None`, when `minutes` is 0.
+pub fn spawn_ticket_sync(
+    tx: BackgroundSender,
+    db: PathBuf,
+    minutes: u32,
+) -> Option<thread::JoinHandle<()>> {
+    let Some(period) = conductor_core::tickets::sync_timer_period(minutes) else {
+        tracing::info!("ticket sync timer is off (sync_interval_minutes = 0)");
+        return None;
+    };
+    Some(thread::spawn(move || {
+        let mut synced_by = None;
+        loop {
+            thread::sleep(period);
+            timer_tick(
+                &mut synced_by,
+                || conductor_core::process_registry::running_server().map(|server| server.pid),
+                || sync_all_tickets(&tx, &db),
+            );
+        }
+    }))
+}
+
+/// One tick of the TUI's ticket-sync timer: `sync` unless `server_pid` finds an API server.
+/// `synced_by` is who synced at the last tick: the server with this pid, or with `Some(None)`
+/// this TUI. Which one is logged only when it changes. Returns whether this tick synced.
+fn timer_tick(
+    synced_by: &mut Option<Option<u32>>,
+    server_pid: impl Fn() -> Option<u32>,
+    sync: impl FnOnce(),
+) -> bool {
+    let server = server_pid();
+    if synced_by.replace(server) != Some(server) {
+        match server {
+            Some(pid) => {
+                tracing::info!("leaving the ticket sync timer to the API server (pid {pid})")
+            }
+            None => tracing::info!("no API server is running: the TUI syncs tickets on a timer"),
+        }
+    }
+    if server.is_some() {
+        return false;
+    }
+    sync();
+    true
 }
 
 /// Spawn a one-shot ticket sync for all repos. Sends per-repo
@@ -876,168 +914,50 @@ pub fn spawn_ticket_sync(tx: BackgroundSender, interval: Duration) {
 /// `TicketSyncDone` when all repos have been processed.
 pub fn spawn_ticket_sync_once(tx: BackgroundSender) {
     thread::spawn(move || {
-        sync_all_tickets(&tx);
+        sync_all_tickets(&tx, &db_path());
         if !tx.send(Action::TicketSyncDone) {
             tracing::warn!("failed to send TicketSyncDone: channel closed");
         }
     });
 }
 
-fn sync_all_tickets(tx: &BackgroundSender) {
-    let db = db_path();
-    let Ok(conn) = open_database(&db) else { return };
+/// Sync all repos with [`conductor_core::tickets::sync_all_repos`], sending an action for each
+/// source. Stops when the channel is closed.
+fn sync_all_tickets(tx: &BackgroundSender, db: &Path) {
+    let Ok(conn) = open_database(db) else { return };
     let Ok(config) = load_config() else { return };
-
-    let repo_mgr = RepoManager::new(&conn, &config);
-    let Ok(repos) = repo_mgr.list() else { return };
-
-    let syncer = TicketSyncer::new(&conn).with_hooks(config.notify_hooks());
-    let source_mgr = IssueSourceManager::new(&conn);
-
-    for repo in repos {
-        let repo_owner = github::parse_github_remote(&repo.remote_url)
-            .map(|(o, _)| o)
-            .unwrap_or_default();
-        let token_res =
-            github_app::resolve_named_app_token(&config, None, &repo_owner, "github-issues-sync");
-        let token = token_res.token();
-        if !sync_sources_for_repo(
-            tx,
-            &conn,
-            &syncer,
-            &source_mgr,
-            &repo.id,
-            &repo.slug,
-            &repo.remote_url,
-            token,
-        ) {
-            return;
-        }
+    if let Err(e) =
+        conductor_core::tickets::sync_all_repos(&conn, &config, |s| send_source_sync(tx, s))
+    {
+        tracing::warn!("ticket sync failed: {e}");
     }
 }
 
-/// Sync issues for a single repo using the given fetch closure, returning the appropriate Action.
-fn sync_repo(
-    syncer: &TicketSyncer,
-    repo_id: &str,
-    repo_slug: &str,
-    source_type: &str,
-    fetch: impl FnOnce() -> Result<Vec<TicketInput>, ConductorError>,
-) -> Action {
-    match fetch() {
-        Ok(tickets) => {
-            let synced_ids: Vec<&str> = tickets.iter().map(|t| t.source_id.as_str()).collect();
-            match syncer.upsert_tickets(repo_id, &tickets) {
-                Ok(count) => {
-                    if let Err(e) = syncer.close_missing_tickets(repo_id, source_type, &synced_ids)
-                    {
-                        tracing::warn!("close_missing_tickets failed for {repo_slug}: {e}");
-                    }
-                    if let Err(e) = syncer.mark_worktrees_for_closed_tickets(repo_id) {
-                        tracing::warn!(
-                            "mark_worktrees_for_closed_tickets failed for {repo_slug}: {e}"
-                        );
-                    }
-                    Action::TicketSyncComplete {
-                        repo_slug: repo_slug.to_string(),
-                        count,
-                    }
-                }
-                Err(e) => Action::TicketSyncFailed {
-                    repo_slug: repo_slug.to_string(),
-                    error: e.to_string(),
-                },
-            }
-        }
-        Err(e) => Action::TicketSyncFailed {
-            repo_slug: repo_slug.to_string(),
-            error: e.to_string(),
+/// The action that reports one source's sync.
+fn source_sync_action(sync: &SourceSync) -> Action {
+    match &sync.result {
+        Ok(counts) => Action::TicketSyncComplete {
+            repo_slug: sync.repo_slug.clone(),
+            count: counts.synced,
         },
+        Err(error) => Action::TicketSyncFailed {
+            repo_slug: sync.repo_slug.clone(),
+            error: error.clone(),
+        },
+    }
+}
+
+/// Send the action of one source's sync; `Break` when the channel is closed.
+fn send_source_sync(tx: &BackgroundSender, sync: &SourceSync) -> ControlFlow<()> {
+    if tx.send(source_sync_action(sync)) {
+        ControlFlow::Continue(())
+    } else {
+        ControlFlow::Break(())
     }
 }
 
 /// Staleness threshold for auto-sync: skip sync if tickets were synced within this duration.
 pub const TICKET_SYNC_STALE_SECS: i64 = 300; // 5 minutes
-
-/// Sync sources for a single repo, sending per-source actions to `tx`.
-/// Returns `false` if the channel is closed (caller should stop).
-///
-/// First heals a GitHub rename (`heal_github_rename_or_keep`), so the sources and the
-/// no-sources fallback sync under the repo's current name. A failed check is
-/// logged and the sync goes on.
-#[allow(clippy::too_many_arguments)]
-fn sync_sources_for_repo(
-    tx: &BackgroundSender,
-    conn: &rusqlite::Connection,
-    syncer: &TicketSyncer,
-    source_mgr: &IssueSourceManager,
-    repo_id: &str,
-    repo_slug: &str,
-    remote_url: &str,
-    token: Option<&str>,
-) -> bool {
-    let remote_url = conductor_core::tickets::heal_github_rename_or_keep(
-        conn, repo_id, repo_slug, remote_url, token,
-    );
-    sync_sources_for_repo_with(
-        tx,
-        syncer,
-        source_mgr,
-        repo_id,
-        repo_slug,
-        &remote_url,
-        token,
-        |ts, tok| ts.sync(tok),
-    )
-}
-
-/// [`sync_sources_for_repo`] with the per-source fetch injected, so tests can
-/// drive the loop without calling `gh` or `acli`. A source that can't be built
-/// (an unknown or removed type) is reported and the loop moves on.
-#[allow(clippy::too_many_arguments)]
-fn sync_sources_for_repo_with(
-    tx: &BackgroundSender,
-    syncer: &TicketSyncer,
-    source_mgr: &IssueSourceManager,
-    repo_id: &str,
-    repo_slug: &str,
-    remote_url: &str,
-    token: Option<&str>,
-    fetch: impl Fn(&TicketSource, Option<&str>) -> Result<Vec<TicketInput>, ConductorError>,
-) -> bool {
-    let sources = source_mgr.list(repo_id).unwrap_or_default();
-
-    if sources.is_empty() {
-        // Backward compat: auto-detect GitHub from remote_url
-        if let Some((owner, name)) = github::parse_github_remote(remote_url) {
-            let action = sync_repo(syncer, repo_id, repo_slug, "github", || {
-                github::sync_github_issues(&owner, &name, token)
-            });
-            if !tx.send(action) {
-                return false;
-            }
-        }
-    } else {
-        for source in sources {
-            let action = match TicketSource::from_issue_source(&source) {
-                Ok(ts) => {
-                    let source_type = ts.source_type_str();
-                    sync_repo(syncer, repo_id, repo_slug, source_type, || {
-                        fetch(&ts, token)
-                    })
-                }
-                Err(e) => Action::TicketSyncFailed {
-                    repo_slug: repo_slug.to_string(),
-                    error: e.to_string(),
-                },
-            };
-            if !tx.send(action) {
-                return false;
-            }
-        }
-    }
-    true
-}
 
 /// Spawn a one-shot ticket sync for a single repo. Checks staleness inside the
 /// background thread, then sends per-source `TicketSyncComplete`/`TicketSyncFailed`
@@ -1092,23 +1012,18 @@ pub fn spawn_ticket_sync_for_repo(
             return;
         }
 
-        let source_mgr = IssueSourceManager::new(&conn);
-        let repo_owner = github::parse_github_remote(&remote_url)
-            .map(|(o, _)| o)
-            .unwrap_or_default();
-        let token_res =
-            github_app::resolve_named_app_token(&config, None, &repo_owner, "github-issues-sync");
-        let token = token_res.token();
-
-        sync_sources_for_repo(
-            &tx,
+        let repo = RepoTarget {
+            id: &repo_id,
+            slug: &repo_slug,
+            remote_url: &remote_url,
+        };
+        let _ = conductor_core::tickets::sync_repo_sources(
             &conn,
-            &syncer,
-            &source_mgr,
-            &repo_id,
-            &repo_slug,
-            &remote_url,
-            token,
+            &config,
+            repo,
+            &LiveFetch,
+            &mut |s: &SourceSync| send_source_sync(&tx, s),
+            &mut Vec::new(),
         );
 
         let _ = tx.send(Action::TicketSyncDone);
@@ -1556,50 +1471,36 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
     }
 
-    // ── sync_repo ─────────────────────────────────────────────────────
+    // ── ticket sync timer ─────────────────────────────────────────────
+
+    fn source_sync(result: Result<conductor_core::tickets::SourceCounts, String>) -> SourceSync {
+        SourceSync {
+            repo_id: "r1".into(),
+            repo_slug: "test-repo".into(),
+            source_type: "github".into(),
+            result,
+        }
+    }
 
     #[test]
-    fn sync_repo_returns_ticket_sync_complete_on_success() {
-        let conn = conductor_core::test_helpers::setup_db();
-        let syncer = TicketSyncer::new(&conn);
-
-        let ticket = TicketInput {
-            source_type: "github".into(),
-            source_id: "42".into(),
-            title: "Test issue".into(),
-            body: "".into(),
-            state: "open".into(),
-            labels: vec![],
-            assignee: None,
-            priority: None,
-            url: "https://example.com".into(),
-            raw_json: None,
-            label_details: vec![],
-            blocked_by: vec![],
-            children: vec![],
-            parent: None,
-            github_deps: None,
+    fn a_synced_source_is_ticket_sync_complete() {
+        let counts = conductor_core::tickets::SourceCounts {
+            synced: 3,
+            added: 1,
+            closed: 0,
         };
-
-        let action = sync_repo(&syncer, "r1", "test-repo", "github", || Ok(vec![ticket]));
-        match action {
+        match source_sync_action(&source_sync(Ok(counts))) {
             Action::TicketSyncComplete { repo_slug, count } => {
                 assert_eq!(repo_slug, "test-repo");
-                assert_eq!(count, 1);
+                assert_eq!(count, 3);
             }
             other => panic!("expected TicketSyncComplete, got {other:?}"),
         }
     }
 
     #[test]
-    fn sync_repo_returns_ticket_sync_failed_on_fetch_error() {
-        let conn = conductor_core::test_helpers::setup_db();
-        let syncer = TicketSyncer::new(&conn);
-
-        let action = sync_repo(&syncer, "r1", "test-repo", "github", || {
-            Err(ConductorError::TicketSync("fetch failed".into()))
-        });
-        match action {
+    fn a_failed_source_is_ticket_sync_failed() {
+        match source_sync_action(&source_sync(Err("fetch failed".into()))) {
             Action::TicketSyncFailed { repo_slug, error } => {
                 assert_eq!(repo_slug, "test-repo");
                 assert!(error.contains("fetch failed"));
@@ -1608,153 +1509,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sync_repo_returns_ticket_sync_failed_on_upsert_error() {
-        // Use a connection with no repo registered — foreign key constraint will fail
-        let conn = conductor_core::test_helpers::create_test_conn();
-        let syncer = TicketSyncer::new(&conn);
-
-        let ticket = TicketInput {
-            source_type: "github".into(),
-            source_id: "1".into(),
-            title: "Test".into(),
-            body: "".into(),
-            state: "open".into(),
-            labels: vec![],
-            assignee: None,
-            priority: None,
-            url: "https://example.com".into(),
-            raw_json: None,
-            label_details: vec![],
-            blocked_by: vec![],
-            children: vec![],
-            parent: None,
-            github_deps: None,
-        };
-
-        let action = sync_repo(&syncer, "nonexistent-repo", "test-repo", "github", || {
-            Ok(vec![ticket])
-        });
-        match action {
-            Action::TicketSyncFailed { repo_slug, .. } => {
-                assert_eq!(repo_slug, "test-repo");
-            }
-            other => panic!("expected TicketSyncFailed, got {other:?}"),
-        }
+    /// The syncs `timer_tick` makes with `server_pid`.
+    fn timer_syncs(
+        synced_by: &mut Option<Option<u32>>,
+        server_pid: impl Fn() -> Option<u32>,
+    ) -> usize {
+        let syncs = std::cell::Cell::new(0);
+        let synced = timer_tick(synced_by, server_pid, || syncs.set(syncs.get() + 1));
+        assert_eq!(synced, syncs.get() == 1);
+        syncs.get()
     }
 
     #[test]
-    fn sync_sources_reports_removed_vantage_source_and_syncs_the_rest() {
-        use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
+    fn the_tui_timer_syncs_nothing_while_a_server_runs() {
+        let mut synced_by = None;
+        assert_eq!(timer_syncs(&mut synced_by, || None), 1);
+        assert_eq!(synced_by, Some(None));
 
-        let conn = create_test_conn();
-        insert_test_repo(&conn, "ra", "repo-a", "/tmp/repo-a");
-        insert_test_repo(&conn, "rb", "repo-b", "/tmp/repo-b");
-        let source_mgr = IssueSourceManager::new(&conn);
-        // A source stored before support was removed (#3856).
-        source_mgr
-            .add(
-                "ra",
-                "vantage",
-                r#"{"project_id":"PROJ-001","sdlc_root":"/path/to/sdlc"}"#,
-                "repo-a",
-            )
-            .unwrap();
-        source_mgr
-            .add("ra", "github", r#"{"owner":"acme","repo":"a"}"#, "repo-a")
-            .unwrap();
-        source_mgr
-            .add(
-                "rb",
-                "jira",
-                r#"{"jql":"project = B","url":"https://acme.atlassian.net"}"#,
-                "repo-b",
-            )
-            .unwrap();
+        assert_eq!(timer_syncs(&mut synced_by, || Some(7)), 0);
+        assert_eq!(synced_by, Some(Some(7)));
 
-        fn fake_fetch(
-            ts: &TicketSource,
-            _tok: Option<&str>,
-        ) -> Result<Vec<TicketInput>, ConductorError> {
-            Ok(vec![TicketInput {
-                source_type: ts.source_type_str().into(),
-                source_id: "1".into(),
-                title: format!("{} ticket", ts.source_type_str()),
-                body: "".into(),
-                state: "open".into(),
-                labels: vec![],
-                assignee: None,
-                priority: None,
-                url: "https://example.com".into(),
-                raw_json: None,
-                label_details: vec![],
-                blocked_by: vec![],
-                children: vec![],
-                parent: None,
-                github_deps: None,
-            }])
-        }
+        // The server stopped.
+        assert_eq!(timer_syncs(&mut synced_by, || None), 1);
+    }
 
-        let (tx, rx) = BackgroundSender::channel_for_test();
-        let syncer = TicketSyncer::new(&conn);
-        for (id, slug) in [("ra", "repo-a"), ("rb", "repo-b")] {
-            assert!(sync_sources_for_repo_with(
-                &tx,
-                &syncer,
-                &source_mgr,
-                id,
-                slug,
-                "https://github.com/acme/x.git",
-                None,
-                fake_fetch,
-            ));
-        }
-        let actions: Vec<Action> = rx.try_iter().collect();
-
-        let failed: Vec<(&str, &str)> = actions
-            .iter()
-            .filter_map(|a| match a {
-                Action::TicketSyncFailed { repo_slug, error } => {
-                    Some((repo_slug.as_str(), error.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(failed.len(), 1, "actions: {actions:?}");
-        assert_eq!(failed[0].0, "repo-a");
-        assert!(failed[0].1.contains("vantage"), "error: {}", failed[0].1);
-        assert!(failed[0].1.contains("removed"), "error: {}", failed[0].1);
-        assert!(
-            failed[0].1.contains("repo sources remove"),
-            "error: {}",
-            failed[0].1
-        );
-
-        let completed: Vec<&str> = actions
-            .iter()
-            .filter_map(|a| match a {
-                Action::TicketSyncComplete { repo_slug, .. } => Some(repo_slug.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completed, vec!["repo-a", "repo-b"], "actions: {actions:?}");
-
-        let tickets_a = syncer.list(Some("ra")).unwrap();
-        assert_eq!(tickets_a.len(), 1);
-        assert_eq!(tickets_a[0].source_type, "github");
-        let tickets_b = syncer.list(Some("rb")).unwrap();
-        assert_eq!(tickets_b.len(), 1);
-        assert_eq!(tickets_b[0].source_type, "jira");
-
-        // The stored source can still be removed the usual way.
-        assert!(source_mgr.remove_by_type("ra", "vantage").unwrap());
-        let remaining: Vec<String> = source_mgr
-            .list("ra")
-            .unwrap()
-            .into_iter()
-            .map(|s| s.source_type)
-            .collect();
-        assert_eq!(remaining, vec!["github"]);
+    #[test]
+    fn sync_interval_zero_starts_no_tui_timer() {
+        let (tx, _rx) = BackgroundSender::channel_for_test();
+        assert!(spawn_ticket_sync(tx, PathBuf::from("/nonexistent/test.db"), 0).is_none());
     }
 
     // ── TICKET_SYNC_STALE_SECS ────────────────────────────────────────
