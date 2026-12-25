@@ -222,6 +222,7 @@ fn device(version: &str) -> Device {
         .collect();
     let device_pending = real(".conductor/scripts/device-pending.sh");
     let lib_path = real(".conductor/scripts/lib-path.sh");
+    let lib_env_value = real(".conductor/scripts/lib-env-value.sh");
     let verify_next = real(".conductor/scripts/verify-next.sh");
     let fail_verify = real(".conductor/scripts/fail-verify.sh");
     let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
@@ -249,6 +250,7 @@ fn device(version: &str) -> Device {
             ("scripts/verify.sh", verify.as_str()),
             ("scripts/device-pending.sh", device_pending.as_str()),
             ("scripts/lib-path.sh", lib_path.as_str()),
+            ("scripts/lib-env-value.sh", lib_env_value.as_str()),
             ("scripts/verify-next.sh", verify_next.as_str()),
             ("scripts/fail-verify.sh", fail_verify.as_str()),
             ("scripts/fmt-fix.sh", fmt.as_str()),
