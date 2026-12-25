@@ -6,7 +6,8 @@ use crate::config::db_path;
 
 /// SQLite-backed dedup store for notification events.
 ///
-/// Opens a fresh `rusqlite::Connection` per `try_claim` call to avoid threading
+/// Opens a fresh connection ([`crate::db::open_writer`]: WAL, the 5 s busy timeout and
+/// `synchronous = NORMAL`) per `try_claim` call to avoid threading
 /// `Arc<Mutex<Connection>>` through all `fire_*` function signatures.
 pub struct SqliteDedupStore {
     path: PathBuf,
@@ -42,7 +43,7 @@ pub fn try_claim_notification(
 
 impl DedupStore for SqliteDedupStore {
     fn try_claim(&self, entity_id: &str, event_type: &str) -> runkon_notify::Result<bool> {
-        let conn = rusqlite::Connection::open(&self.path)
+        let conn = crate::db::open_writer(&self.path)
             .map_err(|e| NotifyError::Dispatch(format!("dedup DB open: {e}")))?;
 
         try_claim_notification(&conn, entity_id, event_type).map_err(|e| {

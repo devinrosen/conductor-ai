@@ -16,7 +16,7 @@ use rusqlite::Connection;
 
 use super::item::{is_reserved_pool, pool_size};
 use crate::config::QueueConfig;
-use crate::db::BUSY_TIMEOUT;
+use crate::db;
 use crate::error::ConductorError;
 use crate::queue::assignments::own_spec;
 use crate::queue::outside;
@@ -61,8 +61,9 @@ const SERVER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(3
 impl RunPoolStore {
     /// Opened with no sizes: the queue's runner recorded those it knows in the database.
     pub(crate) fn open(db: &Path, config: &QueueConfig) -> Result<Self, PoolError> {
+        let inner = pool_store_on(db, Vec::new())?;
         Ok(Self {
-            inner: SqlitePoolStore::open(db, Vec::new())?,
+            inner,
             db: db.to_path_buf(),
             config: config.clone(),
             user: User::QueueRun,
@@ -134,27 +135,36 @@ impl RunPoolStore {
     }
 }
 
+/// runkon's pool store on the database file `db`, on a connection of its own that conductor
+/// configured ([`db::open_store_connection`], `synchronous = NORMAL`). Opening it records `specs`
+/// as the sizes their pools have when none is set live, as runkon's `open` does.
+pub(crate) fn pool_store_on(db: &Path, specs: Vec<PoolSpec>) -> Result<SqlitePoolStore, PoolError> {
+    let conn = db::open_store_connection(db).map_err(|e| backend("opening the pools", e))?;
+    SqlitePoolStore::open_checked(conn, specs)
+}
+
+/// A conductor error as runkon's pool store reports a failure of its backend.
+fn backend(message: &str, e: ConductorError) -> PoolError {
+    PoolError::Backend {
+        message: message.into(),
+        source: Some(Box::new(e)),
+    }
+}
+
 /// The size `pool` has when none is set live ([`own_spec`]).
 fn own_size(
     db: &Path,
     config: &QueueConfig,
     pool: &PoolKey,
 ) -> Result<Option<PoolSpec>, PoolError> {
-    Connection::open(db)
-        .map_err(ConductorError::from)
-        .and_then(|conn| {
-            conn.busy_timeout(BUSY_TIMEOUT)?;
-            own_spec(&conn, config, pool)
-        })
-        .map_err(|e| PoolError::Backend {
-            message: "reading the size of a pool".into(),
-            source: Some(Box::new(e)),
-        })
+    db::open_writer(db)
+        .and_then(|conn| own_spec(&conn, config, pool))
+        .map_err(|e| backend("reading the size of a pool", e))
 }
 
 /// Record `specs` as the sizes of their pools, which only opening a store does.
 fn record(db: &Path, specs: Vec<PoolSpec>) -> Result<(), PoolError> {
-    SqlitePoolStore::open(db, specs).map(drop)
+    pool_store_on(db, specs).map(drop)
 }
 
 /// Give each recorded pool that `[queue.pools]` doesn't list (any more) its one place back, or the
@@ -367,6 +377,19 @@ mod tests {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
         let mut status = store.status(Utc::now()).unwrap().into_iter();
         status.find(|s| s.pool == *pool)?.capacity
+    }
+
+    /// The connection a pool store opens on is in WAL mode at `synchronous = NORMAL`, and the
+    /// store opened on one records its sizes.
+    #[test]
+    fn a_pool_store_on_a_conductor_connection_is_at_normal_and_records_sizes() {
+        let (_dir, db) = started(&config(&[]));
+        let conn = db::open_store_connection(&db).unwrap();
+        crate::db::assert_wal_and_normal(&conn.lock().unwrap());
+        let store = SqlitePoolStore::open_checked(conn, vec![PoolSpec::new("simulator", 3)]);
+        drop(store.unwrap());
+        assert_eq!(size(&db, &PoolKey::new("simulator")), Some(3));
+        drop(pool_store_on(&db, Vec::new()).unwrap());
     }
 
     #[test]
