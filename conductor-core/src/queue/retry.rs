@@ -17,6 +17,12 @@
 //! again with the gate's prompt and the note as inputs, and fixes the PR before its checks. The
 //! note is read from the gate step ([`rejected_gate_note`]), so it is stored nowhere new.
 //!
+//! A retry without options (#4450) resumes a failed ticket run from the step [`retry_plan`]
+//! recommends, keeping its finished steps, and is refused with the reason and the
+//! `--start-over` command when the run can't be resumed. Starting over is asked for
+//! ([`RetryRequest::StartOver`]). An item that failed in its merge runs its merge again, one held
+//! as not ready is checked again and one found already fixed starts over, as before.
+//!
 //! A retry can also wait for another item to merge first
 //! ([`retry_item_after`](super::retry_item_after), #3877): the rules are in [`super::after`]. A
 //! retry ends a being-fixed mark.
@@ -159,6 +165,12 @@ impl RetryPlan {
                 action: RetryAction::FixFromNote,
                 ..
             }) => " --fix-from-note".to_string(),
+            // A retry without options resumes a run that failed (#4450), so starting over is
+            // asked for.
+            Some(RetryOption {
+                action: RetryAction::StartOver,
+                ..
+            }) => format!(" {START_OVER_FLAG}"),
             Some(RetryOption {
                 from_step: Some(step),
                 ..
@@ -172,8 +184,10 @@ impl RetryPlan {
 /// What a caller asks a retry to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetryRequest {
-    /// `conductor queue retry` without options: run the merge checks again for an item the
-    /// merge lane parked, start any other one over.
+    /// `conductor queue retry` without options (#4450): run the merge checks again for an item
+    /// the merge lane parked, check a not-ready one again, start over one whose run found it
+    /// already fixed, and resume any other failed run from the recommended step. A run that
+    /// can't be resumed is refused with the reason and `--start-over`.
     Default,
     MergeAgain,
     StartOver,
@@ -246,7 +260,8 @@ refusal_reasons! {
         /// The item waits behind another one.
         Waiting => "queue_item_waiting",
         NeedsSignOff => "queue_item_needs_sign_off",
-        /// The action or step doesn't apply to the item, or its run can't be resumed.
+        /// The action or step doesn't apply to the item, or its run can't be resumed (also by a
+        /// retry without options, #4450).
         Unavailable => "queue_retry_unavailable",
         /// Someone else moved the item between the read and the write.
         Changed => "queue_item_changed",
@@ -283,6 +298,19 @@ pub struct RetryRefusal {
 
 pub(super) fn refusal(reason: RetryRefusalReason, message: String) -> ConductorError {
     ConductorError::QueueRetryRefused(Box::new(RetryRefusal { reason, message }))
+}
+
+/// The flag that asks a retry to start over (#4450).
+pub(super) const START_OVER_FLAG: &str = "--start-over";
+
+/// The command that starts `label` over: the one text the hints and `queue status` share.
+pub(super) fn start_over_command(label: &str) -> String {
+    format!("conductor queue retry {label} {START_OVER_FLAG}")
+}
+
+/// The command that starts `label` over, for a refused resume (#4450).
+pub(super) fn start_over_hint(label: &str) -> String {
+    format!("start it over with `{}`", start_over_command(label))
 }
 
 pub(super) fn unavailable(message: String) -> ConductorError {
@@ -633,25 +661,22 @@ pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<
 /// would only park the item again.
 fn resumable_run<'a>(conn: &Connection, item: &'a QueueItem) -> Result<&'a str> {
     let label = item.label();
-    let run_id = item.workflow_run_id.as_deref().ok_or_else(|| {
-        unavailable(format!(
-            "{label} has no run to resume; start the ticket over instead"
-        ))
-    })?;
-    let run = crate::workflow::get_workflow_run(conn, run_id)?.ok_or_else(|| {
-        unavailable(format!(
-            "{label}'s run {run_id} no longer exists; start the ticket over instead"
-        ))
-    })?;
+    let hint = start_over_hint(&label);
+    let run_id = item
+        .workflow_run_id
+        .as_deref()
+        .ok_or_else(|| unavailable(format!("{label} has no run to resume; {hint}")))?;
+    let run = crate::workflow::get_workflow_run(conn, run_id)?
+        .ok_or_else(|| unavailable(format!("{label}'s run {run_id} no longer exists; {hint}")))?;
     if crate::workflow::validate_resume_preconditions(&run.status, false, None).is_err() {
         return Err(unavailable(format!(
-            "{label}'s run {run_id} is {} and can't be resumed; start the ticket over instead",
+            "{label}'s run {run_id} is {} and can't be resumed; {hint}",
             run.status
         )));
     }
     if !has_worktree(conn, item)? {
         return Err(unavailable(format!(
-            "{label} has no worktree to resume its run in; start the ticket over instead"
+            "{label} has no worktree to resume its run in; {hint}"
         )));
     }
     Ok(run_id)
@@ -822,7 +847,9 @@ pub(super) fn choose_action(
             "{label} wasn't held by its check, so there is nothing to check again"
         ))),
         RetryRequest::Default if in_merge => Ok((RetryAction::MergeAgain, None)),
-        RetryRequest::Default => Ok((RetryAction::StartOver, None)),
+        RetryRequest::Default if already_fixed => Ok((RetryAction::StartOver, None)),
+        // A failed run resumes, keeping its finished steps (#4450): starting over is asked for.
+        RetryRequest::Default => Ok((RetryAction::Resume, Some(recommended_resume(conn, item)?))),
         RetryRequest::MergeAgain if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::MergeAgain => Err(unavailable(format!(
             "{label} didn't fail in its merge, so there is no merge to run again"
@@ -851,16 +878,59 @@ pub(super) fn choose_action(
             Ok((RetryAction::Resume, Some(step.clone())))
         }
         RetryRequest::Resume(None) => {
-            // For its message: the plan only leaves the option out.
-            resumable_run(conn, item)?;
-            let step = resume_step(conn, item)?.ok_or_else(|| {
-                unavailable(format!(
-                    "{label}'s run has no unfinished step to resume from; start the ticket over \
-                     instead"
-                ))
-            })?;
-            Ok((RetryAction::Resume, Some(step)))
+            Ok((RetryAction::Resume, Some(recommended_resume(conn, item)?)))
         }
+    }
+}
+
+/// The step the recommended resume of the run-lane `item` resumes from: the `resume` option of
+/// [`retry_plan`], exactly. A refusal that says why there is none and names `--start-over`.
+fn recommended_resume(conn: &Connection, item: &QueueItem) -> Result<String> {
+    let label = item.label();
+    if item.state != QueueState::Parked {
+        return Err(unavailable(format!(
+            "{label} is {} and its run can't be resumed; {}",
+            item.state,
+            start_over_hint(&label)
+        )));
+    }
+    // For its message: the plan only leaves the option out.
+    resumable_run(conn, item)?;
+    resume_step(conn, item)?.ok_or_else(|| {
+        unavailable(format!(
+            "{label}'s run has no unfinished step to resume from; {}",
+            start_over_hint(&label)
+        ))
+    })
+}
+
+/// Why a retry without options of the item `item_id` is refused because its run can't be
+/// resumed (#4450), or `None` when it isn't: the item is missing, can't be retried for another
+/// reason, didn't fail in its run, was found already fixed, or its run resumes. Only reads. The
+/// API server asks before it forwards a retry without an option to runkon, whose own checks
+/// answer every other case, so that the web route has the CLI's default.
+pub fn default_retry_refusal(conn: &Connection, item_id: &str) -> Result<Option<RetryRefusal>> {
+    let Some(item) = super::store::find_item(conn, item_id)? else {
+        return Ok(None);
+    };
+    if check_failed(conn, &item).is_err()
+        || lane(&item) == ParkedFrom::Merge
+        || !matches!(
+            park_kind(&item),
+            Some(ParkKind::Failed | ParkKind::BeingFixed)
+        )
+    {
+        return Ok(None);
+    }
+    match choose_action(conn, &item, &RetryRequest::Default) {
+        Ok(_) => Ok(None),
+        Err(ConductorError::QueueRetryRefused(r))
+            if r.reason == RetryRefusalReason::Unavailable =>
+        {
+            Ok(Some(*r))
+        }
+        Err(ConductorError::QueueRetryRefused(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

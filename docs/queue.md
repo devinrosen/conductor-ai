@@ -240,8 +240,9 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   [When a blocker counts as done](#when-a-blocker-counts-as-done)).
 - `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]
   [--after <ticket>]` re-queues a failed item, or closes one whose run found it already fixed (see
-  [Failures and retry](#failures-and-retry)). For a failed or already-fixed item, WAITS ON in
-  `queue status` shows the reason and the recommended retry command. With `--after` the retry
+  [Failures and retry](#failures-and-retry)). A failed ticket run resumes from the recommended
+  step by default, and starts over only with `--start-over`. For a failed or already-fixed item,
+  WAITS ON in `queue status` shows the reason and the recommended retry command. With `--after` the retry
   waits for another queued ticket to merge first (see
   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
 - `conductor queue recheck <ticket>` runs the ready check again on a ticket that hasn't started,
@@ -1423,7 +1424,8 @@ it, or a child run of it, is the same as `conductor queue retry <ticket>` with a
    that hit the limit. (Any other run that waits for a reset ends `cancelled`.)
 2. At the queue runner's next poll the item becomes failed, and offers a resume from that step.
 3. `conductor queue retry <ticket> --from-step <step>` resumes the run there and keeps the finished
-   steps. Without `--from-step` the ticket starts over.
+   steps. `conductor queue retry <ticket>` without a step resumes from the recommended step too;
+   `--start-over` starts the ticket over.
 
 - **A merge runs again instead.** A failed `prepare-merge`, `merge-prepared` or `verify-and-merge` run
   is never resumed. The cancel ends it `cancelled`, the item fails in the merge, and
@@ -2025,12 +2027,19 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
 
 **Retry.** `conductor queue retry <ticket>` (or `conductor_queue_retry`):
 
-- A failed ticket run starts over: the item goes to `pending` (the readiness check makes it
-  `ready` at its next poll) and a new run starts in the same worktree.
-- `--from-step <step>` resumes the failed run from that step instead (`conductor workflow
-  resume --from-step`). The item goes to `ready` with `resume_from_step` set, and the runner
-  resumes it through the usage admission check and `max_concurrent`, like any start. One that
-  can't be started fails the item again with the reason, after the same 3 attempts.
+- A failed ticket run resumes from the step `queue status` recommends, the one it failed at, and
+  keeps its finished steps (#4450). The message names the step: `Retrying alpha#12: its run
+  resumes from step verify-build.` The item goes to `ready` with `resume_from_step` set, and the
+  runner resumes it (`conductor workflow resume --from-step`) through the usage admission check
+  and `max_concurrent`, like any start. One that can't be started fails the item again with the
+  reason, after the same 3 attempts.
+- `--from-step <step>` resumes the failed run from that step instead of the recommended one.
+- A run that can't be resumed (it completed, was cancelled or is gone, its worktree is gone, or it
+  has no unfinished step) is refused with the reason and the command that starts it over,
+  `conductor queue retry <ticket> --start-over`. Nothing changes.
+- `--start-over` (`action` `start_over` in MCP, the `start_over` entry's `option` on the web)
+  starts the ticket over: the item goes to `pending` (the readiness check makes it `ready` at its
+  next poll) and a new run starts in the same worktree.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
 - An item whose merge stopped at the `human_review` gate a person rejected with a note is fixed
@@ -2061,8 +2070,11 @@ recommended one is first:
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
 | already fixed | `close_as_fixed`, then `start_over` |
 
-`queue status` and `queue wait` print the command for the recommended option. `queue retry` without
-`--from-step` or `--close-as-fixed` still starts over. A resume at a `workflow:<name>` step starts that child workflow
+`queue status` and `queue wait` print the command for the recommended option:
+`--from-step <step>` for a resume, `--start-over` for a start over. `queue retry` without options
+does the same as the recommended option, except for an already-fixed item, which it starts over.
+CLI, MCP and the web route have this default: `POST /api/queue/{item_id}/retry` without an
+`option` refuses a run that can't be resumed with 409 `queue_retry_unavailable`. A resume at a `workflow:<name>` step starts that child workflow
 afresh, so one at `workflow:iterate-pr` repeats the review rounds, but keeps the plan and the
 implementation.
 
@@ -2189,8 +2201,9 @@ PR. Two commands record that, so the item stops needing a person (#3877). Neithe
 the items stay `pending` and `parked`, and `needs_person` is false for both while they wait.
 
 **`conductor queue retry <ticket> --after <other>`** (MCP: `conductor_queue_retry` with `after`)
-records the retry (start over, `--from-step`, or the merge again for an item that failed in
-`verify-and-merge`) and makes the item `pending` until `<other>` merges. It keeps its runs until
+records the retry, the one `queue retry` would make without `--after` (a resume from the
+recommended step or `--from-step`, a start over with `--start-over`, or the merge again for an
+item that failed in `verify-and-merge`) and makes the item `pending` until `<other>` merges. It keeps its runs until
 then. WAITS ON says `waiting on <other> to merge, then <what>`, and the JSON has `waiting_after`.
 The items behind it go back to `pending` and wait for its merge, like after any retry. The
 runner, at each poll:

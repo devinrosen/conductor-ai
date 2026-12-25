@@ -1207,9 +1207,11 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_retry",
             "Retry a failed queue item (state `parked` in `conductor_queue_status`, whose `retry` \
              says what a retry can do and which `from_step` to use). A failed ticket run \
-             (`parked_from` `run`) starts over with a new run once its blockers are done, or with \
-             `from_step` resumes from that step through the runner's usage check and concurrency \
-             cap; an item that failed in verify-and-merge (`merge`) runs it again (`from_step` \
+             (`parked_from` `run`) resumes from the recommended step (`retry.options[0]`), or \
+             from `from_step`, keeping its finished steps, through the runner's usage check and \
+             concurrency cap; with `action` `start_over` it starts over with a new run once its \
+             blockers are done. A run that can't be resumed is refused with the reason, and \
+             nothing changes: retry it with `action` `start_over`. An item that failed in verify-and-merge (`merge`) runs it again (`from_step` \
              doesn't apply). The items waiting behind it (`dependency`) return to pending and \
              become ready once it merges. An item whose run found it already fixed (`retry` offers \
              `close_as_fixed`) is closed with `action` `close_as_fixed`: its GitHub issue is \
@@ -1243,7 +1245,7 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "from_step",
                     "string",
-                    "Resume the failed run from this step instead of starting a new run",
+                    "Resume the failed run from this step instead of the recommended one",
                     false,
                 ),
                 (
@@ -1253,7 +1255,9 @@ fn all_tools() -> Vec<Tool> {
                      `resume` (with `from_step`, or the recommended step), `merge_again`, \
                      `fix_from_note` or `check_again`. \
                      Without it: run the merge checks again for an item the merge lane parked, \
-                     resume with `from_step` when given, else start over",
+                     check again one its check held, start over one whose run found it already \
+                     fixed, else resume from `from_step` or the recommended step (refused when \
+                     the run can't be resumed)",
                     false,
                 ),
                 (
