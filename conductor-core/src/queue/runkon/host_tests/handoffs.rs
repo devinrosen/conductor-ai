@@ -6,7 +6,7 @@ use super::*;
 use crate::queue::display::display;
 use crate::queue::runner::PREPARE_WORKFLOW;
 use crate::queue::{
-    approve_item, remove_item, retry_item, snapshot, status_json, IssueCloser, QueueStage,
+    approve_item, get_item, remove_item, retry_item, snapshot, status_json, IssueCloser, QueueStage,
     RetryRequest, RunnerStatus,
 };
 use crate::waits::{ResourceWait, Wait};
@@ -263,7 +263,8 @@ fn the_dependent_of_a_handed_off_item_starts_only_after_its_pr_merged() {
     f.settle();
     assert_handed_off(&f, 1, "QA merges it");
     f.wait(70);
-    let two = f.item(2);
+    // The state a reader shows: the bare stored one doesn't know the item is blocked.
+    let two = get_item(&f.conn, &f.item(2).id).unwrap();
     assert_eq!(two.state, QueueState::Pending);
     assert_eq!(two.parked_from, None, "it waits, but not behind a failure");
     assert_eq!(f.runs(), 1);

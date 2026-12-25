@@ -2588,7 +2588,8 @@ fn snapshot_leaves_out_only_finished_items() {
     let expected: Vec<String> = tickets
         .iter()
         .zip(stored_states())
-        .filter(|(_, s)| !s.is_finished())
+        // A handed-off item stays in the snapshot: its dependents wait on its PR (#4076).
+        .filter(|(_, s)| !s.is_finished() || *s == QueueState::HandedOff)
         .map(|(t, _)| t.source_id.clone())
         .collect();
     assert_eq!(shown, expected);
@@ -2943,6 +2944,7 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
             QueueState::Merging,
             QueueState::Merged,
             QueueState::Closed,
+            QueueState::HandedOff,
         ]
     );
 }
