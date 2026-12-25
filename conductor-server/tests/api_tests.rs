@@ -1946,27 +1946,29 @@ const ITS_RUN: &str = "ITS_RUN";
 #[tokio::test]
 async fn contract_queue_retry_does_what_the_cli_does() {
     let again = r#"{"option":{"option":"run_phase_again"}}"#;
-    // (the item failed in the merge, body, the CLI's --from-step)
+    let resume = |step: &str| queue::RetryRequest::Resume(Some(step.to_string()));
+    // (the item failed in the merge, body, the CLI's request)
     let cases = [
-        (false, again, None),
+        (false, again, queue::RetryRequest::StartOver),
         (
             false,
             r#"{"option":{"option":"resume_from","run_id":"ITS_RUN","step":"check"}}"#,
-            Some("check"),
+            resume("check"),
         ),
         // The step it failed at.
         (
             false,
             r#"{"option":{"option":"resume_from","run_id":"ITS_RUN","step":null}}"#,
-            Some("check"),
+            resume("check"),
         ),
-        // The recommended option, the first that the queue shows.
-        (false, "{}", Some("check")),
-        (false, r#"{"option":null}"#, Some("check")),
-        (true, "{}", None),
-        (true, again, None),
+        // The recommended option, the first that the queue shows, is what
+        // `conductor queue retry` without options does (#4450).
+        (false, "{}", queue::RetryRequest::Default),
+        (false, r#"{"option":null}"#, queue::RetryRequest::Default),
+        (true, "{}", queue::RetryRequest::Default),
+        (true, again, queue::RetryRequest::Default),
     ];
-    for (in_merge, body, cli_step) in cases {
+    for (in_merge, body, request) in cases {
         let case = format!("merge: {in_merge}, body: {body:?}");
         let seed = |conn: &Connection| {
             let (item, _) = seed_failed_item(conn);
@@ -1987,7 +1989,6 @@ async fn contract_queue_retry_does_what_the_cli_does() {
 
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
-        let request = queue::RetryRequest::new(None, cli_step.map(str::to_string)).unwrap();
         let done =
             queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser).unwrap();
         // No runner is running, which the message says as the CLI does.
@@ -2004,6 +2005,48 @@ async fn contract_queue_retry_does_what_the_cli_does() {
             );
         }
     }
+}
+
+/// A retry without an option of a failed run that can't be resumed is refused, as
+/// `conductor queue retry` refuses it (#4450): with the reason and `--start-over`, and nothing
+/// changes. The start over is asked for with its option.
+#[tokio::test]
+async fn contract_queue_retry_without_an_option_refuses_a_run_that_cannot_be_resumed() {
+    let server = TestServer::spawn(|conn| {
+        let (item, _) = seed_failed_item(conn);
+        queue::edit_item(conn, &item, |item| item.workflow_run_id = None).unwrap();
+    })
+    .await;
+    let conn = server.conn();
+    let id = queue::list_items(&conn).unwrap()[0].id.clone();
+    let cli = queue::retry_item(
+        &conn,
+        "test-repo#1",
+        &queue::RetryRequest::Default,
+        &queue::GhIssueCloser,
+    )
+    .unwrap_err()
+    .to_string();
+    for body in ["{}", r#"{"option":null}"#] {
+        let before = whole_row(&conn, &id);
+        let (status, reply) = post_retry(&server.base, &id, body).await;
+        assert_eq!(status, 409, "{body:?}: {reply}");
+        assert_eq!(
+            reply["code"], "queue_retry_unavailable",
+            "{body:?}: {reply}"
+        );
+        let message = reply["message"].as_str().unwrap();
+        let start_over = "`conductor queue retry test-repo#1 --start-over`";
+        assert!(message.contains(start_over), "{message}");
+        assert!(cli.contains(message), "{cli}");
+        assert_eq!(whole_row(&conn, &id), before, "{body:?}");
+    }
+
+    let start_over = r#"{"option":{"option":"run_phase_again"}}"#;
+    let (status, reply) = post_retry(&server.base, &id, start_over).await;
+    assert_eq!(status, 200, "{reply}");
+    let item = queue::get_item(&conn, &id).unwrap();
+    assert_eq!(item.state, QueueState::Pending);
 }
 
 #[tokio::test]

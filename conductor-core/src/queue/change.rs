@@ -20,8 +20,8 @@ use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};
 use super::retry::{
-    after_retried, check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels,
-    IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
+    after_retried, check_failed, choose_action, close_issue, refusal, start_over_hint, unavailable,
+    unparked_labels, IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
 use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
@@ -409,9 +409,11 @@ pub fn clear_at(
 /// Re-queue the failed item that `spec` names (`conductor queue retry` and
 /// `conductor_queue_retry`), doing what `request` asks.
 ///
-/// - An item its run parked starts a fresh run (`pending`; readiness makes it `ready`), or with
-///   `from_step` resumes the parked run from that step (`ready`, the runner does the resume through
-///   its admission check and cap).
+/// - An item its run parked resumes its run (`ready`, the runner does the resume through its
+///   admission check and cap): from the recommended step without options (#4450), or from
+///   `from_step`. A run that can't be resumed is refused with the reason and `--start-over`.
+///   [`RetryRequest::StartOver`] starts a fresh run instead (`pending`; readiness makes it
+///   `ready`).
 /// - An item the merge lane parked goes back to `approved`: it prepares its PR again with
 ///   `prepare-merge` (#4217), or reruns `verify-and-merge` in a repo without `merge-prepared`.
 ///   `from_step` doesn't apply to it.
@@ -552,7 +554,8 @@ fn not_retried(
     match error.refusal() {
         Some(r) if r.code == RefusalCode::OptionNotOffered && action == RetryAction::Resume => {
             unavailable(format!(
-                "{label}'s run has no unfinished step to resume from; start the ticket over instead"
+                "{label}'s run has no unfinished step to resume from; {}",
+                start_over_hint(&label)
             ))
         }
         Some(r) if r.code == RefusalCode::InvalidAfter => {

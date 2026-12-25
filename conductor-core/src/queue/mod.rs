@@ -175,8 +175,8 @@ pub use report::{
 };
 pub(crate) use retry::is_current_ticket_run;
 pub use retry::{
-    retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption, RetryOutcome, RetryPlan,
-    RetryRefusal, RetryRefusalReason, RetryRequest,
+    default_retry_refusal, retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption,
+    RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
