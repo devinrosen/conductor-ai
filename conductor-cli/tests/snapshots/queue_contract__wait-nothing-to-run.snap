@@ -1,9 +1,11 @@
 {
+  "cost_cap": null,
   "items": [
     {
       "being_fixed": null,
       "cause": "dependency",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item delta#1>",
       "ignored": false,
@@ -48,5 +50,6 @@
     "started_at": "<time>",
     "stop_requested_at": null
   },
+  "usage_hold": null,
   "waited_secs": 0
 }
