@@ -248,7 +248,8 @@ pub fn actions_between(
     to: DateTime<Utc>,
     repo_id: Option<&str>,
 ) -> Result<Vec<StoredAction>> {
-    let rows: Vec<(String, String, String, String, [Option<String>; 8])> = query_collect(
+    type ActionRow = (String, String, String, String, [Option<String>; 8]);
+    let rows: Vec<ActionRow> = query_collect(
         conn,
         "SELECT id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, \
                 detail, note \

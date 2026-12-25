@@ -619,7 +619,7 @@ fn events(
         let detail = format!("{}, {until}", hold.reason.trim());
         push(hold.since, RecapEventKind::UsageHold, None, Some(detail));
     }
-    events.sort_by(|a, b| a.0.cmp(&b.0));
+    events.sort_by_key(|e| e.0);
     Ok(events.into_iter().map(|(_, e)| e).collect())
 }
 
