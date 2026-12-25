@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Holder, PoolError, PoolKey, PoolStore as _, SqlitePoolStore};
+use runkon_pool::{Holder, PoolError, PoolKey, PoolStore as _};
 use runkon_queue::{QueueStore as _, HOST_PRIORITY_MIN};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ use super::pause::parse_length;
 use super::priority::{decode, stage_of, WaiterKey};
 use super::runkon::item::{ConductorItem, AGENT_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
+use super::runkon::pool_store::pool_store_on;
 use super::step_pools::{unpooled_steps, UnpooledStep};
 use super::store::{list_live_items, Stores};
 use super::QueueItem;
@@ -114,7 +115,7 @@ pub fn open_pools(db: &Path) -> Result<PoolOps> {
         ConductorError::InvalidInput(format!("there is no database at {}", db.display()))
     })?;
     // No sizes, so that opening the store records none as the config's.
-    let store = SqlitePoolStore::open(db, Vec::new())?;
+    let (store, _) = pool_store_on(db, Vec::new())?;
     let labels = Mutex::new(labels);
     let config = Config::default();
     Ok(PoolOps::new(Arc::new(store)).with_labels(move |holder| {
@@ -241,7 +242,7 @@ pub fn waiter_ranks(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<WaiterR
     let db = connection_db_path(conn)
         .ok_or_else(|| ConductorError::InvalidInput("the pools need a database file".into()))?;
     // No sizes, so that opening the store records none as the config's.
-    let statuses = SqlitePoolStore::open(&db, Vec::new())?.status(now)?;
+    let statuses = pool_store_on(&db, Vec::new())?.0.status(now)?;
     if statuses.iter().all(|status| status.waiters.is_empty()) {
         return Ok(Vec::new());
     }
@@ -613,7 +614,7 @@ mod tests {
         assert_eq!(label(None, None, None), None);
     }
 
-    use runkon_pool::PoolSpec;
+    use runkon_pool::{PoolSpec, SqlitePoolStore};
 
     use super::*;
     use crate::queue::assignments::{assign, AssignRequest, AssignmentConfig, RunsChoice};

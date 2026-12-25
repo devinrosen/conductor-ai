@@ -10,6 +10,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{ConductorError, Result};
@@ -25,6 +26,60 @@ fn configure_connection(conn: &Connection, busy_timeout: Duration) -> Result<()>
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "foreign_keys", "on")?;
     Ok(())
+}
+
+/// How long a commit waits for the disk (`PRAGMA synchronous`). It is per connection and can't
+/// change inside a transaction, so the openers set it between statements.
+#[derive(Clone, Copy)]
+enum Synchronous {
+    /// Every commit waits until the WAL is on the disk. Migrations run so, so that a power cut
+    /// can't lose a schema change that a later commit relies on.
+    Full,
+    /// With WAL, a commit doesn't wait for the disk: SQLite syncs at checkpoints. A crash of
+    /// conductor loses nothing; a power cut or an operating system crash can lose the last commits,
+    /// and the database stays consistent (`docs/architecture.md`, "Database").
+    Normal,
+}
+
+fn set_synchronous(conn: &Connection, level: Synchronous) -> Result<()> {
+    let value = match level {
+        Synchronous::Full => "FULL",
+        Synchronous::Normal => "NORMAL",
+    };
+    conn.pragma_update(None, "synchronous", value)?;
+    Ok(())
+}
+
+/// A read-write connection to `path` for one of runkon's stores, passed to its `open_checked`:
+/// what runkon's own `open` sets (WAL, foreign keys, the 5 s busy timeout), and
+/// `synchronous = NORMAL`, which `open` leaves at `FULL`. It runs no migration, as runkon's `open`
+/// doesn't: the caller's [`open_database`] has migrated the file. And it records no query plans,
+/// so the query-plan check sees the same SQL as with `open`. It creates a missing file, as
+/// [`open_database`] does.
+pub(crate) fn open_store_connection(path: &Path) -> Result<Arc<Mutex<Connection>>> {
+    Ok(Arc::new(Mutex::new(open_writer(path)?)))
+}
+
+/// [`open_store_connection`] for a caller that uses the connection alone.
+pub(crate) fn open_writer(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    trace::install(&mut conn);
+    configure_connection(&conn, BUSY_TIMEOUT)?;
+    set_synchronous(&conn, Synchronous::Normal)?;
+    Ok(conn)
+}
+
+/// Assert that `conn` is in WAL mode and commits at `synchronous = NORMAL` (1).
+#[cfg(test)]
+pub(crate) fn assert_wal_and_normal(conn: &Connection) {
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let level: i64 = conn
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    assert_eq!(level, 1, "synchronous should be NORMAL (1)");
 }
 
 /// A transaction that takes the write lock when it starts, so that what it reads can't change
@@ -71,12 +126,16 @@ pub(crate) fn install_profilers(conn: &mut Connection) {
 }
 
 /// Open (or create) the SQLite database with WAL mode enabled and a 5 s busy
-/// timeout.
+/// timeout. Migrations run at `synchronous = FULL` and the connection is at `NORMAL` afterward.
 pub fn open_database(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);
     configure_connection(&conn, BUSY_TIMEOUT)?;
+    // synchronous=FULL: the migrations, runkon's store migrations in `migrations::run` included,
+    // commit at FULL so that a power cut can't lose a schema change.
+    set_synchronous(&conn, Synchronous::Full)?;
     migrations::run(&conn)?;
+    set_synchronous(&conn, Synchronous::Normal)?;
     record::install(&mut conn);
     Ok(conn)
 }
@@ -126,6 +185,7 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
     )?;
     trace::install(&mut conn);
     conn.busy_timeout(busy_timeout)?;
+    // It never writes, so `synchronous` doesn't matter and is left alone.
     conn.pragma_update(None, "query_only", "1")?;
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
@@ -174,7 +234,10 @@ fn open_compat(
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     configure_connection(&conn, busy_timeout)?;
+    // synchronous=FULL for the migrations, as in `open_database`.
+    set_synchronous(&conn, Synchronous::Full)?;
     migrations::run_compat(&conn)?;
+    set_synchronous(&conn, Synchronous::Normal)?;
     record::install(&mut conn);
     Ok(conn)
 }
@@ -433,6 +496,58 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |row| row.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn each_read_write_opener_gives_wal_at_normal() {
+        let openers: [(&str, fn(&Path) -> Result<Connection>); 4] = [
+            ("open_database", open_database),
+            ("open_database_compat", open_database_compat),
+            ("open_database_compat_with_busy_timeout", |p| {
+                open_database_compat_with_busy_timeout(p, Duration::from_millis(100))
+            }),
+            ("open_writer", open_writer),
+        ];
+        for (name, open) in openers {
+            let tmp = TestDb::new();
+            let conn = open(tmp.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_wal_and_normal(&conn);
+        }
+        // A store connection too, on a database that has been migrated.
+        let tmp = TestDb::new();
+        drop(open_database(tmp.path()).unwrap());
+        let shared = open_store_connection(tmp.path()).unwrap();
+        let conn = shared.lock().unwrap();
+        assert_wal_and_normal(&conn);
+        let fk: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        let timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+    }
+
+    /// Migrations, runkon's included, commit at FULL (2); the connection is at NORMAL afterward.
+    #[test]
+    fn migrations_run_at_full_and_the_connection_is_at_normal_afterward() {
+        let openers: [(&str, fn(&Path) -> Result<Connection>); 3] = [
+            ("open_database", open_database),
+            ("open_database_compat", open_database_compat),
+            ("open_database_compat_with_busy_timeout", |p| {
+                open_database_compat_with_busy_timeout(p, BUSY_TIMEOUT)
+            }),
+        ];
+        for (name, open) in openers {
+            migrations::MIGRATION_SYNCHRONOUS.with(|levels| levels.borrow_mut().clear());
+            let tmp = TestDb::new();
+            let conn = open(tmp.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let levels = migrations::MIGRATION_SYNCHRONOUS.with(|levels| levels.take());
+            // Once at the start of conductor's migrations, once after runkon's.
+            assert_eq!(levels, vec![2, 2], "{name}");
+            assert_wal_and_normal(&conn);
+        }
     }
 
     #[test]
