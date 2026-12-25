@@ -270,7 +270,10 @@ mod tests {
         let (first, second) = (first.await.unwrap(), second.await.unwrap());
         assert_eq!(first.0, 200, "{}", first.1);
         assert_eq!(first, second);
-        assert_eq!(first.1, json!({"repos": [summary("repo-a", "ra", 1, None)]}));
+        assert_eq!(
+            first.1,
+            json!({"repos": [summary("repo-a", "ra", 1, None)]})
+        );
         assert_eq!(fetch.fetches(), 1);
     }
 

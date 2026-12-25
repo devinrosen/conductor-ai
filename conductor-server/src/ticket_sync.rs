@@ -415,7 +415,11 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.summary().synced, 2);
         assert_eq!(first.summary().added, 2);
-        assert_eq!(state.ticket_syncs.waiting("ra"), 0, "the repo is free again");
+        assert_eq!(
+            state.ticket_syncs.waiting("ra"),
+            0,
+            "the repo is free again"
+        );
     }
 
     #[tokio::test]

@@ -1003,7 +1003,10 @@ impl StubTicketFetch {
     /// `repo` (`owner/name`) has the open tickets `numbers`, each titled `ticket <n>`.
     pub fn with_tickets(mut self, repo: &str, numbers: &[&str]) -> Self {
         let numbers = numbers.iter().map(|n| n.to_string());
-        self.tickets.entry(repo.to_string()).or_default().extend(numbers);
+        self.tickets
+            .entry(repo.to_string())
+            .or_default()
+            .extend(numbers);
         self
     }
 
@@ -1044,7 +1047,8 @@ impl crate::tickets::TicketFetch for StubTicketFetch {
         source: &crate::ticket_source::TicketSource,
         _token: Option<&str>,
     ) -> crate::error::Result<Vec<TicketInput>> {
-        self.fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let crate::ticket_source::TicketSource::GitHub(cfg) = source else {
             return Ok(Vec::new());
         };
@@ -1055,7 +1059,11 @@ impl crate::tickets::TicketFetch for StubTicketFetch {
         if let Some(message) = self.failing.get(&name) {
             return Err(crate::error::ConductorError::TicketSync(message.clone()));
         }
-        let numbers = self.tickets.get(&name).map(Vec::as_slice).unwrap_or_default();
+        let numbers = self
+            .tickets
+            .get(&name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         Ok(numbers
             .iter()
             .map(|n| make_ticket(n, &format!("ticket {n}")))

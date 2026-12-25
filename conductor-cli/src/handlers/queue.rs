@@ -854,7 +854,14 @@ mod tests {
     fn queue_add_of_a_ticket_that_does_not_exist_says_the_repo_was_synced() {
         let (conn, config) = alpha();
         let fetch = StubTicketFetch::default().with_tickets("test/repo", &["7"]);
-        let err = add(&conn, &config, &add_options(&["99"]), &NothingMerged, &fetch).unwrap_err();
+        let err = add(
+            &conn,
+            &config,
+            &add_options(&["99"]),
+            &NothingMerged,
+            &fetch,
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             queue::not_found_after_sync("alpha", "99", None).to_string()

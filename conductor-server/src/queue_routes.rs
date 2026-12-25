@@ -663,7 +663,10 @@ mod tests {
             .unwrap();
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     fn queued(state: &AppState) -> Vec<String> {
@@ -685,9 +688,8 @@ mod tests {
 
     #[tokio::test]
     async fn two_unknown_tickets_of_one_repo_cause_one_fetch() {
-        let fetch = Arc::new(
-            StubTicketFetch::default().with_tickets("test/repo", &["draft-7", "draft-8"]),
-        );
+        let fetch =
+            Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7", "draft-8"]));
         let (_db, state) = alpha_with(&fetch);
         let (status, added) = add(&state, &["draft-7", "draft-8"], LOCALHOST).await;
         assert_eq!(status, 200, "{added}");
