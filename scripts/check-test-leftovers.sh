@@ -121,7 +121,12 @@ out="$target/test-leftovers"
 mkdir -p "$out" || exit 2
 log="$out/$runner.log"
 # macOS's TMPDIR ends in a slash; keep it out of the path, or tests that compare paths see "T//x".
-base="${TMPDIR:-/tmp}"
+# Without a TMPDIR, Linux's /dev/shm: on a disk, waiting for each database write makes the suite
+# many times slower, and tests with a time limit of their own then fail.
+base="${TMPDIR:-}"
+if [ -z "$base" ]; then
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then base=/dev/shm; else base=/tmp; fi
+fi
 base="${base%/}"
 tmp=$(mktemp -d "${base:-/}/test-leftovers.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
