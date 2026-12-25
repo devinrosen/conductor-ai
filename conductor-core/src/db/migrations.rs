@@ -324,12 +324,33 @@ fn check_queue_was_moved(conn: &Connection) -> Result<()> {
 pub fn run(conn: &Connection) -> Result<()> {
     check_runkon_not_newer(conn)?;
     run_own(conn)?;
-    crate::queue::store::prepare(conn)
+    crate::queue::store::prepare(conn)?;
+    #[cfg(test)]
+    record_synchronous(conn);
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The `synchronous` setting of the connection at the start of conductor's own migrations and
+    /// at the end of runkon's, each time they ran on this thread.
+    pub(crate) static MIGRATION_SYNCHRONOUS: std::cell::RefCell<Vec<i64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_synchronous(conn: &Connection) {
+    let level: i64 = conn
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .expect("read synchronous");
+    MIGRATION_SYNCHRONOUS.with(|levels| levels.borrow_mut().push(level));
 }
 
 /// [`run`] without the runkon stores' schemas, whose newer versions [`run_compat`] only warns
 /// about.
 fn run_own(conn: &Connection) -> Result<()> {
+    #[cfg(test)]
+    record_synchronous(conn);
     run_to_106(conn)?;
     drop_old_queue_tables(conn)?;
     add_runkon_flow_schema_7(conn)?;

@@ -151,6 +151,19 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 | Pools (conductor) | `queue_pool_assignments` (the live assignments of workflows to pools), `queue_pool_sizes` (the size of each pool that an assignment made). A run keeps its pool in `workflow_runs.place_pool` |
 | Other | `notification_log`, `usage_readings` |
 
+### How a commit waits for the disk
+
+Every read-write connection sets `synchronous = NORMAL` with WAL (`conductor-core/src/db/mod.rs`). A commit then doesn't wait until the WAL is on the disk: SQLite syncs at checkpoints. That keeps a busy disk from holding the write lock for seconds, and other connections from giving up after the busy timeout. It covers `open_database`, the compat openers, and the connections conductor opens and configures for runkon's stores, which it passes to their `open_checked`: the queue runner's queue, pool and wake-signal stores, the pool stores of runs and of the API server's pool routes, and the notification dedup store. The read-only openers never write and leave the setting alone.
+
+Migrations, runkon's store migrations included, run at `synchronous = FULL`, and the connection switches to `NORMAL` once they finish, so a schema change is on the disk before anything relies on it.
+
+What it can lose:
+
+- **A crash of conductor alone** (a panic, a kill, a closed terminal) loses nothing: a commit is in the WAL file, which the operating system writes out.
+- **A power cut or an operating system crash** can lose the last commits since the last checkpoint. The database stays consistent: it opens as it was at an earlier commit, never half-written.
+
+A lost commit is safe to repeat for each step that changes something outside conductor. A merge step looks the PR up on GitHub and skips one that is already merged, and the queue finds a merge it missed on GitHub too. Pushing the same commit again pushes nothing. A gate answer takes effect only through the database, so a lost one leaves the gate waiting and a person answers again. A release step looks the release up with `gh release view` and makes none that is there.
+
 ### Unused tables and columns that stay
 
 Don't drop these in a cleanup:
