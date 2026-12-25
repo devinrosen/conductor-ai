@@ -398,3 +398,47 @@ fn an_item_whose_base_needs_a_newer_conductor_waits_and_starts_after_queue_run_o
     assert_eq!(f.runs(), 1);
     assert!(f.entry_of("alpha#1").needs_conductor.is_none());
 }
+
+#[test]
+fn the_pipeline_base_is_read_once_per_window_and_again_after_it() {
+    let f = Fixture::new(1);
+    // The base needs a newer conductor, so the item stays unstarted and the base stays watched.
+    f.fake().base_needs = Some(BaseNeeds {
+        base_version: "999.0.0".into(),
+        min_conductor: "999.0.0".into(),
+    });
+    f.settle();
+    let first = f.fake().base_needs_reads;
+    assert!(first >= 1);
+    f.watch_again();
+    f.watch_again();
+    assert_eq!(f.fake().base_needs_reads, first, "reused within the window");
+
+    f.advance(601);
+    f.settle();
+    f.watch_again();
+    assert!(f.fake().base_needs_reads > first, "read again after it");
+}
+
+#[test]
+fn a_failed_read_of_the_pipeline_base_is_not_retried_within_the_window() {
+    let f = Fixture::new(1);
+    f.fake().base_needs = Some(BaseNeeds {
+        base_version: "999.0.0".into(),
+        min_conductor: "999.0.0".into(),
+    });
+    f.settle();
+    // The cached read expires, and the next one fails.
+    f.fake().base_needs_fails = true;
+    f.advance(601);
+    f.watch_again();
+    let reads = f.fake().base_needs_reads;
+    f.watch_again();
+    f.watch_again();
+    assert_eq!(
+        f.fake().base_needs_reads,
+        reads,
+        "no retry within the window"
+    );
+    assert!(f.entry_of("alpha#1").needs_conductor.is_none());
+}

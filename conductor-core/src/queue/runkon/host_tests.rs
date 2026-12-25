@@ -132,6 +132,10 @@ struct Fake {
     milestones: HashMap<String, Vec<MilestoneIssue>>,
     /// The pipeline base that every branch pins, and the conductor it needs.
     base_needs: Option<BaseNeeds>,
+    /// How many times the pipeline base was read.
+    base_needs_reads: usize,
+    /// Reading the pipeline base fails.
+    base_needs_fails: bool,
 }
 
 /// What happens while a worktree is made.
@@ -481,7 +485,12 @@ impl QueueLauncher for FakeLauncher {
     }
 
     fn pipeline_min_conductor(&self, _: &Repo, _: &str) -> Result<Option<BaseNeeds>> {
-        Ok(self.fake().base_needs.clone())
+        let mut fake = self.fake();
+        fake.base_needs_reads += 1;
+        if fake.base_needs_fails {
+            return Err(ConductorError::InvalidInput("base unreachable".into()));
+        }
+        Ok(fake.base_needs.clone())
     }
 
     fn remote_head(&self, _: &Repo, base: &str) -> Result<Option<String>> {
