@@ -593,7 +593,10 @@ fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {
     );
     write_workflow(e, "pausable", &body);
     let def = runkon_flow::dsl::parse_workflow_str(&wf("pausable", &body), "<test>").unwrap();
-    let (engine, run_id) = super::gates::spawn_standalone(def, e.ws.path(), &e.db_path);
+    // With a worktree and a repo: a run without them waits for its places in its own process,
+    // and a pause doesn't suspend it (#4416).
+    let (engine, run_id) =
+        super::gates::spawn_standalone_in(def, e.ws.path(), &e.db_path, Some(("w1", "r1")));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !started.exists() {
         assert!(
@@ -691,14 +694,6 @@ fn a_pause_mid_step_lets_the_step_finish_then_the_run_is_paused_at_its_next_step
 fn resuming_a_paused_run_goes_on_from_its_next_step_and_runs_no_finished_step_again() {
     let e = env();
     let (run, _, _) = pause_mid_step(&e);
-    // The helper starts a run without a worktree, which can't be resumed.
-    conn(&e)
-        .execute(
-            "UPDATE workflow_runs SET worktree_id = 'w1', repo_id = 'r1' WHERE id = ?1",
-            [&run.run_id],
-        )
-        .unwrap();
-
     let params = WorkflowResumeStandalone {
         config: Config::default(),
         workflow_run_id: run.run_id.clone(),
