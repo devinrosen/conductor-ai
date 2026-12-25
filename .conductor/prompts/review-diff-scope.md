@@ -39,6 +39,20 @@ Get the diff for this PR using the appropriate command for the review scope:
 **Last-reviewed commit: {{since}}**
 **Paths: {{scope_paths}}**
 
+{{#if outside_conflicts}}
+### Changes outside the base conflicts
+
+This review follows the resolution of a conflict with the base branch. Besides the conflicts
+git reported, that resolution also changed these files (with the lines it removed outside the
+conflicts, where it removed any):
+
+{{outside_conflicts}}
+
+Check every change in these files, especially each removal: it must be needed for the two
+sides to fit together. A removal that isn't needed, such as code, tests or comments that were
+dropped by mistake, is a **critical** finding, even when it is a pure deletion.
+{{/if}}
+
 If the diff exceeds ~50KB, focus on files most relevant to your review area.
 
 If an **incremental** diff comes back surprisingly large (hundreds of

@@ -903,6 +903,11 @@ rereview_after_conflict = "full"   # "resolution" (the default): only what chang
 - **`full`** reviews the whole PR, the resolution and everything the base brought in, as before
   0.40.0. The re-review after a sign-off reply (#4141) is always full.
 
+Either way the reviewers also get `push-base-merge`'s `outside_conflicts`: the files the resolution
+changed outside the conflicts git reported, which they check change by change. A resolution that
+loses more than 20 such lines in one file, or deletes a file outside a conflict, is refused before
+the review (#4407).
+
 **One fix round.** When that review has a blocking finding, `prepare-merge` calls
 `iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the
 workflow depth limit of 5) (`skip_start_hook = "true"`). It reuses the review just posted, fixes the

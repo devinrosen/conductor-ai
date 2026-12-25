@@ -7,7 +7,8 @@
 # Every brief that posts to GitHub must name `conductor github check-text` (#4176).
 # The ready check holds both kinds of timing and load criterion, and verify-acceptance caps the
 # load it adds and stops what it started (#4230).
-# resolve-base-merge carries the migration-version rule (#4143).
+# resolve-base-merge carries the migration-version rule (#4143), and takes the conflicts from git,
+# diffs git's automatic merge against its result and names every removal outside a conflict (#4407).
 # review-reply-check may read the worktree only for a check-that part, and address-reviews posts
 # a `[Checked for …]` reply for one it checked (#4289).
 set -uo pipefail
@@ -115,6 +116,23 @@ else
     'changelog fragments' 'any versioned schema' 'The renumbering under *Migration versions*'; do
     grep -F -- "$phrase" "$RESOLVE" >/dev/null \
       || fail "resolve-base-merge.md's migration-version rule does not say '$phrase'"
+  done
+fi
+
+# An agent that found a conflict by searching for marker lines deleted 1,237 lines between a
+# marker kept as test data and the real conflict, and reported only the conflict (#4407).
+case_begin "resolve-base-merge takes the conflicts from git, diffs git's merge before committing and names every removal outside a conflict (#4407)"
+if [ ! -f "$RESOLVE" ]; then
+  fail "no resolve-base-merge brief at $RESOLVE"
+else
+  for phrase in '**Take the conflicts from git, never from a search for markers.**' \
+    'git diff --name-only --diff-filter=U' 'a file can hold such lines as data' \
+    'Before committing, compare the result with git'"'"'s automatic merge' \
+    'git merge-tree --write-tree HEAD MERGE_HEAD | head -n 1' 'git diff "$auto"' \
+    '**Name every removal outside a conflict.**' 'name every removal outside a conflict: the file and what was removed' \
+    'more than 20 lines outside the conflicts in one file'; do
+    grep -F -- "$phrase" "$RESOLVE" >/dev/null \
+      || fail "resolve-base-merge.md does not say '$phrase'"
   done
 fi
 
