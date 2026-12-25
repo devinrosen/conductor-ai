@@ -1776,11 +1776,7 @@
       "send_backs": [],
       "updated_at": "<time>",
       "wait": {
-        "options": [
-          {
-            "option": "run_phase_again"
-          }
-        ],
+        "options": [],
         "reason": {
           "kind": "sign_off",
           "message": "not merged: the review was a comment",
