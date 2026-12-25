@@ -307,6 +307,20 @@ impl QueueDriver {
         &self.runner
     }
 
+    /// Wait until the thread of the merged cleanup in flight, if any, has ended, so that a test's
+    /// database isn't removed while that thread has it open (#4461).
+    #[cfg(test)]
+    pub(super) fn wait_for_merged_cleanup(&self) {
+        self.merged_cleanups.wait_for_running();
+    }
+
+    /// Whether the thread of the merged cleanup in flight has ended, or `None` when none runs. For
+    /// the tests of their teardown (#4461).
+    #[cfg(test)]
+    pub(super) fn merged_cleanup_thread_finished(&self) -> Option<bool> {
+        self.merged_cleanups.is_running_thread_finished()
+    }
+
     /// One poll at `now`. The error of runkon's poll, after which the runner may have to stop,
     /// is returned; what fails around it is in the report.
     pub fn poll(&mut self, now: DateTime<Utc>) -> HostResult<DriverReport> {
