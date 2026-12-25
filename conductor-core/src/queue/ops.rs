@@ -113,7 +113,7 @@ macro_rules! changes_hooks {
         }
 
         fn may_change_queue(&$host, action: &QueueAction) -> std::result::Result<(), Refusal> {
-            may_change_queue(action, $host.change_time())
+            may_change_queue(action, $host.clock())
         }
 
         fn queue_changed(&$host, action: &QueueAction) {
@@ -943,7 +943,7 @@ impl SettledQueue {
 
     /// The time the host reads the queue and checks changes at.
     fn clock(&self) -> DateTime<Utc> {
-        self.now.unwrap_or_else(Utc::now)
+        clock_or_now(self.now)
     }
 
     /// runkon's operations on the queue.
@@ -1016,13 +1016,11 @@ impl SettledQueue {
         let read = self.settled().as_ref().ok()?;
         read.entries.get(&item.id.to_string())
     }
+}
 
-    /// The time the queue's checks of this request's change use. runkon-http reads its own clock
-    /// for the change and doesn't pass it on, and an API client sends a pause's `until` from its
-    /// own clock, so this reads the clock (unless a test set the time).
-    fn change_time(&self) -> DateTime<Utc> {
-        self.clock()
-    }
+/// `now` when a caller or test fixed the time, else the clock. The one place the hosts read it.
+fn clock_or_now(now: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    now.unwrap_or_else(Utc::now)
 }
 
 fn settle(
@@ -1387,9 +1385,11 @@ impl CommandHost {
         }
     }
 
-    /// The time the queue's checks of this change use.
-    fn change_time(&self) -> DateTime<Utc> {
-        self.now.unwrap_or_else(Utc::now)
+    /// The time the queue's checks of this change use: the change's own time, or the clock.
+    /// (runkon-http reads its own clock for a change and doesn't pass it on, and an API client
+    /// sends a pause's `until` from its own clock, so a request reads the clock here.)
+    fn clock(&self) -> DateTime<Utc> {
+        clock_or_now(self.now)
     }
 }
 
@@ -1412,7 +1412,7 @@ impl OpsHost<StoredPayload> for CommandHost {
             item,
             action,
             &self.caller,
-            self.change_time(),
+            self.clock(),
         )
     }
 

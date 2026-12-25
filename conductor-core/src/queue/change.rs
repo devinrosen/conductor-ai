@@ -592,7 +592,7 @@ pub(super) fn hold_merge(
     let request = SetAfter::on(&target.id)
         .at_phase(MERGE_PHASE)
         .accepting_done();
-    let held = command(conn, Some(item), None)?.set_after(&item.id, &request, now);
+    let held = command_at(conn, Some(item), None, now)?.set_after(&item.id, &request, now);
     held.map_err(|e| match e.refusal() {
         Some(r) if !has_changed(&e) && r.code == RefusalCode::InvalidAfter => {
             ConductorError::InvalidInput(format!(
@@ -666,7 +666,7 @@ pub fn mark_fixing(
     now: DateTime<Utc>,
 ) -> Result<QueueItem> {
     let (item, mark) = mark_for(conn, spec, note, hours, now)?;
-    let marked = command(conn, Some(&item), None)?.mark_being_fixed(&item.id, &mark, None, now);
+    let marked = command_at(conn, Some(&item), None, now)?.mark_being_fixed(&item.id, &mark, None, now);
     marked.map_err(|e| {
         if has_changed(&e) {
             ConductorError::InvalidInput(format!(

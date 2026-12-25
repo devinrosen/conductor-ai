@@ -903,11 +903,8 @@ pub fn pools_at(conn: &Connection, fixture: &QueueFixture, now: DateTime<Utc>) {
 
 /// [`APPROVED`] prepares its PR (#4217), and its `prepare-merge` run waits in the agents' line,
 /// as no golden shows (#4264). Returns the item's id and the run's.
-pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, String) {
-    prepare_waiter_at(conn, fixture, super::t0())
-}
-
-/// [`prepare_waiter`], joining the line at `now`.
+///
+/// It joins the line at `now`.
 pub fn prepare_waiter_at(
     conn: &Connection,
     fixture: &QueueFixture,
@@ -955,11 +952,7 @@ pub fn pause_at(conn: &Connection, now: DateTime<Utc>) {
 
 /// A pause with both of conductor's options (#3911): it leaves out a ticket and pauses the runs
 /// under way. It replaces the one of [`pause`].
-pub fn pause_except(conn: &Connection) {
-    pause_except_at(conn, super::t0());
-}
-
-/// [`pause_except`] at `now`.
+/// It pauses at `now`.
 pub fn pause_except_at(conn: &Connection, now: DateTime<Utc>) {
     let request = queue::PauseRequest {
         reason: Some("one ticket first".into()),
