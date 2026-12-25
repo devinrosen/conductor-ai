@@ -1138,21 +1138,100 @@ pub fn enqueue(
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
-    enqueue_listing(
-        conn,
-        config,
-        repo,
+    let listing = Listing {
         source,
         base,
         workflow,
         force,
         force_base,
-        lookup,
         check,
         at,
-        &list_milestone_tickets,
-        &LiveFetch,
-    )
+    };
+    enqueue_listing(conn, config, repo, &listing, &AddIo::live(lookup))
+}
+
+/// What [`enqueue_listing`] queues and how: [`enqueue`]'s arguments by name.
+#[derive(Clone, Copy)]
+pub struct Listing<'a> {
+    pub source: AddSource<'a>,
+    pub base: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+    pub force: bool,
+    pub force_base: bool,
+    /// The runner checks each new ticket is ready before it starts it.
+    pub check: bool,
+    pub at: Option<&'a QueuePlace>,
+}
+
+/// What an add asks of the outside, which tests stub: GitHub's merged PRs, a milestone's tickets,
+/// and the ticket sync.
+#[derive(Clone, Copy)]
+pub struct AddIo<'a> {
+    pub lookup: &'a dyn MergeLookup,
+    pub list_milestone: &'a dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
+    pub fetch: &'a dyn TicketFetch,
+}
+
+impl<'a> AddIo<'a> {
+    /// `gh` for the merge lookup (`lookup`), the milestone listing and the ticket sync.
+    pub fn live(lookup: &'a dyn MergeLookup) -> Self {
+        AddIo {
+            lookup,
+            list_milestone: &list_milestone_tickets,
+            fetch: &LiveFetch,
+        }
+    }
+}
+
+/// What `conductor queue add` and `conductor_queue_add` were asked, before the repo is found, the
+/// placement resolved and the repo's `queue_check` setting applied.
+#[derive(Clone, Copy)]
+pub struct AddRequest<'a> {
+    pub repo: &'a str,
+    pub source: AddSource<'a>,
+    pub base: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+    pub force: bool,
+    pub force_base: bool,
+    /// Skip the readiness check of the new tickets.
+    pub no_check: bool,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The whole of an add, for the CLI and the MCP tool: find the repo, resolve the placement, queue
+/// ([`enqueue_listing`], which syncs the repo once when a ticket is unknown) and note the
+/// unresolved blockers.
+pub fn add_to_queue(
+    conn: &Connection,
+    config: &Config,
+    request: &AddRequest<'_>,
+    io: &AddIo<'_>,
+) -> Result<AddReport> {
+    let repo = find_repo(conn, config, request.repo)?;
+    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
+    let at = resolve_place(
+        conn,
+        request.before,
+        request.after,
+        request.first,
+        request.last,
+    )?;
+    let listing = Listing {
+        source: request.source,
+        base: request.base,
+        workflow: request.workflow,
+        force: request.force,
+        force_base: request.force_base,
+        // On unless `no_check`, or the repo's `queue_check = false` (#3872).
+        check: !request.no_check && config.queue_check_enabled(&repo.slug),
+        at: at.as_ref(),
+    };
+    let mut report = enqueue_listing(conn, config, &repo, &listing, io)?;
+    note_unresolved_blockers(conn, config, io.lookup, &mut report);
+    Ok(report)
 }
 
 /// Lists a milestone's open tickets on GitHub, by the milestone's title.
@@ -1174,22 +1253,27 @@ pub fn list_milestone_tickets(repo: &Repo, title: &str) -> Result<Vec<TicketInpu
 /// however many there are, and then all are resolved. One still unknown refuses the add
 /// ([`not_found_after_sync`]). Known tickets cause no sync. The sync opens no transaction while it
 /// fetches.
-#[allow(clippy::too_many_arguments)]
 pub fn enqueue_listing(
     conn: &Connection,
     config: &Config,
     repo: &Repo,
-    source: AddSource<'_>,
-    base: Option<&str>,
-    workflow: Option<&str>,
-    force: bool,
-    force_base: bool,
-    lookup: &dyn MergeLookup,
-    check: bool,
-    at: Option<&QueuePlace>,
-    list_milestone: &dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
-    fetch: &dyn TicketFetch,
+    listing: &Listing<'_>,
+    io: &AddIo<'_>,
 ) -> Result<AddReport> {
+    let Listing {
+        source,
+        base,
+        workflow,
+        force,
+        force_base,
+        check,
+        at,
+    } = *listing;
+    let AddIo {
+        lookup,
+        list_milestone,
+        fetch,
+    } = *io;
     // A milestone's base is chosen first, so a refusal lists and writes nothing.
     let chosen = match source {
         AddSource::Milestone(title) => {

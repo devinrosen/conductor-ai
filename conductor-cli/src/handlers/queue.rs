@@ -11,8 +11,8 @@ use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, MergeLookup, NeedsPerson, ParkKind, QueueState,
-    RunnerStatus, StatusEntry,
+    self, AddIo, AddReport, AddRequest, AddSource, GhMergeLookup, MergeLookup, NeedsPerson,
+    ParkKind, QueueState, RunnerStatus, StatusEntry,
 };
 use conductor_core::tickets::{LiveFetch, TicketFetch};
 use conductor_core::usage::ClaudeProber;
@@ -48,37 +48,28 @@ fn add(
     lookup: &dyn MergeLookup,
     fetch: &dyn TicketFetch,
 ) -> Result<AddReport> {
-    let repo = queue::find_repo(conn, config, &options.repo)?;
-    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
-    let at = queue::resolve_place(
-        conn,
-        options.before.as_deref(),
-        options.after.as_deref(),
-        options.first,
-        options.last,
-    )?;
-    let check = !options.no_check && config.queue_check_enabled(&repo.slug);
     let source = match options.milestone.as_deref() {
         Some(title) => AddSource::Milestone(title),
         None => AddSource::Tickets(&options.tickets),
     };
-    let mut report = queue::enqueue_listing(
-        conn,
-        config,
-        &repo,
+    let request = AddRequest {
+        repo: &options.repo,
         source,
-        options.base.as_deref(),
-        options.workflow.as_deref(),
-        options.force,
-        options.force_base,
-        lookup,
-        check,
-        at.as_ref(),
-        &queue::list_milestone_tickets,
+        base: options.base.as_deref(),
+        workflow: options.workflow.as_deref(),
+        force: options.force,
+        force_base: options.force_base,
+        no_check: options.no_check,
+        before: options.before.as_deref(),
+        after: options.after.as_deref(),
+        first: options.first,
+        last: options.last,
+    };
+    let io = AddIo {
         fetch,
-    )?;
-    queue::note_unresolved_blockers(conn, config, lookup, &mut report);
-    Ok(report)
+        ..AddIo::live(lookup)
+    };
+    Ok(queue::add_to_queue(conn, config, &request, &io)?)
 }
 
 pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) -> Result<()> {
@@ -747,6 +738,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{queued, NothingMerged};
     use conductor_core::queue::pools::{LivePoolSize, PoolProcess};
     use conductor_core::queue::CheckState;
     use conductor_core::queue::{
@@ -756,36 +748,6 @@ mod tests {
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo, StubTicketFetch};
     use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
-
-    /// Answers that no PR merged; never calls `gh`.
-    struct NothingMerged;
-
-    impl MergeLookup for NothingMerged {
-        fn merged_pr_into(
-            &self,
-            _: &conductor_core::repo::Repo,
-            _: &str,
-            _: &str,
-        ) -> conductor_core::error::Result<Option<i64>> {
-            Ok(None)
-        }
-        fn closed_as_completed(
-            &self,
-            _: &conductor_core::repo::Repo,
-            _: &str,
-        ) -> conductor_core::error::Result<bool> {
-            Ok(false)
-        }
-        fn merged_pr_of(
-            &self,
-            _: &conductor_core::repo::Repo,
-            _: Option<i64>,
-            _: Option<&str>,
-            _: &str,
-        ) -> conductor_core::error::Result<Option<i64>> {
-            Ok(None)
-        }
-    }
 
     /// `conductor queue add alpha <tickets>`.
     fn add_options(tickets: &[&str]) -> AddOptions {
@@ -810,11 +772,6 @@ mod tests {
         let conn = create_test_conn();
         insert_test_repo(&conn, "r1", "alpha", "/tmp/cli-queue-alpha");
         (conn, Config::default())
-    }
-
-    fn queued(conn: &Connection) -> Vec<String> {
-        let items = queue::list_items(conn).unwrap();
-        items.iter().map(queue::QueueItem::label).collect()
     }
 
     #[test]

@@ -10,12 +10,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use conductor_core::repo::{Repo, RepoManager};
 use conductor_core::tickets::{
-    sync_repo, sync_timer_period, LiveFetch, RepoSyncSummary, SourceSync, SyncErrorLog, SyncRound,
+    sync_repo, sync_repos, sync_timer_period, LiveFetch, RepoSyncSummary, SourceSync, SyncErrorLog,
     TicketFetch,
 };
 use tokio::sync::watch;
@@ -23,7 +24,7 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::events::ConductorEvent;
-use crate::state::AppState;
+use crate::state::{on_database, AppState, DbWorkError};
 
 /// How long after startup the first round runs.
 const STARTUP_DELAY: Duration = Duration::from_secs(10);
@@ -133,21 +134,19 @@ impl TicketSyncs {
             let repo = repo.clone();
             tokio::spawn(async move {
                 let synced = repo.clone();
-                let done = tokio::task::spawn_blocking(move || {
-                    match conductor_core::db::open_database(&db_path) {
-                        Ok(conn) => sync_repo(&conn, &config, &synced, fetch.as_ref()),
-                        Err(e) => vec![SourceSync {
-                            repo_id: synced.id.clone(),
-                            repo_slug: synced.slug.clone(),
-                            source_type: "database".to_string(),
-                            result: Err(format!("opening the database failed: {e}")),
-                        }],
-                    }
+                let done = on_database(db_path, move |conn| {
+                    Ok(sync_repo(conn, &config, &synced, fetch.as_ref()))
                 })
                 .await;
                 let sources = match done {
                     Ok(sources) => sources,
-                    Err(e) => {
+                    Err(DbWorkError::Core(e)) => vec![SourceSync {
+                        repo_id: repo.id.clone(),
+                        repo_slug: repo.slug.clone(),
+                        source_type: "database".to_string(),
+                        result: Err(format!("opening the database failed: {e}")),
+                    }],
+                    Err(DbWorkError::Join(e)) => {
                         tracing::warn!("the ticket sync of {} panicked: {e}", repo.slug);
                         // The entry goes first, then the sender: the callers get no result, and
                         // the next one starts anew.
@@ -247,29 +246,36 @@ where
 /// `milestones_changed`. A round whose repos can't be listed keeps the error log it was given.
 async fn round(state: AppState, log: SyncErrorLog) -> SyncErrorLog {
     let config = state.config.read().await.clone();
-    let db_path = state.db_path.clone();
     let started = Instant::now();
-    let listed = tokio::task::spawn_blocking(move || {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        RepoManager::new(&conn, &config).list()
+    let listed = on_database(state.db_path.clone(), move |conn| {
+        RepoManager::new(conn, &config).list()
     })
     .await;
     let repos = match listed {
-        Ok(Ok(repos)) => repos,
-        Ok(Err(e)) => {
+        Ok(repos) => repos,
+        Err(e) => {
             tracing::warn!("ticket sync round failed: {e}");
             return log;
         }
+    };
+    // The loop and the counting are core's; each repo is synced through `TicketSyncs`. A thread of
+    // its own waits for each sync, so the runtime isn't blocked.
+    let runtime = tokio::runtime::Handle::current();
+    let syncing = state.clone();
+    let round = tokio::task::spawn_blocking(move || {
+        sync_repos(&repos, |repo| {
+            let outcome = runtime.block_on(syncing.ticket_syncs.sync(&syncing, repo.clone()));
+            (ControlFlow::Continue(()), outcome.sources.clone())
+        })
+    })
+    .await;
+    let round = match round {
+        Ok(round) => round,
         Err(e) => {
             tracing::warn!("ticket sync round panicked: {e}");
             return log;
         }
     };
-    let mut round = SyncRound::default();
-    for repo in repos {
-        let outcome = state.ticket_syncs.sync(&state, repo).await;
-        round.sources.extend(outcome.sources.iter().cloned());
-    }
     let mut log = log;
     log.record(&round);
     let failed = round.sources.iter().filter(|s| s.result.is_err()).count();
@@ -293,11 +299,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use conductor_core::config::Config;
-    use conductor_core::test_helpers::{insert_test_repo, StubTicketFetch};
+    use conductor_core::test_helpers::StubTicketFetch;
     use rusqlite::Connection;
 
     use super::*;
-    use crate::test_helpers::empty_state;
+    use crate::test_helpers::{empty_state, two_repos};
 
     fn ticket_count(conn: &Connection, repo_id: &str) -> i64 {
         conn.query_row(
@@ -306,21 +312,6 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
-    }
-
-    /// Repos `repo-a` (`acme/a`) and `repo-b` (`acme/b`).
-    fn two_repos(conn: &Connection) {
-        for (id, slug, remote) in [
-            ("ra", "repo-a", "https://github.com/acme/a.git"),
-            ("rb", "repo-b", "https://github.com/acme/b.git"),
-        ] {
-            insert_test_repo(conn, id, slug, &format!("/tmp/{slug}"));
-            conn.execute(
-                "UPDATE repos SET remote_url = :remote WHERE id = :id",
-                rusqlite::named_params! { ":remote": remote, ":id": id },
-            )
-            .unwrap();
-        }
     }
 
     fn repo(state: &AppState, slug: &str) -> Repo {

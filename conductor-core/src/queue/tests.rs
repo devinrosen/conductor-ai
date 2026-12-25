@@ -25,21 +25,20 @@ fn enqueue(
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
-    enqueue_listing(
-        conn,
-        &Config::default(),
-        repo,
+    let listing = Listing {
         source,
         base,
         workflow,
         force,
         force_base,
-        lookup,
         check,
         at,
-        &list_milestone_tickets,
-        &StubTicketFetch::default(),
-    )
+    };
+    let io = AddIo {
+        fetch: &StubTicketFetch::default(),
+        ..AddIo::live(lookup)
+    };
+    enqueue_listing(conn, &Config::default(), repo, &listing, &io)
 }
 
 /// Answers from fixtures; never calls `gh`.
@@ -772,22 +771,21 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
         ..Default::default()
     };
     let failure = |base: Option<&str>| {
-        let err = enqueue_listing(
-            &f.conn,
-            &f.config,
-            &repo,
-            AddSource::Milestone("9.9.9"),
+        let listing = Listing {
+            source: AddSource::Milestone("9.9.9"),
             base,
-            None,
-            false,
-            false,
-            &lookup,
-            false,
-            None,
-            &|_, _| panic!("the milestone must not be listed"),
-            &StubTicketFetch::default(),
-        )
-        .unwrap_err();
+            workflow: None,
+            force: false,
+            force_base: false,
+            check: false,
+            at: None,
+        };
+        let io = AddIo {
+            lookup: &lookup,
+            list_milestone: &|_, _| panic!("the milestone must not be listed"),
+            fetch: &StubTicketFetch::default(),
+        };
+        let err = enqueue_listing(&f.conn, &f.config, &repo, &listing, &io).unwrap_err();
         assert!(matches!(err, ConductorError::Git(_)), "{err}");
         let msg = err.to_string();
         assert!(
@@ -808,24 +806,36 @@ fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
     assert!(list_items(&f.conn).unwrap().is_empty());
 }
 
+/// Add the tickets `specs` of `repo`, with no placement and no check, whose unknown ones are
+/// synced with `fetch`.
+fn add_with_fetch(
+    conn: &Connection,
+    config: &Config,
+    repo: &Repo,
+    specs: &[String],
+    fetch: &StubTicketFetch,
+) -> Result<AddReport> {
+    let listing = Listing {
+        source: AddSource::Tickets(specs),
+        base: None,
+        workflow: None,
+        force: false,
+        force_base: false,
+        check: false,
+        at: None,
+    };
+    let io = AddIo {
+        lookup: &FakeLookup::default(),
+        list_milestone: &|_, _| panic!("no milestone is listed"),
+        fetch,
+    };
+    enqueue_listing(conn, config, repo, &listing, &io)
+}
+
 /// Add the tickets `specs` of alpha (whose remote is `test/repo`) with `fetch`.
 fn add_syncing(f: &Fixture, specs: &[&str], fetch: &StubTicketFetch) -> Result<AddReport> {
     let specs: Vec<String> = specs.iter().map(|s| s.to_string()).collect();
-    enqueue_listing(
-        &f.conn,
-        &f.config,
-        &f.repo("alpha"),
-        AddSource::Tickets(&specs),
-        None,
-        None,
-        false,
-        false,
-        &FakeLookup::default(),
-        false,
-        None,
-        &|_, _| panic!("no milestone is listed"),
-        fetch,
-    )
+    add_with_fetch(&f.conn, &f.config, &f.repo("alpha"), &specs, fetch)
 }
 
 fn queued(conn: &Connection) -> Vec<String> {
@@ -931,22 +941,7 @@ fn no_write_lock_is_held_while_queue_add_fetches() {
         });
     let config = Config::default();
     let repo = find_repo(&conn, &config, "alpha").unwrap();
-    let report = enqueue_listing(
-        &conn,
-        &config,
-        &repo,
-        AddSource::Tickets(&["7".to_string()]),
-        None,
-        None,
-        false,
-        false,
-        &FakeLookup::default(),
-        false,
-        None,
-        &|_, _| panic!("no milestone is listed"),
-        &fetch,
-    )
-    .unwrap();
+    let report = add_with_fetch(&conn, &config, &repo, &["7".to_string()], &fetch).unwrap();
     assert_eq!(report.added.len(), 1, "{report:?}");
     assert_eq!(probes.load(Ordering::SeqCst), 1);
 }

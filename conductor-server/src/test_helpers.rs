@@ -56,3 +56,18 @@ pub fn seeded_state_with_agent_run() -> (TestDb, AppState) {
         conductor_core::test_helpers::insert_test_agent_run(conn, "ar1", "w1");
     })
 }
+
+/// Repos `repo-a` (id `ra`, remote `acme/a`) and `repo-b` (id `rb`, remote `acme/b`).
+pub fn two_repos(conn: &rusqlite::Connection) {
+    for (id, slug, remote) in [
+        ("ra", "repo-a", "https://github.com/acme/a.git"),
+        ("rb", "repo-b", "https://github.com/acme/b.git"),
+    ] {
+        conductor_core::test_helpers::insert_test_repo(conn, id, slug, &format!("/tmp/{slug}"));
+        conn.execute(
+            "UPDATE repos SET remote_url = :remote WHERE id = :id",
+            rusqlite::named_params! { ":remote": remote, ":id": id },
+        )
+        .unwrap();
+    }
+}

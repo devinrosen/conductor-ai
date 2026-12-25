@@ -133,21 +133,38 @@ pub fn sync_all_repos_with(
     mut on_source: impl FnMut(&SourceSync) -> ControlFlow<()>,
 ) -> Result<SyncRound> {
     let repos = RepoManager::new(conn, config).list()?;
-    let mut round = SyncRound::default();
-    for repo in &repos {
+    Ok(sync_repos(&repos, |repo| {
+        let mut out = Vec::new();
         let flow = sync_repo_sources(
             conn,
             config,
             RepoTarget::from(repo),
             fetch,
             &mut on_source,
-            &mut round.sources,
+            &mut out,
         );
+        (flow, out)
+    }))
+}
+
+/// The round of `repos`, in order: each repo is synced by `sync_one`, which returns the syncs of
+/// its sources and whether to go on. `ControlFlow::Break` ends the round after that repo.
+///
+/// The loop and the counting of a round, for the callers that sync a repo their own way, such as
+/// the API server, which joins a sync already running.
+pub fn sync_repos<'a>(
+    repos: impl IntoIterator<Item = &'a Repo>,
+    mut sync_one: impl FnMut(&'a Repo) -> (ControlFlow<()>, Vec<SourceSync>),
+) -> SyncRound {
+    let mut round = SyncRound::default();
+    for repo in repos {
+        let (flow, sources) = sync_one(repo);
+        round.sources.extend(sources);
         if flow.is_break() {
             break;
         }
     }
-    Ok(round)
+    round
 }
 
 /// Sync one repo's sources, pushing each one's [`SourceSync`] onto `out` and passing it to
@@ -659,6 +676,44 @@ mod tests {
         })
         .unwrap();
         assert!(!again.changed());
+    }
+
+    #[test]
+    fn sync_repos_folds_each_repos_sources_in_order_and_stops_after_a_break() {
+        let conn = create_test_conn();
+        two_repos(&conn);
+        let repos = RepoManager::new(&conn, &Config::default()).list().unwrap();
+        let counts = |synced| {
+            Ok(SourceCounts {
+                synced,
+                ..Default::default()
+            })
+        };
+        let mut asked = Vec::new();
+        let round = sync_repos(&repos, |repo| {
+            asked.push(repo.slug.clone());
+            let sync = SourceSync {
+                repo_id: repo.id.clone(),
+                repo_slug: repo.slug.clone(),
+                source_type: "github".to_string(),
+                result: counts(1),
+            };
+            (ControlFlow::Continue(()), vec![sync.clone(), sync])
+        });
+        assert_eq!(asked, ["repo-a", "repo-b"]);
+        let slugs: Vec<&str> = round.sources.iter().map(|s| s.repo_slug.as_str()).collect();
+        assert_eq!(slugs, ["repo-a", "repo-a", "repo-b", "repo-b"]);
+
+        let stopped = sync_repos(&repos, |repo| {
+            let sync = SourceSync {
+                repo_id: repo.id.clone(),
+                repo_slug: repo.slug.clone(),
+                source_type: "github".to_string(),
+                result: counts(1),
+            };
+            (ControlFlow::Break(()), vec![sync])
+        });
+        assert_eq!(stopped.sources.len(), 1, "the break ends the round after the first repo");
     }
 
     #[test]

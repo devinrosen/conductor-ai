@@ -8,14 +8,14 @@ use axum::extract::{Query, State};
 use axum::middleware;
 use axum::routing::post;
 use axum::{Json, Router};
-use conductor_core::repo::{Repo, RepoManager};
+use conductor_core::repo::RepoManager;
 use conductor_core::tickets::RepoSyncSummary;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::pools::WebAccess;
 use crate::routes::queue::check;
-use crate::state::AppState;
+use crate::state::{on_database, AppState};
 
 /// The path of the sync.
 pub(crate) const SYNC: &str = "/api/tickets/sync";
@@ -74,16 +74,14 @@ pub async fn sync_tickets(
 ) -> Result<Json<TicketSyncResponse>, ApiError> {
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
-    let db_path = state.db_path.clone();
-    let repos = tokio::task::spawn_blocking(move || -> Result<Vec<Repo>, ApiError> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        let manager = RepoManager::new(&conn, &config);
+    let repos = on_database(state.db_path.clone(), move |conn| {
+        let manager = RepoManager::new(conn, &config);
         Ok(match &query.repo {
             Some(slug) => vec![manager.get_by_slug(slug)?],
             None => manager.list()?,
         })
     })
-    .await??;
+    .await?;
     // A task of its own, so the repos after the one syncing are synced also when the client stops
     // waiting.
     let syncing = state.clone();
@@ -103,45 +101,28 @@ pub async fn sync_tickets(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
 
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
-    use conductor_core::test_helpers::{insert_test_repo, StubTicketFetch, TestDb};
+    use conductor_core::test_helpers::{StubTicketFetch, TestDb};
     use http_body_util::BodyExt;
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
     use super::*;
-    use crate::test_helpers::empty_state;
+    use crate::test_helpers::{empty_state, two_repos};
 
     const LOCALHOST: &str = "127.0.0.1:4000";
-
-    /// Repos `repo-a` (`acme/a`) and `repo-b` (`acme/b`).
-    fn two_repos(db_path: &Path) {
-        let conn = Connection::open(db_path).unwrap();
-        for (id, slug, remote) in [
-            ("ra", "repo-a", "https://github.com/acme/a.git"),
-            ("rb", "repo-b", "https://github.com/acme/b.git"),
-        ] {
-            insert_test_repo(&conn, id, slug, &format!("/tmp/{slug}"));
-            conn.execute(
-                "UPDATE repos SET remote_url = :remote WHERE id = :id",
-                rusqlite::named_params! { ":remote": remote, ":id": id },
-            )
-            .unwrap();
-        }
-    }
 
     /// A state over `repo-a` and `repo-b` whose syncs fetch with `fetch`.
     fn state_with(fetch: Arc<StubTicketFetch>) -> (TestDb, AppState) {
         let (db, state) = empty_state();
         let state = state.with_ticket_fetch(fetch);
-        two_repos(&state.db_path);
+        two_repos(&Connection::open(&state.db_path).unwrap());
         (db, state)
     }
 
@@ -301,7 +282,7 @@ mod tests {
                 }),
         );
         let state = state.with_ticket_fetch(fetch.clone());
-        two_repos(&state.db_path);
+        two_repos(&Connection::open(&state.db_path).unwrap());
         // The sync never takes the shared connection behind the API: it would wait for it forever.
         let _shared = state.db.lock().await;
 

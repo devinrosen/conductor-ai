@@ -55,3 +55,46 @@ impl AppState {
         self
     }
 }
+
+/// Why [`on_database`] gave no value.
+#[derive(Debug)]
+pub enum DbWorkError {
+    /// The database wouldn't open, or the work failed.
+    Core(conductor_core::error::ConductorError),
+    /// The blocking thread panicked or was cancelled.
+    Join(tokio::task::JoinError),
+}
+
+impl std::fmt::Display for DbWorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DbWorkError::Core(e) => e.fmt(f),
+            DbWorkError::Join(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<DbWorkError> for crate::error::ApiError {
+    fn from(err: DbWorkError) -> Self {
+        match err {
+            DbWorkError::Core(e) => e.into(),
+            DbWorkError::Join(e) => e.into(),
+        }
+    }
+}
+
+/// `work` on a connection of its own to the database at `db_path`, off the async threads. The one
+/// way the server opens a connection for work that may take a while: the shared `AppState::db`
+/// stays free, and the connection is closed when `work` returns.
+pub async fn on_database<T: Send + 'static>(
+    db_path: PathBuf,
+    work: impl FnOnce(&Connection) -> conductor_core::error::Result<T> + Send + 'static,
+) -> std::result::Result<T, DbWorkError> {
+    tokio::task::spawn_blocking(move || {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        work(&conn)
+    })
+    .await
+    .map_err(DbWorkError::Join)?
+    .map_err(DbWorkError::Core)
+}

@@ -27,7 +27,7 @@ use tower::ServiceExt;
 use crate::fallback::not_found;
 use crate::pools::{WebAccess, LIST_LIMIT};
 use crate::routes::{queue, tickets};
-use crate::state::AppState;
+use crate::state::{AppState, DbWorkError};
 
 /// The list. `?items=all` also lists the finished items.
 pub(crate) const LIST: &str = "/api/queue";
@@ -382,16 +382,13 @@ async fn on_database<T: Send + 'static>(
     what: &str,
     work: impl FnOnce(&rusqlite::Connection) -> conductor_core::error::Result<T> + Send + 'static,
 ) -> Result<T, Box<Response>> {
-    let done = tokio::task::spawn_blocking(move || {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        work(&conn)
-    })
-    .await;
-    match done {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(ConductorError::InvalidInput(message))) => Err(Box::new(refusal(&message))),
-        Ok(Err(e)) => Err(Box::new(failed(what, e))),
-        Err(e) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
+    match crate::state::on_database(db_path, work).await {
+        Ok(value) => Ok(value),
+        Err(DbWorkError::Core(ConductorError::InvalidInput(message))) => {
+            Err(Box::new(refusal(&message)))
+        }
+        Err(e @ DbWorkError::Core(_)) => Err(Box::new(failed(what, e))),
+        Err(DbWorkError::Join(e)) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
     }
 }
 

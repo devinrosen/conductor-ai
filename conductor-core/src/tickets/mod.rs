@@ -7,7 +7,7 @@ mod unresolved;
 
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub use sync_all::{
-    sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_timer_period,
+    sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_repos, sync_timer_period,
     LiveFetch, RepoSyncSummary, RepoTarget, SourceCounts, SourceSync, SyncErrorLog, SyncRound,
     TicketFetch,
 };
