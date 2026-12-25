@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.10.0
+// Generated from template: prepare-merge v1.11.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it

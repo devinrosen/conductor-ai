@@ -6337,8 +6337,8 @@ grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conf
 grep -qE '^    ask_sign_off default = "false"$' "$child" || fail "resolve-base-conflict.wf: no ask_sign_off input defaulting to false (#4301)"
 grep -qF 'ASK_SIGN_OFF = "{{ask_sign_off}}"' "$child" || fail "resolve-base-conflict.wf: rereview-outcome doesn't get ASK_SIGN_OFF (#4301)"
 review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
-grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
-grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
+grep -qE 'scope += "\{\{rereview_scope\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
+grep -qE 'since += "\{\{rereview_since\}\}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
@@ -6383,12 +6383,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.10.0 since #4412, a verify that passed with nothing to push (1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.11.0 since #4407, the lines lost outside a base conflict (1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.3.0 since #4410 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 #4367,
 # the branch where CI tests the merged head; 1.3.0 each suite once, and nothing after a failed one).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.10.0 merge-prepared:1.3.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.11.0 merge-prepared:1.3.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6614,7 +6614,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.10.0 merge-prepared:1.3.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.11.0 merge-prepared:1.3.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
