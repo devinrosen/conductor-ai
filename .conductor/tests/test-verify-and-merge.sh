@@ -3896,6 +3896,12 @@ for report in \
   assert_comment_lacks "$FIX_LINE"
 done
 
+case_begin "post-verification: a report whose failed text can't be read says so and tries no fix (#4449)"
+new_case
+run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"broke"}],"checks":"not a list","summary":"x"}' AUTO_FIX=true
+assert_stderr_contains "could not read the failed text for the full-disk check; no fix is tried"
+assert_eq "" "$(flow_output)" "flow output"
+
 case_begin "post-verification: a full disk named only in CHECKS_REPORT stops without a fix; a passing criterion that mentions it doesn't (#4449)"
 new_case
 run_post "$BAD_REPORT" AUTO_FIX=true CHECKS_REPORT='| `cargo build` | fail | `abc1234` | No space left on device |'

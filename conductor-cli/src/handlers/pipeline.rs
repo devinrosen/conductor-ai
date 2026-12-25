@@ -1095,6 +1095,15 @@ fn compute_places() -> Option<u32> {
 /// again.
 const DISK_FULL_EXIT: i32 = 75;
 
+/// Say on stderr that `label`'s `command` failed on a full disk, and return [`DISK_FULL_EXIT`].
+fn disk_full_exit(label: &str, command: &str) -> i32 {
+    eprintln!(
+        "{label}: {}",
+        pipeline::verify_run::disk_full_message(command)
+    );
+    DISK_FULL_EXIT
+}
+
 /// Run the checks that haven't run on HEAD yet (#4364) and print the result as one line of
 /// JSON. Exit 0 with a result, 1 when nothing could be decided, 75 when a check failed on a
 /// full disk, 143 when a signal cancelled the run.
@@ -1110,11 +1119,7 @@ fn handle_acceptance_checks(opts: &pipeline::AcceptanceOptions) -> Result<i32> {
             Ok(143)
         }
         pipeline::AcceptanceOutcome::DiskFull { command } => {
-            eprintln!(
-                "acceptance-checks: {}",
-                pipeline::verify_run::disk_full_message(&command)
-            );
-            Ok(DISK_FULL_EXIT)
+            Ok(disk_full_exit("acceptance-checks", &command))
         }
         pipeline::AcceptanceOutcome::Error(m) => {
             eprintln!("acceptance-checks: {m}");
@@ -1157,11 +1162,7 @@ fn handle_quick_check(
             Ok(143)
         }
         pipeline::QuickOutcome::DiskFull { command } => {
-            eprintln!(
-                "quick-check: {}",
-                pipeline::verify_run::disk_full_message(&command)
-            );
-            Ok(DISK_FULL_EXIT)
+            Ok(disk_full_exit("quick-check", &command))
         }
         pipeline::QuickOutcome::Error(m) => {
             eprintln!("quick-check: {m}");
@@ -1221,11 +1222,7 @@ pub fn handle_verify(
             Ok(143)
         }
         pipeline::VerifyOutcome::DiskFull { command } => {
-            eprintln!(
-                "verify: {}",
-                pipeline::verify_run::disk_full_message(&command)
-            );
-            Ok(DISK_FULL_EXIT)
+            Ok(disk_full_exit("verify", &command))
         }
         pipeline::VerifyOutcome::Misfit(m) => {
             eprintln!("{m}");

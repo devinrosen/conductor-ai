@@ -68,12 +68,23 @@ pub fn gb_of(bytes: u64) -> f64 {
 const FULL_DISK_PATTERNS: [&str; 2] = ["no space left on device", "os error 28"];
 
 /// The longest pattern, less one: what [`FullDiskScan`] keeps of a chunk for the next one.
-const CARRY: usize = 23;
+const CARRY: usize = {
+    let mut longest = 0;
+    let mut i = 0;
+    while i < FULL_DISK_PATTERNS.len() {
+        if FULL_DISK_PATTERNS[i].len() > longest {
+            longest = FULL_DISK_PATTERNS[i].len();
+        }
+        i += 1;
+    }
+    longest - 1
+};
 
 /// Whether `text` says that a write failed because the disk was full. Case doesn't matter.
 pub fn mentions_full_disk(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    FULL_DISK_PATTERNS.iter().any(|p| lower.contains(p))
+    let mut scan = FullDiskScan::default();
+    scan.feed(text.as_bytes());
+    scan.found()
 }
 
 /// [`mentions_full_disk`] over output read in chunks: a match split between two chunks is found.

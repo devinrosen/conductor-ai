@@ -178,13 +178,19 @@ VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
   else "fail" end')
 # A failure on a full disk (#4449) is nobody's to fix: a person frees space and resumes.
 DISK_FULL=""
+UNREADABLE_FAILURE=""
 if [ "${VERDICT}" != "pass" ]; then
   FAILED_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
     [ (.criteria[] | select(crit_status == "fail") | (.evidence // "")),
       ((.checks // [])[] | select(type == "object")
         | select((.result // "") | tostring | ascii_downcase | IN("fail", "incomplete"))
         | "\(.command // "") \(.excerpt // "")") ]
-    | map(tostring) | join("\n")') || FAILED_TEXT=""
+    | map(tostring) | join("\n")') || {
+    # An unreadable report can't be told from a full disk: say so, and try no fix on it.
+    echo "post-verification: could not read the failed text for the full-disk check; no fix is tried" >&2
+    FAILED_TEXT=""
+    UNREADABLE_FAILURE=1
+  }
   if disk_full_in "${FAILED_TEXT}" "${CHECKS_REPORT:-}"; then
     DISK_FULL=1
   fi
@@ -192,7 +198,7 @@ fi
 # One fix attempt: only for a real failure (a criterion or a check failed), never in a dry run,
 # after a fix, after a conflicting base merge (SHOWN_CRITERIA), or on a full disk.
 TRY_FIX=false
-if [ "${VERDICT}" = "fail" ] && [ -z "${DISK_FULL}" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" != "true" ] \
+if [ "${VERDICT}" = "fail" ] && [ -z "${DISK_FULL}" ] && [ -z "${UNREADABLE_FAILURE}" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" != "true" ] \
   && [ "${DRY_RUN}" != "true" ] && [ -z "${SHOWN_CRITERIA+set}" ] \
   && echo "${PRIOR_OUTPUT}" | jq -e "${CRITERIA_JQ_DEFS}"'
     ([.criteria[] | select(crit_status == "fail")] | length)

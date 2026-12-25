@@ -743,26 +743,32 @@ fn claim_delays(
 /// The `_conductor_meta` key of the reset time of the last usage hold a wait reported (#3998).
 const USAGE_HOLD_REPORTED_KEY: &str = "queue_wait_usage_hold_reported";
 
-/// Record that the usage hold until `resets_at` is reported, unless it already was, by this wait
-/// or another. Returns whether this call recorded it: of two waits at once only one does. A hold
-/// already reported is only read, so a wait that polls through it takes no write lock.
-fn claim_usage_hold(conn: &Connection, resets_at: &str) -> Result<bool> {
+/// Record that the report `value` is made under the `_conductor_meta` `key`, unless it already
+/// was, by this wait or another. Returns whether this call recorded it: of two waits at once only
+/// one does. A report already made is only read, so a wait that polls through it takes no write
+/// lock.
+fn claim_meta_report(conn: &Connection, key: &str, value: &str) -> Result<bool> {
     let reported: Option<String> = conn
         .query_row(
             "SELECT value FROM _conductor_meta WHERE key = :key",
-            named_params! { ":key": USAGE_HOLD_REPORTED_KEY },
+            named_params! { ":key": key },
             |r| r.get(0),
         )
         .optional()?;
-    if reported.as_deref() == Some(resets_at) {
+    if reported.as_deref() == Some(value) {
         return Ok(false);
     }
     let changed = conn.execute(
-        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :until) \
+        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :value) \
          ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
-        named_params! { ":key": USAGE_HOLD_REPORTED_KEY, ":until": resets_at },
+        named_params! { ":key": key, ":value": value },
     )?;
     Ok(changed > 0)
+}
+
+/// Record that the usage hold until `resets_at` is reported ([`claim_meta_report`]).
+fn claim_usage_hold(conn: &Connection, resets_at: &str) -> Result<bool> {
+    claim_meta_report(conn, USAGE_HOLD_REPORTED_KEY, resets_at)
 }
 
 /// The usage hold of `runner` at `now` that no wait has reported yet, recorded as reported now
@@ -794,25 +800,9 @@ fn report_usage_hold(
 /// The `_conductor_meta` key of the start of the last disk space hold a wait reported (#4449).
 const DISK_HOLD_REPORTED_KEY: &str = "queue_wait_disk_hold_reported";
 
-/// Record that the disk space hold that began at `since` is reported, unless it already was, by
-/// this wait or another. Returns whether this call recorded it, as [`claim_usage_hold`] does.
+/// Record that the disk space hold that began at `since` is reported ([`claim_meta_report`]).
 fn claim_disk_hold(conn: &Connection, since: &str) -> Result<bool> {
-    let reported: Option<String> = conn
-        .query_row(
-            "SELECT value FROM _conductor_meta WHERE key = :key",
-            named_params! { ":key": DISK_HOLD_REPORTED_KEY },
-            |r| r.get(0),
-        )
-        .optional()?;
-    if reported.as_deref() == Some(since) {
-        return Ok(false);
-    }
-    let changed = conn.execute(
-        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :since) \
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
-        named_params! { ":key": DISK_HOLD_REPORTED_KEY, ":since": since },
-    )?;
-    Ok(changed > 0)
+    claim_meta_report(conn, DISK_HOLD_REPORTED_KEY, since)
 }
 
 /// The disk space hold of `runner` that no wait has reported yet, recorded as reported now
