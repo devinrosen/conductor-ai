@@ -101,6 +101,20 @@ fn logging(s: &Path, name: &str) -> String {
     )
 }
 
+/// The stub update-pr-smokes.sh: logs `update-pr-smokes`, or `update-pr-smokes only-head` for
+/// record-verified-head's run with ONLY_PR_HEAD (#4412), and passes.
+fn stub_smokes(s: &Path) -> String {
+    OK_SCRIPT.replacen(
+        "\n",
+        &format!(
+            "\nif [ \"${{ONLY_PR_HEAD:-}}\" = true ]; then echo 'update-pr-smokes only-head' >> '{s}/log'; \
+             else echo update-pr-smokes >> '{s}/log'; fi\n",
+            s = s.display()
+        ),
+        1,
+    )
+}
+
 /// The stub push (both the caller's and verify-at-approval's): pushes, logging `push` and
 /// emitting pushed_new_commits, when the agent made a fix it hasn't pushed; else logs
 /// `push-nothing`.
@@ -214,7 +228,7 @@ fn device(version: &str) -> Device {
     let change_report = real(".conductor/schemas/change-report.yaml");
     let verify = stub_verify(s);
     let fmt = logging(s, "fmt");
-    let smokes = logging(s, "update-pr-smokes");
+    let smokes = stub_smokes(s);
     let push = stub_push(s);
     let unpushed = stub_unpushed(s);
     let log_review = stub_log_review(s);
@@ -490,6 +504,51 @@ fn a_device_fix_at_approval_is_reviewed_when_review_is_on() {
         .expect("reviewed incrementally");
     assert!(push < review, "{log:?}");
     assert_eq!(d.count("device"), 2);
+    // A pushed fix keeps the plain update-pr-smokes after the push, and nothing else (#4412).
+    let smokes = log
+        .iter()
+        .position(|l| l == "update-pr-smokes")
+        .expect("the record after the push");
+    assert!(push < smokes && smokes < review, "{log:?}");
+    assert_eq!(d.count("update-pr-smokes only-head"), 0, "{log:?}");
+}
+
+#[test]
+fn a_device_pass_with_nothing_to_push_records_the_head() {
+    for (n, workflow) in ["verify-at-approval", "verify-at-approval-review"]
+        .into_iter()
+        .enumerate()
+    {
+        let d = device(&format!("7.6.{}", 11 + n));
+        d.cover();
+        let run = d.run(workflow, &[]);
+        assert_completed(&d, &run);
+        // The device stage passed on the head as it is: nothing pushed, nothing reviewed, and
+        // the pass recorded by record-verified-head with ONLY_PR_HEAD.
+        assert_eq!(
+            d.log(),
+            [
+                "device-deferred",
+                "build",
+                "lint",
+                "test",
+                "device",
+                "summary",
+                "update-pr-smokes only-head",
+            ],
+            "{workflow}"
+        );
+        let steps = d.completed(&run.id);
+        assert!(
+            steps.contains(&"record-verified-head".to_string()),
+            "{workflow}: {steps:?}"
+        );
+        assert!(!steps.contains(&"push".to_string()), "{workflow}: {steps:?}");
+        assert!(
+            !steps.contains(&"update-pr-smokes".to_string()),
+            "{workflow}: {steps:?}"
+        );
+    }
 }
 
 #[test]
@@ -726,6 +785,23 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
         let recheck_env = &src[recheck..checks];
         assert!(recheck_env.contains(r#"AUTO_REREVIEW = "false""#), "{file}");
         assert!(recheck_env.contains(r#"DEFER_BASE = "true""#), "{file}");
+    }
+}
+
+#[test]
+fn both_verify_at_approval_workflows_record_a_pass_with_nothing_to_push() {
+    for file in [
+        ".conductor/workflows/verify-at-approval.wf",
+        ".conductor/workflows/verify-at-approval-review.wf",
+    ] {
+        let src = squash(&real(file));
+        let pending = pos(&src, "if device-pending.device_pending {");
+        let pushed = pos(&src, "if unpushed-commits.has_unpushed_commits {");
+        let record = pos(
+            &src,
+            r#"unless unpushed-commits.has_unpushed_commits { script record-verified-head { run = ".conductor/scripts/update-pr-smokes" env = { PR_NUMBER = "{{pr_number}}" PRIOR_CONTEXTS = "{{prior_contexts}}" ONLY_PR_HEAD = "true" } } }"#,
+        );
+        assert!(pending < pushed && pushed < record, "{file}");
     }
 }
 
