@@ -432,13 +432,11 @@ async fn refuse_unresumable_default_retry(
     })
     .await;
     match refused {
-        Ok(Some(refusal)) => {
-            Err(Box::new(refusal_response(
-                StatusCode::CONFLICT,
-                refusal.reason.code(),
-                &refusal.message,
-            )))
-        }
+        Ok(Some(refusal)) => Err(Box::new(refusal_response(
+            StatusCode::CONFLICT,
+            refusal.reason.code(),
+            &refusal.message,
+        ))),
         Ok(None) => Ok(rebuilt()),
         Err(e) => {
             tracing::warn!("queue: checking a retry without an option: {e}");
