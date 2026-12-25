@@ -124,6 +124,8 @@ Read [docs/milestones.md](docs/milestones.md) before starting a milestone or cha
 
 The `release` workflow runs steps 3 to 5, with a person's approval at its gate before the merge, beside the queue: only unmerged queue items of the release branch stop it ([docs/releasing.md](docs/releasing.md#release-workflow)). `finish.sh` pauses the queue only around the install. The manual steps below stay the fallback.
 
+The next milestone can be queued before the current release ships: `conductor queue add conductor-ai --milestone <next> --after-release <current>`. Its items wait, and once the current release's PR has merged and its tag is on `main`, the runner cuts and pushes `release/<next>` from `main` and starts them ([docs/queue.md](docs/queue.md#waiting-for-a-release-to-ship)).
+
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict. The milestone queue does the merge and build for the PRs it holds ([docs/queue.md](docs/queue.md#bringing-the-new-base-into-the-next-prs)).
 3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.

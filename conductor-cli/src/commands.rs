@@ -413,8 +413,9 @@ pub enum QueueCommands {
         #[arg(long)]
         milestone: Option<String>,
         /// Branch the PRs target [default: with --milestone, the milestone's release branch
-        /// (release/<milestone>), refused when it doesn't exist; otherwise the repo's default
-        /// branch]
+        /// (release/<milestone>), refused when it doesn't exist unless --after-release is given;
+        /// otherwise the repo's default branch]. A branch other than the default one that origin
+        /// doesn't have is refused, adding nothing, unless --after-release is given
         #[arg(long)]
         base: Option<String>,
         /// Workflow to run for each item [default: ticket-to-pr]
@@ -449,6 +450,13 @@ pub enum QueueCommands {
         /// Put the new tickets behind every item (the default; makes it explicit)
         #[arg(long)]
         last: bool,
+        /// Wait for release VERSION to ship before the tickets start: its PR into the default
+        /// branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone>
+        /// with --milestone, or --base release/<version>) may not exist yet: the runner creates
+        /// it from the default branch once the release ships, and the tickets start from it.
+        /// Until then they are pending, and `queue status` names the release
+        #[arg(long, value_name = "VERSION", conflicts_with = "after")]
+        after_release: Option<String>,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
@@ -2753,6 +2761,29 @@ mod tests {
             let kind = Cli::try_parse_from(argv).err().map(|e| e.kind());
             assert_eq!(kind, Some(clap::error::ErrorKind::ArgumentConflict));
         }
+    }
+
+    #[test]
+    fn queue_add_refuses_after_release_together_with_after() {
+        let base = [
+            "conductor",
+            "queue",
+            "add",
+            "conductor-ai",
+            "--milestone",
+            "0.30.1",
+        ];
+        let with = |extra: &[&'static str]| {
+            Cli::try_parse_from(base.iter().copied().chain(extra.iter().copied()))
+                .err()
+                .map(|e| e.kind())
+        };
+        assert_eq!(with(&["--after-release", "0.30.0"]), None);
+        assert_eq!(with(&["--after", "12"]), None);
+        assert_eq!(
+            with(&["--after-release", "0.30.0", "--after", "12"]),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
     }
 
     #[test]

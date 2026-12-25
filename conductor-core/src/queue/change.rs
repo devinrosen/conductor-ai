@@ -126,6 +126,22 @@ pub fn add_items_at(
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
+    add_items_waiting(conn, repo, tickets, base_branch, workflow, check, at, None)
+}
+
+/// [`add_items_at`], with the release `after_release` that the new items wait for
+/// (`--after-release`, #3819): they stay `pending` until it ships.
+#[allow(clippy::too_many_arguments)]
+pub fn add_items_waiting(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
+    at: Option<&QueuePlace>,
+    after_release: Option<&str>,
+) -> Result<AddReport> {
     let mut report = AddReport::default();
     let mut queued: HashSet<String> = Stores::on(conn)?
         .queue
@@ -160,6 +176,7 @@ pub fn add_items_at(
             base_branch: base_branch.to_string(),
             workflow: workflow.to_string(),
             check,
+            after_release: after_release.map(str::to_string),
         })
         .collect();
     let stored = command(conn, None, None)?

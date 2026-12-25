@@ -189,6 +189,8 @@ impl Db {
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
             handed_off: None,
+            after_release: None,
+            milestone_mismatch: None,
         };
         change(&mut row);
         row
@@ -255,6 +257,8 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         send_backs,
         done_blockers,
         handed_off,
+        after_release,
+        milestone_mismatch,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -287,6 +291,8 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("send_backs", format!("{send_backs:?}")),
         ("done_blockers", format!("{done_blockers:?}")),
         ("handed_off", format!("{handed_off:?}")),
+        ("after_release", format!("{after_release:?}")),
+        ("milestone_mismatch", format!("{milestone_mismatch:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(
@@ -1320,4 +1326,18 @@ fn a_payload_leaves_out_what_is_not_set() {
         })
     );
     assert_eq!(test_helpers::count_rows(&db.conn, "runkon_queue_items"), 1);
+}
+
+#[test]
+fn after_release_waits_only_while_unshipped_and_unfinished() {
+    use super::item::AfterRelease;
+    let mut wait = AfterRelease {
+        version: "0.30.0".into(),
+        shipped: false,
+        open_at_ship: Vec::new(),
+    };
+    assert!(wait.waiting(false));
+    assert!(!wait.waiting(true), "a finished item no longer waits");
+    wait.shipped = true;
+    assert!(!wait.waiting(false), "a shipped release is no wait");
 }
