@@ -7,8 +7,8 @@
 //! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
 //! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
 //! stalled or slow, the runner holds new starts for the usage limit (`usage_hold`, #3998), the
-//! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone. A gate goes before a park because a live run, and the gate's own timeout, wait
-//! on it. A delayed step goes before a gone runner, which every call returns and which would hide
+//! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone. A gate goes before a park because a live run, and the gate's own
+//! timeout, wait on it. A delayed step goes before a gone runner, which every call returns and which would hide
 //! it.
 //!
 //! `over_cost` is asked for with a cap ([`QueueWaitOptions::cost_cap`]): a `running`, `gated`,
