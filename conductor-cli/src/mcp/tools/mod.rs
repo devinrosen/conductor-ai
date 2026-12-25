@@ -974,7 +974,9 @@ fn all_tools() -> Vec<Tool> {
              ticket placed first still gets its ready check and waits on its blockers. Skips a \
              ticket already queued or with a PR already merged into the base, and (on a milestone \
              add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
-             umbrella is refused unless `force` is true. By default the queue runner then checks \
+             umbrella is refused unless `force` is true. A given ticket conductor doesn't know \
+             yet syncs the repo's tickets first, once for all of them; one still unknown after \
+             the sync is refused, adding nothing. By default the queue runner then checks \
              that each new ticket is ready (qualify-ticket-comment, one at a time, through the \
              usage check) before it starts that ticket; `checking` lists those tickets. A ticket \
              that isn't ready is held as not ready with its questions. `check: false`, or \

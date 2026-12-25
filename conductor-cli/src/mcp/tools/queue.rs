@@ -2,10 +2,10 @@ use conductor_core::queue::assignments::{AssignRequest, RunsChoice};
 use conductor_core::queue::pools;
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
+    self, AddIo, AddRequest, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
 };
 use conductor_core::repo::Repo;
-use conductor_core::tickets::TicketInput;
+use conductor_core::tickets::{LiveFetch, TicketFetch, TicketInput};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -299,23 +299,23 @@ pub(super) fn tool_queue_add(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    queue_add(conductor, args, &GhMergeLookup::new())
+    queue_add_listing(
+        conductor,
+        args,
+        &GhMergeLookup::new(),
+        &queue::list_milestone_tickets,
+        &LiveFetch,
+    )
 }
 
-fn queue_add(
-    conductor: &Conductor,
-    args: &serde_json::Map<String, Value>,
-    lookup: &dyn MergeLookup,
-) -> CallToolResult {
-    queue_add_listing(conductor, args, lookup, &queue::list_milestone_tickets)
-}
-
-/// [`queue_add`], with the milestone listing given by the caller.
+/// [`tool_queue_add`], with the merge lookup, the milestone listing and the ticket fetch given by
+/// the caller. A ticket the database doesn't know syncs the repo's tickets once with `fetch`.
 fn queue_add_listing(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
     lookup: &dyn MergeLookup,
     list_milestone: &dyn Fn(&Repo, &str) -> conductor_core::error::Result<Vec<TicketInput>>,
+    fetch: &dyn TicketFetch,
 ) -> CallToolResult {
     let repo_slug = require_arg!(args, "repo");
     let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
@@ -326,47 +326,30 @@ fn queue_add_listing(
         (Some(title), true) => AddSource::Milestone(title),
         (None, false) => AddSource::Tickets(&tickets),
     };
-    let repo = match queue::find_repo(&conductor.conn, &conductor.config, repo_slug) {
-        Ok(r) => r,
-        Err(e) => return tool_err(e),
-    };
-    let base = get_arg(args, "base").filter(|b| !b.trim().is_empty());
-    let workflow = get_arg(args, "workflow").filter(|w| !w.trim().is_empty());
-    // On unless `check: false`, or the repo's `queue_check = false` (#3872).
-    let check = (!args.contains_key("check") || get_bool_arg(args, "check"))
-        && conductor.config.queue_check_enabled(&repo.slug);
-    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
-    let at = match queue::resolve_place(
-        &conductor.conn,
-        get_arg(args, "before"),
-        get_arg(args, "after"),
-        get_bool_arg(args, "first"),
-        get_bool_arg(args, "last"),
-    ) {
-        Ok(at) => at,
-        Err(e) => return tool_err(e),
-    };
-    match queue::enqueue_listing(
-        &conductor.conn,
-        &repo,
+    let request = AddRequest {
+        repo: repo_slug,
         source,
-        base,
-        workflow,
-        get_bool_arg(args, "force"),
-        get_bool_arg(args, "force_base"),
-        lookup,
-        check,
-        at.as_ref(),
+        base: get_arg(args, "base").filter(|b| !b.trim().is_empty()),
+        workflow: get_arg(args, "workflow").filter(|w| !w.trim().is_empty()),
+        force: get_bool_arg(args, "force"),
+        force_base: get_bool_arg(args, "force_base"),
+        // On unless `check: false` (#3872).
+        no_check: args.contains_key("check") && !get_bool_arg(args, "check"),
+        before: get_arg(args, "before"),
+        after: get_arg(args, "after"),
+        first: get_bool_arg(args, "first"),
+        last: get_bool_arg(args, "last"),
+    };
+    let io = AddIo {
         list_milestone,
-    ) {
-        Ok(mut report) => {
-            let (conn, config) = (&conductor.conn, &conductor.config);
-            queue::note_unresolved_blockers(conn, config, lookup, &mut report);
-            match serde_json::to_string_pretty(&report) {
-                Ok(json) => tool_ok(json),
-                Err(e) => tool_err(e),
-            }
-        }
+        fetch,
+        ..AddIo::live(lookup)
+    };
+    match queue::add_to_queue(&conductor.conn, &conductor.config, &request, &io) {
+        Ok(report) => match serde_json::to_string_pretty(&report) {
+            Ok(json) => tool_ok(json),
+            Err(e) => tool_err(e),
+        },
         Err(e) => tool_err(e),
     }
 }
@@ -550,31 +533,41 @@ pub(super) fn tool_queue_hold(
 mod tests {
     use super::*;
     use crate::mcp::tools::test_helpers::{err_text, make_test_conductor};
+    use crate::test_support::{queued, NothingMerged};
     use conductor_core::error::Result;
     use conductor_core::repo::Repo;
-    use conductor_core::test_helpers::{insert_test_repo, make_ticket, TestDb};
+    use conductor_core::test_helpers::{insert_test_repo, make_ticket, StubTicketFetch, TestDb};
     use conductor_core::tickets::TicketSyncer;
     use serde_json::json;
 
-    /// Nothing is merged or closed.
-    struct NothingMerged;
+    /// A fetch that knows no tickets and never runs `gh`.
+    fn no_fetch() -> StubTicketFetch {
+        StubTicketFetch::default()
+    }
 
-    impl MergeLookup for NothingMerged {
-        fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
-            Ok(None)
-        }
-        fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
-            Ok(false)
-        }
-        fn merged_pr_of(
-            &self,
-            _: &Repo,
-            _: Option<i64>,
-            _: Option<&str>,
-            _: &str,
-        ) -> Result<Option<i64>> {
-            Ok(None)
-        }
+    /// [`tool_queue_add`] with `lookup` and without `gh`: a sync finds no tickets.
+    fn queue_add(
+        conductor: &Conductor,
+        args: &serde_json::Map<String, Value>,
+        lookup: &dyn MergeLookup,
+    ) -> CallToolResult {
+        queue_add_with(conductor, args, lookup, &no_fetch())
+    }
+
+    /// [`tool_queue_add`] with `lookup` and `fetch`.
+    fn queue_add_with(
+        conductor: &Conductor,
+        args: &serde_json::Map<String, Value>,
+        lookup: &dyn MergeLookup,
+        fetch: &StubTicketFetch,
+    ) -> CallToolResult {
+        queue_add_listing(
+            conductor,
+            args,
+            lookup,
+            &queue::list_milestone_tickets,
+            fetch,
+        )
     }
 
     fn args(v: Value) -> serde_json::Map<String, Value> {
@@ -783,10 +776,11 @@ mod tests {
 
     /// A milestone add of one open ticket, without `gh`.
     fn add_milestone(c: &Conductor, v: Value) -> Value {
-        let added = queue_add_listing(c, &args(v), &NothingMerged, &|_, title| {
+        let list = |_: &Repo, title: &str| -> Result<Vec<TicketInput>> {
             assert_eq!(title, "9.9.9");
             Ok(vec![make_ticket("1", "one")])
-        });
+        };
+        let added = queue_add_listing(c, &args(v), &NothingMerged, &list, &no_fetch());
         serde_json::from_str(&text(&added)).unwrap()
     }
 
@@ -822,6 +816,71 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_ticket_is_synced_and_queued_in_one_call() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2", "7"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["7"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["added"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&c.conn), ["alpha#7"]);
+    }
+
+    #[test]
+    fn two_unknown_tickets_of_one_repo_cause_one_sync() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2", "7", "8"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["7", "8"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["added"].as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&c.conn), ["alpha#7", "alpha#8"]);
+    }
+
+    #[test]
+    fn a_known_ticket_causes_no_sync() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2"]);
+        let added = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        assert!(text(&added).contains("alpha"));
+        assert_eq!(fetch.fetches(), 0);
+        assert_eq!(queued(&c.conn), ["alpha#1"]);
+    }
+
+    #[test]
+    fn a_ticket_that_does_not_exist_is_refused_after_a_sync_and_nothing_is_queued() {
+        let (_f, c) = seeded();
+        let fetch = StubTicketFetch::default().with_tickets("test/repo", &["1", "2"]);
+        let refused = queue_add_with(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1", "99"], "check": false})),
+            &NothingMerged,
+            &fetch,
+        );
+        let message = err_text(&refused);
+        let expected = queue::not_found_after_sync("alpha", "99", None).to_string();
+        assert!(message.contains(&expected), "{message}");
+        assert!(message.contains("synced just now"), "{message}");
+        assert_eq!(fetch.fetches(), 1);
+        assert!(queued(&c.conn).is_empty());
+    }
+
+    #[test]
     fn add_validates_its_arguments() {
         let (_f, c) = seeded();
         let missing = queue_add(&c, &args(json!({"tickets": ["1"]})), &NothingMerged);
@@ -840,15 +899,6 @@ mod tests {
             &NothingMerged,
         );
         assert_eq!(unknown.is_error, Some(true));
-    }
-
-    /// `alpha#<n>` of every queue item, in queue order.
-    fn order(c: &Conductor) -> Vec<String> {
-        queue::list_items(&c.conn)
-            .unwrap()
-            .into_iter()
-            .map(|i| i.label())
-            .collect()
     }
 
     /// Tickets 1 to 5 in alpha, with 1, 2 and 3 queued in that order.
@@ -888,7 +938,7 @@ mod tests {
             json!({"placement": "after", "anchor": "alpha#1"})
         );
         assert_eq!(
-            order(&c),
+            queued(&c.conn),
             ["alpha#1", "alpha#5", "alpha#4", "alpha#2", "alpha#3"]
         );
     }
@@ -910,7 +960,7 @@ mod tests {
             &NothingMerged,
         );
         assert!(err_text(&unknown).contains("no queue item matches"));
-        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
+        assert_eq!(queued(&c.conn), ["alpha#1", "alpha#2", "alpha#3"]);
     }
 
     #[test]
@@ -918,13 +968,13 @@ mod tests {
         let (_f, c) = queued_three();
         let moved = tool_queue_move(&c, &args(json!({"ticket": "alpha#3", "before": "alpha#1"})));
         assert_eq!(text(&moved), "Moved alpha#3 before alpha#1");
-        assert_eq!(order(&c), ["alpha#3", "alpha#1", "alpha#2"]);
+        assert_eq!(queued(&c.conn), ["alpha#3", "alpha#1", "alpha#2"]);
         let moved = tool_queue_move(
             &c,
             &args(json!({"ticket": ["alpha#1", "alpha#3"], "after": "alpha#2"})),
         );
         assert_eq!(text(&moved), "Moved alpha#1, alpha#3 after alpha#2");
-        assert_eq!(order(&c), ["alpha#2", "alpha#1", "alpha#3"]);
+        assert_eq!(queued(&c.conn), ["alpha#2", "alpha#1", "alpha#3"]);
     }
 
     #[test]
@@ -958,7 +1008,7 @@ mod tests {
             let r = tool_queue_move(&c, &args(a.clone()));
             assert!(err_text(&r).contains(want), "{a}: {}", err_text(&r));
         }
-        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
+        assert_eq!(queued(&c.conn), ["alpha#1", "alpha#2", "alpha#3"]);
     }
 
     #[test]
@@ -971,13 +1021,13 @@ mod tests {
             text(&moved),
             "Moved alpha#3 first, ahead of every item not yet started"
         );
-        assert_eq!(order(&c), ["alpha#1", "alpha#3", "alpha#2"]);
+        assert_eq!(queued(&c.conn), ["alpha#1", "alpha#3", "alpha#2"]);
         let moved = tool_queue_move(
             &c,
             &args(json!({"ticket": ["alpha#3", "alpha#1"], "last": true})),
         );
         assert_eq!(text(&moved), "Moved alpha#3, alpha#1 last");
-        assert_eq!(order(&c), ["alpha#2", "alpha#3", "alpha#1"]);
+        assert_eq!(queued(&c.conn), ["alpha#2", "alpha#3", "alpha#1"]);
     }
 
     #[test]
@@ -993,7 +1043,7 @@ mod tests {
         let report: Value = serde_json::from_str(&text(&added)).unwrap();
         assert_eq!(report["placed"], json!({"placement": "first"}));
         assert_eq!(
-            order(&c),
+            queued(&c.conn),
             ["alpha#5", "alpha#4", "alpha#1", "alpha#2", "alpha#3"]
         );
     }
@@ -1014,7 +1064,7 @@ mod tests {
             &NothingMerged,
         );
         assert!(err_text(&r).contains("only one"), "{}", err_text(&r));
-        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
+        assert_eq!(queued(&c.conn), ["alpha#1", "alpha#2", "alpha#3"]);
     }
 
     #[test]

@@ -148,7 +148,23 @@ already fixed is `closed`: finished, with no PR merged.
   the item's `detail`, and those of `runner` in `runner_status`. `?items=all` adds the finished
   items, and `GET /api/queue/{item_id}` returns one item, open or finished.
   The API can also add, move, remove and retry items, pause the queue and stop the runner
-  ([routes](user-guides/getting-started-web.md#changing-the-queue)).
+  ([routes](user-guides/getting-started-web.md#changing-the-queue)), and
+  `POST /api/tickets/sync[?repo=<slug>]` syncs the tickets of every repo, or of one, now
+  ([ticket sync](user-guides/getting-started-web.md#ticket-sync)), with the queue's access rule.
+- **A ticket conductor doesn't know yet** (#4404). `conductor queue add <repo> <ticket>...`, MCP
+  `conductor_queue_add` and `POST /api/queue` first look up each ticket given. When one isn't in the
+  database, for example an issue filed after the last ticket sync, the repo's tickets are synced
+  once, however many of its tickets are unknown, and then the tickets are added. A ticket still
+  unknown after that is refused, and nothing is added:
+  `ticket <n> not found in <repo>: its tickets were synced just now and it has no open ticket <n>;
+  nothing was added`. When the sync itself failed, the error says so instead:
+  `ticket <n> not found in <repo>, and syncing its tickets failed: <error>; nothing was added`.
+  Tickets that are known cause no sync. The sync fetches before it writes, with no transaction
+  open meanwhile. In the API server it goes through the same per-repo sync as the timer and
+  `POST /api/tickets/sync`, so it joins a sync of the repo that is running already. The server
+  checks who may change the queue before it syncs: a caller that may not gets runkon's refusal,
+  and nothing is fetched. A refused ticket gets a 422 `invalid_request`, as an unknown ticket did
+  before.
 - **Base** (#4146). `conductor queue add <repo> --milestone X.Y.Z` (MCP `conductor_queue_add`
   with `milestone`) targets the milestone's release branch, `release/X.Y.Z`, when `--base` is
   left out and that branch is on origin (asked with `git ls-remote`, so a branch cut elsewhere
