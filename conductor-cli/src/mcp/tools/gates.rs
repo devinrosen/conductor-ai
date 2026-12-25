@@ -1,4 +1,4 @@
-use conductor_core::queue::{answer_held_gate, GateAnswer, GateHolder};
+use conductor_core::queue::{answer_held_gate, Actor, GateAnswer, GateHolder};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -7,7 +7,7 @@ use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
 
 /// Answer the gate that `args` name: `step_id`, in the run `run_id` or in one of the runs of the
 /// queued `ticket`. The reply says so when the run waits for a queue slot (#3801) or another
-/// merge (#3855).
+/// merge (#3855). An MCP tool's answer is an agent's (#4004).
 fn answer_named_gate(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
@@ -18,7 +18,7 @@ fn answer_named_gate(
     // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
     let step_id = get_arg(args, "step_id");
     let answered = GateHolder::new(get_arg(args, "run_id"), get_arg(args, "ticket"))
-        .and_then(|holder| answer_held_gate(conn, holder, step_id, "mcp", answer));
+        .and_then(|holder| answer_held_gate(conn, holder, step_id, "mcp", answer, Actor::Agent));
     let gate = match answered {
         Ok(gate) => gate,
         Err(e) => return tool_err(e),
@@ -208,6 +208,34 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(text.contains("approved"), "got: {text}");
+    }
+
+    #[test]
+    fn a_gate_answered_through_mcp_is_recorded_as_an_agents() {
+        let (_f, conductor) = make_test_conductor();
+        let (run_id, step_id) = make_waiting_gate(&conductor);
+        let mut args = answer_args(&run_id, &step_id);
+        args.insert("feedback".into(), Value::String("ship it".into()));
+        let result = tool_approve_gate(&conductor, &args);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let recorded: (String, String, String, String, Option<String>) = conductor
+            .conn
+            .query_row(
+                "SELECT actor, kind, run_id, step_id, note FROM queue_actions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded,
+            (
+                "agent".to_string(),
+                "gate_approve".to_string(),
+                run_id,
+                step_id,
+                Some("ship it".to_string())
+            )
+        );
     }
 
     #[test]

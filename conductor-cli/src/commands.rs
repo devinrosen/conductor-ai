@@ -7,6 +7,51 @@ pub const GATE_TICKET_HELP: &str = "Queued ticket whose gate to answer, instead 
 /// Help for the run ID of a gate answer, shared by the CLI and the MCP tools.
 pub const GATE_RUN_ID_HELP: &str = "Workflow run ID: the run that owns the gate. Not with ticket";
 
+/// Help for `--actor`, on each command whose answer or change is recorded with who made it.
+pub const ACTOR_HELP: &str = "Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]";
+
+/// `--actor`'s value: `person` or `agent`.
+pub fn parse_actor(value: &str) -> Result<conductor_core::queue::Actor, String> {
+    value
+        .parse()
+        .map_err(|e: conductor_core::error::ConductorError| e.to_string())
+}
+
+/// The `--actor` option, on each command whose answer or change is recorded with who made it.
+#[derive(clap::Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActorArg {
+    #[arg(long = "actor", value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
+    pub flag: Option<conductor_core::queue::Actor>,
+}
+
+impl ActorArg {
+    /// Who took the action: `--actor` when given, else what the environment says
+    /// ([`Actor::from_cli`](conductor_core::queue::Actor::from_cli)).
+    pub fn resolve(self) -> conductor_core::queue::Actor {
+        conductor_core::queue::Actor::from_cli(self.flag)
+    }
+}
+
+/// The fields of `queue milestone-report --json`.
+const MILESTONE_REPORT_JSON: &str = "JSON (--json), with every length in milliseconds and null for an absent value:\n  milestone, repo\n  wall_ms              first ticket queued to last merge, or to now while none is merged\n  running_ms           time with any run going; runs that overlap count once\n  waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),\n                       usage (a usage limit), stopped (a failed run until its resume)\n  pool_waits_recorded  all, some or none; waits_ms.pool is null unless all\n  active_ms            running_ms less the time in which the runs only waited\n  idle                 stretches with nothing running: from, to, label, item (the ticket)\n  tickets              ticket, queued_at, started_at, merged_at, working_ms\n  chain                the tickets that set the end, first to last";
+
+/// The fields of `queue recap --json`.
+const RECAP_JSON: &str = "JSON (--json), with times in RFC 3339, costs in US dollars, lengths in milliseconds and null for an absent value:\n  since, until, repo   the window, and the repo with --repo (null for every repo)\n  merged               item_id, repo, ticket, title, pr_number, merged_at, ticket_run_cost_usd,\n                       prepare_run_cost_usd, merge_run_cost_usd, cost_usd (with child runs)\n  waiting              items that need a person now: item_id, repo, ticket, title, kind (gate,\n                       failed, sign_off, already_fixed, not_ready), reason, detail, since\n  agent_actions        at, kind (gate_approve, gate_reject, approve, retry, fixing, fixing_clear,\n                       recheck), actor, repo, ticket, item_id, run_id, step_name, detail, note\n  not_recorded         gate answers from before conductor recorded who answered, as agent_actions\n                       with actor not_recorded\n  events               at, kind (added, runner_started, usage_hold, failure_fixed), repo, ticket,\n                       detail\n  totals               cost_usd, run_ms, merged";
+
+/// The options of `queue milestone-report`, which its old name `queue report` shares.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneReportArgs {
+    /// The milestone, such as 1.2.0: the tickets whose base is release/<milestone>
+    #[arg(long, value_name = "X.Y.Z")]
+    pub milestone: String,
+    /// Repo slug [default: the repo of the current directory]
+    #[arg(long, value_name = "SLUG")]
+    pub repo: Option<String>,
+    /// Print the report as JSON (its fields are below)
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Environment variable name used to pass the current agent run ID to subprocesses.
 pub const CONDUCTOR_RUN_ID_ENV: &str = "CONDUCTOR_RUN_ID";
 
@@ -459,17 +504,26 @@ pub enum QueueCommands {
     /// Show how long a milestone took and where the time went: how long its runs were going,
     /// working and waiting, the stretches with nothing running and why, each ticket's times, and
     /// the chain of tickets that set the end. Reads only the database
-    #[command(
-        after_help = "JSON (--json), with every length in milliseconds and null for an absent value:\n  milestone, repo\n  wall_ms              first ticket queued to last merge, or to now while none is merged\n  running_ms           time with any run going; runs that overlap count once\n  waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),\n                       usage (a usage limit), stopped (a failed run until its resume)\n  pool_waits_recorded  all, some or none; waits_ms.pool is null unless all\n  active_ms            running_ms less the time in which the runs only waited\n  idle                 stretches with nothing running: from, to, label, item (the ticket)\n  tickets              ticket, queued_at, started_at, merged_at, working_ms\n  chain                the tickets that set the end, first to last"
-    )]
-    Report {
-        /// The milestone, such as 1.2.0: the tickets whose base is release/<milestone>
-        #[arg(long, value_name = "X.Y.Z")]
-        milestone: String,
-        /// Repo slug [default: the repo of the current directory]
+    #[command(name = "milestone-report", after_help = MILESTONE_REPORT_JSON)]
+    MilestoneReport(MilestoneReportArgs),
+    /// The old name of `queue milestone-report`: the same output, and a line on stderr with the
+    /// new name
+    #[command(hide = true, after_help = MILESTONE_REPORT_JSON)]
+    Report(MilestoneReportArgs),
+    /// Show what happened since a time: the items that merged and what their runs cost, the items
+    /// that need a person now, what agents did (gate answers, approvals, retries, fixing marks and
+    /// rechecks, with their notes), the other events the database keeps, and the cost and run
+    /// time of the window. Reads only the database
+    #[command(after_help = RECAP_JSON)]
+    Recap {
+        /// The start of the window: a duration back in m, h or d (8h), or an RFC 3339 time
+        /// [default: 12h]
+        #[arg(long, value_name = "DURATION|TIME")]
+        since: Option<String>,
+        /// Only this repo's items and actions [default: every repo]
         #[arg(long, value_name = "SLUG")]
         repo: Option<String>,
-        /// Print the report as JSON (its fields are below)
+        /// Print the recap as JSON (its fields are below)
         #[arg(long)]
         json: bool,
     },
@@ -532,6 +586,8 @@ pub enum QueueCommands {
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Retry a failed item: a failed ticket run resumes from the step `queue status` recommends,
     /// keeping its finished steps, or from --from-step; --start-over starts it over with a new
@@ -576,6 +632,8 @@ pub enum QueueCommands {
         /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Check a ticket that hasn't started again, whatever its ready check said: passed, not ready,
     /// failed to run or overridden. The check is due at once and the ticket doesn't start before
@@ -587,6 +645,8 @@ pub enum QueueCommands {
     Recheck {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as
     /// waiting, the runner doesn't start it and the items behind it keep waiting. A retry,
@@ -604,6 +664,8 @@ pub enum QueueCommands {
         /// Remove the mark: the item is failed again and needs a person
         #[arg(long)]
         clear: bool,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Hold an item's merge until another queued ticket merges (or is closed as fixed). The
     /// item keeps its state, its ticket run goes on and its PR is still prepared; only its merge
@@ -1237,6 +1299,8 @@ pub enum WorkflowCommands {
         /// Step ID of the gate to approve (required)
         #[arg(long, value_name = "STEP_ID")]
         step_id: Option<String>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
     #[command(
@@ -1258,6 +1322,8 @@ pub enum WorkflowCommands {
         /// Feedback to record with the rejection
         #[arg(long)]
         feedback: Option<String>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Provide feedback and approve a pending human gate
     #[command(
@@ -1272,6 +1338,8 @@ pub enum WorkflowCommands {
         step_id: Option<String>,
         /// Feedback text
         feedback: String,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Delete completed, failed, stopped and cancelled workflow runs, or only the runs named with
     /// `--run`
@@ -2863,7 +2931,10 @@ mod tests {
     #[test]
     fn test_queue_approve_parses() {
         match queue_command(&["approve", "alpha#7"]) {
-            QueueCommands::Approve { ticket } => assert_eq!(ticket, "alpha#7"),
+            QueueCommands::Approve { ticket, actor } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(actor.flag, None);
+            }
             _ => panic!("expected approve"),
         }
         assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
@@ -2872,7 +2943,7 @@ mod tests {
     #[test]
     fn test_queue_recheck_parses() {
         match queue_command(&["recheck", "alpha#7"]) {
-            QueueCommands::Recheck { ticket } => assert_eq!(ticket, "alpha#7"),
+            QueueCommands::Recheck { ticket, .. } => assert_eq!(ticket, "alpha#7"),
             _ => panic!("expected recheck"),
         }
     }
@@ -2887,8 +2958,10 @@ mod tests {
                 start_over,
                 fix_from_note,
                 after,
+                actor,
             } => {
                 assert_eq!(ticket, "alpha#7");
+                assert_eq!(actor.flag, None);
                 assert_eq!(from_step, None);
                 assert!(!close_as_fixed && !start_over && !fix_from_note);
                 assert_eq!(after, None);
@@ -2962,6 +3035,63 @@ mod tests {
     }
 
     #[test]
+    fn test_queue_milestone_report_and_its_old_name_take_the_same_options() {
+        let args = ["--milestone", "1.2.0", "--repo", "alpha", "--json"];
+        let new = match queue_command(&[&["milestone-report"][..], &args[..]].concat()) {
+            QueueCommands::MilestoneReport(args) => args,
+            _ => panic!("expected milestone-report"),
+        };
+        let old = match queue_command(&[&["report"][..], &args[..]].concat()) {
+            QueueCommands::Report(args) => args,
+            _ => panic!("expected report"),
+        };
+        assert_eq!(new, old);
+        assert_eq!(new.milestone, "1.2.0");
+        use clap::CommandFactory;
+        let queue = Cli::command();
+        let queue = queue.find_subcommand("queue").unwrap();
+        assert!(queue.find_subcommand("report").unwrap().is_hide_set());
+        assert!(!queue
+            .find_subcommand("milestone-report")
+            .unwrap()
+            .is_hide_set());
+    }
+
+    #[test]
+    fn test_queue_recap_parses() {
+        match queue_command(&["recap"]) {
+            QueueCommands::Recap { since, repo, json } => {
+                assert_eq!((since, repo, json), (None, None, false));
+            }
+            _ => panic!("expected recap"),
+        }
+        match queue_command(&["recap", "--since", "8h", "--repo", "alpha", "--json"]) {
+            QueueCommands::Recap { since, repo, json } => {
+                assert_eq!(since.as_deref(), Some("8h"));
+                assert_eq!(repo.as_deref(), Some("alpha"));
+                assert!(json);
+            }
+            _ => panic!("expected recap"),
+        }
+    }
+
+    #[test]
+    fn test_actor_parses_on_the_commands_that_record_it() {
+        use conductor_core::queue::Actor;
+        match queue_command(&["fixing", "7", "--clear", "--actor", "agent"]) {
+            QueueCommands::Fixing { actor, .. } => assert_eq!(actor.flag, Some(Actor::Agent)),
+            _ => panic!("expected fixing"),
+        }
+        match queue_command(&["recheck", "7", "--actor", "person"]) {
+            QueueCommands::Recheck { actor, .. } => assert_eq!(actor.flag, Some(Actor::Person)),
+            _ => panic!("expected recheck"),
+        }
+        assert!(
+            Cli::try_parse_from(["conductor", "queue", "approve", "7", "--actor", "bot"]).is_err()
+        );
+    }
+
+    #[test]
     fn test_queue_fixing_parses() {
         match queue_command(&["fixing", "alpha#7", "--note", "fix on the PR", "--for", "6"]) {
             QueueCommands::Fixing {
@@ -2969,6 +3099,7 @@ mod tests {
                 note,
                 hours,
                 clear,
+                ..
             } => {
                 assert_eq!(ticket, "alpha#7");
                 assert_eq!(note.as_deref(), Some("fix on the PR"));

@@ -52,9 +52,10 @@ framework, before a route's own code runs: a malformed path, query string or JSO
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
 those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
-decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes \
-are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, \
-`fix-from-note` and `recheck` of an item.";
+decide by its `code`, show its `message`, and find what it is about in `ids`. Six queue routes \
+are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path \
+`/api/queue/report` (deprecated), `/api/queue/recap`, and `close-as-fixed`, `fix-from-note` and \
+`recheck` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -66,7 +67,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         title = "Conductor API",
         description = DESCRIPTION
     ),
-    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes),
+    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes, &OldRoutes),
     paths(
         // Health
         crate::routes::health::health,
@@ -87,7 +88,9 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::routes::agents::get_agent_run_feedback_by_run_id,
         crate::routes::agents::submit_feedback,
         // Milestone queue; the others are runkon's, added below
+        crate::routes::queue::get_queue_milestone_report,
         crate::routes::queue::get_queue_report,
+        crate::routes::queue::get_queue_recap,
         crate::routes::queue::close_queue_item_as_fixed,
         crate::routes::queue::fix_queue_item_from_note,
         crate::routes::queue::recheck_queue_item,
@@ -158,6 +161,26 @@ impl Modify for BearerAuth {
             "bearerAuth",
             Vec::<String>::new(),
         )]);
+    }
+}
+
+/// Marks the routes kept under an old path as deprecated. Not with `#[deprecated]` on the handler,
+/// which would warn at each use of it.
+struct OldRoutes;
+
+/// The routes kept under an old path, which a client should no longer call.
+const DEPRECATED_PATHS: [&str; 1] = ["/api/queue/report"];
+
+impl Modify for OldRoutes {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for path in DEPRECATED_PATHS {
+            let Some(item) = openapi.paths.paths.get_mut(path) else {
+                continue;
+            };
+            for (_, operation) in operations_of(item) {
+                operation.deprecated = Some(utoipa::openapi::Deprecated::True);
+            }
+        }
     }
 }
 
@@ -613,8 +636,10 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 4] = [
+    const OWN_QUEUE_PATHS: [&str; 6] = [
+        "/api/queue/milestone-report",
         "/api/queue/report",
+        "/api/queue/recap",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
         "/api/queue/{item_id}/recheck",
@@ -1246,13 +1271,16 @@ mod tests {
     #[test]
     fn queue_report_route_documents_its_fields() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let get = &doc["paths"]["/api/queue/report"]["get"];
-        let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
-        assert_eq!(body["$ref"], "#/components/schemas/QueueReport");
-        for param in ["milestone", "repo"] {
-            let documented = get["parameters"].as_array().unwrap().iter();
-            let mut required = documented.filter(|p| p["name"] == param && p["required"] == true);
-            assert!(required.next().is_some(), "{param}: {get}");
+        for path in ["/api/queue/milestone-report", "/api/queue/report"] {
+            let get = &doc["paths"][path]["get"];
+            let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
+            assert_eq!(body["$ref"], "#/components/schemas/QueueReport", "{path}");
+            for param in ["milestone", "repo"] {
+                let documented = get["parameters"].as_array().unwrap().iter();
+                let mut required =
+                    documented.filter(|p| p["name"] == param && p["required"] == true);
+                assert!(required.next().is_some(), "{path} {param}: {get}");
+            }
         }
         let schemas = &doc["components"]["schemas"];
         let expected: [(&str, &[&str]); 4] = [
@@ -1296,6 +1324,72 @@ mod tests {
         assert_eq!(
             schemas["PoolWaitsRecorded"]["enum"],
             serde_json::json!(["all", "some", "none"])
+        );
+    }
+
+    #[test]
+    fn the_old_report_path_is_deprecated_and_the_new_one_is_not() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let paths = &doc["paths"];
+        assert_eq!(paths["/api/queue/report"]["get"]["deprecated"], true);
+        for path in ["/api/queue/milestone-report", "/api/queue/recap"] {
+            let deprecated = &paths[path]["get"]["deprecated"];
+            assert!(deprecated.is_null() || *deprecated == false, "{path}");
+        }
+    }
+
+    #[test]
+    fn queue_recap_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let get = &doc["paths"]["/api/queue/recap"]["get"];
+        let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/QueueRecap");
+        let params = get["parameters"].as_array().unwrap();
+        for param in ["since", "repo"] {
+            let documented = params.iter().find(|p| p["name"] == param);
+            let documented = documented.unwrap_or_else(|| panic!("{param}: {get}"));
+            assert_ne!(documented["required"], true, "{param} is optional");
+        }
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 6] = [
+            (
+                "QueueRecap",
+                &[
+                    "since",
+                    "until",
+                    "repo",
+                    "merged",
+                    "waiting",
+                    "agent_actions",
+                    "not_recorded",
+                    "events",
+                    "totals",
+                ],
+            ),
+            (
+                "RecapMerge",
+                &["item_id", "ticket", "pr_number", "merged_at", "cost_usd"],
+            ),
+            (
+                "RecapWaiting",
+                &["item_id", "ticket", "kind", "reason", "since"],
+            ),
+            (
+                "RecapAction",
+                &["at", "kind", "actor", "ticket", "step_name", "note"],
+            ),
+            ("RecapEvent", &["at", "kind", "repo", "ticket", "detail"]),
+            ("RecapTotals", &["cost_usd", "run_ms", "merged"]),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
+        assert_eq!(
+            schemas["RecapActor"]["enum"],
+            serde_json::json!(["agent", "not_recorded"])
         );
     }
 

@@ -177,7 +177,14 @@ fn a_persons_retry_runs_the_merge_at_once_and_starts_the_count_over() {
 
     // A retry while the runner's waits takes over: the merge runs now, and the time is gone.
     let failed = f.merge_fails(1, true);
-    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(f.raw(1).payload.transient_retries, 0);
     assert_eq!(f.retry_at(1), None);
     f.settle();
@@ -193,7 +200,14 @@ fn a_persons_retry_runs_the_merge_at_once_and_starts_the_count_over() {
     f.assert_parked_for_a_person(1, &format!("{REASON}{NOTE}"));
 
     // The person's retry starts the count over: the next transient failure is retried again.
-    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
     f.merge_fails(1, true);

@@ -362,7 +362,14 @@ fn a_retried_pr_is_not_failed_by_another_merge_before_it_is_prepared() {
     let notices = f.park_notices(1);
 
     // A person retries it before item 2 merges; its prepare-merge waits for usage.
-    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(f.state(1), QueueState::Approved);
     assert!(f.base_to_prepare(1));
     f.set_base_check(Some(CheckOutcome::Failed(README_CONFLICT.into())));
@@ -408,7 +415,14 @@ fn a_pr_sent_back_by_checks_again_and_again_parks_for_a_person() {
     assert_eq!(f.park_notices(1), 1);
     // The one that parked it is kept too, and all count until a person retries the item.
     assert_eq!(f.counted_send_backs(1), 4);
-    retry_item(&f.conn, "alpha#1", &RetryRequest::Default, &NoClose).unwrap();
+    retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(f.counted_send_backs(1), 0);
     assert_eq!(f.item(1).send_backs.len(), 4);
 }

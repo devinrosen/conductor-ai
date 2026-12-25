@@ -2,7 +2,8 @@ use conductor_core::queue::assignments::{AssignRequest, RunsChoice};
 use conductor_core::queue::pools;
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddIo, AddRequest, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
+    self, Actor, AddIo, AddRequest, AddSource, GhMergeLookup, MergeLookup, RetryAction,
+    RetryRequest,
 };
 use conductor_core::repo::Repo;
 use conductor_core::tickets::{LiveFetch, TicketFetch, TicketInput};
@@ -178,9 +179,9 @@ fn json_reply(value: conductor_core::error::Result<impl serde::Serialize>) -> Ca
     }
 }
 
-/// How long a milestone took and where the time went (#4250). Same JSON as `conductor queue report
-/// --json`.
-pub(super) fn tool_queue_report(
+/// How long a milestone took and where the time went (#4250). Same JSON as `conductor queue
+/// milestone-report --json`.
+pub(super) fn tool_queue_milestone_report(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
@@ -191,6 +192,34 @@ pub(super) fn tool_queue_report(
         Ok(None) => tool_err(queue::nothing_to_report(repo, milestone)),
         report => json_reply(report),
     }
+}
+
+/// What happened since a time (#4004). Same JSON as `conductor queue recap --json`.
+pub(super) fn tool_queue_recap(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    queue_recap_at(conductor, args, chrono::Utc::now())
+}
+
+/// [`tool_queue_recap`] made at `now`.
+fn queue_recap_at(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CallToolResult {
+    let since = match queue::parse_recap_since(get_arg(args, "since"), now) {
+        Ok(since) => since,
+        Err(e) => return tool_err(e),
+    };
+    let repo = get_arg(args, "repo");
+    json_reply(queue::queue_recap(
+        &conductor.conn,
+        &conductor.config,
+        since,
+        repo,
+        now,
+    ))
 }
 
 /// The queue's pools and which workflows use them (#4038, #4086). Same JSON as `conductor queue pool list --json`.
@@ -445,7 +474,7 @@ pub(super) fn tool_queue_approve(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let ticket = require_arg!(args, "ticket");
-    match crate::queue_host::approve(&conductor.conn, &conductor.config, ticket) {
+    match crate::queue_host::approve(&conductor.conn, &conductor.config, ticket, Actor::Agent) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -457,7 +486,7 @@ pub(super) fn tool_queue_recheck(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let ticket = require_arg!(args, "ticket");
-    match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket) {
+    match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket, Actor::Agent) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -492,7 +521,7 @@ pub(super) fn tool_queue_retry(
     let after = get_arg(args, "after")
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match crate::queue_host::retry(&conductor.conn, ticket, &request, after) {
+    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, Actor::Agent) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -521,7 +550,7 @@ pub(super) fn tool_queue_fixing(
         (false, false, _) => return tool_err("Missing required argument: note (or pass clear)"),
         _ => {}
     }
-    match crate::queue_host::fixing(&conductor.conn, ticket, note, hours, clear) {
+    match crate::queue_host::fixing(&conductor.conn, ticket, note, hours, clear, Actor::Agent) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -618,7 +647,7 @@ mod tests {
         let queued = "2026-01-10T10:00:00Z".parse().unwrap();
         queue::insert_merged_ticket(&c.conn, "r1", "7", "release/1.2.0", queued);
         let report = |milestone: &str, repo: &str| {
-            tool_queue_report(&c, &args(json!({"milestone": milestone, "repo": repo})))
+            tool_queue_milestone_report(&c, &args(json!({"milestone": milestone, "repo": repo})))
         };
 
         let shown: Value = serde_json::from_str(&text(&report("1.2.0", "alpha"))).unwrap();
@@ -1482,6 +1511,74 @@ mod tests {
         assert_eq!(one["needs_person"], false);
         assert_eq!(one["waiting_after"]["ticket"], "2");
         assert_eq!(one["waiting_after"]["action"], "start_over");
+    }
+
+    #[test]
+    fn the_recap_is_cores() {
+        let (_f, c) = seeded();
+        let queued = "2026-12-24T10:00:00Z".parse().unwrap();
+        queue::insert_merged_ticket(&c.conn, "r1", "7", "main", queued);
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-25T08:00:00Z".parse().unwrap();
+        for (given, since, repo) in [
+            (json!({}), "2026-12-24T20:00:00Z", None),
+            (
+                json!({"since": "1d", "repo": "alpha"}),
+                "2026-12-24T08:00:00Z",
+                Some("alpha"),
+            ),
+        ] {
+            let shown: Value =
+                serde_json::from_str(&text(&queue_recap_at(&c, &args(given), now))).unwrap();
+            let since = since.parse().unwrap();
+            let core = queue::queue_recap(&c.conn, &c.config, since, repo, now).unwrap();
+            assert_eq!(shown, serde_json::to_value(core).unwrap(), "{repo:?}");
+        }
+        let one_day = queue_recap_at(&c, &args(json!({"since": "1d"})), now);
+        let shown: Value = serde_json::from_str(&text(&one_day)).unwrap();
+        assert_eq!(shown["merged"][0]["ticket"], "7");
+        assert!(
+            err_text(&queue_recap_at(&c, &args(json!({"since": "soon"})), now))
+                .contains("RFC 3339")
+        );
+    }
+
+    /// The actor of each recorded action of the database, oldest first, with its kind.
+    fn actors(c: &Conductor) -> Vec<(String, String)> {
+        let mut stmt = c
+            .conn
+            .prepare("SELECT actor, kind FROM queue_actions ORDER BY at, id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|row: rusqlite::Result<(String, String)>| row.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_mcp_tool_records_its_action_as_an_agents() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        let marked = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1", "note": "on it"})));
+        text(&marked);
+        text(&tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "clear": true})),
+        ));
+        // A refused one records nothing.
+        let refused = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1", "clear": true})));
+        assert_eq!(refused.is_error, Some(true));
+        assert_eq!(
+            actors(&c),
+            [
+                ("agent".to_string(), "fixing".to_string()),
+                ("agent".to_string(), "fixing_clear".to_string()),
+            ]
+        );
     }
 
     #[test]

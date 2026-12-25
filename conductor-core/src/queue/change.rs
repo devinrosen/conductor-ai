@@ -16,6 +16,7 @@ use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::actor::{record_on_item, Actor, QueueActionKind};
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};
@@ -425,13 +426,16 @@ pub fn clear_at(
 ///
 /// The item's dependents parked behind it go back to `pending` and become `ready` once it
 /// merges, or at once when it is closed as fixed.
+///
+/// A retry is recorded as `actor`'s action (#4004), with its action as the detail.
 pub fn retry_item(
     conn: &Connection,
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
-    retry_item_after(conn, spec, request, closer, None)
+    retry_item_after(conn, spec, request, closer, None, actor)
 }
 
 /// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
@@ -443,8 +447,9 @@ pub fn retry_item_after(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
     after: Option<&str>,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
-    retry_item_after_at(conn, spec, request, closer, after, Utc::now())
+    retry_item_after_at(conn, spec, request, closer, after, Utc::now(), actor)
 }
 
 /// [`retry_item_after`], made at `now`.
@@ -455,6 +460,7 @@ pub fn retry_item_after_at(
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
     retry_loaded_at(
         conn,
@@ -463,6 +469,7 @@ pub fn retry_item_after_at(
         closer,
         after,
         now,
+        actor,
     )
 }
 
@@ -473,6 +480,7 @@ pub fn retry_item_by_id(
     item_id: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
@@ -480,7 +488,7 @@ pub fn retry_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request, closer, None)
+    retry_loaded(conn, &item, request, closer, None, actor)
 }
 
 /// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
@@ -494,8 +502,9 @@ pub(super) fn retry_loaded(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
     after: Option<&str>,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, item, request, closer, after, Utc::now())
+    retry_loaded_at(conn, item, request, closer, after, Utc::now(), actor)
 }
 
 /// [`retry_loaded`], made at `now`.
@@ -506,6 +515,7 @@ pub(super) fn retry_loaded_at(
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
+    actor: Actor,
 ) -> Result<RetryOutcome> {
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
@@ -529,6 +539,7 @@ pub(super) fn retry_loaded_at(
         None => ops.retry(&item.id, Some(option), now),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
+    record_retry(conn, item, action, target.as_ref(), actor, now);
     if let Some(made) = ops.made() {
         after_retried(conn, &made)?;
     }
@@ -541,6 +552,31 @@ pub(super) fn retry_loaded_at(
         after_done: target.as_ref().is_some_and(|target| target.state.is_done()),
         after: target.map(|target| target.label()),
     })
+}
+
+/// Record `actor`'s retry of `item` with `action`, which waits for `target` when there is one:
+/// the detail is the action, or `after:<ticket>` beside it.
+fn record_retry(
+    conn: &Connection,
+    item: &QueueItem,
+    action: RetryAction,
+    target: Option<&QueueItem>,
+    actor: Actor,
+    now: DateTime<Utc>,
+) {
+    let detail = match target {
+        Some(target) => format!("{} after:{}", action.as_str(), target.label()),
+        None => action.as_str().to_string(),
+    };
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Retry,
+        item,
+        Some(detail),
+        None,
+        now,
+    );
 }
 
 /// Why the retry of `item`, which conductor's own checks allowed, wasn't made.
@@ -660,13 +696,15 @@ pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
 
 /// Mark the failed item `spec` names as being fixed, with `note`, for `hours` from `now` (`queue
 /// fixing`, `conductor_queue_fixing`). Marking a marked item again replaces the note and restarts
-/// the clock. What it refuses is in [`super::after`].
+/// the clock. What it refuses is in [`super::after`]. A mark is recorded as `actor`'s action
+/// (#4004), with the note.
 pub fn mark_fixing(
     conn: &Connection,
     spec: &str,
     note: &str,
     hours: Option<u32>,
     now: DateTime<Utc>,
+    actor: Actor,
 ) -> Result<QueueItem> {
     let (item, mark) = mark_for(conn, spec, note, hours, now)?;
     let marked =
@@ -681,12 +719,22 @@ pub fn mark_fixing(
             in_words(e)
         }
     })?;
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Fixing,
+        &item,
+        None,
+        Some(note),
+        now,
+    );
     get_item(conn, &item.id)
 }
 
 /// Remove the being-fixed mark of the item `spec` names (`queue fixing --clear`). The item is
-/// failed again and needs a person; no notification is sent, since a person did it.
-pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
+/// failed again and needs a person; no notification is sent, since a person did it. A cleared
+/// mark is recorded as `actor`'s action (#4004).
+pub fn clear_fixing(conn: &Connection, spec: &str, actor: Actor) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
     if item.being_fixed.is_none() {
         return Err(ConductorError::InvalidInput(format!(
@@ -694,12 +742,22 @@ pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
             item.label()
         )));
     }
-    let cleared = command(conn, None, None)?.clear_being_fixed(&item.id, Utc::now());
+    let now = Utc::now();
+    let cleared = command(conn, None, None)?.clear_being_fixed(&item.id, now);
     match cleared {
         // Retried meanwhile, which ended the mark.
         Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::ItemNotParked) => {}
         cleared => {
             cleared.map_err(in_words)?;
+            record_on_item(
+                conn,
+                actor,
+                QueueActionKind::FixingClear,
+                &item,
+                None,
+                None,
+                now,
+            );
         }
     }
     get_item(conn, &item.id)

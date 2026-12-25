@@ -27,11 +27,13 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | PUT | `/api/pools/{pool}/capacity` | Set the size of a pool or pattern, for good or until a time | **changes** | **localhost only** |
 | GET | `/api/queue` | The runner, and the queue's items with what each waits for | reads | anyone who can reach the server |
 | POST | `/api/queue` | Add items, made by the host from its own requests, as one block | **changes** | **localhost only** without a token |
+| GET | `/api/queue/milestone-report` | Show how long a milestone took and where the time went. | reads | anyone who can reach the server |
 | POST | `/api/queue/move` | Move items as one block, in the order given | **changes** | **localhost only** without a token |
 | DELETE | `/api/queue/pause` | Clear the pause | **changes** | **localhost only** without a token |
 | PUT | `/api/queue/pause` | Pause the runner: nothing new starts but what the pause allows | **changes** | **localhost only** without a token |
+| GET | `/api/queue/recap` | Show what happened in the queue since a time. | reads | anyone who can reach the server |
 | POST | `/api/queue/remove` | Remove items, all or none; not one whose run hasn't ended | **changes** | **localhost only** without a token |
-| GET | `/api/queue/report` | Show how long a milestone took and where the time went. | reads | anyone who can reach the server |
+| GET | `/api/queue/report` | Show a milestone's report under its old path. | reads | anyone who can reach the server |
 | POST | `/api/queue/runner/cancel-stop` | Withdraw a stop the runner wasn't told of yet | **changes** | **localhost only** without a token |
 | POST | `/api/queue/runner/drop-holds` | Ask the live runner to drop its holds on pools and ask the host again | **changes** | **localhost only** without a token |
 | POST | `/api/queue/runner/stop` | Ask the live runner to stop at its next poll; runs go on | **changes** | **localhost only** without a token |

@@ -67,7 +67,12 @@ pub fn api_router() -> Router<AppState> {
             post(agents::submit_feedback),
         )
         // Milestone queue; `queue_routes` has the queue itself and its changes
+        .route(
+            "/api/queue/milestone-report",
+            get(queue::get_queue_milestone_report),
+        )
         .route("/api/queue/report", get(queue::get_queue_report))
+        .route("/api/queue/recap", get(queue::get_queue_recap))
         // Open milestones, from the database
         .route("/api/milestones", get(milestones::list_milestones))
         .route(

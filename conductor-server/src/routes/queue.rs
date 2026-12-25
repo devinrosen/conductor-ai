@@ -1,5 +1,5 @@
 //! The milestone queue's routes that aren't runkon's ([`crate::queue_routes`]): a milestone's report
-//! (#4250), and the changes that runkon has no option for: two retries of a failed item (#3848) and
+//! (#4250), the recap of what happened since a time (#4004), and the changes that runkon has no option for: two retries of a failed item (#3848) and
 //! the recheck of a ticket that hasn't started (#4303).
 
 use std::sync::Arc;
@@ -10,7 +10,9 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use conductor_core::error::Result as CoreResult;
-use conductor_core::queue::{self, runner, QueueReport, RecheckStatus, RetryAction, RetryRequest};
+use conductor_core::queue::{
+    self, runner, QueueRecap, QueueReport, RecheckStatus, RetryAction, RetryRequest,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
@@ -62,7 +64,7 @@ pub struct QueueReportQuery {
 
 #[utoipa::path(
     get,
-    path = "/api/queue/report",
+    path = "/api/queue/milestone-report",
     params(QueueReportQuery),
     responses(
         (status = 200, description = "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`", body = QueueReport),
@@ -77,8 +79,8 @@ pub struct QueueReportQuery {
 ///
 /// How long its runs were going, working and waiting, the stretches with nothing running and why,
 /// each ticket's times, and the chain of tickets that set the end. Read from the database alone.
-/// Same as `conductor queue report --json`.
-pub async fn get_queue_report(
+/// Same as `conductor queue milestone-report --json`.
+pub async fn get_queue_milestone_report(
     State(state): State<AppState>,
     Query(query): Query<QueueReportQuery>,
 ) -> Result<Json<QueueReport>, ApiError> {
@@ -93,6 +95,82 @@ pub async fn get_queue_report(
     })
     .await??;
     Ok(Json(report))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/queue/report",
+    params(QueueReportQuery),
+    responses(
+        (status = 200, description = "The report, as `/api/queue/milestone-report` gives it", body = QueueReport),
+        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "No repo has this slug, or the queue has no item and no run for the milestone", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+)]
+/// Show a milestone's report under its old path.
+///
+/// Deprecated: the route is now `/api/queue/milestone-report`, which gives the same answer.
+pub async fn get_queue_report(
+    state: State<AppState>,
+    query: Query<QueueReportQuery>,
+) -> Result<Json<QueueReport>, ApiError> {
+    get_queue_milestone_report(state, query).await
+}
+
+/// The window and the repo of a recap.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct QueueRecapQuery {
+    /// Where the window starts: a duration back from now (`30m`, `12h`, `2d`) or an RFC 3339
+    /// time. `12h` when left out.
+    pub since: Option<String>,
+    /// The repo's slug. Every repo when left out.
+    pub repo: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/queue/recap",
+    params(QueueRecapQuery),
+    responses(
+        (status = 200, description = "What happened in the window. `not_recorded` has the gate answers from before conductor recorded who answered", body = QueueRecap),
+        (status = 400, description = "`since` isn't a duration or a time, or is in the future, or there is an unknown parameter",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "No repo has this slug", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+)]
+/// Show what happened in the queue since a time.
+///
+/// The items merged, with their costs; the items waiting for a person; what agents did, with
+/// their notes; and the runner's starts, usage holds, failures fixed and items added. Read from
+/// the database alone. Same as `conductor queue recap --json`.
+pub async fn get_queue_recap(
+    State(state): State<AppState>,
+    Query(query): Query<QueueRecapQuery>,
+) -> Result<Json<QueueRecap>, ApiError> {
+    let config = state.config.read().await.clone();
+    // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    let db_path = state.db_path.clone();
+    let recap = tokio::task::spawn_blocking(move || -> Result<QueueRecap, ApiError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let now = chrono::Utc::now();
+        let since = queue::parse_recap_since(query.since.as_deref(), now)?;
+        Ok(queue::queue_recap(
+            &conn,
+            &config,
+            since,
+            query.repo.as_deref(),
+            now,
+        )?)
+    })
+    .await??;
+    Ok(Json(recap))
 }
 
 /// What `close-as-fixed` or `fix-from-note` did.
@@ -177,7 +255,13 @@ async fn retry(
     request: RetryRequest,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::retry_item_by_id(conn, &item_id, &request, &queue::GhIssueCloser)?;
+        let outcome = queue::retry_item_by_id(
+            conn,
+            &item_id,
+            &request,
+            &queue::GhIssueCloser,
+            queue::Actor::Person,
+        )?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),
@@ -193,7 +277,7 @@ async fn retry(
     Ok(Json(response))
 }
 
-/// Run a queue change on its own connection, as in `get_queue_report`, with whether the runner is
+/// Run a queue change on its own connection, as in `get_queue_milestone_report`, with whether the runner is
 /// running. The runner is read first: once the change is recorded, nothing may report it as failed.
 async fn with_queue_conn<T: Send + 'static>(
     state: &AppState,
@@ -249,7 +333,7 @@ pub async fn recheck_queue_item(
 ) -> Result<Json<QueueRecheckResponse>, ApiError> {
     let config = state.config.read().await.clone();
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::recheck_item_by_id(conn, &config, &item_id)?;
+        let outcome = queue::recheck_item_by_id(conn, &config, &item_id, queue::Actor::Person)?;
         Ok(QueueRecheckResponse {
             status: outcome.status,
             message: outcome.message(runner_running),

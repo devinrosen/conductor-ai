@@ -54,20 +54,27 @@ pub fn retry(
     spec: &str,
     request: &queue::RetryRequest,
     after: Option<&str>,
+    actor: queue::Actor,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn)?;
-    let outcome = queue::retry_item_after(conn, spec, request, &queue::GhIssueCloser, after)?;
+    let closer = &queue::GhIssueCloser;
+    let outcome = queue::retry_item_after(conn, spec, request, closer, after, actor)?;
     Ok(outcome.message(runner.running))
 }
 
 /// `queue recheck`: check a ticket that hasn't started again (the checks live in
 /// [`queue::recheck_item`]). The one path the CLI and `conductor_queue_recheck` share. Returns the
 /// message to print.
-pub fn recheck(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
+pub fn recheck(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    actor: queue::Actor,
+) -> anyhow::Result<String> {
     // Read first: once the recheck is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn)?;
-    let outcome = queue::recheck_item(conn, config, spec)?;
+    let outcome = queue::recheck_item(conn, config, spec, actor)?;
     Ok(outcome.message(runner.running))
 }
 
@@ -80,16 +87,17 @@ pub fn fixing(
     note: Option<&str>,
     hours: Option<u32>,
     clear: bool,
+    actor: queue::Actor,
 ) -> anyhow::Result<String> {
     if clear {
-        let item = queue::clear_fixing(conn, spec)?;
+        let item = queue::clear_fixing(conn, spec, actor)?;
         return Ok(format!(
             "Removed the being-fixed mark of {}: it is failed again and needs a person.",
             item.label()
         ));
     }
     let note = note.ok_or_else(|| anyhow::anyhow!("give a note, or clear the mark"))?;
-    let item = queue::mark_fixing(conn, spec, note, hours, Utc::now())?;
+    let item = queue::mark_fixing(conn, spec, note, hours, Utc::now(), actor)?;
     let label = item.label();
     let until = item
         .being_fixed
@@ -193,13 +201,18 @@ pub fn move_tickets(
 /// start an item its check held as not ready anyway, or one held only by blockers that aren't
 /// synced tickets (the checks live in [`queue::approve_item`]). The one path the CLI and
 /// `conductor_queue_approve` share. Returns the message to print.
-pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
+pub fn approve(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    actor: queue::Actor,
+) -> anyhow::Result<String> {
     let lookup = queue::GhMergeLookup::new();
     let queue::Approval {
         item: approved,
         check_overridden,
         passed_over,
-    } = queue::approve_item(conn, config, spec, &lookup)?;
+    } = queue::approve_item(conn, config, spec, &lookup, actor)?;
     let runner = runner::runner_status(conn)?;
     if check_overridden || !passed_over.is_empty() {
         let mut message = format!("Starting {} anyway", approved.label());

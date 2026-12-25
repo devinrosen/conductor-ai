@@ -1905,19 +1905,21 @@ pub fn handle_workflow(
             run_id,
             ticket,
             step_id,
+            actor,
         } => {
             let answer = GateAnswer::Approve {
                 feedback: None,
                 selections: None,
             };
             let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
-            answer_named_gate(conn, holder, step_id.as_deref(), answer, "approved")?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, "approved", actor)?;
         }
         WorkflowCommands::GateReject {
             run_id,
             ticket,
             step_id,
             feedback,
+            actor,
         } => {
             // The engine decides what the rejection does: it fails the run, or with
             // `on_reject = continue` goes on (#3724). Failing the run here as well would
@@ -1926,12 +1928,13 @@ pub fn handle_workflow(
                 feedback: feedback.as_deref(),
             };
             let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
-            answer_named_gate(conn, holder, step_id.as_deref(), answer, "rejected")?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, "rejected", actor)?;
         }
         WorkflowCommands::GateFeedback {
             run_id,
             step_id,
             feedback,
+            actor,
         } => {
             let answer = GateAnswer::Approve {
                 feedback: Some(&feedback),
@@ -1939,7 +1942,7 @@ pub fn handle_workflow(
             };
             let holder = GateHolder::Run(&run_id);
             let done = "approved with feedback";
-            answer_named_gate(conn, holder, step_id.as_deref(), answer, done)?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, done, actor)?;
         }
         WorkflowCommands::Purge { run, dry_run, .. } if !run.is_empty() => {
             let ids: Vec<&str> = run.iter().map(String::as_str).collect();
@@ -2357,16 +2360,19 @@ fn run_and_report(
 }
 
 /// Record the current user's answer to the gate `step_id` and print what happened. A refused
-/// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing.
+/// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing. The
+/// answer is recorded as `actor` resolves it ([`ActorArg::resolve`](crate::commands::ActorArg::resolve)).
 fn answer_named_gate(
     conn: &Connection,
     holder: GateHolder<'_>,
     step_id: Option<&str>,
     answer: GateAnswer<'_>,
     done: &str,
+    actor: crate::commands::ActorArg,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let gate = answer_held_gate(conn, holder, step_id, &user, answer)?;
+    let actor = actor.resolve();
+    let gate = answer_held_gate(conn, holder, step_id, &user, answer, actor)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {
