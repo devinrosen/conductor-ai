@@ -4,6 +4,11 @@
 //! release branch that QA merges after testing a build. The queue runner parks a finished item
 //! that matches a rule as `held` instead of starting `verify-and-merge` on it.
 //!
+//! `[[queue.finish_on_approve]]` rules (#4076) name the PRs whose queue work ends with the approved
+//! review: a person merges them later, and nothing in the queue waits on them meanwhile but their
+//! dependents. An approved item that matches is `handed_off`, after the rule's `workflow` when it
+//! has one, and is never prepared or merged. An item that rules of both lists match is refused.
+//!
 //! `give_back_slot_after = "2m"` (#4152) lets an agent step give its place in the agent pool
 //! back while its agent only waits on tool calls that have run longer than that.
 
@@ -23,6 +28,10 @@ pub struct QueueConfig {
     /// `[[queue.hold_merge]]`: the PRs the queue must not merge, because a person does.
     #[serde(default)]
     pub hold_merge: Vec<HoldMergeRule>,
+    /// `[[queue.finish_on_approve]]`: the PRs whose queue work ends at the approved review, as a
+    /// person merges them later (#4076).
+    #[serde(default)]
+    pub finish_on_approve: Vec<FinishOnApproveRule>,
     /// `give_back_slot_after = "2m"`: an agent step gives its agent-pool place back while every
     /// open tool call of its agent has run longer than this. Off when unset. At least
     /// [`MIN_GIVE_BACK_SLOT_AFTER`].
@@ -48,27 +57,97 @@ pub struct HoldMergeRule {
     pub reason: String,
 }
 
+/// One `[[queue.finish_on_approve]]` rule (#4076). It matches as a [`HoldMergeRule`] does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishOnApproveRule {
+    /// The ticket tracker: `github`, `jira`, … `None` matches any tracker.
+    pub source_type: Option<String>,
+    /// A glob over the item's base branch, as in [`HoldMergeRule::base`].
+    pub base: String,
+    /// Why the queue doesn't merge it, shown on the handed-off item: "QA merges MOB ticket PRs
+    /// after TestFlight testing".
+    pub reason: String,
+    /// The workflow to run on the item's worktree before it is handed off. None when unset.
+    #[serde(default)]
+    pub workflow: Option<String>,
+}
+
+/// The rules of `[queue]` that decide how an approved item ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueRules {
+    pub hold_merge: Vec<HoldMergeRule>,
+    pub finish_on_approve: Vec<FinishOnApproveRule>,
+}
+
+/// Refuse an empty `base` or `reason`, or a `source_type` that is empty or has whitespace, of the
+/// rule `n` of the list `list` (`hold_merge`).
+fn validate_rule(
+    list: &str,
+    n: usize,
+    source_type: Option<&str>,
+    base: &str,
+    reason: &str,
+) -> std::result::Result<(), String> {
+    if base.trim().is_empty() {
+        return Err(format!(
+            "`[[queue.{list}]]` rule {n} has an empty `base` pattern"
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(format!("`[[queue.{list}]]` rule {n} has an empty `reason`"));
+    }
+    if let Some(source_type) = source_type {
+        if source_type.is_empty() || source_type.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "`[[queue.{list}]]` rule {n}: `source_type` must be a tracker name with no \
+                 whitespace, got \"{source_type}\""
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an item whose ticket comes from `source_type` and whose PR targets `base_branch`
+/// matches a rule with `want` and `base`: the one test both kinds of rule share.
+fn rule_matches(want: Option<&str>, base: &str, source_type: &str, base_branch: &str) -> bool {
+    want.is_none_or(|want| want == source_type) && glob_matches(base.trim(), base_branch)
+}
+
 impl QueueConfig {
-    /// Refuse an empty `base` or `reason`, or a `source_type` that is empty or has whitespace.
-    /// The error names the field; the caller adds the file.
+    /// Refuse an empty `base` or `reason`, or a `source_type` that is empty or has whitespace, and
+    /// a `finish_on_approve` `workflow` that is empty or not a workflow name. The error names the
+    /// field; the caller adds the file. Whether the workflow exists is asked where it runs.
     pub(super) fn validate(&self) -> std::result::Result<(), String> {
         for (i, rule) in self.hold_merge.iter().enumerate() {
+            validate_rule(
+                "hold_merge",
+                i + 1,
+                rule.source_type.as_deref(),
+                &rule.base,
+                &rule.reason,
+            )?;
+        }
+        for (i, rule) in self.finish_on_approve.iter().enumerate() {
             let n = i + 1;
-            if rule.base.trim().is_empty() {
-                return Err(format!(
-                    "`[[queue.hold_merge]]` rule {n} has an empty `base` pattern"
-                ));
-            }
-            if rule.reason.trim().is_empty() {
-                return Err(format!(
-                    "`[[queue.hold_merge]]` rule {n} has an empty `reason`"
-                ));
-            }
-            if let Some(source_type) = &rule.source_type {
-                if source_type.is_empty() || source_type.chars().any(char::is_whitespace) {
+            validate_rule(
+                "finish_on_approve",
+                n,
+                rule.source_type.as_deref(),
+                &rule.base,
+                &rule.reason,
+            )?;
+            if let Some(workflow) = &rule.workflow {
+                if workflow.trim().is_empty() {
                     return Err(format!(
-                        "`[[queue.hold_merge]]` rule {n}: `source_type` must be a tracker name \
-                         with no whitespace, got \"{source_type}\""
+                        "`[[queue.finish_on_approve]]` rule {n} has an empty `workflow`; leave it \
+                         out to hand the item off with no workflow"
+                    ));
+                }
+                if let Err(e) = runkon_flow::dsl::validate_workflow_name(workflow) {
+                    return Err(format!(
+                        "`[[queue.finish_on_approve]]` rule {n}: `workflow` \"{workflow}\" is not \
+                         a workflow name: {e}"
                     ));
                 }
             }
@@ -131,19 +210,44 @@ impl HoldMergeRule {
     /// Whether an item whose ticket comes from `source_type` and whose PR targets
     /// `base_branch` matches this rule.
     pub fn matches(&self, source_type: &str, base_branch: &str) -> bool {
-        self.source_type
-            .as_deref()
-            .is_none_or(|want| want == source_type)
-            && glob_matches(self.base.trim(), base_branch)
+        rule_matches(
+            self.source_type.as_deref(),
+            &self.base,
+            source_type,
+            base_branch,
+        )
+    }
+}
+
+impl FinishOnApproveRule {
+    /// Whether an item whose ticket comes from `source_type` and whose PR targets
+    /// `base_branch` matches this rule, as [`HoldMergeRule::matches`] says.
+    pub fn matches(&self, source_type: &str, base_branch: &str) -> bool {
+        rule_matches(
+            self.source_type.as_deref(),
+            &self.base,
+            source_type,
+            base_branch,
+        )
     }
 }
 
 /// The `[[queue.hold_merge]]` rules of `<repo_root>/.conductor/pipeline.toml`: empty when the
 /// file doesn't exist or has no `[queue]` table; an error naming the file when it is malformed.
 pub fn read_hold_merge_rules(repo_root: &Path) -> Result<Vec<HoldMergeRule>> {
+    Ok(read_queue_rules(repo_root)?.hold_merge)
+}
+
+/// The `[[queue.hold_merge]]` and `[[queue.finish_on_approve]]` rules of
+/// `<repo_root>/.conductor/pipeline.toml`, read once: empty when the file doesn't exist or has no
+/// `[queue]` table; an error naming the file when it is malformed or a rule is invalid.
+pub fn read_queue_rules(repo_root: &Path) -> Result<QueueRules> {
     Ok(super::pin::read_pipeline_toml(repo_root)?
         .and_then(|p| p.queue)
-        .map(|q| q.hold_merge)
+        .map(|q| QueueRules {
+            hold_merge: q.hold_merge,
+            finish_on_approve: q.finish_on_approve,
+        })
         .unwrap_or_default())
 }
 
@@ -225,7 +329,7 @@ mod tests {
     fn validate_refuses_empty_fields() {
         let ok = QueueConfig {
             hold_merge: vec![rule(Some("jira"), "release/*")],
-            give_back_slot_after: None,
+            ..QueueConfig::default()
         };
         assert!(ok.validate().is_ok());
         let mut bad = ok.clone();
@@ -237,6 +341,94 @@ mod tests {
         let mut bad = ok;
         bad.hold_merge[0].source_type = Some(String::new());
         assert!(bad.validate().unwrap_err().contains("`source_type`"));
+    }
+
+    fn finish(
+        source_type: Option<&str>,
+        base: &str,
+        workflow: Option<&str>,
+    ) -> FinishOnApproveRule {
+        FinishOnApproveRule {
+            source_type: source_type.map(str::to_string),
+            base: base.to_string(),
+            reason: "QA merges MOB ticket PRs after TestFlight testing".to_string(),
+            workflow: workflow.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn finish_on_approve_rule_matches_as_a_hold_merge_rule() {
+        let jira_release = finish(Some("jira"), "release/*", None);
+        assert!(jira_release.matches("jira", "release/2.9"));
+        assert!(!jira_release.matches("jira", "feat/x"));
+        assert!(!jira_release.matches("github", "release/2.9"));
+        let any = finish(None, " release/* ", Some("qa-handoff"));
+        assert!(any.matches("github", "release/2.9"));
+        assert!(!any.matches("github", "main"));
+    }
+
+    #[test]
+    fn validate_refuses_a_bad_finish_on_approve_rule() {
+        let ok = QueueConfig {
+            finish_on_approve: vec![finish(Some("jira"), "release/*", Some("qa-handoff"))],
+            ..QueueConfig::default()
+        };
+        assert!(ok.validate().is_ok());
+        let without_workflow = QueueConfig {
+            finish_on_approve: vec![finish(None, "release/*", None)],
+            ..QueueConfig::default()
+        };
+        assert!(without_workflow.validate().is_ok());
+        let refused = |change: fn(&mut FinishOnApproveRule)| {
+            let mut bad = ok.clone();
+            change(&mut bad.finish_on_approve[0]);
+            let err = bad.validate().unwrap_err();
+            assert!(
+                err.contains("`[[queue.finish_on_approve]]` rule 1"),
+                "{err}"
+            );
+            err
+        };
+        assert!(refused(|r| r.base = " ".into()).contains("`base`"));
+        assert!(refused(|r| r.reason = String::new()).contains("`reason`"));
+        assert!(refused(|r| r.source_type = Some("ji ra".into())).contains("`source_type`"));
+        assert!(refused(|r| r.workflow = Some(" ".into())).contains("`workflow`"));
+        assert!(refused(|r| r.workflow = Some("../qa".into())).contains("`workflow`"));
+    }
+
+    #[test]
+    fn read_queue_rules_reads_both_lists() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_queue_rules(root.path()).unwrap(),
+            QueueRules::default()
+        );
+        write_pipeline_toml(
+            root.path(),
+            "[[queue.hold_merge]]\nbase = \"main\"\nreason = \"a person merges it\"\n\n\
+             [[queue.finish_on_approve]]\nsource_type = \"jira\"\nbase = \"release/*\"\n\
+             reason = \"QA merges MOB ticket PRs after TestFlight testing\"\n\
+             workflow = \"qa-handoff\"\n",
+        );
+        let rules = read_queue_rules(root.path()).unwrap();
+        assert_eq!(rules.hold_merge.len(), 1);
+        assert_eq!(
+            rules.finish_on_approve,
+            vec![finish(Some("jira"), "release/*", Some("qa-handoff"))]
+        );
+    }
+
+    #[test]
+    fn read_queue_rules_refuses_an_unknown_key_of_a_finish_on_approve_rule() {
+        let root = tempfile::tempdir().unwrap();
+        write_pipeline_toml(
+            root.path(),
+            "[[queue.finish_on_approve]]\nbase = \"release/*\"\nreason = \"QA merges it\"\n\
+             workflows = \"qa-handoff\"\n",
+        );
+        let err = read_queue_rules(root.path()).unwrap_err().to_string();
+        assert!(err.contains("workflows"), "{err}");
+        assert!(err.contains("pipeline.toml"), "{err}");
     }
 
     fn with_give_back(value: &str) -> QueueConfig {

@@ -77,7 +77,8 @@ pub use pr_body::{
     PrBodyError, Section as PrBodySection, REMOVED_TESTS_HEADING, VERIFICATION_HEADING,
 };
 pub use queue_config::{
-    long_tool_calls, read_hold_merge_rules, HoldMergeRule, QueueConfig, MIN_GIVE_BACK_SLOT_AFTER,
+    long_tool_calls, read_hold_merge_rules, read_queue_rules, FinishOnApproveRule, HoldMergeRule,
+    QueueConfig, QueueRules, MIN_GIVE_BACK_SLOT_AFTER,
 };
 pub use removed_tests::{removed_tests, RemovedTestsReport};
 pub use resolve::{

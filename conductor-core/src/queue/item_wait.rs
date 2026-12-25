@@ -21,7 +21,7 @@ use runkon_queue::Wait as RunkonWait;
 use rusqlite::Connection;
 
 use super::check;
-use super::parking::{park_kind_at, ParkKind};
+use super::parking::{park_kind_at, person_merges, ParkKind};
 use super::pause::QueuePause;
 use super::readiness::{snapshot, StatusEntry, WaitingOn};
 use super::runner::RunnerStatus;
@@ -132,8 +132,9 @@ fn own_wait(
         };
         return Some(ResourceWait::Blocker { tickets });
     }
-    // A person merges its PR (#3920): it waits on that merge.
-    if park_kind_at(item, now) == Some(ParkKind::Held) {
+    // A person merges its PR (#3920), or it was handed off for one to (#4076): it waits on
+    // that merge.
+    if person_merges(item) {
         return Some(ResourceWait::merge_of(item.label(), item.pr_number));
     }
     // Its merge failed on a transient GitHub error (#4265): it waits for the runner to run the
@@ -143,11 +144,11 @@ fn own_wait(
             return Some(ResourceWait::TransientRetry { at: at.clone() });
         }
     }
-    // Its first blocker is held for a person to merge (#3920): it waits on that PR's merge.
+    // Its first blocker is held for a person to merge (#3920), or handed off for one to
+    // (#4076): it waits on that PR's merge.
     if let (QueueState::Pending, Some(first)) = (item.state, entry.waiting_on.first()) {
         let held = entries.iter().find(|e| {
-            Some(&e.item.ticket_id) == first.ticket_id.as_ref()
-                && park_kind_at(&e.item, now) == Some(ParkKind::Held)
+            Some(&e.item.ticket_id) == first.ticket_id.as_ref() && person_merges(&e.item)
         });
         if let Some(held) = held {
             return Some(ResourceWait::merge_of(
@@ -401,6 +402,7 @@ mod tests {
             base_conflict: None,
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
+            handed_off: None,
         }
     }
 
