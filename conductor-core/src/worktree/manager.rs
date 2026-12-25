@@ -2505,6 +2505,19 @@ mod tests {
         let conn = create_test_conn();
         let config = crate::config::Config::default();
         insert_repo(&conn);
+        // The create clones a repo whose folder is missing. `insert_repo`'s remote and folder would
+        // make that a real clone from GitHub into the shared `/tmp/repo`, which fails the tests
+        // that expect no folder there. A remote that doesn't exist fails at once.
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        conn.execute(
+            "UPDATE repos SET local_path = :local, remote_url = :remote, workspace_dir = :ws \
+             WHERE id = 'r1'",
+            rusqlite::named_params! {
+                ":local": path("repo"), ":remote": path("no-remote.git"), ":ws": path("ws"),
+            },
+        )
+        .unwrap();
         insert_ticket_full(&conn, "t1", "r1", "101", "feat: ticket 101");
         let mgr = WorktreeManager::new(&conn, &config);
 
