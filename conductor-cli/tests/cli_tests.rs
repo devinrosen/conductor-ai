@@ -3646,10 +3646,17 @@ fn pipeline_verify_summary_reads_prior_contexts_file() {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        cmd.args(["pipeline", "verify", "--summary", "--base", "main", "--repo"])
-            .arg(&repo)
-            .output()
-            .unwrap()
+        cmd.args([
+            "pipeline",
+            "verify",
+            "--summary",
+            "--base",
+            "main",
+            "--repo",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap()
     };
     let from_env = summary(&[("PRIOR_CONTEXTS", std::ffi::OsStr::new(&prior))]);
     assert_eq!(from_env.status.code(), Some(1), "{from_env:?}");

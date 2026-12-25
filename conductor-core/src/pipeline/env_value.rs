@@ -54,7 +54,10 @@ mod tests {
     fn the_file_wins_over_the_variable() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("prior.json");
-        let big = format!("[{{\"step\":\"x\",\"context\":\"{}\"}}]\n", "p".repeat(300_000));
+        let big = format!(
+            "[{{\"step\":\"x\",\"context\":\"{}\"}}]\n",
+            "p".repeat(300_000)
+        );
         std::fs::write(&file, &big).unwrap();
         let got = env_value_from(
             "PRIOR_CONTEXTS",
