@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.11.0
+// Generated from template: prepare-merge v1.12.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -199,7 +199,7 @@ workflow prepare-merge {
   // the stage covers changed since it last passed. When one did, verify-at-approval-review runs the whole
   // verify (stages whose files haven't changed skip themselves), fixes a device failure through
   // verify's own loop, pushes the fix and reviews it incrementally; with nothing to push it records
-  // verify's pass for the PR's head in the PR body, so acceptance-checks skips those checks
+  // verify's pass for the PR's head in the PR body, so wait-for-acceptance-checks skips those checks
   // (#4412). Then the run waits for the
   // checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the fix refuses, and
   // DEFER_BASE on, so a base that moved is left to merge-prepared. It does so whether or not a
@@ -230,53 +230,69 @@ workflow prepare-merge {
 
   // Every check of verify.toml the PR needs, run by a script before the criteria (#4364), so the
   // agent runs no suite. A check that verify passed or CI ran on exactly this head is skipped,
-  // and its result taken; for CI's result the step waits up to 30 minutes. merged_from is the
-  // head before the branch's first merge of the base (check-pr-ready reads it from the history,
-  // so a new run after a failure still has it): the files the merge brought in count as changed
-  // too, because a test from the base can fail against this PR when neither is wrong on its own
-  // (#3980). acceptance-checks runs all but the device stage, and merged-suites runs the device
-  // stage only when one of its checks is left, so a repo's simulator pool on that step is held
-  // for nothing else. A failure skips verify-acceptance, and post-verification acts on its report
-  // as on any failed verification: one fix with auto_fix, otherwise a stop with the failing
-  // tests named. The timeouts (seconds) must fit the wait and the slowest run of the checks.
-  script acceptance-checks {
+  // and its result taken. merged_from is the head before the branch's first merge of the base
+  // (check-pr-ready reads it from the history, so a new run after a failure still has it): the
+  // files the merge brought in count as changed too, because a test from the base can fail
+  // against this PR when neither is wrong on its own (#3980). Two steps run the script (#4400):
+  // wait-for-acceptance-checks (the `external` pool) reads verify's record and waits up to 30
+  // minutes for CI's results, and acceptance-checks (the `compute` pool) runs what is left with
+  // the evidence the wait gathered (ci_evidence), without waiting again. When nothing is left the
+  // wait step ends the checks itself, with the same report, and acceptance-checks is skipped.
+  // Both run all but the device stage, and merged-suites runs the device stage only when one of
+  // its checks is left, so a repo's simulator pool on that step is held for nothing else. A
+  // failure skips verify-acceptance, and post-verification acts on its report as on any failed
+  // verification: one fix with auto_fix, otherwise a stop with the failing tests named. The
+  // timeouts (seconds) must fit the wait, and the slowest run of the checks.
+  script wait-for-acceptance-checks {
     run     = ".conductor/scripts/acceptance-checks"
-    env     = { PART = "checks" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
-    timeout = 9000
+    env     = { PART = "checks" SPLIT = "wait" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 3000
   }
 
-  unless acceptance-checks.suites_failed {
-    if acceptance-checks.device_checks_left {
-      script merged-suites {
-        run     = ".conductor/scripts/acceptance-checks"
-        env     = { PART = "device" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
-        timeout = 5400
-      }
+  if wait-for-acceptance-checks.checks_left {
+    script acceptance-checks {
+      run     = ".conductor/scripts/acceptance-checks"
+      env     = { PART = "checks" SPLIT = "run" CI_EVIDENCE = "{{ci_evidence}}" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 7200
     }
+  }
 
-    // Holds too when merged-suites didn't run: a condition on a step without a result is false.
-    unless merged-suites.suites_failed {
-      // The tests the PR lists as the proof of each criterion (## Proof of the criteria, #4365):
-      // compared with the issue's criteria, and with what ran on this head. The agent gets the
-      // result as proof_report, and reads a test that passed instead of running it. A listed test
-      // that failed skips the agent, as a failed check does.
-      script check-proof {
-        run = ".conductor/scripts/check-proof"
-        env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+  // A failure when nothing was left is the wait step's; acceptance-checks.suites_failed is false
+  // when it was skipped. device_checks_left is the wait step's on both paths.
+  unless wait-for-acceptance-checks.suites_failed {
+    unless acceptance-checks.suites_failed {
+      if wait-for-acceptance-checks.device_checks_left {
+        script merged-suites {
+          run     = ".conductor/scripts/acceptance-checks"
+          env     = { PART = "device" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+          timeout = 5400
+        }
       }
 
-      unless check-proof.suites_failed {
-        call verify-acceptance {
-          output  = "verify-acceptance"
-          as      = "developer"
-          retries = 1
+      // Holds too when merged-suites didn't run: a condition on a step without a result is false.
+      unless merged-suites.suites_failed {
+        // The tests the PR lists as the proof of each criterion (## Proof of the criteria, #4365):
+        // compared with the issue's criteria, and with what ran on this head. The agent gets the
+        // result as proof_report, and reads a test that passed instead of running it. A listed
+        // test that failed skips the agent, as a failed check does.
+        script check-proof {
+          run = ".conductor/scripts/check-proof"
+          env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+        }
+
+        unless check-proof.suites_failed {
+          call verify-acceptance {
+            output  = "verify-acceptance"
+            as      = "developer"
+            retries = 1
+          }
         }
       }
     }
   }
 
   // Approved head, CI still running (#3480). The wait comes after verify-acceptance, so a CI job
-  // that acceptance-checks doesn't wait for runs while the agent verifies the same head (#4187):
+  // that wait-for-acceptance-checks doesn't wait for runs while the agent verifies the same head (#4187):
   // merges into one base run one at a time, and the criteria don't need its result. A failing check, or a head that moved during
   // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
   // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so a changed head, review or check refuses

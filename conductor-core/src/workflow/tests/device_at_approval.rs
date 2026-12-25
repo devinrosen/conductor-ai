@@ -16,8 +16,10 @@
 //! defer, and prepare-merge checks the stage before the acceptance verification.
 //!
 //! The checks before the acceptance agent (#4364): the real `reverify-acceptance-fix.wf` with a
-//! stub acceptance-checks.sh, which logs its part and fails while `fail-<part>` exists, and a
-//! stub check-proof.sh (#4365), which logs the tests it got and fails while `fail-proof` exists.
+//! stub acceptance-checks.sh, which logs its part and its split (#4400) and fails while
+//! `fail-<part>` exists, and a stub check-proof.sh (#4365), which logs the tests it got and fails
+//! while `fail-proof` exists. A resume after a stop in the wait step or the checks step, and one of
+//! a run created with the definition from before the split.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -572,15 +574,39 @@ fn a_repo_without_device_checks_never_defers_and_runs_nothing_at_approval() {
 
 // --- the checks before the acceptance agent ------------------------------------------------
 
-/// The stub acceptance-checks.sh: `checks` leaves a device check while `device-left` exists.
+/// The stub acceptance-checks.sh. It logs `checks:<PART>:<SPLIT>`. Without SPLIT, and as the
+/// wait step (SPLIT=wait) while `all-covered` exists, it is the whole step: `checks` leaves a
+/// device check while `device-left` exists and fails while `fail-<part>` exists. Otherwise the
+/// wait step hands over (#4400): checks_left, device_checks_left while `device-left` exists, and
+/// ci_evidence `from-wait`. The checks step (SPLIT=run) adds the CI_EVIDENCE it got to
+/// `ci-evidence`. A step stops once while `fail-once-<SPLIT, or whole>` exists.
 const STUB_ACCEPTANCE_CHECKS: &str = r#"#!/bin/sh
-echo "checks:$PART" >> '@S/log'
+S='@S'
+split="${SPLIT:-}"
+echo "checks:$PART:$split" >> "$S/log"
+if [ "$PART" = checks ] && [ -e "$S/fail-once-${split:-whole}" ]; then
+  rm "$S/fail-once-${split:-whole}"
+  echo "FLOW_STOP: stopped in the $split step" >&2
+  exit 1
+fi
+[ "$split" != run ] || printf '%s\n' "${CI_EVIDENCE:-}" >> "$S/ci-evidence"
 markers=''
 report=''
-if [ "$PART" = checks ] && [ -e '@S/device-left' ]; then markers='"device_checks_left"'; fi
-if [ -e "@S/fail-$PART" ]; then markers='"suites_failed"'; report="$PART failed"; fi
+table='table'
+proof='listed'
+ci=''
+if [ "$split" = wait ] && [ ! -e "$S/all-covered" ]; then
+  markers='"checks_left"'
+  if [ -e "$S/device-left" ]; then markers="$markers, \"device_checks_left\""; fi
+  table=''
+  proof=''
+  ci='from-wait'
+else
+  if [ "$PART" = checks ] && [ -e "$S/device-left" ]; then markers='"device_checks_left"'; fi
+  if [ -e "$S/fail-$PART" ]; then markers='"suites_failed"'; report="$PART failed"; fi
+fi
 echo '<<<FLOW_OUTPUT>>>'
-echo "{\"markers\": [$markers], \"context\": \"ran\", \"suite_report\": \"$report\", \"checks_report\": \"table\", \"device_report\": \"\", \"checks_evidence\": \"\", \"proof_tests\": \"listed\"}"
+echo "{\"markers\": [$markers], \"context\": \"ran\", \"suite_report\": \"$report\", \"checks_report\": \"$table\", \"device_report\": \"\", \"checks_evidence\": \"\", \"proof_tests\": \"$proof\", \"ci_evidence\": \"$ci\"}"
 echo '<<<END_FLOW_OUTPUT>>>'
 "#;
 
@@ -602,22 +628,89 @@ echo '{"markers": [], "context": "posted"}'
 echo '<<<END_FLOW_OUTPUT>>>'
 "#;
 
-/// The real reverify-acceptance-fix with the stubs above in the repo's own `.conductor/`, run
-/// with the state files `state`; what it logged.
-fn reverify(version: &str, state: &[&str]) -> Vec<String> {
-    let d = device(version);
-    for f in state {
-        d.touch(f);
+/// reverify-acceptance-fix.wf as it was before its checks were split into a wait step and a
+/// checks step (#4400), without its comments: a run created then has this definition stored.
+const ONE_STEP_REVERIFY: &str = r#"workflow reverify-acceptance-fix {
+  meta {
+    description = "verify-and-merge: verify every acceptance criterion again after the one fix of a failed verification"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    first_verification required
+    pr_number          required
+    head_sha           required
+    base_branch        required
+    linked_issues      default = ""
+    suites_from        default = ""
+    sent_back          default = ""
+  }
+
+  script fixed-checks {
+    run     = ".conductor/scripts/acceptance-checks"
+    env     = { PART = "checks" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 9000
+  }
+
+  unless fixed-checks.suites_failed {
+    if fixed-checks.device_checks_left {
+      script fixed-suites {
+        run     = ".conductor/scripts/acceptance-checks"
+        env     = { PART = "device" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+        timeout = 5400
+      }
     }
-    // Minus the bots' `as` (see `device`) and the schema the stub agent's output doesn't have.
-    let workflow: String = real(".conductor/workflows/reverify-acceptance-fix.wf")
-        .lines()
+
+    unless fixed-suites.suites_failed {
+      script check-fixed-proof {
+        run = ".conductor/scripts/check-proof"
+        env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+      }
+
+      unless check-fixed-proof.suites_failed {
+        call verify-acceptance {
+          output  = "verify-acceptance"
+          retries = 1
+        }
+      }
+    }
+  }
+
+  script post-fixed-verification {
+    run = ".conductor/scripts/post-verification"
+    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" CHECKS_REPORT = "{{checks_report}}" DEVICE_REPORT = "{{device_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" AFTER_FIX = "true" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+  }
+}
+"#;
+
+const REVERIFY_INPUTS: [(&str, &str); 4] = [
+    ("first_verification", "{}"),
+    ("pr_number", "7"),
+    ("head_sha", "0123456789abcdef0123456789abcdef01234567"),
+    ("base_branch", "main"),
+];
+
+/// `src` minus the bots' `as` (see `device`) and the schema the stub agent's output doesn't have.
+fn without_as_and_output(src: &str) -> String {
+    src.lines()
         .filter(|l| {
             let l = l.trim_start();
             !l.starts_with("as ") && !l.starts_with("output ")
         })
         .map(|l| format!("{l}\n"))
-        .collect();
+        .collect()
+}
+
+/// A fixture with the real reverify-acceptance-fix and the stubs above in the repo's own
+/// `.conductor/`, and the state files `state`.
+fn reverify_fixture(version: &str, state: &[&str]) -> Device {
+    let d = device(version);
+    for f in state {
+        d.touch(f);
+    }
+    let workflow = without_as_and_output(&real(".conductor/workflows/reverify-acceptance-fix.wf"));
     let s = d.state.path().display().to_string();
     let files = [
         ("workflows/reverify-acceptance-fix.wf", workflow),
@@ -641,28 +734,69 @@ fn reverify(version: &str, state: &[&str]) -> Vec<String> {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let run = d.run(
-        "reverify-acceptance-fix",
-        &[
-            ("first_verification", "{}"),
-            ("pr_number", "7"),
-            ("head_sha", "0123456789abcdef0123456789abcdef01234567"),
-            ("base_branch", "main"),
-        ],
-    );
+    d
+}
+
+/// The real reverify-acceptance-fix with the stubs above, run with the state files `state`; what
+/// it logged.
+fn reverify(version: &str, state: &[&str]) -> Vec<String> {
+    let d = reverify_fixture(version, state);
+    let run = d.run("reverify-acceptance-fix", &REVERIFY_INPUTS);
     assert_completed(&d, &run);
     d.log()
+}
+
+impl Device {
+    /// Resume run `run_id` as `conductor workflow resume` does; the run as it is then.
+    fn resume(&self, run_id: &str) -> ConductorWorkflowRun {
+        let params = WorkflowResumeStandalone {
+            config: Config::default(),
+            workflow_run_id: run_id.to_string(),
+            model: None,
+            runtime: None,
+            from_step: None,
+            restart: false,
+            db_path: Some(self.e.db_path.clone()),
+            conductor_bin_dir: None,
+            shutdown: None,
+            event_sinks: vec![],
+            usage_admission: crate::workflow::UsageAdmission::Skip,
+        };
+        let _ = crate::workflow::resume_workflow_standalone(&params);
+        let conn = crate::db::open_database(&self.e.db_path).unwrap();
+        crate::workflow::get_workflow_run(&conn, run_id)
+            .unwrap()
+            .expect("run row")
+    }
+
+    /// The CI_EVIDENCE values the checks step got, one per run of it.
+    fn ci_evidence(&self) -> Vec<String> {
+        std::fs::read_to_string(self.state.path().join("ci-evidence"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[test]
 fn a_failing_check_starts_no_acceptance_agent() {
     assert_eq!(
         reverify("7.6.6", &["fail-checks", "device-left"]),
-        ["checks:checks", "post:checks failed"]
+        [
+            "checks:checks:wait",
+            "checks:checks:run",
+            "post:checks failed"
+        ]
     );
     assert_eq!(
         reverify("7.6.7", &["fail-device", "device-left"]),
-        ["checks:checks", "checks:device", "post:device failed"]
+        [
+            "checks:checks:wait",
+            "checks:checks:run",
+            "checks:device:",
+            "post:device failed"
+        ]
     );
 }
 
@@ -670,13 +804,20 @@ fn a_failing_check_starts_no_acceptance_agent() {
 fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_one_is_left() {
     assert_eq!(
         reverify("7.6.8", &[]),
-        ["checks:checks", "proof:listed", "agent", "post:"]
+        [
+            "checks:checks:wait",
+            "checks:checks:run",
+            "proof:listed",
+            "agent",
+            "post:"
+        ]
     );
     assert_eq!(
         reverify("7.6.9", &["device-left"]),
         [
-            "checks:checks",
-            "checks:device",
+            "checks:checks:wait",
+            "checks:checks:run",
+            "checks:device:",
             "proof:listed",
             "agent",
             "post:"
@@ -688,8 +829,127 @@ fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_on
 fn a_failed_test_of_the_proof_list_starts_no_acceptance_agent() {
     assert_eq!(
         reverify("7.6.10", &["fail-proof"]),
-        ["checks:checks", "proof:listed", "post:proof failed"]
+        [
+            "checks:checks:wait",
+            "checks:checks:run",
+            "proof:listed",
+            "post:proof failed"
+        ]
     );
+}
+
+/// Nothing left after the wait for CI (#4400): the wait step ends the checks itself, the checks
+/// step is skipped, and the rest goes on with the wait step's report.
+#[test]
+fn with_every_check_covered_the_checks_step_is_skipped() {
+    let d = reverify_fixture("7.6.13", &["all-covered"]);
+    let run = d.run("reverify-acceptance-fix", &REVERIFY_INPUTS);
+    assert_completed(&d, &run);
+    assert_eq!(
+        d.log(),
+        ["checks:checks:wait", "proof:listed", "agent", "post:"]
+    );
+    let steps = d.completed(&run.id);
+    assert!(!steps.contains(&"fixed-checks".to_string()), "{steps:?}");
+    // The device step goes on the wait step's marker too.
+    assert_eq!(
+        reverify("7.6.14", &["all-covered", "device-left"]),
+        [
+            "checks:checks:wait",
+            "checks:device:",
+            "proof:listed",
+            "agent",
+            "post:"
+        ]
+    );
+}
+
+/// A failure in CI with nothing else left is the wait step's: it skips the agent, and the report
+/// reaches post-verification.
+#[test]
+fn a_ci_failure_with_nothing_left_reaches_post_from_the_wait_step() {
+    assert_eq!(
+        reverify("7.6.15", &["all-covered", "fail-checks", "device-left"]),
+        ["checks:checks:wait", "post:checks failed"]
+    );
+}
+
+#[test]
+fn the_checks_step_gets_the_wait_steps_evidence() {
+    let d = reverify_fixture("7.6.16", &[]);
+    assert_completed(&d, &d.run("reverify-acceptance-fix", &REVERIFY_INPUTS));
+    assert_eq!(d.ci_evidence(), ["from-wait"]);
+}
+
+/// A run that stopped in the wait step or in the checks step goes on from that step when it is
+/// resumed (#4400): the wait step isn't run again after it completed, and the checks step gets
+/// the wait step's evidence back. A listed test that failed ends the run before the agent, which
+/// a resume has no stub for.
+#[test]
+fn a_resume_goes_on_from_the_wait_step_or_the_checks_step() {
+    for (n, stop, want) in [
+        (
+            17,
+            "fail-once-wait",
+            vec![
+                "checks:checks:wait",
+                "checks:checks:wait",
+                "checks:checks:run",
+                "proof:listed",
+                "post:proof failed",
+            ],
+        ),
+        (
+            18,
+            "fail-once-run",
+            vec![
+                "checks:checks:wait",
+                "checks:checks:run",
+                "checks:checks:run",
+                "proof:listed",
+                "post:proof failed",
+            ],
+        ),
+    ] {
+        let d = reverify_fixture(&format!("7.6.{n}"), &[stop, "fail-proof"]);
+        let run = d.run("reverify-acceptance-fix", &REVERIFY_INPUTS);
+        assert_eq!(
+            run.status,
+            WorkflowRunStatus::Stopped,
+            "{stop}: {:?}",
+            d.log()
+        );
+        let resumed = d.resume(&run.id);
+        assert_completed(&d, &resumed);
+        assert_eq!(d.log(), want, "{stop}");
+        // The stopped checks step stops before it reads it: one value, after the resume too.
+        assert_eq!(d.ci_evidence(), ["from-wait"], "{stop}");
+    }
+}
+
+/// A run created before the split has the one-step definition stored: a resume finishes it with
+/// that definition, the repo's new two-step file notwithstanding.
+#[test]
+fn a_run_created_before_the_split_finishes_with_its_stored_definition() {
+    let d = reverify_fixture("7.6.19", &["fail-once-whole", "fail-proof"]);
+    let def = runkon_flow::dsl::parse_workflow_str(ONE_STEP_REVERIFY, "<before #4400>").unwrap();
+    d.run_def(def, &REVERIFY_INPUTS);
+    let run = d.runs_of("reverify-acceptance-fix").pop().expect("a run");
+    assert_eq!(run.status, WorkflowRunStatus::Stopped, "{:?}", d.log());
+    let snapshot = run.definition_snapshot.clone();
+    let resumed = d.resume(&run.id);
+    assert_completed(&d, &resumed);
+    assert_eq!(
+        d.log(),
+        [
+            "checks:checks:",
+            "checks:checks:",
+            "proof:listed",
+            "post:proof failed"
+        ]
+    );
+    assert_eq!(resumed.definition_snapshot, snapshot);
+    assert!(d.ci_evidence().is_empty());
 }
 
 // --- the callers ----------------------------------------------------------------------------
@@ -766,11 +1026,17 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
             "if device-pending.device_pending { call workflow verify-at-approval-review script wait-for-device-checks {",
         );
         let recheck = pos(&src, "script recheck-after-device {");
-        let checks = pos(&src, "script acceptance-checks {");
+        let checks = pos(&src, "script wait-for-acceptance-checks {");
+        // The checks run only when the wait for CI left some (#4400).
+        let run = pos(
+            &src,
+            "if wait-for-acceptance-checks.checks_left { script acceptance-checks {",
+        );
         let suites = pos(
             &src,
-            "unless acceptance-checks.suites_failed { if acceptance-checks.device_checks_left { script merged-suites {",
+            "unless wait-for-acceptance-checks.suites_failed { unless acceptance-checks.suites_failed { if wait-for-acceptance-checks.device_checks_left { script merged-suites {",
         );
+        assert!(checks < run && run < suites, "{file}");
         // A comment sits between the `unless` and the step, so look for each apart.
         let proof_guard = pos(&src, "unless merged-suites.suites_failed {");
         let proof = pos(&src, "script check-proof {");

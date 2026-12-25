@@ -1208,13 +1208,21 @@ Builds and test suites share the machine's CPUs. Several `cargo` verifies at onc
 to about twice its usual time, so the pipeline base's CPU-heavy script steps take a place in the
 `compute` pool (#4189): `quick-check` (#4367), `verify`, verify.wf's stage steps `verify-build`, `verify-lint`,
 `verify-test` and `verify-device` (#4115), `analyze-lint`, `reanalyze-lint`, `precheck-tests` (kept
-for runs started before 0.39.0), `merged-suites`, `synced-suites`, `fixed-suites` and
-`resolved-suites`. With the default 2 places, a third queued run that gets to a verify stage is
-suspended until one of the first two ends its step.
+for runs started before 0.39.0), `acceptance-checks` (prepare-merge) and `fixed-checks`
+(reverify-acceptance-fix), which run a PR's checks before the acceptance verification (#4364,
+#4400), `merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`. With the default 2
+places, a third queued run that gets to a verify stage is suspended until one of the first two ends
+its step.
 
-- **Not in it:** `acceptance-checks` and `fixed-checks`, which run a merge's checks before the acceptance
-  verification (#4364). They can wait up to 30 minutes for CI, and would hold a place meanwhile.
-  `merged-suites` and `fixed-suites` run only the device checks those steps leave.
+- **The wait for CI is a step of its own.** `acceptance-checks` and `fixed-checks` never wait for CI:
+  `wait-for-acceptance-checks` and `wait-for-fixed-checks` do that before them, in the
+  [`external`](#the-external-pool) pool. When the wait leaves nothing to run, as it often does, the
+  wait step ends the checks itself, with the same report, and the checks step is skipped, so no
+  `compute` place is waited for. `merged-suites` and `fixed-suites` run only the device checks
+  those steps leave.
+- **Not in it:** `approval-checks` (ci-at-approval) and `merged-checks` (merge-prepared), which also
+  run checks of verify.toml. They can wait up to 30 minutes for CI in the same step, and would hold
+  a place meanwhile.
 - **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
   changes it live.
 - **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
@@ -1240,8 +1248,11 @@ a place at once, and nobody waits for one. It only shows who waits on what.
 - **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks`, `wait-for-ci-merged-checks` and
   `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
   `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
-  `wait-for-rereview-checks` and `wait-for-start-conflict-checks` (prepare-merge),
-  `wait-for-approval-checks` (ci-at-approval) and `wait-for-release-checks` (release). A step that asks GitHub once, or retries a `gh` call, isn't one.
+  `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and `wait-for-acceptance-checks`
+  (prepare-merge), `wait-for-fixed-checks` (reverify-acceptance-fix), `wait-for-approval-checks`
+  (ci-at-approval) and `wait-for-release-checks` (release). `wait-for-acceptance-checks` and
+  `wait-for-fixed-checks` wait for the CI results their checks step would use (#4400), and end at
+  once when there is nothing to wait for. A step that asks GitHub once, or retries a `gh` call, isn't one.
 - **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
   and can move one of the steps above to another pool. Which pool wins is as for
   [`compute`](#the-compute-pool).

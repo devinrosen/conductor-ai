@@ -1737,6 +1737,75 @@ fn five_runs_hold_an_external_place_at_once() {
     assert_eq!(w.item(merges).state, QueueState::Merged);
 }
 
+/// The pool the pipeline base gives the script step `step` of the real
+/// `.conductor/workflows/<wf>.wf`, as a run's snapshot gets it: the base defaults, with no
+/// `[resources]` of a repo.
+fn base_pool_of(wf: &str, step: &str) -> PoolKey {
+    use crate::pipeline::{apply_step_resources, effective_step_resources};
+    use runkon_flow::dsl::WorkflowNode;
+
+    fn find(nodes: &[WorkflowNode], step: &str) -> Option<Option<String>> {
+        nodes.iter().find_map(|node| match node {
+            WorkflowNode::Script(s) if s.name == step => Some(s.resource.clone()),
+            _ => find(node.body().unwrap_or_default(), step),
+        })
+    }
+
+    let src = std::fs::read_to_string(format!(
+        "{}/../.conductor/workflows/{wf}.wf",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut def = runkon_flow::dsl::parse_workflow_str(&src, wf).unwrap();
+    let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let resources = effective_step_resources(wt.path(), repo.path()).unwrap();
+    apply_step_resources(&mut def, &resources);
+    let pool = find(&def.body, step)
+        .unwrap_or_else(|| panic!("{wf}.wf has no script step {step}"))
+        .unwrap_or_else(|| panic!("{wf}.wf's {step} has no pool"));
+    PoolKey::new(pool)
+}
+
+/// acceptance-checks' wait for CI and its checks are two steps (#4400): a queued run at the wait
+/// step holds an `external` place and no `compute` one, and at the checks step the other way
+/// round. The same for reverify-acceptance-fix's wait-for-fixed-checks and fixed-checks.
+#[test]
+fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
+    let w = World::new(1);
+    let (external, compute) = (PoolKey::new(EXTERNAL_POOL), compute());
+    let id = w.add("1");
+    w.settle();
+    let run = w.run_of(&id);
+    for (wf, kind) in [
+        ("prepare-merge", "acceptance"),
+        ("reverify-acceptance-fix", "fixed"),
+    ] {
+        let wait = format!("wait-for-{kind}-checks");
+        let checks = format!("{kind}-checks");
+        let wait_pool = base_pool_of(wf, &wait);
+        let checks_pool = base_pool_of(wf, &checks);
+        assert_eq!(wait_pool, external, "{wf}: {wait}");
+        assert_eq!(checks_pool, compute, "{wf}: {checks}");
+
+        let entered = w.engines.enter_pool(&run, &wait, Some(&wait_pool));
+        assert!(entered, "{wait}");
+        w.settle();
+        assert_eq!(w.engines.holders(&external), [run.as_str()], "{wait}");
+        assert!(w.engines.holders(&compute).is_empty(), "{wait}");
+        let says = crate::queue::display::waits_on(&w.entry(&id));
+        assert_eq!(says, Some(format!("waiting on GitHub: {wait}")));
+
+        let entered = w.engines.enter_pool(&run, &checks, Some(&checks_pool));
+        assert!(entered, "{checks}");
+        w.settle();
+        assert_eq!(w.engines.holders(&compute), [run.as_str()], "{checks}");
+        assert!(w.engines.holders(&external).is_empty(), "{checks}");
+
+        w.engines.leave(&run);
+        w.settle();
+    }
+}
+
 /// A run started by hand neither waits for a slot nor takes one, also when the runner resumes it.
 #[test]
 fn a_run_outside_the_queue_takes_no_place_while_the_slots_are_full() {
