@@ -23,8 +23,8 @@ use super::check::StoredVerdict;
 use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE};
 use super::runkon::mapping::{
-    drop_prepare, from_remembered, has_prepare, keep_edited_during_check, retried_into_prepare,
-    to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
+    drop_prepare, from_remembered, has_prepare, keep_edited_during_check, keep_handoff,
+    retried_into_prepare, to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
@@ -290,6 +290,8 @@ pub(super) fn remap(
     let facts = item_facts(conn, view, GateLookup::Strict, now)?;
     let mut mapped = to_runkon(view, &facts)?;
     keep_edited_during_check(item, &mut mapped);
+    // What the view doesn't say of a hand-off (#4076).
+    keep_handoff(item, &mut mapped);
     // An item without the `prepare` phase (stored before it, or in a repo without
     // `merge-prepared`) keeps merging with `verify-and-merge` (#4217).
     if !has_prepare(item) {

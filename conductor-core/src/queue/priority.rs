@@ -23,7 +23,9 @@ use runkon_queue::{PhaseDef, PhaseName, PhaseState};
 use rusqlite::{params, Connection};
 use serde::{Serialize, Serializer};
 
-use super::runkon::item::{ConductorItem, CHECK_PHASE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
+use super::runkon::item::{
+    ConductorItem, CHECK_PHASE, HANDOFF_PHASE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+};
 use super::runkon::mapping::RunkonItem;
 use crate::config::{Config, PriorityConfig};
 use crate::error::Result;
@@ -246,7 +248,8 @@ pub fn has_pr(item: &ConductorItem) -> bool {
 pub fn rank_key(phase: &PhaseName, item: &ConductorItem, pr_open: bool) -> RankKey {
     match phase.as_str() {
         MERGE_PHASE => RankKey::Merge,
-        PREPARE_PHASE => RankKey::Prepare,
+        // A hand-off's workflow (#4076) is approved work, as a preparation is.
+        PREPARE_PHASE | HANDOFF_PHASE => RankKey::Prepare,
         CHECK_PHASE => RankKey::Implement,
         RUN_PHASE if pr_open || has_pr(item) => RankKey::Review,
         _ => RankKey::Implement,

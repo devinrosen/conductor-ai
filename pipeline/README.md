@@ -616,6 +616,60 @@ reason = "QA merges this PR after TestFlight testing"
 - A `pipeline.toml` with only a `[queue]` table (no `base`) is allowed.
 - It needs conductor 0.33.1 or later: older binaries refuse a `pipeline.toml` with a `[queue]`
   table, so upgrade every installed binary before committing one. No base script reads it.
+- **For PRs whose queue work ends at the approved review**, so that the item leaves the active
+  queue instead of waiting as `held`, use [`[queue] finish_on_approve`](#finishing-without-merging-queue-finish_on_approve).
+  A PR may match a rule of only one of the two lists.
+
+## Finishing without merging: `[queue] finish_on_approve`
+
+For some PRs the queue's work is done when the ticket run ends with an approved review, and a
+person merges the PR days later: QA, say, after testing a build of the PR's head. `hold_merge`
+keeps such an item in the queue, `held`, all that time. A `finish_on_approve` rule hands it off
+instead, optionally after a workflow of the repo's (#4076):
+
+```toml
+# .conductor/pipeline.toml
+[[queue.finish_on_approve]]
+source_type = "jira"      # optional: the ticket tracker (github, jira, ...); unset means any
+base = "release/*"        # a glob over the PR's base branch
+reason = "QA merges MOB ticket PRs after TestFlight testing"
+workflow = "qa-handoff"   # optional: run this workflow on the item's worktree first
+```
+
+- **Matching** is that of [`hold_merge`](#prs-a-person-merges-queue-hold_merge): `source_type`
+  and the `base` glob, where `*` also matches `/`. The first matching rule applies. The rules are
+  read from the registered checkout each time the queue decides.
+- **What the queue does.** When a matching item's ticket run ends with an approved review, the
+  queue doesn't prepare, merge or hold it: no `prepare-merge` or `verify-and-merge` run starts, and
+  the queue pushes nothing to the PR's branch. Without a `workflow` the item is `handed_off` at
+  once, with the PR open and the rule's `reason` shown.
+- **With a `workflow`,** that workflow runs first, on the item's worktree, in the queue's
+  `handoff` phase. It is admitted, and takes its places in the `agent` pool, as a ticket run does,
+  so the usage limits and `max_concurrent` apply. It gets `ticket_id`, and `pr_number` when it
+  declares that input. When it completes, the item is `handed_off`. When it fails, the item is
+  parked as a failed run, which notifies as any run failure does; `conductor queue retry` resumes
+  that run (`--from-step` included), or runs the workflow again, and never starts the ticket over.
+- **`handed_off`** is a finished state: `queue status` lists the item with the merged and closed
+  ones (shown with `--all`), with "Handed off: <reason>", and `queue wait` and `queue.empty` don't
+  wait for it. It needs no person. `queue retry` and `queue approve` refuse it; `queue remove`
+  takes it out.
+- **Its dependents wait until its PR merges,** as they do behind a held item, because they may
+  need its code: a handed-off item isn't done for them. `queue status` says which PR they wait for.
+  A `queue retry --after` or `queue hold --after` that waits for it also lasts until that merge.
+- **After the hand-off.** When a person merges the PR, the item becomes `merged` and its dependents
+  go on. When the PR is closed without merging, the item is parked as a failed merge ("PR #n was
+  closed without merging"), which parks its dependents; `queue retry` decides again how it ends.
+- **A PR that a `hold_merge` rule and a `finish_on_approve` rule both match is refused:** the item
+  is parked as a failed merge whose reason names both rules, and neither rule wins. Fix the file,
+  then run `conductor queue retry`.
+- **An invalid rule** (an empty `base` or `reason`, an unknown key, a bad `source_type`, an empty
+  `workflow` or one that isn't a workflow name) or an unreadable `pipeline.toml` parks the item as a
+  failed merge, as an invalid `hold_merge` rule does. So does a `workflow` that doesn't load from
+  the item's worktree, the repo or its pipeline base.
+- **It needs conductor 0.46.0 or later on every installed binary:** `[queue]` refuses an unknown
+  key, so an older binary (the MCP server, the TUI, the API server, the `conductor` that script
+  steps call) refuses a `pipeline.toml` that has `finish_on_approve`. Upgrade them all before
+  committing a rule. No base script reads it.
 
 ## Giving the agent slot back during long tool calls: `[queue] give_back_slot_after`
 
@@ -1757,8 +1811,10 @@ A pattern without a leading `**/` matches from the repo root only. `conductor pi
 --glob` applies the same rule, so a hook can use it to test a glob against a list of paths
 ([`conductor pipeline changed`](#reviewers-triggered-by-paths-reviewreviewers)).
 
-`[[queue.hold_merge]] base` is a glob over a branch name, not a path, and has its own rule: there
-`*` also matches `/` ([PRs a person merges](#prs-a-person-merges-queue-hold_merge)).
+`[[queue.hold_merge]] base` and `[[queue.finish_on_approve]] base` are globs over a branch name,
+not a path, and have their own rule: there `*` also matches `/` ([PRs a person
+merges](#prs-a-person-merges-queue-hold_merge), [finishing without
+merging](#finishing-without-merging-queue-finish_on_approve)).
 
 ### Repo configuration: `.conductor/verify.toml`
 

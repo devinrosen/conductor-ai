@@ -118,6 +118,12 @@ pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
     kind
 }
 
+/// Whether a person merges `item`'s PR: it is held for one (#3920) or handed off for one (#4076).
+/// Its dependents wait on that merge.
+pub fn person_merges(item: &QueueItem) -> bool {
+    stored_park_kind(item) == Some(ParkKind::Held) || item.state == QueueState::HandedOff
+}
+
 /// Whether `item`'s check shows it settling: held only because its ticket changed during its
 /// check (#4220).
 fn is_settling(item: &QueueItem) -> bool {

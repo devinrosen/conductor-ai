@@ -639,6 +639,7 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
             | QueueState::Pending
             | QueueState::Merged
             | QueueState::Closed
+            | QueueState::HandedOff
             | QueueState::Cancelled => color::MUTED,
         }
     };
@@ -1272,6 +1273,7 @@ mod tests {
                 base_conflict: None,
                 send_backs: Vec::new(),
                 done_blockers: Vec::new(),
+                handed_off: None,
             },
             waiting_on: vec![],
             blocker_warnings: vec![],

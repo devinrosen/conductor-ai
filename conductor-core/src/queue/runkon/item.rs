@@ -17,6 +17,11 @@ use crate::repo::slug_by_id;
 pub const CHECK_PHASE: &str = "check";
 /// The phase of the ticket run.
 pub const RUN_PHASE: &str = "run";
+/// The phase that runs the `workflow` of the `[[queue.finish_on_approve]]` rule an approved item
+/// matched, on its worktree, before the item is handed off (#4076). Only such an item has it in its
+/// plan. The workflow is the rule's, kept in [`ConductorItem::handed_off`]; the phase's own is a
+/// placeholder that is never launched.
+pub const HANDOFF_PHASE: &str = "handoff";
 /// The phase that gets the approved PR ready to merge with `prepare-merge`, off the merge lane
 /// (#4217). An item stored before it, and one in a repo without `merge-prepared`, has no such
 /// phase in its plan and merges with `verify-and-merge`.
@@ -86,6 +91,8 @@ pub enum RunKind {
     Ticket,
     /// A `prepare-merge` run (#4217).
     Prepare,
+    /// The run of a `[[queue.finish_on_approve]]` rule's workflow (#4076).
+    Handoff,
     Merge,
 }
 
@@ -109,8 +116,9 @@ pub fn pool_of(kind: RunKind) -> RunPool {
             per_agent_step: true,
         },
         // `prepare-merge` takes an agent place only for each agent step, as a ticket run does,
-        // and none of the merge lane (#4217).
-        RunKind::Ticket | RunKind::Prepare => RunPool {
+        // and none of the merge lane (#4217). So does a hand-off's workflow (#4076), which is
+        // admitted and counted against `max_concurrent` as a ticket run is.
+        RunKind::Ticket | RunKind::Prepare | RunKind::Handoff => RunPool {
             name: AGENT_POOL,
             per_agent_step: true,
         },
@@ -140,6 +148,7 @@ pub fn run_kind(phase: &PhaseName) -> RunKind {
     match phase.as_str() {
         CHECK_PHASE => RunKind::Check,
         PREPARE_PHASE => RunKind::Prepare,
+        HANDOFF_PHASE => RunKind::Handoff,
         MERGE_PHASE => RunKind::Merge,
         _ => RunKind::Ticket,
     }
@@ -169,6 +178,9 @@ pub struct PhaseRuns {
     pub prepare: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<String>,
+    /// The run of the hand-off's workflow (#4076).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
 }
 
 impl PhaseRuns {
@@ -209,6 +221,25 @@ pub struct WaitsBehind {
     pub item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// An approved item that a `[[queue.finish_on_approve]]` rule matched (#4076): the queue's work
+/// on it ends without a merge, and a person merges its PR.
+///
+/// The item waits in its `merge` phase, which the host never starts for it, as a held item does,
+/// so that to runkon it isn't done: the items that wait for it, runkon's `after` included, wait
+/// until its PR merges. Before that, when the rule has a `workflow`, it is in the `handoff` phase
+/// ([`HANDOFF_PHASE`]) while that workflow runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandOff {
+    /// The rule's `reason`: why a person merges the PR.
+    pub reason: String,
+    /// The rule's `workflow`, run in the `handoff` phase first. `None` for a rule without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// The hand-off is done: the workflow, if any, completed, and the item is `handed_off`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished: bool,
 }
 
 /// The payload of a runkon queue item: conductor's data that runkon has no field for.
@@ -287,6 +318,9 @@ pub struct ConductorItem {
     /// run fixes the PR from the rejected gate's note first. Cleared once that run is launched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_from_note: Option<FixFromNote>,
+    /// Set once a `[[queue.finish_on_approve]]` rule matched the approved item (#4076).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off: Option<HandOff>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -325,6 +359,7 @@ impl ConductorItem {
             transient_retries: 0,
             transient_retry_at: None,
             fix_from_note: None,
+            handed_off: None,
         }
     }
 }
@@ -352,6 +387,9 @@ pub fn phases() -> Phases {
             .remembered()
             .preparatory(),
         phase(RUN_PHASE, DEFAULT_WORKFLOW),
+        // Only in the plan of an item whose `[[queue.finish_on_approve]]` rule has a workflow
+        // (#4076), which replaces the placeholder at the launch. Finishing: it is approved work.
+        phase(HANDOFF_PHASE, HANDOFF_PHASE).optional().finishing(),
         // Optional: an item stored before it has a plan without it, and so does one whose repo
         // has no `merge-prepared` (#4217). Finishing: it is approved work, as the merge is.
         // The only phase an item is sent back to.
@@ -372,17 +410,17 @@ pub fn phases() -> Phases {
 /// The phases of an item whose ready check is in state `check`.
 ///
 /// Only an item whose check is still to do, or gave an answer, has the `check` phase. Without it
-/// no retry can send a ticket a person started anyway back to its remembered `not_ready`.
+/// no retry can send a ticket a person started anyway back to its remembered `not_ready`. No item
+/// starts with the `handoff` phase: it is added when a rule hands the approved item off (#4076).
 pub fn plan(check: Option<CheckState>) -> Vec<PhaseName> {
     let checked = matches!(
         check,
         Some(CheckState::Due | CheckState::Checking | CheckState::Passed | CheckState::Held)
     );
-    let skip = if checked {
-        Vec::new()
-    } else {
-        vec![PhaseName::new(CHECK_PHASE)]
-    };
+    let mut skip = vec![PhaseName::new(HANDOFF_PHASE)];
+    if !checked {
+        skip.push(PhaseName::new(CHECK_PHASE));
+    }
     phases()
         .plan(&skip)
         .expect("the check phase exists and is optional")
