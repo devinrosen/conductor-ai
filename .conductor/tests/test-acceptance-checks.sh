@@ -37,6 +37,10 @@ NAMES='["test targets compile","cargo fmt","cargo clippy -p core","cargo nextest
 #   gh          written: one line per gh call
 #   body, fork  the PR's body and isCrossRepository
 #   actions.json, jobs.json, arts.json, dl/   CI's answers and the passed-tests artifact's files
+#   clock       when present, the time in s: each `date +%s` adds 1 to it and prints it, so the
+#               CI wait's clock moves exactly 1 s per pass (#4453); other `date` calls are real
+# The real date, found before any $STUB/bin is on PATH, so the stub doesn't call itself.
+REAL_DATE=$(command -v date)
 write_stubs() {
   mkdir -p "$STUB/bin" "$STUB/dl"
   cat > "$STUB/bin/cargo" <<'S'
@@ -78,6 +82,16 @@ esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
 S
+  { echo '#!/usr/bin/env bash'; printf 'REAL_DATE=%q\n' "$REAL_DATE"; cat <<'S'
+if [ -f "$STUB/clock" ] && [ "$#" -eq 1 ] && [ "$1" = +%s ]; then
+  t=$(($(cat "$STUB/clock") + 1))
+  echo "$t" > "$STUB/clock"
+  echo "$t"
+  exit 0
+fi
+exec "$REAL_DATE" "$@"
+S
+  } > "$STUB/bin/date"
   chmod +x "$STUB/bin/"*
 }
 
@@ -271,11 +285,15 @@ assert_jq '.suite_report | fromjson | .checks | any(.command == "cargo fmt" and 
 case_begin "CI still running at the limit: a progress line, then the check runs here"
 new_repo
 ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
-checks checks ACCEPTANCE_CI_WAIT=1
+# The fake clock: the first pass is at 1 s of a 2 s limit, the second at the limit (#4453).
+echo 1000 > "$STUB/clock"
+checks checks ACCEPTANCE_CI_WAIT=2
 assert_exit 0
 assert_no_markers
 assert_ran '^fmt '
 assert_stderr_contains '<<<PROGRESS>>> {"doing":"waiting for CI: cargo fmt, tests","done":0,"total":2}'
+assert_eq 1 "$(grep -c 'waiting for CI' <<< "$STDERR")" "progress lines before the limit"
+assert_stderr_contains "after 2 s"
 assert_row "cargo fmt" "CI hadn't finished it when the wait ended"
 
 case_begin "no run on the commit: the grace, then everything runs"
@@ -549,11 +567,15 @@ done
 case_begin "two steps, CI still running at the limit: the progress line in the wait step, then the check runs once in the checks step"
 new_repo
 ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
-two_steps ACCEPTANCE_CI_WAIT=1
+# The fake clock, as in the one-step case: one progress line, then the 2 s limit (#4453).
+echo 1000 > "$STUB/clock"
+two_steps ACCEPTANCE_CI_WAIT=2
 on_wait
 assert_exit 0
 assert_marker checks_left
 assert_stderr_contains '<<<PROGRESS>>> {"doing":"waiting for CI: cargo fmt, tests","done":0,"total":2}'
+assert_eq 1 "$(grep -c 'waiting for CI' <<< "$STDERR")" "progress lines before the limit"
+assert_stderr_contains "after 2 s"
 assert_jq '.checks_report == "" and .suite_report == "" and (.ci_evidence | fromjson | .head) != null'
 assert_eq "" "$(wait_calls)" "commands of the wait step"
 on_run
