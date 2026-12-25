@@ -131,13 +131,14 @@ _merge_diff_z() {
 }
 
 hand_changed_files() {
-  local changed
+  local changed scratch
   HAND_CHANGED_FILES=""
   _merge_of "$1" || return 1
-  changed=$(set -o pipefail; _merge_diff_z --name-only "$1" | tr '\n\0' '?\n') || {
-    BASE_MERGE_ERROR="git diff-tree failed"
-    return 1
-  }
+  scratch=$(mktemp "${TMPDIR:-/tmp}/hand_changed.XXXXXX") || { BASE_MERGE_ERROR="mktemp failed"; return 1; }
+  # Not a pipe into tr: that would run _merge_diff_z in a subshell and lose its BASE_MERGE_ERROR.
+  _merge_diff_z --name-only "$1" > "${scratch}" || { rm -f "${scratch}"; return 1; }
+  changed=$(tr '\n\0' '?\n' < "${scratch}")
+  rm -f "${scratch}"
   HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${MERGE_CONFLICTED}" "${changed}" | awk 'NF' | sort -u)
 }
 

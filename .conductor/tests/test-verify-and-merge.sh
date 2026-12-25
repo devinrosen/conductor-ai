@@ -5264,6 +5264,26 @@ assert_stderr_contains "could not compare the merge of $BASE with git's own"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 rm "$stub/bin/git"
 
+case_begin "hand_changed_files: a failing diff-tree keeps its exit code in BASE_MERGE_ERROR (#4407)"
+hc=$(mktemp -d "${TMPDIR:-/tmp}/hand_changed_case.XXXXXX")
+(
+  cd "$hc" && git init -q -b main . && git config user.email t@t && git config user.name t
+  echo a > f && git add f && git commit -qm base
+  git checkout -qb side && echo b > g && git add g && git commit -qm side
+  git checkout -q main && echo c > h && git add h && git commit -qm main
+  git merge -q --no-ff -m merge side
+  real_git=$(command -v git)
+  mkdir bin && printf '#!/bin/sh\n[ "$1" != diff-tree ] || exit 128\nexec "%s" "$@"\n' "$real_git" > bin/git
+  chmod +x bin/git
+  PATH="$hc/bin:$PATH"
+  # shellcheck source=/dev/null
+  . "$SCRIPTS/lib-base-merge.sh"
+  hand_changed_files HEAD && echo "unexpected success" && exit 1
+  printf '%s' "$BASE_MERGE_ERROR"
+) > "$hc.out" 2>&1
+assert_eq "git diff-tree exited 128" "$(cat "$hc.out")" "BASE_MERGE_ERROR"
+rm -rf "$hc" "$hc.out"
+
 # --- acceptance-fix.sh: the one fix after a failed verification (#3876) ---
 
 run_fix() { # STAGE [ENV=VAL...]
