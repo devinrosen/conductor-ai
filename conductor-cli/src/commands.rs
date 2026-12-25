@@ -1697,642 +1697,6 @@ pub enum TicketCommands {
     },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn create_issue_milestone(extra: &[&str]) -> Option<String> {
-        let mut argv = vec![
-            "conductor",
-            "agent",
-            "create-issue",
-            "--title",
-            "t",
-            "--body",
-            "b",
-        ];
-        argv.extend_from_slice(extra);
-        match Cli::try_parse_from(argv).unwrap().command {
-            Commands::Agent {
-                command: AgentCommands::CreateIssue { milestone, .. },
-            } => milestone,
-            _ => panic!("expected agent create-issue"),
-        }
-    }
-
-    fn server_command(args: &[&str]) -> Result<ServerCommands, clap::Error> {
-        let argv = ["conductor", "server"].iter().chain(args);
-        match Cli::try_parse_from(argv)?.command {
-            Commands::Server { command } => Ok(command),
-            _ => panic!("expected server"),
-        }
-    }
-
-    #[test]
-    fn server_run_and_install_take_an_address() {
-        let given = ["--host", "::1", "--port", "4000"];
-        for name in ["run", "install"] {
-            let args: Vec<&str> = std::iter::once(name).chain(given).collect();
-            let (host, port) = match server_command(&args).unwrap() {
-                ServerCommands::Run { host, port, .. } => (host, port),
-                ServerCommands::Install { host, port, .. } => (host, port),
-                _ => panic!("expected {name}"),
-            };
-            assert_eq!(host, Some("::1".parse().unwrap()), "{name}");
-            assert_eq!(port, Some(4000), "{name}");
-            assert!(server_command(&[name, "--host", "localhost"]).is_err());
-        }
-        // A free port is a new one at every start, which no client could find.
-        assert!(server_command(&["run", "--port", "0"]).is_ok());
-        assert!(server_command(&["install", "--port", "0"]).is_err());
-    }
-
-    #[test]
-    fn server_install_takes_a_path() {
-        match server_command(&["install", "--path", "/a:/b"]).unwrap() {
-            ServerCommands::Install { path, .. } => assert_eq!(path.as_deref(), Some("/a:/b")),
-            _ => panic!("expected install"),
-        }
-        assert!(server_command(&["install", "--path", ""]).is_err());
-        assert!(server_command(&["run", "--path", "/a"]).is_err());
-    }
-
-    /// The `--allow-plain-http` of `conductor server run` with `args`.
-    fn server_run_args(args: &[&str]) -> Result<bool, clap::Error> {
-        let argv = ["conductor", "server", "run"].iter().chain(args);
-        match Cli::try_parse_from(argv)?.command {
-            Commands::Server {
-                command:
-                    ServerCommands::Run {
-                        allow_plain_http, ..
-                    },
-            } => Ok(allow_plain_http),
-            _ => panic!("expected server run"),
-        }
-    }
-
-    #[test]
-    fn parse_args_accepts_the_flag_and_help() {
-        assert!(!server_run_args(&[]).unwrap());
-        assert!(server_run_args(&["--allow-plain-http"]).unwrap());
-        for help in ["--help", "-h"] {
-            let kind = server_run_args(&[help]).err().map(|e| e.kind());
-            assert_eq!(kind, Some(clap::error::ErrorKind::DisplayHelp), "{help}");
-        }
-    }
-
-    #[test]
-    fn parse_args_refuses_an_unknown_argument() {
-        let err = server_run_args(&["--tls"]).err().unwrap().to_string();
-        assert!(err.contains("--tls"), "{err}");
-    }
-
-    #[test]
-    fn the_old_web_command_takes_anything() {
-        for args in [
-            &[][..],
-            &["token"],
-            &["token", "--rotate"],
-            &["--help"],
-            &["-h"],
-        ] {
-            let argv = ["conductor", "web"].iter().chain(args);
-            let command = Cli::try_parse_from(argv).unwrap().command;
-            assert!(matches!(command, Commands::Web { .. }), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn test_worktree_create_refuses_auto_agent() {
-        let argv = [
-            "conductor",
-            "worktree",
-            "create",
-            "my-repo",
-            "fix-42-crash",
-            "--ticket",
-            "42",
-        ];
-        assert!(Cli::try_parse_from(argv).is_ok());
-
-        let kind = Cli::try_parse_from(argv.into_iter().chain(["--auto-agent"]))
-            .err()
-            .map(|e| e.kind());
-        assert_eq!(kind, Some(clap::error::ErrorKind::UnknownArgument));
-    }
-
-    #[test]
-    fn test_workflow_dismiss_parses() {
-        for (argv, want) in [
-            (vec!["conductor", "workflow", "dismiss", "r1"], false),
-            (
-                vec!["conductor", "workflow", "dismiss", "r1", "--undo"],
-                true,
-            ),
-        ] {
-            match Cli::try_parse_from(argv).unwrap().command {
-                Commands::Workflow {
-                    command: WorkflowCommands::Dismiss { id, undo },
-                } => assert_eq!((id.as_str(), undo), ("r1", want)),
-                _ => panic!("expected workflow dismiss"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_workflow_pause_parses() {
-        for (argv, want) in [
-            (vec!["conductor", "workflow", "pause", "r1"], None),
-            (
-                vec![
-                    "conductor",
-                    "workflow",
-                    "pause",
-                    "r1",
-                    "--reason",
-                    "an upgrade",
-                ],
-                Some("an upgrade"),
-            ),
-        ] {
-            match Cli::try_parse_from(argv).unwrap().command {
-                Commands::Workflow {
-                    command: WorkflowCommands::Pause { id, reason },
-                } => assert_eq!((id.as_str(), reason.as_deref()), ("r1", want)),
-                _ => panic!("expected workflow pause"),
-            }
-        }
-        assert!(Cli::try_parse_from(["conductor", "workflow", "pause"]).is_err());
-    }
-
-    #[test]
-    fn test_workflow_purge_run_is_repeatable_and_conflicts_with_filters() {
-        let argv = ["conductor", "workflow", "purge", "--run", "a", "--run", "b"];
-        match Cli::try_parse_from(argv).unwrap().command {
-            Commands::Workflow {
-                command: WorkflowCommands::Purge { run, .. },
-            } => assert_eq!(run, ["a", "b"]),
-            _ => panic!("expected workflow purge"),
-        }
-        for extra in [["--repo", "x"], ["--status", "failed"]] {
-            let argv = ["conductor", "workflow", "purge", "--run", "a"]
-                .into_iter()
-                .chain(extra);
-            let kind = Cli::try_parse_from(argv).err().map(|e| e.kind());
-            assert_eq!(kind, Some(clap::error::ErrorKind::ArgumentConflict));
-        }
-    }
-
-    #[test]
-    fn test_needs_you_parses() {
-        for (argv, want) in [
-            (vec!["conductor", "needs-you"], false),
-            (vec!["conductor", "needs-you", "--json"], true),
-        ] {
-            match Cli::try_parse_from(argv).unwrap().command {
-                Commands::NeedsYou { json } => assert_eq!(json, want),
-                _ => panic!("expected needs-you"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_statusline_parses() {
-        for (argv, want) in [
-            (vec!["conductor", "statusline"], (false, None)),
-            (
-                vec!["conductor", "statusline", "--no-color", "--max-width", "60"],
-                (true, Some(60)),
-            ),
-        ] {
-            match Cli::try_parse_from(argv).unwrap().command {
-                Commands::Statusline {
-                    no_color,
-                    max_width,
-                } => assert_eq!((no_color, max_width), want),
-                _ => panic!("expected statusline"),
-            }
-        }
-        let wide = ["conductor", "statusline", "--max-width", "wide"];
-        assert!(Cli::try_parse_from(wide).is_err());
-    }
-
-    #[test]
-    fn test_create_issue_milestone_flag() {
-        assert_eq!(create_issue_milestone(&[]), None);
-        assert_eq!(
-            create_issue_milestone(&["--milestone", "0.20.0"]),
-            Some("0.20.0".to_string())
-        );
-    }
-
-    fn queue_command(argv: &[&str]) -> QueueCommands {
-        let mut full = vec!["conductor", "queue"];
-        full.extend_from_slice(argv);
-        match Cli::try_parse_from(full).unwrap().command {
-            Commands::Queue { command } => command,
-            _ => panic!("expected a queue command"),
-        }
-    }
-
-    #[test]
-    fn test_queue_run_and_stop_parse() {
-        assert!(matches!(
-            queue_command(&["run"]),
-            QueueCommands::Run { foreground: false }
-        ));
-        assert!(matches!(
-            queue_command(&["run", "--foreground"]),
-            QueueCommands::Run { foreground: true }
-        ));
-        assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
-    }
-
-    #[test]
-    fn test_queue_status_parses() {
-        match queue_command(&["status"]) {
-            QueueCommands::Status { json, all, color } => {
-                assert!(!json && !all);
-                assert_eq!(color, ColorWhen::Auto);
-            }
-            _ => panic!("expected status"),
-        }
-        match queue_command(&["status", "--json", "--all", "--color", "always"]) {
-            QueueCommands::Status { json, all, color } => {
-                assert!(json && all);
-                assert_eq!(color, ColorWhen::Always);
-            }
-            _ => panic!("expected status"),
-        }
-    }
-
-    #[test]
-    fn test_queue_wait_parses() {
-        match queue_command(&["wait", "--repo", "a", "--repo", "b", "--timeout", "5"]) {
-            QueueCommands::Wait {
-                repo,
-                timeout,
-                exit_on,
-                ignore,
-                json,
-            } => {
-                assert_eq!(repo, ["a", "b"]);
-                assert_eq!(timeout, Some(5));
-                assert!(exit_on.is_empty());
-                assert!(ignore.is_empty());
-                assert!(!json);
-            }
-            _ => panic!("expected wait"),
-        }
-        use conductor_core::queue::QueueWaitEvent;
-        match queue_command(&[
-            "wait",
-            "--exit-on",
-            "gate,parked",
-            "--exit-on",
-            "runner-gone",
-        ]) {
-            QueueCommands::Wait { exit_on, .. } => assert_eq!(
-                exit_on,
-                [
-                    QueueWaitEvent::Gate,
-                    QueueWaitEvent::Parked,
-                    QueueWaitEvent::RunnerGone
-                ]
-            ),
-            _ => panic!("expected wait"),
-        }
-        match queue_command(&["wait", "--ignore", "a#1", "--ignore", "2"]) {
-            QueueCommands::Wait { ignore, .. } => assert_eq!(ignore, ["a#1", "2"]),
-            _ => panic!("expected wait"),
-        }
-        let err = Cli::try_parse_from(["conductor", "queue", "wait", "--exit-on", "gate,nope"])
-            .err()
-            .expect("an unknown event is refused")
-            .to_string();
-        assert!(err.contains("unknown event `nope`"), "{err}");
-    }
-
-    #[test]
-    fn test_queue_clear_parses() {
-        match queue_command(&["clear"]) {
-            QueueCommands::Clear { repo, yes, json } => {
-                assert_eq!(repo, None);
-                assert!(!yes && !json);
-            }
-            _ => panic!("expected clear"),
-        }
-        match queue_command(&["clear", "--repo", "alpha", "--yes", "--json"]) {
-            QueueCommands::Clear { repo, yes, json } => {
-                assert_eq!(repo.as_deref(), Some("alpha"));
-                assert!(yes && json);
-            }
-            _ => panic!("expected clear"),
-        }
-    }
-
-    #[test]
-    fn test_queue_approve_parses() {
-        match queue_command(&["approve", "alpha#7"]) {
-            QueueCommands::Approve { ticket } => assert_eq!(ticket, "alpha#7"),
-            _ => panic!("expected approve"),
-        }
-        assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
-    }
-
-    #[test]
-    fn test_queue_recheck_parses() {
-        match queue_command(&["recheck", "alpha#7"]) {
-            QueueCommands::Recheck { ticket } => assert_eq!(ticket, "alpha#7"),
-            _ => panic!("expected recheck"),
-        }
-    }
-
-    #[test]
-    fn test_queue_retry_parses() {
-        match queue_command(&["retry", "alpha#7"]) {
-            QueueCommands::Retry {
-                ticket,
-                from_step,
-                close_as_fixed,
-                start_over,
-                fix_from_note,
-                after,
-            } => {
-                assert_eq!(ticket, "alpha#7");
-                assert_eq!(from_step, None);
-                assert!(!close_as_fixed && !start_over && !fix_from_note);
-                assert_eq!(after, None);
-            }
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--from-step", "verify"]) {
-            QueueCommands::Retry {
-                ticket, from_step, ..
-            } => {
-                assert_eq!(ticket, "7");
-                assert_eq!(from_step.as_deref(), Some("verify"));
-            }
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--close-as-fixed"]) {
-            QueueCommands::Retry {
-                close_as_fixed,
-                start_over,
-                from_step,
-                ..
-            } => {
-                assert!(close_as_fixed && !start_over && from_step.is_none());
-            }
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--start-over"]) {
-            QueueCommands::Retry { start_over, .. } => assert!(start_over),
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--fix-from-note"]) {
-            QueueCommands::Retry {
-                fix_from_note,
-                start_over,
-                close_as_fixed,
-                from_step,
-                ..
-            } => assert!(fix_from_note && !start_over && !close_as_fixed && from_step.is_none()),
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--from-step", "verify", "--after", "alpha#3"]) {
-            QueueCommands::Retry {
-                from_step, after, ..
-            } => {
-                assert_eq!(from_step.as_deref(), Some("verify"));
-                assert_eq!(after.as_deref(), Some("alpha#3"));
-            }
-            _ => panic!("expected retry"),
-        }
-        match queue_command(&["retry", "7", "--start-over", "--after", "3"]) {
-            QueueCommands::Retry {
-                start_over, after, ..
-            } => assert!(start_over && after.as_deref() == Some("3")),
-            _ => panic!("expected retry"),
-        }
-        assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
-        for conflict in [
-            &["--close-as-fixed", "--after", "3"][..],
-            &["--close-as-fixed", "--start-over"][..],
-            &["--close-as-fixed", "--from-step", "verify"][..],
-            &["--start-over", "--from-step", "verify"][..],
-            &["--fix-from-note", "--from-step", "verify"][..],
-            &["--fix-from-note", "--close-as-fixed"][..],
-            &["--fix-from-note", "--start-over"][..],
-            &["--fix-from-note", "--after", "3"][..],
-        ] {
-            let mut argv = vec!["conductor", "queue", "retry", "7"];
-            argv.extend_from_slice(conflict);
-            assert!(Cli::try_parse_from(argv).is_err(), "{conflict:?}");
-        }
-    }
-
-    #[test]
-    fn test_queue_fixing_parses() {
-        match queue_command(&["fixing", "alpha#7", "--note", "fix on the PR", "--for", "6"]) {
-            QueueCommands::Fixing {
-                ticket,
-                note,
-                hours,
-                clear,
-            } => {
-                assert_eq!(ticket, "alpha#7");
-                assert_eq!(note.as_deref(), Some("fix on the PR"));
-                assert_eq!(hours, Some(6));
-                assert!(!clear);
-            }
-            _ => panic!("expected fixing"),
-        }
-        match queue_command(&["fixing", "7", "--clear"]) {
-            QueueCommands::Fixing {
-                note, hours, clear, ..
-            } => assert!(clear && note.is_none() && hours.is_none()),
-            _ => panic!("expected fixing"),
-        }
-        for bad in [
-            &["fixing", "7"][..],
-            &["fixing", "7", "--clear", "--note", "x"][..],
-            &["fixing", "7", "--clear", "--for", "2"][..],
-            &["fixing", "--note", "x"][..],
-        ] {
-            let mut argv = vec!["conductor", "queue"];
-            argv.extend_from_slice(bad);
-            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn test_queue_pause_and_resume_parse() {
-        match queue_command(&[
-            "pause",
-            "--reason",
-            "cutting 0.34.2",
-            "--for",
-            "2h",
-            "--let-merges-finish",
-        ]) {
-            QueueCommands::Pause {
-                reason,
-                for_,
-                let_merges_finish,
-                in_flight,
-                except,
-            } => {
-                assert_eq!(reason.as_deref(), Some("cutting 0.34.2"));
-                assert_eq!(for_.as_deref(), Some("2h"));
-                assert!(let_merges_finish);
-                assert!(!in_flight && except.is_empty());
-            }
-            _ => panic!("expected pause"),
-        }
-        match queue_command(&["pause"]) {
-            QueueCommands::Pause {
-                reason,
-                for_,
-                let_merges_finish,
-                in_flight,
-                except,
-            } => assert!(
-                reason.is_none()
-                    && for_.is_none()
-                    && !let_merges_finish
-                    && !in_flight
-                    && except.is_empty()
-            ),
-            _ => panic!("expected pause"),
-        }
-        match queue_command(&["pause", "--in-flight", "--except", "4351", "alpha#12"]) {
-            QueueCommands::Pause {
-                in_flight, except, ..
-            } => {
-                assert!(in_flight);
-                assert_eq!(except, ["4351", "alpha#12"]);
-            }
-            _ => panic!("expected pause"),
-        }
-        assert!(Cli::try_parse_from(["conductor", "queue", "pause", "--except"]).is_err());
-        assert!(matches!(queue_command(&["resume"]), QueueCommands::Resume));
-        assert!(Cli::try_parse_from(["conductor", "queue", "resume", "--reason", "x"]).is_err());
-    }
-
-    #[test]
-    fn test_queue_pool_run_takes_the_command_after_the_dashes() {
-        let argv = [
-            "pool",
-            "run",
-            "simulator",
-            "--max-wait",
-            "10m",
-            "--label",
-            "Test the parser",
-            "--",
-            "sh",
-            "--max-wait",
-            "--label",
-        ];
-        match queue_command(&argv) {
-            QueueCommands::Pool {
-                command:
-                    PoolCommands::Run {
-                        pool,
-                        max_wait,
-                        label,
-                        command,
-                    },
-            } => {
-                assert_eq!(pool, "simulator");
-                assert_eq!(max_wait.as_deref(), Some("10m"));
-                assert_eq!(label.as_deref(), Some("Test the parser"));
-                assert_eq!(command, ["sh", "--max-wait", "--label"]);
-            }
-            _ => panic!("expected pool run"),
-        }
-        for wrong in [
-            &["simulator"][..],
-            &["simulator", "sh"],
-            &["simulator", "--"],
-        ] {
-            let argv = [&["conductor", "queue", "pool", "run"][..], wrong].concat();
-            assert!(Cli::try_parse_from(argv).is_err(), "{wrong:?}");
-        }
-    }
-
-    #[test]
-    fn test_queue_pool_parses() {
-        let pool_command = |argv: &[&str]| {
-            let argv = [&["pool"][..], argv].concat();
-            match queue_command(&argv) {
-                QueueCommands::Pool { command } => command,
-                _ => panic!("expected pool"),
-            }
-        };
-        for (argv, as_json) in [(&["list"][..], false), (&["list", "--json"][..], true)] {
-            match pool_command(argv) {
-                PoolCommands::List { json } => assert_eq!(json, as_json),
-                _ => panic!("expected pool list"),
-            }
-        }
-        match pool_command(&["set", "merge:alpha/main", "0", "--for", "1h"]) {
-            PoolCommands::Set {
-                pool,
-                capacity,
-                for_,
-            } => {
-                assert_eq!((pool.as_str(), capacity), ("merge:alpha/main", 0));
-                assert_eq!(for_.as_deref(), Some("1h"));
-            }
-            _ => panic!("expected pool set"),
-        }
-        match pool_command(&["reset", "agent"]) {
-            PoolCommands::Reset { pool } => assert_eq!(pool, "agent"),
-            _ => panic!("expected pool reset"),
-        }
-        for bad in [
-            &["set", "agent"][..],
-            &["set", "agent", "-1"][..],
-            &["set", "agent", "two"][..],
-            &["reset"][..],
-        ] {
-            let argv = [&["conductor", "queue", "pool"][..], bad].concat();
-            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn test_queue_hold_parses() {
-        match queue_command(&["hold", "alpha#7", "--after", "alpha#3"]) {
-            QueueCommands::Hold {
-                ticket,
-                after,
-                clear,
-            } => {
-                assert_eq!(ticket, "alpha#7");
-                assert_eq!(after.as_deref(), Some("alpha#3"));
-                assert!(!clear);
-            }
-            _ => panic!("expected hold"),
-        }
-        match queue_command(&["hold", "7", "--clear"]) {
-            QueueCommands::Hold { after, clear, .. } => assert!(clear && after.is_none()),
-            _ => panic!("expected hold"),
-        }
-        for bad in [
-            &["hold", "7"][..],
-            &["hold", "7", "--clear", "--after", "3"][..],
-            &["hold", "--after", "3"][..],
-        ] {
-            let mut argv = vec!["conductor", "queue"];
-            argv.extend_from_slice(bad);
-            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
-        }
-    }
-}
-
 #[derive(Subcommand)]
 pub enum PipelineCommands {
     /// Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests)
@@ -3127,4 +2491,640 @@ pub enum VerifyConfigFormat {
     Sh,
     /// The settings as JSON
     Json,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_issue_milestone(extra: &[&str]) -> Option<String> {
+        let mut argv = vec![
+            "conductor",
+            "agent",
+            "create-issue",
+            "--title",
+            "t",
+            "--body",
+            "b",
+        ];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Commands::Agent {
+                command: AgentCommands::CreateIssue { milestone, .. },
+            } => milestone,
+            _ => panic!("expected agent create-issue"),
+        }
+    }
+
+    fn server_command(args: &[&str]) -> Result<ServerCommands, clap::Error> {
+        let argv = ["conductor", "server"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Server { command } => Ok(command),
+            _ => panic!("expected server"),
+        }
+    }
+
+    #[test]
+    fn server_run_and_install_take_an_address() {
+        let given = ["--host", "::1", "--port", "4000"];
+        for name in ["run", "install"] {
+            let args: Vec<&str> = std::iter::once(name).chain(given).collect();
+            let (host, port) = match server_command(&args).unwrap() {
+                ServerCommands::Run { host, port, .. } => (host, port),
+                ServerCommands::Install { host, port, .. } => (host, port),
+                _ => panic!("expected {name}"),
+            };
+            assert_eq!(host, Some("::1".parse().unwrap()), "{name}");
+            assert_eq!(port, Some(4000), "{name}");
+            assert!(server_command(&[name, "--host", "localhost"]).is_err());
+        }
+        // A free port is a new one at every start, which no client could find.
+        assert!(server_command(&["run", "--port", "0"]).is_ok());
+        assert!(server_command(&["install", "--port", "0"]).is_err());
+    }
+
+    #[test]
+    fn server_install_takes_a_path() {
+        match server_command(&["install", "--path", "/a:/b"]).unwrap() {
+            ServerCommands::Install { path, .. } => assert_eq!(path.as_deref(), Some("/a:/b")),
+            _ => panic!("expected install"),
+        }
+        assert!(server_command(&["install", "--path", ""]).is_err());
+        assert!(server_command(&["run", "--path", "/a"]).is_err());
+    }
+
+    /// The `--allow-plain-http` of `conductor server run` with `args`.
+    fn server_run_args(args: &[&str]) -> Result<bool, clap::Error> {
+        let argv = ["conductor", "server", "run"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Server {
+                command:
+                    ServerCommands::Run {
+                        allow_plain_http, ..
+                    },
+            } => Ok(allow_plain_http),
+            _ => panic!("expected server run"),
+        }
+    }
+
+    #[test]
+    fn parse_args_accepts_the_flag_and_help() {
+        assert!(!server_run_args(&[]).unwrap());
+        assert!(server_run_args(&["--allow-plain-http"]).unwrap());
+        for help in ["--help", "-h"] {
+            let kind = server_run_args(&[help]).err().map(|e| e.kind());
+            assert_eq!(kind, Some(clap::error::ErrorKind::DisplayHelp), "{help}");
+        }
+    }
+
+    #[test]
+    fn parse_args_refuses_an_unknown_argument() {
+        let err = server_run_args(&["--tls"]).err().unwrap().to_string();
+        assert!(err.contains("--tls"), "{err}");
+    }
+
+    #[test]
+    fn the_old_web_command_takes_anything() {
+        for args in [
+            &[][..],
+            &["token"],
+            &["token", "--rotate"],
+            &["--help"],
+            &["-h"],
+        ] {
+            let argv = ["conductor", "web"].iter().chain(args);
+            let command = Cli::try_parse_from(argv).unwrap().command;
+            assert!(matches!(command, Commands::Web { .. }), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_worktree_create_refuses_auto_agent() {
+        let argv = [
+            "conductor",
+            "worktree",
+            "create",
+            "my-repo",
+            "fix-42-crash",
+            "--ticket",
+            "42",
+        ];
+        assert!(Cli::try_parse_from(argv).is_ok());
+
+        let kind = Cli::try_parse_from(argv.into_iter().chain(["--auto-agent"]))
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(kind, Some(clap::error::ErrorKind::UnknownArgument));
+    }
+
+    #[test]
+    fn test_workflow_dismiss_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "workflow", "dismiss", "r1"], false),
+            (
+                vec!["conductor", "workflow", "dismiss", "r1", "--undo"],
+                true,
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Workflow {
+                    command: WorkflowCommands::Dismiss { id, undo },
+                } => assert_eq!((id.as_str(), undo), ("r1", want)),
+                _ => panic!("expected workflow dismiss"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_workflow_pause_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "workflow", "pause", "r1"], None),
+            (
+                vec![
+                    "conductor",
+                    "workflow",
+                    "pause",
+                    "r1",
+                    "--reason",
+                    "an upgrade",
+                ],
+                Some("an upgrade"),
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Workflow {
+                    command: WorkflowCommands::Pause { id, reason },
+                } => assert_eq!((id.as_str(), reason.as_deref()), ("r1", want)),
+                _ => panic!("expected workflow pause"),
+            }
+        }
+        assert!(Cli::try_parse_from(["conductor", "workflow", "pause"]).is_err());
+    }
+
+    #[test]
+    fn test_workflow_purge_run_is_repeatable_and_conflicts_with_filters() {
+        let argv = ["conductor", "workflow", "purge", "--run", "a", "--run", "b"];
+        match Cli::try_parse_from(argv).unwrap().command {
+            Commands::Workflow {
+                command: WorkflowCommands::Purge { run, .. },
+            } => assert_eq!(run, ["a", "b"]),
+            _ => panic!("expected workflow purge"),
+        }
+        for extra in [["--repo", "x"], ["--status", "failed"]] {
+            let argv = ["conductor", "workflow", "purge", "--run", "a"]
+                .into_iter()
+                .chain(extra);
+            let kind = Cli::try_parse_from(argv).err().map(|e| e.kind());
+            assert_eq!(kind, Some(clap::error::ErrorKind::ArgumentConflict));
+        }
+    }
+
+    #[test]
+    fn test_needs_you_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "needs-you"], false),
+            (vec!["conductor", "needs-you", "--json"], true),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::NeedsYou { json } => assert_eq!(json, want),
+                _ => panic!("expected needs-you"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_statusline_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "statusline"], (false, None)),
+            (
+                vec!["conductor", "statusline", "--no-color", "--max-width", "60"],
+                (true, Some(60)),
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Statusline {
+                    no_color,
+                    max_width,
+                } => assert_eq!((no_color, max_width), want),
+                _ => panic!("expected statusline"),
+            }
+        }
+        let wide = ["conductor", "statusline", "--max-width", "wide"];
+        assert!(Cli::try_parse_from(wide).is_err());
+    }
+
+    #[test]
+    fn test_create_issue_milestone_flag() {
+        assert_eq!(create_issue_milestone(&[]), None);
+        assert_eq!(
+            create_issue_milestone(&["--milestone", "0.20.0"]),
+            Some("0.20.0".to_string())
+        );
+    }
+
+    fn queue_command(argv: &[&str]) -> QueueCommands {
+        let mut full = vec!["conductor", "queue"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).unwrap().command {
+            Commands::Queue { command } => command,
+            _ => panic!("expected a queue command"),
+        }
+    }
+
+    #[test]
+    fn test_queue_run_and_stop_parse() {
+        assert!(matches!(
+            queue_command(&["run"]),
+            QueueCommands::Run { foreground: false }
+        ));
+        assert!(matches!(
+            queue_command(&["run", "--foreground"]),
+            QueueCommands::Run { foreground: true }
+        ));
+        assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
+    }
+
+    #[test]
+    fn test_queue_status_parses() {
+        match queue_command(&["status"]) {
+            QueueCommands::Status { json, all, color } => {
+                assert!(!json && !all);
+                assert_eq!(color, ColorWhen::Auto);
+            }
+            _ => panic!("expected status"),
+        }
+        match queue_command(&["status", "--json", "--all", "--color", "always"]) {
+            QueueCommands::Status { json, all, color } => {
+                assert!(json && all);
+                assert_eq!(color, ColorWhen::Always);
+            }
+            _ => panic!("expected status"),
+        }
+    }
+
+    #[test]
+    fn test_queue_wait_parses() {
+        match queue_command(&["wait", "--repo", "a", "--repo", "b", "--timeout", "5"]) {
+            QueueCommands::Wait {
+                repo,
+                timeout,
+                exit_on,
+                ignore,
+                json,
+            } => {
+                assert_eq!(repo, ["a", "b"]);
+                assert_eq!(timeout, Some(5));
+                assert!(exit_on.is_empty());
+                assert!(ignore.is_empty());
+                assert!(!json);
+            }
+            _ => panic!("expected wait"),
+        }
+        use conductor_core::queue::QueueWaitEvent;
+        match queue_command(&[
+            "wait",
+            "--exit-on",
+            "gate,parked",
+            "--exit-on",
+            "runner-gone",
+        ]) {
+            QueueCommands::Wait { exit_on, .. } => assert_eq!(
+                exit_on,
+                [
+                    QueueWaitEvent::Gate,
+                    QueueWaitEvent::Parked,
+                    QueueWaitEvent::RunnerGone
+                ]
+            ),
+            _ => panic!("expected wait"),
+        }
+        match queue_command(&["wait", "--ignore", "a#1", "--ignore", "2"]) {
+            QueueCommands::Wait { ignore, .. } => assert_eq!(ignore, ["a#1", "2"]),
+            _ => panic!("expected wait"),
+        }
+        let err = Cli::try_parse_from(["conductor", "queue", "wait", "--exit-on", "gate,nope"])
+            .err()
+            .expect("an unknown event is refused")
+            .to_string();
+        assert!(err.contains("unknown event `nope`"), "{err}");
+    }
+
+    #[test]
+    fn test_queue_clear_parses() {
+        match queue_command(&["clear"]) {
+            QueueCommands::Clear { repo, yes, json } => {
+                assert_eq!(repo, None);
+                assert!(!yes && !json);
+            }
+            _ => panic!("expected clear"),
+        }
+        match queue_command(&["clear", "--repo", "alpha", "--yes", "--json"]) {
+            QueueCommands::Clear { repo, yes, json } => {
+                assert_eq!(repo.as_deref(), Some("alpha"));
+                assert!(yes && json);
+            }
+            _ => panic!("expected clear"),
+        }
+    }
+
+    #[test]
+    fn test_queue_approve_parses() {
+        match queue_command(&["approve", "alpha#7"]) {
+            QueueCommands::Approve { ticket } => assert_eq!(ticket, "alpha#7"),
+            _ => panic!("expected approve"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_recheck_parses() {
+        match queue_command(&["recheck", "alpha#7"]) {
+            QueueCommands::Recheck { ticket } => assert_eq!(ticket, "alpha#7"),
+            _ => panic!("expected recheck"),
+        }
+    }
+
+    #[test]
+    fn test_queue_retry_parses() {
+        match queue_command(&["retry", "alpha#7"]) {
+            QueueCommands::Retry {
+                ticket,
+                from_step,
+                close_as_fixed,
+                start_over,
+                fix_from_note,
+                after,
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(from_step, None);
+                assert!(!close_as_fixed && !start_over && !fix_from_note);
+                assert_eq!(after, None);
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--from-step", "verify"]) {
+            QueueCommands::Retry {
+                ticket, from_step, ..
+            } => {
+                assert_eq!(ticket, "7");
+                assert_eq!(from_step.as_deref(), Some("verify"));
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--close-as-fixed"]) {
+            QueueCommands::Retry {
+                close_as_fixed,
+                start_over,
+                from_step,
+                ..
+            } => {
+                assert!(close_as_fixed && !start_over && from_step.is_none());
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--start-over"]) {
+            QueueCommands::Retry { start_over, .. } => assert!(start_over),
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--fix-from-note"]) {
+            QueueCommands::Retry {
+                fix_from_note,
+                start_over,
+                close_as_fixed,
+                from_step,
+                ..
+            } => assert!(fix_from_note && !start_over && !close_as_fixed && from_step.is_none()),
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--from-step", "verify", "--after", "alpha#3"]) {
+            QueueCommands::Retry {
+                from_step, after, ..
+            } => {
+                assert_eq!(from_step.as_deref(), Some("verify"));
+                assert_eq!(after.as_deref(), Some("alpha#3"));
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--start-over", "--after", "3"]) {
+            QueueCommands::Retry {
+                start_over, after, ..
+            } => assert!(start_over && after.as_deref() == Some("3")),
+            _ => panic!("expected retry"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
+        for conflict in [
+            &["--close-as-fixed", "--after", "3"][..],
+            &["--close-as-fixed", "--start-over"][..],
+            &["--close-as-fixed", "--from-step", "verify"][..],
+            &["--start-over", "--from-step", "verify"][..],
+            &["--fix-from-note", "--from-step", "verify"][..],
+            &["--fix-from-note", "--close-as-fixed"][..],
+            &["--fix-from-note", "--start-over"][..],
+            &["--fix-from-note", "--after", "3"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue", "retry", "7"];
+            argv.extend_from_slice(conflict);
+            assert!(Cli::try_parse_from(argv).is_err(), "{conflict:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_fixing_parses() {
+        match queue_command(&["fixing", "alpha#7", "--note", "fix on the PR", "--for", "6"]) {
+            QueueCommands::Fixing {
+                ticket,
+                note,
+                hours,
+                clear,
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(note.as_deref(), Some("fix on the PR"));
+                assert_eq!(hours, Some(6));
+                assert!(!clear);
+            }
+            _ => panic!("expected fixing"),
+        }
+        match queue_command(&["fixing", "7", "--clear"]) {
+            QueueCommands::Fixing {
+                note, hours, clear, ..
+            } => assert!(clear && note.is_none() && hours.is_none()),
+            _ => panic!("expected fixing"),
+        }
+        for bad in [
+            &["fixing", "7"][..],
+            &["fixing", "7", "--clear", "--note", "x"][..],
+            &["fixing", "7", "--clear", "--for", "2"][..],
+            &["fixing", "--note", "x"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_pause_and_resume_parse() {
+        match queue_command(&[
+            "pause",
+            "--reason",
+            "cutting 0.34.2",
+            "--for",
+            "2h",
+            "--let-merges-finish",
+        ]) {
+            QueueCommands::Pause {
+                reason,
+                for_,
+                let_merges_finish,
+                in_flight,
+                except,
+            } => {
+                assert_eq!(reason.as_deref(), Some("cutting 0.34.2"));
+                assert_eq!(for_.as_deref(), Some("2h"));
+                assert!(let_merges_finish);
+                assert!(!in_flight && except.is_empty());
+            }
+            _ => panic!("expected pause"),
+        }
+        match queue_command(&["pause"]) {
+            QueueCommands::Pause {
+                reason,
+                for_,
+                let_merges_finish,
+                in_flight,
+                except,
+            } => assert!(
+                reason.is_none()
+                    && for_.is_none()
+                    && !let_merges_finish
+                    && !in_flight
+                    && except.is_empty()
+            ),
+            _ => panic!("expected pause"),
+        }
+        match queue_command(&["pause", "--in-flight", "--except", "4351", "alpha#12"]) {
+            QueueCommands::Pause {
+                in_flight, except, ..
+            } => {
+                assert!(in_flight);
+                assert_eq!(except, ["4351", "alpha#12"]);
+            }
+            _ => panic!("expected pause"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "pause", "--except"]).is_err());
+        assert!(matches!(queue_command(&["resume"]), QueueCommands::Resume));
+        assert!(Cli::try_parse_from(["conductor", "queue", "resume", "--reason", "x"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_pool_run_takes_the_command_after_the_dashes() {
+        let argv = [
+            "pool",
+            "run",
+            "simulator",
+            "--max-wait",
+            "10m",
+            "--label",
+            "Test the parser",
+            "--",
+            "sh",
+            "--max-wait",
+            "--label",
+        ];
+        match queue_command(&argv) {
+            QueueCommands::Pool {
+                command:
+                    PoolCommands::Run {
+                        pool,
+                        max_wait,
+                        label,
+                        command,
+                    },
+            } => {
+                assert_eq!(pool, "simulator");
+                assert_eq!(max_wait.as_deref(), Some("10m"));
+                assert_eq!(label.as_deref(), Some("Test the parser"));
+                assert_eq!(command, ["sh", "--max-wait", "--label"]);
+            }
+            _ => panic!("expected pool run"),
+        }
+        for wrong in [
+            &["simulator"][..],
+            &["simulator", "sh"],
+            &["simulator", "--"],
+        ] {
+            let argv = [&["conductor", "queue", "pool", "run"][..], wrong].concat();
+            assert!(Cli::try_parse_from(argv).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_pool_parses() {
+        let pool_command = |argv: &[&str]| {
+            let argv = [&["pool"][..], argv].concat();
+            match queue_command(&argv) {
+                QueueCommands::Pool { command } => command,
+                _ => panic!("expected pool"),
+            }
+        };
+        for (argv, as_json) in [(&["list"][..], false), (&["list", "--json"][..], true)] {
+            match pool_command(argv) {
+                PoolCommands::List { json } => assert_eq!(json, as_json),
+                _ => panic!("expected pool list"),
+            }
+        }
+        match pool_command(&["set", "merge:alpha/main", "0", "--for", "1h"]) {
+            PoolCommands::Set {
+                pool,
+                capacity,
+                for_,
+            } => {
+                assert_eq!((pool.as_str(), capacity), ("merge:alpha/main", 0));
+                assert_eq!(for_.as_deref(), Some("1h"));
+            }
+            _ => panic!("expected pool set"),
+        }
+        match pool_command(&["reset", "agent"]) {
+            PoolCommands::Reset { pool } => assert_eq!(pool, "agent"),
+            _ => panic!("expected pool reset"),
+        }
+        for bad in [
+            &["set", "agent"][..],
+            &["set", "agent", "-1"][..],
+            &["set", "agent", "two"][..],
+            &["reset"][..],
+        ] {
+            let argv = [&["conductor", "queue", "pool"][..], bad].concat();
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_hold_parses() {
+        match queue_command(&["hold", "alpha#7", "--after", "alpha#3"]) {
+            QueueCommands::Hold {
+                ticket,
+                after,
+                clear,
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(after.as_deref(), Some("alpha#3"));
+                assert!(!clear);
+            }
+            _ => panic!("expected hold"),
+        }
+        match queue_command(&["hold", "7", "--clear"]) {
+            QueueCommands::Hold { after, clear, .. } => assert!(clear && after.is_none()),
+            _ => panic!("expected hold"),
+        }
+        for bad in [
+            &["hold", "7"][..],
+            &["hold", "7", "--clear", "--after", "3"][..],
+            &["hold", "--after", "3"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+    }
 }
