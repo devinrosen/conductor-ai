@@ -119,6 +119,98 @@ impl ExpiredLeases {
     }
 }
 
+/// The lease the process that starts a run holds on it until its engine owns the run (#4441).
+///
+/// A run is `running` before its engine exists: the engine takes the lease only once it is
+/// built and has begun the run, which on a busy machine can take longer than the grace lease
+/// that [`super::lifecycle::claim_pending_run`] and [`super::lifecycle::mark_run_resuming`]
+/// write. Without a renewal every reaper would then count the run as one nobody owns, flag it,
+/// and let another process's engine take it from the one starting it.
+///
+/// While the guard lives, a thread with its own connection to the caller's database renews the
+/// unowned lease every [`engine_lease_refresh_interval`]
+/// ([`super::lifecycle::renew_start_lease`]). It stops by itself once the engine owns the run or
+/// the run is no longer `running`, and when the guard is dropped. If this process dies the lease
+/// runs out, and the run is recovered as any other run nobody owns.
+pub(crate) struct StartLease {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartLease {
+    /// Hold the start lease of `run_id` in the database at `db_path`, the caller's own (never
+    /// `config::db_path()`), renewing it every [`engine_lease_refresh_interval`].
+    pub(crate) fn hold(db_path: &std::path::Path, run_id: &str) -> Self {
+        Self::hold_every(db_path, run_id, engine_lease_refresh_interval())
+    }
+
+    /// [`Self::hold`], renewing every `interval`.
+    pub(crate) fn hold_every(db_path: &std::path::Path, run_id: &str, interval: Duration) -> Self {
+        let conn = match crate::db::open_database(db_path) {
+            Ok(conn) => conn,
+            Err(e) => {
+                // The grace lease the run was marked `running` with still covers its first
+                // minute.
+                tracing::warn!(
+                    run_id,
+                    "can't open the database to hold the run's start lease (#4441): {e}"
+                );
+                return Self {
+                    stop: None,
+                    thread: None,
+                };
+            }
+        };
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let run_id = run_id.to_string();
+        let thread = std::thread::Builder::new()
+            .name("start-lease".to_string())
+            .spawn(move || loop {
+                match rx.recv_timeout(interval) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    // Stopped, or the guard is gone.
+                    _ => return,
+                }
+                match super::lifecycle::renew_start_lease(&conn, &run_id) {
+                    Ok(true) => {}
+                    // The engine owns the run, or the run is no longer running.
+                    Ok(false) => return,
+                    // A busy database must not end the heartbeat: try again on the next tick.
+                    Err(e) => tracing::warn!(
+                        run_id = %run_id,
+                        "failed to renew the run's start lease (#4441): {e}"
+                    ),
+                }
+            });
+        match thread {
+            Ok(thread) => Self {
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            Err(e) => {
+                tracing::warn!("can't start the thread that holds a run's start lease: {e}");
+                Self {
+                    stop: None,
+                    thread: None,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StartLease {
+    fn drop(&mut self) {
+        // The lease stays as it is: an engine that owns the run doesn't need it, and a run whose
+        // start failed is ended by the caller.
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Fixtures shared by the lease-gate tests of the workflow manager and the agent
 /// orphan reaper (#3551).
 #[cfg(test)]
@@ -126,6 +218,39 @@ pub(crate) mod test_support {
     use super::ExpiredLeases;
     use rusqlite::{named_params, Connection};
     use std::time::Duration;
+
+    /// Whether the run's lease runs out in the future.
+    pub(crate) fn lease_is_live(conn: &Connection, run_id: &str) -> bool {
+        conn.query_row(
+            "SELECT COALESCE(datetime(lease_until) > datetime('now'), 0) \
+             FROM workflow_runs WHERE id = :id",
+            named_params! { ":id": run_id },
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Poll `cond` until it holds, for at most five seconds.
+    pub(crate) fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A workflow run its creator has claimed (`running`, no owner yet).
+    pub(crate) fn create_claimed_run(conn: &Connection) -> crate::workflow::ConductorWorkflowRun {
+        let parent = crate::agent::AgentManager::new(conn)
+            .create_run(None, "workflow", None)
+            .unwrap();
+        let run = crate::workflow::create_workflow_run(
+            conn, "test-wf", None, &parent.id, true, "manual", None,
+        )
+        .unwrap();
+        assert!(crate::workflow::claim_pending_run(conn, &run.id).unwrap());
+        run
+    }
 
     /// A lease last renewed ~600s ago: expired by the whole sleep.
     pub(crate) const SLEPT_LEASE: &str = "datetime('now', '-570 seconds')";
@@ -263,6 +388,7 @@ pub(crate) mod test_support {
 mod tests {
     use rusqlite::Connection;
 
+    use super::test_support::{lease_is_live, wait_until};
     use super::*;
 
     #[test]
@@ -322,6 +448,44 @@ mod tests {
         assert!(reapable("not-json{"));
         assert!(reapable(r#"{"type":"person"}"#));
         assert!(!reapable(r#"{"type":"resource"}"#));
+    }
+
+    /// The start lease is renewed while no engine owns the run, no longer once one does, and the
+    /// guard drops at once (#4441).
+    #[test]
+    fn start_lease_renews_until_the_engine_owns_the_run() {
+        let (db, conn) = crate::test_helpers::TestDb::open();
+        let run = test_support::create_claimed_run(&conn);
+        let expire = || {
+            test_support::set_lease(&conn, &run.id, "datetime('now', '-5 seconds')");
+        };
+        expire();
+
+        let interval = Duration::from_millis(20);
+        let held = StartLease::hold_every(db.path(), &run.id, interval);
+        wait_until("the start lease is renewed", || {
+            lease_is_live(&conn, &run.id)
+        });
+
+        // The engine takes the run over: the heartbeat stops.
+        conn.execute(
+            "UPDATE workflow_runs SET owner_token = 'engine' WHERE id = ?1",
+            [&run.id],
+        )
+        .unwrap();
+        expire();
+        std::thread::sleep(interval * 10);
+        assert!(
+            !lease_is_live(&conn, &run.id),
+            "the lease of a run an engine owns isn't renewed"
+        );
+
+        let dropped = std::time::Instant::now();
+        drop(held);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(2),
+            "the guard drops at once"
+        );
     }
 
     #[test]

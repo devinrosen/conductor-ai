@@ -89,8 +89,9 @@ unset RUNKON_SCRIPT_EXTENSIONS
 # test stage they would make every verify.sh case run one stage only.
 unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
 # acceptance-checks.sh's own env: it runs this suite as one of the checks, and MERGED_FROM would
-# widen the change of the tests' scratch repos (#4364).
-unset PART MERGED_FROM EVIDENCE
+# widen the change of the tests' scratch repos (#4364). SPLIT and CI_EVIDENCE would make the cases of
+# the other parts fail or run one step only (#4400).
+unset PART SPLIT CI_EVIDENCE MERGED_FROM EVIDENCE
 # check-proof.sh's (#4365).
 unset PROOF_TESTS DEVICE_PROOF_TESTS LINKED_ISSUES
 if [ "$repo_mode" -eq 1 ]; then
