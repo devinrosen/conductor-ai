@@ -543,7 +543,10 @@ fn a_device_pass_with_nothing_to_push_records_the_head() {
             steps.contains(&"record-verified-head".to_string()),
             "{workflow}: {steps:?}"
         );
-        assert!(!steps.contains(&"push".to_string()), "{workflow}: {steps:?}");
+        assert!(
+            !steps.contains(&"push".to_string()),
+            "{workflow}: {steps:?}"
+        );
         assert!(
             !steps.contains(&"update-pr-smokes".to_string()),
             "{workflow}: {steps:?}"
