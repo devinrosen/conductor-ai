@@ -101,13 +101,13 @@ pub enum QueueWaitOutcome {
     Parked,
     /// Items are left to run, but no runner is running.
     RunnerGone,
-    /// A running step is past its usual time (#4003): `stalled` or `slow`.
-    #[serde(untagged)]
-    Delayed(DelayLevel),
     /// An item in flight has cost more than [`QueueWaitOptions::cost_cap`] (#3998).
     OverCost,
     /// The runner holds new starts until the usage window resets (#3998). Nothing needs doing.
     UsageHold,
+    /// A running step is past its usual time (#4003): `stalled` or `slow`.
+    #[serde(untagged)]
+    Delayed(DelayLevel),
 }
 
 impl QueueWaitOutcome {
@@ -305,11 +305,11 @@ pub enum QueueWaitCause {
     /// Its run is paused (#3911): it goes on once the run is resumed. Neither a failure nor a
     /// wait for a person, and it isn't left to run meanwhile.
     RunPaused,
+    /// Its runs have cost more than the wait's cap (#3998).
+    OverCost,
     /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
-    /// Its runs have cost more than the wait's cap (#3998).
-    OverCost,
 }
 
 impl QueueWaitCause {
