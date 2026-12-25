@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.44.0"
+version = "0.45.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -40,9 +40,9 @@ version = "0.44.0"
 # Set to "0.44.0" since the 0.44.0 release: accepted-tests.sh, detect-removed-tests.sh and record-review-acceptance.sh call conductor pipeline accepted-tests (#4312; with an older conductor no accepted test is remembered, so every review asks about it again).
 # Set to "0.44.0" since the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), with --proof-tests for the tests a PR lists as proof (#4365; with an older conductor their state is unknown and the acceptance agent checks those criteria itself)
 # Set to "0.44.0" since the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), and quick-check.sh calls conductor pipeline quick-check in a repo with after_review = "quick" in verify.toml, a key an older conductor refuses (#4367)
-# Raise it to "0.45.0" with the 0.45.0 release: record-gate-answer.sh calls conductor pipeline accepted-tests --gate-run for a prepare-merge run (#4381; an older conductor refuses that run, so a test accepted at the merge gate is asked about again).
-# Raise it to "0.45.0" with the 0.45.0 release: verify.sh passes --passed-suites to conductor pipeline verify in merge-prepared (#4410; with an older conductor verify.sh warns and runs the suites that merged-base-suites passed again).
-min_conductor = "0.44.0"
+# Set to "0.45.0" since the 0.45.0 release: record-gate-answer.sh calls conductor pipeline accepted-tests --gate-run for a prepare-merge run (#4381; an older conductor refuses that run, so a test accepted at the merge gate is asked about again).
+# Set to "0.45.0" since the 0.45.0 release: verify.sh passes --passed-suites to conductor pipeline verify in merge-prepared (#4410; with an older conductor verify.sh warns and runs the suites that merged-base-suites passed again).
+min_conductor = "0.45.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
