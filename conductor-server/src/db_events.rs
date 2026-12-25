@@ -234,12 +234,26 @@ impl QueueWatcher {
             step.progress = None;
             step.last_output_at = None;
         }
+        // How long a delayed step has taken moves on every poll (#4003). Zeroed before the status
+        // is made, whose `display.detail` repeats the delay's description with its minutes (#4443).
+        // Its level, its step and its limit stay, and a change in them is one.
+        for delay in read
+            .entries
+            .iter_mut()
+            .filter_map(|e| e.delayed_step.as_mut())
+        {
+            delay.elapsed_ms = 0;
+            if let Some(change) = &mut delay.last_change {
+                change.age_ms = 0;
+            }
+        }
         let mut status = QueueStatus::new(&read.entries, &read.runner?);
         // It moves on every poll of a live runner; `running` says when it gets too old.
         status.runner.heartbeat_at = None;
         // So does the time of a pending stop, which is the runner's last heartbeat.
         status.runner.stop_requested_at = status.runner.stop_requested_at.map(|_| String::new());
-        // And how long a delayed step has taken (#4003). Its level and its limit stay.
+        // And the delay's times and its description, which `display.detail` repeats (#4003). The
+        // times are zero already; the last change's time is the event's own and moves with it.
         for delay in status
             .items
             .iter_mut()
@@ -760,11 +774,14 @@ mod tests {
         let (changed, first, before) = level(now);
         assert!(!changed, "the first poll is the baseline");
         assert_eq!(first, "slow");
-        // Two minutes without progress became five, and the step's time moved on.
-        event(5);
-        let later = now + Duration::milliseconds(1100);
-        let (changed, second, _) = level(later);
-        assert!(!changed, "time alone: {before}");
+        // A minute later the step's time went from 60 min to 61, and its last change, two minutes
+        // old, is now five (still under the stall floor). The text a client sees moved on, and
+        // the watcher reports no change (#4443).
+        event(4);
+        let later = now + Duration::minutes(1);
+        let (changed, second, after) = level(later);
+        assert_ne!(before, after, "the step's time moved on in the text");
+        assert!(!changed, "time alone: {before} -> {after}");
         assert_eq!(second, "slow");
 
         conn.execute("UPDATE workflow_run_steps SET status = 'completed'", [])
