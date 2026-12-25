@@ -582,7 +582,11 @@ fn a_repo_without_device_checks_never_defers_and_runs_nothing_at_approval() {
 /// `ci-evidence`. A step stops once while `fail-once-<SPLIT, or whole>` exists.
 const STUB_ACCEPTANCE_CHECKS: &str = r#"#!/bin/sh
 S='@S'
+# Only the checks part has a SPLIT. The step's own env is the whole truth: an SPLIT in the
+# environment of whoever runs the tests (the verifier's reruns run inside a SPLIT=run step) must
+# not reach the device step.
 split="${SPLIT:-}"
+[ "$PART" = checks ] || split=""
 echo "checks:$PART:$split" >> "$S/log"
 if [ "$PART" = checks ] && [ -e "$S/fail-once-${split:-whole}" ]; then
   rm "$S/fail-once-${split:-whole}"
@@ -650,7 +654,7 @@ const ONE_STEP_REVERIFY: &str = r#"workflow reverify-acceptance-fix {
 
   script fixed-checks {
     run     = ".conductor/scripts/acceptance-checks"
-    env     = { PART = "checks" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    env     = { PART = "checks" SPLIT = "" MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
     timeout = 9000
   }
 
