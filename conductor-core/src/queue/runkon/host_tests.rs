@@ -723,6 +723,15 @@ struct Fixture {
     errors: RefCell<Vec<String>>,
 }
 
+impl Drop for Fixture {
+    /// The fields, `dir` with the database among them, are dropped only after this returns. A
+    /// merged cleanup's thread that still has the database open would otherwise leave its
+    /// `-wal` and `-shm` behind (#4461).
+    fn drop(&mut self) {
+        self.wait_for_cleanup();
+    }
+}
+
 /// A host and a driver on a runner that was just started.
 #[allow(clippy::too_many_arguments)]
 fn start_driver(
@@ -842,12 +851,20 @@ impl Fixture {
         }
     }
 
+    /// Wait until the thread of the merged cleanup in flight, if any, has ended, and with it its
+    /// database connection. Takes no result, so it doesn't move the queue on.
+    fn wait_for_cleanup(&self) {
+        self.driver.borrow().wait_for_merged_cleanup();
+    }
+
     fn db(&self) -> PathBuf {
         self.dir.path().join("conductor.db")
     }
 
     /// Stop the runner and start another, which knows only what is stored.
     fn restart(&mut self) {
+        // The old driver's cleanup isn't waited for once the driver is replaced.
+        self.wait_for_cleanup();
         let now = self.now.get();
         self.driver.borrow().runner().shutdown(now).unwrap();
         let (host, driver) = start_driver(

@@ -406,6 +406,22 @@ pub fn claim_pending_run(conn: &Connection, workflow_run_id: &str) -> Result<boo
     Ok(n > 0)
 }
 
+/// Renew the unowned grace lease of the `running` run `workflow_run_id` for another
+/// [`RESUME_GRACE_LEASE_SECS`], for the process that started the run and is still building its
+/// engine (#4441). The engine takes the lease only once it is built, which on a busy machine can
+/// take longer than the grace lease of [`claim_pending_run`] or [`mark_run_resuming`] lasts.
+///
+/// False, with nothing changed, once an engine owns the run or the run is no longer `running`
+/// (it ended, or a reaper flagged it): the start is over, and the caller stops renewing.
+pub(crate) fn renew_start_lease(conn: &Connection, workflow_run_id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE workflow_runs SET lease_until = datetime('now', '+' || :grace || ' seconds') \
+         WHERE id = :id AND owner_token IS NULL AND status = 'running'",
+        named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// `Waiting` is only entered through [`set_waiting_on`], which also records what the run
 /// waits for.
 fn reject_waiting_status(status: &WorkflowRunStatus) -> Result<()> {
