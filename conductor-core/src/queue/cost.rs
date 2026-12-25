@@ -73,7 +73,9 @@ fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
 pub(crate) mod tests {
     use super::*;
     use crate::queue::{add_items, find_repo, list_items, DEFAULT_WORKFLOW};
-    use crate::test_helpers::{create_test_conn, insert_test_repo, insert_test_wf_run, make_ticket};
+    use crate::test_helpers::{
+        create_test_conn, insert_test_repo, insert_test_wf_run, make_ticket,
+    };
     use crate::tickets::TicketSyncer;
 
     /// Record an agent run of `cost` in `run`, and give the run its own agent parent, so that its
@@ -106,7 +108,9 @@ pub(crate) mod tests {
     fn queued_item(conn: &Connection) -> QueueItem {
         insert_test_repo(conn, "r1", "alpha", "/tmp/queue-cost-alpha");
         let syncer = TicketSyncer::new(conn);
-        syncer.upsert_tickets("r1", &[make_ticket("1", "t")]).unwrap();
+        syncer
+            .upsert_tickets("r1", &[make_ticket("1", "t")])
+            .unwrap();
         let ticket = syncer.get_by_source_id("r1", "1").unwrap();
         let config = crate::config::Config::default();
         let repo = find_repo(conn, &config, "alpha").unwrap();

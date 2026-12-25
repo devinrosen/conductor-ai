@@ -107,9 +107,7 @@ fn cost_cap_arg(args: &serde_json::Map<String, Value>) -> Result<Option<f64>, St
     };
     cap.filter(|cap| cap.is_finite() && *cap >= 0.0)
         .map(Some)
-        .ok_or_else(|| {
-            format!("cost_cap must be a number of US dollars, 0 or more, not {value}")
-        })
+        .ok_or_else(|| format!("cost_cap must be a number of US dollars, 0 or more, not {value}"))
 }
 
 /// Start the detached queue runner, or report the live one (and cancel its pending stop and

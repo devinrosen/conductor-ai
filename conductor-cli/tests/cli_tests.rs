@@ -6324,7 +6324,15 @@ fn queue_wait_exit_codes_and_json() {
     queue::set_run(&conn, &busy, "run2").unwrap();
     let cost_cap = |cap: &str, code: i32| -> serde_json::Value {
         let out = conductor_cmd(home.path())
-            .args(["queue", "wait", "--json", "--repo", "alpha", "--timeout", "0"])
+            .args([
+                "queue",
+                "wait",
+                "--json",
+                "--repo",
+                "alpha",
+                "--timeout",
+                "0",
+            ])
             .args(["--cost-cap", cap])
             .assert()
             .code(code)

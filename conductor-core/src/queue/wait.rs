@@ -622,9 +622,8 @@ fn evaluate(
         .chain(&ignored_items)
         .collect();
     let mut over_cost = Vec::new();
-    let cap = cost_cap.filter(|_| {
-        need_person.is_empty() && remaining > 0 && on(QueueWaitEvent::OverCost)
-    });
+    let cap = cost_cap
+        .filter(|_| need_person.is_empty() && remaining > 0 && on(QueueWaitEvent::OverCost));
     if let Some(cap) = cap {
         for w in at_work.iter().filter(|w| over_cost_state(w.item.state)) {
             let Some(cost) = item_cost(conn, &w.item)? else {
@@ -3134,10 +3133,7 @@ mod tests {
         );
 
         f.gate("alpha#3", "run3", "human_approval", false);
-        assert_eq!(
-            wait_capped(&f, 20.0).outcome,
-            QueueWaitOutcome::GateWaiting
-        );
+        assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::GateWaiting);
 
         f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
         assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::OverCost);

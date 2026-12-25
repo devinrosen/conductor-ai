@@ -2828,10 +2828,21 @@ mod tests {
             .to_string();
         assert!(err.contains("unknown event `nope`"), "{err}");
 
-        match queue_command(&["wait", "--cost-cap", "20", "--exit-on", "over-cost,usage-hold"]) {
-            QueueCommands::Wait { cost_cap, exit_on, .. } => {
+        match queue_command(&[
+            "wait",
+            "--cost-cap",
+            "20",
+            "--exit-on",
+            "over-cost,usage-hold",
+        ]) {
+            QueueCommands::Wait {
+                cost_cap, exit_on, ..
+            } => {
                 assert_eq!(cost_cap, Some(20.0));
-                assert_eq!(exit_on, [QueueWaitEvent::OverCost, QueueWaitEvent::UsageHold]);
+                assert_eq!(
+                    exit_on,
+                    [QueueWaitEvent::OverCost, QueueWaitEvent::UsageHold]
+                );
             }
             _ => panic!("expected wait"),
         }
