@@ -658,9 +658,8 @@ fn resumable_run<'a>(conn: &Connection, item: &'a QueueItem) -> Result<&'a str> 
         .workflow_run_id
         .as_deref()
         .ok_or_else(|| unavailable(format!("{label} has no run to resume; {hint}")))?;
-    let run = crate::workflow::get_workflow_run(conn, run_id)?.ok_or_else(|| {
-        unavailable(format!("{label}'s run {run_id} no longer exists; {hint}"))
-    })?;
+    let run = crate::workflow::get_workflow_run(conn, run_id)?
+        .ok_or_else(|| unavailable(format!("{label}'s run {run_id} no longer exists; {hint}")))?;
     if crate::workflow::validate_resume_preconditions(&run.status, false, None).is_err() {
         return Err(unavailable(format!(
             "{label}'s run {run_id} is {} and can't be resumed; {hint}",
