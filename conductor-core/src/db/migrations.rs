@@ -5136,6 +5136,8 @@ mod tests {
     fn test_migration_104_fills_in_the_runs_of_the_last_30_days() {
         use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step};
         let conn = fixture_103();
+        // The real clock (#4448): the migration's backfill reads it to find the last 30 days.
+        // The runs are days from that limit, so a clock set back by seconds changes nothing.
         let now = chrono::Utc::now();
         // A run that started `days` ago and took `minutes`.
         let add = |id: &str, days: i64, minutes: i64| {

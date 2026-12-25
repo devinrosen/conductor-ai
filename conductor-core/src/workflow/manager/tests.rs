@@ -40,6 +40,26 @@ fn create_worktree_run(conn: &rusqlite::Connection, wt_id: &str) -> ConductorWor
         .unwrap()
 }
 
+/// [`create_worktree_run`], started at `now`.
+fn create_worktree_run_at(
+    conn: &rusqlite::Connection,
+    wt_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ConductorWorkflowRun {
+    let parent_id = make_parent_id(conn, wt_id);
+    crate::workflow::create_workflow_run_at(
+        conn,
+        "wf",
+        Some(wt_id),
+        &parent_id,
+        false,
+        "manual",
+        None,
+        now,
+    )
+    .unwrap()
+}
+
 // Helper to set a step's status without touching optional fields.
 fn set_step_status(conn: &rusqlite::Connection, step_id: &str, status: WorkflowStepStatus) {
     crate::workflow::update_step_status(conn, step_id, status, None, None, None, None, None)
@@ -2924,7 +2944,7 @@ fn add_agent_cost(conn: &rusqlite::Connection, run: &ConductorWorkflowRun, cost_
          VALUES (?1, 'p', 'completed', ?2, ?3, ?4)",
         rusqlite::params![
             crate::new_id(),
-            chrono::Utc::now().to_rfc3339(),
+            crate::test_helpers::T0,
             run.parent_run_id,
             cost_usd
         ],
@@ -2932,15 +2952,32 @@ fn add_agent_cost(conn: &rusqlite::Connection, run: &ConductorWorkflowRun, cost_
     .unwrap();
 }
 
-/// End `run_id` `completed` through the real end path.
+/// End `run_id` `completed` at `t0()` through the real end path.
 fn complete_now(conn: &rusqlite::Connection, run_id: &str) {
-    crate::workflow::update_workflow_status(conn, run_id, WorkflowRunStatus::Completed, None, None)
-        .unwrap();
+    crate::workflow::update_workflow_status_at(
+        conn,
+        run_id,
+        WorkflowRunStatus::Completed,
+        None,
+        None,
+        crate::test_helpers::t0(),
+    )
+    .unwrap();
 }
 
-/// Move the start of `run_id` `ms` milliseconds before now.
+/// Move the start of `run_id` `ms` milliseconds before `t0()`.
 fn started_ms_ago(conn: &rusqlite::Connection, run_id: &str, ms: i64) {
-    let started = (chrono::Utc::now() - chrono::Duration::milliseconds(ms)).to_rfc3339();
+    started_ms_before(conn, run_id, ms, crate::test_helpers::t0());
+}
+
+/// Move the start of `run_id` `ms` milliseconds before `now`.
+fn started_ms_before(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    ms: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let started = (now - chrono::Duration::milliseconds(ms)).to_rfc3339();
     conn.execute(
         "UPDATE workflow_runs SET started_at = ?1 WHERE id = ?2",
         rusqlite::params![started, run_id],
@@ -2958,26 +2995,28 @@ fn totals(conn: &rusqlite::Connection, run_id: &str) -> (Option<f64>, Option<i64
     .unwrap()
 }
 
-fn assert_totals(conn: &rusqlite::Connection, run_id: &str, cost: Option<f64>, min_ms: i64) {
+/// The run ended at `t0()`, `ms` milliseconds after its start.
+fn assert_totals(conn: &rusqlite::Connection, run_id: &str, cost: Option<f64>, ms: i64) {
+    let got_ms = assert_cost(conn, run_id, cost);
+    assert_eq!(got_ms, ms, "{run_id}: duration");
+}
+
+/// Check the stored cost of `run_id`, and return its duration.
+fn assert_cost(conn: &rusqlite::Connection, run_id: &str, cost: Option<f64>) -> i64 {
     let (got_cost, got_ms) = totals(conn, run_id);
     match (got_cost, cost) {
         (Some(got), Some(want)) => assert!((got - want).abs() < 1e-9, "{run_id}: cost {got}"),
         (got, want) => assert_eq!(got, want, "{run_id}: cost"),
     }
-    let got_ms = got_ms.unwrap_or_else(|| panic!("{run_id}: no total_duration_ms"));
-    // The run ends a few milliseconds after its start was moved back.
-    assert!(
-        (min_ms..min_ms + 60_000).contains(&got_ms),
-        "{run_id}: duration {got_ms}"
-    );
+    got_ms.unwrap_or_else(|| panic!("{run_id}: no total_duration_ms"))
 }
 
 #[test]
 fn a_completed_run_records_its_tree_cost_and_wall_time() {
     let conn = setup_db();
-    let root = create_worktree_run(&conn, "w1");
+    let root = create_worktree_run_at(&conn, "w1", crate::test_helpers::t0());
     let child_agent = make_parent_id(&conn, "w1");
-    let child = crate::workflow::create_workflow_run_with_targets(
+    let child = crate::workflow::create_workflow_run_with_targets_at(
         &conn,
         "child-wf",
         Some("w1"),
@@ -2989,6 +3028,7 @@ fn a_completed_run_records_its_tree_cost_and_wall_time() {
         None,
         Some(&root.id),
         None,
+        crate::test_helpers::t0(),
     )
     .unwrap();
     add_agent_cost(&conn, &root, 1.5);
@@ -3015,19 +3055,24 @@ fn a_completed_run_records_its_tree_cost_and_wall_time() {
 #[test]
 fn a_failed_run_records_its_totals() {
     let conn = setup_db();
-    let run = create_worktree_run(&conn, "w1");
+    let run = create_worktree_run_at(&conn, "w1", crate::test_helpers::t0());
     add_agent_cost(&conn, &run, 0.5);
     started_ms_ago(&conn, &run.id, 30_000);
-    crate::workflow::fail_workflow_run(&conn, &run.id, "boom").unwrap();
+    crate::workflow::fail_workflow_run_at(&conn, &run.id, "boom", crate::test_helpers::t0())
+        .unwrap();
     assert_totals(&conn, &run.id, Some(0.5), 30_000);
 }
 
 #[test]
 fn a_cancelled_run_records_its_totals() {
     let conn = setup_db();
-    let run = create_worktree_run(&conn, "w1");
+    let run = create_worktree_run_at(&conn, "w1", crate::test_helpers::t0());
     add_agent_cost(&conn, &run, 0.75);
-    started_ms_ago(&conn, &run.id, 45_000);
+    // `cancel_run` ends the run at the real time (runkon-ops' cancel reads the clock itself), so
+    // the start is moved back from one reading of it. The window is as wide as before (a minute),
+    // and the run's three hours keep it clear of a start in the future.
+    let hours = 3 * 3_600_000;
+    started_ms_before(&conn, &run.id, hours, chrono::Utc::now());
     crate::workflow::cancel_run(&conn, &run.id, "user requested").unwrap();
     let status = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
@@ -3035,13 +3080,17 @@ fn a_cancelled_run_records_its_totals() {
         .status
         .clone();
     assert_eq!(status, WorkflowRunStatus::Cancelled);
-    assert_totals(&conn, &run.id, Some(0.75), 45_000);
+    let got_ms = assert_cost(&conn, &run.id, Some(0.75));
+    assert!(
+        (hours - 30_000..hours + 30_000).contains(&got_ms),
+        "duration {got_ms}"
+    );
 }
 
 #[test]
 fn a_run_with_no_recorded_cost_has_a_duration_and_no_cost() {
     let conn = setup_db();
-    let run = create_worktree_run(&conn, "w1");
+    let run = create_worktree_run_at(&conn, "w1", crate::test_helpers::t0());
     started_ms_ago(&conn, &run.id, 10_000);
     complete_now(&conn, &run.id);
     assert_totals(&conn, &run.id, None, 10_000);
@@ -3050,12 +3099,13 @@ fn a_run_with_no_recorded_cost_has_a_duration_and_no_cost() {
 #[test]
 fn resuming_a_run_clears_its_totals_until_it_ends_again() {
     let conn = setup_db();
-    let run = create_worktree_run(&conn, "w1");
+    let run = create_worktree_run_at(&conn, "w1", crate::test_helpers::t0());
     add_agent_cost(&conn, &run, 2.0);
-    crate::workflow::fail_workflow_run(&conn, &run.id, "boom").unwrap();
+    let now = crate::test_helpers::t0();
+    crate::workflow::fail_workflow_run_at(&conn, &run.id, "boom", now).unwrap();
     assert_eq!(totals(&conn, &run.id).0, Some(2.0));
 
-    crate::workflow::mark_run_resuming(&conn, &run.id).unwrap();
+    crate::workflow::manager::lifecycle::mark_run_resuming_at(&conn, &run.id, now).unwrap();
     assert_eq!(totals(&conn, &run.id), (None, None));
     let resumed = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
@@ -3065,7 +3115,7 @@ fn resuming_a_run_clears_its_totals_until_it_ends_again() {
     add_agent_cost(&conn, &run, 1.0);
     complete_now(&conn, &run.id);
     assert_eq!(totals(&conn, &run.id).0, Some(3.0));
-    assert!(totals(&conn, &run.id).1.is_some());
+    assert_eq!(totals(&conn, &run.id).1, Some(0));
 }
 
 /// The terminal transition the TUI and web pollers report for `run`.
@@ -3111,9 +3161,15 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     add_agent_cost(&conn, &dry, 100.0);
     complete_now(&conn, &dry.id);
 
-    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
-        .unwrap()
-        .expect("five recorded runs give a baseline");
+    let baseline = crate::workflow::get_workflow_spike_baseline_at(
+        &conn,
+        "spiky-wf",
+        30,
+        5,
+        crate::test_helpers::t0(),
+    )
+    .unwrap()
+    .expect("five recorded runs give a baseline");
     assert_eq!(baseline.run_count, 5);
     assert!((baseline.avg_cost_usd - 1.0).abs() < 1e-9, "{baseline:?}");
     // p75 of five runs is the fourth shortest: 90 seconds.
@@ -3128,9 +3184,15 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     add_agent_cost(&conn, &expensive, 5.0);
     started_ms_ago(&conn, &expensive.id, 30_000);
     complete_now(&conn, &expensive.id);
-    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
-        .unwrap()
-        .unwrap();
+    let baseline = crate::workflow::get_workflow_spike_baseline_at(
+        &conn,
+        "spiky-wf",
+        30,
+        5,
+        crate::test_helpers::t0(),
+    )
+    .unwrap()
+    .unwrap();
     assert!(
         (baseline.avg_cost_usd - 10.0 / 6.0).abs() < 1e-9,
         "{baseline:?}"
@@ -3168,13 +3230,14 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
         format!("echo $RUNKON_NOTIFY_FIELD_RUN_ID >> {}", out.display()),
     )];
     let fire = |t: &crate::notify::WorkflowTerminalTransition, run: &ConductorWorkflowRun| {
-        crate::notify::fire_spike_notifications(
+        crate::notify::fire_spike_notifications_at(
             &conn,
             &crate::config::NotificationConfig::default(),
             crate::notify::NotifyHooks::user_only(&hooks),
             dedup.clone(),
             t,
             &run.run,
+            crate::test_helpers::t0(),
         );
     };
     // Runs that aren't compared fire nothing. Each has its own run ID, so dedup can't hide

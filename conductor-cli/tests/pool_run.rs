@@ -243,7 +243,9 @@ fn commands_take_turns_in_a_run_and_outside() {
 fn a_command_starts_at_once_when_its_run_has_the_place() {
     let home = Home::new();
     insert_test_wf_run(&home.conn, "root", "ticket-to-pr", "running", None);
-    queue::give_step_a_place(&home.conn, "simulator", "root", "suite");
+    // The `conductor` it runs reads the real clock: the place, taken at that clock, lasts hours.
+    let now = chrono::Utc::now();
+    queue::give_step_a_place_at(&home.conn, "simulator", "root", "suite", now);
 
     let mut own = home.pool_run(&["--max-wait", "1s", "--", "echo", "ran"]);
     let out = own.env(RUN_ID_ENV, "root").output().unwrap();
@@ -263,7 +265,9 @@ fn a_suite_of_merged_suites_uses_the_place_of_its_step() {
     let home = Home::new();
     let step = "merged-base-suites";
     insert_test_wf_run(&home.conn, "root", "merge-prepared", "running", None);
-    queue::give_step_a_place(&home.conn, "simulator", "root", step);
+    // The `conductor` it runs reads the real clock: the place, taken at that clock, lasts hours.
+    let now = chrono::Utc::now();
+    queue::give_step_a_place_at(&home.conn, "simulator", "root", step, now);
 
     let conductor = conductor_cmd(home.dir.path());
     let conductor = Path::new(conductor.get_program());
@@ -512,16 +516,18 @@ fn the_place_of_a_killed_wrapper_runs_out() {
     std::fs::write(home.path("go"), "").unwrap();
     assert_eq!(home.count("holders"), 1);
 
-    let lease: String = home
+    // Both times are the wrapper's, from its own clock, so the length of its lease doesn't
+    // depend on what the clock does meanwhile (#4448).
+    let (lease, granted): (String, String) = home
         .conn
         .query_row(
-            "SELECT lease_until FROM runkon_pool_places WHERE pool = 'simulator'",
+            "SELECT lease_until, granted_at FROM runkon_pool_places WHERE pool = 'simulator'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let lease = chrono::DateTime::parse_from_rfc3339(&lease).unwrap();
-    let left = lease.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+    let left = time(&lease) - time(&granted);
     assert!(left <= chrono::Duration::seconds(60), "{left}");
 
     home.conn

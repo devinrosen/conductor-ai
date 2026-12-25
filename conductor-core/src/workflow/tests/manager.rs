@@ -2238,8 +2238,9 @@ fn test_reap_orphaned_script_steps_multiple() {
     #[cfg(target_os = "macos")]
     let live_started_at = crate::process_utils::process_started_at(live_pid)
         .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+    // Elsewhere `pid_was_recycled` doesn't look at the time, so a fixed one does.
     #[cfg(not(target_os = "macos"))]
-    let live_started_at: Option<String> = Some(chrono::Utc::now().to_rfc3339());
+    let live_started_at: Option<String> = Some(crate::test_helpers::T0.to_string());
     let s3 = insert_running_script_step_with_pid(
         &conn,
         &run_id,

@@ -204,7 +204,9 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        // A fixed time after the start of both processes, which the OS gives at the real clock
+        // (#4448): far ahead of it, so the files are never older than their processes.
+        let now_ms = crate::test_helpers::at("2100-01-01T00:00:00Z").timestamp_millis();
         let handles = [std::process::id(), child.id()].map(SessionHandle::for_pid);
         for h in &handles {
             let mut file = session_file(h.pid(), &format!("session_{}", h.pid()));

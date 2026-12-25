@@ -7,6 +7,10 @@
 //!
 //! The counting tests show on the fake clock that polls the wake signal starts, every
 //! [`MIN_POLL_GAP`], ask GitHub no more often than polls every 10 seconds do.
+//!
+//! The loop tests read the real clock (#4448): [`drive`] polls at it, as the runner does, so the
+//! writer thread writes at it too. The fixture starts a minute behind it, and the tests compare
+//! how long the loop took to wake (an `Instant`), never the times written.
 
 use std::panic::AssertUnwindSafe;
 use std::time::{Duration as StdDuration, Instant};
@@ -42,7 +46,9 @@ impl Writer {
         ConductorPersistence::new(Arc::new(Mutex::new(self.conn())))
     }
 
-    /// End `run_id` as its engine does: write its status, then give its places back.
+    /// End `run_id` as its engine does: write its status, then give its places back. At the real
+    /// clock (#4448): the runner's loop, which [`Fixture::drive_while`] runs on its own thread,
+    /// polls at it, and these tests time how soon the loop wakes, not what the times say.
     fn end_run(&self, run_id: &str, status: WorkflowRunStatus) {
         let _ = self
             .engine()
@@ -192,7 +198,7 @@ fn an_approved_ticket_run_starts_its_merge_within_2_seconds() {
     assert_eq!(f.merges().len(), 0);
     let driven = f.drive_while(move |w| {
         let since = Instant::now();
-        write_review(&w.conn(), &run, true);
+        write_review(&w.conn(), &run, true, Utc::now());
         w.end_run(&run, WorkflowRunStatus::Completed);
         w.until(since, |fake| launches_of(fake, MERGE_WORKFLOW) == 1)
     });

@@ -236,6 +236,15 @@ pub(super) fn tool_get_run(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
+    tool_get_run_at(conductor, args, chrono::Utc::now())
+}
+
+/// [`tool_get_run`], with the running steps shown at `now`.
+pub(super) fn tool_get_run_at(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CallToolResult {
     let run_id = require_arg!(args, "run_id");
     let conn = &conductor.conn;
     let config = &conductor.config;
@@ -249,7 +258,7 @@ pub(super) fn tool_get_run(
         Err(e) => return tool_err(e),
     };
     let claude_dir = config.general.resolve_optional_claude_dir();
-    let mut out = format_run_detail_with_log(conn, &run, &steps, claude_dir.as_deref());
+    let mut out = format_run_detail_with_log(conn, &run, &steps, claude_dir.as_deref(), now);
     if let Some(warning) = stale_process_warning() {
         out.push_str("\n\n");
         out.push_str(&warning);
@@ -529,11 +538,19 @@ pub(super) fn tool_run_stats(
 pub(super) fn stored_usage(
     conductor: &Conductor,
 ) -> conductor_core::error::Result<conductor_core::usage::UsageReport> {
+    stored_usage_at(conductor, chrono::Utc::now())
+}
+
+/// [`stored_usage`], estimated at `now`.
+pub(super) fn stored_usage_at(
+    conductor: &Conductor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> conductor_core::error::Result<conductor_core::usage::UsageReport> {
     use conductor_core::usage::{usage_report_with_estimate, ClaudeProber, ProbeMode};
     usage_report_with_estimate(
         &conductor.conn,
         &conductor.config.usage,
-        chrono::Utc::now(),
+        now,
         ProbeMode::Off,
         &ClaudeProber::from_config(&conductor.config),
     )
@@ -542,7 +559,15 @@ pub(super) fn stored_usage(
 /// `conductor_usage`: the same JSON as `conductor usage --json`, with the
 /// estimate but without probing (`ProbeMode::Off`; the tool is read-only).
 pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
-    let report = stored_usage(conductor)
+    tool_usage_at(conductor, chrono::Utc::now())
+}
+
+/// [`tool_usage`], estimated at `now`.
+pub(super) fn tool_usage_at(
+    conductor: &Conductor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CallToolResult {
+    let report = stored_usage_at(conductor, now)
         .map_err(|e| e.to_string())
         .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
     match report {
@@ -596,7 +621,7 @@ mod tests {
     #[test]
     fn usage_tool_returns_report_json() {
         let (_f, conductor) = make_test_conductor();
-        let result = tool_usage(&conductor);
+        let result = tool_usage_at(&conductor, conductor_core::test_helpers::t0());
         let text = serde_json::to_value(&result).unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -611,9 +636,10 @@ mod tests {
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":4102444800}}}}"#,
         )
         .unwrap();
-        conductor_core::usage::record_reading(&conductor.conn, None, &r, chrono::Utc::now())
-            .unwrap();
-        let text = serde_json::to_value(tool_usage(&conductor)).unwrap()["content"][0]["text"]
+        let now = conductor_core::test_helpers::t0();
+        conductor_core::usage::record_reading(&conductor.conn, None, &r, now).unwrap();
+        let text = serde_json::to_value(tool_usage_at(&conductor, now)).unwrap()["content"][0]
+            ["text"]
             .as_str()
             .unwrap()
             .to_string();
@@ -2381,8 +2407,8 @@ mod tests {
         lines.iter().map(|l| format!("{l}\n")).collect()
     }
 
-    /// `conductor_get_run` output for a run whose step `s` is running with `log`.
-    fn running_step_detail(log: &str) -> String {
+    /// `conductor_get_run` output at `now` for a run whose step `s` is running with `log`.
+    fn running_step_detail(log: &str, now: chrono::DateTime<chrono::Utc>) -> String {
         let (_f, conductor) = make_test_conductor();
         let run_id = make_step_with_log(_f.path(), "s", log, None);
         conductor
@@ -2392,7 +2418,7 @@ mod tests {
                 [&run_id],
             )
             .expect("set step running");
-        let result = tool_get_run(&conductor, &args_with("run_id", &run_id));
+        let result = tool_get_run_at(&conductor, &args_with("run_id", &run_id), now);
         assert_ne!(result.is_error, Some(true));
         result.content[0]
             .as_text()
@@ -2402,11 +2428,12 @@ mod tests {
 
     #[test]
     fn test_get_run_shows_progress_of_running_step() {
-        let called_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let now = conductor_core::test_helpers::t0();
+        let called_at = now - chrono::Duration::minutes(5);
         let log = timeline_log(called_at, &["[PROGRESS] 7/12 Retry works: pass"]);
-        let text = running_step_detail(&log);
+        let text = running_step_detail(&log, now);
         assert!(
-            text.contains("now: [Bash] run UI tests (running for 5m"),
+            text.contains("now: [Bash] run UI tests (running for 5m00s)"),
             "got: {text}"
         );
         assert!(text.contains("latest update (5m"), "got: {text}");
@@ -2416,7 +2443,8 @@ mod tests {
 
     #[test]
     fn test_get_run_without_progress_lines_shows_no_count() {
-        let text = running_step_detail(&timeline_log(chrono::Utc::now(), &[]));
+        let now = conductor_core::test_helpers::t0();
+        let text = running_step_detail(&timeline_log(now, &[]), now);
         assert!(text.contains("now: [Bash] run UI tests"), "got: {text}");
         assert!(!text.contains("progress:"), "got: {text}");
     }
@@ -2424,7 +2452,8 @@ mod tests {
     #[test]
     fn test_get_step_log_timeline_of_finished_step() {
         let (_f, conductor) = make_test_conductor();
-        let called_at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let now = conductor_core::test_helpers::t0();
+        let called_at = now - chrono::Duration::minutes(10);
         let log = format!(
             "{}{}\n",
             timeline_log(called_at, &[]),
@@ -2454,7 +2483,7 @@ mod tests {
         assert!(text.contains("5m01s  [Bash] run UI tests"), "got: {text}");
 
         // A finished step's log is not read for the run detail.
-        let result = tool_get_run(&conductor, &args_with("run_id", &run_id));
+        let result = tool_get_run_at(&conductor, &args_with("run_id", &run_id), now);
         let detail = &result.content[0].as_text().expect("text").text;
         assert!(!detail.contains("mode=timeline"), "got: {detail}");
     }

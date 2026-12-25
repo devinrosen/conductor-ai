@@ -608,20 +608,20 @@ mod tests {
 
     #[test]
     fn test_remaining_basic() {
-        // Use a start time 5 minutes ago
-        let start = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let remaining = estimated_remaining_ms(600_000, &start, &[]); // 10 min total
-                                                                      // Should be roughly 5 minutes remaining (300_000 ms), allow 2s tolerance
-        assert!(
-            remaining > 298_000 && remaining < 302_000,
-            "got {remaining}"
+        // A start time 5 minutes before now, of a 10-minute estimate: 5 minutes remain.
+        let now = crate::test_helpers::t0();
+        let start = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        assert_eq!(
+            estimated_remaining_ms_at(600_000, &start, &[], now),
+            300_000
         );
     }
 
     #[test]
     fn test_remaining_exceeded() {
-        let start = (Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
-        assert_eq!(estimated_remaining_ms(600_000, &start, &[]), 0);
+        let now = crate::test_helpers::t0();
+        let start = (now - chrono::Duration::minutes(20)).to_rfc3339();
+        assert_eq!(estimated_remaining_ms_at(600_000, &start, &[], now), 0);
     }
 
     #[test]
@@ -737,15 +737,16 @@ mod tests {
             [("build".into(), vec![120_000, 120_000, 120_000])].into();
         let step_ests = estimate_all_steps(&histories);
 
-        let started_2m_ago = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let now = crate::test_helpers::t0();
+        let started_1m_ago = (now - chrono::Duration::minutes(1)).to_rfc3339();
         let steps = vec![make_named_step(
             "build",
             WorkflowStepStatus::Running,
-            Some(&started_2m_ago),
+            Some(&started_1m_ago),
         )];
-        let live = live_remaining_estimate(&steps, &step_ests, &[]).unwrap();
-        // 120s estimate - ~60s elapsed ≈ 60s remaining (allow 2s tolerance)
-        assert!(live.remaining_ms > 58_000 && live.remaining_ms < 62_000);
+        let live = live_remaining_estimate_at(&steps, &step_ests, &[], now).unwrap();
+        // 120s estimate - 60s elapsed = 60s remaining
+        assert_eq!(live.remaining_ms, 60_000);
     }
 
     #[test]

@@ -238,16 +238,21 @@ pub(crate) fn record_best_effort(conn: &Connection, run_id: &str) {
 /// Record the runs that ended in the last 30 days and have no current figures: the net for every
 /// path that ends a run without calling [`record`]. Returns how many it found.
 pub(crate) fn record_missing(conn: &Connection) -> Result<usize> {
+    record_missing_at(conn, Utc::now())
+}
+
+/// [`record_missing`], for the runs that ended in the 30 days before `now`.
+pub(crate) fn record_missing_at(conn: &Connection, now: DateTime<Utc>) -> Result<usize> {
     let ids: Vec<String> = query_collect(
         conn,
         &format!(
             "SELECT id FROM workflow_runs \
              WHERE status IN ({TERMINAL_RUN_STATUSES_SQL}) AND ended_at IS NOT NULL \
                AND NOT {current} \
-               AND datetime(ended_at) >= datetime('now', '-{WINDOW_DAYS} days')",
+               AND datetime(ended_at) >= datetime(:now, '-{WINDOW_DAYS} days')",
             current = current_figures_sql()
         ),
-        [],
+        named_params! { ":now": now.to_rfc3339() },
         |r| r.get(0),
     )?;
     if ids.is_empty() {
@@ -722,13 +727,12 @@ mod tests {
     fn load_run_waits_or_none_is_empty_when_the_load_fails() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         // No tables: the query fails and the result is no waits.
-        assert!(load_run_waits_or_none(&conn, &["r1"], Utc::now()).is_empty());
+        assert!(load_run_waits_or_none(&conn, &["r1"], crate::test_helpers::t0()).is_empty());
     }
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
     use crate::workflow::types::RunFigures;
     use crate::workflow::{
-        get_workflow_run, list_workflow_runs_page, mark_run_resuming, update_workflow_status,
-        WorkflowRunListFilter, WorkflowRunStatus,
+        get_workflow_run, list_workflow_runs_page, WorkflowRunListFilter, WorkflowRunStatus,
     };
     use rusqlite::params;
 
@@ -1407,13 +1411,39 @@ mod tests {
 
     // ── Lifecycle ───────────────────────────────────────────────────
 
+    /// The fixed time the lifecycle tests run at.
+    fn now() -> DateTime<Utc> {
+        crate::test_helpers::t0()
+    }
+
+    /// [`crate::workflow::update_workflow_status`] at [`now`].
+    fn update_workflow_status(
+        conn: &Connection,
+        id: &str,
+        status: WorkflowRunStatus,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        crate::workflow::update_workflow_status_at(conn, id, status, summary, error, now())
+    }
+
+    /// [`crate::workflow::mark_run_resuming`] at [`now`].
+    fn mark_run_resuming(conn: &Connection, id: &str) -> Result<()> {
+        crate::workflow::manager::lifecycle::mark_run_resuming_at(conn, id, now())
+    }
+
+    /// [`record_missing`] at [`now`].
+    fn record_missing(conn: &Connection) -> Result<usize> {
+        record_missing_at(conn, now())
+    }
+
     /// A run of `wf` that started `minutes` ago and is still running.
     fn running_run(conn: &Connection, id: &str, minutes: i64) {
         insert_test_wf_run(conn, id, "wf", "running", None);
         conn.execute(
             "UPDATE workflow_runs SET started_at = ?2, parent_run_id = 'agent-' || id \
              WHERE id = ?1",
-            params![id, (Utc::now() - Duration::minutes(minutes)).to_rfc3339()],
+            params![id, (now() - Duration::minutes(minutes)).to_rfc3339()],
         )
         .unwrap();
         add_cost(conn, id, 2.0);
@@ -1426,7 +1456,7 @@ mod tests {
         update_workflow_status(&conn, "r", WorkflowRunStatus::Failed, None, Some("boom")).unwrap();
         let first = figures(&conn, "r");
         assert_eq!(first.total_cost_usd, Some(2.0));
-        assert_eq!(first.active_duration_ms.unwrap() / 60_000, 60);
+        assert_eq!(first.active_duration_ms, Some(60 * 60_000));
 
         mark_run_resuming(&conn, "r").unwrap();
         assert_eq!(figures(&conn, "r"), RunFigures::default());
@@ -1440,7 +1470,7 @@ mod tests {
     fn a_resume_closes_the_open_waits() {
         let conn = setup_db();
         running_run(&conn, "r", 60);
-        let since = |min| (Utc::now() - Duration::minutes(min)).to_rfc3339();
+        let since = |min| (now() - Duration::minutes(min)).to_rfc3339();
         wait_since(&conn, "r", "pool", &since(50), None);
         open_usage_wait(&conn, "r", &since(40)).unwrap();
         // A second open pause is the same one.
@@ -1450,7 +1480,7 @@ mod tests {
         assert_eq!(rows_and_open(&conn, "workflow_run_waits"), (1, 0));
         assert_eq!(rows_and_open(&conn, "conductor_usage_waits"), (1, 0));
         update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
-        assert_eq!(figures(&conn, "r").active_duration_ms.unwrap() / 60_000, 10);
+        assert_eq!(figures(&conn, "r").active_duration_ms, Some(10 * 60_000));
     }
 
     /// How many rows a table of waits has, and how many of them are open.
@@ -1466,7 +1496,7 @@ mod tests {
             let conn = setup_db();
             running_run(&conn, "r", 60);
             update_workflow_status(&conn, "r", ended.clone(), None, None).unwrap();
-            let ended_at = (Utc::now() - Duration::minutes(45)).to_rfc3339();
+            let ended_at = (now() - Duration::minutes(45)).to_rfc3339();
             set(&conn, "r", &format!("ended_at = '{ended_at}'"));
             mark_run_resuming(&conn, "r").unwrap();
             // Resuming a run that is running again records nothing more.
@@ -1483,7 +1513,7 @@ mod tests {
             assert_eq!(gaps, [gap], "{ended}");
             update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
             let active = figures(&conn, "r").active_duration_ms.unwrap();
-            assert_eq!(active / 60_000, 15, "{ended}");
+            assert_eq!(active, 15 * 60_000, "{ended}");
         }
     }
 
@@ -1492,19 +1522,19 @@ mod tests {
     fn a_status_write_ends_the_wait_for_a_pool_place() {
         let conn = setup_db();
         running_run(&conn, "r", 60);
-        let since = (Utc::now() - Duration::minutes(50)).to_rfc3339();
+        let since = (now() - Duration::minutes(50)).to_rfc3339();
         wait_since(&conn, "r", "pool", &since, None);
         update_workflow_status(&conn, "r", WorkflowRunStatus::Cancelled, None, None).unwrap();
         assert_eq!(rows_and_open(&conn, "workflow_run_waits"), (1, 0));
         let active = figures(&conn, "r").active_duration_ms.unwrap();
-        assert_eq!(active / 60_000, 10);
+        assert_eq!(active, 10 * 60_000);
     }
 
     #[test]
     fn a_run_that_could_not_be_ranked_is_recorded_again() {
         let conn = setup_db();
         running_run(&conn, "r", 30);
-        let ended = Utc::now().to_rfc3339();
+        let ended = now().to_rfc3339();
         set(
             &conn,
             "r",
@@ -1532,13 +1562,13 @@ mod tests {
         running_run(&conn, "r", 30);
         running_run(&conn, "old", 30);
         running_run(&conn, "busy", 30);
-        let ended = Utc::now().to_rfc3339();
+        let ended = now().to_rfc3339();
         set(
             &conn,
             "r",
             &format!("status = 'failed', ended_at = '{ended}'"),
         );
-        let long_ago = (Utc::now() - Duration::days(31)).to_rfc3339();
+        let long_ago = (now() - Duration::days(31)).to_rfc3339();
         set(
             &conn,
             "old",

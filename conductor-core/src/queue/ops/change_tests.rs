@@ -8,14 +8,14 @@ use runkon_queue::RetryOption;
 use super::*;
 use crate::queue::pause::PAUSE_REASON_MAX_CHARS;
 use crate::queue::runkon::item::{CHECK_PHASE, MERGE_PHASE, PREPARE_PHASE};
-use crate::queue::runner::runner_status;
+use crate::queue::runner::runner_status_with;
 use crate::queue::{
     edit_item, insert_item, park_item, parking, seed_runner, AlreadyFixed, ParkedFrom, SignOff,
 };
 use crate::test_helpers::queue_fixture::check;
 use crate::test_helpers::{
     create_test_conn, insert_blocks_edge, insert_test_wf_run, insert_test_wf_step,
-    insert_test_worktree,
+    insert_test_worktree, t0,
 };
 
 /// The item of ticket 1, which failed in `from`'s lane.
@@ -38,15 +38,15 @@ fn view(conn: &Connection, id: &str) -> QueueItem {
     get_item(conn, id).unwrap()
 }
 
-/// The queue of `conn` as the API server changes it.
+/// The queue of `conn` as the API server changes it, at `t0()`.
 fn served(conn: Connection) -> SettledQueue {
-    SettledQueue::on(conn, Config::default(), ItemFilter::All)
+    SettledQueue::on(conn, Config::default(), ItemFilter::All).at(t0())
 }
 
 /// Retry `id` as `POST /api/queue/{item_id}/retry` does, and finish the retry as the route does.
 fn retried(conn: Connection, id: &str, option: Option<RetryOption>) -> SettledQueue {
     let queue = served(conn);
-    queue.ops().unwrap().retry(id, option, Utc::now()).unwrap();
+    queue.ops().unwrap().retry(id, option, t0()).unwrap();
     queue.finish_retry();
     queue
 }
@@ -172,7 +172,7 @@ fn a_close_keeps_the_record_of_the_fix() {
     // The API server closes through a route of its own; a command was checked already.
     let item = view(&conn, &id);
     let ops = command(&conn, Some(&item), Some(RetryAction::CloseAsFixed)).unwrap();
-    ops.retry(&id, Some(RetryOption::CloseAsDone), Utc::now())
+    ops.retry(&id, Some(RetryOption::CloseAsDone), t0())
         .unwrap();
     drop(ops);
     let item = view(&conn, &id);
@@ -187,7 +187,7 @@ fn a_park_offers_conductors_retries_and_a_sign_off_none() {
     let id = failed(&conn, ParkedFrom::Run);
     let queue = served(conn);
     let offered = || {
-        let item = queue.ops().unwrap().get(&id, Utc::now()).unwrap();
+        let item = queue.ops().unwrap().get(&id, t0()).unwrap();
         item.park.unwrap().options
     };
     assert_eq!(offered(), [RetryOption::RunPhaseAgain]);
@@ -231,11 +231,7 @@ fn a_retry_notes_what_it_did() {
         run_id: "run1".into(),
         step: None,
     };
-    queue
-        .ops()
-        .unwrap()
-        .retry(&id, Some(resume), Utc::now())
-        .unwrap();
+    queue.ops().unwrap().retry(&id, Some(resume), t0()).unwrap();
     queue.finish_retry();
 
     let made = queue.changes.made().unwrap();
@@ -256,10 +252,10 @@ fn a_retry_reads_the_item_as_it_is_now() {
     let id = failed(&conn, ParkedFrom::Run);
     let queue = served(conn);
     let ops = queue.ops().unwrap();
-    let before = ops.get(&id, Utc::now()).unwrap();
+    let before = ops.get(&id, t0()).unwrap();
     edit_item(&lock(&queue.conn), &id, |item| item.pr_number = Some(7)).unwrap();
 
-    let changed = ops.retry(&id, None, Utc::now()).unwrap();
+    let changed = ops.retry(&id, None, t0()).unwrap();
     assert!(changed.item.updated_at >= before.updated_at);
     let item = view(&lock(&queue.conn), &id);
     assert_eq!(item.pr_number, Some(7));
@@ -275,7 +271,9 @@ fn file_db() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
 }
 
 fn served_file(db: &std::path::Path) -> SettledQueue {
-    SettledQueue::open(db, Config::default(), ItemFilter::Open).unwrap()
+    SettledQueue::open(db, Config::default(), ItemFilter::Open)
+        .unwrap()
+        .at(t0())
 }
 
 #[test]
@@ -284,13 +282,13 @@ fn a_stop_is_noted_and_a_withdrawn_one_forgotten() {
     seed_runner(&conn, std::process::id(), "test", Duration::hours(1));
     let ops = served_file(&db).ops().unwrap();
 
-    assert!(ops.stop_runner(Utc::now()).unwrap().runner_live);
-    let status = runner_status(&conn).unwrap();
+    assert!(ops.stop_runner(t0()).unwrap().runner_live);
+    let status = runner_status_with(&conn, t0(), &crate::process_utils::pid_is_alive).unwrap();
     assert!(status.queue_stopped_at.is_some());
     assert!(status.stop_requested_at.is_some());
 
-    assert!(ops.cancel_stop(Utc::now()).unwrap().withdrawn);
-    let status = runner_status(&conn).unwrap();
+    assert!(ops.cancel_stop(t0()).unwrap().withdrawn);
+    let status = runner_status_with(&conn, t0(), &crate::process_utils::pid_is_alive).unwrap();
     assert_eq!(status.queue_stopped_at, None);
     assert_eq!(status.stop_requested_at, None);
 }
@@ -299,7 +297,7 @@ fn a_stop_is_noted_and_a_withdrawn_one_forgotten() {
 fn a_pause_over_conductors_limits_is_refused() {
     let (_dir, db, _conn) = file_db();
     let ops = served_file(&db).ops().unwrap();
-    let now = Utc::now();
+    let now = t0();
     let pause = |reason: String, days: i64| {
         let request = runkon_ops::PauseRequest {
             reason,

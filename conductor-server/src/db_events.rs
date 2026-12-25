@@ -213,7 +213,17 @@ impl QueueWatcher {
     /// The event to emit when the queue changed, whatever changed and however often. The first
     /// poll only records the queue, and a failed one keeps the last record. Nothing is stored.
     pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
-        let mut read = queue::read_queue(conn, config, ItemFilter::Open, &mut self.limits)?;
+        self.poll_at(conn, config, Utc::now())
+    }
+
+    /// [`Self::poll`], with the queue read at `now`.
+    pub fn poll_at(
+        &mut self,
+        conn: &Connection,
+        config: &Config,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConductorEvent>> {
+        let mut read = queue::read_queue_at(conn, config, ItemFilter::Open, &mut self.limits, now)?;
         // What a script reports has an event of its own (#4123). Cleared before the status is made,
         // whose `display.detail` repeats it. Another running step is a change.
         for step in read
@@ -311,7 +321,7 @@ mod tests {
     use crate::test_helpers::seeded_state_with_agent_run;
     use conductor_core::notify::{FEEDBACK_REQUESTED_EVENT_TYPE, GATE_WAITING_EVENT_TYPE};
     use conductor_core::queue::runner;
-    use conductor_core::test_helpers::TestDb;
+    use conductor_core::test_helpers::{t0, TestDb, T0};
     use conductor_core::workflow::{GateType, WorkflowStepStatus};
 
     fn open() -> (TestDb, Connection) {
@@ -323,7 +333,7 @@ mod tests {
 
     fn add_feedback(conn: &Connection) -> String {
         AgentManager::new(conn)
-            .request_feedback("ar1", "need input", None)
+            .request_feedback_at("ar1", "need input", None, t0())
             .unwrap()
             .id
     }
@@ -347,6 +357,7 @@ mod tests {
         add_gate_step_of(conn, run_id, name, GateType::HumanApproval)
     }
 
+    /// A gate step of `run_id` that has waited since `t0()`.
     fn add_gate_step_of(conn: &Connection, run_id: &str, name: &str, gate: GateType) -> String {
         let step_id =
             conductor_core::workflow::insert_step(conn, run_id, name, "gate", false, 0, 0).unwrap();
@@ -363,6 +374,11 @@ mod tests {
             None,
         )
         .unwrap();
+        conn.execute(
+            "UPDATE workflow_run_steps SET started_at = ?1 WHERE id = ?2",
+            [T0, step_id.as_str()],
+        )
+        .unwrap();
         step_id
     }
 
@@ -371,7 +387,7 @@ mod tests {
         let (_tmp, conn) = open();
         let id = add_feedback(&conn);
         let mut d = DbEventDetector::default();
-        let evs = d.poll(&conn, Utc::now()).unwrap();
+        let evs = d.poll(&conn, t0()).unwrap();
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             ConductorEvent::FeedbackRequested {
@@ -387,7 +403,7 @@ mod tests {
             }
             other => panic!("unexpected event {other:?}"),
         }
-        assert!(d.poll(&conn, Utc::now()).unwrap().is_empty());
+        assert!(d.poll(&conn, t0()).unwrap().is_empty());
     }
 
     #[test]
@@ -395,7 +411,7 @@ mod tests {
         let (_tmp, conn) = open();
         let (run_id, step_id) = add_gate(&conn);
         let mut d = DbEventDetector::default();
-        let evs = d.poll(&conn, Utc::now()).unwrap();
+        let evs = d.poll(&conn, t0()).unwrap();
         assert_eq!(evs.len(), 1);
         match &evs[0] {
             ConductorEvent::WorkflowGateWaiting {
@@ -410,7 +426,7 @@ mod tests {
             }
             other => panic!("unexpected event {other:?}"),
         }
-        assert!(d.poll(&conn, Utc::now()).unwrap().is_empty());
+        assert!(d.poll(&conn, t0()).unwrap().is_empty());
     }
 
     #[test]
@@ -424,7 +440,7 @@ mod tests {
         .unwrap();
         let checks = add_gate_step_of(&conn, &run_id, "ci", GateType::PrChecks);
         let mut d = DbEventDetector::default();
-        let evs = d.poll(&conn, Utc::now()).unwrap();
+        let evs = d.poll(&conn, t0()).unwrap();
         assert_eq!(evs.len(), 1, "{evs:?}");
         match &evs[0] {
             ConductorEvent::WorkflowGateWaiting { step_id, kind, .. } => {
@@ -441,9 +457,9 @@ mod tests {
         add_feedback(&conn);
         add_gate(&conn);
         let mut first = DbEventDetector::default();
-        assert_eq!(first.poll(&conn, Utc::now()).unwrap().len(), 2);
+        assert_eq!(first.poll(&conn, t0()).unwrap().len(), 2);
         let mut fresh = DbEventDetector::default();
-        assert!(fresh.poll(&conn, Utc::now()).unwrap().is_empty());
+        assert!(fresh.poll(&conn, t0()).unwrap().is_empty());
     }
 
     #[test]
@@ -451,7 +467,7 @@ mod tests {
         let (_tmp, conn) = open();
         let id = add_feedback(&conn);
         let mut d = DbEventDetector::default();
-        let later = Utc::now() + Duration::days(2);
+        let later = t0() + Duration::days(2);
         assert!(d.poll(&conn, later).unwrap().is_empty());
         assert!(!try_claim_notification(&conn, &id, WEB_FEEDBACK_EVENT_TYPE).unwrap());
     }
@@ -462,7 +478,7 @@ mod tests {
         let id = add_feedback(&conn);
         assert!(try_claim_notification(&conn, &id, WEB_FEEDBACK_EVENT_TYPE).unwrap());
         let mut d = DbEventDetector::default();
-        assert!(d.poll(&conn, Utc::now()).unwrap().is_empty());
+        assert!(d.poll(&conn, t0()).unwrap().is_empty());
     }
 
     #[test]
@@ -471,7 +487,7 @@ mod tests {
         let id = add_feedback(&conn);
         assert!(try_claim_notification(&conn, &id, "feedback_requested").unwrap());
         let mut d = DbEventDetector::default();
-        assert_eq!(d.poll(&conn, Utc::now()).unwrap().len(), 1);
+        assert_eq!(d.poll(&conn, t0()).unwrap().len(), 1);
     }
 
     /// A config whose only hook appends `<kind>|<step name>` to `out` for each event.
@@ -496,7 +512,7 @@ mod tests {
             conn,
             &cfg.notifications,
             cfg.notify_hooks(),
-            Utc::now(),
+            t0(),
         )
         .unwrap()
     }
@@ -633,17 +649,18 @@ mod tests {
         let (_tmp, conn) = open();
         queue_ticket(&conn);
         let cfg = Config::default();
+        let now = t0();
         let mut watcher = QueueWatcher::default();
-        let mut changed = || match watcher.poll(&conn, &cfg).unwrap() {
+        let mut changed = || match watcher.poll_at(&conn, &cfg, now).unwrap() {
             Some(ConductorEvent::QueueChanged {}) => true,
             None => false,
             Some(other) => panic!("unexpected event {other:?}"),
         };
         assert!(!changed(), "the first poll is the baseline");
-        queue::pause_queue(&conn, &queue::PauseRequest::default(), Utc::now()).unwrap();
+        queue::pause_queue(&conn, &queue::PauseRequest::default(), now).unwrap();
         assert!(changed(), "a pause");
         assert!(!changed());
-        queue::resume_queue(&conn, Utc::now()).unwrap();
+        queue::resume_queue(&conn, now).unwrap();
         assert!(changed(), "a resume");
         assert!(!changed());
     }
@@ -653,8 +670,9 @@ mod tests {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);
         let cfg = Config::default();
+        let now = t0();
         let mut watcher = QueueWatcher::default();
-        let mut changed = || match watcher.poll(&conn, &cfg).unwrap() {
+        let mut changed = || match watcher.poll_at(&conn, &cfg, now).unwrap() {
             Some(ConductorEvent::QueueChanged {}) => true,
             None => false,
             Some(other) => panic!("unexpected event {other:?}"),
@@ -667,21 +685,24 @@ mod tests {
         assert!(changed(), "an item's state");
         assert!(!changed());
 
-        queue::seed_usage_hold(&conn, Utc::now(), "the window is full");
+        queue::seed_usage_hold(&conn, now, "the window is full");
         assert!(changed(), "a hold set");
-        assert!(runner::clear_holds(&conn).unwrap());
+        assert!(runner::clear_holds_at(&conn, now).unwrap());
         assert!(changed(), "a hold cleared");
 
-        queue::seed_runner(
+        queue::seed_runner_at(
             &conn,
             std::process::id(),
             "test",
             chrono::Duration::hours(1),
+            now,
         );
         assert!(changed(), "a runner started");
-        run("UPDATE runkon_queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
+        run(&format!(
+            "UPDATE runkon_queue_runner SET heartbeat_at = '{T0}'"
+        ));
         assert!(!changed(), "a heartbeat alone");
-        assert!(runner::request_stop(&conn).unwrap().is_some());
+        assert!(runner::request_stop_at(&conn, now).unwrap().is_some());
         assert!(changed(), "a stop asked for");
         run("UPDATE runkon_queue_runner SET heartbeat_at = '2026-01-01T00:00:10Z'");
         assert!(!changed(), "a heartbeat while the stop is pending");
@@ -697,7 +718,8 @@ mod tests {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);
         insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
-        let started = |minutes: i64| (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
+        let now = t0();
+        let started = |minutes: i64| (now - Duration::minutes(minutes)).to_rfc3339();
         insert_test_wf_step(
             &conn,
             "step1",
@@ -729,25 +751,26 @@ mod tests {
 
         let cfg = Config::default();
         let mut watcher = QueueWatcher::default();
-        let mut level = || {
-            let changed = watcher.poll(&conn, &cfg).unwrap().is_some();
-            let entries = queue::snapshot(&conn, &cfg).unwrap();
+        let mut level = |at: DateTime<Utc>| {
+            let changed = watcher.poll_at(&conn, &cfg, at).unwrap().is_some();
+            let entries = queue::snapshot_at(&conn, &cfg, at).unwrap();
             let delay = entries[0].delayed_step.clone().expect("a delayed step");
             (changed, delay.level.as_str(), delay.describe())
         };
-        let (changed, first, before) = level();
+        let (changed, first, before) = level(now);
         assert!(!changed, "the first poll is the baseline");
         assert_eq!(first, "slow");
-        // Two minutes without progress became five.
+        // Two minutes without progress became five, and the step's time moved on.
         event(5);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        let (changed, second, _) = level();
+        let later = now + Duration::milliseconds(1100);
+        let (changed, second, _) = level(later);
         assert!(!changed, "time alone: {before}");
         assert_eq!(second, "slow");
 
         conn.execute("UPDATE workflow_run_steps SET status = 'completed'", [])
             .unwrap();
-        assert!(watcher.poll(&conn, &cfg).unwrap().is_some(), "it ended");
+        let ended = watcher.poll_at(&conn, &cfg, later).unwrap();
+        assert!(ended.is_some(), "it ended");
     }
 
     #[test]
@@ -756,7 +779,8 @@ mod tests {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);
         insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
-        let started = Utc::now().to_rfc3339();
+        let now = t0();
+        let started = now.to_rfc3339();
         let step = |id: &str, name: &str| {
             insert_test_wf_step(
                 &conn, id, "run1", name, "script", "running", 0, &started, None, None,
@@ -768,18 +792,18 @@ mod tests {
 
         let cfg = Config::default();
         let mut watcher = QueueWatcher::default();
-        let mut changed = || watcher.poll(&conn, &cfg).unwrap().is_some();
+        let mut changed = || watcher.poll_at(&conn, &cfg, now).unwrap().is_some();
         assert!(!changed(), "the first poll is the baseline");
         for done in [1, 2] {
             conn.execute(
                 "UPDATE workflow_run_steps SET last_output_at = ?1, progress = ?2",
                 [
-                    format!("2026-12-23T12:00:0{done}Z"),
+                    format!("2026-01-01T00:00:0{done}Z"),
                     format!(r#"{{"doing":"UI tests","done":{done},"total":74}}"#),
                 ],
             )
             .unwrap();
-            let entries = queue::snapshot(&conn, &cfg).unwrap();
+            let entries = queue::snapshot_at(&conn, &cfg, now).unwrap();
             let running = entries[0].running_step.as_ref().unwrap();
             assert_eq!(running.progress.as_ref().unwrap().done, Some(done));
             assert!(!changed(), "progress alone");
@@ -796,16 +820,17 @@ mod tests {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);
         let cfg = Config::default();
+        let now = t0();
         let mut watcher = QueueWatcher::default();
-        assert!(watcher.poll(&conn, &cfg).unwrap().is_none());
+        assert!(watcher.poll_at(&conn, &cfg, now).unwrap().is_none());
 
         conn.execute_batch("ALTER TABLE runkon_queue_runner RENAME TO hidden")
             .unwrap();
         queue::set_state(&conn, &item, queue::QueueState::Parked, None).unwrap();
-        assert!(watcher.poll(&conn, &cfg).is_err());
+        assert!(watcher.poll_at(&conn, &cfg, now).is_err());
         conn.execute_batch("ALTER TABLE hidden RENAME TO runkon_queue_runner")
             .unwrap();
-        assert!(watcher.poll(&conn, &cfg).unwrap().is_some());
+        assert!(watcher.poll_at(&conn, &cfg, now).unwrap().is_some());
     }
 
     /// A change by any process gives one event, and so does the end of a time limit.
@@ -814,7 +839,7 @@ mod tests {
         use conductor_core::queue::assignments::{assign, AssignRequest, RunsChoice};
         let (_tmp, conn) = open();
         let config = Config::default();
-        let now = Utc::now();
+        let now = t0();
         let mut keeper = PoolKeeper::default();
         let mut poll = |minutes: i64| {
             let at = now + Duration::minutes(minutes);
@@ -843,7 +868,7 @@ mod tests {
     fn a_step_in_no_pool_that_starts_or_ends_gives_one_event() {
         let (_tmp, conn) = open();
         let config = Config::default();
-        let now = Utc::now();
+        let now = t0();
         let mut keeper = PoolKeeper::default();
         let mut poll = |seconds: i64| {
             let at = now + Duration::seconds(seconds);

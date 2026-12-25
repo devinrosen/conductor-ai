@@ -326,15 +326,30 @@ pub fn fire_spike_notifications(
     t: &super::WorkflowTerminalTransition,
     run: &crate::workflow::WorkflowRun,
 ) {
+    let now = chrono::Utc::now();
+    fire_spike_notifications_at(conn, config, notify_hooks, dedup_store, t, run, now);
+}
+
+/// [`fire_spike_notifications`] at `now`, which the baseline's days end at.
+pub fn fire_spike_notifications_at(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    t: &super::WorkflowTerminalTransition,
+    run: &crate::workflow::WorkflowRun,
+    now: chrono::DateTime<chrono::Utc>,
+) {
     if notify_hooks.is_empty() || !t.succeeded || t.parent_workflow_run_id.is_some() || run.dry_run
     {
         return;
     }
-    let baseline = match crate::workflow::get_workflow_spike_baseline(
+    let baseline = match crate::workflow::get_workflow_spike_baseline_at(
         conn,
         &run.workflow_name,
         SPIKE_BASELINE_DAYS,
         SPIKE_BASELINE_MIN_RUNS,
+        now,
     ) {
         Ok(Some(baseline)) => baseline,
         Ok(None) => return,

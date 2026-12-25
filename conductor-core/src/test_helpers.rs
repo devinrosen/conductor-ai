@@ -25,6 +25,27 @@ pub mod queue_fixture;
 /// Dropping it early re-introduces the race this mutex is meant to prevent.
 pub static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The fixed time tests run at (#4448), instead of the real clock: a test passes it (or a fixed
+/// offset from it) to the code under test, and compares with exact times.
+pub const T0: &str = "2026-01-01T00:00:00Z";
+
+/// [`T0`] as a time.
+pub fn t0() -> chrono::DateTime<chrono::Utc> {
+    at(T0)
+}
+
+/// The RFC 3339 time `rfc3339`, in UTC. Panics on a time that doesn't parse.
+pub fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap_or_else(|e| panic!("{rfc3339:?}: {e}"))
+        .with_timezone(&chrono::Utc)
+}
+
+/// [`T0`] as a [`std::time::SystemTime`], for file times.
+pub fn t0_system() -> std::time::SystemTime {
+    std::time::SystemTime::from(t0())
+}
+
 static TEMPLATE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Short hash identifying this test binary build (path, length, mtime). The migrations are

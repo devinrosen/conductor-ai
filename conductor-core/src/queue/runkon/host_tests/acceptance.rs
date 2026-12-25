@@ -171,6 +171,7 @@ impl Engines {
             // As a run's engine opens it.
             pools: RunPoolStore::open(db, &Config::default().queue).unwrap(),
             merge_snapshot: serde_json::to_string(&def).unwrap(),
+            // The real clock (#4448), as in [`World::with`]: the reapers the tests run read it.
             state: Mutex::new(EngineState {
                 now: Utc::now(),
                 ..EngineState::default()
@@ -836,6 +837,10 @@ impl World {
         else {
             panic!("no runner is live yet");
         };
+        // The real clock, read once per world (#4448): `reap` runs the product's reapers, which
+        // read the machine's clock themselves. The polls go on from it at the world's own time,
+        // which only runs ahead of it, and the reapers' limits are a minute or more, so a clock
+        // set back by seconds makes the leases look fresher, never stale.
         let now = Utc::now();
         engines.at(now);
         World {

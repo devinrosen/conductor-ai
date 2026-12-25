@@ -1556,7 +1556,9 @@ mod child_resume {
         let f = step_fail_fixture();
         assert!(!run_parent(&f).all_succeeded, "first run must fail");
         let conn = crate::db::open_database(&f.db_path).unwrap();
-        // Both runs failed an hour ago, after a minute.
+        // Both runs failed an hour ago, after a minute. The real clock, because the engine
+        // resumes and ends the runs at the real clock, which the test can't set. The working
+        // time leaves the gap out, so a step of the clock moves both ends of it alike.
         let ago = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
         let ended_at = ago(60);
         conn.execute(

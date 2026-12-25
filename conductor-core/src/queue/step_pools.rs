@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use runkon_ops::PoolView;
 use runkon_pool::Holder;
 use rusqlite::{named_params, Connection};
@@ -115,14 +115,24 @@ impl StepPools {
     /// [`Self::read`] with the pools as they are now. A database whose pools can't be read is an
     /// error: a step is then in an unknown pool, not in none.
     pub fn now(conn: &Connection) -> Result<Self> {
-        Self::read(conn, &pool_views_now(conn)?)
+        Self::at(conn, Utc::now())
+    }
+
+    /// [`Self::now`] with the pools as they are at `now`.
+    pub fn at(conn: &Connection, now: DateTime<Utc>) -> Result<Self> {
+        Self::read(conn, &pool_views_at(conn, now)?)
     }
 
     /// [`Self::now`] when `any_active` (some step is running or waiting), else no places, without
     /// reading the pools: the one way a view reads the pools only when it needs them.
     pub fn now_if(conn: &Connection, any_active: bool) -> Result<Self> {
+        Self::at_if(conn, any_active, Utc::now())
+    }
+
+    /// [`Self::now_if`] with the pools as they are at `now`.
+    pub fn at_if(conn: &Connection, any_active: bool, now: DateTime<Utc>) -> Result<Self> {
         if any_active {
-            Self::now(conn)
+            Self::at(conn, now)
         } else {
             Ok(Self::default())
         }
@@ -156,9 +166,9 @@ impl StepPools {
     }
 }
 
-/// The pools as they are now.
-fn pool_views_now(conn: &Connection) -> Result<Vec<PoolView>> {
-    Stores::on(conn).and_then(|stores| stores.pool_views(Utc::now()))
+/// The pools as they are at `now`.
+fn pool_views_at(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<PoolView>> {
+    Stores::on(conn).and_then(|stores| stores.pool_views(now))
 }
 
 /// The pool of each running or waiting step of `steps`, by run id and step name, as
@@ -216,7 +226,12 @@ pub fn unpooled_keys(conn: &Connection, views: &[PoolView]) -> Result<Vec<Unpool
 
 /// [`unpooled_keys`] with the pools as they are now, for a watcher that only compares them.
 pub fn unpooled_keys_now(conn: &Connection) -> Result<Vec<UnpooledKey>> {
-    unpooled_keys(conn, &pool_views_now(conn)?)
+    unpooled_keys_at(conn, Utc::now())
+}
+
+/// [`unpooled_keys`] with the pools as they are at `now`.
+pub fn unpooled_keys_at(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<UnpooledKey>> {
+    unpooled_keys(conn, &pool_views_at(conn, now)?)
 }
 
 /// [`unpooled_keys`], each with the repo, ticket and workflow it is for.
@@ -241,7 +256,12 @@ pub fn unpooled_steps(conn: &Connection, views: &[PoolView]) -> Result<Vec<Unpoo
 /// [`unpooled_steps`] with the pools as they are now. A database whose pools can't be read is
 /// an error, not every step in none.
 pub fn unpooled_steps_now(conn: &Connection) -> Result<Vec<UnpooledStep>> {
-    unpooled_steps(conn, &pool_views_now(conn)?)
+    unpooled_steps_at(conn, Utc::now())
+}
+
+/// [`unpooled_steps`] with the pools as they are at `now`.
+pub fn unpooled_steps_at(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<UnpooledStep>> {
+    unpooled_steps(conn, &pool_views_at(conn, now)?)
 }
 
 /// `run_id` and its ancestors, the root last.
@@ -305,14 +325,16 @@ mod tests {
     impl Db {
         fn take(&self, pool: &PoolKey, holder: Holder) -> bool {
             let day = Duration::days(1);
-            let place = self.store.acquire(pool, &holder, 0, day, Utc::now());
+            let place = self
+                .store
+                .acquire(pool, &holder, 0, day, crate::test_helpers::t0());
             place.unwrap().is_some()
         }
 
         fn views(&self) -> Vec<PoolView> {
             Stores::on(&self.conn)
                 .unwrap()
-                .pool_views(Utc::now())
+                .pool_views(crate::test_helpers::t0())
                 .unwrap()
         }
 
@@ -433,14 +455,20 @@ mod tests {
                 ("r2", "lint", "review-pr", "2026-12-21T10:02:00Z"),
             ]
         );
-        assert_eq!(unpooled_steps_now(&db.conn).unwrap(), unpooled);
+        assert_eq!(
+            unpooled_steps_at(&db.conn, crate::test_helpers::t0()).unwrap(),
+            unpooled
+        );
 
         // The keys-only list is the same steps, without who they are for.
         let keys: Vec<UnpooledKey> = unpooled
             .iter()
             .map(|s| (s.run_id.clone(), s.step.clone(), s.since.clone()))
             .collect();
-        assert_eq!(unpooled_keys_now(&db.conn).unwrap(), keys);
+        assert_eq!(
+            unpooled_keys_at(&db.conn, crate::test_helpers::t0()).unwrap(),
+            keys
+        );
         assert_eq!(unpooled[1].label(), "review-pr");
 
         // A step that ends leaves the list.
@@ -458,9 +486,9 @@ mod tests {
         let db = db();
         db.running_run("parent", "ticket-to-pr", None);
         assert!(db.take(&PoolKey::new("simulator"), Holder::run("parent", "tests")));
-        let idle = StepPools::now_if(&db.conn, false).unwrap();
+        let idle = StepPools::at_if(&db.conn, false, crate::test_helpers::t0()).unwrap();
         assert_eq!(idle.pool_of(&db.conn, "parent", "tests").unwrap(), None);
-        let active = StepPools::now_if(&db.conn, true).unwrap();
+        let active = StepPools::at_if(&db.conn, true, crate::test_helpers::t0()).unwrap();
         assert_eq!(
             active
                 .pool_of(&db.conn, "parent", "tests")

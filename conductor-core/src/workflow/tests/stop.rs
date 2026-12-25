@@ -460,7 +460,7 @@ fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
             },
-            chrono::Utc::now(),
+            crate::test_helpers::t0(),
         )
         .unwrap();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(

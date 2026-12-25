@@ -6,7 +6,7 @@ use crate::queue::check::CHECK_WORKFLOW;
 use crate::queue::outside::{OutsideServer, ServeEnd, OUTSIDE_PRIORITY};
 use crate::queue::runner::{request_stop, withdraw_stop};
 #[cfg(unix)]
-use crate::queue::test_setters::seed_outside_server;
+use crate::queue::test_setters::seed_outside_server_at;
 use crate::queue::{pause_queue, PauseRequest};
 use crate::workflow::{get_run_place, set_run_place};
 
@@ -498,7 +498,7 @@ fn the_server_ends_beside_a_queue_runner_or_another_server() {
     w.stop_runner();
     assert_eq!(w.serve(&mut w.server()), Some(ServeEnd::NobodyWaits));
     let other = std::os::unix::process::parent_id();
-    seed_outside_server(&w.conn, other, "other", Duration::hours(1));
+    seed_outside_server_at(&w.conn, other, "other", Duration::hours(1), w.now.get());
     assert_eq!(w.serve(&mut w.server()), Some(ServeEnd::AlreadyServed));
     let server = runner_status(&w.conn).unwrap().outside_runner;
     assert_eq!(server.map(|s| s.build), Some("other".to_string()));

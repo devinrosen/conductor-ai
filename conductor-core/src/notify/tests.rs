@@ -986,7 +986,7 @@ fn try_claim_notification_first_true_then_false() {
 
 #[test]
 fn is_recent_cases() {
-    let now = chrono::Utc::now();
+    let now = crate::test_helpers::t0();
     let max = chrono::Duration::seconds(crate::notify::NOTIFY_MAX_AGE_SECS);
     assert!(crate::notify::is_recent(&now.to_rfc3339(), now, max));
     assert!(!crate::notify::is_recent(
@@ -1970,7 +1970,7 @@ mod repo_hooks_tests {
                 &fx.conn,
                 &cfg,
                 hooks,
-                chrono::Utc::now(),
+                crate::test_helpers::t0(),
                 &[],
                 std::slice::from_ref(&gate),
             );

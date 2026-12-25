@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn throttle_due_once_per_interval_and_key() {
         let mut last = HashMap::new();
-        let start = Utc::now();
+        let start = crate::test_helpers::t0();
         let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
         let second = chrono::Duration::seconds(1);
 

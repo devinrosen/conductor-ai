@@ -2696,7 +2696,7 @@ fn an_item_shows_its_running_step() {
     let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
     set_run(&f.conn, &id, "root").unwrap();
     set_state(&f.conn, &id, QueueState::Running, None).unwrap();
-    let now = Utc::now();
+    let now = crate::test_helpers::t0();
     let step = |id: &str, run: &str, role: &str, seconds_ago: i64| {
         let started = (now - chrono::Duration::seconds(seconds_ago)).to_rfc3339();
         insert_test_wf_step(
@@ -2704,7 +2704,7 @@ fn an_item_shows_its_running_step() {
         );
     };
     let item = || {
-        let entries = snapshot(&f.conn, &f.config).unwrap();
+        let entries = snapshot_at(&f.conn, &f.config, now).unwrap();
         status_json(&entries, &RunnerStatus::default())["items"][0].clone()
     };
 

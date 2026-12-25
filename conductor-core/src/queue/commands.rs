@@ -1,7 +1,7 @@
 //! `queue approve`, and which items may not be removed. The other commands that change the queue are
 //! in [`super::change`].
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
@@ -19,11 +19,15 @@ use crate::workflow::manager::lease::ExpiredLeases;
 use crate::workflow::{classify_run, get_workflow_run, RunClass};
 
 /// The error for removing `item` while a run, gate or merge is in flight for it, or while it
-/// is active with no run recorded yet.
-pub(super) fn in_flight_error(conn: &Connection, item: &QueueItem) -> Result<ConductorError> {
+/// is active with no run recorded yet. Leases are read at `now`.
+pub(super) fn in_flight_error(
+    conn: &Connection,
+    item: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<ConductorError> {
     let label = item.label();
     let died = match readiness::own_run_id(item) {
-        Some(run_id) => engine_died(conn, run_id)?,
+        Some(run_id) => engine_died(conn, run_id, now)?,
         None => false,
     };
     Ok(ConductorError::InvalidInput(if died {
@@ -50,14 +54,18 @@ pub(super) fn in_flight_error(conn: &Connection, item: &QueueItem) -> Result<Con
 }
 
 /// Whether the engine of the unfinished run `run_id` is gone, so that the queue runner resumes it.
-fn engine_died(conn: &Connection, run_id: &str) -> Result<bool> {
+/// Its lease is compared against `now`.
+fn engine_died(conn: &Connection, run_id: &str, now: DateTime<Utc>) -> Result<bool> {
     Ok(conn
         .query_row(
             &format!(
                 "SELECT status = 'needs_resume' OR (status IN ('running', 'waiting') \
                    AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND {}) \
                  FROM workflow_runs WHERE id = :id",
-                ExpiredLeases::from_system().sql()
+                ExpiredLeases::from_system().sql().replace(
+                    "datetime('now')",
+                    &format!("datetime('{}')", now.to_rfc3339())
+                )
             ),
             named_params! { ":id": run_id },
             |r| r.get(0),
@@ -94,9 +102,10 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
 /// Refuse to remove `item` for conductor's own reasons, which runkon doesn't know: its merge may
 /// start (`approved` or `prepared`, unless it is held, #3933), or it is active and its own run
 /// hasn't ended (see [`own_run_ended`]), such as one that is resumed after a usage limit.
-pub(super) fn check_removal(conn: &Connection, item: &QueueItem) -> Result<()> {
+/// Leases are read at `now`.
+pub(super) fn check_removal(conn: &Connection, item: &QueueItem, now: DateTime<Utc>) -> Result<()> {
     if keeps_item(conn, item)? {
-        return Err(in_flight_error(conn, item)?);
+        return Err(in_flight_error(conn, item, now)?);
     }
     Ok(())
 }
@@ -110,8 +119,8 @@ fn keeps_item(conn: &Connection, item: &QueueItem) -> Result<bool> {
 
 /// A run, gate or merge is in flight for `row`'s item, or the runner is starting one, its ticket's
 /// check included: `queue remove` refuses it. [`check_removal`], and what runkon's own removal
-/// refuses, for a `queue clear` that only lists.
-pub(super) fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
+/// refuses, for a `queue clear` that only lists. A claim counts while it is live at `now`.
+pub(super) fn in_flight(conn: &Connection, row: &Row, now: DateTime<Utc>) -> Result<bool> {
     if keeps_item(conn, &row.view)? {
         return Ok(true);
     }
@@ -128,7 +137,7 @@ pub(super) fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
         return Ok(true);
     }
     let claim = row.item.claim.as_ref();
-    let Some(claim) = claim.filter(|_| row.item.has_live_claim(Utc::now())) else {
+    let Some(claim) = claim.filter(|_| row.item.has_live_claim(now)) else {
         return Ok(false);
     };
     // One that ended under the claim is one the runner hasn't noticed yet.
@@ -312,12 +321,13 @@ mod tests {
     use runkon_queue::{ClaimEnd, ClaimOutcome, Claimant, QueueStore as _};
 
     use super::*;
+    use crate::queue::change::{clear_at, move_items_to_at, remove_item_at, remove_items_at};
     use crate::queue::hold::ItemHold;
     use crate::queue::{
-        clear, edit_item, insert_item, list_items, move_items_to, remove_item, remove_items,
-        set_state, CheckState, ItemCheck, QueuePlace, CHECK_WORKFLOW,
+        edit_item, insert_item, list_items, set_state, CheckState, ItemCheck, QueuePlace,
+        CHECK_WORKFLOW,
     };
-    use crate::test_helpers::{create_test_conn, insert_test_wf_run};
+    use crate::test_helpers::{create_test_conn, insert_test_wf_run, t0};
 
     /// The runner claims the item at `at`, for an hour.
     fn claim_at(conn: &Connection, item_id: &str, at: DateTime<Utc>) {
@@ -338,17 +348,17 @@ mod tests {
     }
 
     fn claim(conn: &Connection, item_id: &str) {
-        claim_at(conn, item_id, Utc::now());
+        claim_at(conn, item_id, t0());
     }
 
     fn is_claimed(conn: &Connection, item_id: &str) -> bool {
         let row = Stores::on(conn).unwrap().row(conn, item_id).unwrap();
-        row.unwrap().item.has_live_claim(Utc::now())
+        row.unwrap().item.has_live_claim(t0())
     }
 
     /// The run `run` ended with `status`, after any claim that the test makes.
     fn end_run(conn: &Connection, run: &str, status: &str) {
-        let at = (Utc::now() + Duration::minutes(1)).to_rfc3339();
+        let at = (t0() + Duration::minutes(1)).to_rfc3339();
         conn.execute(
             "UPDATE workflow_runs SET status = ?1, ended_at = ?2 WHERE id = ?3",
             [status, at.as_str(), run],
@@ -380,7 +390,7 @@ mod tests {
     }
 
     fn refusal(conn: &Connection, item_id: &str) -> String {
-        let err = remove_item(conn, item_id).unwrap_err().to_string();
+        let err = remove_item_at(conn, item_id, t0()).unwrap_err().to_string();
         assert_eq!(list_items(conn).unwrap().len(), 1, "{err}");
         err
     }
@@ -404,7 +414,7 @@ mod tests {
 
             let err = refusal(&conn, &id);
             assert!(err.contains("is being started"), "{state}: {err}");
-            let report = clear(&conn, &Config::default(), None, false).unwrap();
+            let report = clear_at(&conn, &Config::default(), None, false, t0()).unwrap();
             assert!(report.removed.is_empty(), "{state}");
             assert_eq!(report.in_flight.len(), 1, "{state}");
             assert!(is_claimed(&conn, &id), "{state}");
@@ -415,8 +425,8 @@ mod tests {
     fn a_claim_that_ran_out_keeps_nothing() {
         let conn = create_test_conn();
         let id = insert_item(&conn, "r1", "1");
-        claim_at(&conn, &id, Utc::now() - Duration::hours(2));
-        remove_item(&conn, &id).unwrap();
+        claim_at(&conn, &id, t0() - Duration::hours(2));
+        remove_item_at(&conn, &id, t0()).unwrap();
         assert!(list_items(&conn).unwrap().is_empty());
     }
 
@@ -439,7 +449,7 @@ mod tests {
         claim(&conn, &id);
         refusal(&conn, &id);
         claim_is_given_up(&conn, &id);
-        remove_item(&conn, &id).unwrap();
+        remove_item_at(&conn, &id, t0()).unwrap();
         assert!(list_items(&conn).unwrap().is_empty());
     }
 
@@ -449,17 +459,13 @@ mod tests {
         let row = stores.row(conn, item_id).unwrap().unwrap();
         let _ended = stores
             .queue
-            .end_claim(
-                row.item.claim.as_ref().unwrap(),
-                ClaimEnd::Succeeded,
-                Utc::now(),
-            )
+            .end_claim(row.item.claim.as_ref().unwrap(), ClaimEnd::Succeeded, t0())
             .unwrap();
     }
 
     #[test]
     fn an_item_whose_run_lost_its_engine_is_left_to_the_runner() {
-        let lease = |ago: i64| (Utc::now() - Duration::minutes(ago)).to_rfc3339();
+        let lease = |ago: i64| (t0() - Duration::minutes(ago)).to_rfc3339();
         // Right after the machine woke, a lease that ran out proves nothing yet.
         let expired_is_dead = ExpiredLeases::from_system() == ExpiredLeases::Trusted;
         for (status, owner, lease_until, died) in [
@@ -484,7 +490,7 @@ mod tests {
             assert_eq!(err.contains("its run's engine died"), died, "{case}: {err}");
             assert_eq!(err.contains("start the queue runner"), died, "{case}");
             assert!(err.contains("is running"), "{case}: {err}");
-            let report = clear(&conn, &Config::default(), None, true).unwrap();
+            let report = clear_at(&conn, &Config::default(), None, true, t0()).unwrap();
             assert_eq!(report.in_flight.len(), 1, "{case}");
         }
     }
@@ -498,7 +504,7 @@ mod tests {
             let id = insert_item(&conn, "r1", "1");
             run_item(&conn, &id, "run1", status);
             claim(&conn, &id);
-            assert_eq!(remove_item(&conn, &id).unwrap().id, id, "{status}");
+            assert_eq!(remove_item_at(&conn, &id, t0()).unwrap().id, id, "{status}");
             assert!(list_items(&conn).unwrap().is_empty(), "{status}");
         }
 
@@ -507,7 +513,7 @@ mod tests {
         run_item(&conn, &id, "run1", "cancelled");
         claim(&conn, &id);
         insert_item(&conn, "r1", "2");
-        let report = clear(&conn, &Config::default(), None, false).unwrap();
+        let report = clear_at(&conn, &Config::default(), None, false, t0()).unwrap();
         assert_eq!(report.removed.len(), 2);
         assert!(list_items(&conn).unwrap().is_empty());
     }
@@ -522,13 +528,13 @@ mod tests {
         let err = refusal(&conn, &id);
         assert!(err.contains("is being checked; wait"), "{err}");
         for dry_run in [true, false] {
-            let report = clear(&conn, &Config::default(), None, dry_run).unwrap();
+            let report = clear_at(&conn, &Config::default(), None, dry_run, t0()).unwrap();
             assert!(report.removed.is_empty(), "{dry_run}");
             assert_eq!(report.in_flight.len(), 1, "{dry_run}");
         }
 
         end_run(&conn, "check1", "cancelled");
-        remove_item(&conn, &id).unwrap();
+        remove_item_at(&conn, &id, t0()).unwrap();
         assert!(list_items(&conn).unwrap().is_empty());
     }
 
@@ -543,13 +549,13 @@ mod tests {
         claim(&conn, &starting);
 
         let all = [ended.clone(), idle.clone(), starting.clone()];
-        let err = remove_items(&conn, &all).unwrap_err().to_string();
+        let err = remove_items_at(&conn, &all, t0()).unwrap_err().to_string();
         assert!(err.contains("#3 is being started"), "{err}");
         assert_eq!(order(&conn), ["1", "2", "3"]);
         // Nor did it touch the claim of an item it could have removed.
         assert!(is_claimed(&conn, &ended));
 
-        let removed = remove_items(&conn, &[idle.clone(), ended.clone(), idle]).unwrap();
+        let removed = remove_items_at(&conn, &[idle.clone(), ended.clone(), idle], t0()).unwrap();
         let removed: Vec<&str> = removed
             .iter()
             .map(|i| i.ticket_source_id.as_str())
@@ -565,7 +571,7 @@ mod tests {
         insert_item(&conn, "r1", "2");
         let last = insert_item(&conn, "r1", "3");
         claim(&conn, &starting);
-        move_items_to(&conn, &[last], &QueuePlace::First).unwrap();
+        move_items_to_at(&conn, &[last], &QueuePlace::First, t0()).unwrap();
         assert_eq!(order(&conn), ["1", "3", "2"]);
         assert!(is_claimed(&conn, &starting));
     }
@@ -577,7 +583,7 @@ mod tests {
         let last = insert_item(&conn, "r1", "2");
         set_check(&conn, &checked, CheckState::Due, None);
         claim(&conn, &checked);
-        move_items_to(&conn, &[last], &QueuePlace::First).unwrap();
+        move_items_to_at(&conn, &[last], &QueuePlace::First, t0()).unwrap();
         assert_eq!(order(&conn), ["2", "1"]);
     }
 
@@ -586,10 +592,10 @@ mod tests {
         let conn = create_test_conn();
         insert_item(&conn, "r1", "1");
         insert_item(&conn, "r1", "2");
-        let err = move_items_to(&conn, &[], &QueuePlace::Last).unwrap_err();
+        let err = move_items_to_at(&conn, &[], &QueuePlace::Last, t0()).unwrap_err();
         assert!(err.to_string().contains("at least one"), "{err}");
         for unknown in [crate::new_id(), "no-id".to_string()] {
-            let err = move_items_to(&conn, &[unknown], &QueuePlace::First).unwrap_err();
+            let err = move_items_to_at(&conn, &[unknown], &QueuePlace::First, t0()).unwrap_err();
             assert!(err.to_string().contains("not found"), "{err}");
         }
         assert_eq!(order(&conn), ["1", "2"]);

@@ -341,6 +341,7 @@ impl PoolStore for RunPoolStore {
 mod tests {
     use super::super::item::{merge_pool, pool_specs, EXTERNAL_POOL};
     use super::*;
+    use crate::test_helpers::t0;
 
     fn config(pools: &[(&str, u32)]) -> QueueConfig {
         QueueConfig {
@@ -363,19 +364,19 @@ mod tests {
     /// What a starting runner does.
     fn start(db: &Path, config: &QueueConfig) {
         let store = SqlitePoolStore::open(db, pool_specs(config)).unwrap();
-        reset_unlisted_pools(db, &store, config, Utc::now()).unwrap();
+        reset_unlisted_pools(db, &store, config, t0()).unwrap();
     }
 
     fn take(store: &dyn PoolStore, pool: &PoolKey, run: &str) -> Result<bool, PoolError> {
         let holder = Holder::run(run, "verify");
         store
-            .acquire(pool, &holder, 0, Duration::minutes(5), Utc::now())
+            .acquire(pool, &holder, 0, Duration::minutes(5), t0())
             .map(|place| place.is_some())
     }
 
     fn size(db: &Path, pool: &PoolKey) -> Option<u32> {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
-        let mut status = store.status(Utc::now()).unwrap().into_iter();
+        let mut status = store.status(t0()).unwrap().into_iter();
         status.find(|s| s.pool == *pool)?.capacity
     }
 
@@ -426,14 +427,14 @@ mod tests {
         let agent = PoolKey::new("agent");
         let next = |step: &str| {
             let holder = Holder::run("r1", step);
-            let place = store.reacquire(&agent, &holder, 0, Duration::minutes(5), Utc::now());
+            let place = store.reacquire(&agent, &holder, 0, Duration::minutes(5), t0());
             place.unwrap().is_some()
         };
         assert!(take(&store, &agent, "r1").unwrap());
         assert!(next("implement"));
-        store.set_capacity(&agent, 0, None, Utc::now()).unwrap();
+        store.set_capacity(&agent, 0, None, t0()).unwrap();
         assert!(!next("check-plan"));
-        store.reset_capacity(&agent, Utc::now()).unwrap();
+        store.reset_capacity(&agent, t0()).unwrap();
         assert!(next("check-plan"));
     }
 
@@ -450,7 +451,7 @@ mod tests {
             for run in ["r1", "r2", "r3", "r4", "r5"] {
                 assert!(take(&store, &external, run).unwrap(), "{run}");
             }
-            let status = store.status(Utc::now()).unwrap();
+            let status = store.status(t0()).unwrap();
             let status = status.iter().find(|s| s.pool == external).unwrap();
             assert!(status.external && status.unlimited, "{status:?}");
             assert_eq!((status.capacity, status.places.len()), (None, 5));
@@ -478,18 +479,18 @@ mod tests {
         let (simulator, board) = (PoolKey::new("simulator"), PoolKey::new("board"));
         let merge = merge_pool("alpha", "main");
         let store = SqlitePoolStore::open(&db, Vec::new()).unwrap();
-        store.set_capacity(&board, 4, None, Utc::now()).unwrap();
+        store.set_capacity(&board, 4, None, t0()).unwrap();
         assert!(take(&store, &merge, "m1").unwrap());
 
         start(&db, &config(&[]));
 
         assert_eq!(size(&db, &simulator), Some(1));
         assert_eq!(size(&db, &board), Some(4), "a size set live stays");
-        store.reset_capacity(&board, Utc::now()).unwrap();
+        store.reset_capacity(&board, t0()).unwrap();
         assert_eq!(size(&db, &board), Some(1));
         // The merge pools are still sized by their pattern.
         store
-            .set_capacity(&PoolKey::new("merge:*"), 2, None, Utc::now())
+            .set_capacity(&PoolKey::new("merge:*"), 2, None, t0())
             .unwrap();
         assert_eq!(size(&db, &merge), Some(2));
     }
@@ -509,7 +510,7 @@ mod tests {
             capacity: Some(3),
             for_: None,
         };
-        assign(&conn, &config(&[]), &request, Utc::now()).unwrap();
+        assign(&conn, &config(&[]), &request, t0()).unwrap();
         let reviews = PoolKey::new("reviews");
         start(&db, &config(&[]));
         assert_eq!(size(&db, &reviews), Some(3));

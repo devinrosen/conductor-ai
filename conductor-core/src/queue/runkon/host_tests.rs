@@ -47,7 +47,7 @@ use crate::queue::check;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
 use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
 use crate::queue::{
-    find_repo, merge_def, park_kind, suspend_for_place, AfterAnswer, CheckState, GateAnswer,
+    find_repo, merge_def, park_kind, suspend_for_place_at, AfterAnswer, CheckState, GateAnswer,
     ItemHold, MergeLookup, ParkKind, ParkedFrom, QueueItem, QueueState, SignOff, CHECK_WORKFLOW,
     DEFAULT_WORKFLOW,
 };
@@ -128,6 +128,8 @@ type CleanHook =
 
 struct FakeLauncher {
     pools: Arc<SqlitePoolStore>,
+    /// The fixture's time, which the runs start and take their places at.
+    clock: Mutex<DateTime<Utc>>,
     fake: Mutex<Fake>,
     on_worktree: Mutex<Option<WorktreeHook>>,
     /// What every base check gives when polled; `None` keeps it running.
@@ -167,7 +169,7 @@ fn decision(workflow: &str, admitted: bool, resets_at: Option<DateTime<Utc>>) ->
             resets_at_local: None,
         }),
         seven_day: None,
-        checked_at: Utc::now().to_rfc3339(),
+        checked_at: crate::test_helpers::t0().to_rfc3339(),
         probed: false,
         probe_error: None,
         message: "over the 5-hour threshold".into(),
@@ -205,6 +207,10 @@ impl FakeLauncher {
         self.fake.lock().unwrap()
     }
 
+    fn now(&self) -> DateTime<Utc> {
+        *self.clock.lock().unwrap()
+    }
+
     /// The run takes the item's place over, as its engine does.
     fn take_over(&self, place: Option<&Place>, run_id: &str) {
         let Some(place) = place else {
@@ -216,7 +222,7 @@ impl FakeLauncher {
                 place,
                 &Holder::run(run_id, "start"),
                 Duration::days(30),
-                Utc::now(),
+                self.now(),
             )
             .unwrap();
         assert!(taken.is_applied(), "run {run_id}'s place was gone");
@@ -337,6 +343,7 @@ impl QueueLauncher for FakeLauncher {
                 .clone()
             }
         };
+        set_started_at(conn, &run, self.now());
         // What tells a merge that gives its place up at a gate from one that keeps it.
         let merge = (request.workflow == MERGE_WORKFLOW)
             .then(|| merge_def(conn, config, request.item).ok())
@@ -383,7 +390,7 @@ impl QueueLauncher for FakeLauncher {
         set_status(conn, run_id, "running");
         // The runner has the place already when it resumes a run because it got one.
         if let (Some(gate), ResumeReason::Died) = (&resume.gate_place, &resume.reason) {
-            take_gate_place(conn, &self.pools, run_id, gate, Utc::now());
+            take_gate_place(conn, &self.pools, run_id, gate, self.now());
         }
         Ok(())
     }
@@ -583,12 +590,22 @@ fn take_gate_place(
         )
         .unwrap();
     if place.is_none() {
-        suspend_for_place(conn, run_id, &gate.pool, "sync-base");
+        suspend_for_place_at(conn, run_id, &gate.pool, "sync-base", now);
     }
 }
 
-/// Give `run_id` a completed `review-pr` child whose aggregator says `approved`.
-fn write_review(conn: &Connection, run_id: &str, approved: bool) {
+/// The run `run_id` started at `at`.
+fn set_started_at(conn: &Connection, run_id: &str, at: DateTime<Utc>) {
+    conn.execute(
+        "UPDATE workflow_runs SET started_at = ?2 WHERE id = ?1",
+        [run_id, &at.to_rfc3339()],
+    )
+    .unwrap();
+}
+
+/// Give `run_id` a completed `review-pr` child, started at `now`, whose aggregator says
+/// `approved`.
+fn write_review(conn: &Connection, run_id: &str, approved: bool, now: DateTime<Utc>) {
     let worktree: String = conn
         .query_row(
             "SELECT worktree_id FROM workflow_runs WHERE id = ?1",
@@ -604,6 +621,7 @@ fn write_review(conn: &Connection, run_id: &str, approved: bool) {
         Some(run_id),
         None,
     );
+    set_started_at(conn, &review, now);
     conn.execute(
         "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
          position, started_at, iteration, structured_output) \
@@ -725,7 +743,7 @@ impl Fixture {
             max_rounds: 1,
             ..RunnerConfig::default()
         };
-        Self::build_on(config, runner, Utc::now())
+        Self::build_on(config, runner, crate::test_helpers::t0())
     }
 
     /// [`Self::build`] with the runner's settings `runner`, its clock starting at `now`.
@@ -741,6 +759,7 @@ impl Fixture {
         let pools = Arc::new(SqlitePoolStore::open(&db, pool_specs(&config.queue)).unwrap());
         let launcher = Arc::new(FakeLauncher {
             pools: pools.clone(),
+            clock: Mutex::new(now),
             fake: Mutex::default(),
             on_worktree: Mutex::default(),
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
@@ -825,12 +844,17 @@ impl Fixture {
     // The clock
     // ---------------------------------------------------------------------------------
 
+    fn set_now(&self, now: DateTime<Utc>) {
+        self.now.set(now);
+        *self.launcher.clock.lock().unwrap() = now;
+    }
+
     fn advance(&self, secs: i64) {
-        self.now.set(self.now.get() + Duration::seconds(secs));
+        self.set_now(self.now.get() + Duration::seconds(secs));
     }
 
     fn advance_ms(&self, ms: i64) {
-        self.now.set(self.now.get() + Duration::milliseconds(ms));
+        self.set_now(self.now.get() + Duration::milliseconds(ms));
     }
 
     /// One poll, a second after the last.
@@ -991,7 +1015,7 @@ impl Fixture {
     /// `queue hold <n> --after <other>`: runkon's hold on item `n`'s merge phase.
     fn hold(&self, n: usize, other: usize) {
         let (item, after) = (format!("alpha#{n}"), format!("alpha#{other}"));
-        crate::queue::hold_item(&self.conn, &item, &after).unwrap();
+        crate::queue::hold_item_at(&self.conn, &item, &after, self.now.get()).unwrap();
     }
 
     /// `queue hold <n> --clear`.
@@ -1166,7 +1190,7 @@ impl Fixture {
 
     /// Give `run_id` a completed `review-pr` child whose aggregator says `approved`.
     fn review(&self, run_id: &str, approved: bool) {
-        write_review(&self.conn, run_id, approved);
+        write_review(&self.conn, run_id, approved, self.now.get());
     }
 
     /// End item `n`'s ticket run as completed with an approved review.
@@ -1270,7 +1294,13 @@ impl Fixture {
 
     /// The engine of the ticket run `run_id` finds no free place for its next agent step.
     fn suspend_for_agent(&self, run_id: &str) {
-        suspend_for_place(&self.conn, run_id, &PoolKey::new(AGENT_POOL), "implement");
+        suspend_for_place_at(
+            &self.conn,
+            run_id,
+            &PoolKey::new(AGENT_POOL),
+            "implement",
+            self.now.get(),
+        );
     }
 
     /// The process of `run_id` is gone, and its lease has run out.
@@ -1285,7 +1315,7 @@ impl Fixture {
     }
 
     fn end_run(&self, run_id: &str, status: &str, error: &str, ago_secs: i64) {
-        let ended = Utc::now() - Duration::seconds(ago_secs);
+        let ended = self.now.get() - Duration::seconds(ago_secs);
         self.conn
             .execute(
                 "UPDATE workflow_runs SET status = ?2, error = ?3, ended_at = ?4 WHERE id = ?1",
@@ -1326,7 +1356,7 @@ impl Fixture {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let reset = (Utc::now() + Duration::hours(1)).timestamp();
+        let reset = (self.now.get() + Duration::hours(1)).timestamp();
         let at = DateTime::parse_from_rfc3339(&started).unwrap() + Duration::seconds(1);
         insert_test_agent_run_with(
             &self.conn,

@@ -5,7 +5,7 @@ use super::*;
 use crate::queue::{edit_item, insert_item, park_item, seed_runner, set_state, ParkedFrom};
 use crate::test_helpers::{
     create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step,
-    insert_test_worktree,
+    insert_test_worktree, t0,
 };
 
 /// The definition of a workflow whose only step is `body`.
@@ -59,7 +59,7 @@ fn resume(
     run_id: &str,
     options: &ResumeOptions,
 ) -> std::result::Result<ResumedRun, ResumeError> {
-    resume_run(conn, &no_probe(), run_id, options)
+    resume_run_at(conn, &no_probe(), run_id, options, t0())
 }
 
 /// What the caller is told to start.
@@ -129,22 +129,21 @@ fn a_failed_or_stopped_run_is_the_callers_to_resume_with_what_was_asked() {
 #[test]
 fn a_running_run_is_resumed_only_when_its_engine_is_gone() {
     let conn = with_run("running");
-    set(
-        &conn,
-        "owner_token = 'engine', lease_until = datetime('now', '-60 seconds')",
-    );
+    let lease = |secs: i64| (t0() + Duration::seconds(secs)).format("%Y-%m-%d %H:%M:%S");
+    let ran_out = format!("owner_token = 'engine', lease_until = '{}'", lease(-60));
+    set(&conn, &ran_out);
     assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
 
-    for lease in [
+    for held in [
         // A live engine.
-        "owner_token = 'engine', lease_until = datetime('now', '+60 seconds')",
+        format!("owner_token = 'engine', lease_until = '{}'", lease(60)),
         // Just started or resumed, and not taken by its engine yet.
-        "owner_token = NULL, lease_until = datetime('now', '+60 seconds')",
-        "owner_token = NULL, lease_until = NULL",
+        format!("owner_token = NULL, lease_until = '{}'", lease(60)),
+        "owner_token = NULL, lease_until = NULL".to_string(),
     ] {
-        set(&conn, lease);
+        set(&conn, &held);
         let (reason, message) = refused(&conn, "run1", &plain());
-        assert_eq!(reason, ResumeRefusal::Held, "{lease}");
+        assert_eq!(reason, ResumeRefusal::Held, "{held}");
         assert!(message.contains("already running"), "{message}");
     }
 }
@@ -242,7 +241,8 @@ fn a_run_that_does_not_fit_in_the_usage_window_is_refused_unless_forced() {
         [definition("call developer")],
     )
     .unwrap();
-    let resets = (Utc::now() + Duration::days(3)).timestamp();
+    let now = t0();
+    let resets = (now + Duration::days(3)).timestamp();
     let reading = crate::usage::parse_rate_limit_event(&json!({
         "type": "rate_limit_event",
         "rate_limit_info": {
@@ -251,9 +251,9 @@ fn a_run_that_does_not_fit_in_the_usage_window_is_refused_unless_forced() {
         },
     }))
     .unwrap();
-    crate::usage::record_reading(&conn, None, &reading, Utc::now()).unwrap();
+    crate::usage::record_reading(&conn, None, &reading, now).unwrap();
 
-    let error = resume(&conn, "run1", &plain()).unwrap_err();
+    let error = resume_run_at(&conn, &no_probe(), "run1", &plain(), now).unwrap_err();
     let ResumeError::Failed(ConductorError::UsageAdmissionRefused(decision)) = error else {
         panic!("not refused for the usage: {error}");
     };
@@ -263,7 +263,11 @@ fn a_run_that_does_not_fit_in_the_usage_window_is_refused_unless_forced() {
         force: true,
         ..plain()
     };
-    match allowed(&conn, "run1", &force).usage_admission {
+    let start = match resume_run_at(&conn, &no_probe(), "run1", &force, now).unwrap() {
+        ResumedRun::Caller(start) => start,
+        other => panic!("not the caller's to resume: {other:?}"),
+    };
+    match start.usage_admission {
         UsageAdmission::Admitted(decision) => assert!(decision.forced),
         other => panic!("the forced start has no decision: {other:?}"),
     }
@@ -361,7 +365,7 @@ fn a_queued_run_is_resumed_by_the_queues_rules_only() {
 fn waiting_for_reset(pid: Option<u32>) -> (Connection, String, String) {
     let (conn, id) = queued();
     set_state(&conn, &id, QueueState::Running, None).unwrap();
-    let reset = Utc::now() + Duration::hours(2);
+    let reset = t0() + Duration::hours(2);
     conn.execute(
         "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2 WHERE id = 'run1'",
         rusqlite::params![reset.to_rfc3339(), pid],

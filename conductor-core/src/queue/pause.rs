@@ -562,6 +562,80 @@ mod tests {
         assert_eq!(read_pause_at(&conn, now).unwrap(), None, "nothing stored");
     }
 
+    // #4448: the pause's `until` is computed from its `now`, and the hook that checks the
+    // 30-day limit must use that `now` too. The pause is made at a fixed time far ahead of the
+    // real clock, so a check that read the clock again would see the clock gone back by decades
+    // and the 30 days as far more: before the fix this was refused every time.
+    #[test]
+    fn a_thirty_day_pause_is_accepted_when_the_clock_goes_back() {
+        let conn = create_test_conn();
+        let now = at("2100-01-01T00:00:00Z");
+        let pause = pause_queue(
+            &conn,
+            &PauseRequest {
+                for_: Some("30d".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let until = at("2100-01-31T00:00:00Z");
+        assert_eq!(until, now + Duration::seconds(PAUSE_MAX_SECS));
+        assert_eq!(pause.since, now.to_rfc3339());
+        assert_eq!(pause.until.as_deref(), Some(until.to_rfc3339().as_str()));
+        let stored = read_pause_at(&conn, now).unwrap().unwrap();
+        assert_eq!(stored.since, now.to_rfc3339());
+        assert_eq!(stored.until.as_deref(), Some(until.to_rfc3339().as_str()));
+    }
+
+    /// The hook refuses a pause that runkon is asked for directly (as the API's route does) when
+    /// it ends more than 30 days after the change's `now`, and takes one of exactly 30 days. `--for`
+    /// can't reach the hook with a longer pause: its length is refused first.
+    #[test]
+    fn a_pause_over_thirty_days_is_refused_by_the_hook() {
+        let conn = create_test_conn();
+        let now = at("2026-01-01T00:00:00Z");
+        let request = |until| runkon_ops::PauseRequest {
+            reason: "release".into(),
+            until: Some(until),
+            allow: PauseAllow::StartedRuns,
+        };
+        let longest = at("2026-01-31T00:00:00Z");
+        let err = crate::queue::ops::command_at(&conn, None, None, now)
+            .unwrap()
+            .pause(&request(longest + Duration::seconds(1)), now)
+            .expect_err("refused");
+        let refusal = err.refusal().expect("a refusal");
+        assert_eq!(refusal.code, runkon_ops::RefusalCode::InvalidPause);
+        assert!(
+            refusal.message.contains("a pause lasts at most 30 days"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(read_pause_at(&conn, now).unwrap(), None, "nothing stored");
+
+        crate::queue::ops::command_at(&conn, None, None, now)
+            .unwrap()
+            .pause(&request(longest), now)
+            .unwrap();
+        let stored = read_pause_at(&conn, now).unwrap().unwrap();
+        assert_eq!(stored.reason.as_deref(), Some("release"));
+        assert_eq!(stored.since, now.to_rfc3339());
+        assert_eq!(stored.until.as_deref(), Some(longest.to_rfc3339().as_str()));
+    }
+
+    #[test]
+    fn the_pause_limit_is_thirty_days_exactly() {
+        let now = at("2026-01-01T00:00:00Z");
+        let longest = at("2026-01-31T00:00:00Z");
+        assert_eq!(over_limit("r", Some(longest), now), None);
+        assert_eq!(over_limit("r", None, now), None);
+        assert_eq!(
+            over_limit("r", Some(longest + Duration::seconds(1)), now).as_deref(),
+            Some("a pause lasts at most 30 days")
+        );
+    }
+
     #[test]
     fn a_refused_pause_length_says_why() {
         for (length, words) in [

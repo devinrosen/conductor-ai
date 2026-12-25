@@ -602,8 +602,9 @@ mod tests {
         };
 
         let shown: Value = serde_json::from_str(&text(&report("1.2.0", "alpha"))).unwrap();
-        // It is merged, so the time of the call changes nothing.
-        let now = chrono::Utc::now();
+        // It is merged, so the time of the call changes nothing: the tool reads the real clock,
+        // and core's report at a fixed time a day after it was queued is the same.
+        let now = queued + chrono::Duration::days(1);
         let core = queue::milestone_report(&c.conn, &c.config, "alpha", "1.2.0", now).unwrap();
         assert_eq!(shown, serde_json::to_value(core.unwrap()).unwrap());
         assert_eq!(shown["wall_ms"], 50 * 60_000);
@@ -635,12 +636,14 @@ mod tests {
         assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
     }
 
-    /// [`seeded`], with the pools of the contract fixture.
+    /// [`seeded`], with the pools of the contract fixture. The pool tools read the real clock,
+    /// so the fixture is seeded at it, read once: its leases last hours past it.
     fn with_pools() -> (TestDb, Conductor) {
         use conductor_core::test_helpers::queue_fixture as fx;
         let (file, c) = make_test_conductor();
-        let fixture = fx::seed(&c.conn);
-        fx::pools(&c.conn, &fixture);
+        let now = chrono::Utc::now();
+        let fixture = fx::seed_at(&c.conn, now);
+        fx::pools_at(&c.conn, &fixture, now);
         (file, c)
     }
 
@@ -1291,9 +1294,15 @@ mod tests {
         let (_f, c) = make_test_conductor();
         assert!(text(&tool_queue_stop(&c)).contains("No queue runner is running"));
 
-        // This (live) process is the runner.
+        // This (live) process is the runner. The tools read the real clock (#4448).
         let lease = chrono::Duration::hours(1);
-        queue::seed_runner(&c.conn, std::process::id(), "test", lease);
+        queue::seed_runner_at(
+            &c.conn,
+            std::process::id(),
+            "test",
+            lease,
+            chrono::Utc::now(),
+        );
         let status = status_json(&c, false);
         assert_eq!(status["runner"]["running"], true);
         assert_eq!(status["runner"]["pid"], std::process::id());

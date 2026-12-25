@@ -67,7 +67,7 @@ use crate::queue::{
 };
 use crate::repo::{slug_by_id, Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
-use crate::workflow::{classify_run, get_run_place, set_run_place, RunClass};
+use crate::workflow::{classify_run_at, get_run_place, set_run_place, RunClass};
 
 type HostResult<T> = std::result::Result<T, QueueError>;
 
@@ -1471,7 +1471,7 @@ impl ConductorQueueHost {
         run_id: &str,
     ) -> HostResult<RunVerdict> {
         let conn = self.conn()?;
-        let class = classify_run(&conn, run_id).map_err(host_error)?;
+        let class = classify_run_at(&conn, run_id, self.now()).map_err(host_error)?;
         match phase.name.as_str() {
             CHECK_PHASE => self.check_is_over(&conn, item, run_id, class),
             PREPARE_PHASE => self.merge_is_over(&conn, item, run_id, PREPARE_WORKFLOW, class),
@@ -1888,7 +1888,8 @@ impl ConductorQueueHost {
             let Some(run_id) = other.workflow_run_id.as_deref() else {
                 continue;
             };
-            if classify_run(conn, run_id).map_err(host_error)? == RunClass::Completed {
+            if classify_run_at(conn, run_id, self.now()).map_err(host_error)? == RunClass::Completed
+            {
                 return Ok(Some(format!("{}'s run just ended", other.label())));
             }
         }
