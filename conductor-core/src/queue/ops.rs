@@ -64,7 +64,7 @@ use super::runkon::item::{
     MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
 };
 use super::runkon::mapping::{
-    is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
+    in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
 };
 use super::runner::{runner_status_with, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
@@ -461,6 +461,16 @@ fn retried(
         action,
         outcome,
     };
+    // A retry in the `handoff` phase (#4076) resumes or runs again the hand-off's workflow, where
+    // runkon's own retry put it. The view knows no such phase: mapped from it, the retry would
+    // start the ticket run instead.
+    if in_handoff(stored) && !matches!(changed.phase, PhaseState::Done { .. }) {
+        let mut item = changed.clone();
+        item.payload.resume_from_step = None;
+        item.payload.transient_retries = 0;
+        item.payload.transient_retry_at = None;
+        return Ok((item, made));
+    }
     Ok((remap(conn, &row.item, &view, now)?, made))
 }
 
