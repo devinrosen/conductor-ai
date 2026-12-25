@@ -432,6 +432,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -521,6 +522,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -699,6 +701,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -803,6 +806,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -903,6 +907,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -1008,6 +1013,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -1099,6 +1105,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -2855,6 +2862,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": null,
         "display": {
@@ -3147,6 +3155,7 @@
         "being_fixed": null,
         "blocker_warnings": [],
         "check": null,
+        "cost_usd": 0.0,
         "created_at": "<time>",
         "delayed_step": {
           "description": "verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",

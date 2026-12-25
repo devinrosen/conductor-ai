@@ -6305,6 +6305,76 @@ fn queue_wait_exit_codes_and_json() {
     assert_eq!(json["outcome"], "timeout");
     assert_eq!(json["remaining"], 1);
 
+    // `--cost-cap` (#3998): the running item's run is under the cap, its child run takes it over.
+    th::insert_test_wf_run(&conn, "run2", "ticket-to-pr", "running", None);
+    th::insert_test_wf_run(&conn, "child2", "iterate-pr", "running", None);
+    conn.execute_batch(
+        "UPDATE workflow_runs SET lease_until = datetime('now', '+1 hour') \
+             WHERE id IN ('run2', 'child2');
+         UPDATE workflow_runs SET parent_workflow_run_id = 'run2' WHERE id = 'child2';
+         UPDATE workflow_runs SET parent_run_id = id || '-agent' WHERE id IN ('run2', 'child2');
+         INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, cost_usd,
+             parent_run_id)
+         VALUES ('agent-run2', 'w', 'p', 'completed', '2026-01-01T00:00:00Z',
+                 '2026-01-01T00:01:00Z', 12.0, 'run2-agent'),
+                ('agent-child2', 'w', 'p', 'completed', '2026-01-01T00:00:00Z',
+                 '2026-01-01T00:01:00Z', 9.5, 'child2-agent');",
+    )
+    .unwrap();
+    queue::set_run(&conn, &busy, "run2").unwrap();
+    let cost_cap = |cap: &str, code: i32| -> serde_json::Value {
+        let out = conductor_cmd(home.path())
+            .args([
+                "queue",
+                "wait",
+                "--json",
+                "--repo",
+                "alpha",
+                "--timeout",
+                "0",
+            ])
+            .args(["--cost-cap", cap])
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let json = cost_cap("20", 8);
+    assert_eq!(json["outcome"], "over_cost");
+    assert_eq!(json["cost_cap"], 20.0);
+    let item = &json["items"][0];
+    assert_eq!(item["id"], busy.as_str());
+    assert_eq!(item["cause"], "over_cost");
+    assert_eq!(item["run_id"], "run2");
+    assert_eq!(item["cost_usd"], 21.5);
+    assert_eq!(cost_cap("25", 2)["outcome"], "timeout");
+    // Without the flag no cost ends the wait.
+    assert_eq!(wait("alpha", 2)["outcome"], "timeout");
+    conductor_cmd(home.path())
+        .args(["queue", "wait", "--cost-cap=-5", "--timeout", "0"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--cost-cap"));
+
+    // `queue status --json` shows the same cost, child run included.
+    let out = conductor_cmd(home.path())
+        .args(["queue", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let shown = status["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == busy.as_str())
+        .unwrap();
+    assert_eq!(shown["cost_usd"], 21.5);
+
     queue::stop_seeded_runner(&conn);
     let json = wait("alpha", 6);
     assert_eq!(json["outcome"], "runner_gone");

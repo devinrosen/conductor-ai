@@ -126,12 +126,14 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             timeout,
             exit_on,
             ignore,
+            cost_cap,
             json,
         } => {
             let mut opts = queue::QueueWaitOptions {
                 repos: repo,
                 timeout: timeout.map(std::time::Duration::from_secs),
                 ignore,
+                cost_cap,
                 ..Default::default()
             };
             if !exit_on.is_empty() {
@@ -1284,6 +1286,7 @@ mod tests {
             delayed_step: None,
             running_step: None,
             waiting_external: None,
+            cost_usd: None,
         })
     }
 

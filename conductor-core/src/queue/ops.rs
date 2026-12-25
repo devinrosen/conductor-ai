@@ -69,9 +69,9 @@ use super::runkon::mapping::{
 use super::runner::{runner_status_with, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{
-    after, find_repo, get_item, merged_reason, milestone_base_on_origin, pause, refuse_umbrellas,
-    resolve_ticket, runner, GhMergeLookup, MergeLookup, QueueItem, QueueState, QueueStatus,
-    QueueStatusItem, DEFAULT_WORKFLOW,
+    after, cost, find_repo, get_item, merged_reason, milestone_base_on_origin, pause,
+    refuse_umbrellas, resolve_ticket, runner, GhMergeLookup, MergeLookup, QueueItem, QueueState,
+    QueueStatus, QueueStatusItem, DEFAULT_WORKFLOW,
 };
 use crate::config::Config;
 use crate::db;
@@ -739,6 +739,10 @@ impl State<'_> {
             run_status,
             delayed_step,
             running_step: running_step(conn, &item),
+            cost_usd: cost::item_cost(conn, &item).unwrap_or_else(|e| {
+                tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
+                None
+            }),
             item,
         }))
     }

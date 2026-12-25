@@ -881,15 +881,23 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_queue_wait",
-            "Block until the milestone queue needs a person, a step takes longer than \
-             usual, or nothing is left to run. Reads the database, and writes only which slow and \
-             stalled steps it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
+            "Block until the milestone queue needs a person, an item costs more than `cost_cap`, \
+             a step takes longer than usual, the runner holds new starts for the usage limit, or \
+             nothing is left to run. Reads the database, and writes only which slow and stalled \
+             steps and which usage hold it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
              waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
              ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
              another doesn't count), nothing_to_run, stalled (a step is past its usual time \
              and makes no progress: an agent, or a script that reported progress and then went \
-             silent), slow (a step takes longer than usual for its repo), runner_gone (items are left but no runner is \
-             running: conductor_queue_run) or timeout (call again). `items` names every item \
+             silent), slow (a step takes longer than usual for its repo), over_cost (with \
+             `cost_cap`: a running, gated, preparing or merging item's runs and their child runs \
+             have recorded more than the cap; the item's `cost_usd`, its `run_id` and the \
+             `cost_cap` are in the JSON; nothing was stopped, and the next wait returns it again \
+             until the item is retried, removed or the cap is raised), usage_hold (the runner \
+             holds new starts until `usage_hold.resets_at`; nothing to do, and each reset time is \
+             returned once, whoever waits), runner_gone (items are left but no runner is \
+             running: conductor_queue_run) or timeout (call again). A gate goes first, then a \
+             failed item, then over_cost, then a stalled or slow step, then usage_hold. `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
@@ -945,9 +953,17 @@ fn all_tools() -> Vec<Tool> {
                     "exit_on",
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
-                     runner-gone, as an array of strings or comma-separated (default: all of \
-                     them). A timeout always ends the wait. Leaving out done can wait until the \
-                     timeout once the queue is empty",
+                     runner-gone, over-cost, usage-hold, as an array of strings or \
+                     comma-separated (default: all of them). A timeout always ends the wait. \
+                     Leaving out done can wait until the timeout once the queue is empty",
+                    false,
+                ),
+                (
+                    "cost_cap",
+                    "number",
+                    "Return over_cost when a running, gated, preparing or merging item's runs, \
+                     with their child runs, have recorded more than this many US dollars (the \
+                     sum `conductor workflow run-stats` reports); 0 or more. Default: no cap",
                     false,
                 ),
                 (

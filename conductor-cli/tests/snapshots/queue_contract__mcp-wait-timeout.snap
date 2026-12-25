@@ -1,6 +1,7 @@
 {
   "content": [
     {
+      "cost_cap": null,
       "items": [],
       "nothing_to_ignore": [],
       "outcome": "timeout",
@@ -24,6 +25,7 @@
         "started_at": "<time>",
         "stop_requested_at": null
       },
+      "usage_hold": null,
       "waited_secs": 0
     }
   ],

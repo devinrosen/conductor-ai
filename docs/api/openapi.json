@@ -4559,6 +4559,14 @@
               }
             ]
           },
+          "cost_usd": {
+            "description": "What the item has cost so far, in US dollars (#3998): its ticket run (`workflow_run_id`),\nits `prepare-merge` run and its merge run, each with every run it called, the sum\n`conductor workflow run-stats` reports. `0` while nothing is recorded yet. Only an item\nthat is `running`, `gated`, `approved`, `preparing`, `prepared`, `merging` or `merged`\nhas it; it is absent for the other states.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string"
           },
