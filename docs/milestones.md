@@ -38,6 +38,8 @@ For a milestone [paired with a runkon milestone](#pairing-with-a-runkon-mileston
    conductor queue add conductor-ai --milestone X.Y.Z
    ```
 
+   While the release before it is still finishing, queue the milestone behind it instead, without cutting step 1's branch: `conductor queue add conductor-ai --milestone X.Y.Z --after-release <the current version>`. Its items wait until that release ships, then the runner cuts `release/X.Y.Z` from the updated `main` and starts them ([Waiting for a release to ship](queue.md#waiting-for-a-release-to-ship)).
+
    It prints `base: release/X.Y.Z (the milestone's release branch)` first. Without step 1's branch on origin it refuses, adds nothing and names the `git push` that cuts it; `--base <branch>` chooses another base. `--base main` is refused while the release branch exists, unless `--force-base`. Check `base_branch` in the result. An item queued against the wrong base can be taken out with `conductor queue remove` before its check or run starts, and added again.
 6. **Start the runner** (`conductor queue run`; it reports itself if it already runs), then watch with `conductor queue wait --repo conductor-ai --json`. Each ticket gets its ready check first: a ticket held as not ready lists its questions, answered with a comment on the issue.
 

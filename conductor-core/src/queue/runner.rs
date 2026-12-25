@@ -30,6 +30,7 @@ use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
 use super::pools::{live_sizes, pool_processes, LivePoolSize, PoolProcess};
+use super::release_wait::{NeedsConductor, QueueRelease};
 use super::store::Stores;
 use super::{readiness, MergeLookup, QueueItem, QueueState, SignOff};
 use crate::config::Config;
@@ -185,6 +186,11 @@ pub struct RunnerStatus {
     /// The process that serves runs started outside the queue that wait for a place, while no
     /// queue runner does (#4086). It starts no queued work. `null` when there is none.
     pub outside_runner: Option<OutsideRunner>,
+    /// The releases that queued items wait for (`conductor queue add --after-release`) or target
+    /// (`release/<version>`), as the runner last found them (#3819): whether each shipped, its
+    /// milestone's open issues, those not queued, and whether it is ready to ship. Empty when
+    /// there are none.
+    pub releases: Vec<QueueRelease>,
 }
 
 /// How long the runner's lease lasts. The runner renews it at every poll and during a long one,
@@ -217,6 +223,12 @@ pub(super) struct RunnerNotes {
     pub(super) hold_message: Option<String>,
     /// The first error of the last poll.
     pub(super) last_error: Option<String>,
+    /// The releases the queue's items wait for or target (#3819), as the runner last found them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) releases: Vec<QueueRelease>,
+    /// The branches whose pipeline base needs a newer conductor than the runner (#3819).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) needs_conductor: Vec<NeedsConductor>,
 }
 
 /// The stored notes; notes that can't be read count as none.
@@ -263,6 +275,7 @@ pub fn runner_status_with(
         pool_processes: pool_processes(&views),
         queue_stopped_at: read_stopped(conn)?,
         outside_runner: outside_runner_with(conn, now, alive)?,
+        releases: notes.releases,
         ..RunnerStatus::default()
     };
     if let Some(record) = record {

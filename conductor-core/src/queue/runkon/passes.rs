@@ -25,6 +25,12 @@
 //!     pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An
 //!     item stored before the `prepare` phase is moved into it. One that a runner before 0.45.0
 //!     parked to send it back to `prepare` goes there (#4351).
+//! 11. About once a minute, the releases the items wait for or target are watched (#3819): a
+//!     release whose PR merged and whose tag is on the default branch has shipped, and the next
+//!     release's branch is created or accepted for the items added `--after-release`, or they
+//!     park when it lacks the release. A release with no open issue left is announced as ready
+//!     to ship. The branches whose pipeline base needs a newer conductor are found, so that their
+//!     items wait for it.
 //!
 //! After it: the approved items are put in their phase again (10), as the poll moves items on,
 //! then base checks are queued for the merges it recorded, what the poll found of each item's
@@ -50,6 +56,8 @@ use super::mapping::{
 };
 use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
+use crate::notify::queue::{needs_conductor_event, release_ready_event, release_started_event};
+use crate::notify::{NeedsConductorArgs, ReleaseReadyArgs, ReleaseStartedArgs};
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key, throttle_due_every};
@@ -59,6 +67,11 @@ use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::readiness::{
     evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
+};
+use crate::queue::release_wait::{
+    is_ready, lacks_reason, needs_newer, ready_key, release_tag, release_version, ticket_milestone,
+    BaseNeeds, BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr,
+    ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
@@ -71,6 +84,7 @@ use crate::queue::{
     item_left_to_run, item_worktree, park_kind_at, IssueCloser, ParkKind, ParkedFrom, QueueItem,
     QueueState,
 };
+use crate::repo::Repo;
 use crate::workflow::{classify_run, RunClass};
 
 type HostResult<T> = std::result::Result<T, QueueError>;
@@ -259,6 +273,9 @@ impl DriverReport {
 /// One pass around a poll.
 type Pass = fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
 
+/// How long what a pipeline base needs of conductor is reused before it is read again.
+const MIN_CONDUCTOR_REREAD: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// runkon's runner with the passes it has no question for. One per process, like the runner:
 /// what it remembers between polls isn't stored, and a restart starts over.
 pub struct QueueDriver {
@@ -282,6 +299,17 @@ pub struct QueueDriver {
     remote_bases: HashMap<String, String>,
     /// The worktrees of merged items that are still to be cleaned up (#4352).
     merged_cleanups: MergedCleanups,
+    /// When the releases were last watched (#3819).
+    last_release_watch: Option<DateTime<Utc>>,
+    /// The releases found shipped, by repo id and version: no longer watched for readiness.
+    shipped_releases: HashSet<(String, String)>,
+    /// What the last release watch found, for the notes.
+    releases: Vec<QueueRelease>,
+    needs_conductor: Vec<NeedsConductor>,
+    /// What the pipeline base of each (repo id, base branch) needs, and when it was read. Reading
+    /// resolves the base and may download it, so a result, a failure too, is reused for
+    /// [`MIN_CONDUCTOR_REREAD`].
+    min_conductor_read: HashMap<(String, String), (DateTime<Utc>, Option<BaseNeeds>)>,
 }
 
 impl QueueDriver {
@@ -300,6 +328,11 @@ impl QueueDriver {
             last_remote_watch: None,
             remote_bases: HashMap::new(),
             merged_cleanups: MergedCleanups::default(),
+            last_release_watch: None,
+            shipped_releases: HashSet::new(),
+            releases: Vec::new(),
+            needs_conductor: Vec::new(),
+            min_conductor_read: HashMap::new(),
         }
     }
 
@@ -330,7 +363,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 11] = [
+        let before: [(&str, Pass); 12] = [
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -365,6 +398,10 @@ impl QueueDriver {
             (
                 "putting the approved items in their phase",
                 Self::align_plans,
+            ),
+            (
+                "watching the releases the items wait for",
+                Self::watch_releases,
             ),
         ];
         for (what, pass) in before {
@@ -426,6 +463,8 @@ impl QueueDriver {
             hold_until: until.map(|t| t.to_rfc3339()),
             hold_message: message,
             last_error,
+            releases: self.releases.clone(),
+            needs_conductor: self.needs_conductor.clone(),
         };
         if notes != self.notes {
             write_notes(conn, &notes).map_err(host_error)?;
@@ -992,6 +1031,348 @@ impl QueueDriver {
         Ok(())
     }
 
+    /// Watch the releases that the items wait for or target (#3819), at most once every
+    /// [`READINESS_EVERY`]; then find the branches whose pipeline base needs a newer conductor.
+    /// What it finds goes to the host, whose start check holds the items by it, and to the notes
+    /// for `queue status`. A release that can't be checked is reported and keeps its items
+    /// waiting.
+    fn watch_releases(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        if self.last_release_watch.is_some_and(|t| now - t < every) {
+            return Ok(());
+        }
+        self.last_release_watch = Some(now);
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        let mut releases = Vec::new();
+        let mut states = HashMap::new();
+        for (repo_id, version) in watched_releases(&snapshot, &self.shipped_releases) {
+            let repo = match host.repo(conn, &repo_id) {
+                Ok(repo) => repo,
+                Err(e) => {
+                    report.note(format!("watching release {version}: {e}"));
+                    continue;
+                }
+            };
+            match self.watch_release(conn, &snapshot, &repo, &version, report) {
+                Ok(watch) => {
+                    states.insert((repo_id, version), watch.state.clone());
+                    releases.push(watch);
+                }
+                Err(e) => {
+                    let state = format!("couldn't check it: {e}");
+                    report.note(format!("watching release {version} of {}: {e}", repo.slug));
+                    states.insert((repo_id, version.clone()), state.clone());
+                    releases.push(QueueRelease {
+                        repo: repo.slug.clone(),
+                        version,
+                        state,
+                        ..QueueRelease::default()
+                    });
+                }
+            }
+        }
+        host.state().release_states = states;
+        self.releases = releases;
+        self.watch_min_conductor(conn, &snapshot);
+        Ok(())
+    }
+
+    /// Watch release `version` of `repo`. Shipped: the items waiting for it get their branch, or
+    /// park when it lacks the release, and a release that shipped with open issues warns. Not
+    /// shipped: announce it once it is ready, and flag the items whose ticket left its milestone.
+    fn watch_release(
+        &mut self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        repo: &Repo,
+        version: &str,
+        report: &mut DriverReport,
+    ) -> HostResult<QueueRelease> {
+        let host = self.host.clone();
+        let launcher = &host.launcher;
+        let pr = launcher.release_pr(repo, version).map_err(host_error)?;
+        let tag_sha = match pr {
+            ReleasePr::Merged(_) => launcher
+                .tag_on_default(repo, &release_tag(version))
+                .map_err(host_error)?,
+            _ => None,
+        };
+        let state = ReleaseState { pr, tag_sha };
+        let issues = match launcher.milestone_issues(repo, version) {
+            Ok(issues) => Ok(issues),
+            Err(e) => {
+                report.note(format!("reading milestone {version} of {}: {e}", repo.slug));
+                Err(())
+            }
+        };
+        let open: Vec<&MilestoneIssue> = match &issues {
+            Ok(Some(issues)) => issues.iter().filter(|i| i.open).collect(),
+            _ => Vec::new(),
+        };
+        let open_issues: Vec<String> = open.iter().map(|i| i.label()).collect();
+        let queued: HashSet<&str> = snapshot
+            .views
+            .iter()
+            .filter(|v| v.repo_id == repo.id)
+            .map(|v| v.ticket_source_id.as_str())
+            .collect();
+        let not_queued = open
+            .iter()
+            .filter(|i| !queued.contains(i.number.as_str()))
+            .map(|i| i.label())
+            .collect();
+        let waiting: Vec<(&RunkonItem, &QueueItem)> = snapshot
+            .pairs()
+            .filter(|(item, view)| {
+                view.repo_id == repo.id
+                    && item
+                        .payload
+                        .after_release
+                        .as_ref()
+                        .is_some_and(|w| w.version == version && w.waiting(item.is_done()))
+            })
+            .collect();
+        let mut watch = QueueRelease {
+            repo: repo.slug.clone(),
+            version: version.to_string(),
+            state: state.describe(version, &repo.default_branch),
+            shipped: state.shipped(),
+            ready: false,
+            open_issues: open_issues.clone(),
+            not_queued,
+            waiting: waiting.iter().map(|(_, view)| view.label()).collect(),
+        };
+        if let (true, Some(sha)) = (state.shipped(), state.tag_sha.as_deref()) {
+            self.shipped_releases
+                .insert((repo.id.clone(), version.to_string()));
+            self.start_after_release(conn, repo, version, sha, &waiting, &open_issues, report);
+            return Ok(watch);
+        }
+        let base = format!("{RELEASE_PREFIX}{version}");
+        let for_base: Vec<(&RunkonItem, &QueueItem)> = snapshot
+            .pairs()
+            .filter(|(_, view)| view.repo_id == repo.id && view.base_branch == base)
+            .collect();
+        let Ok(issues) = issues else {
+            return Ok(watch);
+        };
+        let states: Vec<QueueState> = for_base.iter().map(|(_, view)| view.state).collect();
+        watch.ready = is_ready(issues.as_deref(), &states);
+        if watch.ready {
+            let members: Vec<String> = match &issues {
+                Some(issues) => issues.iter().map(|i| i.number.clone()).collect(),
+                None => for_base.iter().map(|(_, view)| view.id.clone()).collect(),
+            };
+            let milestone_url = match (
+                &issues,
+                crate::github::parse_github_remote(&repo.remote_url),
+            ) {
+                (Some(_), Some((owner, name))) => {
+                    format!("https://github.com/{owner}/{name}/issues?q=milestone%3A{version}")
+                }
+                _ => String::new(),
+            };
+            let merged = states.iter().filter(|s| **s == QueueState::Merged).count();
+            host.announce_event(
+                conn,
+                &ready_key(&repo.id, version, &members),
+                &release_ready_event(&ReleaseReadyArgs {
+                    repo_slug: &repo.slug,
+                    version,
+                    milestone_url: &milestone_url,
+                    merged,
+                }),
+            );
+        }
+        // A ticket moved to another milestone while queued is flagged, never moved.
+        if let Some(issues) = &issues {
+            let members: HashSet<&str> = issues.iter().map(|i| i.number.as_str()).collect();
+            for (item, view) in for_base.iter().filter(|(item, _)| !item.is_done()) {
+                let mismatch = (!members.contains(view.ticket_source_id.as_str())).then(|| {
+                    match ticket_milestone(conn, &view.ticket_id) {
+                        Some(now_in) if now_in != version => now_in,
+                        _ => "another milestone".to_string(),
+                    }
+                });
+                if item.payload.milestone_mismatch != mismatch {
+                    host.edit(&item.id, |p| p.milestone_mismatch = mismatch.clone())?;
+                }
+            }
+        }
+        Ok(watch)
+    }
+
+    /// Release `version` of `repo` shipped, with its tag at `sha`: give the `waiting` items their
+    /// branch, and warn when it shipped with `open_issues`. The branch is created once per base,
+    /// or taken as it is when it contains the release; one that lacks it parks its items.
+    #[allow(clippy::too_many_arguments)]
+    fn start_after_release(
+        &self,
+        conn: &Connection,
+        repo: &Repo,
+        version: &str,
+        sha: &str,
+        waiting: &[(&RunkonItem, &QueueItem)],
+        open_issues: &[String],
+        report: &mut DriverReport,
+    ) {
+        let host = self.host.clone();
+        let mut branches: Vec<&str> = Vec::new();
+        for (_, view) in waiting {
+            if !branches.contains(&view.base_branch.as_str()) {
+                branches.push(&view.base_branch);
+            }
+        }
+        for branch in branches {
+            let items: Vec<&RunkonItem> = waiting
+                .iter()
+                .filter(|(_, view)| view.base_branch == branch)
+                .map(|(item, _)| *item)
+                .collect();
+            match host.launcher.ensure_branch(repo, branch, sha) {
+                Ok(BranchOutcome::Created | BranchOutcome::Accepted) => {
+                    tracing::info!(
+                        "queue: {} {version} shipped; its next items start on {branch}",
+                        repo.slug
+                    );
+                    for item in &items {
+                        let marked = host.edit(&item.id, |p| {
+                            if let Some(wait) = p.after_release.as_mut() {
+                                wait.shipped = true;
+                                wait.open_at_ship = open_issues.to_vec();
+                            }
+                        });
+                        if let Err(e) = marked {
+                            report.note(format!("starting {} on {branch}: {e}", item.id));
+                        }
+                    }
+                    if !open_issues.is_empty() {
+                        tracing::warn!(
+                            "queue: {} {version} shipped with open issues: {}",
+                            repo.slug,
+                            open_issues.join("; ")
+                        );
+                        host.announce_event(
+                            conn,
+                            &format!("release-started:{}:{version}:{branch}", repo.id),
+                            &release_started_event(&ReleaseStartedArgs {
+                                repo_slug: &repo.slug,
+                                version,
+                                branch,
+                                open_issues,
+                            }),
+                        );
+                    }
+                }
+                Ok(BranchOutcome::Lacks { head }) => {
+                    let reason = lacks_reason(branch, version, &head, &repo.default_branch);
+                    for item in &items {
+                        if let Err(e) = host.park_failed(&item.id, None, &reason, |_| {}) {
+                            report.note(format!("parking {}: {e}", item.id));
+                        }
+                    }
+                }
+                Err(e) => report.note(format!("creating {branch} of {}: {e}", repo.slug)),
+            }
+        }
+    }
+
+    /// Find the branches whose pipeline base needs a newer conductor than this runner, among
+    /// those of the items that haven't started (#3819). Their items wait, and a notice says which
+    /// conductor to install. A failed lookup holds nothing: a run's start still refuses such a
+    /// base.
+    fn watch_min_conductor(&mut self, conn: &Connection, snapshot: &Snapshot) {
+        let host = self.host.clone();
+        let mut bases: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (item, view) in snapshot.pairs() {
+            let unstarted = matches!(view.state, QueueState::Pending | QueueState::Ready)
+                && item.payload.runs.run.is_none();
+            let branch_missing = item
+                .payload
+                .after_release
+                .as_ref()
+                .is_some_and(|w| w.waiting(item.is_done()));
+            if !unstarted || branch_missing {
+                continue;
+            }
+            match bases
+                .iter_mut()
+                .find(|(r, b, _)| *r == view.repo_id && *b == view.base_branch)
+            {
+                Some((_, _, labels)) => labels.push(view.label()),
+                None => bases.push((
+                    view.repo_id.clone(),
+                    view.base_branch.clone(),
+                    vec![view.label()],
+                )),
+            }
+        }
+        let build = crate::build_info::VERSION;
+        let mut held = HashMap::new();
+        let mut needs = Vec::new();
+        for (repo_id, base, labels) in bases {
+            let repo = match host.repo(conn, &repo_id) {
+                Ok(repo) => repo,
+                Err(e) => {
+                    tracing::warn!("queue: reading the pipeline base of {base}: {e}");
+                    continue;
+                }
+            };
+            let key = (repo_id.clone(), base.clone());
+            let now = host.now();
+            let reread = chrono::Duration::from_std(MIN_CONDUCTOR_REREAD).unwrap_or_default();
+            let found = match self.min_conductor_read.get(&key) {
+                Some((at, found)) if now - *at < reread => found.clone(),
+                _ => {
+                    // A failure is kept as "needs nothing" for the same time, so an unreachable
+                    // base isn't fetched again every poll.
+                    let found = host
+                        .launcher
+                        .pipeline_min_conductor(&repo, &base)
+                        .unwrap_or_else(|e| {
+                            tracing::warn!("queue: reading the pipeline base of {base}: {e}");
+                            None
+                        });
+                    self.min_conductor_read.insert(key, (now, found.clone()));
+                    found
+                }
+            };
+            let base_needs = match found {
+                Some(base_needs) if needs_newer(&base_needs, build) => base_needs,
+                _ => continue,
+            };
+            let need = NeedsConductor {
+                repo_id: repo_id.clone(),
+                base_branch: base.clone(),
+                base_version: base_needs.base_version.clone(),
+                min_conductor: base_needs.min_conductor.clone(),
+                build: build.to_string(),
+            };
+            host.announce_event(
+                conn,
+                &format!("needs-conductor:{}:{build}", base_needs.min_conductor),
+                &needs_conductor_event(&NeedsConductorArgs {
+                    repo_slug: &repo.slug,
+                    base_branch: &base,
+                    base_version: &base_needs.base_version,
+                    min_conductor: &base_needs.min_conductor,
+                    build,
+                    items: &labels,
+                }),
+            );
+            held.insert((repo_id, base), need.text());
+            needs.push(need);
+        }
+        host.state().needs_conductor = held;
+        self.needs_conductor = needs;
+    }
+
     /// Act on the check in flight and start the next. Then tell the host which merges wait.
     fn run_base_checks(
         &mut self,
@@ -1326,6 +1707,34 @@ impl QueueDriver {
         }
         Ok(())
     }
+}
+
+/// The releases to watch (#3819), by repo id and version, in queue order: those that unfinished
+/// items added `--after-release` wait for, and those whose `release/<version>` branch items
+/// target, unless found shipped already.
+fn watched_releases(
+    snapshot: &Snapshot,
+    shipped: &HashSet<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut watched: Vec<(String, String)> = Vec::new();
+    for (item, view) in snapshot.pairs() {
+        let waits_for = item
+            .payload
+            .after_release
+            .as_ref()
+            .filter(|w| w.waiting(item.is_done()))
+            .map(|w| w.version.clone());
+        let targets = release_version(&view.base_branch)
+            .map(str::to_string)
+            .filter(|v| !shipped.contains(&(view.repo_id.clone(), v.clone())));
+        for version in [waits_for, targets].into_iter().flatten() {
+            let key = (view.repo_id.clone(), version);
+            if !watched.contains(&key) {
+                watched.push(key);
+            }
+        }
+    }
+    watched
 }
 
 fn other_label(snapshot: &Snapshot, id: &ItemId) -> String {

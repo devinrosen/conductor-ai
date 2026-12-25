@@ -9,7 +9,7 @@ use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::queue::runkon::launcher::{ResumeReason, RunResume, RunStart};
 use conductor_core::queue::runkon::{QueueLauncher, RunRequest};
-use conductor_core::queue::{self, QueueItem};
+use conductor_core::queue::{self, release_wait, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_run_resume, AdmissionDecision};
 use conductor_core::workflow::{
@@ -95,6 +95,41 @@ impl QueueLauncher for CliQueueLauncher {
 
     fn ticket_fingerprint(&self, repo: &Repo, item: &QueueItem) -> CoreResult<String> {
         queue::check::github_fingerprint(repo, &item.ticket_source_id, &item.base_branch)
+    }
+
+    // The release watch (#3819): `gh` and `git` from the repo's checkout.
+
+    fn release_pr(&self, repo: &Repo, version: &str) -> CoreResult<release_wait::ReleasePr> {
+        release_wait::live_release_pr(repo, version)
+    }
+
+    fn tag_on_default(&self, repo: &Repo, tag: &str) -> CoreResult<Option<String>> {
+        release_wait::live_tag_on_default(repo, tag)
+    }
+
+    fn ensure_branch(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        tag_sha: &str,
+    ) -> CoreResult<release_wait::BranchOutcome> {
+        release_wait::live_ensure_branch(repo, branch, tag_sha)
+    }
+
+    fn milestone_issues(
+        &self,
+        repo: &Repo,
+        title: &str,
+    ) -> CoreResult<Option<Vec<release_wait::MilestoneIssue>>> {
+        release_wait::live_milestone_issues(repo, title)
+    }
+
+    fn pipeline_min_conductor(
+        &self,
+        repo: &Repo,
+        base: &str,
+    ) -> CoreResult<Option<release_wait::BaseNeeds>> {
+        release_wait::live_min_conductor(repo, base)
     }
 }
 
