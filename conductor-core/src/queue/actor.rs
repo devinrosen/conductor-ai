@@ -149,6 +149,8 @@ impl ActionRecord {
         }
     }
 
+    /// Only the recap tests set a detail, so the method exists for them alone.
+    #[cfg(test)]
     pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
