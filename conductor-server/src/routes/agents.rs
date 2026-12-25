@@ -522,7 +522,10 @@ mod tests {
 
         // The route answers for this run; its numbers are checked at a fixed time.
         let routed = get_timeline(id, &state).await;
-        assert_eq!((&routed["run_id"], &routed["log"]), (&json!(id), &json!("found")));
+        assert_eq!(
+            (&routed["run_id"], &routed["log"]),
+            (&json!(id), &json!("found"))
+        );
         let body = timeline_at(id, &state, now);
         assert_eq!(body["run_id"], id);
         assert_eq!(body["status"], "running");

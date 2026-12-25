@@ -225,8 +225,10 @@ impl Seeder<'_> {
         let ticket = self.ticket(repo, "github", n);
         let label = format!("{}#{n}", repo.slug);
         let id = crate::new_id();
-        queue::insert_item_in_state_at(self.conn, &id, &repo.id, &ticket.id, base, self.now, change)
-            .unwrap();
+        queue::insert_item_in_state_at(
+            self.conn, &id, &repo.id, &ticket.id, base, self.now, change,
+        )
+        .unwrap();
         self.rows.push(queue::get_item(self.conn, &id).unwrap());
         self.names.insert(id.clone(), format!("<item {label}>"));
         self.items.insert(label, id.clone());
@@ -985,13 +987,7 @@ pub fn assignments_at(conn: &Connection, now: DateTime<Utc>) {
             capacity: None,
             for_: for_.map(str::to_string),
         };
-        assign(
-            conn,
-            &crate::config::QueueConfig::default(),
-            &request,
-            now,
-        )
-        .unwrap();
+        assign(conn, &crate::config::QueueConfig::default(), &request, now).unwrap();
     }
 }
 

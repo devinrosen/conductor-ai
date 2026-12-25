@@ -341,10 +341,7 @@ impl Changes {
 /// the change. runkon doesn't pass that time to the hook, so the host carries it: a pause of
 /// exactly 30 days, whose `until` was computed from that `now`, isn't refused when the clock went
 /// back since (#4448).
-fn may_change_queue(
-    action: &QueueAction,
-    now: DateTime<Utc>,
-) -> std::result::Result<(), Refusal> {
+fn may_change_queue(action: &QueueAction, now: DateTime<Utc>) -> std::result::Result<(), Refusal> {
     match action {
         QueueAction::Pause { request } => {
             match pause::over_limit(&request.reason, request.until, now) {
@@ -792,7 +789,14 @@ pub(super) fn read_evaluated(
     evaluated: Evaluated,
 ) -> Result<QueueRead> {
     let limits = &mut StepLimits::default();
-    read_with(conn, config, ItemFilter::All, limits, Some(evaluated), Utc::now())
+    read_with(
+        conn,
+        config,
+        ItemFilter::All,
+        limits,
+        Some(evaluated),
+        Utc::now(),
+    )
 }
 
 fn read_with(
@@ -1078,7 +1082,13 @@ impl OpsHost<StoredPayload> for SettledQueue {
             // Read now: the answer shows the item as it was, and it is gone by then.
             let _ = self.settled();
         }
-        may_change(&lock(&self.conn), item, action, &Caller::Unchecked, self.clock())
+        may_change(
+            &lock(&self.conn),
+            item,
+            action,
+            &Caller::Unchecked,
+            self.clock(),
+        )
     }
 
     changes_hooks!(self);
@@ -1397,7 +1407,13 @@ impl OpsHost<StoredPayload> for CommandHost {
     }
 
     fn may(&self, item: &OpsItem, action: &ItemAction) -> std::result::Result<(), Refusal> {
-        may_change(&lock(&self.conn), item, action, &self.caller, self.change_time())
+        may_change(
+            &lock(&self.conn),
+            item,
+            action,
+            &self.caller,
+            self.change_time(),
+        )
     }
 
     changes_hooks!(self);
@@ -1568,11 +1584,7 @@ mod tests {
         );
 
         let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
-        let list = queue
-            .ops()
-            .unwrap()
-            .list(ItemFilter::Open, t0())
-            .unwrap();
+        let list = queue.ops().unwrap().list(ItemFilter::Open, t0()).unwrap();
         let shown: Vec<(String, bool)> = list
             .items
             .iter()
@@ -1609,11 +1621,7 @@ mod tests {
         assert!(expected.iter().all(|item| !item["wait"].is_null()));
 
         let queue = SettledQueue::on(conn, Config::default(), ItemFilter::Open).at(t0());
-        let list = queue
-            .ops()
-            .unwrap()
-            .list(ItemFilter::Open, t0())
-            .unwrap();
+        let list = queue.ops().unwrap().list(ItemFilter::Open, t0()).unwrap();
         let shown: Vec<Value> = list
             .items
             .iter()
@@ -1681,8 +1689,7 @@ mod tests {
         fail(&conn, &failed, None);
         let other = insert_item(&conn, "r1", "2");
         let (queue, ops) = served(conn);
-        ops.set_after(&failed, &SetAfter::on(&other), t0())
-            .unwrap();
+        ops.set_after(&failed, &SetAfter::on(&other), t0()).unwrap();
         assert_eq!(queue.retry_message(true), None);
     }
 

@@ -572,7 +572,13 @@ mod tests {
         assert_eq!(count(), before, "a run that goes on wakes no one");
         let _ = h
             .persistence
-            .update_run_status("run1", WorkflowRunStatus::Completed, Some("done"), None, t0())
+            .update_run_status(
+                "run1",
+                WorkflowRunStatus::Completed,
+                Some("done"),
+                None,
+                t0(),
+            )
             .unwrap();
         assert!(count() > before, "a run's end must wake the queue runner");
     }
@@ -1015,10 +1021,10 @@ mod store_conformance {
     use rusqlite::Connection;
 
     use super::ConductorPersistence;
-    use crate::workflow::manager::lease::test_support::assert_lease_lasts;
-    use crate::workflow::manager::lifecycle::RESUME_GRACE_LEASE_SECS;
-    use crate::workflow::manager::lifecycle::mark_run_resuming_at;
     use crate::workflow::create_workflow_run_at;
+    use crate::workflow::manager::lease::test_support::assert_lease_lasts;
+    use crate::workflow::manager::lifecycle::mark_run_resuming_at;
+    use crate::workflow::manager::lifecycle::RESUME_GRACE_LEASE_SECS;
 
     /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
     /// the trigger `conformance` and its fan-out items the type `t`, which conductor never

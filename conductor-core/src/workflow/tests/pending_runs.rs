@@ -210,13 +210,7 @@ fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
     // The queue creates the pool tables, not conductor's migrations.
     store.migrate().unwrap();
     store
-        .acquire(
-            &pool,
-            &Holder::run("other", "step"),
-            0,
-            held_long(),
-            t0(),
-        )
+        .acquire(&pool, &Holder::run("other", "step"), 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
 
@@ -273,13 +267,7 @@ fn run_that_asks_in_a_child(
     let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("merge:*", 1)]).unwrap();
     store.migrate().unwrap();
     store
-        .acquire(
-            &gate_place.pool,
-            &gate_place.holder,
-            0,
-            held_long(),
-            t0(),
-        )
+        .acquire(&gate_place.pool, &gate_place.holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
     (run_id, store, gate_place)
@@ -493,13 +481,7 @@ fn a_child_runs_step_waits_for_the_pool_the_repo_gave_it() {
     store.migrate().unwrap();
     let holder = Holder::run("other", "verify");
     let taken = store
-        .acquire(
-            &simulator,
-            &holder,
-            0,
-            held_long(),
-            t0(),
-        )
+        .acquire(&simulator, &holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
 

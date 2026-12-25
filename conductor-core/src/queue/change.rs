@@ -454,7 +454,14 @@ pub fn retry_item_after_at(
     after: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, &resolve_item(conn, spec)?, request, closer, after, now)
+    retry_loaded_at(
+        conn,
+        &resolve_item(conn, spec)?,
+        request,
+        closer,
+        after,
+        now,
+    )
 }
 
 /// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
@@ -771,16 +778,18 @@ pub fn pause_queue_reporting(
         .collect();
     let mut own = super::pause::read_own_pause(conn)?;
     let pause = if except.is_empty() {
-        let paused = on_queue(conn, now)?.pause(&runkon_request, now).map_err(|e| {
-            let limit = e
-                .refusal()
-                .filter(|r| r.code == RefusalCode::InvalidPause)
-                .map(|r| r.message.trim_start_matches("invalid pause: "));
-            match limit {
-                Some(why) => ConductorError::InvalidInput(why.to_string()),
-                None => in_words(e),
-            }
-        })?;
+        let paused = on_queue(conn, now)?
+            .pause(&runkon_request, now)
+            .map_err(|e| {
+                let limit = e
+                    .refusal()
+                    .filter(|r| r.code == RefusalCode::InvalidPause)
+                    .map(|r| r.message.trim_start_matches("invalid pause: "));
+                match limit {
+                    Some(why) => ConductorError::InvalidInput(why.to_string()),
+                    None => in_words(e),
+                }
+            })?;
         own.except.clear();
         QueuePause::from_runkon(&paused.pause)
     } else {

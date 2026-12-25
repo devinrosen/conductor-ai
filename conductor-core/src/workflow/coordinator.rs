@@ -5113,8 +5113,8 @@ mod tests {
 #[cfg(test)]
 mod usage_admission_tests {
     use super::*;
-    use crate::usage::admission::AdmissionReason;
     use crate::test_helpers::t0;
+    use crate::usage::admission::AdmissionReason;
     use crate::workflow::UsageAdmission;
 
     fn agent_def() -> WorkflowDef {

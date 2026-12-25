@@ -309,8 +309,7 @@ fn the_base_compute_defaults_count_for_an_outside_run() {
 /// The holders of `pool` as `queue pool list --json` shows them.
 fn listed_holders(e: &Env, pool: &str) -> Vec<Holder> {
     let c = conn(e);
-    let overview =
-        crate::queue::pools::pool_overview(&c, &Config::default().queue, t0()).unwrap();
+    let overview = crate::queue::pools::pool_overview(&c, &Config::default().queue, t0()).unwrap();
     let json = serde_json::to_value(&overview).unwrap();
     let pools = json["pools"].as_array().expect("a list of pools").iter();
     let view = pools.into_iter().find(|view| view["key"] == pool);

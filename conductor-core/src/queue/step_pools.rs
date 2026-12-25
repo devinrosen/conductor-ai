@@ -325,7 +325,9 @@ mod tests {
     impl Db {
         fn take(&self, pool: &PoolKey, holder: Holder) -> bool {
             let day = Duration::days(1);
-            let place = self.store.acquire(pool, &holder, 0, day, crate::test_helpers::t0());
+            let place = self
+                .store
+                .acquire(pool, &holder, 0, day, crate::test_helpers::t0());
             place.unwrap().is_some()
         }
 
@@ -453,14 +455,20 @@ mod tests {
                 ("r2", "lint", "review-pr", "2026-12-21T10:02:00Z"),
             ]
         );
-        assert_eq!(unpooled_steps_at(&db.conn, crate::test_helpers::t0()).unwrap(), unpooled);
+        assert_eq!(
+            unpooled_steps_at(&db.conn, crate::test_helpers::t0()).unwrap(),
+            unpooled
+        );
 
         // The keys-only list is the same steps, without who they are for.
         let keys: Vec<UnpooledKey> = unpooled
             .iter()
             .map(|s| (s.run_id.clone(), s.step.clone(), s.since.clone()))
             .collect();
-        assert_eq!(unpooled_keys_at(&db.conn, crate::test_helpers::t0()).unwrap(), keys);
+        assert_eq!(
+            unpooled_keys_at(&db.conn, crate::test_helpers::t0()).unwrap(),
+            keys
+        );
         assert_eq!(unpooled[1].label(), "review-pr");
 
         // A step that ends leaves the list.

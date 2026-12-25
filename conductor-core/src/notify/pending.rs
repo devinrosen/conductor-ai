@@ -344,15 +344,8 @@ mod tests {
         conn: &Connection,
         gates: &[WaitingGate],
     ) -> Vec<Vec<String>> {
-        n.poll(
-            conn,
-            &enabled(),
-            NotifyHooks::none(),
-            t0(),
-            &[],
-            gates,
-        )
-        .gates
+        n.poll(conn, &enabled(), NotifyHooks::none(), t0(), &[], gates)
+            .gates
     }
 
     fn poll_feedback(
@@ -648,14 +641,7 @@ mod tests {
         let (feedback, gates) = (fx.feedback(), fx.view(&[&g1]));
         let mut n = PendingNotifier::new();
         let mut poll = |cfg: &NotificationConfig| {
-            n.poll(
-                &fx.tui,
-                cfg,
-                NotifyHooks::none(),
-                t0(),
-                &feedback,
-                &gates,
-            )
+            n.poll(&fx.tui, cfg, NotifyHooks::none(), t0(), &feedback, &gates)
         };
         assert_eq!(
             poll(&NotificationConfig::default()),
@@ -680,14 +666,8 @@ mod tests {
             ..Default::default()
         };
         let gates = fx.view(&[&human]);
-        let fired = PendingNotifier::new().poll(
-            &fx.tui,
-            &cfg,
-            NotifyHooks::none(),
-            t0(),
-            &[],
-            &gates,
-        );
+        let fired =
+            PendingNotifier::new().poll(&fx.tui, &cfg, NotifyHooks::none(), t0(), &[], &gates);
         assert!(fired.gates.is_empty());
         assert_eq!(fx.claims(), 0);
     }

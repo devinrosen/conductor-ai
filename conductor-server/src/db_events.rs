@@ -698,7 +698,9 @@ mod tests {
             now,
         );
         assert!(changed(), "a runner started");
-        run(&format!("UPDATE runkon_queue_runner SET heartbeat_at = '{T0}'"));
+        run(&format!(
+            "UPDATE runkon_queue_runner SET heartbeat_at = '{T0}'"
+        ));
         assert!(!changed(), "a heartbeat alone");
         assert!(runner::request_stop_at(&conn, now).unwrap().is_some());
         assert!(changed(), "a stop asked for");

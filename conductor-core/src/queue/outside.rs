@@ -358,7 +358,11 @@ pub fn ensure_server(conn: &Connection, bin_dir: Option<&Path>) -> Result<bool> 
 }
 
 /// [`ensure_server`] at `now`.
-pub fn ensure_server_at(conn: &Connection, bin_dir: Option<&Path>, now: DateTime<Utc>) -> Result<bool> {
+pub fn ensure_server_at(
+    conn: &Connection,
+    bin_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Result<bool> {
     let live = outside_runner_with(conn, now, &pid_is_alive)?.is_some();
     if live || queue_runner_stays(conn, now)? || !outside_run_waits_at(conn, now)? {
         return Ok(false);

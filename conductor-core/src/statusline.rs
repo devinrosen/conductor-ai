@@ -146,10 +146,7 @@ mod tests {
     const RUNNER_PID: u32 = 4242;
 
     fn counts(conn: &Connection) -> StatuslineCounts {
-        read_counts_at(conn, &Config::default(), t0(), &|pid| {
-            pid == RUNNER_PID
-        })
-        .unwrap()
+        read_counts_at(conn, &Config::default(), t0(), &|pid| pid == RUNNER_PID).unwrap()
     }
 
     fn word(conn: &Connection) -> RunnerWord {

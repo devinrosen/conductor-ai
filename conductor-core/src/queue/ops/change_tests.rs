@@ -172,7 +172,8 @@ fn a_close_keeps_the_record_of_the_fix() {
     // The API server closes through a route of its own; a command was checked already.
     let item = view(&conn, &id);
     let ops = command(&conn, Some(&item), Some(RetryAction::CloseAsFixed)).unwrap();
-    ops.retry(&id, Some(RetryOption::CloseAsDone), t0()).unwrap();
+    ops.retry(&id, Some(RetryOption::CloseAsDone), t0())
+        .unwrap();
     drop(ops);
     let item = view(&conn, &id);
     assert_eq!(item.state, QueueState::Closed);
@@ -230,11 +231,7 @@ fn a_retry_notes_what_it_did() {
         run_id: "run1".into(),
         step: None,
     };
-    queue
-        .ops()
-        .unwrap()
-        .retry(&id, Some(resume), t0())
-        .unwrap();
+    queue.ops().unwrap().retry(&id, Some(resume), t0()).unwrap();
     queue.finish_retry();
 
     let made = queue.changes.made().unwrap();

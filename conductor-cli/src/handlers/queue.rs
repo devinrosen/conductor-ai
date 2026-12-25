@@ -745,7 +745,9 @@ mod tests {
         BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction,
         RetryOption, RetryPlan, SignOff, WaitingForMerge, WaitingForSlot,
     };
-    use conductor_core::test_helpers::{create_test_conn, insert_test_repo, t0, StubTicketFetch, T0};
+    use conductor_core::test_helpers::{
+        create_test_conn, insert_test_repo, t0, StubTicketFetch, T0,
+    };
     use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
 
@@ -1163,7 +1165,9 @@ mod tests {
         assert!(message.contains(": release."), "{message}");
         assert!(message.contains("approved items still merge"), "{message}");
         assert!(message.contains("No queue runner is running"), "{message}");
-        assert!(crate::queue_host::paused_note_at(&conn, t0()).unwrap().is_some());
+        assert!(crate::queue_host::paused_note_at(&conn, t0())
+            .unwrap()
+            .is_some());
 
         let message = crate::queue_host::resume_at(&conn, t0()).unwrap();
         assert!(message.starts_with("Queue resumed"), "{message}");
@@ -1172,7 +1176,9 @@ mod tests {
             crate::queue_host::resume_at(&conn, t0()).unwrap(),
             "The queue wasn't paused."
         );
-        assert!(crate::queue_host::paused_note_at(&conn, t0()).unwrap().is_none());
+        assert!(crate::queue_host::paused_note_at(&conn, t0())
+            .unwrap()
+            .is_none());
 
         let refused = crate::queue_host::pause_at(
             &conn,

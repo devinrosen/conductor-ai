@@ -87,11 +87,7 @@ pub fn insert_ticket_item_at(
         .with_unique_key(ticket_id)
         .encode()
         .unwrap();
-    Stores::on(conn)
-        .unwrap()
-        .queue
-        .enqueue(item, now)
-        .unwrap();
+    Stores::on(conn).unwrap().queue.enqueue(item, now).unwrap();
 }
 
 /// [`insert_ticket_item`], then make the item what `change` says.

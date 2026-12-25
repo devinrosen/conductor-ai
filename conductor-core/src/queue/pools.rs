@@ -849,8 +849,9 @@ mod tests {
             for_: None,
         };
         assign(&db.conn, &config, &request, crate::test_helpers::t0()).unwrap();
-        let note =
-            |workflow: &str| full_pool_note(&db.conn, &config, workflow, None, crate::test_helpers::t0()).unwrap();
+        let note = |workflow: &str| {
+            full_pool_note(&db.conn, &config, workflow, None, crate::test_helpers::t0()).unwrap()
+        };
         assert_eq!(note("review-pr"), None, "the place is free");
 
         insert_test_wf_run(&db.conn, "plain", "quality", "running", None);

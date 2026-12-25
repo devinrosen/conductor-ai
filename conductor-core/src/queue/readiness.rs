@@ -607,9 +607,9 @@ impl StatusEntry {
 
     /// [`Self::needs_person_reason`] at `now`.
     pub fn needs_person_reason_at(&self, now: DateTime<Utc>) -> Option<NeedsPerson> {
-        self.person_request.as_ref().and_then(|request| {
-            NeedsPerson::of_request(request, self.waiting_gate.is_some(), now)
-        })
+        self.person_request
+            .as_ref()
+            .and_then(|request| NeedsPerson::of_request(request, self.waiting_gate.is_some(), now))
     }
 
     /// The state in the word people read (#3867): a `gated` item whose run only waits for a

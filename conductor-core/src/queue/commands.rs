@@ -62,9 +62,10 @@ fn engine_died(conn: &Connection, run_id: &str, now: DateTime<Utc>) -> Result<bo
                 "SELECT status = 'needs_resume' OR (status IN ('running', 'waiting') \
                    AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND {}) \
                  FROM workflow_runs WHERE id = :id",
-                ExpiredLeases::from_system()
-                    .sql()
-                    .replace("datetime('now')", &format!("datetime('{}')", now.to_rfc3339()))
+                ExpiredLeases::from_system().sql().replace(
+                    "datetime('now')",
+                    &format!("datetime('{}')", now.to_rfc3339())
+                )
             ),
             named_params! { ":id": run_id },
             |r| r.get(0),
@@ -320,8 +321,8 @@ mod tests {
     use runkon_queue::{ClaimEnd, ClaimOutcome, Claimant, QueueStore as _};
 
     use super::*;
-    use crate::queue::hold::ItemHold;
     use crate::queue::change::{clear_at, move_items_to_at, remove_item_at, remove_items_at};
+    use crate::queue::hold::ItemHold;
     use crate::queue::{
         edit_item, insert_item, list_items, set_state, CheckState, ItemCheck, QueuePlace,
         CHECK_WORKFLOW,
@@ -458,11 +459,7 @@ mod tests {
         let row = stores.row(conn, item_id).unwrap().unwrap();
         let _ended = stores
             .queue
-            .end_claim(
-                row.item.claim.as_ref().unwrap(),
-                ClaimEnd::Succeeded,
-                t0(),
-            )
+            .end_claim(row.item.claim.as_ref().unwrap(), ClaimEnd::Succeeded, t0())
             .unwrap();
     }
 

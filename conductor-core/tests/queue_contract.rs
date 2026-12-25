@@ -15,8 +15,8 @@ use conductor_core::notify::{
 };
 use conductor_core::queue::pools;
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
-use conductor_core::test_helpers::{open_test_db_file, t0};
 use conductor_core::test_helpers::queue_fixture as fx;
+use conductor_core::test_helpers::{open_test_db_file, t0};
 
 conductor_core::isolate_test_home!();
 

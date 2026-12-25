@@ -611,7 +611,10 @@ mod tests {
         // A start time 5 minutes before now, of a 10-minute estimate: 5 minutes remain.
         let now = crate::test_helpers::t0();
         let start = (now - chrono::Duration::minutes(5)).to_rfc3339();
-        assert_eq!(estimated_remaining_ms_at(600_000, &start, &[], now), 300_000);
+        assert_eq!(
+            estimated_remaining_ms_at(600_000, &start, &[], now),
+            300_000
+        );
     }
 
     #[test]

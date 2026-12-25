@@ -915,7 +915,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let steps = conductor_core::workflow::get_workflow_steps(conn, run_id).unwrap();
-        format_run_detail(conn, &run, &steps, None, None, conductor_core::test_helpers::t0())
+        format_run_detail(
+            conn,
+            &run,
+            &steps,
+            None,
+            None,
+            conductor_core::test_helpers::t0(),
+        )
     }
 
     #[test]

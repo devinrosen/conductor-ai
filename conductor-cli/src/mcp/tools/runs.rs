@@ -638,7 +638,8 @@ mod tests {
         .unwrap();
         let now = conductor_core::test_helpers::t0();
         conductor_core::usage::record_reading(&conductor.conn, None, &r, now).unwrap();
-        let text = serde_json::to_value(tool_usage_at(&conductor, now)).unwrap()["content"][0]["text"]
+        let text = serde_json::to_value(tool_usage_at(&conductor, now)).unwrap()["content"][0]
+            ["text"]
             .as_str()
             .unwrap()
             .to_string();

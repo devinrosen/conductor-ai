@@ -52,15 +52,7 @@ fn refused(conn: &Connection, request: &AssignRequest) -> String {
 
 /// The pool and source for a run of `workflow` in `r1`, started outside the queue.
 fn outside(conn: &Connection, config: &QueueConfig, workflow: &str) -> (String, Source) {
-    let found = resolve(
-        conn,
-        config,
-        workflow,
-        Some("r1"),
-        Runs::Outside,
-        t0(),
-    )
-    .unwrap();
+    let found = resolve(conn, config, workflow, Some("r1"), Runs::Outside, t0()).unwrap();
     (found.pool_name().to_string(), found.source)
 }
 

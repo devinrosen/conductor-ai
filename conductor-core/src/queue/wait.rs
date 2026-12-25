@@ -987,9 +987,9 @@ mod tests {
     use crate::queue::check::{upsert_verdict, StoredVerdict};
     use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
-        add_items, edit_item, inherit_wait, park_item, resolve_item, seed_runner_at,
-        set_merge_run, set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState,
-        ItemCheck, ItemHold, SignOff, Verdict, DEFAULT_WORKFLOW,
+        add_items, edit_item, inherit_wait, park_item, resolve_item, seed_runner_at, set_merge_run,
+        set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState, ItemCheck, ItemHold,
+        SignOff, Verdict, DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
@@ -2662,12 +2662,10 @@ mod tests {
                     1 => {
                         let last = crate::queue::QueuePlace::Last;
                         let ids = std::slice::from_ref(&id);
-                        crate::queue::change::move_items_to_at(&f.conn, ids, &last, t0())
-                            .unwrap();
+                        crate::queue::change::move_items_to_at(&f.conn, ids, &last, t0()).unwrap();
                     }
                     2 => {
-                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, t0())
-                            .unwrap();
+                        crate::queue::mark_fixing(&f.conn, "alpha#1", "on it", None, t0()).unwrap();
                     }
                     3 => edit_item(&f.conn, &id, |item| {
                         let mark = item.being_fixed.as_mut().unwrap();
