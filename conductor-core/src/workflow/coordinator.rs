@@ -1108,13 +1108,23 @@ fn run_pool_store(
         .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))
 }
 
+/// Which steps of a run tree take places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunPlaces {
+    /// A queued run: every step takes the place its resource names.
+    Queue,
+    /// Started outside the queue: its agent steps take places only in the pool it is assigned to,
+    /// and its script steps take none (a run assigned to `none`, or created before 0.45.1).
+    OutsideAgentsOnly,
+    /// Started outside the queue: its agent steps as above, and its script steps take the places a
+    /// queued run's take (#4416).
+    OutsideAll,
+}
+
 /// How a run tree takes its places.
 struct TreePools {
     store: Option<Arc<dyn runkon_pool::PoolStore>>,
-    /// It was started outside the queue: its agent steps take places only in its assigned pool.
-    outside: bool,
-    /// It was started outside the queue, and its script steps take places (#4416).
-    script_places: bool,
+    places: RunPlaces,
 }
 
 /// The pools of the run `run_id`: its parent's, or for a root the ones `exec_config` names. A root
@@ -1148,29 +1158,36 @@ fn tree_pools(
     repo_path: &std::path::Path,
 ) -> Result<TreePools> {
     if let Some(parent) = parent {
-        clear_outside_resources(def, parent.outside, parent.script_places);
+        clear_outside_resources(def, parent.places);
         // A new child's exec config is a copy of its parent's; a resumed one's is built afresh.
         if exec_config.long_tool_calls.is_none() {
             exec_config.long_tool_calls = parent.ctx.exec_config.long_tool_calls;
         }
         return Ok(TreePools {
             store: parent.pools.clone(),
-            outside: parent.outside,
-            script_places: parent.script_places,
+            places: parent.places,
         });
     }
     // Held until the store is open.
     let conn = lock_shared(shared_conn)?;
     let place = crate::workflow::get_run_place(&conn, run_id)?;
     let outside = place.is_outside();
-    let script_places = outside && crate::workflow::takes_script_places(&conn, run_id)?;
-    clear_outside_resources(def, outside, script_places);
+    let places = if !outside {
+        RunPlaces::Queue
+    } else if crate::workflow::takes_script_places(&conn, run_id)? {
+        RunPlaces::OutsideAll
+    } else {
+        RunPlaces::OutsideAgentsOnly
+    };
+    clear_outside_resources(def, places);
     if outside {
-        exec_config.agent_pool = match (place.pool, script_places) {
+        exec_config.agent_pool = match (place.pool, places) {
             (Some(pool), _) => Some(pool),
             // The store opens for the script steps, and the agent steps take no place.
-            (None, true) => Some(runkon_pool::PoolKey::new(runkon_flow::types::NO_AGENT_POOL)),
-            (None, false) => None,
+            (None, RunPlaces::OutsideAll) => {
+                Some(runkon_pool::PoolKey::new(runkon_flow::types::NO_AGENT_POOL))
+            }
+            (None, _) => None,
         };
         exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
     }
@@ -1186,18 +1203,17 @@ fn tree_pools(
                 Arc::new(store)
             }
         }),
-        outside,
-        script_places,
+        places,
     })
 }
 
 /// Clear the step resources of `def` that a run tree started outside the queue doesn't take:
 /// every one when its script steps take no place, else those of the agent steps.
-fn clear_outside_resources(def: &mut WorkflowDef, outside: bool, script_places: bool) {
-    match (outside, script_places) {
-        (false, _) => {}
-        (true, false) => crate::pipeline::clear_step_resources(def),
-        (true, true) => crate::pipeline::clear_agent_step_resources(def),
+fn clear_outside_resources(def: &mut WorkflowDef, places: RunPlaces) {
+    match places {
+        RunPlaces::Queue => {}
+        RunPlaces::OutsideAgentsOnly => crate::pipeline::clear_step_resources(def),
+        RunPlaces::OutsideAll => crate::pipeline::clear_agent_step_resources(def),
     }
 }
 
@@ -1266,12 +1282,8 @@ pub(crate) struct ParentRun<'a> {
     pub ctx: &'a runkon_flow::engine::ChildWorkflowContext,
     /// The parent's pool store ([`run_pool_store`]).
     pub pools: Option<Arc<dyn runkon_pool::PoolStore>>,
-    /// The run tree was started outside the queue. Its agent steps take places only in the pool
-    /// it is assigned to.
-    pub outside: bool,
-    /// The run tree was started outside the queue, and its script steps take their pools' places
-    /// as a queued run's do ([`crate::workflow::takes_script_places`], #4416).
-    pub script_places: bool,
+    /// Which steps of the run tree take places ([`RunPlaces`]).
+    pub places: RunPlaces,
 }
 
 /// Run `state` as a child of `parent`. `FlowEngine::run` would lose the places the parent's run
@@ -1485,7 +1497,7 @@ fn build_rk_engine_components(
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
         .with_pin_follower(Some(follower))
-        .with_pools(pools.store.clone(), pools.outside, pools.script_places)
+        .with_pools(pools.store.clone(), pools.places)
         .with_agent_bin(agent_bin),
     );
     RkEngineComponents {
@@ -5380,8 +5392,7 @@ mod long_tool_calls_tests {
             let parent = ParentRun {
                 ctx: &ctx,
                 pools: None,
-                outside: false,
-                script_places: false,
+                places: RunPlaces::Queue,
             };
             let mut exec_config = runkon_flow::types::WorkflowExecConfig {
                 long_tool_calls: own,

@@ -329,8 +329,24 @@ pub(super) fn spawn_standalone(
     std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>,
     String,
 ) {
+    spawn_standalone_in(def, ws, db_path, None)
+}
+
+/// [`spawn_standalone`] for a run with a worktree and a repo (`(worktree_id, repo_id)`): a run
+/// without them waits for its places in its own process (#4416).
+pub(super) fn spawn_standalone_in(
+    def: runkon_flow::dsl::WorkflowDef,
+    ws: &std::path::Path,
+    db_path: &std::path::Path,
+    worktree_and_repo: Option<(&str, &str)>,
+) -> (
+    std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>,
+    String,
+) {
     let params = crate::workflow::types::WorkflowExecStandalone {
         usage_admission: Default::default(),
+        worktree_id: worktree_and_repo.map(|(w, _)| w.to_string()),
+        repo_id: worktree_and_repo.map(|(_, r)| r.to_string()),
         db_path: Some(db_path.to_path_buf()),
         ..WorkflowExecStandalone::new(
             Config::default(),

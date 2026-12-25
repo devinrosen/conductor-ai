@@ -595,33 +595,12 @@ fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {
     let def = runkon_flow::dsl::parse_workflow_str(&wf("pausable", &body), "<test>").unwrap();
     // With a worktree and a repo: a run without them waits for its places in its own process,
     // and a pause doesn't suspend it (#4416).
-    let ws = ws_str(e);
-    let params = WorkflowExecStandalone {
-        worktree_id: Some("w1".to_string()),
-        repo_id: Some("r1".to_string()),
-        db_path: Some(e.db_path.clone()),
-        ..WorkflowExecStandalone::new(
-            Config::default(),
-            def,
-            ws.clone(),
-            ws,
-            WorkflowExecConfig {
-                poll_interval: std::time::Duration::from_millis(50),
-                ..Default::default()
-            },
-        )
-    };
-    let engine: Engine =
-        std::thread::spawn(move || crate::workflow::execute_workflow_standalone(&params));
-    let conn = conn(e);
-    let run_id = loop {
-        if let Ok(id) = conn.query_row("SELECT id FROM workflow_runs LIMIT 1", [], |r| {
-            r.get::<_, String>(0)
-        }) {
-            break id;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+    let (engine, run_id) = super::gates::spawn_standalone_in(
+        def,
+        e.ws.path(),
+        &e.db_path,
+        Some(("w1", "r1")),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !started.exists() {
         assert!(

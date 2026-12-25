@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
-use crate::workflow::coordinator::{execute_child_workflow, resume_child_workflow, ParentRun};
+use crate::workflow::coordinator::{execute_child_workflow, resume_child_workflow, ParentRun, RunPlaces};
 use crate::workflow::manager::definitions::load_layered;
 
 /// Load `workflow_name` through the parent run's layers (worktree, repo, pinned base): the
@@ -242,10 +242,8 @@ pub(crate) struct ConductorChildWorkflowRunner {
     /// The parent run's pool store, which its children take their places in. `None` for a run
     /// with no pool.
     pools: Option<Arc<dyn runkon_pool::PoolStore>>,
-    /// The run tree was started outside the queue ([`ParentRun::outside`]).
-    outside: bool,
-    /// Its script steps take places ([`ParentRun::script_places`]).
-    script_places: bool,
+    /// Which steps of the run tree take places ([`ParentRun::places`]).
+    places: RunPlaces,
     /// The agent binary of the parent run, handed to every child (tests only: the stub agent).
     agent_bin: Option<std::path::PathBuf>,
 }
@@ -268,8 +266,7 @@ impl ConductorChildWorkflowRunner {
             smoke: None,
             follower: None,
             pools: None,
-            outside: false,
-            script_places: false,
+            places: RunPlaces::Queue,
             agent_bin: None,
         }
     }
@@ -280,17 +277,14 @@ impl ConductorChildWorkflowRunner {
         self
     }
 
-    /// The parent run's pool store, whether its run tree was started outside the queue, and
-    /// whether the script steps of such a tree take places.
+    /// The parent run's pool store, and which steps of its run tree take places.
     pub(crate) fn with_pools(
         mut self,
         pools: Option<Arc<dyn runkon_pool::PoolStore>>,
-        outside: bool,
-        script_places: bool,
+        places: RunPlaces,
     ) -> Self {
         self.pools = pools;
-        self.outside = outside;
-        self.script_places = script_places;
+        self.places = places;
         self
     }
 
@@ -299,8 +293,7 @@ impl ConductorChildWorkflowRunner {
         ParentRun {
             ctx,
             pools: self.pools.clone(),
-            outside: self.outside,
-            script_places: self.script_places,
+            places: self.places,
         }
     }
 

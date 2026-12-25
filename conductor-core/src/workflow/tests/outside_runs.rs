@@ -91,6 +91,27 @@ fn waiters(e: &Env) -> usize {
     status.iter().map(|pool| pool.waiters.len()).sum()
 }
 
+/// How long a test waits for a run to reach a state, and how often it looks.
+type Patience = (Duration, Duration);
+
+/// The wait for a run to start its step or its wait.
+const STARTUP_WAIT: Patience = (Duration::from_secs(20), Duration::from_millis(20));
+
+/// The wait for a cancelled run to end.
+const CANCEL_WAIT: Patience = (Duration::from_secs(60), Duration::from_millis(50));
+
+/// Wait until `until` holds, the run ends, or `patience` runs out.
+fn wait_while_running<T>(
+    run: &std::thread::ScopedJoinHandle<'_, T>,
+    (timeout, tick): Patience,
+    mut until: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while !until() && !run.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(tick);
+    }
+}
+
 fn write_agent(e: &Env) {
     write(e, "agents/a.md", "---\nrole: actor\n---\nDo it.\n");
 }
@@ -322,10 +343,7 @@ fn an_outside_runs_script_step_holds_its_pools_place_while_it_runs() {
         let params = outside_params(&e, body);
         std::thread::scope(|scope| {
             let run = scope.spawn(move || execute_workflow_standalone(&params));
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while verifies_started(&e) == 0 && !run.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_while_running(&run, STARTUP_WAIT, || verifies_started(&e) != 0);
             let run_id = last_run(&e).unwrap();
             let held = listed_holders(&e, pool);
             std::fs::write(e.ws.path().join("go"), "").unwrap();
@@ -357,10 +375,7 @@ fn a_pool_run_inside_an_outside_runs_step_runs_under_its_place() {
 
     std::thread::scope(|scope| {
         let run = scope.spawn(move || execute_workflow_standalone(&params));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while verifies_started(&e) == 0 && !run.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_while_running(&run, STARTUP_WAIT, || verifies_started(&e) != 0);
         let run_id = last_run(&e).unwrap();
         let caller = |run_id: Option<String>| Caller {
             step: run_id.as_ref().map(|_| "verify".to_string()),
@@ -507,6 +522,58 @@ fn an_outside_run_from_before_the_upgrade_takes_no_place_for_its_script_steps() 
     assert!(!crate::workflow::takes_script_places(&conn(&e), &run_id).unwrap());
 }
 
+/// How a test ends a run that waits in its own process.
+enum EndWait {
+    /// Ask the process to shut down.
+    Shutdown,
+    /// Cancel the run, and see whether that ends the wait.
+    Cancel,
+}
+
+/// What a run in a temporary checkout did while its pool was full.
+struct InProcessWait {
+    run_id: String,
+    /// Waiters in the pools' lines while it waited.
+    waits: usize,
+    /// Its process was still running while it waited.
+    goes_on: bool,
+    /// The wait ended before the process was asked to shut down.
+    ended: bool,
+    result: crate::error::Result<crate::workflow::WorkflowResult>,
+}
+
+/// Run `body` on a PR without a worktree, which nothing can resume, while a pool is full, and end
+/// it as `end` says.
+fn run_that_waits_in_its_process(e: &Env, body: &str, end: EndWait) -> InProcessWait {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut params = ephemeral_params(e, body);
+    params.exec_config.shutdown = Some(shutdown.clone());
+    std::thread::scope(|scope| {
+        let run = scope.spawn(move || execute_workflow_standalone(&params));
+        wait_while_running(&run, STARTUP_WAIT, || waiters(e) != 0);
+        let waits = waiters(e);
+        let goes_on = !run.is_finished();
+        let run_id = last_run(e).unwrap();
+        let ended = match end {
+            EndWait::Shutdown => false,
+            EndWait::Cancel => {
+                crate::workflow::cancel_run(&conn(e), &run_id, "cancelled by the test").unwrap();
+                wait_while_running(&run, CANCEL_WAIT, || false);
+                run.is_finished()
+            }
+        };
+        // Don't hang on a failed test.
+        shutdown.store(true, Ordering::SeqCst);
+        InProcessWait {
+            run_id,
+            waits,
+            goes_on,
+            ended,
+            result: run.join().unwrap(),
+        }
+    })
+}
+
 /// A run that can't be resumed doesn't suspend. Stopping it takes it out of line.
 #[test]
 fn a_run_in_a_temporary_checkout_waits_in_its_process() {
@@ -514,30 +581,15 @@ fn a_run_in_a_temporary_checkout_waits_in_its_process() {
     write_agent(&e);
     assign_reviews(&e, None);
     take_the_place(&e);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut params = ephemeral_params(&e, "call a");
-    params.exec_config.shutdown = Some(shutdown.clone());
-
-    std::thread::scope(|scope| {
-        let run = scope.spawn(move || execute_workflow_standalone(&params));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while waiters(&e) == 0 && !run.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let waits = waiters(&e);
-        let goes_on = !run.is_finished();
-        shutdown.store(true, Ordering::SeqCst);
-        let result = run.join().unwrap();
-        assert_eq!(waits, 1);
-        assert!(goes_on, "its process waits");
-        if let Ok(result) = result {
-            assert!(result.suspended.is_none() && !result.all_succeeded);
-        }
-    });
+    let waited = run_that_waits_in_its_process(&e, "call a", EndWait::Shutdown);
+    assert_eq!(waited.waits, 1);
+    assert!(waited.goes_on, "its process waits");
+    if let Ok(result) = waited.result {
+        assert!(result.suspended.is_none() && !result.all_succeeded);
+    }
     assert_eq!(waiters(&e), 0);
-    let run_id = last_run(&e).unwrap();
     assert_ne!(
-        run_status_of(&conn(&e), &run_id).as_deref(),
+        run_status_of(&conn(&e), &waited.run_id).as_deref(),
         Some("waiting")
     );
 }
@@ -551,35 +603,14 @@ fn a_run_in_a_temporary_checkout_waits_for_compute_in_its_process() {
     std::fs::remove_file(e.ws.path().join(crate::pipeline::pin::PIN_FILE)).unwrap();
     std::fs::write(e.ws.path().join("go"), "").unwrap();
     fill(&e, crate::queue::runkon::item::COMPUTE_POOL);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut params = ephemeral_params(&e, VERIFY_STEP);
-    params.exec_config.shutdown = Some(shutdown.clone());
-
-    std::thread::scope(|scope| {
-        let run = scope.spawn(move || execute_workflow_standalone(&params));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while waiters(&e) == 0 && !run.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let waits = waiters(&e);
-        let goes_on = !run.is_finished();
-        let run_id = last_run(&e).unwrap();
-        assert_eq!(place_of(&e, &run_id), outside_in(None));
-        crate::workflow::cancel_run(&conn(&e), &run_id, "cancelled by the test").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !run.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let ended = run.is_finished();
-        // Don't hang on a failed test.
-        shutdown.store(true, Ordering::SeqCst);
-        assert_eq!(waits, 1);
-        assert!(goes_on, "its process waits");
-        assert!(ended, "the cancel ends the wait");
-        if let Ok(result) = run.join().unwrap() {
-            assert!(result.suspended.is_none() && !result.all_succeeded);
-        }
-    });
+    let waited = run_that_waits_in_its_process(&e, VERIFY_STEP, EndWait::Cancel);
+    assert_eq!(place_of(&e, &waited.run_id), outside_in(None));
+    assert_eq!(waited.waits, 1);
+    assert!(waited.goes_on, "its process waits");
+    assert!(waited.ended, "the cancel ends the wait");
+    if let Ok(result) = waited.result {
+        assert!(result.suspended.is_none() && !result.all_succeeded);
+    }
     assert_eq!(waiters(&e), 0);
     assert_eq!(verifies_started(&e), 0);
 }
