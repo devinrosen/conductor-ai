@@ -576,6 +576,11 @@ pub struct StatusEntry {
     /// waits on something outside, such as GitHub's CI (#4274). Only for an item whose run is
     /// under way. Read from the pools each time, never stored.
     pub waiting_external: Option<String>,
+    /// What the item has cost so far (#3998): its ticket, `prepare-merge` and merge runs with
+    /// their child runs, the sum `workflow run-stats` reports ([`super::cost::item_cost`]). Only
+    /// for an item that is `running`, `gated`, `approved`, `preparing`, `prepared`, `merging` or
+    /// `merged`, else `None`. Worked out each time, never stored.
+    pub cost_usd: Option<f64>,
 }
 
 impl StatusEntry {

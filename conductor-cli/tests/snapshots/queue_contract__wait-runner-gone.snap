@@ -1,9 +1,11 @@
 {
+  "cost_cap": null,
   "items": [
     {
       "being_fixed": null,
       "cause": "left_to_run",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item gamma#1>",
       "ignored": false,
@@ -29,6 +31,7 @@
       "being_fixed": null,
       "cause": "left_to_run",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item gamma#2>",
       "ignored": false,
@@ -81,5 +84,6 @@
     "started_at": "<time>",
     "stop_requested_at": null
   },
+  "usage_hold": null,
   "waited_secs": 0
 }
