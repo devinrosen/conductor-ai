@@ -1432,13 +1432,19 @@ mod tests {
         );
         park(&c, "alpha#1", queue::ParkedFrom::Run, None);
 
-        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#9", "action": "start_over"})));
+        let refused = tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#9", "action": "start_over"})),
+        );
         assert!(
             err_text(&refused).contains("queue it first"),
             "{}",
             err_text(&refused)
         );
-        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1", "action": "start_over"})));
+        let refused = tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#1", "action": "start_over"})),
+        );
         assert!(
             err_text(&refused).contains("itself"),
             "{}",
