@@ -1,7 +1,6 @@
 //! A run a queue creates first and drives later (#4020): `create_pending_run`,
 //! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
 
-use chrono::Utc;
 use runkon_flow::types::{GatePlace, NO_AGENT_POOL};
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
 use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
@@ -9,10 +8,17 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::*;
 use crate::queue::assignments::Runs;
+use crate::test_helpers::t0;
 use crate::workflow::types::{PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone};
 use crate::workflow::{
     claim_pending_run, create_pending_run, drive_pending_run, resume_run_in_pools,
 };
+
+/// The lease of a place another run holds: taken at [`t0`], it lasts until long after the real
+/// clock, which the run under test reads, so the place never lapses while the test runs.
+pub(super) fn held_long() -> chrono::Duration {
+    chrono::Duration::days(365 * 100)
+}
 
 pub(super) struct Env {
     _tmp: TestDb,
@@ -204,13 +210,7 @@ fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
     // The queue creates the pool tables, not conductor's migrations.
     store.migrate().unwrap();
     store
-        .acquire(
-            &pool,
-            &Holder::run("other", "step"),
-            0,
-            chrono::Duration::days(1),
-            Utc::now(),
-        )
+        .acquire(&pool, &Holder::run("other", "step"), 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
 
@@ -267,13 +267,7 @@ fn run_that_asks_in_a_child(
     let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("merge:*", 1)]).unwrap();
     store.migrate().unwrap();
     store
-        .acquire(
-            &gate_place.pool,
-            &gate_place.holder,
-            0,
-            chrono::Duration::days(1),
-            Utc::now(),
-        )
+        .acquire(&gate_place.pool, &gate_place.holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
     (run_id, store, gate_place)
@@ -303,7 +297,7 @@ fn approve_at_gate(
                 )
                 .optional()
                 .unwrap();
-            let pools = store.status(chrono::Utc::now()).unwrap();
+            let pools = store.status(t0()).unwrap();
             given_back = gate.is_some() && pools.iter().all(|p| p.places.is_empty());
         }
         // Answered also when the place was kept, so that the run ends.
@@ -487,13 +481,7 @@ fn a_child_runs_step_waits_for_the_pool_the_repo_gave_it() {
     store.migrate().unwrap();
     let holder = Holder::run("other", "verify");
     let taken = store
-        .acquire(
-            &simulator,
-            &holder,
-            0,
-            chrono::Duration::days(1),
-            Utc::now(),
-        )
+        .acquire(&simulator, &holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
 
@@ -534,9 +522,8 @@ fn a_wait_for_an_agent_place_is_one_pool_wait_and_not_working_time() {
     let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("agent", 1)]).unwrap();
     store.migrate().unwrap();
     let holder = Holder::run("other", "implement");
-    let day = chrono::Duration::days(1);
     let taken = store
-        .acquire(&agent, &holder, 0, day, Utc::now())
+        .acquire(&agent, &holder, 0, held_long(), t0())
         .unwrap()
         .expect("the only place");
 
@@ -547,8 +534,10 @@ fn a_wait_for_an_agent_place_is_one_pool_wait_and_not_working_time() {
     let pool_wait = |ended| ("pool".to_string(), "agent".to_string(), ended);
     assert_eq!(waits_of(&e, &run_id), [pool_wait(false)]);
 
-    // It started 61 minutes ago and has waited for 60 of them.
-    let ago = |minutes| (Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    // It started 61 minutes ago and has waited for 60 of them. The real clock, because runkon's
+    // engine ends the wait and the run at the real clock, which the test can't set. Only the
+    // difference of the two counts, which a step of the clock moves both of.
+    let ago = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
     let c = conn(&e);
     c.execute("UPDATE workflow_runs SET started_at = ?1", [ago(61)])
         .unwrap();
@@ -587,7 +576,7 @@ fn a_step_in_the_external_pool_is_one_external_wait() {
     assert_eq!(verifies_started(&e), 1);
     let external = ("external".to_string(), "external".to_string(), true);
     assert_eq!(waits_of(&e, &run_id), [external]);
-    let status = store.status(Utc::now()).unwrap();
+    let status = store.status(t0()).unwrap();
     let pool = status.iter().find(|s| s.pool.as_str() == "external");
     let pool = pool.expect("the run recorded the pool");
     assert!(pool.external && pool.places.is_empty(), "{pool:?}");

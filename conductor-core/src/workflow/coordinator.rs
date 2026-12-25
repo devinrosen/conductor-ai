@@ -1609,11 +1609,35 @@ fn usage_admission_for(
     repo_path: &str,
     working_dir: &str,
 ) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
+    usage_admission_for_at(
+        conn,
+        config,
+        mode,
+        workflow,
+        repo_id,
+        repo_path,
+        working_dir,
+        chrono::Utc::now(),
+    )
+}
+
+/// [`usage_admission_for`] at `now`.
+#[allow(clippy::too_many_arguments)]
+fn usage_admission_for_at(
+    conn: &Connection,
+    config: &crate::config::Config,
+    mode: &crate::workflow::UsageAdmission,
+    workflow: &WorkflowDef,
+    repo_id: Option<&str>,
+    repo_path: &str,
+    working_dir: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
     use crate::usage::admission;
     match mode {
         crate::workflow::UsageAdmission::Skip => Ok(None),
         crate::workflow::UsageAdmission::Admitted(d) => Ok(Some((**d).clone())),
-        crate::workflow::UsageAdmission::Check { force } => admission::admit_workflow(
+        crate::workflow::UsageAdmission::Check { force } => admission::admit_workflow_at(
             conn,
             config,
             workflow,
@@ -1621,6 +1645,7 @@ fn usage_admission_for(
             repo_path,
             working_dir,
             *force,
+            now,
         )
         .map(Some),
     }
@@ -3089,8 +3114,8 @@ mod tests {
                 holder: runkon_pool::Holder::run("r", "start"),
                 token: "t".into(),
                 generation: 1,
-                lease_until: chrono::Utc::now(),
-                granted_at: chrono::Utc::now(),
+                lease_until: crate::test_helpers::t0(),
+                granted_at: crate::test_helpers::t0(),
                 external: false,
             }),
             ..Default::default()
@@ -3307,7 +3332,7 @@ mod tests {
                     definition_snapshot: None,
                     parent_workflow_run_id: None,
                 },
-                chrono::Utc::now(),
+                crate::test_helpers::t0(),
             )
             .unwrap();
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
@@ -5088,9 +5113,9 @@ mod tests {
 #[cfg(test)]
 mod usage_admission_tests {
     use super::*;
+    use crate::test_helpers::t0;
     use crate::usage::admission::AdmissionReason;
     use crate::workflow::UsageAdmission;
-    use chrono::Utc;
 
     fn agent_def() -> WorkflowDef {
         runkon_flow::dsl::parse_workflow_str(
@@ -5108,7 +5133,7 @@ mod usage_admission_tests {
     /// the projection over 90%.
     fn nearly_full() -> (Connection, Config) {
         let conn = crate::test_helpers::create_test_conn();
-        let now = Utc::now();
+        let now = t0();
         let reset = (now + chrono::Duration::hours(5)).timestamp();
         let reading = crate::usage::parse_rate_limit_event(&serde_json::json!({
             "type": "rate_limit_event",
@@ -5128,7 +5153,7 @@ mod usage_admission_tests {
         config: &Config,
         mode: &UsageAdmission,
     ) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
-        usage_admission_for(conn, config, mode, &agent_def(), None, "/tmp", "/tmp")
+        usage_admission_for_at(conn, config, mode, &agent_def(), None, "/tmp", "/tmp", t0())
     }
 
     #[test]
@@ -5179,7 +5204,7 @@ mod usage_admission_tests {
             "<test>",
         )
         .unwrap();
-        let d = usage_admission_for(
+        let d = usage_admission_for_at(
             &conn,
             &config,
             &UsageAdmission::Check { force: false },
@@ -5187,6 +5212,7 @@ mod usage_admission_tests {
             None,
             "/tmp",
             "/tmp",
+            t0(),
         )
         .unwrap()
         .unwrap();

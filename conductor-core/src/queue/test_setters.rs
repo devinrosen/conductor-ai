@@ -23,7 +23,7 @@ use super::{
     clear_park, AlreadyFixed, ParkedFrom, QueueItem, QueueState, SignOff, DEFAULT_WORKFLOW,
 };
 use crate::error::Result;
-use crate::test_helpers::{insert_test_repo, make_ticket};
+use crate::test_helpers::{insert_test_repo, make_ticket, t0};
 use crate::tickets::TicketSyncer;
 use crate::workflow::{set_waiting_on, WaitingOn};
 
@@ -65,6 +65,18 @@ pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
 /// `verify-and-merge` in one run, as in a repo without `merge-prepared` (#4217). Putting it in
 /// `preparing` or `prepared` ([`edit_item`]), or [`use_prepare_phase`], gives it the phase.
 pub fn insert_ticket_item(conn: &Connection, id: &str, repo_id: &str, ticket_id: &str, base: &str) {
+    insert_ticket_item_at(conn, id, repo_id, ticket_id, base, t0());
+}
+
+/// [`insert_ticket_item`], queued at `now`.
+pub fn insert_ticket_item_at(
+    conn: &Connection,
+    id: &str,
+    repo_id: &str,
+    ticket_id: &str,
+    base: &str,
+    now: DateTime<Utc>,
+) {
     let payload = ConductorItem::new(repo_id, ticket_id, base, DEFAULT_WORKFLOW);
     let mut phases = plan(None);
     phases.retain(|p| p.as_str() != PREPARE_PHASE);
@@ -75,11 +87,7 @@ pub fn insert_ticket_item(conn: &Connection, id: &str, repo_id: &str, ticket_id:
         .with_unique_key(ticket_id)
         .encode()
         .unwrap();
-    Stores::on(conn)
-        .unwrap()
-        .queue
-        .enqueue(item, Utc::now())
-        .unwrap();
+    Stores::on(conn).unwrap().queue.enqueue(item, now).unwrap();
 }
 
 /// [`insert_ticket_item`], then make the item what `change` says.
@@ -91,13 +99,26 @@ pub fn insert_item_in_state(
     base: &str,
     change: impl Fn(&mut QueueItem),
 ) -> Result<()> {
-    insert_ticket_item(conn, id, repo_id, ticket_id, base);
-    edit_item(conn, id, change)
+    insert_item_in_state_at(conn, id, repo_id, ticket_id, base, t0(), change)
+}
+
+/// [`insert_item_in_state`], queued and changed at `now`.
+pub fn insert_item_in_state_at(
+    conn: &Connection,
+    id: &str,
+    repo_id: &str,
+    ticket_id: &str,
+    base: &str,
+    now: DateTime<Utc>,
+    change: impl Fn(&mut QueueItem),
+) -> Result<()> {
+    insert_ticket_item_at(conn, id, repo_id, ticket_id, base, now);
+    edit_item_at(conn, id, now, change)
 }
 
 /// Change the item `item_id` as it is shown, and store it where its new state is kept.
 pub fn edit_item(conn: &Connection, item_id: &str, change: impl Fn(&mut QueueItem)) -> Result<()> {
-    edit_item_at(conn, item_id, Utc::now(), change)
+    edit_item_at(conn, item_id, t0(), change)
 }
 
 /// [`edit_item`], as a change made at `now`.
@@ -149,7 +170,12 @@ pub fn edit_item_at(
 /// `merge-prepared` has: once approved it prepares with `prepare-merge`, then merges with
 /// `merge-prepared`. An `approved` item waits to prepare.
 pub fn use_prepare_phase(conn: &Connection, item_id: &str) -> Result<()> {
-    Stores::on(conn)?.update(item_id, Utc::now(), |item| {
+    use_prepare_phase_at(conn, item_id, t0())
+}
+
+/// [`use_prepare_phase`], as a change made at `now`.
+pub fn use_prepare_phase_at(conn: &Connection, item_id: &str, now: DateTime<Utc>) -> Result<()> {
+    Stores::on(conn)?.update(item_id, now, |item| {
         if has_prepare(item) {
             return Ok(());
         }
@@ -254,10 +280,10 @@ pub fn set_pr_number(conn: &Connection, item_id: &str, pr_number: i64) -> Result
     edit_item(conn, item_id, |item| item.pr_number = Some(pr_number))
 }
 
-/// The process `pid` of conductor `build` is the live queue runner from now, for `lease`. A live
-/// one before it ends.
+/// The process `pid` of conductor `build` is the live queue runner from [`t0`], for `lease`. A
+/// live one before it ends.
 pub fn seed_runner(conn: &Connection, pid: u32, build: &str, lease: Duration) {
-    seed_runner_at(conn, pid, build, lease, Utc::now());
+    seed_runner_at(conn, pid, build, lease, t0());
 }
 
 /// [`seed_runner`], with its start and only heartbeat at `at`. Its lease may have run out since.
@@ -268,7 +294,7 @@ pub fn seed_runner_at(
     lease: Duration,
     at: DateTime<Utc>,
 ) {
-    stop_seeded_runner(conn);
+    stop_seeded_runner_at(conn, at);
     Stores::on(conn)
         .unwrap()
         .queue
@@ -293,6 +319,17 @@ fn lease_of(conn: &Connection, record: &RunnerRecord) -> RunnerLease {
 /// The live runner holds the start of the item `item_id`'s `phase` for `reason`, besides the
 /// starts it holds already.
 pub fn seed_start_hold(conn: &Connection, item_id: &str, phase: &str, reason: &str) {
+    seed_start_hold_at(conn, item_id, phase, reason, t0());
+}
+
+/// [`seed_start_hold`], with the runner's heartbeat at `now`.
+pub fn seed_start_hold_at(
+    conn: &Connection,
+    item_id: &str,
+    phase: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) {
     let stores = Stores::on(conn).unwrap();
     let record = stores.queue.runner().unwrap().expect("no runner is seeded");
     let mut held = record.start_holds.clone();
@@ -301,7 +338,6 @@ pub fn seed_start_hold(conn: &Connection, item_id: &str, phase: &str, reason: &s
         phase: phase.into(),
         reason: reason.to_string(),
     });
-    let now = Utc::now();
     let beat = stores
         .queue
         .heartbeat(
@@ -317,18 +353,33 @@ pub fn seed_start_hold(conn: &Connection, item_id: &str, phase: &str, reason: &s
 
 /// The queue runner exits, if one is live.
 pub fn stop_seeded_runner(conn: &Connection) {
+    stop_seeded_runner_at(conn, t0());
+}
+
+/// [`stop_seeded_runner`], with the runner exiting at `now`.
+pub fn stop_seeded_runner_at(conn: &Connection, now: DateTime<Utc>) {
     let stores = Stores::on(conn).unwrap();
     let Some(record) = stores.queue.runner().unwrap() else {
         return;
     };
     let lease = lease_of(conn, &record);
-    let _stale_when_it_exited_before = stores.queue.release_runner(&lease, Utc::now()).unwrap();
+    let _stale_when_it_exited_before = stores.queue.release_runner(&lease, now).unwrap();
 }
 
 /// The process `pid` of conductor `build` serves the runs started outside the queue, for `lease`
-/// from now.
+/// from [`t0`].
 pub fn seed_outside_server(conn: &Connection, pid: u32, build: &str, lease: Duration) {
-    let now = Utc::now();
+    seed_outside_server_at(conn, pid, build, lease, t0());
+}
+
+/// [`seed_outside_server`], for `lease` from `now`.
+pub fn seed_outside_server_at(
+    conn: &Connection,
+    pid: u32,
+    build: &str,
+    lease: Duration,
+    now: DateTime<Utc>,
+) {
     super::outside::record_server(conn, pid, build, now, lease, now).unwrap();
 }
 
@@ -358,38 +409,75 @@ pub(crate) fn pool_store(conn: &Connection, sizes: &[(&str, u32)]) -> SqlitePool
 
 /// `holder` has a place in `pool`, which has room for one.
 pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
+    fill_pool_at(conn, pool, holder, t0());
+}
+
+/// [`fill_pool`], with the place taken at `now` (for four hours).
+pub fn fill_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
     let place = pool_store(conn, &[(pool.as_str(), 1)])
-        .acquire(pool, holder, 0, Duration::hours(4), Utc::now())
+        .acquire(pool, holder, 0, Duration::hours(4), now)
         .unwrap();
     assert!(place.is_some(), "the pool {pool} is full");
 }
 
 /// The step `step` of the run `run_id` has a place in the pool `pool`, which has room for one.
 pub fn give_step_a_place(conn: &Connection, pool: &str, run_id: &str, step: &str) {
-    fill_pool(conn, &PoolKey::new(pool), &Holder::run(run_id, step));
+    give_step_a_place_at(conn, pool, run_id, step, t0());
+}
+
+/// [`give_step_a_place`], with the place taken at `now` (for four hours).
+pub fn give_step_a_place_at(
+    conn: &Connection,
+    pool: &str,
+    run_id: &str,
+    step: &str,
+    now: DateTime<Utc>,
+) {
+    fill_pool_at(conn, &PoolKey::new(pool), &Holder::run(run_id, step), now);
 }
 
 /// The step `step` of the run `run_id` has a place in the `external` pool (#4274), which has no
 /// limit.
 pub fn give_step_an_external_place(conn: &Connection, run_id: &str, step: &str) {
+    give_step_an_external_place_at(conn, run_id, step, t0());
+}
+
+/// [`give_step_an_external_place`], with the place taken at `now` (for four hours).
+pub fn give_step_an_external_place_at(
+    conn: &Connection,
+    run_id: &str,
+    step: &str,
+    now: DateTime<Utc>,
+) {
     // SAFETY: as in `Stores::on`.
     let shared = unsafe { Connection::from_handle(conn.handle()) }.unwrap();
     let spec = PoolSpec::new(EXTERNAL_POOL, 0).external();
     let store = SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), vec![spec]).unwrap();
     let holder = Holder::run(run_id, step);
     let pool = PoolKey::new(EXTERNAL_POOL);
-    let place = store.acquire(&pool, &holder, 0, Duration::hours(4), Utc::now());
+    let place = store.acquire(&pool, &holder, 0, Duration::hours(4), now);
     assert!(place.unwrap().is_some(), "an unlimited pool has a place");
 }
 
 /// The run `run_id` is suspended before `step` until `pool` has a free place, and stands in its
 /// line.
 pub fn suspend_for_place(conn: &Connection, run_id: &str, pool: &PoolKey, step: &str) {
+    suspend_for_place_at(conn, run_id, pool, step, t0());
+}
+
+/// [`suspend_for_place`], waiting since `now`.
+pub fn suspend_for_place_at(
+    conn: &Connection,
+    run_id: &str,
+    pool: &PoolKey,
+    step: &str,
+    now: DateTime<Utc>,
+) {
     let wait = WaitingOn::Resource {
         run_id: run_id.to_string(),
         pool: pool.clone(),
         step: step.to_string(),
-        since: Utc::now().to_rfc3339(),
+        since: now.to_rfc3339(),
     };
     set_waiting_on(conn, run_id, &wait).unwrap();
     conn.execute(
@@ -411,8 +499,13 @@ pub fn inherit_wait(conn: &Connection, parent: &str, child: &str) {
 
 /// [`suspend_for_place`] in the line of the `agent` pool, for crates without `runkon-pool`.
 pub fn suspend_for_slot(conn: &Connection, run_id: &str, step: &str) {
+    suspend_for_slot_at(conn, run_id, step, t0());
+}
+
+/// [`suspend_for_slot`], waiting since `now`.
+pub fn suspend_for_slot_at(conn: &Connection, run_id: &str, step: &str, now: DateTime<Utc>) {
     let pool = PoolKey::new(super::runkon::item::AGENT_POOL);
-    suspend_for_place(conn, run_id, &pool, step);
+    suspend_for_place_at(conn, run_id, &pool, step, now);
 }
 
 /// `at` as runkon-queue stores a time.

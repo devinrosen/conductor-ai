@@ -436,6 +436,11 @@ pub fn gate_type_icon(gate_type: Option<&GateType>, theme: &Theme) -> (&'static 
 /// Returns strings like `"3m"`, `"1h 20m"`, `"2d 5h"`.
 /// Returns an empty string if parsing fails or the timestamp is in the future.
 pub fn format_elapsed(started_at: &str) -> String {
+    format_elapsed_at(started_at, chrono::Utc::now())
+}
+
+/// [`format_elapsed`] measured against `now` instead of the real clock.
+pub fn format_elapsed_at(started_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     let parsed = chrono::DateTime::parse_from_rfc3339(started_at).or_else(|_| {
         // Also accept "YYYY-MM-DD HH:MM:SS" (no timezone) as UTC
         let with_tz = format!("{started_at}Z")
@@ -448,7 +453,6 @@ pub fn format_elapsed(started_at: &str) -> String {
         return String::new();
     };
 
-    let now = chrono::Utc::now();
     let elapsed = now.signed_duration_since(started);
     if elapsed.num_seconds() <= 0 {
         return String::new();
@@ -662,6 +666,7 @@ pub fn highlight_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::test_helpers::t0;
 
     // ── list_visible_window (#3714) ─────────────────────────────────────────
 
@@ -856,55 +861,55 @@ mod tests {
 
     #[test]
     fn format_elapsed_minutes() {
-        let ts = (chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339();
-        assert_eq!(format_elapsed(&ts), "3m");
+        let ts = (t0() - chrono::Duration::minutes(3)).to_rfc3339();
+        assert_eq!(format_elapsed_at(&ts, t0()), "3m");
     }
 
     #[test]
     fn format_elapsed_hours_and_minutes() {
-        let ts = (chrono::Utc::now() - chrono::Duration::minutes(80)).to_rfc3339();
-        assert_eq!(format_elapsed(&ts), "1h 20m");
+        let ts = (t0() - chrono::Duration::minutes(80)).to_rfc3339();
+        assert_eq!(format_elapsed_at(&ts, t0()), "1h 20m");
     }
 
     #[test]
     fn format_elapsed_days_and_hours() {
-        let ts = (chrono::Utc::now() - chrono::Duration::hours(53)).to_rfc3339();
-        assert_eq!(format_elapsed(&ts), "2d 5h");
+        let ts = (t0() - chrono::Duration::hours(53)).to_rfc3339();
+        assert_eq!(format_elapsed_at(&ts, t0()), "2d 5h");
     }
 
     #[test]
     fn format_elapsed_less_than_one_minute() {
-        let ts = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
-        assert_eq!(format_elapsed(&ts), "<1m");
+        let ts = (t0() - chrono::Duration::seconds(30)).to_rfc3339();
+        assert_eq!(format_elapsed_at(&ts, t0()), "<1m");
     }
 
     #[test]
     fn format_elapsed_future_timestamp_returns_empty() {
-        let ts = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        assert_eq!(format_elapsed(&ts), "");
+        let ts = (t0() + chrono::Duration::hours(1)).to_rfc3339();
+        assert_eq!(format_elapsed_at(&ts, t0()), "");
     }
 
     #[test]
     fn format_elapsed_invalid_input_returns_empty() {
-        assert_eq!(format_elapsed("not-a-date"), "");
-        assert_eq!(format_elapsed(""), "");
+        assert_eq!(format_elapsed_at("not-a-date", t0()), "");
+        assert_eq!(format_elapsed_at("", t0()), "");
     }
 
     #[test]
     fn format_elapsed_fractional_seconds() {
-        let ts = (chrono::Utc::now() - chrono::Duration::minutes(5))
+        let ts = (t0() - chrono::Duration::minutes(5))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        assert_eq!(format_elapsed(&ts), "5m");
+        assert_eq!(format_elapsed_at(&ts, t0()), "5m");
     }
 
     #[test]
     fn format_elapsed_with_timezone_offset() {
-        // Use a fixed offset timestamp that is ~2 hours ago
-        let now = chrono::Utc::now();
+        // Use a fixed offset timestamp that is 2 hours ago
+        let now = t0();
         let two_hours_ago = now - chrono::Duration::hours(2);
         let offset = chrono::FixedOffset::east_opt(5 * 3600).unwrap();
         let with_offset = two_hours_ago.with_timezone(&offset).to_rfc3339();
-        assert_eq!(format_elapsed(&with_offset), "2h");
+        assert_eq!(format_elapsed_at(&with_offset, now), "2h");
     }
 
     // ── fmt_tokens_k ────────────────────────────────────────────────────

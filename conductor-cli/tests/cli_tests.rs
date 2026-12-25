@@ -2919,6 +2919,8 @@ mod usage_admission {
         std::fs::write(home.path().join("config.toml"), "[usage]\nprobe = false\n").unwrap();
         register_worktree_fixture(home.path(), wt.path());
         let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        // The `conductor` it runs reads the real clock (#4448): the reading is taken at that
+        // clock, and its windows reset hours later, which no slow test or clock step reaches.
         let now = chrono::Utc::now();
         let reset = (now + chrono::Duration::hours(5)).timestamp();
         let reading = conductor_core::usage::parse_rate_limit_event(&serde_json::json!({
@@ -3117,6 +3119,9 @@ fn run_cols(home: &std::path::Path, run_id: &str) -> (String, Option<String>, Op
 #[test]
 fn usage_waiter_resumes_the_run_after_the_reset_time() {
     let home = tempfile::tempdir().unwrap();
+    // The real clock (#4448): this waits for the `conductor` it runs to sleep until a reset
+    // 3 s away, which it can only do on the real clock. The waiter re-reads the clock while it
+    // sleeps, so a clock set back makes it sleep longer, not wake early.
     let after = chrono::Utc::now() + chrono::Duration::seconds(3);
     let after_ts = after.to_rfc3339();
     let (_fx, marker, run_id) = failed_usage_limit_run(home.path(), Some(&after_ts));
@@ -3144,7 +3149,9 @@ fn usage_waiter_resumes_the_run_after_the_reset_time() {
 #[test]
 fn usage_waiter_does_nothing_when_the_run_was_cancelled_or_resumed_first() {
     let home = tempfile::tempdir().unwrap();
-    let after = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    // The `conductor` it runs reads the real clock (#4448): a reset an hour away, which no slow
+    // test or clock step reaches. The waiter doesn't wait for it: it finds nothing to wait for.
+    let after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
     let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
 
@@ -3176,6 +3183,7 @@ fn usage_waiter_does_nothing_when_the_run_was_cancelled_or_resumed_first() {
 #[test]
 fn cancel_kills_the_usage_waiter() {
     let home = tempfile::tempdir().unwrap();
+    // The `conductor` it runs reads the real clock (#4448): a reset an hour away.
     let after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
 
@@ -3224,6 +3232,7 @@ fn cancel_kills_the_usage_waiter() {
 #[test]
 fn run_show_and_workflow_active_show_the_resume_time() {
     let home = tempfile::tempdir().unwrap();
+    // The `conductor` it runs reads the real clock (#4448): a reset two hours away.
     let after = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
     let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
     conductor_cmd(home.path())
@@ -6140,10 +6149,11 @@ fn queue_report_prints_the_milestones_report() {
             .assert()
     };
 
-    // It is merged, so the time of the call changes nothing.
+    // It is merged, so the time of the call changes nothing: the `conductor` it runs reads the
+    // real clock, and core's answer at a fixed time is the same.
     let (config, now) = (
         conductor_core::config::Config::default(),
-        chrono::Utc::now(),
+        conductor_core::test_helpers::t0(),
     );
     let core = queue::milestone_report(&conn, &config, "alpha", "1.2.0", now).unwrap();
     let core = serde_json::to_value(core.unwrap()).unwrap();
@@ -6627,6 +6637,8 @@ fn needs_you_lists_every_open_request() {
     let item = queue::resolve_item(&conn, "r#8").unwrap();
     let (reason, from) = ("verify failed", queue::ParkedFrom::Run);
     queue::park_item(&conn, &item.id, reason, from, None, None, None).unwrap();
+    // The real clock (#4448): `needs-you` reads it, and the mark lasts two hours from it, which
+    // no slow test or clock step reaches.
     queue::mark_fixing(&conn, "r#8", "to be named", Some(2), chrono::Utc::now()).unwrap();
     let at = "2026-12-16T10:00:00Z".parse().unwrap();
     queue::edit_item_at(&conn, &item.id, at, |item| {
@@ -6771,7 +6783,9 @@ fn github_check_text_exit_codes() {
             .assert()
             .success();
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    // The `conductor` it runs reads the real clock (#4448): checked 12 hours before it, in the
+    // middle of the cache's 24 hours, which no slow test or clock step leaves.
+    let now = (chrono::Utc::now() - chrono::Duration::hours(12)).to_rfc3339();
     std::fs::create_dir_all(home.path().join("cache")).unwrap();
     std::fs::write(
         home.path().join("cache/repo-visibility.json"),

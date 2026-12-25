@@ -206,7 +206,7 @@ mod tests {
     use conductor_core::waits::{Claim, Claimant, PersonRequest, PersonRequestKind, Subject};
 
     fn now() -> DateTime<Utc> {
-        Local::now().with_timezone(&Utc)
+        conductor_core::test_helpers::t0()
     }
 
     #[test]

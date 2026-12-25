@@ -198,7 +198,16 @@ fn retry_actions(retry: Option<&RetryPlan>) -> Vec<RequestAction> {
 /// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
 /// they cover only failed, sign-off and already-fixed items, which always need a person.
 pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
-    needs_person_reason(item, waiting_gate).is_some()
+    needs_person_at(item, waiting_gate, Utc::now())
+}
+
+/// [`needs_person`] at `now`.
+pub fn needs_person_at(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+    now: DateTime<Utc>,
+) -> bool {
+    needs_person_reason_at(item, waiting_gate, now).is_some()
 }
 
 /// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
@@ -249,7 +258,15 @@ pub fn needs_person_reason(
     item: &QueueItem,
     waiting_gate: Option<&WaitGateSummary>,
 ) -> Option<NeedsPerson> {
-    let now = Utc::now();
+    needs_person_reason_at(item, waiting_gate, Utc::now())
+}
+
+/// [`needs_person_reason`] at `now`.
+pub fn needs_person_reason_at(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+    now: DateTime<Utc>,
+) -> Option<NeedsPerson> {
     let req = person_request(item, waiting_gate, None, None, now)?;
     NeedsPerson::of_request(&req, waiting_gate.is_some(), now)
 }

@@ -6,7 +6,7 @@ use runkon_queue::QueueItem as StoredQueueItem;
 use super::*;
 use crate::queue::ops::{runner_stores, StoredPayload};
 use crate::queue::{insert_item, ParkedFrom};
-use crate::test_helpers::open_test_db_file;
+use crate::test_helpers::{open_test_db_file, t0};
 
 /// The numbers of the tickets in the queue, in its order.
 fn order(conn: &Connection) -> Vec<String> {
@@ -44,7 +44,7 @@ fn remove_while(
     let conn = Arc::new(Mutex::new(crate::db::open_database(db).unwrap()));
     let stores = runner_stores(&conn).unwrap();
     let ops = QueueOps::<StoredPayload, _>::new(stores, phases(), Meanwhile(write));
-    let error = ops.remove(items, Utc::now()).unwrap_err();
+    let error = ops.remove(items, t0()).unwrap_err();
     error.refusal().unwrap().code
 }
 
@@ -82,7 +82,7 @@ fn an_item_that_changed_since_it_was_read_keeps_the_others() {
                 &id.parse().unwrap(),
                 &runner,
                 chrono::Duration::hours(1),
-                Utc::now(),
+                t0(),
             )
             .unwrap();
         }
@@ -90,7 +90,7 @@ fn an_item_that_changed_since_it_was_read_keeps_the_others() {
     assert_eq!(code, RefusalCode::ItemInFlight);
     assert_eq!(order(&conn), ["1", "2"]);
     let row = Stores::on(&conn).unwrap().row(&conn, &one).unwrap();
-    assert!(row.unwrap().item.has_live_claim(Utc::now()));
+    assert!(row.unwrap().item.has_live_claim(t0()));
 }
 
 /// What the runner writes between the read and the retry isn't lost.
@@ -98,14 +98,14 @@ fn an_item_that_changed_since_it_was_read_keeps_the_others() {
 fn a_retry_of_an_item_the_runner_wrote_since_is_refused() {
     let conn = crate::test_helpers::create_test_conn();
     let id = insert_item(&conn, "r1", "1");
-    let park = |reason: &str| {
-        let from = ParkedFrom::Run;
-        crate::queue::park_item(&conn, &id, reason, from, None, None, None).unwrap();
-    };
-    park("boom");
+    let from = ParkedFrom::Run;
+    crate::queue::park_item(&conn, &id, "boom", from, None, None, None).unwrap();
     let seen = get_item(&conn, &id).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    park("another reason");
+    let later = t0() + chrono::Duration::seconds(1);
+    crate::queue::edit_item_at(&conn, &id, later, |item| {
+        item.parked_reason = Some("another reason".into());
+    })
+    .unwrap();
     let before = get_item(&conn, &id).unwrap();
 
     let error = retry_refusal(&conn, &seen);

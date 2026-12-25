@@ -745,7 +745,9 @@ mod tests {
         BeingFixed, ItemSendBack, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction,
         RetryOption, RetryPlan, SignOff, WaitingForMerge, WaitingForSlot,
     };
-    use conductor_core::test_helpers::{create_test_conn, insert_test_repo, StubTicketFetch};
+    use conductor_core::test_helpers::{
+        create_test_conn, insert_test_repo, t0, StubTicketFetch, T0,
+    };
     use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
 
@@ -898,7 +900,7 @@ mod tests {
 
     #[test]
     fn runner_lines_show_pid_heartbeat_hold_and_error() {
-        let now = Utc::now();
+        let now = t0();
         let idle = RunnerStatus::default();
         assert!(render_runner(&idle, now).starts_with("Queue runner: not running"));
         // Only the runner moves items, so states may be behind their runs (#3951).
@@ -939,7 +941,7 @@ mod tests {
 
     #[test]
     fn runner_lines_show_the_queue_pause() {
-        let now = Utc::now();
+        let now = t0();
         let mut paused = RunnerStatus {
             running: true,
             pid: Some(77),
@@ -983,7 +985,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let text = render_runner(&status, Utc::now());
+        let text = render_runner(&status, t0());
         assert!(
             text.ends_with(
                 "\nPool agent: 2 places, set live until 2026-12-17T12:00:00+00:00; config: 1 (\
@@ -992,7 +994,7 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(!render_runner(&RunnerStatus::default(), Utc::now()).contains("Pool "));
+        assert!(!render_runner(&RunnerStatus::default(), t0()).contains("Pool "));
     }
 
     #[test]
@@ -1010,7 +1012,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let text = render_runner(&status, Utc::now());
+        let text = render_runner(&status, t0());
         assert!(
             text.ends_with(
                 "\nPool simulator: has a place: ui-test.sh (alpha#41, ticket-to-pr at implement) \
@@ -1024,7 +1026,7 @@ mod tests {
 
     #[test]
     fn status_names_a_stopped_queue_and_who_serves_the_other_runs() {
-        let now = Utc::now();
+        let now = t0();
         let mut status = RunnerStatus {
             queue_stopped_at: Some("2026-12-17T12:00:00+00:00".into()),
             outside_runner: Some(conductor_core::queue::outside::OutsideRunner {
@@ -1148,7 +1150,7 @@ mod tests {
     #[test]
     fn pause_and_resume_store_and_clear_the_pause() {
         let conn = create_test_conn();
-        let message = crate::queue_host::pause(
+        let message = crate::queue_host::pause_at(
             &conn,
             &queue::PauseRequest {
                 reason: Some("release".into()),
@@ -1156,31 +1158,66 @@ mod tests {
                 let_merges_finish: true,
                 ..Default::default()
             },
+            t0(),
         )
         .unwrap();
         assert!(message.starts_with("Queue paused since "), "{message}");
         assert!(message.contains(": release."), "{message}");
         assert!(message.contains("approved items still merge"), "{message}");
         assert!(message.contains("No queue runner is running"), "{message}");
-        assert!(crate::queue_host::paused_note(&conn).unwrap().is_some());
+        assert!(crate::queue_host::paused_note_at(&conn, t0())
+            .unwrap()
+            .is_some());
 
-        let message = crate::queue_host::resume(&conn).unwrap();
+        let message = crate::queue_host::resume_at(&conn, t0()).unwrap();
         assert!(message.starts_with("Queue resumed"), "{message}");
-        assert!(queue::read_pause(&conn).unwrap().is_none());
+        assert!(queue::read_pause_at(&conn, t0()).unwrap().is_none());
         assert_eq!(
-            crate::queue_host::resume(&conn).unwrap(),
+            crate::queue_host::resume_at(&conn, t0()).unwrap(),
             "The queue wasn't paused."
         );
-        assert!(crate::queue_host::paused_note(&conn).unwrap().is_none());
+        assert!(crate::queue_host::paused_note_at(&conn, t0())
+            .unwrap()
+            .is_none());
 
-        let refused = crate::queue_host::pause(
+        let refused = crate::queue_host::pause_at(
             &conn,
             &queue::PauseRequest {
                 for_: Some("soon".into()),
                 ..Default::default()
             },
+            t0(),
         );
         assert!(refused.is_err());
+    }
+
+    /// A `--for` over 30 days is refused and stores nothing; exactly 30 days is taken, and the
+    /// pause ends exactly 30 days after the pause was set.
+    #[test]
+    fn a_pause_over_thirty_days_is_refused() {
+        let conn = create_test_conn();
+        let pause_for = |length: &str| {
+            crate::queue_host::pause_at(
+                &conn,
+                &queue::PauseRequest {
+                    for_: Some(length.into()),
+                    ..Default::default()
+                },
+                t0(),
+            )
+        };
+
+        let refused = pause_for("31d").unwrap_err().to_string();
+        assert!(refused.contains("at most 30 days"), "{refused}");
+        assert!(queue::read_pause_at(&conn, t0()).unwrap().is_none());
+
+        pause_for("30d").unwrap();
+        let pause = queue::read_pause_at(&conn, t0()).unwrap().unwrap();
+        let until = pause.until.expect("a --for pause has an end");
+        assert_eq!(
+            conductor_core::test_helpers::at(&until),
+            t0() + chrono::Duration::days(30)
+        );
     }
 
     /// Work out the entry's `person_request` from its item and gate, as `snapshot` does. Call it
@@ -1191,7 +1228,7 @@ mod tests {
             entry.waiting_gate.as_ref(),
             None,
             entry.retry.as_ref(),
-            Utc::now(),
+            t0(),
         );
         entry
     }
@@ -1250,14 +1287,16 @@ mod tests {
         })
     }
 
-    /// A failed item marked as being fixed until well after now (#3877).
+    /// A failed item marked as being fixed until well after now (#3877). `settle` works its
+    /// request out at `t0()`, but `needs_person` and the rendering read the clock themselves, so
+    /// the mark runs until long after any real clock.
     fn being_fixed() -> StatusEntry {
         let mut fixing = entry(QueueState::Parked, None);
         fixing.item.parked_from = Some(ParkedFrom::Run);
         fixing.item.being_fixed = Some(BeingFixed {
             note: "fixing the flaky test on the PR".into(),
-            since: Utc::now().to_rfc3339(),
-            until: (Utc::now() + chrono::Duration::hours(4)).to_rfc3339(),
+            since: T0.into(),
+            until: "2099-01-01T00:00:00+00:00".into(),
         });
         settle(fixing)
     }
@@ -1323,7 +1362,7 @@ mod tests {
         // An expired mark is a failure again.
         let mut expired = being_fixed();
         expired.item.being_fixed.as_mut().unwrap().until =
-            (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+            (t0() - chrono::Duration::minutes(1)).to_rfc3339();
         let expired = settle(expired);
         assert!(expired.needs_person());
         let text = plain_text(&[expired]);
@@ -1403,7 +1442,7 @@ mod tests {
             },
             last_change: Some(LastChange {
                 kind: ChangeKind::Agent,
-                at: Utc::now(),
+                at: t0(),
                 age_ms: 14 * 60_000,
             }),
         };

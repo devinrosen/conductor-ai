@@ -824,7 +824,11 @@ pub enum RunClass {
 const USAGE_RECORD_SETTLE_SECS: i64 = 30;
 
 /// Whether a usage-limit resume is coming for the failed `run`: see [`RunClass::Failed`].
-fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool> {
+fn resume_pending(
+    conn: &Connection,
+    run: &ConductorWorkflowRun,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
     let state = super::usage_resume::get_usage_resume_state(conn, &run.id)?;
     if let Some(st) = &state {
         if st.resume_after.is_some() {
@@ -839,7 +843,6 @@ fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool>
         }
     }
     let parse = crate::usage::parse_time;
-    let now = chrono::Utc::now();
     let Some(ended_at) = run.ended_at.as_deref() else {
         return Ok(false);
     };
@@ -862,6 +865,16 @@ fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool>
 
 /// Classify `run_id` from the database alone. See [`RunClass`].
 pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
+    classify_run_at(conn, run_id, chrono::Utc::now())
+}
+
+/// [`classify_run`] at `now`, which decides whether a usage-limit resume may still be recorded.
+/// Whether a descendant is live is still judged by the database's own clock.
+pub fn classify_run_at(
+    conn: &Connection,
+    run_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RunClass> {
     let Some(run) = get_workflow_run(conn, run_id)? else {
         return Ok(RunClass::Missing);
     };
@@ -879,7 +892,7 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
                     .to_string(),
             },
             _ => {
-                let pending_resume = resume_pending(conn, &run)?;
+                let pending_resume = resume_pending(conn, &run, now)?;
                 // A deliberate stop's own reason is the best one to park or report with.
                 let reason = first_nonempty([
                     run.stop_reason.as_deref(),
@@ -1309,7 +1322,9 @@ mod tests {
         assert!(s.stall_reason.unwrap().contains("conductor queue run"));
 
         let lease = chrono::Duration::minutes(1);
-        crate::queue::seed_runner(&conn, std::process::id(), "test", lease);
+        // `evaluate` asks the real clock whether a runner is live (#4448).
+        let now = chrono::Utc::now();
+        crate::queue::seed_runner_at(&conn, std::process::id(), "test", lease, now);
         assert!(eval(&conn, "r").is_none());
     }
 

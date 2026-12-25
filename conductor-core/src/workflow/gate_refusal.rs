@@ -84,6 +84,11 @@ impl GateRefusal {
 
     /// What happened, without the gates waiting now: `already approved by devin at 14:32`.
     pub fn message(&self) -> String {
+        self.message_at(&Local::now())
+    }
+
+    /// [`Self::message`], with the answer's time shown against `now`.
+    pub fn message_at(&self, now: &DateTime<Local>) -> String {
         match &self.reason {
             GateRefusalReason::StepIdMissing => {
                 "the answer must name its gate by step ID".to_string()
@@ -92,7 +97,7 @@ impl GateRefusal {
                 let verb = if *approved { "approved" } else { "rejected" };
                 match at.as_deref().and_then(parse_time) {
                     Some(at) => {
-                        let at = answer_time(&at.with_timezone(&Local), &Local::now());
+                        let at = answer_time(&at.with_timezone(&Local), now);
                         format!("already {verb} by {by} at {at}")
                     }
                     None => format!("already {verb} by {by}"),
@@ -252,7 +257,7 @@ pub(crate) fn ensure_open(conn: &Connection, step_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, Utc};
+    use chrono::FixedOffset;
 
     fn refusal(reason: GateRefusalReason, waiting: &[&str]) -> GateRefusal {
         GateRefusal {
@@ -285,7 +290,8 @@ mod tests {
 
     #[test]
     fn an_answered_gate_says_who_and_when() {
-        let now = Utc::now();
+        let now = crate::test_helpers::t0();
+        let local_now = now.with_timezone(&Local);
         let answered = |approved, at| {
             refusal(
                 GateRefusalReason::AlreadyAnswered {
@@ -298,14 +304,21 @@ mod tests {
         };
         let r = answered(true, Some(now.to_rfc3339()));
         let local = now.with_timezone(&Local).format("%H:%M").to_string();
-        assert!(
-            r.message().starts_with("already approved by devin at ")
-                && r.message().ends_with(&local),
-            "{}",
-            r.message()
+        assert_eq!(
+            r.message_at(&local_now),
+            format!("already approved by devin at {local}")
+        );
+        // A day later, the time has its date.
+        let day = local_now.format("%Y-%m-%d").to_string();
+        assert_eq!(
+            r.message_at(&(local_now + chrono::Duration::days(1))),
+            format!("already approved by devin at {day} {local}")
         );
         assert_eq!(r.code(), "gate_already_answered");
-        assert_eq!(answered(false, None).message(), "already rejected by devin");
+        assert_eq!(
+            answered(false, None).message_at(&local_now),
+            "already rejected by devin"
+        );
     }
 
     #[test]

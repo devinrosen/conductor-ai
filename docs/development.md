@@ -247,6 +247,16 @@ scripts/check-test-leftovers.sh -p conductor-core    # one crate's tests
 scripts/check-test-leftovers.sh --scan <folder>      # only count what is in a folder
 ```
 
+## Tests that pass a fixed time
+
+A test doesn't read the real clock (`Utc::now()`, `Local::now()`, `SystemTime::now()`): its result would depend on when it runs and on what the clock does meanwhile, and a clock can be set back ([#4448](https://github.com/devinrosen/conductor-ai/issues/4448)). It passes a fixed time instead, `test_helpers::t0()` (`2026-01-01T00:00:00Z`) or a fixed offset from it, and compares with exact times.
+
+- **Code under test that reads the clock** takes the time instead: a `foo_at(…, now)` beside `foo(…)`, which passes `Utc::now()` (`read_pause` and `read_pause_at`), or a clock the test can set (`usage/waiter.rs`). The product reads the clock once, at the outermost layer, and passes that time down.
+- **Pass the same time all the way through.** A seed at `t0()` read against the real clock looks months old, so leases are stale and pauses have ended. The queue's test setters and fixture (`queue::seed_runner`, `queue_fixture::seed`) seed at `t0()`; each has a `_at(…, now)` variant for another time.
+- **A test that can't be given a time** (it spawns the `conductor` binary, or its request goes through runkon-http's routes, which read the clock themselves) reads the clock once and seeds with that time through the `_at` helpers, with margins of hours, so that a clock step of seconds can't change its result. Its PR names it and says why.
+
+`Instant` is fine for measuring how long something takes: that clock never goes back.
+
 ## Tests that depend on the version
 
 A test whose result can change when the release raises the version goes in a module named `release_version`, inside the file's `tests` module or at the top level of a `tests/*.rs` file. Examples are a test that compares a file with `CARGO_PKG_VERSION`, or one that refuses the version in generated docs.

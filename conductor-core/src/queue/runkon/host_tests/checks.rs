@@ -9,8 +9,8 @@ use crate::queue::runkon::mapping::keep_edited_during_check;
 use crate::queue::runner::clear_holds;
 use crate::queue::store::Stores;
 use crate::queue::{
-    approve_item, edit_item, recheck_item, recheck_item_by_id, set_state, snapshot, RecheckOutcome,
-    RecheckRefusalReason, RecheckStatus,
+    approve_item, edit_item, recheck_item, recheck_item_at, recheck_item_by_id, set_state,
+    snapshot, RecheckOutcome, RecheckRefusalReason, RecheckStatus,
 };
 use crate::waits::{ResourceWait, Wait};
 use runkon_queue::QueueHost as _;
@@ -1323,7 +1323,7 @@ fn a_recheck_of_a_ticket_being_started_is_refused() {
     let answer = Arc::new(Mutex::new(None));
     let (told, config) = (answer.clone(), f.config.clone());
     f.on_worktree(move |conn| {
-        let answer = recheck_item(conn, &config, "alpha#1");
+        let answer = recheck_item_at(conn, &config, "alpha#1", crate::test_helpers::t0());
         *told.lock().unwrap() = Some(answer.map(|o| o.status));
     });
     f.end_usage_hold();

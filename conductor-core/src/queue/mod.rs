@@ -138,7 +138,8 @@ pub use change::{
     add_items, add_items_at, add_items_checked, clear, clear_fixing, drop_pause_exceptions,
     mark_fixing, move_items_to, pause_queue, pause_queue_reporting, remove_item, remove_items,
     restore_pause, resume_queue, resume_queue_reporting, retry_item, retry_item_after,
-    retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
+    retry_item_after_at, retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed,
+    QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};
@@ -147,9 +148,9 @@ pub use gate_answer::{
     answer_gate, answer_held_gate, answer_item_gate, AfterAnswer, AnsweredGate, GateAnswer,
     GateHolder,
 };
-pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
+pub use hold::{clear_hold, hold_item, hold_item_at, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
-pub use ops::{read_queue, ItemFilter, QueueRead};
+pub use ops::{read_queue, read_queue_at, ItemFilter, QueueRead};
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use pause::{read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS};
 pub use person::{
@@ -158,12 +159,12 @@ pub use person::{
 pub(crate) use pool_wait::waits_for_place;
 pub use pool_wait::WaitingForSlot;
 pub use readiness::{
-    evaluate, refresh, refresh_queue, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness,
-    StatusEntry, WaitingForMerge, WaitingOn,
+    evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
+    Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use recheck::{
-    recheck_item, recheck_item_by_id, RecheckOutcome, RecheckRefusal, RecheckRefusalReason,
-    RecheckStatus,
+    recheck_item, recheck_item_at, recheck_item_by_id, RecheckOutcome, RecheckRefusal,
+    RecheckRefusalReason, RecheckStatus,
 };
 pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,
@@ -545,9 +546,14 @@ impl QueueItem {
     /// The item's being-fixed mark, when it still counts: the item is failed and the mark
     /// hasn't run out.
     pub fn being_fixed_now(&self) -> Option<&BeingFixed> {
+        self.being_fixed_at(Utc::now())
+    }
+
+    /// [`Self::being_fixed_now`] at `now`.
+    pub fn being_fixed_at(&self, now: chrono::DateTime<Utc>) -> Option<&BeingFixed> {
         self.being_fixed
             .as_ref()
-            .filter(|_| park_kind(self) == Some(ParkKind::BeingFixed))
+            .filter(|_| park_kind_at(self, now) == Some(ParkKind::BeingFixed))
     }
 
     /// `<repo-slug>#<source-id>`, the form `resolve_item` accepts.
@@ -629,7 +635,12 @@ impl QueueItem {
     /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
     /// `held`, ...
     pub fn shown_state(&self) -> &'static str {
-        match park_kind(self) {
+        self.shown_state_at(Utc::now())
+    }
+
+    /// [`Self::shown_state`] at `now`.
+    pub fn shown_state_at(&self, now: chrono::DateTime<Utc>) -> &'static str {
+        match park_kind_at(self, now) {
             Some(kind) => kind.as_str(),
             None => self.state.as_str(),
         }

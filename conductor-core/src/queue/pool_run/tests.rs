@@ -5,7 +5,7 @@ use crate::queue::test_setters::{
     edit_item, fill_pool, insert_item, pool_store, seed_runner, stop_seeded_runner,
 };
 use crate::queue::QueueState;
-use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
+use crate::test_helpers::{insert_test_wf_run, open_test_db_file, t0};
 
 const POOL: &str = "simulator";
 
@@ -121,7 +121,7 @@ fn start(line: &mut PoolLine<'_>, now: DateTime<Utc>) -> Turn {
 #[test]
 fn a_command_runs_under_the_place_of_its_run_tree() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     db.run("root", None);
     db.run("child", Some("root"));
     db.run("other", None);
@@ -151,7 +151,7 @@ fn a_command_runs_under_the_place_of_its_queue_item() {
         (QueueState::Merging, MERGE_PHASE),
     ] {
         let db = db();
-        let now = Utc::now();
+        let now = t0();
         let item = db.item("41", state, "item-run");
         db.run("suites", Some("item-run"));
         db.item("42", QueueState::Running, "other-run");
@@ -172,7 +172,7 @@ fn a_command_runs_under_the_place_of_its_queue_item() {
 #[test]
 fn a_command_runs_under_the_place_of_the_command_around_it() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let mut outer = db.line(None);
     assert_eq!(start(&mut outer, now), Turn::HasPlace);
 
@@ -200,7 +200,7 @@ fn a_command_runs_under_the_place_of_the_command_around_it() {
 #[test]
 fn two_commands_take_turns() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let mut first = db.line(None);
     let mut second = db.line(None);
     assert_eq!(start(&mut first, now), Turn::HasPlace);
@@ -224,7 +224,7 @@ fn two_commands_take_turns() {
 #[test]
 fn a_run_behind_a_waiting_command_is_not_served_first() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let pool = PoolKey::new(POOL);
     let mut first = db.line(None);
     let mut second = db.line(None);
@@ -244,7 +244,7 @@ fn a_run_behind_a_waiting_command_is_not_served_first() {
 #[test]
 fn a_place_that_ran_out_goes_to_the_next_and_is_never_taken_back() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let mut slept = db.line(None);
     let mut next = db.line(None);
     assert_eq!(start(&mut slept, now), Turn::HasPlace);
@@ -272,7 +272,7 @@ fn a_place_that_ran_out_goes_to_the_next_and_is_never_taken_back() {
 #[test]
 fn nothing_is_reaped_before_the_machine_settled_or_while_a_runner_is_there() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let mut killed = db.line(None);
     assert_eq!(start(&mut killed, now), Turn::HasPlace);
     let late = after(now, 61);
@@ -294,7 +294,7 @@ fn nothing_is_reaped_before_the_machine_settled_or_while_a_runner_is_there() {
 #[test]
 fn reaping_keeps_the_place_of_a_run_that_goes_on() {
     let db = db();
-    let now = Utc::now();
+    let now = t0();
     let pool = PoolKey::new(POOL);
     db.run("live", None);
     let owned_until = |until: DateTime<Utc>| {

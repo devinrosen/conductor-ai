@@ -116,13 +116,10 @@ mod tests {
     fn test_milestone_branch_exists_on_remote_returns_some() {
         // Set up a minimal local bare repo acting as "origin" so git ls-remote works
         // without any network access.
-        let tmp = std::env::temp_dir();
-        let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos();
-        let remote_path = tmp.join(format!("conductor-test-remote-{id}"));
-        let clone_path = tmp.join(format!("conductor-test-clone-{id}"));
+        // A directory of its own, not a name made from the clock.
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_path = tmp.path().join("conductor-test-remote");
+        let clone_path = tmp.path().join("conductor-test-clone");
 
         // Clean up on any previous failed run.
         let _ = std::fs::remove_dir_all(&remote_path);

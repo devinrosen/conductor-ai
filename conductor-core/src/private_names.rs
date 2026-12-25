@@ -102,6 +102,8 @@ pub struct GhVisibility {
     file: RefCell<Option<CacheMap>>,
     /// Visibilities already read in this process, so one check asks `gh` once per repo.
     seen: RefCell<HashMap<String, RepoVisibility>>,
+    /// The clock the cache's entries are stamped and aged with.
+    clock: fn() -> DateTime<Utc>,
 }
 
 impl GhVisibility {
@@ -124,7 +126,13 @@ impl GhVisibility {
             failure_ttl: Duration::minutes(VISIBILITY_FAILURE_TTL_MINUTES),
             file: RefCell::new(None),
             seen: RefCell::new(HashMap::new()),
+            clock: Utc::now,
         }
+    }
+
+    /// This cache with the clock `clock` (tests).
+    pub fn with_clock(self, clock: fn() -> DateTime<Utc>) -> Self {
+        Self { clock, ..self }
     }
 
     /// Fetch the visibility now, ignoring the cache, and cache the result. A failure is cached
@@ -138,7 +146,7 @@ impl GhVisibility {
         let entry = CacheEntry {
             private,
             unknown,
-            checked_at: Utc::now().to_rfc3339(),
+            checked_at: (self.clock)().to_rfc3339(),
         };
         let vis = entry.visibility();
         // Best effort: a cache that can't be written only costs another fetch.
@@ -157,7 +165,7 @@ impl GhVisibility {
         } else {
             self.ttl
         };
-        if Utc::now().signed_duration_since(checked.with_timezone(&Utc)) > ttl {
+        if (self.clock)().signed_duration_since(checked.with_timezone(&Utc)) > ttl {
             return None;
         }
         Some(entry.visibility())
@@ -679,6 +687,7 @@ impl VisibilitySource for FixedVisibility {
 mod tests {
     use super::*;
     use crate::config::RepoUserSettings;
+    use crate::test_helpers::t0;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -965,13 +974,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vis.json");
         let (fetch, calls) = counting(Some(true));
-        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        let src = GhVisibility::with_fetch(path.clone(), fetch).with_clock(t0);
         assert_eq!(src.visibility("A", "b"), RepoVisibility::Private);
         assert_eq!(calls.get(), 1);
 
         // A new instance reads the file instead of fetching.
         let (fetch, calls) = counting(Some(false));
-        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        let src = GhVisibility::with_fetch(path.clone(), fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "B"), RepoVisibility::Private);
         assert_eq!(calls.get(), 0);
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -982,14 +991,14 @@ mod tests {
     fn cache_stale_entry_is_refetched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vis.json");
-        let old = (Utc::now() - Duration::hours(VISIBILITY_TTL_HOURS + 1)).to_rfc3339();
+        let old = (t0() - Duration::hours(VISIBILITY_TTL_HOURS + 1)).to_rfc3339();
         std::fs::write(
             &path,
             format!(r#"{{"a/b": {{"private": true, "checked_at": "{old}"}}}}"#),
         )
         .unwrap();
         let (fetch, calls) = counting(Some(false));
-        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        let src = GhVisibility::with_fetch(path.clone(), fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Public);
         assert_eq!(calls.get(), 1);
         assert!(!read_cache(&path)["a/b"].private);
@@ -1000,26 +1009,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vis.json");
         let (fetch, calls) = counting(None);
-        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        let src = GhVisibility::with_fetch(path.clone(), fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Unknown);
         assert_eq!(calls.get(), 1);
         assert!(read_cache(&path)["a/b"].unknown);
 
         // A new instance inside the failure TTL doesn't ask again.
         let (fetch, calls) = counting(Some(true));
-        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        let src = GhVisibility::with_fetch(path.clone(), fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Unknown);
         assert_eq!(calls.get(), 0);
 
         // Past it, the lookup is retried.
-        let old = (Utc::now() - Duration::minutes(VISIBILITY_FAILURE_TTL_MINUTES + 1)).to_rfc3339();
+        let old = (t0() - Duration::minutes(VISIBILITY_FAILURE_TTL_MINUTES + 1)).to_rfc3339();
         std::fs::write(
             &path,
             format!(r#"{{"a/b": {{"private": false, "unknown": true, "checked_at": "{old}"}}}}"#),
         )
         .unwrap();
         let (fetch, calls) = counting(Some(true));
-        let src = GhVisibility::with_fetch(path, fetch);
+        let src = GhVisibility::with_fetch(path, fetch).with_clock(t0);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Private);
         assert_eq!(calls.get(), 1);
     }

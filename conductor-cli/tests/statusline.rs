@@ -55,11 +55,13 @@ fn seed(home: &Path) -> Connection {
         .added;
     let from = queue::ParkedFrom::Run;
     queue::park_item(&conn, &added[0].id, "boom", from, None, None, None).unwrap();
-    queue::seed_runner(
+    // The binary reads the real clock (#4448).
+    queue::seed_runner_at(
         &conn,
         std::process::id(),
         "test",
         chrono::Duration::hours(1),
+        chrono::Utc::now(),
     );
 
     insert_test_wf_run(&conn, "running", "my-flow", "running", None);
@@ -143,6 +145,9 @@ fn a_change_shows_once_the_cache_is_ten_seconds_old() {
     let conn = seed(home.path());
     let line = || stdout(command(home.path(), &["--no-color"]));
     // Dates the cache from `ago_ms` ago, so the test neither sleeps nor depends on its speed.
+    // The `conductor` it runs reads the real clock (#4448), so the dates are 5 s inside and 5 s
+    // past the cache's 10 s, which a slow test or a clock step of less than that doesn't flip.
+    // `the_cache_answers_for_ten_seconds` pins the 10 s at fixed times.
     let date_cache = |ago_ms: i64| {
         let file = cache_file(home.path());
         let mut cached: serde_json::Value =
@@ -155,10 +160,10 @@ fn a_change_shows_once_the_cache_is_ten_seconds_old() {
     for item in queue::list_items(&conn).unwrap() {
         queue::remove_item(&conn, &item.id).unwrap();
     }
-    date_cache(0);
+    date_cache(5_000);
     assert_eq!(line(), format!("{FULL}\n"), "from the cache");
 
-    date_cache(10_000);
+    date_cache(15_000);
     assert_eq!(
         line(),
         "● 1 decide ● 1 answer  │  ▶ 1 running\n",

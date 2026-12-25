@@ -452,7 +452,7 @@ impl SchemaStore for ConductorPersistence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
+    use crate::test_helpers::{at, insert_test_wf_run, insert_test_wf_step, setup_db, t0};
     use runkon_flow::types::PoolKey;
 
     /// Run `run1` at the gate `step1`, which alice approved with a note.
@@ -519,7 +519,7 @@ mod tests {
         fn wait_for_place(&self, run_id: &str, waiter: &str, since: &str) -> i64 {
             let p = &self.persistence;
             let generation = p
-                .acquire_lease(run_id, "tok", 30, Utc::now())
+                .acquire_lease(run_id, "tok", 30, t0())
                 .unwrap()
                 .expect("the lease is free");
             let waiting_on = WaitingOn::Resource {
@@ -549,7 +549,7 @@ mod tests {
     fn assert_refused(h: &Answered, run_id: &str, step_id: &str, refusal: GateAnswer) {
         let before = h.steps();
         let p = &h.persistence;
-        let now = Utc::now();
+        let now = t0();
         for answer in [
             p.approve_gate(run_id, step_id, "bob", Some("yes"), None, now),
             p.reject_gate(run_id, step_id, "bob", Some("no"), now),
@@ -567,7 +567,7 @@ mod tests {
         let before = count();
         let _ = h
             .persistence
-            .update_run_status("run1", WorkflowRunStatus::Running, None, None, Utc::now())
+            .update_run_status("run1", WorkflowRunStatus::Running, None, None, t0())
             .unwrap();
         assert_eq!(count(), before, "a run that goes on wakes no one");
         let _ = h
@@ -577,7 +577,7 @@ mod tests {
                 WorkflowRunStatus::Completed,
                 Some("done"),
                 None,
-                Utc::now(),
+                t0(),
             )
             .unwrap();
         assert!(count() > before, "a run's end must wake the queue runner");
@@ -607,7 +607,7 @@ mod tests {
         // Named as a step of its own run, it is still a gate that waits.
         assert_eq!(
             h.persistence
-                .reject_gate("run2", "gate2", "bob", None, Utc::now())
+                .reject_gate("run2", "gate2", "bob", None, t0())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -662,7 +662,7 @@ mod tests {
                 WorkflowRunStatus::Running,
                 None,
                 None,
-                Utc::now(),
+                at("2026-01-01T00:10:00Z"),
             )
             .unwrap();
         assert!(matches!(write, RunStatusWrite::Applied));
@@ -734,8 +734,8 @@ mod tests {
         let resolver = "gate_resolver:pr_checks";
         let p = &h.persistence;
         for refused in [
-            p.approve_gate("run1", "step1", resolver, Some("green"), None, Utc::now()),
-            p.reject_gate("run1", "step1", resolver, Some("red"), Utc::now()),
+            p.approve_gate("run1", "step1", resolver, Some("green"), None, t0()),
+            p.reject_gate("run1", "step1", resolver, Some("red"), t0()),
         ] {
             assert_eq!(
                 refused.unwrap(),
@@ -941,7 +941,7 @@ mod tests {
                     definition_snapshot: None,
                     parent_workflow_run_id: None,
                 },
-                Utc::now(),
+                t0(),
             )
             .unwrap();
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
@@ -1016,15 +1016,15 @@ mod tests {
 mod store_conformance {
     use std::sync::{Arc, Mutex};
 
-    use chrono::Utc;
     use runkon_flow::traits::persistence::{LeaseStore, NewRun, RunStore};
     use runkon_flow::types::WorkflowRun;
     use rusqlite::Connection;
 
     use super::ConductorPersistence;
+    use crate::workflow::create_workflow_run_at;
     use crate::workflow::manager::lease::test_support::assert_lease_lasts;
+    use crate::workflow::manager::lifecycle::mark_run_resuming_at;
     use crate::workflow::manager::lifecycle::RESUME_GRACE_LEASE_SECS;
-    use crate::workflow::{create_workflow_run, mark_run_resuming};
 
     /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
     /// the trigger `conformance` and its fan-out items the type `t`, which conductor never
@@ -1106,22 +1106,22 @@ mod store_conformance {
             parse("2026-12-18T10:01:00Z")
         );
 
-        // Written by conductor: a new run, then the grace lease of a resume.
-        let before = Utc::now();
+        // Written by conductor: a new run, then the grace lease of a resume. The time has
+        // nanoseconds, as the clock's has.
+        let start = parse("2026-12-18T10:00:00.123456789Z");
         let id = {
             let conn = store.conn.lock().unwrap();
-            create_workflow_run(&conn, "wf", None, "agent", false, "manual", None)
+            create_workflow_run_at(&conn, "wf", None, "agent", false, "manual", None, start)
                 .unwrap()
                 .run
                 .id
         };
         let run = read(&id);
-        let started = parse(&run.started_at);
-        assert!((before..=Utc::now()).contains(&started), "{started}");
+        assert_eq!(parse(&run.started_at), start);
         assert_eq!(run.lease_until, None);
 
         let conn = store.conn.lock().unwrap();
-        mark_run_resuming(&conn, &id).unwrap();
-        assert_lease_lasts(&conn, &id, RESUME_GRACE_LEASE_SECS);
+        mark_run_resuming_at(&conn, &id, start).unwrap();
+        assert_lease_lasts(&conn, &id, RESUME_GRACE_LEASE_SECS, start);
     }
 }

@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_long_wait_moves_up_one_rank_only() {
-        let now = Utc::now();
+        let now = crate::test_helpers::t0();
         let wait = Some(Duration::minutes(30));
         let ago = |minutes: i64| Some(now - Duration::minutes(minutes));
         assert_eq!(effective_rank(3, ago(10), now, wait), 3);

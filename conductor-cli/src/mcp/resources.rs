@@ -292,6 +292,7 @@ pub(super) fn read_resource_by_uri(conductor: &Conductor, uri: &str) -> anyhow::
             &run,
             &steps,
             claude_dir.as_deref(),
+            chrono::Utc::now(),
         ));
     }
 
@@ -560,6 +561,7 @@ fn format_run_detail(
     steps: &[conductor_core::workflow::WorkflowRunStep],
     worktree_slug: Option<&str>,
     worktree_branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let mut out = format!(
         "id: {}\nworkflow: {}\nstatus: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\n",
@@ -667,13 +669,12 @@ fn format_run_detail(
             let pool = step_pool_name(conn, pools.as_ref(), step);
             out.push_str(&format!("    pool: {pool}\n"));
         }
-        if let Some(line) = conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
-        {
+        if let Some(line) = conductor_core::workflow::script_progress_line(step, now) {
             out.push_str(&format!("    progress: {line}\n"));
         }
         // Reads the step's log, so only for running agent steps.
         if let Some(progress) =
-            conductor_core::workflow::running_step_progress(conn, step, chrono::Utc::now(), "    ")
+            conductor_core::workflow::running_step_progress(conn, step, now, "    ")
         {
             out.push_str(&progress);
         }
@@ -786,16 +787,25 @@ pub(crate) fn conversation_log_tail_from_dir(projects_dir: &Path) -> Option<Stri
     Some(ring.into_iter().collect::<String>())
 }
 
-/// Like `format_run_detail` but also appends the conversation log tail when available.
+/// Like `format_run_detail` but also appends the conversation log tail when available. `now` is
+/// the time the running steps and a usage limit are shown at.
 pub(crate) fn format_run_detail_with_log(
     conn: &rusqlite::Connection,
     run: &conductor_core::workflow::ConductorWorkflowRun,
     steps: &[conductor_core::workflow::WorkflowRunStep],
     claude_config_dir: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let (wt_slug, wt_branch, wt_path) = resolve_worktree_info(conn, run);
-    let mut out = format_run_detail(conn, run, steps, wt_slug.as_deref(), wt_branch.as_deref());
-    if let Some(line) = conductor_core::usage::limit::render_usage_limit(run, chrono::Utc::now()) {
+    let mut out = format_run_detail(
+        conn,
+        run,
+        steps,
+        wt_slug.as_deref(),
+        wt_branch.as_deref(),
+        now,
+    );
+    if let Some(line) = conductor_core::usage::limit::render_usage_limit(run, now) {
         out.push_str(&format!("{line}\n"));
     }
     if let Some(path) = wt_path {
@@ -905,7 +915,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let steps = conductor_core::workflow::get_workflow_steps(conn, run_id).unwrap();
-        format_run_detail(conn, &run, &steps, None, None)
+        format_run_detail(
+            conn,
+            &run,
+            &steps,
+            None,
+            None,
+            conductor_core::test_helpers::t0(),
+        )
     }
 
     #[test]

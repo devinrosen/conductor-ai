@@ -55,7 +55,10 @@ fn a_resume_that_fails_again_parks_the_item_again() {
     f.conn
         .execute(
             "UPDATE workflow_runs SET status = 'failed', ended_at = ?2 WHERE id = ?1",
-            [&run, &(Utc::now() + Duration::seconds(5)).to_rfc3339()],
+            [
+                &run,
+                &(crate::test_helpers::t0() + Duration::seconds(5)).to_rfc3339(),
+            ],
         )
         .unwrap();
     f.settle();
@@ -325,7 +328,10 @@ fn an_item_being_fixed_holds_its_dependents_until_its_retry() {
     f.mark_fixing(1, "fixing the test on the PR");
     f.settle();
     let one = f.item(1);
-    assert_eq!(park_kind(&one), Some(ParkKind::BeingFixed));
+    assert_eq!(
+        crate::queue::park_kind_at(&one, f.now.get()),
+        Some(ParkKind::BeingFixed)
+    );
     assert_eq!(one.being_fixed.unwrap().note, "fixing the test on the PR");
     assert_eq!(
         f.item(2).parked_reason.as_deref(),

@@ -71,7 +71,7 @@ impl Db {
 
     /// Store `row` as the mapping puts it into runkon: enqueued, then moved to where it is.
     fn copy(&self, row: &QueueItem) {
-        let facts = item_facts(&self.conn, row, GateLookup::Strict, Utc::now()).unwrap();
+        let facts = item_facts(&self.conn, row, GateLookup::Strict, test_helpers::t0()).unwrap();
         let item = to_runkon(row, &facts).unwrap();
         let new = NewItem::new(item.payload.clone(), item.phases.clone())
             .with_id(item.id)
@@ -152,7 +152,7 @@ impl Db {
             .upsert_tickets(&repo.id, &[make_ticket(n, &format!("ticket {n}"))])
             .unwrap();
         let ticket = syncer.get_by_source_id(&repo.id, n).unwrap();
-        let now = Utc::now().to_rfc3339();
+        let now = test_helpers::t0().to_rfc3339();
         let mut row = QueueItem {
             id: crate::new_id(),
             repo_id: repo.id,
@@ -433,10 +433,10 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
         (fx::EPSILON_SLOW, "nothing"),
     ];
     let (db, fixture) = Db::with_fixture();
-    let entries = queue::snapshot(&db.conn, &Config::default()).unwrap();
+    let entries = queue::snapshot_at(&db.conn, &Config::default(), test_helpers::t0()).unwrap();
     assert_eq!(entries.len(), expected.len());
     let store = db.store();
-    let now = Utc::now();
+    let now = test_helpers::t0();
     for label in [fx::MERGED, fx::CLOSED] {
         let item = db.copied(fixture.item(label));
         assert_eq!(wait_for(&item, &WaitFacts::default(), now), None, "{label}");
@@ -467,7 +467,7 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
         assert_eq!(wait_name(wait.as_ref()), want, "{label}");
         assert_eq!(
             matches!(wait, Some(Wait::Person(_))),
-            entry.needs_person(),
+            entry.needs_person_at(now),
             "{label}: whether it needs a person"
         );
 
@@ -490,12 +490,12 @@ fn a_copied_gate_is_the_one_the_run_waits_at() {
     let (db, fixture) = Db::with_fixture();
     for label in [fx::GATED, fx::MERGE_GATED] {
         let row = queue::get_item(&db.conn, fixture.item(label)).unwrap();
-        let open = item_facts(&db.conn, &row, GateLookup::Strict, Utc::now())
+        let open = item_facts(&db.conn, &row, GateLookup::Strict, test_helpers::t0())
             .unwrap()
             .waiting_gate
             .unwrap();
         let item = db.copied(&row.id);
-        match wait_for(&item, &WaitFacts::default(), Utc::now()) {
+        match wait_for(&item, &WaitFacts::default(), test_helpers::t0()) {
             Some(Wait::Person(PersonRequest::Gate {
                 gate: Some(gate), ..
             })) => {
@@ -536,7 +536,7 @@ fn park(item: &mut QueueItem, from: ParkedFrom, reason: &str) {
 fn every_state_and_check_state_round_trips() {
     let db = Db::with_matrix_repo();
     let other = db.copied_row("1", |_| {});
-    let now = Utc::now().to_rfc3339();
+    let now = test_helpers::t0().to_rfc3339();
     let found = AlreadyFixed {
         run_id: "run-x".into(),
         base: "main".into(),
@@ -805,7 +805,7 @@ fn a_failed_row_becomes_a_failed_park() {
 #[test]
 fn every_ticket_check_reads_back_the_same() {
     let (db, fixture) = Db::with_fixture();
-    let now = Utc::now().to_rfc3339();
+    let now = test_helpers::t0().to_rfc3339();
     let verdict = |verdict, questions: Option<&str>, run: Option<&str>| StoredVerdict {
         fingerprint: "ab".repeat(32),
         verdict,
@@ -957,7 +957,7 @@ fn a_database_of_0_35_opens_with_its_queue_unchanged() {
 
     use runkon_pool::PoolStore as _;
     let pools = queue::store::Stores::on(&conn).unwrap().pools().unwrap();
-    let sizes = pools.sizes(Utc::now()).unwrap();
+    let sizes = pools.sizes(test_helpers::t0()).unwrap();
     let sizes: Vec<_> = sizes
         .iter()
         .map(|s| {
@@ -1088,7 +1088,7 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
 
     use runkon_pool::PoolStore as _;
     let pools = queue::store::Stores::on(&conn).unwrap().pools().unwrap();
-    let sizes = pools.sizes(Utc::now()).unwrap();
+    let sizes = pools.sizes(test_helpers::t0()).unwrap();
     let sizes: Vec<_> = sizes
         .iter()
         .map(|s| {
@@ -1221,7 +1221,7 @@ fn an_item_without_the_prepare_phase_waits_to_merge_as_approved() {
     // A sign-off given by a person keeps it in the plan it has.
     queue::store::Stores::on(&db.conn)
         .unwrap()
-        .update_view(&db.conn, &row.id, Utc::now(), |view| {
+        .update_view(&db.conn, &row.id, test_helpers::t0(), |view| {
             view.sign_off = Some(SignOff::Given);
             Ok(())
         })

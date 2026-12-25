@@ -848,9 +848,10 @@ mod tests {
             capacity: Some(1),
             for_: None,
         };
-        assign(&db.conn, &config, &request, Utc::now()).unwrap();
-        let note =
-            |workflow: &str| full_pool_note(&db.conn, &config, workflow, None, Utc::now()).unwrap();
+        assign(&db.conn, &config, &request, crate::test_helpers::t0()).unwrap();
+        let note = |workflow: &str| {
+            full_pool_note(&db.conn, &config, workflow, None, crate::test_helpers::t0()).unwrap()
+        };
         assert_eq!(note("review-pr"), None, "the place is free");
 
         insert_test_wf_run(&db.conn, "plain", "quality", "running", None);
@@ -866,7 +867,7 @@ mod tests {
             "{full}"
         );
 
-        set_pool_size(&db.pools, "one", 0, None, Utc::now()).unwrap();
+        set_pool_size(&db.pools, "one", 0, None, crate::test_helpers::t0()).unwrap();
         let held = note("review-pr").expect("the pool is held");
         assert!(
             held.contains("The pool one is held, with no places"),

@@ -879,6 +879,9 @@ mod tests {
     #[test]
     fn reading_the_pools_needs_no_write_lock() {
         let (_dir, conn, _writer) = held_by_a_writer();
-        Stores::on(&conn).unwrap().pool_views(Utc::now()).unwrap();
+        Stores::on(&conn)
+            .unwrap()
+            .pool_views(crate::test_helpers::t0())
+            .unwrap();
     }
 }

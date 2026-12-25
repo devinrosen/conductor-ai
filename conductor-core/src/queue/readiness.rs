@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::ops::{read_evaluated, read_queue, ItemFilter, QueueRead};
+use super::ops::{read_evaluated, read_queue_at, ItemFilter, QueueRead};
 use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{item_slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
@@ -597,9 +597,19 @@ impl StatusEntry {
 
     /// Why the item needs a person, if it does: derived from `person_request`, the one source.
     pub fn needs_person_reason(&self) -> Option<NeedsPerson> {
-        self.person_request.as_ref().and_then(|request| {
-            NeedsPerson::of_request(request, self.waiting_gate.is_some(), Utc::now())
-        })
+        self.needs_person_reason_at(Utc::now())
+    }
+
+    /// [`Self::needs_person`] at `now`.
+    pub fn needs_person_at(&self, now: DateTime<Utc>) -> bool {
+        self.needs_person_reason_at(now).is_some()
+    }
+
+    /// [`Self::needs_person_reason`] at `now`.
+    pub fn needs_person_reason_at(&self, now: DateTime<Utc>) -> Option<NeedsPerson> {
+        self.person_request
+            .as_ref()
+            .and_then(|request| NeedsPerson::of_request(request, self.waiting_gate.is_some(), now))
     }
 
     /// The state in the word people read (#3867): a `gated` item whose run only waits for a
@@ -607,10 +617,16 @@ impl StatusEntry {
     /// item read between a gate's answer and the runner's next poll is so: that poll makes it
     /// `running`, with `waiting_for_slot` still set.
     pub fn shown_state(&self) -> &'static str {
-        shown_state(
+        self.shown_state_at(Utc::now())
+    }
+
+    /// [`Self::shown_state`] at `now`.
+    pub fn shown_state_at(&self, now: DateTime<Utc>) -> &'static str {
+        shown_state_at(
             &self.item,
             self.waiting_gate.is_some(),
             self.waiting_for_slot.is_some(),
+            now,
         )
     }
 }
@@ -618,10 +634,20 @@ impl StatusEntry {
 /// The rule of [`StatusEntry::shown_state`], for an `item` whose run waits at a gate (`at_gate`)
 /// or for a place in a pool (`for_slot`).
 pub(super) fn shown_state(item: &QueueItem, at_gate: bool, for_slot: bool) -> &'static str {
+    shown_state_at(item, at_gate, for_slot, Utc::now())
+}
+
+/// [`shown_state`] at `now`.
+fn shown_state_at(
+    item: &QueueItem,
+    at_gate: bool,
+    for_slot: bool,
+    now: DateTime<Utc>,
+) -> &'static str {
     if item.state == QueueState::Gated && !at_gate && for_slot {
         QueueState::Ready.as_str()
     } else {
-        item.shown_state()
+        item.shown_state_at(now)
     }
 }
 
@@ -1454,8 +1480,17 @@ fn note_answers(
 /// answer (#4324). An item the ready check held as not ready gets its `waiting_on` the same way,
 /// and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
+    snapshot_at(conn, config, Utc::now())
+}
+
+/// [`snapshot`] at `now`.
+pub fn snapshot_at(
+    conn: &Connection,
+    config: &Config,
+    now: DateTime<Utc>,
+) -> Result<Vec<StatusEntry>> {
     let limits = &mut StepLimits::default();
-    Ok(read_queue(conn, config, ItemFilter::Open, limits)?.entries)
+    Ok(read_queue_at(conn, config, ItemFilter::Open, limits, now)?.entries)
 }
 
 /// `rows`, read through `stores`, evaluated with what the database knows, as [`snapshot`] says.

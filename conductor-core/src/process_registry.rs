@@ -617,6 +617,13 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written at the fixed test time, so a record started before it reads as rebuilt.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(crate::test_helpers::t0_system())
+            .unwrap();
         path
     }
 
@@ -642,7 +649,7 @@ mod tests {
         );
         let mut r = fake_record(4242);
         r.exe = exe;
-        r.started_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        r.started_at = (crate::test_helpers::t0() - chrono::Duration::hours(1)).to_rfc3339();
         assert!(staleness_of(&r).is_none());
         r.git_sha = "def5678".into();
         let info = staleness_of(&r).unwrap();
@@ -657,7 +664,7 @@ mod tests {
         let exe = write_script(&dir, "conductor", "exec sleep 30");
         let mut r = fake_record(4242);
         r.exe = exe;
-        r.started_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        r.started_at = (crate::test_helpers::t0() - chrono::Duration::hours(1)).to_rfc3339();
         let t = Instant::now();
         let info = staleness_of(&r).unwrap();
         assert!(t.elapsed() < Duration::from_secs(5));
@@ -702,7 +709,7 @@ mod tests {
         let mut r = fake_record(4242);
         r.kind = ProcessKind::Web;
         r.exe = exe;
-        r.started_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        r.started_at = (crate::test_helpers::t0() - chrono::Duration::hours(1)).to_rfc3339();
         let info = staleness_of(&r).unwrap();
         assert_eq!(info.reason, "binary rebuilt after process started");
         assert!(!marker.exists());
@@ -713,7 +720,8 @@ mod tests {
     /// binary is the one it started from.
     #[test]
     fn an_old_web_record_is_stale_while_its_binary_is_unchanged() {
-        let started = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        // Long after this test binary was built.
+        let started = "2100-01-01T00:00:00Z";
         let record: ProcessRecord = serde_json::from_value(serde_json::json!({
             "pid": 4242,
             "kind": "web",
@@ -749,7 +757,7 @@ mod tests {
         let mut r = fake_record(4242);
         r.kind = ProcessKind::Server;
         r.exe = exe;
-        r.started_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        r.started_at = (crate::test_helpers::t0() - chrono::Duration::hours(1)).to_rfc3339();
         assert!(staleness_of(&r).is_none());
         r.git_sha = "def5678".into();
         let info = staleness_of(&r).unwrap();
@@ -766,7 +774,7 @@ mod tests {
             git_sha: "abc1234".into(),
             commit_time: "unknown".into(),
             version: "0.0.0".into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: crate::test_helpers::T0.into(),
             parent_pid: None,
             cwd: None,
         }
@@ -870,7 +878,8 @@ mod tests {
         let mut r = fake_record(4242);
         r.exe = std::env::current_exe().unwrap();
         r.git_sha = "unknown".into();
-        r.started_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        // Long after this test binary was built.
+        r.started_at = "2100-01-01T00:00:00Z".into();
         assert!(staleness_of(&r).is_none());
     }
 

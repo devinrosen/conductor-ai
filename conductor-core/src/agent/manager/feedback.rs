@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::named_params;
 
 use crate::db::{query_collect, sql_placeholders};
@@ -78,9 +78,20 @@ impl<'a> AgentManager<'a> {
         prompt: &str,
         params: Option<&FeedbackRequestParams>,
     ) -> Result<FeedbackRequest> {
+        self.request_feedback_at(run_id, prompt, params, Utc::now())
+    }
+
+    /// [`AgentManager::request_feedback`], created at `now`.
+    pub fn request_feedback_at(
+        &self,
+        run_id: &str,
+        prompt: &str,
+        params: Option<&FeedbackRequestParams>,
+        now: DateTime<Utc>,
+    ) -> Result<FeedbackRequest> {
         let prompt = truncate_str(prompt, FEEDBACK_MAX_LEN);
         let id = crate::new_id();
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
 
         let feedback_type = params.map(|p| p.feedback_type.clone()).unwrap_or_default();
         let options = params.and_then(|p| p.options.clone());

@@ -261,7 +261,7 @@ mod tests {
     use crate::config::{HookConfig, WorkflowNotificationConfig};
     use crate::test_helpers::{
         insert_test_agent_run, insert_test_repo, insert_test_wf_run, insert_test_worktree,
-        open_test_db_file,
+        open_test_db_file, t0,
     };
     use crate::workflow::{
         insert_step, list_person_waiting_gates, set_step_gate_info, update_step_status,
@@ -344,15 +344,8 @@ mod tests {
         conn: &Connection,
         gates: &[WaitingGate],
     ) -> Vec<Vec<String>> {
-        n.poll(
-            conn,
-            &enabled(),
-            NotifyHooks::none(),
-            Utc::now(),
-            &[],
-            gates,
-        )
-        .gates
+        n.poll(conn, &enabled(), NotifyHooks::none(), t0(), &[], gates)
+            .gates
     }
 
     fn poll_feedback(
@@ -414,7 +407,7 @@ mod tests {
             &fx.tui,
             &NotificationConfig::default(),
             hooks,
-            Utc::now(),
+            t0(),
             &[],
             &gates,
         );
@@ -514,10 +507,10 @@ mod tests {
         let cfg = NotificationConfig::default();
 
         let one = fx.view(&[&ids[0]]);
-        let fired = PendingNotifier::new().poll(&fx.tui, &cfg, hooks, Utc::now(), &[], &one);
+        let fired = PendingNotifier::new().poll(&fx.tui, &cfg, hooks, t0(), &[], &one);
         assert_eq!(fired.gates, vec![vec![ids[0].clone()]]);
         let all = fx.view(&[&ids[0], &ids[1], &ids[2]]);
-        let fired = PendingNotifier::new().poll(&fx.web, &cfg, hooks, Utc::now(), &[], &all);
+        let fired = PendingNotifier::new().poll(&fx.web, &cfg, hooks, t0(), &[], &all);
         assert_eq!(fired.gates, vec![vec![ids[1].clone(), ids[2].clone()]]);
 
         // Hooks run on detached threads, so wait for both and ignore their order.
@@ -558,7 +551,7 @@ mod tests {
         let hooks = NotifyHooks::user_only(std::slice::from_ref(&hook));
         let cfg = NotificationConfig::default();
         let gates = fx.view(&[&id]);
-        PendingNotifier::new().poll(&fx.tui, &cfg, hooks, Utc::now(), &[], &gates);
+        PendingNotifier::new().poll(&fx.tui, &cfg, hooks, t0(), &[], &gates);
 
         // Hooks run on detached threads.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -604,11 +597,11 @@ mod tests {
     fn feedback_fires_once_across_processes_and_restarts() {
         let fx = Fixture::new();
         let id = AgentManager::new(&fx.tui)
-            .request_feedback("ar1", "Allow Bash?", None)
+            .request_feedback_at("ar1", "Allow Bash?", None, t0())
             .unwrap()
             .id;
         let pending = fx.feedback();
-        let now = Utc::now();
+        let now = t0();
         let mut tui = PendingNotifier::new();
         assert_eq!(poll_feedback(&mut tui, &fx.tui, now, &pending), vec![id]);
         assert!(poll_feedback(&mut tui, &fx.tui, now, &pending).is_empty());
@@ -622,10 +615,10 @@ mod tests {
     fn stale_feedback_is_not_announced_but_a_stale_gate_is() {
         let fx = Fixture::new();
         AgentManager::new(&fx.tui)
-            .request_feedback("ar1", "Allow Bash?", None)
+            .request_feedback_at("ar1", "Allow Bash?", None, t0())
             .unwrap();
         let g1 = fx.gate("run1", "g1");
-        let later = Utc::now() + Duration::seconds(NOTIFY_MAX_AGE_SECS + 60);
+        let later = t0() + Duration::seconds(NOTIFY_MAX_AGE_SECS + 60);
         let fired = PendingNotifier::new().poll(
             &fx.tui,
             &enabled(),
@@ -642,20 +635,13 @@ mod tests {
     fn without_a_sink_nothing_is_claimed_until_one_is_added() {
         let fx = Fixture::new();
         AgentManager::new(&fx.tui)
-            .request_feedback("ar1", "Allow Bash?", None)
+            .request_feedback_at("ar1", "Allow Bash?", None, t0())
             .unwrap();
         let g1 = fx.gate("run1", "g1");
         let (feedback, gates) = (fx.feedback(), fx.view(&[&g1]));
         let mut n = PendingNotifier::new();
         let mut poll = |cfg: &NotificationConfig| {
-            n.poll(
-                &fx.tui,
-                cfg,
-                NotifyHooks::none(),
-                Utc::now(),
-                &feedback,
-                &gates,
-            )
+            n.poll(&fx.tui, cfg, NotifyHooks::none(), t0(), &feedback, &gates)
         };
         assert_eq!(
             poll(&NotificationConfig::default()),
@@ -680,14 +666,8 @@ mod tests {
             ..Default::default()
         };
         let gates = fx.view(&[&human]);
-        let fired = PendingNotifier::new().poll(
-            &fx.tui,
-            &cfg,
-            NotifyHooks::none(),
-            Utc::now(),
-            &[],
-            &gates,
-        );
+        let fired =
+            PendingNotifier::new().poll(&fx.tui, &cfg, NotifyHooks::none(), t0(), &[], &gates);
         assert!(fired.gates.is_empty());
         assert_eq!(fx.claims(), 0);
     }
@@ -706,7 +686,7 @@ mod tests {
         let (mut tui, mut web) = (PendingNotifier::new(), PendingNotifier::new());
         let gates = fx.view(&[&gate]);
         let poll = |n: &mut PendingNotifier, conn: &Connection| {
-            n.poll(conn, &cfg, NotifyHooks::none(), Utc::now(), &[], &gates)
+            n.poll(conn, &cfg, NotifyHooks::none(), t0(), &[], &gates)
                 .gates
         };
         assert_eq!(poll(&mut tui, &fx.tui), vec![vec![gate.clone()]]);
@@ -718,7 +698,7 @@ mod tests {
     fn a_failed_claim_rolls_back_the_run_and_is_retried() {
         let fx = Fixture::new();
         AgentManager::new(&fx.tui)
-            .request_feedback("ar1", "Allow Bash?", None)
+            .request_feedback_at("ar1", "Allow Bash?", None, t0())
             .unwrap();
         let (g1, g2) = (fx.gate("run1", "g1"), fx.gate("run1", "g2"));
         let (feedback, gates) = (fx.feedback(), fx.view(&[&g1, &g2]));
@@ -728,7 +708,7 @@ mod tests {
                 &fx.tui,
                 &enabled(),
                 NotifyHooks::none(),
-                Utc::now(),
+                t0(),
                 &feedback,
                 &gates,
             )

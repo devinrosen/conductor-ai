@@ -27,7 +27,7 @@ use super::store::Stores;
 use super::{get_item, QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::usage::admission::{admit_run_resume, local_time};
+use crate::usage::admission::{admit_run_resume_at, local_time};
 use crate::usage::limit::waiter_is_alive;
 use crate::usage::parse_time;
 use crate::workflow::{
@@ -554,6 +554,17 @@ pub fn resume_run(
     run_id: &str,
     options: &ResumeOptions,
 ) -> std::result::Result<ResumedRun, ResumeError> {
+    resume_run_at(conn, config, run_id, options, Utc::now())
+}
+
+/// [`resume_run`] at `now`, which its checks and the resume use.
+pub fn resume_run_at(
+    conn: &Connection,
+    config: &Config,
+    run_id: &str,
+    options: &ResumeOptions,
+    now: DateTime<Utc>,
+) -> std::result::Result<ResumedRun, ResumeError> {
     if options.restart && options.step.is_some() {
         return Err(refuse(ResumeRefusal::RestartWithStep, RESTART_WITH_STEP));
     }
@@ -565,6 +576,7 @@ pub fn resume_run(
     let resumer = Resumer {
         conn: stores.shared(),
         config: config.clone(),
+        now,
     };
     let allowed = Arc::new(Mutex::new(None));
     let keep = Arc::clone(&allowed);
@@ -573,7 +585,7 @@ pub fn resume_run(
         *lock(&keep) = Some(Box::new(start));
         Ok(())
     });
-    let resumed = ops.resume(run_id, &options.request()?, Utc::now());
+    let resumed = ops.resume(run_id, &options.request()?, now);
     match resumed {
         Ok(RunResumed::Runner { changed }) => {
             if let Some(made) = changes.made() {
@@ -615,6 +627,8 @@ pub fn resume_run(
 struct Resumer {
     conn: Arc<Mutex<Connection>>,
     config: Config,
+    /// The time of the resume.
+    now: DateTime<Utc>,
 }
 
 impl Resumer {
@@ -627,7 +641,7 @@ impl Resumer {
         if let Some(refusal) = dismissed_run_refusal(run) {
             return Err(refuse(ResumeRefusal::Dismissed, refusal));
         }
-        if is_starting(run, Utc::now()) {
+        if is_starting(run, self.now) {
             return Err(refuse(ResumeRefusal::Held, ALREADY_RUNNING));
         }
         let mut options: ResumeOptions = match &request.host {
@@ -660,7 +674,7 @@ impl Resumer {
                 ),
             ));
         }
-        let admission = admit_run_resume(&conn, &self.config, &run, options.force)?;
+        let admission = admit_run_resume_at(&conn, &self.config, &run, options.force, self.now)?;
         Ok(ResumeStart {
             run_id: run.id.clone(),
             options,
