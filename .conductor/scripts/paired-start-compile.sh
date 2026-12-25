@@ -97,7 +97,11 @@ fragments() {
     echo "(Could not fetch release/${LIBRARY_VERSION} in ${LIBRARY_PATH}, so its changelog fragments couldn't be read.)"
     return
   fi
-  files=$(git -C "${LIBRARY_PATH}" ls-tree -r --name-only "${ref}" | awk '/(^|\/)changelog\.d\/[^\/]+\.md$/')
+  if ! files=$(git -C "${LIBRARY_PATH}" ls-tree -r --name-only "${ref}" 2>&1); then
+    echo "(Could not list ${ref} in ${LIBRARY_PATH}, so its changelog fragments couldn't be read: $(paired_flat "${files}").)"
+    return
+  fi
+  files=$(printf '%s\n' "${files}" | awk '/(^|\/)changelog\.d\/[^\/]+\.md$/')
   if [ -z "${files}" ]; then
     echo "(No changelog fragment on ${LIBRARY}'s release/${LIBRARY_VERSION}.)"
     return
