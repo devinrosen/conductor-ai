@@ -35,6 +35,10 @@ struct Pending {
 struct Running {
     of: Pending,
     rx: mpsc::Receiver<Result<MergedWorktreeCleanup, String>>,
+    /// Dropped with it, which detaches the thread. Kept so that the tests can wait for the thread
+    /// to end before their database goes (#4461).
+    #[cfg_attr(not(test), allow(dead_code))]
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// The worktrees of merged items that wait for their cleanup. Not stored: what a stopped runner
@@ -107,9 +111,36 @@ impl MergedCleanups {
                 let _ = tx.send(result);
             });
         match spawned {
-            Ok(_) => self.running = Some(Running { of, rx }),
+            Ok(thread) => self.running = Some(Running { of, rx, thread }),
             Err(e) => self.try_again(of, &e.to_string(), now),
         }
+    }
+
+    /// Wait until the thread of the running cleanup, if there is one, has ended, and with it its
+    /// database connection, which is closed before the result is sent. Takes no result and starts
+    /// nothing. Panics if it doesn't end within 30 s, unless the test is panicking already.
+    #[cfg(test)]
+    pub(super) fn wait_for_running(&self) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !running.thread.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                if std::thread::panicking() {
+                    eprintln!("queue: a merged cleanup never ended");
+                    return;
+                }
+                panic!("a merged cleanup never ended");
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Whether the thread of the running cleanup has ended, or `None` when none runs.
+    #[cfg(test)]
+    pub(super) fn is_running_thread_finished(&self) -> Option<bool> {
+        self.running.as_ref().map(|r| r.thread.is_finished())
     }
 
     fn ended(&mut self, of: Pending, outcome: MergedWorktreeCleanup, now: DateTime<Utc>) {

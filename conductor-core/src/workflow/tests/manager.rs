@@ -3,8 +3,8 @@
 use super::*;
 use crate::agent::AgentManager;
 use crate::workflow::manager::lease::test_support::{
-    assert_reaps_only_what_is_its_own, get_run_status, just_woke, long_awake, set_lease,
-    SLEPT_LEASE,
+    assert_reaps_only_what_is_its_own, create_claimed_run, get_run_status, just_woke,
+    lease_is_live, long_awake, set_lease, wait_until, SLEPT_LEASE,
 };
 use rusqlite::{named_params, Connection};
 use std::collections::HashMap;
@@ -3230,6 +3230,141 @@ fn test_reap_finalization_flags_every_stuck_run() {
     insert_terminal_step_with_id(&conn, "s3", "stuck-3", "completed", "2020-01-01T00:00:00Z");
     let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 60).unwrap();
     assert_eq!(reaped, 3, "all 3 stuck runs should be flagged");
+}
+
+// ---------------------------------------------------------------------------
+// #4441: a run with no steps whose creator is still starting it
+// ---------------------------------------------------------------------------
+
+/// A root run with no steps, `running` since `secs_ago` seconds and no owner, with the lease
+/// `lease_expr` (an SQL expression, or `NULL`).
+fn insert_unstarted_root_run(conn: &Connection, run_id: &str, secs_ago: i64, lease_expr: &str) {
+    insert_running_root_run(conn, run_id);
+    conn.execute(
+        &format!(
+            "UPDATE workflow_runs SET \
+                 started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || :secs || ' seconds'), \
+                 lease_until = {lease_expr} \
+             WHERE id = :id"
+        ),
+        named_params! { ":secs": secs_ago, ":id": run_id },
+    )
+    .unwrap();
+}
+
+#[test]
+fn reap_finalization_skips_a_run_whose_live_creator_holds_its_start_lease() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    // Created 65 s ago, with the lease its creator's heartbeat keeps in the future.
+    insert_unstarted_root_run(&conn, "starting", 65, "datetime('now', '+50 seconds')");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 0, "a run whose creator is alive isn't flagged");
+    assert_eq!(get_run_status(&conn, "starting"), "running");
+}
+
+/// [`reap_finalization_skips_a_run_whose_live_creator_holds_its_start_lease`] with a real
+/// [`crate::workflow::manager::lease::StartLease`] on a run claimed 65 s ago, whose grace lease
+/// has run out since.
+#[test]
+fn reap_finalization_skips_a_run_whose_creator_holds_a_start_lease_guard() {
+    use crate::workflow::manager::lease::StartLease;
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let (db, conn) = crate::test_helpers::TestDb::open();
+    let run = create_claimed_run(&conn);
+    conn.execute(
+        "UPDATE workflow_runs SET \
+             started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-65 seconds'), \
+             lease_until = datetime('now', '-5 seconds') \
+         WHERE id = :id",
+        named_params! { ":id": run.id },
+    )
+    .unwrap();
+
+    let _held = StartLease::hold_every(db.path(), &run.id, std::time::Duration::from_millis(20));
+    wait_until("the creator renews the start lease", || {
+        lease_is_live(&conn, &run.id)
+    });
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 0, "a run whose creator is alive isn't flagged");
+    assert_eq!(get_run_status(&conn, &run.id), "running");
+}
+
+#[test]
+fn reap_finalization_recovers_a_run_whose_creator_died_before_its_first_step() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    // The creator stopped renewing: its start lease ran out 10 s ago.
+    insert_unstarted_root_run(&conn, "orphan", 65, "datetime('now', '-10 seconds')");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 1, "a run whose creator is gone is recovered");
+    assert_eq!(get_run_status(&conn, "orphan"), "needs_resume");
+}
+
+#[test]
+fn reap_finalization_waits_ten_minutes_for_a_run_with_no_steps_and_no_lease() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    // Started by a binary that holds no start lease: whether it is alive can't be known.
+    insert_unstarted_root_run(&conn, "unknown-young", 65, "NULL");
+    insert_unstarted_root_run(&conn, "unknown-old", 11 * 60, "NULL");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 1);
+    assert_eq!(get_run_status(&conn, "unknown-young"), "running");
+    assert_eq!(get_run_status(&conn, "unknown-old"), "needs_resume");
+}
+
+#[test]
+fn reap_finalization_defers_an_expired_start_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_unstarted_root_run(&conn, "woke-start", 65, "datetime('now', '-10 seconds')");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
+    assert_eq!(
+        reaped, 0,
+        "a start lease stale only from sleep isn't trusted"
+    );
+    assert_eq!(get_run_status(&conn, "woke-start"), "running");
+}
+
+#[test]
+fn renew_start_lease_extends_only_an_unowned_running_run() {
+    use crate::workflow::manager::lifecycle::renew_start_lease;
+
+    let conn = setup_db();
+    insert_unstarted_root_run(&conn, "run", 65, "datetime('now', '-10 seconds')");
+    assert!(renew_start_lease(&conn, "run").unwrap());
+    assert!(lease_is_live(&conn, "run"), "the lease is renewed");
+
+    for (what, assignments) in [
+        ("owned by an engine", "owner_token = 'engine'"),
+        ("flagged for a resume", "status = 'needs_resume'"),
+        ("failed", "status = 'failed'"),
+        ("pending", "status = 'pending'"),
+    ] {
+        let conn = setup_db();
+        insert_unstarted_root_run(&conn, "run", 65, "datetime('now', '-10 seconds')");
+        conn.execute(
+            &format!("UPDATE workflow_runs SET {assignments} WHERE id = 'run'"),
+            [],
+        )
+        .unwrap();
+        assert!(!renew_start_lease(&conn, "run").unwrap(), "{what}");
+        assert!(
+            !lease_is_live(&conn, "run"),
+            "{what}: the lease is unchanged"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
