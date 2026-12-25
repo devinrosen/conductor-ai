@@ -398,4 +398,26 @@ PR_NUMBER={{pr_number}}|no PR number
 WORKFLOW_RUN_ID={{workflow_run_id}}|no workflow run ID
 CASES
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE, which
+# `conductor pipeline accepted-tests` reads itself; the script doesn't export it.
+case_begin "a reply in a 300,000-byte PRIOR_CONTEXTS_FILE accepts the same tests as in PRIOR_CONTEXTS"
+new_pr
+commit_file "$REPO" src/gates.rs "$(tests stays)" "remove another"
+raised=$(coverage "$(sign_off asks_first 2)")
+said=$(reply 'The tests in src/gates.rs are obsolete.')
+BIG_RESET='printf "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n" > "$GH_DIR/body.md"; rm -f "$GH_DIR/edits"' \
+  BIG_SNAPSHOT='cat "$GH_DIR/body.md" "$GH_DIR/edits" 2>/dev/null' \
+  big_compare "$( { echo "$raised"; echo "$said"; answered 2; } | arr)" step accepted-tests.sh
+assert_exit 0
+assert_eq '["asks_first","caches_token"]' "$(names reply_acceptances)" "recorded"
+assert_jq '.accepted_tests_listed == "true"'
+
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read: nothing is accepted, exit 0, and stderr names the file"
+new_pr
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" step accepted-tests.sh
+assert_exit 0
+assert_jq '.accepted_tests == [] and .accepted_tests_listed == "false" and .reply_acceptances == []'
+assert_stderr_contains "$D/missing.json"
+
 finish

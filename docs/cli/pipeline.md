@@ -239,7 +239,7 @@ Run the checks that gate a PR, in stages, and print the result as a FLOW_OUTPUT 
 
 The pipeline's verify.sh calls it. The checks are the ones `pipeline verify-plan` picks for the change, grouped into four stages: lint (cargo fmt and clippy, or the `lint` commands), build (cargo build, the test targets' compile, pending insta snapshots and workflow validate, or the `build` command), test (nextest per crate, the flaky-test rerun, `[[test_when]]` suites, the workflow smokes and the pipeline script tests, or the `test` commands) and device (the `device` commands and `[[test_when]]` entries with `stage = "device"`).
 
-`--stage` runs one stage. Without it every stage runs in verify.toml's `[stages] order` and the run stops at the first that fails. Each stage's result is kept in the worktree's git directory for the commit, and `--summary` merges the kept results (or the `verify-<stage>` steps' results in $PRIOR_CONTEXTS) into one, as a run without `--stage` gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed (except those that `queue pool run` finds its run's places with), stdin closed, in their own process group, with `[stages] timeout` or their own time limit. SIGTERM, SIGINT and SIGHUP end the running command's process group and exit 143.
+`--stage` runs one stage. Without it every stage runs in verify.toml's `[stages] order` and the run stops at the first that fails. Each stage's result is kept in the worktree's git directory for the commit, and `--summary` merges the kept results (or the `verify-<stage>` steps' results in $PRIOR_CONTEXTS, or the file $PRIOR_CONTEXTS_FILE names) into one, as a run without `--stage` gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed (except those that `queue pool run` finds its run's places with), stdin closed, in their own process group, with `[stages] timeout` or their own time limit. SIGTERM, SIGINT and SIGHUP end the running command's process group and exit 143.
 
 Reads verify.toml and git; never opens the conductor database except read-only, for the schema tripwire around each stage.
 
@@ -447,7 +447,7 @@ Options:
 ```text
 Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT.
 
-Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable. The rules are conductor-core's `pipeline::review_state`. Reads no database and no conductor config. Reads files at git HEAD in the current directory, to check the line review-reply-check quotes for a finding it says is still open (#3866).
+Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is set). The rules are conductor-core's `pipeline::review_state`. Reads no database and no conductor config. Reads files at git HEAD in the current directory, to check the line review-reply-check quotes for a finding it says is still open (#3866).
 
 Exit status: 0, or 1 with the fail-closed aggregate (never an approval) when the prior contexts aren't a JSON array or hold no reviewer output; the reason goes to stderr.
 
@@ -455,7 +455,7 @@ Usage: conductor pipeline review-state [OPTIONS]
 
 Options:
       --input <FILE>
-          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or $PRIOR_CONTEXTS_FILE)
 
       --warnings-block <BOOL>
           Whether warning findings block (`[review] warnings_block`, which the script reads)
@@ -480,7 +480,7 @@ Options:
 ```text
 Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT.
 
-Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable; anything but a JSON array counts as `[]`. The PR number, URL and head SHA are passed in (the script resolves them with gh and git). Reads no database and no conductor config.
+Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is set); anything but a JSON array counts as `[]`. The PR number, URL and head SHA are passed in (the script resolves them with gh and git). Reads no database and no conductor config.
 
 Exit status: 0. When a value can't be read, every hook_* value is empty and the reason goes to stderr.
 
@@ -488,7 +488,7 @@ Usage: conductor pipeline hook-context [OPTIONS]
 
 Options:
       --input <FILE>
-          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or $PRIOR_CONTEXTS_FILE)
 
       --pr-number <N>
           The PR number ("" when unknown)
@@ -556,7 +556,7 @@ Options:
 ```text
 Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body.
 
-Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database and no conductor config.
+Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is set), and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database and no conductor config.
 
 With `--replace-in FILE` (only with `--section smokes`, `verification` or `removed-tests`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged. `--section removed-tests` (#3986) splices the `## Removed or changed tests` section the same way, from `--section-file` only, and an empty file removes the section. `--section verification` (#4022) splices the `## Verification` section, inserted before `## Smokes`, else before `## Removed or changed tests`, else where Smokes would go; an empty section leaves the body unchanged.
 
@@ -568,7 +568,7 @@ Usage: conductor pipeline pr-body [OPTIONS]
 
 Options:
       --input <FILE>
-          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or $PRIOR_CONTEXTS_FILE)
 
       --section <SECTION>
           The text to print (default: $PR_BODY_SECTION, else the whole body)
@@ -671,7 +671,7 @@ Say which of a PR's removed or flipped tests a person accepted (#4312), as one l
 
 A person accepts such a test at one of iterate-pr's review gates, at prepare-merge's merge gate (#4381), or with a reply on the PR that answers the finding and names the test file. The acceptance holds for the rest of the PR while the test stays removed or flipped: git history is checked, so a test that was restored, or whose kind or new name changed, is asked about again. The records come from the script steps' own rows in conductor's database, never from a comment. The rules are conductor-core's `pipeline::accepted_tests` and `workflow::review_acceptance`. Opens the database read-only and never migrates it.
 
-`--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts, for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS when it is set.
+`--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts, for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS (or the file $PRIOR_CONTEXTS_FILE names) when it is set.
 
 Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`, `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed tests that still need a decision), `new_acceptances` (what the gate or this round's replies accept, for the step to record), `section` (the PR body's `## Removed or changed tests`) and `warnings` (why an acceptance could not be checked).
 

@@ -18,6 +18,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-verify-config.sh
 source "$(lib_path lib-verify-config.sh)" || exit 1
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)" || exit 1
 
 markers='[]'
 context="The device stage runs when it is pending."
@@ -26,6 +28,9 @@ if vc_after_review_quick approval-mode; then
   context="after_review is quick: CI's result on the approved commit decides."
 fi
 
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as unreadable JSON.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS="not readable"
 rounds=$(jq -r '[.[]? | objects | select(.step == "fix-ci-failures")] | length' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) \
   || rounds=""
 if ! [[ "${rounds}" =~ ^[0-9]+$ ]]; then

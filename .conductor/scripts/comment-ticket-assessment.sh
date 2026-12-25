@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read is an error, as an empty history is.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
 PRIOR_CONTENT="${PRIOR_CONTENT:-}"
 TICKET_URL="${TICKET_URL:-}"
 TICKET_SOURCE_ID="${TICKET_SOURCE_ID:-}"
@@ -23,8 +30,9 @@ emit_output() {
   local markers="$1"
   local context="$2"
   local output
-  output=$(jq -n --argjson markers "$markers" --arg context "$context" \
-    '{"markers": $markers, "context": $context}')
+  # The context goes in on stdin: it may hold the whole history, over the per-argument limit.
+  output=$(printf '%s' "$context" | jq -Rs --argjson markers "$markers" \
+    '{"markers": $markers, "context": .}')
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$output"
 }
 
@@ -89,9 +97,6 @@ fi
 # One assessment comment per ticket, found by a hidden marker: a resume or a
 # re-run edits it instead of posting a duplicate (#3538). Only a trusted
 # author's comment counts, since a match is edited.
-# shellcheck source=lib-path.sh
-source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh

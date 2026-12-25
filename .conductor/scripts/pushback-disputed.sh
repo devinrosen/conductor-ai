@@ -32,6 +32,12 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read gives the empty record, as unreadable contexts do; the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 
 REJECT="**Reject** to stop the run; nothing is accepted. In the queue the item then fails, with your note in the reason. Address the findings, then run \`iterate-pr\` again."
 
@@ -39,7 +45,7 @@ REJECT="**Reject** to stop the run; nothing is accepted. In the queue the item t
 # object. URLS_JSON maps the IDs of the PR's conductor reviews to their URLs. Fails when the
 # contexts can't be read.
 gate_fields() {
-  jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS:-}" || return 1
+  jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}" || return 1
   jq -ce --arg pr "$1" --argjson urls "$2" --arg reject "${REJECT}" "${FINDINGS_JQ_DEFS}"'
     run_entries as $entries
     | ([ $entries[] | select(.step == "review-aggregator") ] | last // {} | .o // {} | open_blocking) as $blocking
@@ -67,7 +73,7 @@ emit() {
   [ -n "${urls}" ] || urls='{}'
   if ! fields=$(gate_fields "${2:-}" "${urls}"); then
     # quick-fix-pr passes no contexts, so only contexts that were passed are reported.
-    [ -z "${PRIOR_CONTEXTS:-}" ] \
+    [ -z "${PRIOR_CONTEXTS}" ] \
       || echo "pushback-disputed: could not build the gate record from PRIOR_CONTEXTS" >&2
     fields=$(jq -c --arg reject "${REJECT}" '
     . + {pushback_gate_prompt: (

@@ -1284,7 +1284,7 @@ that should run when certain files change, declare its paths
 **Where the aggregate is decided (#3707).** `aggregate-reviews.sh` is a wrapper: it reads
 `[review] warnings_block`, runs `conductor pipeline review-state --warnings-block <bool> --format
 json` (conductor-core's `pipeline::review_state`, which reads `PRIOR_CONTEXTS` from the
-environment, or `--input FILE|-`) and passes its one line of JSON through as the step's
+environment, or [`PRIOR_CONTEXTS_FILE`](#large-step-values-prior_contexts_file), or `--input FILE|-`) and passes its one line of JSON through as the step's
 FLOW_OUTPUT, with the same fields and exit status as before. The command exits 1 with a
 fail-closed aggregate when the prior contexts aren't a JSON array or hold no reviewer output. It
 needs conductor 0.29.0 or later: with an older one (or none) the script fails the review closed,
@@ -1296,7 +1296,8 @@ the same fields.
 GitHub is built in conductor-core, and the scripts keep every `gh` call:
 
 - `pr-body.sh` (ticket-to-pr, iterate-pr and quick-fix-pr's PR description) runs `conductor
-  pipeline pr-body` (`pipeline::pr_body`), which reads `PRIOR_CONTEXTS`, `PLAN_GATE_FEEDBACK` and
+  pipeline pr-body` (`pipeline::pr_body`), which reads `PRIOR_CONTEXTS` (or
+  [`PRIOR_CONTEXTS_FILE`](#large-step-values-prior_contexts_file)), `PLAN_GATE_FEEDBACK` and
   `PR_BODY_SECTION` from the environment, with the same output and exit status as before. With an
   older conductor it exits 1 with one line on stderr, so `push-and-pr.sh` falls back to `--fill`.
 - `pr-body.sh` builds the `## Proof of the criteria` section itself, with `lib-criteria-proof.sh`
@@ -1618,7 +1619,8 @@ HEAD, and the call passes the same fixed set of values as inputs:
 - `hook-context.sh` resolves the PR (gh) and HEAD (git) and gets the rest from `conductor
   pipeline hook-context --pr-number … --pr-url … --head-sha … --format json` (conductor-core's
   `pipeline::hook_context`, conductor 0.29.0 or later, #3707), which reads `PRIOR_CONTEXTS` from
-  the environment and always exits 0. When the command can't run (an older conductor), every
+  the environment (or [`PRIOR_CONTEXTS_FILE`](#large-step-values-prior_contexts_file)) and
+  always exits 0. When the command can't run (an older conductor), every
   value is empty and stderr says why, so the hook still runs on its defaults.
 - Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
   hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
@@ -1683,6 +1685,42 @@ library by its full name. Notes:
 - Looking a sibling script up without its ending, and `lib_run`, come with the 0.37.1 base's
   `lib-path.sh`: a repo override that uses them needs that base or later. An older base's
   scripts look up `pr-body.sh` by its full name.
+
+### Large step values: `PRIOR_CONTEXTS_FILE`
+
+On Linux one environment string (`NAME=value`) may be at most 131,072 bytes, whatever the
+total. `PRIOR_CONTEXTS = "{{prior_contexts}}"` grows with each review round and can pass that.
+The engine (conductor 0.45.0 or later, runkon/runkon#469) then leaves `NAME` unset and sets
+`NAME_FILE` to the absolute path of a private file holding exactly the value's bytes, removed
+when the step ends. On other systems, and for any value under the limit, nothing changes. In
+practice the variable is `PRIOR_CONTEXTS`, which arrives as `PRIOR_CONTEXTS_FILE` (#4413).
+
+A repo's own script that reads only `PRIOR_CONTEXTS` finds it unset then, and sees an empty
+history. Read it with `env_value` from `lib-env-value.sh` instead: the file's contents when
+`NAME_FILE` is set and not empty, otherwise `NAME`; a file that can't be read is an error
+naming it, never an empty value.
+
+```bash
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
+```
+
+- **Never put the value back into the environment or onto a command line**: that hits the same
+  limit. Don't `export` it, don't pass it to `jq --arg`/`--argjson` or read it as
+  `env.PRIOR_CONTEXTS`, and don't give it as an argument to `gh`, `git` or `conductor`. Feed it
+  on stdin (`jq … <<< "$PRIOR_CONTEXTS"`). The assignment above makes a plain shell variable
+  when the value came from the file, so child processes don't inherit it.
+- **The conductor commands read `PRIOR_CONTEXTS_FILE` themselves**, by the same rule: `pipeline
+  review-state`, `hook-context`, `pr-body`, `accepted-tests --for-run` and `verify --summary`. A
+  wrapper exports the value only when it didn't come from a file:
+  `[ -n "${PRIOR_CONTEXTS_FILE-}" ] || export PRIOR_CONTEXTS`. To hide the history from such a
+  command, clear both: `PRIOR_CONTEXTS="" PRIOR_CONTEXTS_FILE="" cmd`.
+- `lib-criteria-proof.sh`'s `proof_from_contexts` reads the history on stdin
+  (`proof_from_contexts <<< "$PRIOR_CONTEXTS"`), no longer from the environment.
+- `.conductor/tests/test-prior-contexts-reads.sh` checks that every base script reads it this
+  way; `big_compare` in `.conductor/tests/lib.sh` runs a script with a 300,000-byte history in
+  `PRIOR_CONTEXTS_FILE` (see [the tests' README](../.conductor/tests/README.md)).
 
 ### Path globs
 
@@ -2632,7 +2670,7 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   `VERIFY_SUMMARY=1` (merge the stages' results); `VERIFY_DEFER` (`true` or `1`, with
   `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `VERIFY_PASSED_SUITES`
   (the suites an earlier step of the same run passed, below); `FEATURE_BASE_BRANCH`;
-  `PRIOR_CONTEXTS` (the engine's, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
+  `PRIOR_CONTEXTS` (the engine's, or the file `PRIOR_CONTEXTS_FILE` names, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
   `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as
   before. The command takes `--stage`, `--summary`, `--defer`, `--passed-suites`, `--base`,
   `--repo` and `--config` for the same.

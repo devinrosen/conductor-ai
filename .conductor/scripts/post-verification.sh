@@ -83,6 +83,8 @@ source "$(lib_path lib-criteria.sh)"
 source "$(lib_path lib-dirty-tree.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -118,7 +120,10 @@ if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]];
 fi
 
 # The step name is fixed here, as in merge-gate.sh. A structured_output that isn't a JSON object
-# becomes null, which the report check below refuses.
+# becomes null, which the report check below refuses. Too large for the environment, the history
+# arrives as PRIOR_CONTEXTS_FILE (#4413); a file that can't be read is an error.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
 if [ -n "${PRIOR_CONTEXTS:-}" ] && [[ "${PRIOR_CONTEXTS}" != "{{"* ]] \
   && jq -e 'type == "array" and any(.[]; type == "object" and .step == "verify-acceptance")' \
     <<< "${PRIOR_CONTEXTS}" >/dev/null 2>&1; then

@@ -13,6 +13,7 @@ pub mod changed;
 #[cfg(test)]
 mod ci_steps;
 pub mod commit_message;
+pub mod env_value;
 pub mod hook_context;
 pub mod isolation;
 pub mod models;
@@ -54,6 +55,7 @@ pub use changed::{
     ChangedReviewers,
 };
 pub use commit_message::{commit_message, CommitMessage, PrSnapshot};
+pub use env_value::{env_value, env_value_from};
 pub use hook_context::{hook_context_json, HookContext, HookInputs};
 pub use isolation::{
     resolve_agent_isolation, AgentIsolation, IsolationSource, AGENT_ISOLATION_ARGS,

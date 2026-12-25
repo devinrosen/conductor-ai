@@ -93,6 +93,8 @@ source "$(lib_path lib-review-sections.sh)"
 source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -552,7 +554,13 @@ fi
 # How each blocking finding of the previous round ended (#3665, ios-app#641). The previous
 # round comes from fetch-previous-round's entry in PRIOR_CONTEXTS, picked as
 # aggregate-reviews.sh picks it (the latest one: inside iterate-pr's loop the contexts hold
-# every earlier iteration).
+# every earlier iteration). Too large for the environment, the history arrives as
+# PRIOR_CONTEXTS_FILE (#4413); a file that can't be read leaves the section out, as unreadable
+# JSON does.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "Warning: could not read the previous round from PRIOR_CONTEXTS_FILE; leaving out the 'Since the last review' section" >&2
+  PRIOR_CONTEXTS=""
+}
 if [ "${SHOW_SINCE_LAST_REVIEW}" = "true" ] && [ -n "${PRIOR_CONTEXTS:-}" ] \
     && [[ "${PRIOR_CONTEXTS}" != *"{{"* ]] \
     && jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then

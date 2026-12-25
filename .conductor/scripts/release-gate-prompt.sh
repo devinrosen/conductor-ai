@@ -18,8 +18,14 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-release-config.sh
 source "$(lib_path lib-release-config.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
+
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
 
 clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 VERSION=$(clean VERSION)

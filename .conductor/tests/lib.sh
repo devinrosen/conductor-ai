@@ -185,10 +185,16 @@ commit_file() {
 
 # run_script NAME [ENV=VAL...] — run $SCRIPTS/NAME in the current directory with
 # the given extra environment; set STDOUT, STDERR and EXIT.
+# Inside run_with_prior_file (BIG_PRIOR_FILE set) the script gets PRIOR_CONTEXTS_FILE instead of
+# PRIOR_CONTEXTS, and the exec guard in front of PATH (see below).
 run_script() {
   local name="$1"
   shift
   local errf
+  if [ -n "${BIG_PRIOR_FILE:-}" ]; then
+    _big_args "$@"
+    set -- ${_BIG_ARGS[@]+"${_BIG_ARGS[@]}"}
+  fi
   errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(env "$@" bash "$SCRIPTS/$name" 2>"$errf")
   EXIT=$?
@@ -283,4 +289,150 @@ assert_stdout_not_contains() {
   case "$STDOUT" in
     *"$1"*) fail "stdout contains [$1]; stdout: $STDOUT" ;;
   esac
+}
+
+# --- Large step values (#4413) ------------------------------------------------------------------
+# On Linux one argument or environment string may be at most 131,072 bytes, and runkon passes a
+# longer PRIOR_CONTEXTS as PRIOR_CONTEXTS_FILE, a path to a file, with PRIOR_CONTEXTS unset. These
+# helpers run a script that way and catch any command it starts with a too-large string.
+BIG_LIMIT=131072
+
+# big_history HISTORY_JSON [BYTES] — print the history with one extra entry in front: a step no
+# script reads ("big-history-padding") whose context is long enough that the whole array is at
+# least BYTES (default 300000) bytes. A script must give the same result for it as for HISTORY.
+big_history() {
+  local base="$1" bytes="${2:-300000}" have pad
+  have=$(printf '%s' "$base" | LC_ALL=C wc -c | tr -d ' ')
+  pad=$((bytes - have))
+  [ "$pad" -gt 0 ] || pad=1
+  head -c "$pad" /dev/zero | tr '\0' 'p' \
+    | jq -cRs --argjson base "$base" '[{step: "big-history-padding", iteration: 0, context: ., markers: []}] + $base' \
+    || die "big_history: could not pad the history"
+}
+
+# big_exec_guard — make a dir of shims for jq, gh, git, cat and conductor, and vc-conductor, and
+# print its path. Put it first on PATH. Each shim records "TOOL: … string of N bytes" in its
+# dir's log and fails when one of its arguments or environment strings is over the limit, so a
+# too-large string is caught on every OS, not only by Linux's E2BIG (which fails the exec of the
+# shim itself). Otherwise it runs the next TOOL on PATH after its own dir, so the test's stubs
+# still answer. vc-conductor runs the VERIFY_CONFIG_CONDUCTOR set when the guard was made: point
+# VERIFY_CONFIG_CONDUCTOR at "$dir/vc-conductor" for the run.
+big_exec_guard() {
+  local dir tool real_conductor="${VERIFY_CONFIG_CONDUCTOR:-}"
+  dir=$(scratch_dir) || exit 1
+  : > "$dir/log"
+  for tool in jq gh git cat conductor vc-conductor; do
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'GUARD_DIR=%q TOOL=%q REAL_CONDUCTOR=%q LIMIT=%q\n' "$dir" "$tool" "$real_conductor" "$BIG_LIMIT"
+      cat <<'SHIM'
+log="$GUARD_DIR/log"
+over=0
+# Count bytes, not characters, without changing the locale the real tool gets.
+lc_set=${LC_ALL+x} lc_old=${LC_ALL-}
+LC_ALL=C
+for a in "$@"; do
+  if [ $(( ${#a} + 1 )) -gt "$LIMIT" ]; then
+    echo "$TOOL: argument string of $(( ${#a} + 1 )) bytes" >> "$log"
+    over=1
+  fi
+done
+for n in $(compgen -e); do
+  v="${!n}"
+  if [ $(( ${#n} + ${#v} + 2 )) -gt "$LIMIT" ]; then
+    echo "$TOOL: environment string $n of $(( ${#n} + ${#v} + 2 )) bytes" >> "$log"
+    over=1
+  fi
+done
+unset v
+if [ -n "$lc_set" ]; then LC_ALL=$lc_old; else unset LC_ALL; fi
+if [ "$over" -ne 0 ]; then
+  echo "exec guard: $TOOL was started with an argument or environment string over $LIMIT bytes" >&2
+  exit 126
+fi
+if [ "$TOOL" = vc-conductor ]; then
+  [ -n "$REAL_CONDUCTOR" ] || { echo "exec guard: no VERIFY_CONFIG_CONDUCTOR" >&2; exit 127; }
+  exec "$REAL_CONDUCTOR" "$@"
+fi
+rest=""
+IFS=: read -r -a parts <<< "$PATH"
+for p in "${parts[@]}"; do
+  [ "$p" = "$GUARD_DIR" ] && continue
+  rest="${rest:+$rest:}$p"
+done
+real=$(PATH="$rest" command -v "$TOOL") || { echo "exec guard: no $TOOL on PATH" >&2; exit 127; }
+exec "$real" "$@"
+SHIM
+    } > "$dir/$tool"
+    chmod +x "$dir/$tool"
+  done
+  echo "$dir"
+}
+
+# assert_guard_clean GUARD_DIR — fail the case when a shim saw a too-large string.
+assert_guard_clean() {
+  if [ -s "$1/log" ]; then
+    fail "a command was started with a string over $BIG_LIMIT bytes: $(cat "$1/log")"
+  fi
+}
+
+# _big_args ENV=VAL... — the run's environment arguments for a run with BIG_PRIOR_FILE: any
+# PRIOR_CONTEXTS dropped and unset, PRIOR_CONTEXTS_FILE set, BIG_GUARD in front of PATH (the
+# given PATH, else this shell's) and VERIFY_CONFIG_CONDUCTOR at the guard's vc-conductor. Sets
+# _BIG_ARGS.
+_big_args() {
+  local arg path="$PATH"
+  _BIG_ARGS=(-u PRIOR_CONTEXTS)
+  for arg in "$@"; do
+    case "$arg" in
+      PRIOR_CONTEXTS=*) ;;
+      PATH=*) path="${arg#PATH=}" ;;
+      *) _BIG_ARGS+=("$arg") ;;
+    esac
+  done
+  _BIG_ARGS+=("PATH=$BIG_GUARD:$path" "PRIOR_CONTEXTS_FILE=$BIG_PRIOR_FILE")
+  [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || _BIG_ARGS+=("VERIFY_CONFIG_CONDUCTOR=$BIG_GUARD/vc-conductor")
+}
+
+# run_with_prior_file HISTORY_FILE GUARD_DIR CMD [ARGS...] — run CMD (a test's own runner, which
+# ends in run_script) so that the script reads the history from HISTORY_FILE through
+# PRIOR_CONTEXTS_FILE, with PRIOR_CONTEXTS unset and the guard GUARD_DIR in front. A
+# VERIFY_CONFIG_CONDUCTOR among the runner's arguments is replaced by the guard's.
+run_with_prior_file() {
+  local file="$1" guard="$2"
+  shift 2
+  BIG_PRIOR_FILE="$file" BIG_GUARD="$guard"
+  "$@"
+  BIG_PRIOR_FILE="" BIG_GUARD=""
+}
+
+# big_compare HISTORY CMD [ARGS...] — the large-history check (#4413). Run CMD ARGS with
+# PRIOR_CONTEXTS=HISTORY added to ARGS, then with HISTORY padded to 300,000 bytes or more
+# (big_history) in PRIOR_CONTEXTS_FILE, under a new exec guard. Fail the case when the exit
+# status, the FLOW_OUTPUT (or stdout, when there is none) or the output of $BIG_SNAPSHOT (a
+# command, eval'd after each run, such as the stub's calls) differ, or when the guard saw a
+# string over the limit. $BIG_RESET, when set, is eval'd before each run (to empty the stub's
+# calls, say). STDOUT, STDERR and EXIT are the file run's; BIG_FILE is the file.
+big_compare() {
+  local history="$1" env_exit env_out env_snap="" file_out file_snap="" guard
+  shift
+  [ -z "${BIG_RESET:-}" ] || eval "$BIG_RESET"
+  "$@" "PRIOR_CONTEXTS=$history"
+  env_exit=$EXIT
+  env_out=$(flow_output)
+  [ -n "$env_out" ] || env_out=$STDOUT
+  [ -z "${BIG_SNAPSHOT:-}" ] || env_snap=$(eval "$BIG_SNAPSHOT")
+  BIG_FILE="$(scratch_dir)/prior-contexts.json"
+  big_history "$history" > "$BIG_FILE"
+  [ "$(LC_ALL=C wc -c < "$BIG_FILE" | tr -d ' ')" -ge 300000 ] || die "big_history made a short file"
+  guard=$(big_exec_guard)
+  [ -z "${BIG_RESET:-}" ] || eval "$BIG_RESET"
+  run_with_prior_file "$BIG_FILE" "$guard" "$@"
+  file_out=$(flow_output)
+  [ -n "$file_out" ] || file_out=$STDOUT
+  [ -z "${BIG_SNAPSHOT:-}" ] || file_snap=$(eval "$BIG_SNAPSHOT")
+  assert_guard_clean "$guard"
+  assert_eq "$env_exit" "$EXIT" "exit status with the history in PRIOR_CONTEXTS_FILE (stderr: $STDERR)"
+  assert_eq "$env_out" "$file_out" "output with the history in PRIOR_CONTEXTS_FILE"
+  assert_eq "$env_snap" "$file_snap" "${BIG_SNAPSHOT:-snapshot} with the history in PRIOR_CONTEXTS_FILE"
 }

@@ -9,7 +9,8 @@
 #
 # A wrapper since #3707: the aggregation is `conductor pipeline review-state` (conductor-core's
 # pipeline::review_state, typed data and unit tests instead of a jq program, conductor 0.29.0
-# or later), which reads PRIOR_CONTEXTS from the environment. This script reads the
+# or later), which reads PRIOR_CONTEXTS from the environment, or the file PRIOR_CONTEXTS_FILE
+# names when the history is too large for it (#4413). This script reads the
 # `[review] warnings_block` setting, adds the FLOW_OUTPUT markers and passes the output
 # through. It fails closed (a blocking finding, never an approval) when the command can't run
 # (an older conductor without the subcommand, run ./install-cli.sh) or rejects the input. A
@@ -120,6 +121,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 emit_error() {
   # Fails closed: an aggregation error must not read as approval.
@@ -138,7 +141,11 @@ emit_error() {
   exit 1
 }
 
-export PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# A history too large for the environment arrives as PRIOR_CONTEXTS_FILE (#4413), which the
+# command reads itself: export the value only when it didn't come from a file.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || emit_error "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
+[ -n "${PRIOR_CONTEXTS_FILE-}" ] || export PRIOR_CONTEXTS
 
 # Whether warning findings block (#3722). An invalid value warns and keeps the default (true).
 WARNINGS_BLOCK=$(review_setting warnings_block true)

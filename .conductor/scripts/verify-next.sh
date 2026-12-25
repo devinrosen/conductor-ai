@@ -31,6 +31,18 @@
 #      VERIFY_MAX_FIXES (default 3), VERIFY_MAX_LINT_FIXES (default 2).
 set -uo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read fails the step: the history is there but unknown.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "verify-next: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the fix rounds aren't known, so their caps can't be kept" >&2
+  exit 1
+}
+
 MAX_FIXES="${VERIFY_MAX_FIXES:-3}"
 MAX_LINT_FIXES="${VERIFY_MAX_LINT_FIXES:-2}"
 case "${MAX_FIXES}" in '' | *[!0-9]*) MAX_FIXES=3 ;; esac
@@ -43,7 +55,7 @@ emit() {
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
-result=$(printf '%s' "${PRIOR_CONTEXTS:-}" | jq -c '
+result=$(printf '%s' "${PRIOR_CONTEXTS}" | jq -c '
   def so: (.structured_output | if type == "string" then (try fromjson catch null) else . end);
   def failed_stage: if (.stages | type) == "array"
     then ([.stages[]? | select(type == "object" and .status == "fail") | .stage] | first // "unknown")
