@@ -64,15 +64,16 @@ fn prune_stale_templates(dir: &Path) {
 
 /// Path of the migrated template database for this test binary build, creating it on first use.
 ///
-/// The template is a file in `std::env::temp_dir()` rather than under `CONDUCTOR_HOME`: nextest
-/// runs every test in its own process, each with its own isolated home, so only a file outside
-/// it can be shared. `temp_dir()` is never the real `~/.conductor`. Returns `None` when the
+/// The template is a file in the shared temp folder ([`shared_temp_dir`]) rather than under
+/// `CONDUCTOR_HOME` or the test's own `ct-*` folder: nextest runs every test in its own process,
+/// each with its own isolated home and temp folder, so only a file outside them can be shared.
+/// It is never the real `~/.conductor`. Returns `None` when the
 /// binary can't be keyed; callers then fall back to a per-process in-memory template.
 fn template_path() -> Option<&'static Path> {
     TEMPLATE_PATH
         .get_or_init(|| {
             let key = binary_key()?;
-            let dir = std::env::temp_dir().join("conductor-test-db-templates");
+            let dir = shared_temp_dir().join("conductor-test-db-templates");
             std::fs::create_dir_all(&dir).unwrap();
             let name = format!("schema{}-{}.db", db::migrations::LATEST_SCHEMA_VERSION, key);
             let path = dir.join(&name);
@@ -1131,6 +1132,123 @@ pub fn count_rows(conn: &Connection, table: &str) -> i64 {
 
 static ISOLATED_HOME: OnceLock<PathBuf> = OnceLock::new();
 
+/// The temp folder of this test process, `ct-*`, made by [`isolate_conductor_home`].
+static TEST_TMP: OnceLock<PathBuf> = OnceLock::new();
+
+/// The temp folder the test processes share, before [`isolate_conductor_home`] pointed
+/// `TMPDIR` at the process's own folder.
+static SHARED_TMP: OnceLock<PathBuf> = OnceLock::new();
+
+/// Carries the shared temp folder to test processes that a test starts, so they don't take the
+/// parent's `ct-*` folder for it.
+const SHARED_TMP_VAR: &str = "CONDUCTOR_TEST_SHARED_TMPDIR";
+
+/// The file in a test process's `ct-*` folder that names the test. The leftover check
+/// (`scripts/check-test-leftovers.sh`) prints it next to anything left in the folder.
+pub const TEST_NAME_FILE: &str = ".conductor-test";
+
+/// The temp folder shared by all test processes: where the database templates live. Outside a
+/// test binary's isolation hook it is `std::env::temp_dir()`.
+fn shared_temp_dir() -> PathBuf {
+    SHARED_TMP.get().cloned().unwrap_or_else(std::env::temp_dir)
+}
+
+/// The test a process runs, for [`TEST_NAME_FILE`]: the binary's name without cargo's
+/// `-<hash>`, followed by the test's name when `args` (without the program) hold `--exact`, as
+/// nextest gives them to run one test per process. Under `cargo test`, the binary alone.
+pub fn test_process_name(exe: &Path, args: &[String]) -> String {
+    let stem = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown test binary".to_string());
+    let binary = match stem.rsplit_once('-') {
+        Some((name, hash))
+            if !name.is_empty()
+                && hash.len() >= 8
+                && hash.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            name.to_string()
+        }
+        _ => stem,
+    };
+    if !args.iter().any(|a| a == "--exact") {
+        return binary;
+    }
+    // libtest's options that take a value as the next argument.
+    const WITH_VALUE: &[&str] = &[
+        "--test-threads",
+        "--skip",
+        "--logfile",
+        "--format",
+        "--color",
+        "--shuffle-seed",
+        "-Z",
+    ];
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if WITH_VALUE.contains(&arg.as_str()) {
+            rest.next();
+        } else if !arg.starts_with('-') {
+            return format!("{binary} {arg}");
+        }
+    }
+    binary
+}
+
+/// Point `TMPDIR` at a `ct-*` folder of this process's own, in the shared temp folder, with a
+/// [`TEST_NAME_FILE`] naming the test (#4431). Anything the test leaves in its temp folder then
+/// says which test left it. Gives up quietly when the folder can't be made: it must never fail
+/// the binary.
+fn isolate_temp_dir() {
+    let shared = match std::env::var_os(SHARED_TMP_VAR).filter(|v| !v.is_empty()) {
+        Some(shared) => PathBuf::from(shared),
+        None => {
+            let shared = std::env::temp_dir();
+            std::env::set_var(SHARED_TMP_VAR, &shared);
+            shared
+        }
+    };
+    let _ = SHARED_TMP.set(shared.clone());
+    let Ok(dir) = tempfile::Builder::new().prefix("ct-").tempdir_in(&shared) else {
+        return;
+    };
+    let dir = dir.keep();
+    let exe = std::env::current_exe().unwrap_or_default();
+    // `args_os`: `args` panics on an argument that isn't UTF-8.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let name = test_process_name(&exe, &args);
+    if std::fs::write(dir.join(TEST_NAME_FILE), format!("{name}\n")).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    std::env::set_var("TMPDIR", &dir);
+    #[cfg(windows)]
+    {
+        std::env::set_var("TMP", &dir);
+        std::env::set_var("TEMP", &dir);
+    }
+    let _ = TEST_TMP.set(dir);
+}
+
+/// Remove the folder [`isolate_temp_dir`] made, but only when nothing but its
+/// [`TEST_NAME_FILE`] is left in it. Anything else stays, with the file that names the test,
+/// for the leftover check to find. Never panics, because it runs in a destructor.
+fn cleanup_temp_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let only_the_name = entries
+        .map(|e| e.map(|e| e.file_name()))
+        .all(|name| name.is_ok_and(|name| name == TEST_NAME_FILE));
+    if only_the_name {
+        let _ = std::fs::remove_file(dir.join(TEST_NAME_FILE));
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Re-export so [`isolate_test_home!`] can reach `ctor` from downstream crates.
 #[doc(hidden)]
 pub use ctor as __ctor;
@@ -1156,10 +1274,14 @@ fn should_isolate(existing: Option<std::ffi::OsString>, real: Option<PathBuf>) -
 /// variable sets it itself.
 ///
 /// Xcode's real DerivedData folder is turned off as well, whatever `CONDUCTOR_HOME` is (#4333).
+///
+/// `TMPDIR` is pointed at a `ct-*` folder of the process's own, which names the test in its
+/// [`TEST_NAME_FILE`], and the isolated home is made in it (#4431).
 pub fn isolate_conductor_home() {
     crate::worktree::derived_data::turn_off_default_dir();
     // Runs pre-main, before any other thread exists, so changing the environment is race-free.
     std::env::remove_var("CONDUCTOR_DB_PATH");
+    isolate_temp_dir();
     let real = dirs::home_dir().map(|h| h.join(".conductor"));
     if !should_isolate(std::env::var_os("CONDUCTOR_HOME"), real) {
         return;
@@ -1173,11 +1295,15 @@ pub fn isolate_conductor_home() {
     let _ = ISOLATED_HOME.set(dir);
 }
 
-/// Remove the temp dir created by [`isolate_conductor_home`], if any.
+/// Remove the temp dir created by [`isolate_conductor_home`], if any, then the process's
+/// `ct-*` folder when nothing else is left in it.
 /// Call from a `#[ctor::dtor]` in every test binary.
 pub fn cleanup_isolated_conductor_home() {
     if let Some(dir) = ISOLATED_HOME.get() {
         remove_test_dir(dir);
+    }
+    if let Some(dir) = TEST_TMP.get() {
+        cleanup_temp_dir(dir);
     }
 }
 
@@ -1236,6 +1362,104 @@ mod isolate_home_tests {
     fn isolates_when_real_home_unknown_but_unset() {
         assert!(should_isolate(None, None));
         assert!(!should_isolate(Some(OsString::from("/tmp/x")), None));
+    }
+
+    fn args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// nextest runs one test per process with `--exact <name>`: the name is the binary's,
+    /// without cargo's hash, and the test's.
+    #[test]
+    fn test_process_name_of_a_nextest_process() {
+        let exe = Path::new("/t/target/debug/deps/cli_tests-0123456789abcdef");
+        assert_eq!(
+            test_process_name(
+                exe,
+                &args(&["--exact", "workflow_run_background_accepts_a_worktree_path", "--nocapture"])
+            ),
+            "cli_tests workflow_run_background_accepts_a_worktree_path"
+        );
+    }
+
+    /// The test's name is found also after other options, and not taken from an option's value.
+    #[test]
+    fn test_process_name_with_args_in_another_order() {
+        let exe = Path::new("/t/deps/conductor_core-0123456789abcdef");
+        assert_eq!(
+            test_process_name(
+                exe,
+                &args(&[
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                    "queue::tests::a_test",
+                    "--exact"
+                ])
+            ),
+            "conductor_core queue::tests::a_test"
+        );
+    }
+
+    /// Without `--exact` (plain `cargo test`) the process runs many tests: the binary names it.
+    #[test]
+    fn test_process_name_without_exact_is_the_binary() {
+        let exe = Path::new("/t/deps/cli_tests-0123456789abcdef");
+        assert_eq!(test_process_name(exe, &args(&[])), "cli_tests");
+        assert_eq!(
+            test_process_name(exe, &args(&["workflow_run", "--nocapture"])),
+            "cli_tests"
+        );
+        // A name without cargo's hash stays whole.
+        assert_eq!(
+            test_process_name(Path::new("/bin/my-tool"), &args(&[])),
+            "my-tool"
+        );
+    }
+
+    /// The hook gave this process a temp folder of its own, which names the test, with the
+    /// isolated home in it.
+    #[test]
+    fn hook_sets_a_named_temp_folder() {
+        let tmp = std::env::temp_dir();
+        assert!(
+            tmp.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("ct-")),
+            "TMPDIR is not a ct-* folder: {}",
+            tmp.display()
+        );
+        let name = std::fs::read_to_string(tmp.join(TEST_NAME_FILE)).unwrap();
+        assert!(name.starts_with("conductor_core"), "{name:?}");
+        // A `CONDUCTOR_HOME` set outside the test is left alone, so only a home the hook made
+        // is in the folder.
+        if let Some(home) = ISOLATED_HOME.get() {
+            assert!(
+                home.starts_with(&tmp),
+                "{} is not in {}",
+                home.display(),
+                tmp.display()
+            );
+        }
+    }
+
+    /// The folder is removed when only its name file is left, and kept, with the name, when
+    /// anything else is.
+    #[test]
+    fn the_temp_folder_is_removed_only_when_empty() {
+        let parent = tempfile::tempdir().unwrap();
+        let empty = parent.path().join("ct-empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::write(empty.join(TEST_NAME_FILE), "t\n").unwrap();
+        cleanup_temp_dir(&empty);
+        assert!(!empty.exists());
+
+        let left = parent.path().join("ct-left");
+        std::fs::create_dir_all(left.join(".tmpX")).unwrap();
+        std::fs::write(left.join(TEST_NAME_FILE), "t\n").unwrap();
+        std::fs::write(left.join(".tmpX/conductor.db-wal"), "").unwrap();
+        cleanup_temp_dir(&left);
+        assert!(left.join(TEST_NAME_FILE).exists());
+        assert!(left.join(".tmpX/conductor.db-wal").exists());
     }
 
     /// The ctor hook ran for this test binary: `CONDUCTOR_HOME` is set, is not
