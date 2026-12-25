@@ -111,7 +111,7 @@ Each runkon milestone is tried in conductor before runkon publishes it: conducto
 
 - Remove the `[patch.crates-io]` section and raise every `runkon-*` requirement to `X.Y.Z-alpha`.
 - Pin `runkon-test-support` to the tag `runkon-flow-vX.Y.Z-alpha` (`bump.sh` accepts a git dependency with a `tag` or `rev`).
-- Check that `Cargo.lock` takes every published `runkon-*` crate from crates.io at one version, and that no other crate moved.
+- Check that `Cargo.lock` takes every published `runkon-*` crate from crates.io at one version, and that no other crate moved. A second copy of a `runkon-*` crate from the tag, which `runkon-test-support` brings in by path (such as `runkon-sql-check`), is fine when it is at that version and the lock also has the crate from crates.io at it.
 - Keep this section: only the patch goes.
 
 ## CI and branch rules
