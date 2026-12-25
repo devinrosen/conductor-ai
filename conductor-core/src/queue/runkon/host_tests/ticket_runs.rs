@@ -992,3 +992,64 @@ fn a_paused_item_takes_no_pool_place_and_is_not_in_flight() {
     );
     assert_eq!(f.run_status(&run).as_deref(), Some("waiting"));
 }
+
+/// A pause the queue can't read holds the start: a read that fails doesn't release what the pause
+/// may be holding (#3911).
+#[test]
+fn an_unreadable_queue_pause_holds_the_start_with_its_reason() {
+    let f = Fixture::new(1);
+    f.conn
+        .execute(
+            "INSERT INTO conductor_queue_pause (id, except_tickets, paused_runs, let_merges_finish) \
+             VALUES (1, 'not json', '[]', 0)",
+            [],
+        )
+        .unwrap();
+    let now = f.now.get();
+    f.host.begin_poll(&f.conn, now).unwrap();
+    let phases = f.host.phases();
+    let phase = phases.get(&RUN_PHASE.into()).unwrap();
+    match f.host.may_start(&f.raw(1), phase, now).unwrap() {
+        runkon_queue::StartGate::NotYet { reason } => {
+            assert!(
+                reason.contains("could not read the queue pause"),
+                "{reason}"
+            );
+        }
+        other => panic!("an unreadable pause must hold the start, got {other:?}"),
+    }
+}
+
+/// A run `queue resume` can't resume stays recorded, is reported, and the next resume tries it
+/// again (#3911).
+#[test]
+fn queue_resume_reports_a_run_it_could_not_resume_and_keeps_it_for_the_next_resume() {
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    let request = PauseRequest {
+        in_flight: true,
+        ..Default::default()
+    };
+    let paused = crate::queue::pause_queue_reporting(&f.conn, &request, f.now.get()).unwrap();
+    assert_eq!(paused.pause.paused_runs, std::slice::from_ref(&run));
+
+    // The item is gone, so the run is no queue item's and nothing resumes it.
+    f.remove(1);
+    let first = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert!(first.resumed_runs.is_empty(), "{first:?}");
+    assert_eq!(first.failed_runs.len(), 1, "{first:?}");
+    assert_eq!(first.failed_runs[0].run_id, run);
+    assert!(!first.failed_runs[0].error.is_empty());
+    let own = crate::queue::pause::read_own_pause(&f.conn).unwrap();
+    assert_eq!(own.paused_runs, std::slice::from_ref(&run));
+
+    // The next resume tries it again, and settles once the run has ended.
+    let second = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert_eq!(second.failed_runs.len(), 1, "retried: {second:?}");
+    f.set_run_status(&run, "cancelled");
+    let third = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert!(third.failed_runs.is_empty(), "{third:?}");
+    let own = crate::queue::pause::read_own_pause(&f.conn).unwrap();
+    assert!(own.paused_runs.is_empty());
+}

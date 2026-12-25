@@ -408,19 +408,24 @@ pub fn resume(conn: &Connection) -> anyhow::Result<String> {
             resumed.resumed_runs.join(", ")
         ));
     }
-    if !resumed.failed_runs.is_empty() {
-        let failed: Vec<String> = resumed
-            .failed_runs
-            .iter()
-            .map(|f| format!("{} ({})", f.run_id, f.error))
-            .collect();
-        message.push_str(&format!(
-            " Couldn't resume these runs, which stay paused; run `conductor queue resume` again \
-             to retry them: {}.",
-            failed.join(", ")
-        ));
-    }
+    message.push_str(&failed_runs_note(&resumed.failed_runs));
     Ok(message)
+}
+
+/// What `queue resume` adds for the runs it couldn't resume (#3911): empty when there are none.
+fn failed_runs_note(failed_runs: &[queue::FailedResume]) -> String {
+    if failed_runs.is_empty() {
+        return String::new();
+    }
+    let failed: Vec<String> = failed_runs
+        .iter()
+        .map(|f| format!("{} ({})", f.run_id, f.error))
+        .collect();
+    format!(
+        " Couldn't resume these runs, which stay paused; run `conductor queue resume` again to \
+         retry them: {}.",
+        failed.join(", ")
+    )
 }
 
 /// The note `queue run` adds while the queue is paused, so starting the runner doesn't look
@@ -861,6 +866,17 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
 mod tests {
     use super::*;
     use conductor_core::test_helpers::queue_fixture as fx;
+
+    #[test]
+    fn queue_resume_names_the_runs_it_could_not_resume_and_says_to_retry() {
+        assert_eq!(failed_runs_note(&[]), "");
+        let note = failed_runs_note(&[queue::FailedResume {
+            run_id: "01RUN".into(),
+            error: "no engine".into(),
+        }]);
+        assert!(note.contains("01RUN (no engine)"), "{note}");
+        assert!(note.contains("conductor queue resume"), "{note}");
+    }
 
     #[test]
     fn describe_reports_each_outcome_and_which_ones_fail() {
