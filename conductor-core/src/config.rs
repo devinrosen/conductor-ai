@@ -1064,6 +1064,9 @@ pub struct GitHubAppConfig {
 pub struct GeneralConfig {
     #[serde(default = "default_workspace_root")]
     pub workspace_root: PathBuf,
+    /// Minutes between the timed ticket syncs of every repo; 15 by default, and 0 turns the
+    /// timer off. The API server runs the timer; the TUI's runs only while no server runs on
+    /// this home. The manual syncs are not affected.
     #[serde(default = "default_sync_interval")]
     pub sync_interval_minutes: u32,
     #[serde(default)]

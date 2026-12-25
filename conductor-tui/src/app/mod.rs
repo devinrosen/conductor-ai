@@ -102,15 +102,19 @@ impl App {
             Duration::from_secs(5),
             Arc::clone(&self.selected_worktree_id_shared),
         );
-        let sync_mins = self.config.general.sync_interval_minutes as u64;
         background::spawn_stale_process_poller(bg_tx.clone(), Duration::from_secs(60));
         self.workflow_poll_tx = Some(background::spawn_workflow_poller(
             bg_tx.clone(),
-            poller_db_path,
+            poller_db_path.clone(),
             background::WORKFLOW_POLL_INTERVAL,
         ));
         self.request_workflow_poll(true);
-        background::spawn_ticket_sync(bg_tx, Duration::from_secs(sync_mins * 60));
+        // Syncs nothing while an API server runs: the server's own timer does.
+        let _ = background::spawn_ticket_sync(
+            bg_tx,
+            poller_db_path,
+            self.config.general.sync_interval_minutes,
+        );
 
         let mut dirty = true; // tracks whether state changed since last draw
 
