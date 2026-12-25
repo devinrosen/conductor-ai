@@ -174,7 +174,10 @@ fn a_run_suspends_while_its_pool_is_full() {
 /// A step that fails until the checkout has a file `ready`.
 fn not_ready_step(e: &Env) -> String {
     let ready = e.ws.path().join("ready");
-    format!("script not-ready {{ run = \"test -e '{}'\" }}", ready.display())
+    format!(
+        "script not-ready {{ run = \"test -e '{}'\" }}",
+        ready.display()
+    )
 }
 
 /// Fill `pool`, sized to one place, with another run's step. The place is returned.
@@ -221,7 +224,10 @@ fn the_repos_resources_count_for_an_outside_run() {
     assert_eq!(verifies_started(&e), 0);
     let run_id = last_run(&e).unwrap();
     let priority = crate::queue::outside::OUTSIDE_PRIORITY;
-    assert_eq!(line_of(&e), [("simulator".into(), run_id.clone(), priority)]);
+    assert_eq!(
+        line_of(&e),
+        [("simulator".into(), run_id.clone(), priority)]
+    );
     release(&e, &taken);
     let resumed = resume_workflow_standalone(&resume_params(&e, &run_id)).unwrap();
     assert!(resumed.all_succeeded);
@@ -327,7 +333,11 @@ fn an_outside_runs_script_step_holds_its_pools_place_while_it_runs() {
             assert!(result.all_succeeded, "{pool}");
             assert_eq!(held, [Holder::run(run_id.as_str(), step)], "{pool}");
         });
-        assert_eq!(listed_holders(&e, pool), [], "{pool}: the place is given back");
+        assert_eq!(
+            listed_holders(&e, pool),
+            [],
+            "{pool}: the place is given back"
+        );
         assert_eq!(waiters(&e), 0, "{pool}");
     }
 }
@@ -425,7 +435,11 @@ fn stub_agent(dir: &std::path::Path) -> std::path::PathBuf {
     let stub = dir.join("agent.sh");
     let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
     let result = r#"{"type":"result","result":"<<<FLOW_OUTPUT>>>\n{\"markers\":[],\"context\":\"done\"}\n<<<END_FLOW_OUTPUT>>>","session_id":"s1"}"#;
-    std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' '{init}' '{result}'\n")).unwrap();
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\nprintf '%s\\n' '{init}' '{result}'\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     stub
 }

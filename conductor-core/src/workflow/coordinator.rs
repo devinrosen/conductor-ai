@@ -1169,9 +1169,7 @@ fn tree_pools(
         exec_config.agent_pool = match (place.pool, script_places) {
             (Some(pool), _) => Some(pool),
             // The store opens for the script steps, and the agent steps take no place.
-            (None, true) => Some(runkon_pool::PoolKey::new(
-                runkon_flow::types::NO_AGENT_POOL,
-            )),
+            (None, true) => Some(runkon_pool::PoolKey::new(runkon_flow::types::NO_AGENT_POOL)),
             (None, false) => None,
         };
         exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
