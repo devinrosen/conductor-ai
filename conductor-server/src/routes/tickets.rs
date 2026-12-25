@@ -23,9 +23,11 @@ pub(crate) const SYNC: &str = "/api/tickets/sync";
 /// The sync, which needs `token` when there is one, by the rule of the queue's changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
     let access = Arc::new(WebAccess::to_queue(token));
-    Router::new()
-        .route(SYNC, post(sync_tickets))
-        .route_layer(middleware::from_fn_with_state(access, check))
+    sync_route().route_layer(middleware::from_fn_with_state(access, check))
+}
+
+fn sync_route() -> Router<AppState> {
+    Router::new().route("/api/tickets/sync", post(sync_tickets))
 }
 
 /// Which repo to sync.

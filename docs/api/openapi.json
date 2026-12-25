@@ -5170,7 +5170,7 @@
             "type": "integer"
           },
           "closed": {
-            "description": "Tickets marked closed because the source no longer returned them.",
+            "description": "Tickets marked closed because their source no longer returned them.",
             "minimum": 0,
             "type": "integer"
           },
@@ -5189,7 +5189,7 @@
             "type": "string"
           },
           "synced": {
-            "description": "Tickets the source returned and that were upserted.",
+            "description": "Tickets the sources that succeeded returned and that were upserted.",
             "minimum": 0,
             "type": "integer"
           }
@@ -12211,10 +12211,7 @@
             "name": "repo",
             "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],

@@ -824,9 +824,13 @@ mod tests {
             .split_once("fn retries()")
             .unwrap();
         served.extend(routes_in(&first_function(retries)).unwrap());
+        let (_, sync) = include_str!("routes/tickets.rs")
+            .split_once("fn sync_route()")
+            .unwrap();
+        served.extend(routes_in(&first_function(sync)).unwrap());
         assert_eq!(
             served, documented,
-            "left: the routers in routes/mod.rs, routes/queue.rs and pool_assignments.rs, right: \
+            "left: the routers in routes/mod.rs, routes/queue.rs, routes/tickets.rs and pool_assignments.rs, right: \
              the paths in openapi.rs"
         );
 
