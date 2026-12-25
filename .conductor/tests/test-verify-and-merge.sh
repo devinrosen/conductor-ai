@@ -4940,6 +4940,7 @@ assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 merge_base
 run_push_merge DRY_RUN=true
 assert_exit 0
+assert_jq '.outside_conflicts == ""'
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 
 case_begin "sync-base: a git failure is an error, not a force-push"
@@ -5120,6 +5121,148 @@ run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
 assert_exit 0
 assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
 assert_pushed
+
+# --- push-base-merge.sh: lines lost outside the conflicts git reported (#4407) ---
+
+# data_t_sh VERSION_LINE [DROP] — t.sh: three marker lines kept as test data, 40 filler lines
+# (without the first DROP of them) and a version line.
+data_t_sh() {
+  local i
+  printf '%s\n' '<<<<<<< HEAD' '=======' '>>>>>>> base"'
+  for ((i = 1; i <= 40; i++)); do [ "$i" -le "${2:-0}" ] || echo "case $i"; done
+  printf '%s\n' "$1"
+}
+# data_conflict_case — sync_case with t.sh (data_t_sh), VERSION and gone.txt on both sides.
+# Then feature sets the version to v3 and edits gone.txt, and the base sets it to v2 and deletes
+# gone.txt: one real conflict at the end of t.sh, below its data markers, and a modify/delete
+# conflict on gone.txt. VERSION and README.md have none. Sets $head to feature's reviewed head.
+data_conflict_case() {
+  sync_case
+  git checkout -q main
+  printf '%s\n' "$(data_t_sh "version v1")" > t.sh
+  echo 1.0 > VERSION
+  echo gone > gone.txt
+  git add -A && git commit -q -m "base: t.sh" && git push -q origin main:release/0.22.2 \
+    && git checkout -q feature && git merge -q --no-edit main >/dev/null || die "data_conflict_case failed"
+  printf '%s\n' "$(data_t_sh "version v3")" > t.sh
+  echo edited > gone.txt
+  git add -A && git commit -q -m "feature: v3"
+  review_head
+  git checkout -q main
+  printf '%s\n' "$(data_t_sh "version v2")" > t.sh
+  git rm -q gone.txt
+  git commit -q -am "base: v2" && git push -q origin main:release/0.22.2 && git checkout -q feature \
+    || die "data_conflict_case failed"
+}
+# resolve_data T_SH [COMMAND] — merge origin's base into feature, write T_SH as t.sh, keep the
+# base's deletion of gone.txt, run COMMAND (more of the resolution) and commit.
+resolve_data() {
+  git fetch -q origin
+  git merge -q --no-commit --no-ff "origin/$BASE" >/dev/null 2>&1
+  printf '%s\n' "$1" > t.sh
+  git rm -q --ignore-unmatch gone.txt >/dev/null 2>&1
+  rm -f gone.txt
+  [ -z "${2:-}" ] || eval "$2"
+  git add -A && git commit -q --no-edit || die "resolve_data failed"
+}
+
+case_begin "push-base-merge: marker data with one real conflict further down, everything between them removed: refused, naming the file and the lines (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 40)"
+run_push_merge
+assert_refused
+assert_stderr_contains "the merge of $BASE removes lines outside the conflicts git reported: t.sh (40 lines)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a resolution that only edits the conflict is pushed, the data markers kept (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")"
+run_push_merge
+assert_exit 0
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+assert_jq '.outside_conflicts == ""'
+assert_pushed
+[ ! -e gone.txt ] || fail "gone.txt is back"
+
+case_begin "push-base-merge: a version change in a file without conflicts is pushed and listed (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")" 'echo 1.1 > VERSION'
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == "VERSION (1 line removed)"'
+assert_context_contains "It also changed lines outside the conflicts in: VERSION (1 line removed)."
+assert_pushed
+
+case_begin "push-base-merge: a file deleted outside a conflict is refused; one a parent deleted is not (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")" 'git rm -q README.md'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: README.md (deleted)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+git reset -q --hard "$head"
+resolve_data "$(data_t_sh "version v2+v3")"
+git cat-file -e "HEAD^1:gone.txt" || fail "feature lacks gone.txt"
+if git cat-file -e HEAD:gone.txt 2>/dev/null; then fail "the resolution kept gone.txt"; fi
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == ""'
+assert_pushed
+
+case_begin "push-base-merge: RESTORE_ON_REFUSE restores the checkout after lines lost outside the conflicts (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 40)"
+run_push_merge CONFLICT_FILES="gone.txt, t.sh" RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "outside the conflicts git reported: t.sh (40 lines) (conflicts in: gone.txt, t.sh)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
+
+case_begin "push-base-merge: 20 lines lost outside the conflicts are pushed and listed, 21 are refused (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3" 20)"
+run_push_merge
+assert_exit 0
+assert_jq '.outside_conflicts == "t.sh (20 lines removed)"'
+assert_pushed
+git reset -q --hard "$head"
+git push -q -f origin feature
+resolve_data "$(data_t_sh "version v2+v3" 21)"
+run_push_merge
+assert_refused
+assert_stderr_contains "t.sh (21 lines)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: an agent's own markers are refused beside marker data (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "<<<<<<< HEAD
+version v3
+=======
+version v2
+>>>>>>> origin/$BASE")"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in t.sh"
+git reset -q --hard "$head"
+resolve_data "$(data_t_sh '>>>>>>> base"')"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in t.sh"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a failing merge-tree is an error and pushes nothing (#4407)"
+data_conflict_case
+resolve_data "$(data_t_sh "version v2+v3")"
+real_git=$(command -v git)
+printf '#!/bin/sh\nfor a; do [ "$a" != merge-tree ] || exit 128; done\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "could not compare the merge of $BASE with git's own"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+rm "$stub/bin/git"
 
 # --- acceptance-fix.sh: the one fix after a failed verification (#3876) ---
 
