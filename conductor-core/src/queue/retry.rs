@@ -170,7 +170,7 @@ impl RetryPlan {
             Some(RetryOption {
                 action: RetryAction::StartOver,
                 ..
-            }) => " --start-over".to_string(),
+            }) => format!(" {START_OVER_FLAG}"),
             Some(RetryOption {
                 from_step: Some(step),
                 ..
@@ -300,9 +300,17 @@ pub(super) fn refusal(reason: RetryRefusalReason, message: String) -> ConductorE
     ConductorError::QueueRetryRefused(Box::new(RetryRefusal { reason, message }))
 }
 
+/// The flag that asks a retry to start over (#4450).
+pub(super) const START_OVER_FLAG: &str = "--start-over";
+
+/// The command that starts `label` over: the one text the hints and `queue status` share.
+pub(super) fn start_over_command(label: &str) -> String {
+    format!("conductor queue retry {label} {START_OVER_FLAG}")
+}
+
 /// The command that starts `label` over, for a refused resume (#4450).
 pub(super) fn start_over_hint(label: &str) -> String {
-    format!("start it over with `conductor queue retry {label} --start-over`")
+    format!("start it over with `{}`", start_over_command(label))
 }
 
 pub(super) fn unavailable(message: String) -> ConductorError {

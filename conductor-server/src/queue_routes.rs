@@ -191,10 +191,15 @@ struct PauseExtras {
     wire: serde_json::Value,
 }
 
+/// An error answer in the one shape every client reads: `{code, message, ids: []}`.
+fn refusal_response(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = serde_json::json!({"code": code, "message": message, "ids": []});
+    (status, Json(body)).into_response()
+}
+
 /// A refused request, as runkon refuses one.
 fn refusal(message: &str) -> Response {
-    let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
-    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    refusal_response(StatusCode::BAD_REQUEST, "invalid_request", message)
 }
 
 /// `request`, without the pause's `in_flight` and `except`, and those. A body that isn't a pause
@@ -428,12 +433,11 @@ async fn refuse_unresumable_default_retry(
     .await;
     match refused {
         Ok(Some(refusal)) => {
-            let body = serde_json::json!({
-                "code": refusal.reason.code(),
-                "message": refusal.message,
-                "ids": [],
-            });
-            Err(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+            Err(Box::new(refusal_response(
+                StatusCode::CONFLICT,
+                refusal.reason.code(),
+                &refusal.message,
+            )))
         }
         Ok(None) => Ok(rebuilt()),
         Err(e) => {
@@ -445,8 +449,7 @@ async fn refuse_unresumable_default_retry(
 
 /// An add refused, as runkon refuses an unknown ticket.
 fn add_refusal(message: &str) -> Response {
-    let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
-    (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+    refusal_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request", message)
 }
 
 /// runkon's answer, read: its parts and its body.
@@ -690,12 +693,11 @@ fn rewritten(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response 
 /// `failed`. What went wrong is logged.
 fn failed(what: &str, e: impl std::fmt::Display) -> Response {
     tracing::warn!("/api/queue: {what}: {e}");
-    let body = serde_json::json!({
-        "code": "failed",
-        "message": "something went wrong on the server; its log says what",
-        "ids": [],
-    });
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+    refusal_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed",
+        "something went wrong on the server; its log says what",
+    )
 }
 
 #[cfg(test)]
