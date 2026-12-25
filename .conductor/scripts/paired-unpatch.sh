@@ -96,9 +96,7 @@ from_tag() {
 # crates.io copy at the version: one that ${UNPUBLISHED} depends on by path.
 lock_problems() {
   local moved name ver src
-  paired_lock_packages "$1" | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) != 1' | LC_ALL=C sort > "${SCRATCH}/base.pkgs"
-  paired_lock_packages "$2" | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) != 1' | LC_ALL=C sort > "${SCRATCH}/new.pkgs"
-  moved=$(comm -3 "${SCRATCH}/base.pkgs" "${SCRATCH}/new.pkgs" | awk '{ print $1 }' | LC_ALL=C sort -u)
+  moved=$(paired_lock_diff "$1" "$2" "${LIBRARY}-" | cut -f 2 | LC_ALL=C sort -u)
   [ -z "${moved}" ] \
     || echo "cargo update changed packages that aren't ${LIBRARY}'s in Cargo.lock: $(paired_join ', ' "${moved}")"
   paired_lock_packages "$2" | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) == 1' > "${SCRATCH}/library.pkgs"

@@ -123,4 +123,27 @@ exclude = [
   "tests/test-paired-integration.sh",
   "tests/test-paired-library-release.sh",
   "tests/test-paired-unpatch.sh",
+  # Starts a conductor milestone paired with an unreleased runkon milestone (#4389): it cuts
+  # conductor-ai's and runkon's release branches and switches conductor-ai's Cargo.toml to runkon's
+  # branch. The workflow, its agents, its scripts and their tests.
+  "workflows/paired-start.wf",
+  "agents/paired-start-fix-build.md",
+  "agents/paired-start-fix-ci.md",
+  "scripts/paired-start-check.sh",
+  "scripts/paired-start-branches.sh",
+  "scripts/paired-start-switch.sh",
+  "scripts/paired-start-compile.sh",
+  "scripts/paired-start-generate.sh",
+  "scripts/paired-start-database.sh",
+  "scripts/paired-start-pr.sh",
+  "scripts/paired-start-ci.sh",
+  "scripts/paired-start-gate-info.sh",
+  "scripts/paired-start-merge.sh",
+  "scripts/paired-start-queue.sh",
+  "tests/test-paired-start-check.sh",
+  "tests/test-paired-start-branches.sh",
+  "tests/test-paired-start-switch.sh",
+  "tests/test-paired-start-database.sh",
+  "tests/test-paired-start-merge.sh",
+  "tests/test-paired-start-workflow.sh",
 ]
