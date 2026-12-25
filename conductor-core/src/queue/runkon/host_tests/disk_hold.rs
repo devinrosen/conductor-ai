@@ -185,6 +185,34 @@ fn a_restarted_runner_in_the_same_hold_keeps_it_and_says_nothing_again() {
     assert_eq!(f.notices("queue.disk_hold"), 1);
 }
 
+/// A hold stored before a restart ends at the new runner's first poll that finds room, or that has
+/// the check turned off: the hold leaves the notes, which the compute pool reads too.
+#[test]
+fn a_restarted_runner_ends_a_stored_hold_when_there_is_room_again_or_the_check_is_off() {
+    for (free_gb, min_free_gb) in [(30, 20), (10, 0)] {
+        let mut f = Fixture::new(1);
+        let disk = f.fake_disk();
+        set_free(&disk, &f.workspace(), 10);
+        f.poll();
+        assert!(f.disk_hold().is_some());
+
+        f.config.queue.min_free_disk_gb = min_free_gb;
+        f.restart();
+        let disk = f.fake_disk();
+        set_free(&disk, &f.workspace(), free_gb);
+        assert!(f.disk_hold().is_some(), "kept until the first poll");
+        f.poll();
+        assert_eq!(
+            f.disk_hold(),
+            None,
+            "{free_gb} GB free, limit {min_free_gb}"
+        );
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Running);
+        assert_eq!(f.notices("queue.disk_hold"), 1);
+    }
+}
+
 /// A run's `compute` step waits in line while the runner notes a disk hold: its pool store gives
 /// no new place, and grants none. A step that holds a place keeps it, and `agent` places are given
 /// as before. The runner's own polls aren't used: they would release the places of these runs,
