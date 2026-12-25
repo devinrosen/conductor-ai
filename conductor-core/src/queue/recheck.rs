@@ -160,7 +160,15 @@ fn recheck_loaded(
 ) -> Result<RecheckOutcome> {
     let outcome = recheck_unrecorded(conn, config, item, now)?;
     let detail = Some(outcome.status.name());
-    record_on_item(conn, actor, QueueActionKind::Recheck, item, detail, None, now);
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Recheck,
+        item,
+        detail,
+        None,
+        now,
+    );
     Ok(outcome)
 }
 

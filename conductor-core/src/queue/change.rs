@@ -568,7 +568,15 @@ fn record_retry(
         Some(target) => format!("{} after:{}", action.as_str(), target.label()),
         None => action.as_str().to_string(),
     };
-    record_on_item(conn, actor, QueueActionKind::Retry, item, Some(detail), None, now);
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Retry,
+        item,
+        Some(detail),
+        None,
+        now,
+    );
 }
 
 /// Why the retry of `item`, which conductor's own checks allowed, wasn't made.
@@ -711,7 +719,15 @@ pub fn mark_fixing(
             in_words(e)
         }
     })?;
-    record_on_item(conn, actor, QueueActionKind::Fixing, &item, None, Some(note), now);
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Fixing,
+        &item,
+        None,
+        Some(note),
+        now,
+    );
     get_item(conn, &item.id)
 }
 
@@ -733,7 +749,15 @@ pub fn clear_fixing(conn: &Connection, spec: &str, actor: Actor) -> Result<Queue
         Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::ItemNotParked) => {}
         cleared => {
             cleared.map_err(in_words)?;
-            record_on_item(conn, actor, QueueActionKind::FixingClear, &item, None, None, now);
+            record_on_item(
+                conn,
+                actor,
+                QueueActionKind::FixingClear,
+                &item,
+                None,
+                None,
+                now,
+            );
         }
     }
     get_item(conn, &item.id)

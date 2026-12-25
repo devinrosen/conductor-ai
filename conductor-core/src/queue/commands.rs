@@ -196,7 +196,15 @@ pub fn approve_item(
     };
     let detail = Some(detail.to_string());
     let item = &approval.item;
-    record_on_item(conn, actor, QueueActionKind::Approve, item, detail, None, Utc::now());
+    record_on_item(
+        conn,
+        actor,
+        QueueActionKind::Approve,
+        item,
+        detail,
+        None,
+        Utc::now(),
+    );
     Ok(approval)
 }
 

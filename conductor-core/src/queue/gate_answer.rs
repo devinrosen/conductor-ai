@@ -938,14 +938,7 @@ mod tests {
             answer_gate(&conn, &run, Some(&step), "cli", answer, actor).unwrap();
             assert_eq!(
                 actions(&conn),
-                [(
-                    actor.name(),
-                    kind.to_string(),
-                    Some(item),
-                    run,
-                    step,
-                    note
-                )]
+                [(actor.name(), kind.to_string(), Some(item), run, step, note)]
             );
         }
     }

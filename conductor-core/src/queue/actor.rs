@@ -352,17 +352,19 @@ pub(crate) fn recorded_since(conn: &Connection) -> Result<Option<DateTime<Utc>>>
             |r| r.get(0),
         )
         .optional()?;
-    Ok(value.and_then(|value| match DateTime::parse_from_rfc3339(&value) {
-        Ok(at) => Some(at.with_timezone(&Utc)),
-        Err(e) => {
-            tracing::warn!(
-                value,
-                "queue: when actions began to be recorded can't be read ({e}); answers from \
+    Ok(
+        value.and_then(|value| match DateTime::parse_from_rfc3339(&value) {
+            Ok(at) => Some(at.with_timezone(&Utc)),
+            Err(e) => {
+                tracing::warn!(
+                    value,
+                    "queue: when actions began to be recorded can't be read ({e}); answers from \
                  before it aren't listed as not recorded"
-            );
-            None
-        }
-    }))
+                );
+                None
+            }
+        }),
+    )
 }
 
 #[cfg(test)]

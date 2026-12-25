@@ -356,7 +356,11 @@ fn merged_at(conn: &Connection, item: &QueueItem) -> Result<Option<DateTime<Utc>
             return Ok(Some(at));
         }
     }
-    Ok(parse_time_or_warn(&item.updated_at, "the merge time of queue item", &item.id))
+    Ok(parse_time_or_warn(
+        &item.updated_at,
+        "the merge time of queue item",
+        &item.id,
+    ))
 }
 
 /// `value` as a time. One that can't be read is logged with what it was and `id`, since the entry
@@ -512,8 +516,11 @@ fn not_recorded(
     }
     let mut listed_answers = Vec::new();
     for answer in answers {
-        let Some(at) = parse_time_or_warn(&answer.at, "the time of the answer to gate", &answer.step_id)
-        else {
+        let Some(at) = parse_time_or_warn(
+            &answer.at,
+            "the time of the answer to gate",
+            &answer.step_id,
+        ) else {
             continue;
         };
         let is_recorded = recorded
