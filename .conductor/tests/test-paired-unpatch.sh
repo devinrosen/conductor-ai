@@ -12,6 +12,8 @@ export GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS=""
 CRATES_IO="registry+https://github.com/rust-lang/crates.io-index"
 TAG_SOURCE="git+https://github.com/acme/runkon?tag=runkon-flow-v0.24.0-alpha#abc"
 BRANCH_SOURCE="git+https://github.com/acme/runkon?branch=release%2F0.24.0-alpha#abc"
+OTHER_TAG_SOURCE="git+https://github.com/acme/runkon?tag=runkon-flow-v0.23.0-alpha#abc"
+OTHER_REPO_SOURCE="git+https://github.com/other/runkon?tag=runkon-flow-v0.24.0-alpha#abc"
 
 # lock_file RUNKON_VERSION FLOW_SOURCE SUPPORT_SOURCE [SERDE_VERSION] — a Cargo.lock.
 lock_file() {
@@ -21,6 +23,11 @@ lock_file() {
   printf '\n[[package]]\nname = "runkon-pool"\nversion = "%s"\nsource = "%s"\n' "$1" "${POOL_SOURCE:-$2}"
   printf '\n[[package]]\nname = "runkon-test-support"\nversion = "%s"\nsource = "%s"\n' "$1" "$3"
   printf '\n[[package]]\nname = "serde"\nversion = "%s"\nsource = "%s"\nchecksum = "s%s"\n' "${4:-1.0.0}" "$CRATES_IO" "${4:-1.0.0}"
+}
+
+# lock_package NAME VERSION SOURCE — one [[package]] of a Cargo.lock, to append to one.
+lock_package() {
+  printf '\n[[package]]\nname = "%s"\nversion = "%s"\nsource = "%s"\n' "$1" "$2" "$3"
 }
 
 BIN=$(scratch_dir)
@@ -264,6 +271,44 @@ lock_file 0.24.0-alpha "$CRATES_IO" "$BRANCH_SOURCE" > "$STUB_DIR/next.lock"
 unpatch
 assert_exit 1
 assert_stderr_contains "not from the tag runkon-flow-v0.24.0-alpha"
+assert_nothing_opened
+
+case_begin "unpatch: a library crate from crates.io and from the release tag is accepted"
+setup
+lock_package runkon-sql-check 0.24.0-alpha "$CRATES_IO" >> "$STUB_DIR/next.lock"
+lock_package runkon-sql-check 0.24.0-alpha "$TAG_SOURCE" >> "$STUB_DIR/next.lock"
+unpatch
+assert_exit 0
+assert_jq '.paired_pr_number == "77"'
+assert_eq 1 "$(calls '^gh pr create')" "PRs opened"
+grep -F '`runkon-sql-check`' "$STUB_DIR/body" >/dev/null || fail "the PR body doesn't name the tag copy"
+
+case_begin "unpatch: a library crate only from the release tag refuses"
+setup
+lock_package runkon-sql-check 0.24.0-alpha "$TAG_SOURCE" >> "$STUB_DIR/next.lock"
+unpatch
+assert_exit 1
+assert_stderr_contains "runkon-sql-check comes from $TAG_SOURCE, not from crates.io"
+assert_nothing_opened
+
+case_begin "unpatch: a second copy from a branch, another tag or another repo refuses"
+for source in "$BRANCH_SOURCE" "$OTHER_TAG_SOURCE" "$OTHER_REPO_SOURCE"; do
+  setup
+  lock_package runkon-sql-check 0.24.0-alpha "$CRATES_IO" >> "$STUB_DIR/next.lock"
+  lock_package runkon-sql-check 0.24.0-alpha "$source" >> "$STUB_DIR/next.lock"
+  unpatch
+  assert_exit 1
+  assert_stderr_contains "runkon-sql-check comes from $source, not from crates.io"
+  assert_nothing_opened
+done
+
+case_begin "unpatch: a second copy from the release tag at another version refuses"
+setup
+lock_package runkon-sql-check 0.24.0-alpha "$CRATES_IO" >> "$STUB_DIR/next.lock"
+lock_package runkon-sql-check 0.23.0-alpha "$TAG_SOURCE" >> "$STUB_DIR/next.lock"
+unpatch
+assert_exit 1
+assert_stderr_contains "runkon-sql-check is at 0.23.0-alpha, not 0.24.0-alpha"
 assert_nothing_opened
 
 case_begin "unpatch: a patch of another crate refuses"

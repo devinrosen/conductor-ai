@@ -11,7 +11,9 @@
 #      index doesn't show them yet;
 #   3. Cargo.lock is checked against the release branch's: it refuses when another package's name,
 #      version, source or checksum changed, and unless every `<library>-*` package comes from
-#      crates.io at the version (<library>-test-support from its tag);
+#      crates.io at the version (<library>-test-support from its tag). A `<library>-*` crate that
+#      <library>-test-support depends on by path also comes from the tag, as a second copy (#4422):
+#      that copy is accepted only at the version, beside the crate's crates.io copy at the version;
 #   4. the workspace build and clippy run (log: paired-unpatch.log in that worktree's git
 #      directory), and the branch is pushed and its PR opened, with the checks in its description.
 #      The PR's CI runs the tests, and paired-unpatch-merge waits for it (#4368).
@@ -81,7 +83,17 @@ find_pr() { # STATE
     --json number,url,headRefOid
 }
 
-# lock_problems BASE_LOCK NEW_LOCK — one line per reason the new lock can't be merged.
+# from_tag SOURCE — whether a Cargo.lock source is the library's repo at exactly the release tag.
+from_tag() {
+  case "$1" in
+    "git+https://github.com/${LIBRARY_REPO}?tag=${TAG}#"* | "git+https://github.com/${LIBRARY_REPO}.git?tag=${TAG}#"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# lock_problems BASE_LOCK NEW_LOCK — one line per reason the new lock can't be merged. Besides
+# ${UNPUBLISHED}, a library package may come from the tag only at the version and beside its
+# crates.io copy at the version: one that ${UNPUBLISHED} depends on by path.
 lock_problems() {
   local moved name ver src
   paired_lock_packages "$1" | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) != 1' | LC_ALL=C sort > "${SCRATCH}/base.pkgs"
@@ -91,14 +103,16 @@ lock_problems() {
     || echo "cargo update changed packages that aren't ${LIBRARY}'s in Cargo.lock: $(paired_join ', ' "${moved}")"
   paired_lock_packages "$2" | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) == 1' > "${SCRATCH}/library.pkgs"
   [ -s "${SCRATCH}/library.pkgs" ] || echo "Cargo.lock has no ${LIBRARY}-* package"
+  awk -F '\t' -v s="${CRATES_IO}" -v v="${LIBRARY_VERSION}" '$3 == s && $2 == v { print $1 }' \
+    "${SCRATCH}/library.pkgs" > "${SCRATCH}/published.names"
   while IFS=$'\t' read -r name ver src _; do
     if [ "${name}" = "${UNPUBLISHED}" ]; then
-      case "${src}" in
-        "git+https://github.com/${LIBRARY_REPO}?tag=${TAG}#"* | "git+https://github.com/${LIBRARY_REPO}.git?tag=${TAG}#"*) ;;
-        *) echo "${name} comes from ${src}, not from the tag ${TAG}" ;;
-      esac
+      from_tag "${src}" || echo "${name} comes from ${src}, not from the tag ${TAG}"
     elif [ "${src}" != "${CRATES_IO}" ]; then
-      echo "${name} comes from ${src}, not from crates.io"
+      if ! { from_tag "${src}" && [ "${ver}" = "${LIBRARY_VERSION}" ] \
+             && grep -qxF -- "${name}" "${SCRATCH}/published.names"; }; then
+        echo "${name} comes from ${src}, not from crates.io"
+      fi
     fi
     [ "${ver}" = "${LIBRARY_VERSION}" ] || echo "${name} is at ${ver}, not ${LIBRARY_VERSION}"
   done < "${SCRATCH}/library.pkgs"
@@ -219,6 +233,16 @@ PROBLEMS=$(lock_problems "${SCRATCH}/base.lock" Cargo.lock)
 if grep -qE '^[[:space:]]*\[patch' Cargo.toml; then
   paired_refuse "Cargo.toml in ${WT} still has a [patch] section"
 fi
+# The library's crates that are in the lock from the tag too, beside their crates.io copy.
+TAG_COPIES=""
+while IFS=$'\t' read -r name _ src _; do
+  if [ -z "${name}" ] || [ "${name}" = "${UNPUBLISHED}" ] || [ "${src}" = "${CRATES_IO}" ] \
+     || ! from_tag "${src}"; then
+    continue
+  fi
+  case $'\n'"${TAG_COPIES}"$'\n' in *$'\n'"${name}"$'\n'*) continue ;; esac
+  TAG_COPIES="${TAG_COPIES:+${TAG_COPIES}$'\n'}${name}"
+done <<< "$(paired_lock_packages Cargo.lock | awk -F '\t' -v p="${LIBRARY}-" 'index($1, p) == 1')"
 
 # ---------------------------------------------------------------- the build and clippy
 HEAD_SHA=$(git rev-parse HEAD)
@@ -257,7 +281,11 @@ if [ -z "${NUMBER}" ]; then
     echo
     echo "## Checks"
     echo
-    echo "- \`Cargo.lock\`: only ${LIBRARY}'s crates changed. Each published one comes from crates.io at ${LIBRARY_VERSION}, and \`${UNPUBLISHED}\` from the tag."
+    if [ -z "${TAG_COPIES}" ]; then
+      echo "- \`Cargo.lock\`: only ${LIBRARY}'s crates changed. Each published one comes from crates.io at ${LIBRARY_VERSION}, and \`${UNPUBLISHED}\` from the tag."
+    else
+      echo "- \`Cargo.lock\`: only ${LIBRARY}'s crates changed. Each published one comes from crates.io at ${LIBRARY_VERSION}, and \`${UNPUBLISHED}\` from the tag. Also from the tag at ${LIBRARY_VERSION}, beside the crates.io copy, because \`${UNPUBLISHED}\` depends on it by path: $(paired_join ', ' "$(sed 's/.*/`&`/' <<< "${TAG_COPIES}")")."
+    fi
     echo "- On this commit: ${CHECKED}"
     [ -z "${LIBRARY_SHA}" ] \
       || echo "- \`conductor/paired-integration\` passed on ${LIBRARY_REPO}@${LIBRARY_SHA:0:12} before the publish."
