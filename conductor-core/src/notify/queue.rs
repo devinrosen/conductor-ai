@@ -165,7 +165,7 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     }
     queue_event(
         QUEUE_EMPTY,
-        "Conductor \u{2014} Queue empty".into(),
+        "Conductor \u{2014} Queue empty",
         format!(
             "Milestone queue is empty: {} merged{}{parked}",
             args.merged,
@@ -215,7 +215,7 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
     let n = args.tickets.len();
     queue_event(
         QUEUE_ITEMS_NOT_READY,
-        "Conductor \u{2014} Queue tickets not ready".into(),
+        "Conductor \u{2014} Queue tickets not ready",
         format!(
             "{n} queued ticket{} {} not ready; answer on the ticket, or run `conductor queue approve` \
              to start one anyway. {}",
@@ -260,7 +260,7 @@ pub struct QueueDiskHoldArgs<'a> {
 pub(crate) fn queue_disk_hold_event(args: &QueueDiskHoldArgs<'_>) -> Event {
     queue_event(
         QUEUE_DISK_HOLD,
-        "Conductor \u{2014} Queue holds new work".into(),
+        "Conductor \u{2014} Queue holds new work",
         format!(
             "Queue holds new work: {} has {:.1} GB free (limit {} GB). Runs in flight go on; it \
              starts again by itself once there is room.",
@@ -290,7 +290,7 @@ pub struct ReleaseReadyArgs<'a> {
 pub(crate) fn release_ready_event(args: &ReleaseReadyArgs<'_>) -> Event {
     queue_event(
         QUEUE_RELEASE_READY,
-        "Conductor \u{2014} Release ready to ship".into(),
+        "Conductor \u{2014} Release ready to ship",
         format!(
             "{} {} is ready to ship: its milestone has no open issue left ({} queue item{} \
              merged). Run the release steps; the items queued after it wait until it ships.",
@@ -326,7 +326,7 @@ pub struct ReleaseStartedArgs<'a> {
 pub(crate) fn release_started_event(args: &ReleaseStartedArgs<'_>) -> Event {
     queue_event(
         QUEUE_RELEASE_STARTED,
-        "Conductor \u{2014} Release shipped with open issues".into(),
+        "Conductor \u{2014} Release shipped with open issues",
         format!(
             "{} {} shipped with {} open issue{} in its milestone: {}. The items queued after it \
              start on {} anyway; move those issues to a later milestone.",
@@ -364,7 +364,7 @@ pub struct NeedsConductorArgs<'a> {
 pub(crate) fn needs_conductor_event(args: &NeedsConductorArgs<'_>) -> Event {
     queue_event(
         QUEUE_NEEDS_CONDUCTOR,
-        "Conductor \u{2014} Queue needs a newer conductor".into(),
+        "Conductor \u{2014} Queue needs a newer conductor",
         format!(
             "Install conductor {}, then `conductor queue run`: pipeline base {} on {} {} needs \
              it, and the queue runner is {}. Waiting: {}.",
