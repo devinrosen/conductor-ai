@@ -25,6 +25,24 @@
 #   device  the device stage, with the evidence the first part gathered (EVIDENCE). It never
 #           waits for CI, so it doesn't hold a pool's place meanwhile.
 #
+# SPLIT splits part checks into two steps (#4400), so the wait for CI can hold a place in the
+# `external` pool and the checks one in `compute`:
+#   (empty) both, in one step, as before: runs stored before the split, merged-checks of
+#           merge-prepared.wf, approval-checks of ci-at-approval.wf and hand runs.
+#   wait    wait-for-acceptance-checks / wait-for-fixed-checks: reads verify's record and waits
+#           for CI as above, then asks the command again what is left with CI's results. When
+#           nothing is left it does the whole step itself (its run runs nothing), with the same
+#           outputs and markers, and emits no checks_left, so the workflow skips the checks step.
+#           Else it emits the marker checks_left (and device_checks_left) and the evidence as
+#           ci_evidence, with the other outputs empty. CI's lists of tests are kept for the checks
+#           step under the git dir, in conductor-acceptance-ci/<HEAD>, which it clears first. It
+#           hands over at once for a PR from a fork, without a PR number, with a conductor older
+#           than 0.44.0, or when the PR lists a Rust test as proof: answering it can build.
+#   run     acceptance-checks / fixed-checks: takes the wait step's evidence (CI_EVIDENCE) as it
+#           is, never waits for CI again, and runs what is left. Evidence it can't use (none, for
+#           another commit, or naming a file that is gone) is read again once: verify's record and
+#           CI, retrying an unreadable answer but taking a pending one as it is.
+#
 # A conductor without the command (older than 0.44.0) that has `pipeline verify` (0.38.0) runs
 # that instead, in part checks: every stage, the device stage too, and nothing is skipped. It
 # doesn't widen the change by MERGED_FROM. This keeps merges going between the merge of a change
@@ -45,7 +63,8 @@
 # conductor with neither command, fails the step.
 #
 # Emits:
-#   markers         suites_failed when a check failed; device_checks_left (part checks)
+#   markers         suites_failed when a check failed; device_checks_left (part checks);
+#                   checks_left (SPLIT=wait) when the checks step has something to run
 #   suite_report    on a failure, a failed verification report for post-verification.sh
 #                   (SUITE_REPORT), as merged-suites.sh's, with `source: "acceptance-checks"`;
 #                   else empty
@@ -59,10 +78,12 @@
 #   device_proof_tests  the same for part device; empty in part checks
 #   verified_sha_script (part checks) verified-sha.sh's path when there is no checks_report, for a
 #                   repo whose verify-recipe.md still runs it (#4022)
+#   ci_evidence     (with SPLIT) the wait step's evidence as JSON, for the checks step's
+#                   CI_EVIDENCE, when it hands over; else empty
 # Progress lines on stderr (#4329) while it waits, and the command's own while it runs.
 #
-# Env: PART, HEAD_SHA, PR_NUMBER, BASE_BRANCH, MERGED_FROM (the head before a base merge, or
-# empty: the files changed since count as changed too), EVIDENCE, DRY_RUN; VERIFY_CONFIG
+# Env: PART, SPLIT, HEAD_SHA, PR_NUMBER, BASE_BRANCH, MERGED_FROM (the head before a base merge, or
+# empty: the files changed since count as changed too), EVIDENCE, CI_EVIDENCE, DRY_RUN; VERIFY_CONFIG
 # overrides the config path, VERIFY_CONFIG_CONDUCTOR the command (tests), ACCEPTANCE_CI_WAIT,
 # ACCEPTANCE_CI_GRACE and ACCEPTANCE_CI_POLL (default 30) the wait.
 set -uo pipefail
@@ -85,6 +106,10 @@ unfilled() { case "${1:-}" in "" | *"{{"*) return 0 ;; esac; return 1; }
 
 PART="${PART:-}"
 case "${PART}" in checks | device) ;; *) fail "PART must be checks or device, got '${PART}'" ;; esac
+SPLIT="${SPLIT:-}"
+unfilled "${SPLIT}" && SPLIT=""
+case "${SPLIT}" in "" | wait | run) ;; *) fail "SPLIT must be empty, wait or run, got '${SPLIT}'" ;; esac
+[ -z "${SPLIT}" ] || [ "${PART}" = "checks" ] || fail "SPLIT is for PART checks only"
 FROM="${MERGED_FROM:-}"
 unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
@@ -95,17 +120,19 @@ CI_POLL="${ACCEPTANCE_CI_POLL:-30}"
 PROOF_LIST=""
 PROOF_STATES=""
 
-# emit MARKERS(JSON) CONTEXT SUITE_REPORT REPORT(Markdown) EVIDENCE
+# emit MARKERS(JSON) CONTEXT SUITE_REPORT REPORT(Markdown) EVIDENCE [CI_EVIDENCE]
 emit() {
   local out helper=""
   [ -n "$4" ] || helper=$(lib_path verified-sha) || helper=""
   out=$(jq -n --arg part "${PART}" --argjson markers "$1" --arg ctx "$2" --arg suite "$3" \
-    --arg report "$4" --arg evidence "$5" --arg helper "${helper}" --arg proof "${PROOF_STATES}" '
+    --arg report "$4" --arg evidence "$5" --arg helper "${helper}" --arg proof "${PROOF_STATES}" \
+    --arg split "${SPLIT}" --arg ci "${6:-}" '
     {markers: $markers, context: $ctx, suite_report: $suite}
     + if $part == "checks" then
         {checks_report: $report, device_report: "", checks_evidence: $evidence, verified_sha_script: $helper,
          proof_tests: $proof, device_proof_tests: ""}
-      else {device_report: $report, device_proof_tests: $proof} end') \
+      else {device_report: $report, device_proof_tests: $proof} end
+    + if $split == "" then {} else {ci_evidence: $ci} end') \
     || fail "could not write the checks' result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
@@ -125,6 +152,16 @@ HEAD=$(git rev-parse HEAD) || fail "could not read the local HEAD"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/acceptance-checks.XXXXXX") || fail "could not create a temp dir"
 trap 'rm -rf "${work}"' EXIT
+
+# Where CI's report and lists go: kept for the checks step after a wait step, else this step's.
+CI_ROOT="${work}"
+if [ "${SPLIT}" = "wait" ]; then
+  gitdir=$(git rev-parse --absolute-git-dir) || fail "could not find the git dir"
+  rm -rf "${gitdir}/conductor-acceptance-ci" || fail "could not clear ${gitdir}/conductor-acceptance-ci"
+  CI_ROOT="${gitdir}/conductor-acceptance-ci/${HEAD}"
+fi
+# 1: take a pending CI result as it is, without waiting (the checks step's fallback).
+CI_NOWAIT=0
 
 # --- The command -----------------------------------------------------------------------------
 
@@ -284,27 +321,34 @@ wait_progress() { # WANTED UNSETTLED
 }
 
 read_ci() { # WANTED
-  local wanted="$1" start now dir left errors=0 script
+  local wanted="$1" start now dir left errors=0 script last=""
+  local limit="${CI_WAIT}" grace="${CI_GRACE}"
+  [ "${CI_NOWAIT}" -eq 0 ] || { limit=0; grace=0; }
   script=$(lib_path ci-check-result) || { CI_NOTE="ci-check-result was not found"; return 0; }
+  mkdir -p "${CI_ROOT}" || fail "could not create ${CI_ROOT}"
   start=$(date +%s)
   while :; do
     now=$(date +%s)
-    dir=$(mktemp -d "${work}/ci.XXXXXX") || fail "could not create a temp dir"
+    dir=$(mktemp -d "${CI_ROOT}/ci.XXXXXX") || fail "could not create a temp dir"
     left="${wanted}"
     if lib_run "${script}" --report "${HEAD}" --dir "${dir}" \
       && jq -e '(.checks | type) == "object" and (.tests | type) == "object"' "${dir}/report.json" > /dev/null 2>&1; then
       errors=0
+      # Only the newest answer is kept: CI's lists can be large.
+      [ -z "${last}" ] || rm -rf "${last}"
+      last="${dir}"
       CI=$(jq -c '{base: (.base // ""), checks, tests}' "${dir}/report.json")
       CI_NOTE=""
       [ "$(jq -r '.complete' "${dir}/report.json")" != "true" ] || return 0
       left=$(unsettled "${wanted}" "${dir}/report.json") || left="${wanted}"
       [ "${left}" != '[]' ] || return 0
-      if [ "$(jq -r '.runs // 0' "${dir}/report.json")" = 0 ] && [ $((now - start)) -ge "${CI_GRACE}" ]; then
+      if [ "$(jq -r '.runs // 0' "${dir}/report.json")" = 0 ] && [ $((now - start)) -ge "${grace}" ]; then
         CI=null
         CI_NOTE="CI has no run on this commit"
         return 0
       fi
     else
+      rm -rf "${dir}"
       errors=$((errors + 1))
       echo "WARNING: could not read CI's results for ${HEAD:0:7} (try ${errors})" >&2
       if [ "${errors}" -ge 3 ]; then
@@ -312,8 +356,13 @@ read_ci() { # WANTED
         CI_NOTE="CI's results could not be read"
         return 0
       fi
+      # Without a wait an unreadable answer is still tried 3 times.
+      if [ "${CI_NOWAIT}" -eq 1 ] && [ "${CI}" = null ]; then
+        sleep "${CI_POLL}"
+        continue
+      fi
     fi
-    if [ $((now - start)) -ge "${CI_WAIT}" ]; then
+    if [ $((now - start)) -ge "${limit}" ]; then
       [ "${CI}" != null ] || CI_NOTE="CI's results could not be read"
       echo "CI has no result yet for $(jq -r 'join(", ")' <<< "${left}") after $((now - start)) s; what needs them runs here" >&2
       return 0
@@ -345,12 +394,70 @@ unknown_proof() {
     || PROOF_STATES=""
 }
 
+# handover CONTEXT LIST-FILE — the wait step's end when checks are left: the evidence for the
+# checks step, and device_checks_left from the list (the checks step computes the same).
+handover() {
+  local markers='["checks_left"]' ci
+  if [ -n "${2:-}" ] && [ "$(jq -r '(.device_left // []) | length' "$2")" -gt 0 ]; then
+    markers='["checks_left","device_checks_left"]'
+  fi
+  ci=$(jq -c . "${work}/evidence.json") || fail "could not pass on the evidence"
+  emit "${markers}" "$1" "" "" "" "${ci}"
+}
+
+# usable_ci_evidence — CI_EVIDENCE is the wait step's evidence for this commit, and the files of
+# CI's test lists it names are still there.
+usable_ci_evidence() {
+  unfilled "${CI_EVIDENCE:-}" && return 1
+  jq -e --arg head "${HEAD}" 'type == "object" and .head == $head' <<< "${CI_EVIDENCE}" > /dev/null 2>&1 || return 1
+  local f
+  while IFS= read -r f; do
+    [ -f "${f}" ] || return 1
+  done < <(jq -r '.ci.tests // {} | .passed_file, .failed_file | select(type == "string")' <<< "${CI_EVIDENCE}")
+  return 0
+}
+
+# rust_proof — the PR lists a Rust test as proof: answering it can list the tests, which builds.
+rust_proof() {
+  [ -n "${PROOF_LIST}" ] && jq -e 'any(.[]; (.file // "") | endswith(".rs"))' <<< "${PROOF_LIST}" > /dev/null 2>&1
+}
+
+# gather — verify's record, then CI's results when something is still left. Writes the evidence,
+# and the list in list.json when the PR's record and CI count; READ_CI says whether CI was read.
+READ_CI=0
+gather() {
+  read_verified
+  evidence "${VERIFIED}" "${VERIFIED_NOTE}" null "${CI_NOTE}"
+  [ "${TRUSTED}" -eq 1 ] || return 0
+  run_checks "${work}/list.json" --list
+  LEFT=$(jq -c '(.left // []) + (.device_left // [])' "${work}/list.json")
+  [ "${LEFT}" != '[]' ] || return 0
+  WANTED=$(wanted_ci "${LEFT}") || fail "could not read the repo's workflows"
+  if [ "${WANTED}" = '[]' ]; then
+    CI_NOTE="no CI workflow reports it (no \`ran:\` step)"
+  else
+    read_ci "${WANTED}"
+    READ_CI=1
+  fi
+  evidence "${VERIFIED}" "${VERIFIED_NOTE}" "${CI}" "${CI_NOTE}"
+}
+
 [ "${PART}" = "device" ] || read_proof
 
 if [ "${OLD}" -eq 1 ]; then
   # Part checks ran the device stage too, and never emits device_checks_left.
   [ "${PART}" = "checks" ] || emit '[]' "The device checks ran with the others (conductor older than 0.44.0)." "" "" ""
   evidence null "this conductor is older than 0.44.0" null "this conductor is older than 0.44.0"
+  [ "${SPLIT}" != "wait" ] \
+    || handover "This conductor is older than 0.44.0: the checks step runs the whole verify on ${HEAD:0:7}."
+elif [ "${SPLIT}" = "run" ]; then
+  if usable_ci_evidence; then
+    printf '%s\n' "${CI_EVIDENCE}" > "${work}/evidence.json" || fail "could not write the evidence"
+  else
+    echo "WARNING: no usable evidence from the wait step (CI_EVIDENCE), so verify's record and CI are read again, without waiting" >&2
+    CI_NOWAIT=1
+    gather
+  fi
 elif [ "${PART}" = "device" ]; then
   # The evidence of part checks; without it (an older workflow, a hand run) every check runs.
   if unfilled "${EVIDENCE:-}" || ! jq -e 'type == "object"' <<< "${EVIDENCE:-}" > /dev/null 2>&1; then
@@ -361,20 +468,19 @@ elif [ "${PART}" = "device" ]; then
       || PROOF_LIST=""
   fi
 else
-  read_verified
-  evidence "${VERIFIED}" "${VERIFIED_NOTE}" null "${CI_NOTE}"
-  if [ "${TRUSTED}" -eq 1 ]; then
-    run_checks "${work}/list.json" --list
-    LEFT=$(jq -c '(.left // []) + (.device_left // [])' "${work}/list.json")
-    if [ "${LEFT}" != '[]' ]; then
-      WANTED=$(wanted_ci "${LEFT}") || fail "could not read the repo's workflows"
-      if [ "${WANTED}" = '[]' ]; then
-        CI_NOTE="no CI workflow reports it (no \`ran:\` step)"
-      else
-        read_ci "${WANTED}"
-      fi
-      evidence "${VERIFIED}" "${VERIFIED_NOTE}" "${CI}" "${CI_NOTE}"
+  gather
+  if [ "${SPLIT}" = "wait" ]; then
+    [ "${TRUSTED}" -eq 1 ] \
+      || handover "Nothing counts as already run on ${HEAD:0:7} (${VERIFIED_NOTE}): the checks step runs every check."
+    # With CI's results, the checks still left; the last list holds when CI wasn't read.
+    [ "${READ_CI}" -eq 0 ] || run_checks "${work}/list.json" --list
+    if [ "$(jq -r '(.left // []) | length' "${work}/list.json")" -gt 0 ]; then
+      handover "Left for the checks step on ${HEAD:0:7}: $(jq -r '.left | join(", ")' "${work}/list.json")." "${work}/list.json"
     fi
+    if rust_proof; then
+      handover "Nothing is left to run on ${HEAD:0:7}, but the PR lists a Rust test as proof, which the checks step looks up." "${work}/list.json"
+    fi
+    # Nothing is left: the run below runs nothing, and this step ends the checks.
   fi
 fi
 

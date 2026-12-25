@@ -716,15 +716,16 @@ exec conductor queue pool run simulator -- xcodebuild test -scheme App "$@"
 **The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
 take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
 otherwise: `quick-check`, `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-device`, `analyze-lint`,
-`reanalyze-lint`, `precheck-tests` (kept for runs started before 0.39.0), `merged-suites`,
-`synced-suites`, `fixed-suites` and `resolved-suites`
+`reanalyze-lint`, `precheck-tests` (kept for runs started before 0.39.0), `acceptance-checks`,
+`fixed-checks` (#4400), `merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`
 ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
 The base's steps that wait for CI checks take a place in the `external` pool, which has no limit
 (#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
 `wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-approval-checks`, `wait-for-fix-checks`,
-`wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and
-`wait-for-release-checks` ([docs/queue.md](../docs/queue.md#the-external-pool)).
+`wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks`,
+`wait-for-acceptance-checks`, `wait-for-fixed-checks` (#4400) and `wait-for-release-checks`
+([docs/queue.md](../docs/queue.md#the-external-pool)).
 
 - **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own
   `resource` wins over both. A repo whose tests need the simulator sets `verify-device = "simulator"`. To
@@ -734,10 +735,14 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
   `external`), not in the `.wf` files, so that a repo's `[resources]` can still win. An older
   conductor takes no such place,
   and no `min_conductor` raise is needed.
-- **No default place:** `acceptance-checks`, `fixed-checks`, `approval-checks` and `merged-checks`, which run the checks before the
-  acceptance verification ([What CI already ran](#what-ci-already-ran)), because they can wait for
-  CI. The device checks they leave run in `merged-suites` and `fixed-suites`, which start only when
-  one is left. So a repo with a simulator sets `merged-suites = "simulator"` and
+- **The checks before the acceptance verification** ([What CI already ran](#what-ci-already-ran))
+  wait for CI in a step of their own (#4400): `wait-for-acceptance-checks` and
+  `wait-for-fixed-checks` are in `external`, and `acceptance-checks` and `fixed-checks`, which run
+  what is left without waiting, in `compute`. A repo's `[resources]` can move either.
+- **No default place:** `approval-checks` and `merged-checks`, which run the same checks after
+  CI passed ([What CI already ran](#what-ci-already-ran)), because they can wait for CI in the same
+  step. The device checks those steps leave run in `merged-suites` and `fixed-suites`, which start
+  only when one is left. So a repo with a simulator sets `merged-suites = "simulator"` and
   `fixed-suites = "simulator"`, and no other check holds the simulator.
 - **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
   repo without those steps gets no warning for the defaults.
@@ -2017,8 +2022,11 @@ the matching suites on the merged head itself (#3980):
 #### What CI already ran
 
 Before `verify-acceptance`, a script runs every check of `verify.toml` that the PR needs, and the
-agent gets the results instead of running suites itself (#4364). The step is `acceptance-checks` in
-`prepare-merge`, and `fixed-checks` after a fix. With
+agent gets the results instead of running suites itself (#4364). The steps are
+`wait-for-acceptance-checks` and `acceptance-checks` in `prepare-merge`, and
+`wait-for-fixed-checks` and `fixed-checks` after a fix (#4400): the first reads verify's record
+and waits for CI, the second runs what is left with what the first gathered, and is skipped when
+nothing is. With
 [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) the same script runs as
 `approval-checks` in `ci-at-approval` and as `merged-checks` in `merge-prepared`, where it starts no
 agent and posts nothing itself. It needs conductor 0.44.0 or later.
@@ -2081,8 +2089,14 @@ them, whatever verify didn't pass on this commit runs on the machine.
    with. The report names it.
 
 **The wait.** When a check left to run has a `ran:` step or a test list in the checkout's workflows,
-the step waits until CI has its result, at most 30 minutes (5 when the commit has no run at all),
-and then runs the rest itself. It waits for nothing else, and `merged-suites` never waits.
+the wait step waits until CI has its result, at most 30 minutes (5 when the commit has no run at
+all), and leaves the rest to the checks step, which runs it without waiting again. When nothing is
+left the wait step ends the checks itself, with the same report and outputs. It waits for nothing
+else, and `merged-suites` never waits. CI's lists of tests are kept for the checks step in the
+worktree's git dir (`conductor-acceptance-ci/`), which the next wait step clears. A checks step
+that finds no usable evidence (a hand run, or the lists gone) reads verify's record and CI once,
+without waiting. A step that runs the script without `SPLIT`, as `approval-checks` and
+`merged-checks` do and a run created before 0.45.1 does, waits and runs in one step as before.
 
 **What to remove from a `verify-recipe.md`.** An old recipe keeps working: the brief overrides its
 suite instructions. To clean it up:
