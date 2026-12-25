@@ -1362,7 +1362,10 @@ mod tests {
             Some(root)
         );
 
-        let msg = text(&tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"}))));
+        let msg = text(&tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "action": "start_over"})),
+        ));
         assert!(
             msg.contains("alpha#1") && msg.contains("alpha#2") && msg.contains("pending"),
             "{msg}"
@@ -1429,13 +1432,13 @@ mod tests {
         );
         park(&c, "alpha#1", queue::ParkedFrom::Run, None);
 
-        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#9"})));
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#9", "action": "start_over"})));
         assert!(
             err_text(&refused).contains("queue it first"),
             "{}",
             err_text(&refused)
         );
-        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1"})));
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1", "action": "start_over"})));
         assert!(
             err_text(&refused).contains("itself"),
             "{}",
@@ -1444,7 +1447,7 @@ mod tests {
 
         let msg = text(&tool_queue_retry(
             &c,
-            &args(json!({"ticket": "alpha#1", "after": "alpha#2"})),
+            &args(json!({"ticket": "alpha#1", "after": "alpha#2", "action": "start_over"})),
         ));
         assert!(msg.contains("waits for alpha#2 to merge"), "{msg}");
         let status = status_json(&c, false);
