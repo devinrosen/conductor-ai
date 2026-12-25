@@ -199,7 +199,7 @@ fn a_failed_handoff_workflow_parks_a_failed_run_that_a_retry_resumes() {
     let request = RetryRequest::new(None, Some("notify-qa".into())).unwrap();
     retry_item(&f.conn, "alpha#1", &request, &NoClose).unwrap();
     f.settle();
-    assert_eq!(f.resumed(), [handoff_run.clone()]);
+    assert_eq!(f.resumed(), std::slice::from_ref(&handoff_run));
     assert_eq!(f.state(1), QueueState::Running);
     assert_eq!(f.launches_of(QA_HANDOFF).len(), 1, "no new run");
     assert_eq!(f.runs(), 1, "no new ticket run");
