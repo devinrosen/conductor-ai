@@ -6,6 +6,9 @@
 #        scripts/check-test-leftovers.sh --scan DIR
 #   Without --scan it runs the tests (the whole suite, or the crates given with -p) with TMPDIR set
 #   to an empty folder, then counts what is left in it. --scan only counts, at any depth of DIR.
+#   Each test process works in a ct-* folder of its own, whose .conductor-test file names the test
+#   (conductor_core::test_helpers, #4431): the check prints that name next to each leftover, and
+#   the names of all of them under "Left by:".
 # Exit: 0 nothing left, 1 leftovers, 2 the check couldn't run (a usage error, failing tests, a
 # folder it can't read).
 set -uo pipefail
@@ -16,10 +19,24 @@ usage() {
   exit 2
 }
 
-# scan DIR: print the count, and the first paths when there are any. Returns 0, 1 or 2 like the
-# script.
+# test_of DIR PATH: the test named in the nearest .conductor-test above PATH (relative to DIR,
+# starting with ./), up to DIR itself. Prints nothing when there is none.
+test_of() {
+  local dir="$1" d="${2%/*}"
+  while :; do
+    if [ -f "$dir/$d/.conductor-test" ]; then
+      head -n 1 "$dir/$d/.conductor-test"
+      return
+    fi
+    [ "$d" = . ] && return
+    d="${d%/*}"
+  done
+}
+
+# scan DIR: print the count, the first paths with the test that left each, and the tests that
+# left them, when there are any. Returns 0, 1 or 2 like the script.
 scan() {
-  local dir="$1" list wal shm size
+  local dir="$1" list wal shm size path name names="" outside=0 n=0
   if [ ! -d "$dir" ]; then
     echo "error: test leftovers: no such folder: $dir" >&2
     return 2
@@ -40,11 +57,33 @@ scan() {
     return 0
   fi
   echo "error: test leftovers: $wal -wal and $shm -shm files ($size)"
-  printf '%s\n' "$list" | awk 'NR <= 20 { sub(/^.* \.\//, "  "); print }'
+  while IFS= read -r path; do
+    name=$(test_of "$dir" "$path")
+    if [ -n "$name" ]; then
+      names="$names$name"$'\n'
+    else
+      outside=$((outside + 1))
+    fi
+    n=$((n + 1))
+    [ "$n" -le 20 ] || continue
+    if [ -n "$name" ]; then
+      echo "  ${path#./}  (test: $name)"
+    else
+      echo "  ${path#./}"
+    fi
+  done < <(printf '%s\n' "$list" | awk '{ sub(/^.* \.\//, "./"); print }')
   [ $((wal + shm)) -le 20 ] || echo "  ... and $((wal + shm - 20)) more"
-  echo "A test deleted its database while a connection was open. Get the database from"
-  echo "test_helpers::TestDb and keep it until the last connection closes: docs/development.md,"
-  echo "\"Test isolation\"."
+  if [ -z "$names" ]; then
+    echo "Left by: no test's folder (made outside a test process)"
+  else
+    echo "Left by:"
+    printf '%s' "$names" | sort -u | sed 's/^/  /'
+    [ "$outside" -eq 0 ] || echo "  and $outside files outside any test's folder"
+  fi
+  echo "A test deleted its database while something still used it: a connection, a thread or a"
+  echo "process the test started. The .conductor-test file in the leftover's ct-* folder names the"
+  echo "test. Get the database from test_helpers::TestDb and keep it until the last connection"
+  echo "closes, or wait for the process to end: docs/development.md, \"Test isolation\"."
   return 1
 }
 
@@ -82,7 +121,12 @@ out="$target/test-leftovers"
 mkdir -p "$out" || exit 2
 log="$out/$runner.log"
 # macOS's TMPDIR ends in a slash; keep it out of the path, or tests that compare paths see "T//x".
-base="${TMPDIR:-/tmp}"
+# Without a TMPDIR, Linux's /dev/shm: on a disk, waiting for each database write makes the suite
+# many times slower, and tests with a time limit of their own then fail.
+base="${TMPDIR:-}"
+if [ -z "$base" ]; then
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then base=/dev/shm; else base=/tmp; fi
+fi
 base="${base%/}"
 tmp=$(mktemp -d "${base:-/}/test-leftovers.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
