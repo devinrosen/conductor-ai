@@ -4,6 +4,8 @@ use std::process::Command;
 
 mod common;
 use common::conductor_cmd;
+#[cfg(unix)]
+use common::output_and_wait_for_all;
 use conductor_core::test_helpers::{git_fixture, write_fixture};
 
 #[test]
@@ -940,6 +942,9 @@ fn workflow_run_on_an_unlinked_worktree_still_requires_ticket_id() {
 /// original "locking protocol" failure (a forked child reusing the parent's
 /// SQLite WAL state), which needed several long-running conductor processes
 /// sharing the WAL and did not show up with an in-test writer.
+///
+/// The background tests wait for the detached process as well, before `home` is
+/// removed: it still uses the database after the command returns (#4431).
 #[cfg(unix)]
 #[test]
 fn workflow_run_background_prints_run_id_and_completes() {
@@ -947,10 +952,9 @@ fn workflow_run_background_prints_run_id_and_completes() {
     let wt = setup_valid_workflow_fixture();
     register_worktree_fixture(home.path(), wt.path());
 
-    let out = conductor_cmd(home.path())
-        .args(["workflow", "run", "hello", "r", "wt", "--background"])
-        .output()
-        .unwrap();
+    let mut cmd = conductor_cmd(home.path());
+    cmd.args(["workflow", "run", "hello", "r", "wt", "--background"]);
+    let out = output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -982,6 +986,10 @@ fn workflow_run_background_prints_run_id_and_completes() {
     assert_eq!(status, "completed");
 }
 
+/// How long the background tests wait for the run's detached process to end.
+#[cfg(unix)]
+const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `workflow run` accepts a worktree path as the target.
 #[cfg(unix)]
 #[test]
@@ -990,17 +998,16 @@ fn workflow_run_background_accepts_a_worktree_path() {
     let wt = setup_valid_workflow_fixture();
     register_worktree_fixture(home.path(), wt.path());
 
-    let out = conductor_cmd(home.path())
-        .args([
-            "workflow",
-            "run",
-            "hello",
-            "r",
-            wt.path().to_str().unwrap(),
-            "--background",
-        ])
-        .output()
-        .unwrap();
+    let mut cmd = conductor_cmd(home.path());
+    cmd.args([
+        "workflow",
+        "run",
+        "hello",
+        "r",
+        wt.path().to_str().unwrap(),
+        "--background",
+    ]);
+    let out = output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -1037,15 +1044,16 @@ fn workflow_run_background_reports_unknown_worktree() {
     let wt = setup_valid_workflow_fixture();
     register_worktree_fixture(home.path(), wt.path());
 
-    conductor_cmd(home.path())
-        .args([
-            "workflow",
-            "run",
-            "hello",
-            "r",
-            "no-such-wt",
-            "--background",
-        ])
+    let mut cmd = conductor_cmd(home.path());
+    cmd.args([
+        "workflow",
+        "run",
+        "hello",
+        "r",
+        "no-such-wt",
+        "--background",
+    ]);
+    output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT)
         .assert()
         .failure()
         .stderr(predicate::str::contains("worktree not found"))
