@@ -2182,7 +2182,7 @@ fn disk_scratch(lint: &str) -> Scratch {
     sc.write(
         ".conductor/verify.toml",
         &format!(
-            "[commands]\nlint = [{}]\ntest = [{}]\n",
+            "conductor = \"true\"\n[commands]\nlint = [{}]\ntest = [{}]\n",
             json!(lint),
             json!(test)
         ),

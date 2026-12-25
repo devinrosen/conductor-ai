@@ -369,7 +369,7 @@ fn a_check_that_fails_on_a_full_disk_is_named_as_that() {
     let sc = Scratch::new();
     sc.write(
         ".conductor/verify.toml",
-        "[commands]\nlint = [\"echo 'write failed: No space left on device' >&2; exit 1\"]\n\
+        "conductor = \"true\"\n[commands]\nlint = [\"echo 'write failed: No space left on device' >&2; exit 1\"]\n\
          test = [\"true\"]\n",
     );
     sc.commit("a full disk");
