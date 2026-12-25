@@ -1,9 +1,11 @@
 {
+  "cost_cap": null,
   "items": [
     {
       "being_fixed": null,
       "cause": "gate",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#6>",
       "ignored": false,
@@ -36,6 +38,7 @@
       "being_fixed": null,
       "cause": "gate",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#11>",
       "ignored": false,
@@ -68,6 +71,7 @@
       "being_fixed": null,
       "cause": "parked",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#14>",
       "ignored": false,
@@ -114,6 +118,7 @@
       "being_fixed": null,
       "cause": "parked",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#15>",
       "ignored": false,
@@ -150,6 +155,7 @@
       "being_fixed": null,
       "cause": "parked",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#16>",
       "ignored": false,
@@ -175,6 +181,7 @@
       "being_fixed": null,
       "cause": "parked",
       "check": null,
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#18>",
       "ignored": false,
@@ -226,6 +233,7 @@
         "state": "held",
         "verdict": "not_ready"
       },
+      "cost_usd": null,
       "delayed_step": null,
       "id": "<item alpha#19>",
       "ignored": false,
@@ -281,5 +289,6 @@
     "started_at": "<time>",
     "stop_requested_at": null
   },
+  "usage_hold": null,
   "waited_secs": 0
 }

@@ -1,9 +1,11 @@
 {
+  "cost_cap": null,
   "items": [
     {
       "being_fixed": null,
       "cause": "slow",
       "check": null,
+      "cost_usd": null,
       "delayed_step": {
         "description": "verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
         "elapsed_secs": 0,
@@ -63,5 +65,6 @@
     "started_at": "<time>",
     "stop_requested_at": null
   },
+  "usage_hold": null,
   "waited_secs": 0
 }

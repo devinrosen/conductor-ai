@@ -55,8 +55,10 @@
 //! [`outside`] serves the runs started outside the queue that wait for a place while no queue
 //! runner is live. [`pool_run`] takes a place around one command (`queue pool run`, #4153).
 //!
-//! [`wait`] blocks until an item needs a person, a step takes longer than usual or nothing is left
-//! to run (#3794, #4003). It writes only which slow and stalled steps it has reported.
+//! [`wait`] blocks until an item needs a person, a step takes longer than usual, an item costs more
+//! than a cap, the runner holds for the usage limit or nothing is left to run (#3794, #4003,
+//! #3998). It writes only which slow and stalled steps and which usage hold it has reported.
+//! `cost` is what an item has cost, for `queue status` and the wait's cap (#3998).
 //!
 //! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
 //!
@@ -98,6 +100,7 @@ pub mod base_check;
 mod change;
 pub mod check;
 mod commands;
+pub(crate) mod cost;
 pub mod display;
 pub mod follow_up;
 pub(crate) mod gate_answer;
@@ -190,7 +193,7 @@ pub use test_setters::*;
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
     QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress,
-    QueueWaitSummary,
+    QueueWaitSummary, UsageHoldReport,
 };
 
 /// The workflow a queue item runs when none is given.
@@ -1626,8 +1629,9 @@ pub fn find_repo(conn: &Connection, config: &Config, slug: &str) -> Result<Repo>
 }
 
 /// The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and
-/// `GET /api/queue` return them. An absent value is `null`, never a missing key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `GET /api/queue` return them. An absent value is `null`, never a missing key, except in the
+/// item fields that say they are left out.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatus {
     /// The runner, and the queue pause in force (`runner.pause`, #4040).
@@ -1643,7 +1647,7 @@ pub struct QueueStatus {
 }
 
 /// One item of [`QueueStatus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusItem {
     pub id: String,
@@ -1782,6 +1786,13 @@ pub struct QueueStatusItem {
     /// Absent when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub send_backs: Vec<ItemSendBack>,
+    /// What the item has cost so far, in US dollars (#3998): its ticket run (`workflow_run_id`),
+    /// its `prepare-merge` run and its merge run, each with every run it called, the sum
+    /// `conductor workflow run-stats` reports. `0` while nothing is recorded yet. Only an item
+    /// that is `running`, `gated`, `approved`, `preparing`, `prepared`, `merging` or `merged`
+    /// has it; it is absent for the other states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -1971,6 +1982,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             running_step,
             // Shown in `display.detail`.
             waiting_external: _,
+            cost_usd,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let stage = display::stage(e);
@@ -2063,6 +2075,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             being_fixed,
             check,
             send_backs,
+            cost_usd: *cost_usd,
         }
     }
 }

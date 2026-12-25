@@ -317,6 +317,12 @@ fields stay as they are. Conductor says what a state means; the client decides h
   `prepare-merge` and merge runs when it has them. A retry that starts over replaces the ticket
   run. A client matches a run to its item through these two fields, without knowing the phase
   fields.
+- **`cost_usd`** (#3998) is what the item has cost so far, in US dollars: its ticket run,
+  `prepare-merge` run and merge run, each with its child runs, the sum `conductor workflow
+  run-stats` reports. It is `0` while nothing is recorded yet. Only an item that is `running`,
+  `gated`, `approved`, `preparing`, `prepared`, `merging` or `merged` has it; for the other states
+  the key is left out. A run that has ended counts its stored figure, the same sum. `queue wait
+  --cost-cap` compares the same number with its cap.
 - **`item_id` on pool entries.** In `GET /api/pools`, each holder and waiter that belongs to a
   queue item carries that item's `item_id`: a queue item holder (the merge lane's), or a run of
   the item, or a run below one, such as a `prepare-merge` run waiting for an agent or the item's
@@ -585,10 +591,10 @@ account for every running ticket (#4189):
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
-items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+items; the two things it writes are which [slow and stalled steps](#slow-and-stalled-steps) it has
+reported, and the reset time of the last usage hold it reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -601,18 +607,24 @@ return.
 | 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
 | 7 | `slow` | a step takes longer than usual for its repo |
+| 8 | `over_cost` | with `--cost-cap`, a `running`, `gated`, `preparing` or `merging` item has cost more than the cap (#3998) |
+| 9 | `usage_hold` | the runner holds new starts until the usage window resets; nothing needs doing (#3998) |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
 such as an unknown repo.
 
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
-  run, then a stalled step, then a slow one, then the runner, then the timeout. `items` lists all of
+  run, then an item over the cost cap, then a stalled step, then a slow one, then a usage hold,
+  then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
-  run), the `runner` object of `queue status`, `items` and `nothing_to_ignore` (see `--ignore`).
+  run), the `runner` object of `queue status`, `items`, `nothing_to_ignore` (see `--ignore`),
+  `cost_cap` (the `--cost-cap` given, else `null`) and `usage_hold` (`resets_at` and the runner's
+  `message` for `usage_hold`, else `null`).
   Each item has `ignored`, `cause` (`gate`,
-  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow` or
+  `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
@@ -622,11 +634,13 @@ such as an unknown repo.
   `step_name` and `prompt`, so a watcher can act without calling `queue status` too.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
-  `done` (0, `nothing_to_run`) and `runner-gone` (6). The default is all of them, and a timeout
+  `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8) and `usage-hold` (9). The
+  default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
   gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
-  counted as reported, so its report stays for the next watcher that asks for it. Leaving out
+  counted as reported, so its report stays for the next watcher that asks for it, and the same
+  goes for a usage hold when `usage-hold` is left out. Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
 - **`--ignore <ticket>`** (#4302, repeat for more tickets) is for an item that waits for its owner
@@ -648,6 +662,23 @@ such as an unknown repo.
   - A ticket that isn't queued, or not in the repos of `--repo`, is an error.
   - Nothing is stored. The item keeps `needs_person` and stays in every client's list, and other
     waits still return for it.
+- **`--cost-cap <usd>`** (#3998) returns `over_cost` (8) when a `running`, `gated`, `preparing` or
+  `merging` item has cost more than that many US dollars: its ticket run, `prepare-merge` run and
+  merge run, each with its child runs, the sum `conductor workflow run-stats` reports (the item's
+  `cost_usd` in `queue status`). `items` lists every such item with its `cost_usd`, and `run_id`
+  is its live run. The wait only reports: it stops and parks nothing, which is the session's or a
+  person's call. Nothing is recorded either, so as with a failed item the next wait returns at
+  once again, until the item is retried, removed or the cap is raised. An item whose run is
+  paused isn't checked, and an ignored item's cost still counts. Without `--cost-cap` no cost is
+  read and nothing changes. A negative or non-numeric cap is refused.
+- **A usage hold** (#3998): while the runner holds new starts for the usage window
+  (`runner.admission_hold_until` is in the future and the runner is running), the wait returns
+  `usage_hold` (9) with `usage_hold.resets_at`. Nothing needs doing: it says why the queue is
+  quiet. Each reset time is reported once, whoever waits: the wait stores the reset time it
+  reported in the database, and a hold with that reset time doesn't end the next wait. A hold
+  with a new reset time is reported again. A wait that returns anything else, or leaves
+  `usage-hold` out of `--exit-on`, reports nothing of it. With no options it is the one outcome
+  a wait can return that it didn't before.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -679,11 +710,12 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`) returns the same JSON.
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`, `cost_cap`) returns the same JSON.
 The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
 the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
-is an error. `ignore` takes the tickets `--ignore` does, in the same two forms. Its timeout
+is an error. `ignore` takes the tickets `--ignore` does, in the same two forms. `cost_cap` is a
+number of US dollars (or a string of one), as `--cost-cap` takes. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ### Slow and stalled steps

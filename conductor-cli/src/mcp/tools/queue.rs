@@ -39,8 +39,8 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
     }
 }
 
-/// Block until the queue needs a person, has nothing left to run or lost its runner, or
-/// `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
+/// Block until the queue needs a person, has an item over `cost_cap`, is held for the usage limit,
+/// has nothing left to run or lost its runner, or `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
 /// for what the items of `ignore` need a person for now (#4302). Returns the JSON
 /// `conductor queue wait --json` prints, plus a `note` when the timeout was capped.
 pub(super) fn tool_queue_wait(
@@ -62,11 +62,16 @@ pub(super) fn tool_queue_wait(
             Err(e) => return tool_err(e),
         }
     };
+    let cost_cap = match cost_cap_arg(args) {
+        Ok(cap) => cap,
+        Err(e) => return tool_err(e),
+    };
     let opts = queue::QueueWaitOptions {
         repos,
         timeout: Some(std::time::Duration::from_secs(timeout_secs as u64)),
         exit_on,
         ignore: list_arg!(args, "ignore"),
+        cost_cap,
         ..Default::default()
     };
     let mut on_progress = |p: &queue::QueueWaitProgress| {
@@ -87,6 +92,24 @@ pub(super) fn tool_queue_wait(
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
     }
+}
+
+/// The `cost_cap` of a queue wait (#3998): a number of US dollars, 0 or more, or a string of one.
+fn cost_cap_arg(args: &serde_json::Map<String, Value>) -> Result<Option<f64>, String> {
+    let value = match args.get("cost_cap") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let cap = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    cap.filter(|cap| cap.is_finite() && *cap >= 0.0)
+        .map(Some)
+        .ok_or_else(|| {
+            format!("cost_cap must be a number of US dollars, 0 or more, not {value}")
+        })
 }
 
 /// Start the detached queue runner, or report the live one (and cancel its pending stop and
@@ -1653,6 +1676,60 @@ mod tests {
         let msg = err_text(&refused);
         assert!(msg.contains("unknown event `bogus`"), "{msg}");
         assert!(msg.contains("runner-gone"), "{msg}");
+    }
+
+    /// `cost_cap` returns `over_cost` as `--cost-cap` does (#3998), as a number or a string.
+    #[test]
+    fn wait_returns_over_cost_for_an_item_over_the_cost_cap() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1"})),
+            &NothingMerged,
+        );
+        let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        conductor_core::test_helpers::insert_test_wf_run(
+            &c.conn,
+            "run1",
+            "ticket-to-pr",
+            "running",
+            None,
+        );
+        c.conn
+            .execute_batch(
+                "UPDATE workflow_runs SET parent_run_id = 'run1-agent' WHERE id = 'run1';
+                 INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at,
+                     cost_usd, parent_run_id)
+                 VALUES ('agent1', 'w', 'p', 'completed', '2026-01-01T00:00:00Z',
+                     '2026-01-01T00:01:00Z', 25.5, 'run1-agent');",
+            )
+            .unwrap();
+        queue::set_run(&c.conn, &item.id, "run1").unwrap();
+        queue::set_state(&c.conn, &item.id, queue::QueueState::Running, None).unwrap();
+
+        let wait = |call: Value| -> Value {
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+        for cap in [json!(20), json!("20")] {
+            let json = wait(json!({"timeout_secs": 0, "cost_cap": cap}));
+            assert_eq!(json["outcome"], "over_cost", "{json}");
+            assert_eq!(json["cost_cap"], 20.0);
+            assert_eq!(json["items"][0]["cause"], "over_cost");
+            assert_eq!(json["items"][0]["run_id"], "run1");
+            assert_eq!(json["items"][0]["cost_usd"], 25.5);
+        }
+        // Under a higher cap the item is only left to run, with no runner live.
+        let json = wait(json!({"timeout_secs": 0, "cost_cap": 30}));
+        assert_eq!(json["outcome"], "runner_gone");
+        assert!(json["items"][0]["cost_usd"].is_null());
+
+        for bad in [json!(-1), json!("lots"), json!(true)] {
+            let call = json!({"timeout_secs": 0, "cost_cap": bad});
+            let refused = tool_queue_wait(&c, &args(call), None);
+            let msg = err_text(&refused);
+            assert!(msg.contains("cost_cap must be a number"), "{msg}");
+        }
     }
 
     /// `ignore` takes the tickets `--ignore` does, as an array or comma-separated (#4302).
