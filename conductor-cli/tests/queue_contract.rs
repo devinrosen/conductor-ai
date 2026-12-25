@@ -388,7 +388,7 @@ fn mcp_queue_approve_and_retry() {
         (
             "mcp-retry-start-over",
             RETRY,
-            json!({"ticket": fx::FAILED}),
+            json!({"ticket": fx::FAILED, "action": "start_over"}),
             false,
         ),
         (
