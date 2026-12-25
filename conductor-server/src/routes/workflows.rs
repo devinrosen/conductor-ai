@@ -1276,7 +1276,14 @@ pub async fn approve_gate(
         feedback: req.feedback.as_deref(),
         selections: req.selections.as_deref(),
     };
-    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &approved_by, answer, Actor::Person)?;
+    let gate = answer_gate(
+        &db,
+        &id,
+        req.step_id.as_deref(),
+        &approved_by,
+        answer,
+        Actor::Person,
+    )?;
 
     state
         .events
@@ -1340,7 +1347,14 @@ pub async fn reject_gate(
     let answer = GateAnswer::Reject {
         feedback: req.feedback.as_deref(),
     };
-    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &rejected_by, answer, Actor::Person)?;
+    let gate = answer_gate(
+        &db,
+        &id,
+        req.step_id.as_deref(),
+        &rejected_by,
+        answer,
+        Actor::Person,
+    )?;
 
     state
         .events

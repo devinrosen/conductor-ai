@@ -1012,9 +1012,16 @@ impl World {
             feedback: None,
             selections: None,
         };
-        answer_gate(&self.conn, run_id, Some(step), "me", answer, crate::queue::Actor::Person)
-            .unwrap()
-            .after
+        answer_gate(
+            &self.conn,
+            run_id,
+            Some(step),
+            "me",
+            answer,
+            crate::queue::Actor::Person,
+        )
+        .unwrap()
+        .after
     }
 
     /// A person rejects the gate `step` of `run_id`, which starts another round.
@@ -1022,9 +1029,16 @@ impl World {
         let answer = GateAnswer::Reject {
             feedback: Some("another round"),
         };
-        answer_gate(&self.conn, run_id, Some(step), "me", answer, crate::queue::Actor::Person)
-            .unwrap()
-            .after
+        answer_gate(
+            &self.conn,
+            run_id,
+            Some(step),
+            "me",
+            answer,
+            crate::queue::Actor::Person,
+        )
+        .unwrap()
+        .after
     }
 
     /// The ticket run of `id` completes with an approved review.

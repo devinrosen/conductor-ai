@@ -6305,9 +6305,16 @@ mod tests {
         run(&conn).expect("116 must migrate a database of 0.42.0");
         assert!(table_exists(&conn, "queue_actions").unwrap());
         for column in ["actor", "kind", "note", "run_id", "step_id"] {
-            assert!(column_exists(&conn, "queue_actions", column).unwrap(), "{column}");
+            assert!(
+                column_exists(&conn, "queue_actions", column).unwrap(),
+                "{column}"
+            );
         }
-        assert_eq!(crate::test_helpers::count_rows(&conn, "queue_actions"), 0, "it starts empty");
+        assert_eq!(
+            crate::test_helpers::count_rows(&conn, "queue_actions"),
+            0,
+            "it starts empty"
+        );
         let since: String = conn
             .query_row(
                 "SELECT value FROM _conductor_meta WHERE key = 'queue_actions_since'",

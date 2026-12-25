@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
+use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
 use super::retry::{picked_up, refusal_reasons};

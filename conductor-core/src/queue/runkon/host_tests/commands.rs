@@ -31,18 +31,38 @@ impl IssueCloser for NoClose {
 /// `conductor queue retry <spec> [--from-step <step>]`.
 fn retry_spec(f: &Fixture, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
     let request = RetryRequest::new(None, from_step.map(str::to_string)).unwrap();
-    retry_item(&f.conn, spec, &request, &NoClose, crate::queue::Actor::Person)
+    retry_item(
+        &f.conn,
+        spec,
+        &request,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
 }
 
 /// `conductor queue retry <spec> --start-over`.
 fn start_over(f: &Fixture, spec: &str) -> Result<RetryOutcome> {
-    retry_item(&f.conn, spec, &RetryRequest::StartOver, &NoClose, crate::queue::Actor::Person)
+    retry_item(
+        &f.conn,
+        spec,
+        &RetryRequest::StartOver,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
 }
 
 /// `conductor queue retry <spec> --start-over --after <after>`.
 fn retry_spec_after(f: &Fixture, spec: &str, after: &str) -> Result<RetryOutcome> {
     let request = RetryRequest::StartOver;
-    retry_item_after_at(&f.conn, spec, &request, &NoClose, Some(after), f.now.get(), crate::queue::Actor::Person)
+    retry_item_after_at(
+        &f.conn,
+        spec,
+        &request,
+        &NoClose,
+        Some(after),
+        f.now.get(),
+        crate::queue::Actor::Person,
+    )
 }
 
 /// Item `n` as the commands show it.
@@ -98,7 +118,14 @@ fn refusal_code(err: ConductorError) -> &'static str {
 #[track_caller]
 fn assert_refused(f: &Fixture, item_id: &str, request: &RetryRequest, code: &str) {
     let before = get_item(&f.conn, item_id).unwrap();
-    let err = retry_item_by_id(&f.conn, item_id, request, &NoClose, crate::queue::Actor::Person).unwrap_err();
+    let err = retry_item_by_id(
+        &f.conn,
+        item_id,
+        request,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err();
     assert_eq!(refusal_code(err), code, "{request:?}");
     assert_eq!(get_item(&f.conn, item_id).unwrap(), before, "{request:?}");
 }
@@ -236,9 +263,16 @@ fn an_answer_to_a_replaced_gate_is_refused() {
 
     let gate = format!("{run}-gate");
     let answer = GateAnswer::Reject { feedback: None };
-    let err = crate::queue::answer_gate(&f.conn, &run, Some(&gate), "alice", answer, crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let err = crate::queue::answer_gate(
+        &f.conn,
+        &run,
+        Some(&gate),
+        "alice",
+        answer,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("asks again"), "{err}");
     let steps = crate::workflow::get_workflow_steps(&f.conn, &run).unwrap();
     assert_eq!(steps[0].status, WorkflowStepStatus::Skipped);
@@ -316,7 +350,14 @@ fn a_failure_in_a_child_run_resumes_at_the_step_that_called_it() {
 
     // The recommended step is one the resume takes.
     let id = f.item(1).id;
-    let outcome = retry_item_by_id(&f.conn, &id, &RetryRequest::Resume(None), &NoClose, crate::queue::Actor::Person).unwrap();
+    let outcome = retry_item_by_id(
+        &f.conn,
+        &id,
+        &RetryRequest::Resume(None),
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(outcome.resume_from_step, step);
     f.settle();
     assert_eq!(f.fake().resumes, [(run, step)]);
@@ -442,7 +483,14 @@ fn a_resumed_run_keeps_its_pool_when_another_is_assigned() {
 
     assign_tickets("after");
     let resume = RetryRequest::Resume(None);
-    retry_item_by_id(&f.conn, &f.item(1).id, &resume, &NoClose, crate::queue::Actor::Person).unwrap();
+    retry_item_by_id(
+        &f.conn,
+        &f.item(1).id,
+        &resume,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     f.settle();
     assert_eq!(f.fake().resumes, [(run, Some("implement".to_string()))]);
     let agent_pool = f.fake().last_resume.clone().unwrap().agent_pool;
@@ -486,9 +534,15 @@ fn a_run_that_cannot_be_resumed_only_starts_over() {
         ];
         for request in requests {
             assert_refused(&f, &id, &request, "queue_retry_unavailable");
-            let message = retry_item_by_id(&f.conn, &id, &request, &NoClose, crate::queue::Actor::Person)
-                .unwrap_err()
-                .to_string();
+            let message = retry_item_by_id(
+                &f.conn,
+                &id,
+                &request,
+                &NoClose,
+                crate::queue::Actor::Person,
+            )
+            .unwrap_err()
+            .to_string();
             let start_over = "`conductor queue retry alpha#1 --start-over`";
             assert!(message.contains(start_over), "{case}: {message}");
         }
@@ -569,7 +623,15 @@ fn start_over_starts_a_new_run_of_a_run_that_could_be_resumed() {
 #[test]
 fn a_plain_retry_of_an_item_being_fixed_resumes_its_run() {
     let f = parked_chain();
-    mark_fixing(&f.conn, "alpha#1", "fixing CI", None, f.now.get(), crate::queue::Actor::Person).unwrap();
+    mark_fixing(
+        &f.conn,
+        "alpha#1",
+        "fixing CI",
+        None,
+        f.now.get(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(
         park_kind_at(&shown(&f, 1), f.now.get()),
         Some(ParkKind::BeingFixed)
@@ -616,9 +678,15 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
         assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
     let refused = || {
-        retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose, crate::queue::Actor::Person)
-            .unwrap_err()
-            .to_string()
+        retry_item_by_id(
+            &f.conn,
+            &dependent.id,
+            &RetryRequest::Default,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap_err()
+        .to_string()
     };
     assert!(refused().contains("alpha#1"), "{}", refused());
     for request in [
@@ -660,7 +728,14 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
 
     // Only an item's own ID names it: "1" is a ticket here.
     for id in ["nope", "1", "alpha#1"] {
-        let err = retry_item_by_id(&f.conn, id, &RetryRequest::Default, &NoClose, crate::queue::Actor::Person).unwrap_err();
+        let err = retry_item_by_id(
+            &f.conn,
+            id,
+            &RetryRequest::Default,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap_err();
         assert_eq!(refusal_code(err), "queue_item_not_found");
     }
 }
@@ -694,7 +769,15 @@ fn a_retry_of_an_item_that_failed_again_since_is_refused() {
     start_over(&f, "alpha#1").unwrap();
     fail(&f, 1);
     let before = shown(&f, 1);
-    let err = retry_loaded(&f.conn, &seen, &RetryRequest::StartOver, &NoClose, None, crate::queue::Actor::Person).unwrap_err();
+    let err = retry_loaded(
+        &f.conn,
+        &seen,
+        &RetryRequest::StartOver,
+        &NoClose,
+        None,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err();
     assert_eq!(refusal_code(err), "queue_item_changed");
     assert_eq!(shown(&f, 1), before);
 }
@@ -712,7 +795,13 @@ fn two_retries_at_once_start_one_run() {
                 s.spawn(|| {
                     let conn = crate::db::open_database(&db).unwrap();
                     start.wait();
-                    retry_item_by_id(&conn, &id, &RetryRequest::StartOver, &NoClose, crate::queue::Actor::Person)
+                    retry_item_by_id(
+                        &conn,
+                        &id,
+                        &RetryRequest::StartOver,
+                        &NoClose,
+                        crate::queue::Actor::Person,
+                    )
                 })
             })
             .collect();
@@ -784,7 +873,15 @@ fn retry_after_refuses_what_it_cannot_wait_for() {
         "{message}"
     );
     // ... but one being fixed is fine.
-    mark_fixing(&f.conn, "alpha#2", "fixing CI", None, f.now.get(), crate::queue::Actor::Person).unwrap();
+    mark_fixing(
+        &f.conn,
+        "alpha#2",
+        "fixing CI",
+        None,
+        f.now.get(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     retry_spec_after(&f, "alpha#1", "alpha#2").unwrap();
     assert_eq!(shown(&f, 1).state, QueueState::Pending);
 
@@ -821,9 +918,16 @@ fn retry_after_refuses_a_cycle_through_blocks_and_close_as_fixed() {
     // Closing as fixed finishes the item now, so it can't wait.
     let (f, _) = already_fixed_with_a_dependent();
     let close = RetryRequest::CloseAsFixed;
-    let message = retry_item_after(&f.conn, "alpha#1", &close, &NoClose, Some("alpha#2"), crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let message = retry_item_after(
+        &f.conn,
+        "alpha#1",
+        &close,
+        &NoClose,
+        Some("alpha#2"),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(message.contains("--after"), "{message}");
 }
 
@@ -861,14 +965,21 @@ fn a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge() {
 fn a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed() {
     let f = Fixture::new(4);
     let now = f.now.get();
-    let mark = |spec: &str, note: &str, hours| mark_fixing(&f.conn, spec, note, hours, now, crate::queue::Actor::Person);
+    let mark = |spec: &str, note: &str, hours| {
+        mark_fixing(&f.conn, spec, note, hours, now, crate::queue::Actor::Person)
+    };
     let refused = |r: Result<QueueItem>| r.unwrap_err().to_string();
     fail(&f, 1);
     mark("alpha#1", "fixing", None).unwrap();
     let cleared = clear_fixing(&f.conn, "alpha#1", crate::queue::Actor::Person).unwrap();
     assert_eq!(cleared.being_fixed, None);
     assert_eq!(park_kind(&cleared), Some(ParkKind::Failed));
-    assert!(refused(clear_fixing(&f.conn, "alpha#1", crate::queue::Actor::Person)).contains("isn't marked"));
+    assert!(refused(clear_fixing(
+        &f.conn,
+        "alpha#1",
+        crate::queue::Actor::Person
+    ))
+    .contains("isn't marked"));
 
     assert!(refused(mark("alpha#1", "   ", None)).contains("empty"));
     assert!(refused(mark("alpha#1", &"x".repeat(201), None)).contains("200"));
@@ -929,7 +1040,14 @@ fn a_retry_checks_a_held_ticket_again_and_refuses_one_that_passed() {
         let f = Fixture::checked(&["1"]);
         f.settle();
         f.fails_check("Which API?");
-        let outcome = retry_item(&f.conn, "alpha#1", &request, &NoClose, crate::queue::Actor::Person).unwrap();
+        let outcome = retry_item(
+            &f.conn,
+            "alpha#1",
+            &request,
+            &NoClose,
+            crate::queue::Actor::Person,
+        )
+        .unwrap();
         assert_eq!(outcome.action, RetryAction::CheckAgain, "{request:?}");
         assert_eq!(f.state(1), QueueState::Pending);
         assert_eq!(f.check_state(1), Some(CheckState::Due));
@@ -951,7 +1069,14 @@ fn approve_starts_a_held_ticket_anyway() {
     f.settle();
     f.fails_check("Which API?");
 
-    let approval = approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup, crate::queue::Actor::Person).unwrap();
+    let approval = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &StoredLookup,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert!(approval.check_overridden && approval.passed_over.is_empty());
     let approved = approval.item;
     assert_eq!(approved.state, QueueState::Pending);
@@ -969,7 +1094,14 @@ fn approve_starts_a_held_ticket_without_its_unresolved_blockers() {
     f.fails_check("Which API?");
 
     // One answer for the check and the blockers.
-    let approval = approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup, crate::queue::Actor::Person).unwrap();
+    let approval = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &StoredLookup,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert!(approval.check_overridden);
     assert_eq!(
         approval.passed_over,
@@ -1198,7 +1330,15 @@ fn the_queue_empty_buckets_come_from_each_items_person_request() {
     park_item(&f.conn, &four, "waits", from, Some(&root), None, None).unwrap();
     fail(&f, 5);
     let now = f.now.get();
-    mark_fixing(&f.conn, "alpha#5", "on it", None, now, crate::queue::Actor::Person).unwrap();
+    mark_fixing(
+        &f.conn,
+        "alpha#5",
+        "on it",
+        None,
+        now,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
 
     let items = list_items(&f.conn).unwrap();
     assert_eq!(

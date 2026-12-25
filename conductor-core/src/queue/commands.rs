@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
+use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};

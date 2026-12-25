@@ -15,7 +15,7 @@ use runkon_stats::{interval, run_set_times, Interval, StatsOptions};
 use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
-use super::actor::{actions_between, recorded_since, QueueActionKind, Actor, StoredAction};
+use super::actor::{actions_between, recorded_since, Actor, QueueActionKind, StoredAction};
 use super::cost::run_cost;
 use super::readiness::{item_facts, GateLookup, ItemFacts};
 use super::report::history;
@@ -202,9 +202,8 @@ pub fn parse_recap_since(value: Option<&str>, now: DateTime<Utc>) -> Result<Date
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(DEFAULT_SINCE);
-    let refused = |why: &str| {
-        ConductorError::InvalidInput(format!("--since `{value}` {why}: {SINCE_FORMS}"))
-    };
+    let refused =
+        |why: &str| ConductorError::InvalidInput(format!("--since `{value}` {why}: {SINCE_FORMS}"));
     if let Some(at) = parse_time(value) {
         if at > now {
             return Err(refused("is in the future"));
@@ -528,9 +527,12 @@ fn not_recorded(
                 at: at.to_rfc3339(),
                 kind,
                 actor: RecapActor::NotRecorded,
-                repo: item
-                    .map(|i| i.repo_slug.clone())
-                    .or_else(|| answer.repo_id.as_ref().and_then(|id| slugs.get(id).cloned())),
+                repo: item.map(|i| i.repo_slug.clone()).or_else(|| {
+                    answer
+                        .repo_id
+                        .as_ref()
+                        .and_then(|id| slugs.get(id).cloned())
+                }),
                 ticket: item.map(|i| i.ticket_source_id.clone()),
                 item_id: item.map(|i| i.id.clone()),
                 run_id: Some(answer.run_id),
@@ -623,7 +625,12 @@ fn events(
 
 /// The time any of the runs of the items of `rows` was going within `window`. Runs that overlap
 /// count once.
-fn run_time(stores: &Stores<'_>, rows: &[Row], window: Interval, now: DateTime<Utc>) -> Result<i64> {
+fn run_time(
+    stores: &Stores<'_>,
+    rows: &[Row],
+    window: Interval,
+    now: DateTime<Utc>,
+) -> Result<i64> {
     let runs: Vec<String> = rows.iter().flat_map(|row| row.view.run_ids()).collect();
     if runs.is_empty() {
         return Ok(0);
@@ -684,7 +691,11 @@ pub fn format_recap(recap: &QueueRecap) -> String {
             .waiting
             .iter()
             .map(|w| {
-                let detail = w.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
+                let detail = w
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
                 format!(
                     "{}#{} {}: {}{detail}  since {}",
                     w.repo,
@@ -716,12 +727,12 @@ pub fn format_recap(recap: &QueueRecap) -> String {
                     (Some(repo), Some(ticket)) => format!(" {repo}#{ticket}"),
                     _ => String::new(),
                 };
-                let detail = e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default();
-                format!(
-                    "{}  {}{what}{detail}",
-                    local(&e.at),
-                    event_word(e.kind)
-                )
+                let detail = e
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default();
+                format!("{}  {}{what}{detail}", local(&e.at), event_word(e.kind))
             })
             .collect(),
     );
@@ -743,8 +754,16 @@ fn action_line(a: &RecapAction) -> String {
         .as_deref()
         .map(|s| format!(" gate {s}"))
         .unwrap_or_default();
-    let detail = a.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
-    let note = a.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default();
+    let detail = a
+        .detail
+        .as_deref()
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    let note = a
+        .note
+        .as_deref()
+        .map(|n| format!(": {n}"))
+        .unwrap_or_default();
     format!(
         "{}  {actor}: {} {target}{step}{detail}{note}",
         local(&a.at),

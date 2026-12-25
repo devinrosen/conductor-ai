@@ -281,7 +281,8 @@ pub fn actions_between(
     )?;
     let mut actions = Vec::with_capacity(rows.len());
     for (id, at, actor, kind, fields) in rows {
-        let (Ok(actor), Some(kind)) = (actor.parse::<Actor>(), QueueActionKind::parse(&kind)) else {
+        let (Ok(actor), Some(kind)) = (actor.parse::<Actor>(), QueueActionKind::parse(&kind))
+        else {
             tracing::warn!(id, actor, kind, "queue: an action row that can't be read");
             continue;
         };

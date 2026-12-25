@@ -6251,7 +6251,11 @@ fn queue_fixing_records_who_did_it() {
             .collect::<Result<_, _>>()
             .unwrap();
         let row = |kind: &str, note: Option<&str>| {
-            (expected.to_string(), kind.to_string(), note.map(str::to_string))
+            (
+                expected.to_string(),
+                kind.to_string(),
+                note.map(str::to_string),
+            )
         };
         let want = [row("fixing_clear", None), row("fixing", Some("on it"))];
         assert_eq!(recorded, want, "CLAUDECODE={claudecode:?} {actor:?}");
@@ -6284,7 +6288,9 @@ fn queue_recap_prints_cores_recap() {
         .clone();
     let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
     let until = shown["until"].as_str().unwrap().to_string();
-    let now = chrono::DateTime::parse_from_rfc3339(&until).unwrap().to_utc();
+    let now = chrono::DateTime::parse_from_rfc3339(&until)
+        .unwrap()
+        .to_utc();
     let config = conductor_core::config::Config::default();
     let core = queue::queue_recap(&conn, &config, since.parse().unwrap(), Some("r"), now);
     let core = serde_json::to_value(core.unwrap()).unwrap();
@@ -6841,7 +6847,15 @@ fn needs_you_lists_every_open_request() {
     // The real clock (#4448): `needs-you` reads it, and the mark lasts two hours from it, which
     // no slow test or clock step reaches.
     let now = chrono::Utc::now();
-    queue::mark_fixing(&conn, "r#8", "to be named", Some(2), now, queue::Actor::Person).unwrap();
+    queue::mark_fixing(
+        &conn,
+        "r#8",
+        "to be named",
+        Some(2),
+        now,
+        queue::Actor::Person,
+    )
+    .unwrap();
     let at = "2026-12-16T10:00:00Z".parse().unwrap();
     queue::edit_item_at(&conn, &item.id, at, |item| {
         item.being_fixed.as_mut().unwrap().note = "lint".into();

@@ -1521,7 +1521,11 @@ mod tests {
         let now: chrono::DateTime<chrono::Utc> = "2026-12-25T08:00:00Z".parse().unwrap();
         for (given, since, repo) in [
             (json!({}), "2026-12-24T20:00:00Z", None),
-            (json!({"since": "1d", "repo": "alpha"}), "2026-12-24T08:00:00Z", Some("alpha")),
+            (
+                json!({"since": "1d", "repo": "alpha"}),
+                "2026-12-24T08:00:00Z",
+                Some("alpha"),
+            ),
         ] {
             let shown: Value =
                 serde_json::from_str(&text(&queue_recap_at(&c, &args(given), now))).unwrap();
@@ -1532,8 +1536,10 @@ mod tests {
         let one_day = queue_recap_at(&c, &args(json!({"since": "1d"})), now);
         let shown: Value = serde_json::from_str(&text(&one_day)).unwrap();
         assert_eq!(shown["merged"][0]["ticket"], "7");
-        assert!(err_text(&queue_recap_at(&c, &args(json!({"since": "soon"})), now))
-            .contains("RFC 3339"));
+        assert!(
+            err_text(&queue_recap_at(&c, &args(json!({"since": "soon"})), now))
+                .contains("RFC 3339")
+        );
     }
 
     /// The actor of each recorded action of the database, oldest first, with its kind.
@@ -1559,7 +1565,10 @@ mod tests {
         park(&c, "alpha#1", queue::ParkedFrom::Run, None);
         let marked = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1", "note": "on it"})));
         text(&marked);
-        text(&tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1", "clear": true}))));
+        text(&tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "clear": true})),
+        ));
         // A refused one records nothing.
         let refused = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1", "clear": true})));
         assert_eq!(refused.is_error, Some(true));

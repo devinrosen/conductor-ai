@@ -1419,9 +1419,16 @@ impl App {
                         feedback: fb.as_deref(),
                         selections: selections.as_deref(),
                     };
-                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer, Actor::Person)
-                        .map(|gate| gate.after)
-                        .map_err(|e| e.to_string())
+                    answer_gate(
+                        &conn,
+                        &run_id,
+                        Some(&step_id),
+                        "tui-user",
+                        answer,
+                        Actor::Person,
+                    )
+                    .map(|gate| gate.after)
+                    .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateApproveComplete { result });
             });
@@ -1502,9 +1509,16 @@ impl App {
                     let answer = GateAnswer::Reject {
                         feedback: fb.as_deref(),
                     };
-                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer, Actor::Person)
-                        .map(|gate| gate.after)
-                        .map_err(|e| e.to_string())
+                    answer_gate(
+                        &conn,
+                        &run_id,
+                        Some(&step_id),
+                        "tui-user",
+                        answer,
+                        Actor::Person,
+                    )
+                    .map(|gate| gate.after)
+                    .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateRejectComplete { result });
             });

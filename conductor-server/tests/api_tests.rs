@@ -1370,7 +1370,12 @@ async fn contract_gate_approve_and_reject() {
             )
             .unwrap();
         let kind = format!("gate_{action}");
-        let expected = ("person".into(), kind, Some("g1".into()), Some("a note".into()));
+        let expected = (
+            "person".into(),
+            kind,
+            Some("g1".into()),
+            Some("a note".into()),
+        );
         assert_eq!(recorded, expected);
     }
 }
@@ -1553,7 +1558,10 @@ async fn contract_queue_report_is_cores() {
     let (status, body) = get_json(url("milestone=1.2.0&repo=alpha")).await;
     assert_eq!(status, 200, "{body}");
     // The old path gives the same answer (#4004).
-    let old = format!("{}/api/queue/report?milestone=1.2.0&repo=alpha", server.base);
+    let old = format!(
+        "{}/api/queue/report?milestone=1.2.0&repo=alpha",
+        server.base
+    );
     assert_eq!(get_json(old).await, (200, body.clone()));
     // It is merged, so the time of the call changes nothing: the route reads the real clock, and
     // core's answer at a fixed time is the same.
@@ -1589,7 +1597,9 @@ async fn contract_queue_recap_is_cores() {
     let (status, mut body) = get_json(url(&format!("since={since}&repo=alpha"))).await;
     assert_eq!(status, 200, "{body}");
     let until = body["until"].as_str().unwrap().to_string();
-    let now = chrono::DateTime::parse_from_rfc3339(&until).unwrap().to_utc();
+    let now = chrono::DateTime::parse_from_rfc3339(&until)
+        .unwrap()
+        .to_utc();
     let config = Config::default();
     let core = queue::queue_recap(&server.conn(), &config, utc(since), Some("alpha"), now);
     let mut core = serde_json::to_value(core.unwrap()).unwrap();
@@ -2043,8 +2053,14 @@ async fn contract_queue_retry_does_what_the_cli_does() {
 
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
-        let done =
-            queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser, queue::Actor::Person).unwrap();
+        let done = queue::retry_item(
+            &twin,
+            "test-repo#1",
+            &request,
+            &queue::GhIssueCloser,
+            queue::Actor::Person,
+        )
+        .unwrap();
         // No runner is running, which the message says as the CLI does.
         let message = done.message(false);
         let runner = "The queue runner isn't running";

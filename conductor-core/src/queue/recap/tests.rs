@@ -41,7 +41,16 @@ fn spent(conn: &Connection, repo_id: &str, from: &str, to: &str, usd: f64) {
 /// A gate step `id` of `run_id` that `by` answered at `answered`.
 fn answered_gate(conn: &Connection, id: &str, run_id: &str, by: &str, answered: &str) {
     insert_test_wf_step(
-        conn, id, run_id, id, "gate", "completed", 5, answered, None, None,
+        conn,
+        id,
+        run_id,
+        id,
+        "gate",
+        "completed",
+        5,
+        answered,
+        None,
+        None,
     );
     conn.execute(
         "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \
@@ -73,9 +82,8 @@ fn filled() -> (Connection, Vec<String>) {
     )
     .unwrap();
 
-    let queued = |label: &str, rfc3339: &str| {
-        insert_item_on_base(&conn, "r1", label, "main", at(rfc3339))
-    };
+    let queued =
+        |label: &str, rfc3339: &str| insert_item_on_base(&conn, "r1", label, "main", at(rfc3339));
     let (one, t1) = queued("1", "2026-12-24T18:00:00Z");
     let (two, t2) = queued("2", "2026-12-23T12:00:00Z");
     let (three, _) = queued("3", "2026-12-24T22:00:00Z");
@@ -84,14 +92,51 @@ fn filled() -> (Connection, Vec<String>) {
 
     let queue_run = |id: &str, label: &str, ticket: &str, wf: &str, from: &str, to: &str| {
         let worktree = format!("wt-{label}");
-        insert_queue_run(&conn, id, &worktree, ticket, wf, "completed", at(from), Some(at(to)));
+        insert_queue_run(
+            &conn,
+            id,
+            &worktree,
+            ticket,
+            wf,
+            "completed",
+            at(from),
+            Some(at(to)),
+        );
     };
-    queue_run("run-1", "1", &t1, "ticket-to-pr", "2026-12-24T18:10:00Z", "2026-12-24T21:00:00Z");
-    queue_run("merge-1", "1", &t1, "verify-and-merge", "2026-12-24T21:00:00Z", "2026-12-24T21:30:00Z");
+    queue_run(
+        "run-1",
+        "1",
+        &t1,
+        "ticket-to-pr",
+        "2026-12-24T18:10:00Z",
+        "2026-12-24T21:00:00Z",
+    );
+    queue_run(
+        "merge-1",
+        "1",
+        &t1,
+        "verify-and-merge",
+        "2026-12-24T21:00:00Z",
+        "2026-12-24T21:30:00Z",
+    );
     costs(&conn, "run-1", 3.0);
     costs(&conn, "merge-1", 0.5);
-    queue_run("run-2", "2", &t2, "ticket-to-pr", "2026-12-24T08:00:00Z", "2026-12-24T09:30:00Z");
-    queue_run("merge-2", "2", &t2, "verify-and-merge", "2026-12-24T09:30:00Z", "2026-12-24T10:00:00Z");
+    queue_run(
+        "run-2",
+        "2",
+        &t2,
+        "ticket-to-pr",
+        "2026-12-24T08:00:00Z",
+        "2026-12-24T09:30:00Z",
+    );
+    queue_run(
+        "merge-2",
+        "2",
+        &t2,
+        "verify-and-merge",
+        "2026-12-24T09:30:00Z",
+        "2026-12-24T10:00:00Z",
+    );
     costs(&conn, "run-2", 9.0);
     for (item, runs) in [(&one, ("run-1", "merge-1")), (&two, ("run-2", "merge-2"))] {
         edit_item(&conn, item, |item| {
@@ -103,7 +148,16 @@ fn filled() -> (Connection, Vec<String>) {
         .unwrap();
     }
 
-    park_item(&conn, &three, "tests failed", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &conn,
+        &three,
+        "tests failed",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     run(&conn, "run-4", "wf", "waiting", None);
     conn.execute(
@@ -118,9 +172,26 @@ fn filled() -> (Connection, Vec<String>) {
     })
     .unwrap();
 
-    park_item(&conn, &five, "flaky test", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &conn,
+        &five,
+        "flaky test",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let marked_at = at("2026-12-25T07:00:00Z");
-    mark_fixing(&conn, "alpha#5", "fixing the flaky test", None, marked_at, Actor::Agent).unwrap();
+    mark_fixing(
+        &conn,
+        "alpha#5",
+        "fixing the flaky test",
+        None,
+        marked_at,
+        Actor::Agent,
+    )
+    .unwrap();
 
     // Who acted: an agent in the window, a person in it, and an agent before it.
     let on_one = ActionRecord {
@@ -136,27 +207,95 @@ fn filled() -> (Connection, Vec<String>) {
         ..on_one.clone()
     }
     .with_note(Some("looks good"));
-    record_action(&conn, Actor::Agent, QueueActionKind::GateApprove, gate_answer, at("2026-12-25T01:00:00Z"));
+    record_action(
+        &conn,
+        Actor::Agent,
+        QueueActionKind::GateApprove,
+        gate_answer,
+        at("2026-12-25T01:00:00Z"),
+    );
     let retry = on_one.clone().with_detail("resume");
-    record_action(&conn, Actor::Person, QueueActionKind::Retry, retry.clone(), at("2026-12-25T02:00:00Z"));
-    record_action(&conn, Actor::Agent, QueueActionKind::Retry, retry, at("2026-12-24T10:00:00Z"));
+    record_action(
+        &conn,
+        Actor::Person,
+        QueueActionKind::Retry,
+        retry.clone(),
+        at("2026-12-25T02:00:00Z"),
+    );
+    record_action(
+        &conn,
+        Actor::Agent,
+        QueueActionKind::Retry,
+        retry,
+        at("2026-12-24T10:00:00Z"),
+    );
     // Gate answers with no row: one from before the migration in the window, one before the
     // window, and one the runner made since.
     answered_gate(&conn, "old-gate", "run-1", "devin", "2026-12-24T20:30:00Z");
-    answered_gate(&conn, "older-gate", "run-1", "devin", "2026-12-24T12:00:00Z");
-    answered_gate(&conn, "auto-gate", "run-1", "pr_checks", "2026-12-25T03:00:00Z");
+    answered_gate(
+        &conn,
+        "older-gate",
+        "run-1",
+        "devin",
+        "2026-12-24T12:00:00Z",
+    );
+    answered_gate(
+        &conn,
+        "auto-gate",
+        "run-1",
+        "pr_checks",
+        "2026-12-25T03:00:00Z",
+    );
 
     // Other events: a failed start of #1, which merged since, and one of #3, which is still
     // failed; a usage hold.
-    insert_attempt(&conn, &one, at("2026-12-24T20:15:00Z"), Some("no\n  worktree"));
-    insert_attempt(&conn, &three, at("2026-12-24T22:30:00Z"), Some("no worktree"));
-    insert_hold_log(&conn, at("2026-12-25T04:00:00Z"), at("2026-12-25T05:00:00Z"));
+    insert_attempt(
+        &conn,
+        &one,
+        at("2026-12-24T20:15:00Z"),
+        Some("no\n  worktree"),
+    );
+    insert_attempt(
+        &conn,
+        &three,
+        at("2026-12-24T22:30:00Z"),
+        Some("no worktree"),
+    );
+    insert_hold_log(
+        &conn,
+        at("2026-12-25T04:00:00Z"),
+        at("2026-12-25T05:00:00Z"),
+    );
 
     // What agents spent: in the window, half in it, of another repo, and before it.
-    spent(&conn, "r1", "2026-12-24T21:00:00Z", "2026-12-24T21:30:00Z", 2.0);
-    spent(&conn, "r1", "2026-12-24T19:00:00Z", "2026-12-24T21:00:00Z", 4.0);
-    spent(&conn, "r2", "2026-12-25T06:00:00Z", "2026-12-25T07:00:00Z", 1.0);
-    spent(&conn, "r1", "2026-12-24T08:00:00Z", "2026-12-24T09:00:00Z", 8.0);
+    spent(
+        &conn,
+        "r1",
+        "2026-12-24T21:00:00Z",
+        "2026-12-24T21:30:00Z",
+        2.0,
+    );
+    spent(
+        &conn,
+        "r1",
+        "2026-12-24T19:00:00Z",
+        "2026-12-24T21:00:00Z",
+        4.0,
+    );
+    spent(
+        &conn,
+        "r2",
+        "2026-12-25T06:00:00Z",
+        "2026-12-25T07:00:00Z",
+        1.0,
+    );
+    spent(
+        &conn,
+        "r1",
+        "2026-12-24T08:00:00Z",
+        "2026-12-24T09:00:00Z",
+        8.0,
+    );
 
     (conn, vec![one, two, three, four, five])
 }
@@ -305,7 +444,10 @@ fn a_filled_database_gives_a_known_recap() {
     ] {
         assert!(text.contains(line), "{line:?} in:\n{text}");
     }
-    assert!(!text.contains("alpha#2"), "merged before the window:\n{text}");
+    assert!(
+        !text.contains("alpha#2"),
+        "merged before the window:\n{text}"
+    );
 }
 
 #[test]
@@ -315,7 +457,10 @@ fn the_recap_reads_the_same_twice_and_writes_nothing() {
     let before = (count("queue_actions"), count("runkon_queue_items"));
     let first = recap_of(&conn, None);
     assert_eq!(recap_of(&conn, None), first);
-    assert_eq!((count("queue_actions"), count("runkon_queue_items")), before);
+    assert_eq!(
+        (count("queue_actions"), count("runkon_queue_items")),
+        before
+    );
 }
 
 #[test]
@@ -362,7 +507,13 @@ fn a_person_action_is_not_listed_and_a_recorded_answer_is_not_unrecorded() {
         step_id: Some("old-gate".into()),
         ..ActionRecord::default()
     };
-    record_action(&conn, Actor::Person, QueueActionKind::GateApprove, record, at("2026-12-24T20:30:00Z"));
+    record_action(
+        &conn,
+        Actor::Person,
+        QueueActionKind::GateApprove,
+        record,
+        at("2026-12-24T20:30:00Z"),
+    );
     let recap = recap_of(&conn, None);
     assert!(recap.not_recorded.is_empty());
     assert_eq!(recap.agent_actions.len(), 2);

@@ -12,7 +12,9 @@ pub const ACTOR_HELP: &str = "Record the action as a person's or an agent's [def
 
 /// `--actor`'s value: `person` or `agent`.
 pub fn parse_actor(value: &str) -> Result<conductor_core::queue::Actor, String> {
-    value.parse().map_err(|e: conductor_core::error::ConductorError| e.to_string())
+    value
+        .parse()
+        .map_err(|e: conductor_core::error::ConductorError| e.to_string())
 }
 
 /// The fields of `queue milestone-report --json`.
@@ -3034,7 +3036,10 @@ mod tests {
         let queue = Cli::command();
         let queue = queue.find_subcommand("queue").unwrap();
         assert!(queue.find_subcommand("report").unwrap().is_hide_set());
-        assert!(!queue.find_subcommand("milestone-report").unwrap().is_hide_set());
+        assert!(!queue
+            .find_subcommand("milestone-report")
+            .unwrap()
+            .is_hide_set());
     }
 
     #[test]
@@ -3066,7 +3071,9 @@ mod tests {
             QueueCommands::Recheck { actor, .. } => assert_eq!(actor, Some(Actor::Person)),
             _ => panic!("expected recheck"),
         }
-        assert!(Cli::try_parse_from(["conductor", "queue", "approve", "7", "--actor", "bot"]).is_err());
+        assert!(
+            Cli::try_parse_from(["conductor", "queue", "approve", "7", "--actor", "bot"]).is_err()
+        );
     }
 
     #[test]

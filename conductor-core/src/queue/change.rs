@@ -16,7 +16,7 @@ use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
+use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};

@@ -622,8 +622,15 @@ fn passes_the_note_on(answer: crate::queue::GateAnswer<'_>) {
     let conn = crate::db::open_database(&db_path).unwrap();
     let gate = wait_for_gate(&db_path, &run_id);
 
-    let answered =
-        crate::queue::answer_gate(&conn, &run_id, Some(&gate.id), "alice", answer, crate::queue::Actor::Person).unwrap();
+    let answered = crate::queue::answer_gate(
+        &conn,
+        &run_id,
+        Some(&gate.id),
+        "alice",
+        answer,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert_eq!(answered.step_id, gate.id);
     assert_eq!(answered.after, crate::queue::AfterAnswer::Continues);
 
@@ -717,7 +724,14 @@ fn answer(
     by: &str,
     answer: crate::queue::GateAnswer<'_>,
 ) -> crate::error::Result<crate::queue::AnsweredGate> {
-    crate::queue::answer_gate(conn, "run1", step_id, by, answer, crate::queue::Actor::Person)
+    crate::queue::answer_gate(
+        conn,
+        "run1",
+        step_id,
+        by,
+        answer,
+        crate::queue::Actor::Person,
+    )
 }
 
 fn refusal(
@@ -866,7 +880,14 @@ fn an_answer_that_names_no_waiting_gate_of_the_run_changes_nothing() {
         }
     }
 
-    let unknown_run = crate::queue::answer_gate(&conn, "nope", Some("plan-id"), "bob", APPROVE, crate::queue::Actor::Person);
+    let unknown_run = crate::queue::answer_gate(
+        &conn,
+        "nope",
+        Some("plan-id"),
+        "bob",
+        APPROVE,
+        crate::queue::Actor::Person,
+    );
     assert!(matches!(
         unknown_run,
         Err(crate::error::ConductorError::WorkflowRunNotFound { .. })

@@ -438,7 +438,11 @@ async fn runkons_changes_of_the_queue_are_served() {
     // Marked again, within conductor's limits.
     let before: i64 = server
         .conn
-        .query_row("SELECT COALESCE(MAX(rowid), 0) FROM queue_actions", [], |r| r.get(0))
+        .query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM queue_actions",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let path = server.item_path(fx::BEING_FIXED, "/fixing");
     let until = (server.now + chrono::Duration::hours(2)).to_rfc3339();
@@ -459,11 +463,18 @@ async fn runkons_changes_of_the_queue_are_served() {
         .collect::<Result<_, _>>()
         .unwrap();
     let person = |kind: &str, note: Option<&str>| {
-        ("person".to_string(), kind.to_string(), note.map(str::to_string))
+        (
+            "person".to_string(),
+            kind.to_string(),
+            note.map(str::to_string),
+        )
     };
     assert_eq!(
         recorded,
-        [person("fixing", Some("on it again")), person("fixing_clear", None)]
+        [
+            person("fixing", Some("on it again")),
+            person("fixing_clear", None)
+        ]
     );
 
     let items = json!({"items": [server.fixture.item(fx::BEING_FIXED), failed]});

@@ -17,7 +17,7 @@ use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
+use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
@@ -645,8 +645,10 @@ mod tests {
     /// every step as it was.
     fn refused_by_ticket(conn: &Connection, ticket: &str, step_id: Option<&str>) -> ConductorError {
         let before = steps(conn);
-        let rejected = answer_item_gate(conn, ticket, step_id, "cli", REJECT, Actor::Person).unwrap_err();
-        let approved = answer_item_gate(conn, ticket, step_id, "cli", APPROVE, Actor::Person).unwrap_err();
+        let rejected =
+            answer_item_gate(conn, ticket, step_id, "cli", REJECT, Actor::Person).unwrap_err();
+        let approved =
+            answer_item_gate(conn, ticket, step_id, "cli", APPROVE, Actor::Person).unwrap_err();
         assert_eq!(rejected.to_string(), approved.to_string());
         assert_eq!(steps(conn), before);
         approved
@@ -707,7 +709,8 @@ mod tests {
                 .unwrap();
 
                 let named = Some(" the-gate ");
-                let gate = answer_item_gate(&conn, "repo-r1#1", named, "me", answer, Actor::Person).unwrap();
+                let gate = answer_item_gate(&conn, "repo-r1#1", named, "me", answer, Actor::Person)
+                    .unwrap();
                 assert_eq!(gate.run_id, holder);
                 assert_eq!(gate.step_id, "the-gate");
                 let answered = step("the-gate", status, Some("me"));
@@ -724,7 +727,8 @@ mod tests {
         ] {
             let conn = create_test_conn();
             at_two_gates(&conn);
-            let gate = answer_item_gate(&conn, "1", Some(named), "me", APPROVE, Actor::Person).unwrap();
+            let gate =
+                answer_item_gate(&conn, "1", Some(named), "me", APPROVE, Actor::Person).unwrap();
             assert_eq!(gate.run_id, holder);
             assert!(steps(&conn).contains(&step(other, "waiting", None)));
         }
@@ -742,7 +746,8 @@ mod tests {
                 let answered = step("ci", status, Some("me"));
                 assert_eq!(steps(&conn), [answered], "{gate_type}");
 
-                let late = answer_gate(&conn, "run1", Some("ci"), "you", APPROVE, Actor::Person).unwrap_err();
+                let late = answer_gate(&conn, "run1", Some("ci"), "you", APPROVE, Actor::Person)
+                    .unwrap_err();
                 assert_eq!(refusal(late).code(), "gate_already_answered");
             }
         }
@@ -798,7 +803,15 @@ mod tests {
         run(&conn, "ended", "iterate-pr", "failed", Some("ticket"));
         gate(&conn, "ended-gate", "ended", "human_review", "waiting");
         gate(&conn, "answered", "ticket", "human_review", "waiting");
-        answer_gate(&conn, "ticket", Some("answered"), "alice", APPROVE, Actor::Person).unwrap();
+        answer_gate(
+            &conn,
+            "ticket",
+            Some("answered"),
+            "alice",
+            APPROVE,
+            Actor::Person,
+        )
+        .unwrap();
 
         for (step_id, code, says) in [
             (None, "gate_step_id_required", "must name its gate"),
@@ -891,7 +904,16 @@ mod tests {
             conn,
             "SELECT actor, kind, item_id, run_id, step_id, note FROM queue_actions ORDER BY id",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .unwrap()
     }
@@ -916,7 +938,14 @@ mod tests {
             answer_gate(&conn, &run, Some(&step), "cli", answer, actor).unwrap();
             assert_eq!(
                 actions(&conn),
-                [(actor.as_str().to_string(), kind.to_string(), Some(item), run, step, note)]
+                [(
+                    actor.as_str().to_string(),
+                    kind.to_string(),
+                    Some(item),
+                    run,
+                    step,
+                    note
+                )]
             );
         }
     }

@@ -2116,9 +2116,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert_eq!(item.merge_run_id, None);
 
     // Not parked: refused, with its state.
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("is pending, not waiting for a sign-off"),
         "{err}"
@@ -2132,9 +2138,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
         Some("checks failing"),
     )
     .unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("it failed for another reason (checks failing)"),
         "{err}"
@@ -2151,9 +2163,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("has no `sign_off` input"), "{err}");
     assert_eq!(
         resolve_item(&f.conn, "alpha#1").unwrap().state,
@@ -2170,7 +2188,14 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let approval = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person).unwrap();
+    let approval = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     assert!(!approval.check_overridden && approval.passed_over.is_empty());
     let approved = approval.item;
     assert_eq!(approved.state, QueueState::Approved);
@@ -2178,9 +2203,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert_eq!(approved.parked_reason, None);
 
     // A second approve finds it approved already.
-    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person)
-        .unwrap_err()
-        .to_string();
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &FakeLookup::default(),
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("is approved"), "{err}");
 }
 
@@ -3297,7 +3328,13 @@ mod unresolved_blockers {
     }
 
     fn approve(f: &Fixture) -> Result<Approval> {
-        approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default(), crate::queue::Actor::Person)
+        approve_item(
+            &f.conn,
+            &f.config,
+            "alpha#1",
+            &FakeLookup::default(),
+            crate::queue::Actor::Person,
+        )
     }
 
     #[test]

@@ -988,7 +988,14 @@ fn a_database_of_0_35_opens_with_its_queue_unchanged() {
 
     // And its failed item can be retried.
     let request = queue::RetryRequest::StartOver;
-    queue::retry_item(&conn, "alpha#1", &request, &queue::GhIssueCloser, crate::queue::Actor::Person).unwrap();
+    queue::retry_item(
+        &conn,
+        "alpha#1",
+        &request,
+        &queue::GhIssueCloser,
+        crate::queue::Actor::Person,
+    )
+    .unwrap();
     let retried = queue::get_item(&conn, &items[1].id).unwrap();
     assert_eq!(retried.state, QueueState::Pending);
     assert_eq!(retried.parked_reason, None);

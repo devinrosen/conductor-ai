@@ -42,7 +42,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
-use super::actor::{record_action, QueueActionKind, ActionRecord, Actor};
+use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -278,7 +278,13 @@ impl ChangeMade {
             }
         };
         record.detail = self.detail.clone();
-        record_action(conn, actor, self.kind, record.with_note(self.note.as_deref()), now);
+        record_action(
+            conn,
+            actor,
+            self.kind,
+            record.with_note(self.note.as_deref()),
+            now,
+        );
     }
 }
 
@@ -343,7 +349,9 @@ impl Changes {
             note: note.cloned(),
         };
         *lock(&self.noted) = match action {
-            ItemAction::MarkBeingFixed { note, .. } => Some(noted(QueueActionKind::Fixing, Some(note))),
+            ItemAction::MarkBeingFixed { note, .. } => {
+                Some(noted(QueueActionKind::Fixing, Some(note)))
+            }
             ItemAction::ClearBeingFixed => Some(noted(QueueActionKind::FixingClear, None)),
             _ => None,
         };
