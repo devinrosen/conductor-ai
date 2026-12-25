@@ -3,8 +3,9 @@
 # and say whether a check that already passed there may be skipped (#4022).
 #
 # ticket-to-pr writes the section when it opens the PR, and update-pr-smokes.sh rewrites it
-# after each iterate-pr and quick-fix-pr push. When verify recorded the commit it tested, the
-# section carries two HTML comments:
+# after each iterate-pr and quick-fix-pr push, and after a verify at approval that passed with
+# nothing to push, then only for exactly the PR's head on a clean tree (#4412). When verify
+# recorded the commit it tested, the section carries two HTML comments:
 #   <!-- conductor:verified-sha <full sha> -->
 #   <!-- conductor:verified-passed <JSON array of the names of the checks that passed> -->
 # Only the comments inside `## Verification` (its heading to the next `## ` heading or a
