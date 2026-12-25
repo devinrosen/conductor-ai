@@ -21,6 +21,7 @@ use crate::fallback::app_router;
 use crate::state::AppState;
 use crate::{
     milestone_sync, pool_assignments, pools, queue_routes, reaper, step_progress, tailscale,
+    ticket_sync,
 };
 
 /// The options of `conductor server run`.
@@ -174,6 +175,9 @@ async fn serve(options: Options) -> Result<()> {
 
     // Every 30 seconds: reap orphaned runs and stale worktrees, and notify about ended runs.
     reaper::spawn(state.clone());
+
+    // Shortly after startup and then every `sync_interval_minutes`: sync every repo's tickets.
+    let _ = ticket_sync::spawn(&state).await;
 
     // Spawn a 2-second background poller that emits AgentStep SSE events for
     // each new agent_run_events row written by running CLI agents.

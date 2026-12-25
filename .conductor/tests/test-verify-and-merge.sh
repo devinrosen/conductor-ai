@@ -964,6 +964,26 @@ assert_jq ".head_sha == \"$merged\" and .head_sha != \"$head\" and .pr_number ==
 assert_jq '.required_checks == "Clippy,Test,Docs" and .linked_issues == "1 2"'
 assert_eq "$merged" "$(git rev-parse HEAD)" "local head unchanged"
 
+case_begin "a base merge made at approval: check-pr-ready pushes nothing and the review counts for the merged head"
+new_case
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+# ci-at-approval's own step (#4417), on the reviewed commit.
+run_script merge-base-at-approval.sh FEATURE_BASE_BRANCH=release/0.22.2 HEAD_SHA="$head" DRY_RUN=false
+assert_exit 0
+assert_marker base_merged
+merged=$(git rev-parse HEAD)
+[ "$merged" != "$head" ] || fail "merge-base-at-approval made no merge"
+pushed=$(git -C "$origin" rev-parse refs/heads/feature)
+assert_eq "$merged" "$pushed" "origin's feature after the approval's merge"
+set_pr ".headRefOid = \"$merged\""
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker base_merged
+assert_no_marker needs_rereview
+assert_jq ".head_sha == \"$merged\" and .merged_from == \"$head\""
+assert_eq "$pushed" "$(git -C "$origin" rev-parse refs/heads/feature)" "origin's feature after check-pr-ready"
+assert_eq "$merged" "$(git rev-parse HEAD)" "local head"
+
 case_begin "earlier base merge, AUTO_REREVIEW=false: still predates head"
 merged_head_case
 run_ready
