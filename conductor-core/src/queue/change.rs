@@ -707,27 +707,22 @@ pub fn pause_queue_reporting(
         .collect();
     let mut own = super::pause::read_own_pause(conn)?;
     let pause = if except.is_empty() {
-        let paused = on_queue(conn)?
-            .pause(&runkon_request, now)
-            .map_err(|e| {
-                let limit = e
-                    .refusal()
-                    .filter(|r| r.code == RefusalCode::InvalidPause)
-                    .map(|r| r.message.trim_start_matches("invalid pause: "));
-                match limit {
-                    Some(why) => ConductorError::InvalidInput(why.to_string()),
-                    None => in_words(e),
-                }
-            })?;
+        let paused = on_queue(conn)?.pause(&runkon_request, now).map_err(|e| {
+            let limit = e
+                .refusal()
+                .filter(|r| r.code == RefusalCode::InvalidPause)
+                .map(|r| r.message.trim_start_matches("invalid pause: "));
+            match limit {
+                Some(why) => ConductorError::InvalidInput(why.to_string()),
+                None => in_words(e),
+            }
+        })?;
         own.except.clear();
         QueuePause::from_runkon(&paused.pause)
     } else {
-        let checked = runkon_queue::Pause::new(runkon_request.reason.clone(), now);
-        let checked = match runkon_request.until {
-            Some(until) => checked.until(until),
-            None => checked,
-        };
-        if let Some(why) = super::pause::over_limit(&checked, now) {
+        if let Some(why) =
+            super::pause::over_limit(&runkon_request.reason, runkon_request.until, now)
+        {
             return Err(ConductorError::InvalidInput(why));
         }
         // runkon's runner doesn't ask about an item its pause holds, so it mustn't hold one.

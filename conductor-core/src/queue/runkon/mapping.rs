@@ -173,8 +173,6 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         claim: None,
         attempts: Vec::new(),
         max_attempts: MAX_ATTEMPTS,
-        // The queue's own: a command keeps the stored records ([`super::super::store`]).
-        send_backs: Vec::new(),
         claim_generation: 0,
         revision: 0,
         unique_key: Some(item.ticket_id.clone()),
