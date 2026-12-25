@@ -91,37 +91,54 @@ is_clean_base_merge() {
   [ "${tree}" = "$(git rev-parse "$1^{tree}")" ]
 }
 
-# File names are read NUL-terminated, so git doesn't quote unusual ones; a newline in a name
-# becomes "?".
-hand_changed_files() {
-  local parents out tree conflicted changed rc=0
-  HAND_CHANGED_FILES=""
+# _merge_of COMMIT — git's own merge of the two parents of COMMIT. Sets MERGE_PARENTS (the
+# commit and its two parents), MERGE_TREE and MERGE_CONFLICTED (the conflicted file names, one
+# per line), or BASE_MERGE_ERROR and returns 1. File names are read NUL-terminated, so git
+# doesn't quote unusual ones; a newline in a name becomes "?". The merge style keeps git's
+# regions to the two labelled markers and the separator; it changes no file name.
+_merge_of() {
+  local out rc=0
+  MERGE_TREE=""
+  MERGE_CONFLICTED=""
   BASE_MERGE_ERROR=""
-  parents=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${parents}"; return 1; }
-  read -r -a parents <<<"${parents}"
-  if [ "${#parents[@]}" -ne 3 ]; then
+  out=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${out}"; return 1; }
+  read -r -a MERGE_PARENTS <<<"${out}"
+  if [ "${#MERGE_PARENTS[@]}" -ne 3 ]; then
     BASE_MERGE_ERROR="${1:0:7} is not a merge of two commits"
     return 1
   fi
   # Prints the tree, then the conflicted files. Exits 1 on a conflict and higher on an error.
   out=$(set -o pipefail
-    git merge-tree --write-tree -z --name-only --no-messages "${parents[1]}" "${parents[2]}" 2>/dev/null \
-      | tr '\n\0' '?\n') || rc=$?
-  tree="${out%%$'\n'*}"
-  if [ "${rc}" -gt 1 ] || ! [[ "${tree}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    git -c merge.conflictStyle=merge merge-tree --write-tree -z --name-only --no-messages \
+      "${MERGE_PARENTS[1]}" "${MERGE_PARENTS[2]}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
+  MERGE_TREE="${out%%$'\n'*}"
+  if [ "${rc}" -gt 1 ] || ! [[ "${MERGE_TREE}" =~ ^[0-9a-f]{40,64}$ ]]; then
     BASE_MERGE_ERROR="git merge-tree exited ${rc} (this needs git 2.38 or later)"
     return 1
   fi
-  conflicted=""
-  [ "${out}" = "${tree}" ] || conflicted="${out#*$'\n'}"
-  rc=0
-  changed=$(set -o pipefail
-    git diff-tree -r -z --no-renames --name-only "${tree}" "$1^{tree}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
+  [ "${out}" = "${MERGE_TREE}" ] || MERGE_CONFLICTED="${out#*$'\n'}"
+}
+
+# _merge_diff_z FORMAT COMMIT — git's merge (MERGE_TREE) against COMMIT's tree, NUL-terminated;
+# FORMAT is --name-only or --name-status. Sets BASE_MERGE_ERROR and returns 1 on a failure.
+_merge_diff_z() {
+  local rc=0
+  git diff-tree -r -z --no-renames "$1" "${MERGE_TREE}" "$2^{tree}" 2>/dev/null || rc=$?
   if [ "${rc}" -ne 0 ]; then
     BASE_MERGE_ERROR="git diff-tree exited ${rc}"
     return 1
   fi
-  HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${conflicted}" "${changed}" | awk 'NF' | sort -u)
+}
+
+hand_changed_files() {
+  local changed
+  HAND_CHANGED_FILES=""
+  _merge_of "$1" || return 1
+  changed=$(set -o pipefail; _merge_diff_z --name-only "$1" | tr '\n\0' '?\n') || {
+    BASE_MERGE_ERROR="git diff-tree failed"
+    return 1
+  }
+  HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${MERGE_CONFLICTED}" "${changed}" | awk 'NF' | sort -u)
 }
 
 # _outside_count P1 P2 MODE REGIONS_FILE [DIFF_FILE] — prints "LOST CHANGED BINARY" for one
@@ -171,36 +188,16 @@ _outside_count() {
 }
 
 outside_conflict_changes() {
-  local parents out tree conflicted status path name blob diff lost changed binary
-  local nl=$'\n' tab=$'\t' rc=0 scratch
+  local parents tree conflicted status path name blob diff lost changed binary
+  local nl=$'\n' tab=$'\t' scratch
   OUTSIDE_LOST=""
   OUTSIDE_CHANGED=""
-  BASE_MERGE_ERROR=""
-  parents=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${parents}"; return 1; }
-  read -r -a parents <<<"${parents}"
-  if [ "${#parents[@]}" -ne 3 ]; then
-    BASE_MERGE_ERROR="${1:0:7} is not a merge of two commits"
-    return 1
-  fi
-  # The merge style keeps git's regions to the two labelled markers and the separator.
-  out=$(set -o pipefail
-    git -c merge.conflictStyle=merge merge-tree --write-tree -z --name-only --no-messages \
-      "${parents[1]}" "${parents[2]}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
-  tree="${out%%$'\n'*}"
-  if [ "${rc}" -gt 1 ] || ! [[ "${tree}" =~ ^[0-9a-f]{40,64}$ ]]; then
-    BASE_MERGE_ERROR="git merge-tree exited ${rc} (this needs git 2.38 or later)"
-    return 1
-  fi
-  conflicted=""
-  [ "${out}" = "${tree}" ] || conflicted="${out#*$'\n'}"
+  _merge_of "$1" || return 1
+  parents=("${MERGE_PARENTS[@]}")
+  tree="${MERGE_TREE}"
+  conflicted="${MERGE_CONFLICTED}"
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/outside_conflicts.XXXXXX") || { BASE_MERGE_ERROR="mktemp failed"; return 1; }
-  rc=0
-  git diff-tree -r -z --no-renames --name-status "${tree}" "$1^{tree}" > "${scratch}/status" 2>/dev/null || rc=$?
-  if [ "${rc}" -ne 0 ]; then
-    rm -rf "${scratch}"
-    BASE_MERGE_ERROR="git diff-tree exited ${rc}"
-    return 1
-  fi
+  _merge_diff_z --name-status "$1" > "${scratch}/status" || { rm -rf "${scratch}"; return 1; }
   while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     name=$(printf '%s' "${path}" | tr '\n' '?')
     lost=0 changed=0 binary=0
