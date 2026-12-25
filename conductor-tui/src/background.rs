@@ -923,13 +923,31 @@ pub fn spawn_ticket_sync_once(tx: BackgroundSender) {
 /// Sync all repos with [`conductor_core::tickets::sync_all_repos`], sending an action for each
 /// source. Stops when the channel is closed.
 fn sync_all_tickets(tx: &BackgroundSender, db: &Path) {
-    let Ok(conn) = open_database(db) else { return };
-    let Ok(config) = load_config() else { return };
+    let conn = match open_database(db) {
+        Ok(conn) => conn,
+        Err(e) => {
+            return report_sync_setup_failure(tx, format!("opening {} failed: {e}", db.display()))
+        }
+    };
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(e) => return report_sync_setup_failure(tx, format!("loading config failed: {e}")),
+    };
     if let Err(e) =
         conductor_core::tickets::sync_all_repos(&conn, &config, |s| send_source_sync(tx, s))
     {
         tracing::warn!("ticket sync failed: {e}");
     }
+}
+
+/// Log why a ticket sync couldn't start and tell the TUI, so a broken config or database path
+/// doesn't stop the periodic sync without a trace.
+fn report_sync_setup_failure(tx: &BackgroundSender, error: String) {
+    tracing::warn!("ticket sync: {error}");
+    tx.send(Action::TicketSyncFailed {
+        repo_slug: "all repos".to_string(),
+        error,
+    });
 }
 
 /// The action that reports one source's sync.

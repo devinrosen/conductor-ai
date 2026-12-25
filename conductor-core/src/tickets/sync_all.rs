@@ -170,9 +170,23 @@ pub fn sync_repo_sources(
     let token = token.as_deref();
     let remote_url = fetch.current_remote(conn, repo, token);
 
-    let stored = IssueSourceManager::new(conn)
-        .list(repo.id)
-        .unwrap_or_default();
+    let stored = match IssueSourceManager::new(conn).list(repo.id) {
+        Ok(stored) => stored,
+        Err(e) => {
+            let sync = SourceSync {
+                repo_id: repo.id.to_string(),
+                repo_slug: repo.slug.to_string(),
+                source_type: "issue sources".to_string(),
+                result: Err(format!(
+                    "listing issue sources of {} failed: {e}",
+                    repo.slug
+                )),
+            };
+            let flow = on_source(&sync);
+            out.push(sync);
+            return flow;
+        }
+    };
     let sources: Vec<(String, std::result::Result<TicketSource, String>)> = if stored.is_empty() {
         match github::parse_github_remote(&remote_url) {
             Some((owner, name)) => vec![(
@@ -572,6 +586,26 @@ mod tests {
         })
         .unwrap();
         assert!(!again.changed());
+    }
+
+    #[test]
+    fn a_failed_issue_source_listing_is_reported_and_not_synced_from_the_remote() {
+        let conn = create_test_conn();
+        two_repos(&conn);
+        conn.execute_batch("DROP TABLE repo_issue_sources;")
+            .unwrap();
+        let fetch = StubFetch::new();
+        let round = sync_all_repos_with(&conn, &Config::default(), &fetch, |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(round.sources.len(), 2);
+        for s in &round.sources {
+            let e = s.result.as_ref().unwrap_err();
+            assert!(e.contains("listing issue sources of"), "{e}");
+        }
+        assert_eq!(fetch.fetches.get(), 0);
+        assert_eq!(ticket_count(&conn, "ra"), 0);
     }
 
     #[test]
