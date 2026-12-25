@@ -25,13 +25,14 @@ use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL, COMPUTE_POOL, EXTER
 use super::super::pool_store::RunPoolStore;
 use super::super::run_loop::{self, Started};
 use super::super::{DriverReport, QueueDriver, QueueLauncher, RunRequest};
-use super::{decision, FakeBaseCheck, FakeLookup};
+use super::{decision, FakeBaseCheck, FakeLookup, GitHub};
 use crate::agent::AgentManager;
 use crate::config::Config;
 use crate::db::{open_database, query_collect};
 use crate::error::{ConductorError, Result};
 use crate::needs_you::needs_you;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
+use crate::queue::ops::{ItemFilter, SettledQueue};
 use crate::queue::pools;
 use crate::queue::runner::{clear_holds, runner_status, MERGE_WORKFLOW};
 use crate::queue::store::Stores;
@@ -700,6 +701,8 @@ struct World {
     config: Config,
     conn: Connection,
     engines: Arc<Engines>,
+    /// What the runner's lookup hears from GitHub.
+    github: Arc<Mutex<GitHub>>,
     driver: RefCell<QueueDriver>,
     now: Cell<DateTime<Utc>>,
     /// The pools whose size goes below what is taken ([`World::expect_over`]), with how many
@@ -783,11 +786,21 @@ fn approve_review(conn: &Connection, worktree: &str, run_id: &str) {
 
 /// Start the queue runner of `conn`'s database, as `conductor queue run` does.
 fn start_runner(conn: &Connection, config: &Config, engines: &Arc<Engines>) -> Started {
+    start_runner_with(conn, config, engines, Arc::default())
+}
+
+/// [`start_runner`], with its lookup asking `github`.
+fn start_runner_with(
+    conn: &Connection,
+    config: &Config,
+    engines: &Arc<Engines>,
+    github: Arc<Mutex<GitHub>>,
+) -> Started {
     run_loop::start_driver(
         conn,
         config,
         engines.clone(),
-        Box::new(FakeLookup(Arc::default())),
+        Box::new(FakeLookup(github)),
         std::process::id(),
         "test",
     )
@@ -818,7 +831,9 @@ impl World {
         drop(conn);
 
         let conn = open_database(&db).unwrap();
-        let Started::Runner(driver) = start_runner(&conn, &config, &engines) else {
+        let github: Arc<Mutex<GitHub>> = Arc::default();
+        let Started::Runner(driver) = start_runner_with(&conn, &config, &engines, github.clone())
+        else {
             panic!("no runner is live yet");
         };
         let now = Utc::now();
@@ -829,6 +844,7 @@ impl World {
             config,
             conn,
             engines,
+            github,
             driver: RefCell::new(*driver),
             now: Cell::new(now),
             over: RefCell::default(),
@@ -2414,6 +2430,227 @@ fn the_runner_stores_whether_a_ticket_is_blocked() {
     assert_eq!(w.item(&free).state, QueueState::Running);
     assert!(unblocked(&blocked));
     assert_eq!(w.item(&blocked).state, QueueState::Ready);
+}
+
+/// Ticket `n` of alpha, which isn't in the queue, blocks the item `id` (#4399).
+fn block_from_outside(w: &World, id: &str, n: &str) {
+    let blocker = ticket(&w.conn, n);
+    insert_blocks_edge(&w.conn, &blocker.id, &w.item(id).ticket_id);
+}
+
+/// The blockers of `id` as a read that asks GitHub nothing lists them: `snapshot`, which the API,
+/// the app and the live events go by.
+fn stored_blockers(w: &World, id: &str) -> Vec<String> {
+    let entry = w.entry(id);
+    entry.waiting_on.iter().map(|b| b.source_id.clone()).collect()
+}
+
+/// GitHub says issue `n` is closed as completed, or not.
+fn close_completed(w: &World, n: &str, closed: bool) {
+    let mut github = w.github.lock().unwrap();
+    if closed {
+        github.closed_completed.insert(n.to_string());
+    } else {
+        github.closed_completed.remove(n);
+    }
+}
+
+/// `queue pause`.
+fn pause(w: &World) {
+    let request = crate::queue::PauseRequest {
+        reason: Some("cutting a release".into()),
+        ..Default::default()
+    };
+    crate::queue::pause_queue(&w.conn, &request, w.now.get()).unwrap();
+}
+
+/// The state of `id`'s ready check.
+fn check_of(w: &World, id: &str) -> Option<crate::queue::CheckState> {
+    w.item(id).check.map(|check| check.state)
+}
+
+/// `id` as the API's `GET /api/queue/items/{id}` answers: runkon's wait and conductor's detail,
+/// in JSON.
+fn api_item(w: &World, id: &str) -> (Option<runkon_queue::Wait>, serde_json::Value) {
+    let db = w.dir.path().join("conductor.db");
+    let queue = SettledQueue::open(&db, w.config.clone(), ItemFilter::Open).unwrap();
+    let view = queue.ops().unwrap().get(id, w.now.get()).unwrap();
+    (view.wait, serde_json::to_value(&view.detail).unwrap())
+}
+
+/// The ticket numbers in the `waiting_on` of a JSON item.
+fn json_blockers(item: &serde_json::Value) -> Vec<String> {
+    let listed = item["waiting_on"].as_array().unwrap();
+    listed
+        .iter()
+        .map(|b| b["ticket"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A pending ticket whose check is due and that two GitHub tickets outside the queue block: once
+/// GitHub says one is closed as completed, a runner pass stores that, and the stored read lists
+/// only the other.
+#[test]
+fn a_due_check_keeps_which_blockers_github_says_are_done() {
+    let w = World::new(1);
+    let id = w.add_with("1", true);
+    block_from_outside(&w, &id, "7");
+    block_from_outside(&w, &id, "8");
+    close_completed(&w, "7", true);
+    assert_eq!(stored_blockers(&w, &id), ["7", "8"], "nothing asked yet");
+
+    w.poll();
+    assert_eq!(w.item(&id).state, QueueState::Pending);
+    assert!(matches!(
+        check_of(&w, &id),
+        Some(crate::queue::CheckState::Due | crate::queue::CheckState::Checking)
+    ));
+    assert_eq!(stored_blockers(&w, &id), ["8"]);
+}
+
+/// The same while the queue is paused: the pass stores the answer and starts nothing.
+#[test]
+fn blocker_answers_are_kept_while_the_queue_is_paused() {
+    let w = World::new(1);
+    pause(&w);
+    let id = w.add_with("1", true);
+    block_from_outside(&w, &id, "7");
+    block_from_outside(&w, &id, "8");
+    close_completed(&w, "7", true);
+    assert_eq!(stored_blockers(&w, &id), ["7", "8"]);
+
+    w.poll();
+    w.poll_after(61);
+    assert_eq!(stored_blockers(&w, &id), ["8"]);
+    assert!(w.engines.state().created.is_empty(), "a pause starts nothing");
+    assert_eq!(w.item(&id).state, QueueState::Pending);
+    assert_eq!(check_of(&w, &id), Some(crate::queue::CheckState::Due));
+}
+
+/// With both blockers done, the item waits for its ready check and names no blocker: in the
+/// stored read, in its wait and in the API's.
+#[test]
+fn with_every_blocker_done_the_wait_is_the_ready_check() {
+    for paused in [false, true] {
+        let w = World::new(1);
+        if paused {
+            pause(&w);
+        }
+        let id = w.add_with("1", true);
+        block_from_outside(&w, &id, "7");
+        block_from_outside(&w, &id, "8");
+        close_completed(&w, "7", true);
+        close_completed(&w, "8", true);
+        w.poll();
+
+        let entry = w.entry(&id);
+        assert_eq!(entry.waiting_on, Vec::new(), "paused: {paused}");
+        assert_eq!(entry.item.state, QueueState::Pending);
+        let check = check_of(&w, &id);
+        if paused {
+            assert_eq!(check, Some(crate::queue::CheckState::Due));
+            assert!(
+                matches!(
+                    entry.wait,
+                    Some(Wait::Resource(ResourceWait::QueuePaused { .. }))
+                ),
+                "{:?}",
+                entry.wait
+            );
+        } else {
+            assert!(matches!(
+                check,
+                Some(crate::queue::CheckState::Due | crate::queue::CheckState::Checking)
+            ));
+            assert!(
+                !matches!(
+                    entry.wait,
+                    Some(Wait::Resource(ResourceWait::Blocker { .. }))
+                ),
+                "{:?}",
+                entry.wait
+            );
+        }
+
+        let (wait, detail) = api_item(&w, &id);
+        assert_eq!(json_blockers(&detail), Vec::<String>::new());
+        match &wait {
+            Some(runkon_queue::Wait::Blocker { .. }) => panic!("waits for a blocker: {wait:?}"),
+            // Its check's place, when it waits for one.
+            Some(runkon_queue::Wait::Slot { pool, .. }) => {
+                assert_eq!(*pool, PoolKey::new(CHECK_POOL))
+            }
+            _ => {}
+        }
+        // The API's detail says the check is what is left.
+        let shown = detail["check"]["state"].as_str().unwrap();
+        if paused {
+            assert_eq!(shown, "due");
+        } else {
+            assert!(["due", "checking"].contains(&shown), "{shown}");
+        }
+    }
+}
+
+/// A lookup that fails keeps what was stored, and a blocker that is reopened is listed again
+/// after the next lookup.
+#[test]
+fn a_failed_lookup_keeps_what_was_stored_and_a_reopened_blocker_comes_back() {
+    let w = World::new(1);
+    let id = w.add_with("1", true);
+    block_from_outside(&w, &id, "7");
+    block_from_outside(&w, &id, "8");
+    close_completed(&w, "7", true);
+    w.poll();
+    assert_eq!(stored_blockers(&w, &id), ["8"]);
+
+    w.github.lock().unwrap().failing_closed.insert("7".into());
+    w.poll_after(61);
+    assert_eq!(stored_blockers(&w, &id), ["8"], "kept after a failed lookup");
+
+    w.github.lock().unwrap().failing_closed.clear();
+    close_completed(&w, "7", false);
+    w.poll_after(61);
+    assert_eq!(stored_blockers(&w, &id), ["7", "8"], "reopened");
+}
+
+/// After a pass, the API's answer and `conductor queue status`, which asks GitHub itself, list the
+/// same blockers.
+#[test]
+fn queue_status_and_the_api_list_the_same_blockers() {
+    let w = World::new(1);
+    let id = w.add_with("1", true);
+    block_from_outside(&w, &id, "7");
+    block_from_outside(&w, &id, "8");
+    close_completed(&w, "7", true);
+    w.poll();
+
+    let (wait, detail) = api_item(&w, &id);
+    let api = json_blockers(&detail);
+
+    // What `conductor queue status --json` runs, with the runner's GitHub.
+    let lookup = FakeLookup(w.github.clone());
+    let read = crate::queue::refresh_queue(&w.conn, &w.config, &lookup).unwrap();
+    let status = crate::queue::status_json(&read.entries, &read.runner.unwrap());
+    let item = status["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(json_blockers(item), ["8"]);
+    assert_eq!(api, json_blockers(item));
+    // And runkon's wait of the API names that one only.
+    let label = w.entry(&id).waiting_on[0].label();
+    match wait {
+        Some(runkon_queue::Wait::Blocker { blockers }) => {
+            let labels: Vec<String> = blockers.into_iter().map(|b| b.label).collect();
+            assert_eq!(labels, [label]);
+        }
+        // Its check runs: runkon says nothing of an item it works on.
+        None => {}
+        other => panic!("waits for {other:?}"),
+    }
 }
 
 #[test]

@@ -187,6 +187,7 @@ impl Db {
             fix_from_note: None,
             base_conflict: None,
             send_backs: Vec::new(),
+            done_blockers: Vec::new(),
         };
         change(&mut row);
         row
@@ -251,6 +252,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         fix_from_note,
         base_conflict,
         send_backs,
+        done_blockers,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -281,6 +283,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("transient_retry_at", format!("{transient_retry_at:?}")),
         ("fix_from_note", format!("{fix_from_note:?}")),
         ("send_backs", format!("{send_backs:?}")),
+        ("done_blockers", format!("{done_blockers:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(

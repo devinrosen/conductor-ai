@@ -476,13 +476,17 @@ fn answer_open_gate(conn: &Connection, run_id: &str, approve: bool) -> AfterAnsw
         .after
 }
 
-/// What GitHub says about PRs. Nothing closes an issue.
+/// What GitHub says about PRs. Only the issues in `closed_completed` are closed.
 #[derive(Default)]
 struct GitHub {
     merged_prs: HashSet<i64>,
     merged_branches: HashSet<String>,
     closed_prs: HashSet<i64>,
     fails: bool,
+    /// The issues, by number, closed as completed (#4399).
+    closed_completed: HashSet<String>,
+    /// The issues, by number, whose state can't be read: asking fails.
+    failing_closed: HashSet<String>,
     /// `(pr, branch, base)` of each question whether an item's own PR merged.
     asked: Vec<(Option<i64>, Option<String>, String)>,
     forgets: u32,
@@ -510,8 +514,12 @@ impl MergeLookup for FakeLookup {
     }
     fn closed_as_completed(&self, repo: &Repo, source_id: &str) -> Result<bool> {
         let what = format!("closed {source_id}");
-        self.0.lock().unwrap().fetch(repo, what);
-        Ok(false)
+        let mut github = self.0.lock().unwrap();
+        github.fetch(repo, what);
+        if github.failing_closed.contains(source_id) {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(github.closed_completed.contains(source_id))
     }
     fn merged_pr_of(
         &self,
