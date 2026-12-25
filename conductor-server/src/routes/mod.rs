@@ -6,6 +6,7 @@ pub mod needs_you;
 pub mod queue;
 pub mod repos;
 pub mod sessions;
+pub mod tickets;
 pub mod workflows;
 pub mod worktrees;
 
@@ -29,7 +30,7 @@ pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiE
 /// The routes for the iPhone app, plus `/health`, without those of the pools, which are runkon's
 /// ([`crate::pools::router`]) or have their rules ([`crate::pool_assignments::router`]), and
 /// those of the queue but its report, which are runkon's too or have the queue's rules
-/// ([`crate::queue_routes::router`]). A new
+/// ([`crate::queue_routes::router`]), as `POST /api/tickets/sync` ([`tickets::router`]) has. A new
 /// route also needs an entry in `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`. After any change to a route, its
 /// parameters or its responses, run `cargo run --bin gen-api-docs` and commit `docs/api/`.
 pub fn api_router() -> Router<AppState> {

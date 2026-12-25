@@ -21,7 +21,7 @@ use conductor_core::queue::{self, CheckState, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_core::test_helpers::{
-    database_of_0_35, insert_test_pushback_gate, open_test_db_file,
+    database_of_0_35, insert_test_pushback_gate, open_test_db_file, StubTicketFetch,
 };
 use conductor_server::db_events::QueueWatcher;
 use conductor_server::fallback::app_router;
@@ -67,7 +67,9 @@ impl<F> Server<F> {
             _dir: dir,
             conn,
             fixture,
-            state: AppState::new(state_conn, Config::default(), db_path, 64),
+            // An add of a ticket the database doesn't know syncs its repo: never with `gh` here.
+            state: AppState::new(state_conn, Config::default(), db_path, 64)
+                .with_ticket_fetch(std::sync::Arc::new(StubTicketFetch::default())),
         }
     }
 
