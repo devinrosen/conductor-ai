@@ -320,7 +320,10 @@ fn the_test_partitions_agree_on_their_count_and_test_waits_for_them() {
         .unwrap();
     let env = verdict.get("env").unwrap();
     assert_eq!(text(env, "BUILD"), "${{ needs.test-build.result }}");
-    assert_eq!(text(env, "PARTITIONS"), "${{ needs.test-partition.result }}");
+    assert_eq!(
+        text(env, "PARTITIONS"),
+        "${{ needs.test-partition.result }}"
+    );
     assert_eq!(text(env, "PLANS"), "${{ needs.query-plans.result }}");
     let run = text(verdict, "run");
     for check in [
