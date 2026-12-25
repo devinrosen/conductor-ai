@@ -114,7 +114,10 @@ pub use manager::lifecycle::{
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
     update_workflow_status_guarded, CancelOutcome, FailedRunWrite, RecordedPipeline,
 };
-pub use manager::place::{get_run_place, set_run_place, RunPlace};
+pub use manager::place::{
+    get_run_place, mark_script_places_since, set_outside_run_without_pool, set_run_place,
+    takes_script_places, RunPlace, OUTSIDE_SCRIPT_PLACES_SINCE,
+};
 pub(crate) use manager::queries::queue_root_runs;
 pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,

@@ -31,7 +31,8 @@ already fixed is `closed`: finished, with no PR merged.
   Runs already started live in their own processes and keep going. `queue run` starts a new
   runner, which picks them up again. Until then nothing records a run that ends or merges an
   approved PR; to hold the queue and keep the runner up, pause it instead. `queue status` says since
-  when the queue is stopped. Runs started outside the queue still get their places in a pool (see
+  when the queue is stopped. Runs started outside the queue still get their places in their pools,
+  for their script steps and for the agent steps of an assigned one (see
   [Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)).
 - `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish] [--in-flight]
   [--except <ticket>...]` holds the queue without stopping the runner, and `conductor queue resume`
@@ -493,8 +494,11 @@ conductor queue pool list                                    # each pool with th
   pool, `--capacity` is `pool set`, with the same `--for`.
 - **In the config**, `[[queue.pool_assignments]]` has the same choices ([Config](#config)).
 - **Agent steps only.** An assignment covers the agent steps of a run. A queued item's merge run has its
-  place from start to end, whatever its pool. The pools that a repo's `[resources]` name stay for the
-  queue's runs: a run started outside the queue ignores them, with a pool or without.
+  place from start to end, whatever its pool. The script steps take the pool that the workflow file's
+  `resource`, the repo's `[resources]` or the built-in [`compute`](#the-compute-pool) and
+  [`external`](#the-external-pool) steps give them, in a run started outside the queue as in a queued
+  one (#4416), with an assignment or without. Only `none` takes that away: a run assigned to `none`
+  takes no place for its script steps either.
 - **Merges need a pool with one place.** The built-in `merge:{repo}/{base}` is one pool per repo and base
   branch. In a pool with more places two PRs can merge into the same base at the same time, untested
   together. `assign` warns about that. Only `--runs queue` can use `{repo}` and `{base}`.
@@ -504,8 +508,20 @@ conductor queue pool list                                    # each pool with th
 
 ### Runs outside the queue in a pool
 
-A run started outside the queue that has a pool takes a place before each agent step and gives it back
-after it, as a ticket run does. When the pool is full:
+A run started outside the queue takes a place before each step that has a pool and gives it back after
+it, as a ticket run does:
+
+- **Its script steps** take the place the same step of a queued run takes: the workflow file's
+  `resource`, then the repo's `[resources]`, then the built-in [`compute`](#the-compute-pool) and
+  [`external`](#the-external-pool) steps (#4416). No setting turns it on. A command in such a step
+  that runs with `conductor queue pool run` for the pool the step holds runs under the step's place.
+- **Its agent steps** take a place only when the workflow has a pool assigned. Without one they take
+  none.
+- **Assigned to `none`,** it takes no place at all, for its agent steps or its script steps.
+- **A run created before 0.45.1** keeps what it did then, also when it is resumed: its script steps
+  take no place.
+
+When the pool is full:
 
 - **`conductor workflow run` says so at once,** on stderr, with who has the places.
   `conductor_run_workflow` says it in its reply.
@@ -1044,9 +1060,10 @@ agents at work.
   gate's timeout isn't checked any more. Cancelling the run works as usual.
 - **A usage admission hold doesn't apply:** the run was admitted when it started.
 - **Child runs** take their places as part of the item's run.
-- **A run started outside the queue takes no place by default,** and neither waits for the queue nor
-  holds it up. The queue doesn't see it, except through the usage check. With
-  [a pool assigned](#runs-outside-the-queue-in-a-pool) it takes turns in that one.
+- **A run started outside the queue takes no agent place by default,** and its agent steps neither
+  wait for the queue nor hold it up. With [a pool assigned](#runs-outside-the-queue-in-a-pool) they
+  take turns in that one. Its script steps take their pools' places as a queued run's do, ahead of
+  the queued runs' waiters.
 - **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
 - **No deadlock between pools.** A run holds at most one place of its own, and gives it back before
   it asks for the next: a step that waits for `compute` or `simulator` holds no `agent` place, and
@@ -1190,7 +1207,9 @@ suspended until one of the first two ends its step.
   of its own.
 - **Any repo's script step** with one of those names takes the place in a queued run, whether or not
   the repo pins the pipeline base.
-- **Runs started outside the queue** take no `compute` place, as they take no `[resources]` place.
+- **Runs started outside the queue** take the `compute` place too, as they take a `[resources]` place
+  ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)), unless they are assigned
+  to `none`.
 - **A run created before the upgrade** keeps the definition it stored, and its resumes take no
   `compute` place.
 - **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take a place only when
@@ -1220,8 +1239,9 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
 - **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's
   working time leaves out.
-- **Runs started outside the queue** take no `external` place, as they take no `[resources]` place. The
-  `release` workflow is such a run, so its `wait-for-release-checks` isn't in the pool.
+- **Runs started outside the queue** take the `external` place too, as they take a `[resources]` place,
+  unless they are assigned to `none`. The `release` workflow is such a run: its
+  `wait-for-release-checks` is in the pool.
 - **A run created before the upgrade** keeps the definition it stored, and takes no `external` place.
 
 ### Who gets the next place
@@ -1358,8 +1378,9 @@ else: the TUI and the API server don't resume runs any more (#4021). Start the r
 once its lease has run out, unless it is a queue item's run
 ([Resuming a queue item's run](#resuming-a-queue-items-run)).
 
-- **Runs started outside the queue** are resumed too, while the runner runs. They take places only in
-  the pool they started with, if any. After a reboot the API server and `conductor workflow wait`
+- **Runs started outside the queue** are resumed too, while the runner runs. Their agent steps take
+  places only in the pool they started with, if any, and their script steps in the pools their
+  stored definition names. After a reboot the API server and `conductor workflow wait`
   see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is

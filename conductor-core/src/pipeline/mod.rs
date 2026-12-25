@@ -84,7 +84,7 @@ pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
-pub(crate) use resources::clear_step_resources;
+pub(crate) use resources::{clear_agent_step_resources, clear_step_resources};
 pub use resources::{
     apply_step_resources, effective_step_resources, resource_call_errors, resource_warnings,
     step_resources, BASE_COMPUTE_STEPS, BASE_EXTERNAL_STEPS,

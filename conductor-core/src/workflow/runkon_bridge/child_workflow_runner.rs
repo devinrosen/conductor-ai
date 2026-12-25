@@ -244,6 +244,8 @@ pub(crate) struct ConductorChildWorkflowRunner {
     pools: Option<Arc<dyn runkon_pool::PoolStore>>,
     /// The run tree was started outside the queue ([`ParentRun::outside`]).
     outside: bool,
+    /// Its script steps take places ([`ParentRun::script_places`]).
+    script_places: bool,
     /// The agent binary of the parent run, handed to every child (tests only: the stub agent).
     agent_bin: Option<std::path::PathBuf>,
 }
@@ -267,6 +269,7 @@ impl ConductorChildWorkflowRunner {
             follower: None,
             pools: None,
             outside: false,
+            script_places: false,
             agent_bin: None,
         }
     }
@@ -277,14 +280,17 @@ impl ConductorChildWorkflowRunner {
         self
     }
 
-    /// The parent run's pool store, and whether its run tree was started outside the queue.
+    /// The parent run's pool store, whether its run tree was started outside the queue, and
+    /// whether the script steps of such a tree take places.
     pub(crate) fn with_pools(
         mut self,
         pools: Option<Arc<dyn runkon_pool::PoolStore>>,
         outside: bool,
+        script_places: bool,
     ) -> Self {
         self.pools = pools;
         self.outside = outside;
+        self.script_places = script_places;
         self
     }
 
@@ -294,6 +300,7 @@ impl ConductorChildWorkflowRunner {
             ctx,
             pools: self.pools.clone(),
             outside: self.outside,
+            script_places: self.script_places,
         }
     }
 
