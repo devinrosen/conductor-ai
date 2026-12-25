@@ -29,7 +29,8 @@
 # REVIEW_WITHHELD (check-pr-ready's), SIGNED_OFF_SHA (record-gate-answer's, empty without a
 # sign-off), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
 # sign-off findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
-# DRY_RUN (print the section instead of posting it). An unfilled `{{...}}` reads as empty.
+# DRY_RUN (print the section instead of posting it). PRIOR_CONTEXTS may arrive as PRIOR_CONTEXTS_FILE
+# instead, a file holding it, when it is too large for the environment (#4413). An unfilled `{{...}}` reads as empty.
 #
 # Emits prepared_head and prepared_base, with the marker prepared.
 #
@@ -46,11 +47,17 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-dirty-tree.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). Read before
+# the loop below, which reads each variable by its name.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the verification report can't be recorded"
 for v in BASE_BRANCH LINKED_ISSUES REQUIRED_CHECKS REVIEW_WITHHELD SIGNED_OFF_SHA ACCEPTED_FINDINGS_SHA ACCEPTED_UNVERIFIED \
   ASKED_PERSON PRIOR_CONTEXTS WORKFLOW_RUN_ID DRY_RUN; do
   case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac

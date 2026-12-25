@@ -176,6 +176,10 @@ fn iterate(version: &str, state: &[&str]) -> Iterate {
         real(".conductor/scripts/lib-path.sh"),
     ));
     files.push((
+        "scripts/lib-env-value.sh".into(),
+        real(".conductor/scripts/lib-env-value.sh"),
+    ));
+    files.push((
         "prompts/developer-context.md".into(),
         real("pipeline/base-overrides/prompts/developer-context.md"),
     ));

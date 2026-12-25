@@ -1177,7 +1177,11 @@ mod tests {
     ) {
         // `parent_run_id` is a NOT NULL FK to agent_runs; reuse one agent run.
         let agent_parent = ensure_agent_run(conn);
-        let lease = lease_offset.map(|o| format!("datetime('now', '{o}')"));
+        // The offsets in these tests were written for the engine's 30 s lease TTL: "+20 seconds"
+        // is a lease renewed 10 s ago. Shift them by the TTL actually in use, so a change of
+        // the engine's default (120 s since runkon's retry of a failed renewal) keeps their age.
+        let shift = engine_lease_ttl_secs() - 30;
+        let lease = lease_offset.map(|o| format!("datetime('now', '{o}', '{shift:+} seconds')"));
         let sql = format!(
             "INSERT INTO workflow_runs \
              (id, workflow_name, worktree_id, parent_run_id, parent_workflow_run_id, status, \
@@ -1471,7 +1475,10 @@ mod tests {
         };
         let s = wait_for_workflow_run_with_progress(&conn, "r", &o, &mut |_| {
             conn.execute(
-                "UPDATE workflow_runs SET lease_until = datetime('now', '+30 seconds')",
+                &format!(
+                    "UPDATE workflow_runs SET lease_until = datetime('now', '+{} seconds')",
+                    engine_lease_ttl_secs()
+                ),
                 [],
             )
             .unwrap();

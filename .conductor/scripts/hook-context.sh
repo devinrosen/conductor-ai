@@ -12,12 +12,13 @@
 # A wrapper since #3707: this script resolves the PR number and URL (gh) and the head SHA
 # (git), and `conductor pipeline hook-context` (conductor-core's pipeline::hook_context,
 # conductor 0.29.0 or later) computes the values below from PRIOR_CONTEXTS, which it reads
-# from the environment. When the command can't run (an older conductor without the
+# from the environment, or from the file PRIOR_CONTEXTS_FILE names when that is set (#4413). When the command can't run (an older conductor without the
 # subcommand), every value is "" and stderr says why, so the hook still runs on its defaults.
 # A repo may still override this script.
 #
 # Env:
-#   PRIOR_CONTEXTS  the engine's prior_contexts JSON array
+#   PRIOR_CONTEXTS  the engine's prior_contexts JSON array (or PRIOR_CONTEXTS_FILE, a file
+#                   holding it, when it is too large for the environment)
 #   PR_NUMBER       the PR number, when known
 #   PR_URL          the PR URL, when known
 # An empty value, or a placeholder the engine left literal ({{pr_url}}), counts as unset.
@@ -49,6 +50,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 unset_if_placeholder() {
   case "$1" in
@@ -57,8 +60,12 @@ unset_if_placeholder() {
   esac
 }
 
-# Anything but a JSON array counts as [] (the command decides).
-export PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Anything but a JSON array counts as [] (the command decides). A value too large for the
+# environment arrives as PRIOR_CONTEXTS_FILE (#4413): the command reads that file itself, so the
+# value is exported only when it didn't come from one. A file that can't be read fails the
+# command too, and then every value is "".
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
+[ -n "${PRIOR_CONTEXTS_FILE-}" ] || export PRIOR_CONTEXTS
 
 pr_number=$(unset_if_placeholder "${PR_NUMBER:-}")
 pr_url=$(unset_if_placeholder "${PR_URL:-}")

@@ -14,10 +14,12 @@
 # same as JSON in one line, `<!-- conductor:criteria-proof <JSON> -->`, with `>` and `--`
 # escaped so it can't end the comment. Shell and jq only, so it works with any conductor.
 #
-# proof_from_contexts            the list in PRIOR_CONTEXTS (the engine's {{prior_contexts}}):
+# proof_from_contexts            the list in the history on stdin (the engine's
+#                                {{prior_contexts}}, as in `proof_from_contexts <<< "$PRIOR_CONTEXTS"`):
 #                                the last step with a non-empty `proof`, whatever its name.
-#                                Prints nothing when no step has one; exit 1 when
-#                                PRIOR_CONTEXTS isn't a JSON array.
+#                                Prints nothing when no step has one; exit 1 when the input
+#                                isn't a JSON array. Stdin, not the environment: the history
+#                                may be too large for one environment string (#4413).
 # proof_section JSON             the section for that list; nothing for an empty one
 # proof_from_body BODY           the list in a PR body: only with exactly one such heading and
 #                                one valid data comment in its section. Else nothing.
@@ -46,8 +48,8 @@ _PROOF_JQ_DEFS='
 '
 
 proof_from_contexts() {
-  jq -rn "${_PROOF_JQ_DEFS}"'
-    env.PRIOR_CONTEXTS | fromjson
+  jq -rRs "${_PROOF_JQ_DEFS}"'
+    if test("^\\s*$") then error("no history") else fromjson end
     | if type == "array" then . else error("not an array") end
     | [ .[] | objects | .structured_output
         | (if type == "string" then (fromjson? // null) else . end)

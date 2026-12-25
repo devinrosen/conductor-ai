@@ -23,13 +23,22 @@
 # Always emits prepare_again ("true" or "false"), reason, files, checks and base_moved, with the
 # marker prepare_again when it is true. These are the output the milestone queue reads.
 #
-# Env vars: PRIOR_CONTEXTS. An empty or unreadable one is an error: a merge must not go on
+# Env vars: PRIOR_CONTEXTS (or PRIOR_CONTEXTS_FILE, a file holding it, when it is too large for
+# the environment, #4413). An empty or unreadable one is an error: a merge must not go on
 # without knowing what ran.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-CTX="${PRIOR_CONTEXTS:-}"
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so whether the prepared PR merges can't be decided; nothing was merged"
+CTX="${PRIOR_CONTEXTS}"
 case "${CTX}" in *"{{"*) CTX="" ;; esac
 jq -e 'type == "array"' <<< "${CTX}" >/dev/null 2>&1 \
   || fail "could not read prior_contexts to decide whether the prepared PR merges; nothing was merged"

@@ -106,4 +106,24 @@ assert_exit 0
 assert_no_markers
 assert_jq '.review_gate_feedback == ""'
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE.
+case_begin "a history of 300,000 bytes in PRIOR_CONTEXTS_FILE triages as in PRIOR_CONTEXTS"
+big_compare "$( { fcr_entry 2; agg_entry true; stop_entry false; } | arr)" run_script needs-triage.sh GATE_FEEDBACK=
+assert_exit 0
+assert_marker needs_triage
+assert_context_contains "2 change request candidates"
+
+case_begin "a rejected review stop in a 300,000-byte PRIOR_CONTEXTS_FILE passes the feedback on as in PRIOR_CONTEXTS"
+big_compare "$( { fcr_entry 0; agg_entry true; stop_entry true; rejected_entry; } | arr)" \
+  run_script needs-triage.sh "GATE_FEEDBACK=Keep the fast path."
+assert_marker needs_triage
+assert_jq '.review_gate_feedback == "Keep the fast path."'
+
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails the step and names the file"
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_script needs-triage.sh GATE_FEEDBACK=
+assert_exit 1
+assert_stderr_contains "$D/missing.json"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+
 finish

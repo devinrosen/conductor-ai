@@ -111,6 +111,21 @@ pipeline fail, so an `if` reads a match as no match, at random. Read one variabl
 fails on such a pipe in any `scripts/*.sh` or `tests/*.sh` file with a `set ... pipefail` line, and in
 every `lib*.sh` (a sourced library runs under its caller's options), naming the file and line.
 
+A history too large for the environment (#4413): on Linux a `PRIOR_CONTEXTS` over 131,072 bytes
+arrives as `PRIOR_CONTEXTS_FILE`, with `PRIOR_CONTEXTS` unset ([pipeline
+README](../../pipeline/README.md#large-step-values-prior_contexts_file)). `big_compare HISTORY RUNNER
+[ARGS...]` (`lib.sh`) runs `RUNNER ARGS PRIOR_CONTEXTS=HISTORY`, then the same runner with HISTORY padded
+to 300,000 bytes or more (`big_history`, an extra entry of a step no script reads) in
+`PRIOR_CONTEXTS_FILE`, and fails the case when the exit status, the FLOW_OUTPUT or `$BIG_SNAPSHOT` (a
+command run after each, such as the stub's calls; `$BIG_RESET` runs before each) differ. The second run
+has an exec guard (`big_exec_guard`) first on PATH: shims for `jq`, `gh`, `git`, `cat` and `conductor`,
+and `VERIFY_CONFIG_CONDUCTOR` pointed at one, that fail and log any argument or environment string over
+the limit, so a too-large string is caught on every OS and not only by Linux's "Argument list too long".
+The runner must end in `run_script`, which reads the file and guard from `run_with_prior_file FILE GUARD
+RUNNER [ARGS...]`; use that directly for a file that can't be read. `test-env-value.sh` tests the
+`env_value` helper itself, and `test-prior-contexts-reads.sh` fails when a script reads `PRIOR_CONTEXTS`
+without `env_value`, exports it unguarded or gives it to `jq` as an argument or `env.`.
+
 Beware bash 3.2: a `\"` inside a single-quoted jq program nested in `"$( )"` loses its backslash.
 Pass JSON strings with `jq --arg`.
 

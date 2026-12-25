@@ -213,4 +213,29 @@ case_begin "a conductor that prints no aggregate fails closed"
 run_script aggregate-reviews.sh "PRIOR_CONTEXTS=$APPROVE_ALL" VERIFY_CONFIG_CONDUCTOR="$STUB_DIR/silent-conductor"
 assert_exit 1; assert_jq '.overall_approved == false and (.summary | contains("printed no aggregate"))'
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE, which the
+# command reads itself; the script doesn't export it.
+case_begin "a history of 300,000 bytes in PRIOR_CONTEXTS_FILE aggregates as in PRIOR_CONTEXTS"
+for f in "$FIX"/recorded-*.json; do
+  case "$f" in *.expect.json) continue ;; esac
+  break
+done
+big_compare "$(jq -c . "$f")" run_script aggregate-reviews.sh
+require_flow_output
+assert_jq 'has("overall_approved") and (.context | startswith("Review aggregation failed") | not)'
+
+case_begin "a blocking finding in a 300,000-byte PRIOR_CONTEXTS_FILE still blocks"
+big_compare "$WARN_ONLY" run_script aggregate-reviews.sh
+assert_exit 0
+assert_marker has_blocking_findings
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1'
+
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails closed and names the file"
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_script aggregate-reviews.sh
+assert_exit 1
+assert_marker has_blocking_findings
+assert_jq '.overall_approved == false'
+assert_stderr_contains "$D/missing.json"
+
 finish

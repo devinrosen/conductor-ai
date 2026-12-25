@@ -81,4 +81,11 @@ run_script verify-progress.sh PRIOR_CONTEXTS="$pc"
 assert_marker failures_shrank
 assert_context_contains "FAIL: test last"
 
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails the step and names the file"
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_script verify-progress.sh
+assert_exit 1
+assert_stderr_contains "$D/missing.json"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+
 finish

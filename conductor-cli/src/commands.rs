@@ -2525,8 +2525,8 @@ pub enum PipelineCommands {
     /// `--stage` runs one stage. Without it every stage runs in verify.toml's `[stages] order`
     /// and the run stops at the first that fails. Each stage's result is kept in the worktree's
     /// git directory for the commit, and `--summary` merges the kept results (or the
-    /// `verify-<stage>` steps' results in $PRIOR_CONTEXTS) into one, as a run without `--stage`
-    /// gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed (except
+    /// `verify-<stage>` steps' results in $PRIOR_CONTEXTS, or the file $PRIOR_CONTEXTS_FILE names)
+    /// into one, as a run without `--stage` gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed (except
     /// those that `queue pool run` finds its run's places with), stdin closed, in their own
     /// process group, with `[stages] timeout` or their own time limit.
     /// SIGTERM, SIGINT and SIGHUP end the running command's process group and exit 143.
@@ -2730,7 +2730,8 @@ pub enum PipelineCommands {
     /// line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT.
     ///
     /// Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the
-    /// PRIOR_CONTEXTS environment variable. The rules are conductor-core's
+    /// PRIOR_CONTEXTS environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is
+    /// set). The rules are conductor-core's
     /// `pipeline::review_state`. Reads no database and no conductor config. Reads files at git
     /// HEAD in the current directory, to check the line review-reply-check quotes for a finding
     /// it says is still open (#3866).
@@ -2738,7 +2739,8 @@ pub enum PipelineCommands {
     /// Exit status: 0, or 1 with the fail-closed aggregate (never an approval) when the prior
     /// contexts aren't a JSON array or hold no reviewer output; the reason goes to stderr.
     ReviewState {
-        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or
+        /// $PRIOR_CONTEXTS_FILE)
         #[arg(long, value_name = "FILE")]
         input: Option<std::path::PathBuf>,
         /// Whether warning findings block (`[review] warnings_block`, which the script reads)
@@ -2752,14 +2754,16 @@ pub enum PipelineCommands {
     /// hook-context.sh's FLOW_OUTPUT.
     ///
     /// Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the
-    /// PRIOR_CONTEXTS environment variable; anything but a JSON array counts as `[]`. The PR
+    /// PRIOR_CONTEXTS environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is
+    /// set); anything but a JSON array counts as `[]`. The PR
     /// number, URL and head SHA are passed in (the script resolves them with gh and git). Reads
     /// no database and no conductor config.
     ///
     /// Exit status: 0. When a value can't be read, every hook_* value is empty and the reason
     /// goes to stderr.
     HookContext {
-        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or
+        /// $PRIOR_CONTEXTS_FILE)
         #[arg(long, value_name = "FILE")]
         input: Option<std::path::PathBuf>,
         /// The PR number ("" when unknown)
@@ -2806,7 +2810,8 @@ pub enum PipelineCommands {
     /// body.
     ///
     /// Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS
-    /// environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the
+    /// environment variable (or the file $PRIOR_CONTEXTS_FILE names, when it is set), and the
+    /// plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the
     /// literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to
     /// PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database
     /// and no conductor config.
@@ -2831,7 +2836,8 @@ pub enum PipelineCommands {
     /// stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason
     /// on stderr when they can't be read.
     PrBody {
-        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS (or
+        /// $PRIOR_CONTEXTS_FILE)
         #[arg(long, value_name = "FILE")]
         input: Option<std::path::PathBuf>,
         /// The text to print (default: $PR_BODY_SECTION, else the whole body)
@@ -2939,7 +2945,8 @@ pub enum PipelineCommands {
     /// `--gate-run` prints what the approved gate of one iterate-pr or prepare-merge run accepts,
     /// for record-review-acceptance.sh and record-gate-answer.sh, with the state at the commit it
     /// was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh
-    /// and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS when it is set.
+    /// and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS (or the file
+    /// $PRIOR_CONTEXTS_FILE names) when it is set.
     ///
     /// Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`,
     /// `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed

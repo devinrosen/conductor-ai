@@ -194,4 +194,20 @@ assert_exit 0
 assert_all_strings
 assert_jq "$EMPTY_KEYS"
 
+# #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE, which the
+# command reads itself; nothing gets it as an argument or in the environment.
+case_begin "a history of 300,000 bytes in PRIOR_CONTEXTS_FILE gives the same values as in PRIOR_CONTEXTS"
+new_stub
+CTX=$(contexts "$(entry verify "$VERIFY_PASS")" "$(entry verify)" "$(entry review-aggregator "$AGG_OK")" "$(entry review-pr)")
+BIG_RESET=': > "$stub/calls"' BIG_SNAPSHOT='cat "$stub/calls"' big_compare "$CTX" run_hc PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_verify_result == "passed" and .hook_review_verdict == "approved" and .hook_review_summary == "Looks good."'
+
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read: exit 0 with empty values, and stderr names the file"
+new_stub
+run_with_prior_file "$stub/missing.json" "$(big_exec_guard)" run_hc PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_stderr_contains "$stub/missing.json"
+assert_jq "$EMPTY_KEYS"
+
 finish

@@ -57,12 +57,22 @@
 #
 # A wrapper since #3708: `conductor pipeline pr-body` (conductor-core's pipeline::pr_body,
 # conductor 0.29.0 or later) builds the text from PRIOR_CONTEXTS, PLAN_GATE_FEEDBACK and
-# PR_BODY_SECTION, which it reads from the environment. When the command can't run (an older
+# PR_BODY_SECTION, which it reads from the environment (PRIOR_CONTEXTS, or the file
+# PRIOR_CONTEXTS_FILE names when the history is too large for it, #4413). When the command can't run (an older
 # conductor without the subcommand), this exits 1 with one line on stderr, so push-and-pr.sh
 # warns and falls back to --fill. A repo may still override this script.
 set -uo pipefail
 
-contexts="${PRIOR_CONTEXTS:-}"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)" || exit 1
+
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413), which the
+# command reads itself; a file that can't be read exits 1 with the reason on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
+contexts="${PRIOR_CONTEXTS}"
 # Exit 1 (no stderr) only when the value is empty or is itself an unsubstituted template
 # such as {{prior_contexts}} (#3350). Step outputs inside a real array may mention {{var}}
 # freely, so don't scan the JSON for braces.
@@ -73,9 +83,6 @@ if [ -z "$trimmed" ] || [[ "$trimmed" =~ $tmpl_re ]]; then
   exit 1
 fi
 
-# shellcheck source=lib-path.sh
-source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
 # shellcheck source=lib-criteria-proof.sh
@@ -84,7 +91,7 @@ source "$(lib_path lib-criteria-proof.sh)" || exit 1
 # Before the conductor call: an older conductor prints the whole body for a section it doesn't
 # know (#4365).
 if [ "${PR_BODY_SECTION:-}" = "proof" ]; then
-  if ! proof=$(proof_from_contexts); then
+  if ! proof=$(proof_from_contexts <<< "${PRIOR_CONTEXTS}"); then
     echo "pr-body.sh: PRIOR_CONTEXTS is not a JSON array" >&2
     exit 1
   fi
@@ -134,7 +141,7 @@ with_diagrams() {
 # listed a proof, or when the section doesn't fit in the description.
 with_proof() {
   local proof section=""
-  if proof=$(proof_from_contexts) && [ -n "${proof}" ]; then
+  if proof=$(proof_from_contexts <<< "${PRIOR_CONTEXTS}") && [ -n "${proof}" ]; then
     section=$(proof_section "${proof}") || section=""
   fi
   if [ -n "${section}" ] && [ $((${#1} + ${#section} + 4)) -gt "${PR_BODY_LIMIT}" ]; then

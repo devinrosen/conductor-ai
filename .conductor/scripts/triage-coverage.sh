@@ -40,6 +40,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
 
 emit() { # MARKER_JSON CONTEXT MISSING
   jq -cn --argjson markers "$1" --arg context "$2" --arg missing "$3" \
@@ -47,7 +49,9 @@ emit() { # MARKER_JSON CONTEXT MISSING
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read counts as no history: no check, and the helper says why on stderr.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   emit '[]' "No prior contexts to check triage coverage against; no check." ""
   exit 0

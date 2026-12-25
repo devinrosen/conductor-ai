@@ -13,7 +13,8 @@
 # that file listed at the last review's commit. Comments are never read as records.
 #
 # Env: BASE_BRANCH (from resolve-pr-base), PR_NUMBER, WORKFLOW_RUN_ID (this run; its repo is
-# searched), PRIOR_CONTEXTS (the engine's prior_contexts JSON array), DRY_RUN ("true": don't edit
+# searched), PRIOR_CONTEXTS (the engine's prior_contexts JSON array, or PRIOR_CONTEXTS_FILE when it
+# is too large for the environment), DRY_RUN ("true": don't edit
 # the PR body).
 #
 # Emits, always all of them (exported variables persist across iterate-pr's loop iterations):
@@ -40,6 +41,8 @@ source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 source "$(lib_path lib-check-text.sh)" || exit 1
 # shellcheck source=lib-removed-tests.sh
 source "$(lib_path lib-removed-tests.sh)" || exit 1
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)" || exit 1
 
 emit() { # CONTEXT PR LISTED STATE_JSON
   jq -c --arg context "$1" --arg pr "$2" --arg listed "$3" \
@@ -63,7 +66,11 @@ BASE="${BASE_BRANCH:-}"
 [ -n "${PR}" ] || none "there is no PR number"
 [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || none "there is no workflow run ID"
 
-export PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+# A history too large for the environment arrives as PRIOR_CONTEXTS_FILE (#4413), which the
+# command reads itself: export the value only when it didn't come from a file.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
+  || none "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
+[ -n "${PRIOR_CONTEXTS_FILE-}" ] || export PRIOR_CONTEXTS
 load_accepted_tests --for-run "${WORKFLOW_RUN_ID}" --pr "${PR}" --base "origin/${BASE}" \
   --patterns-from "origin/${BASE}" || none "${ACCEPTED_ERROR}"
 STATE="${ACCEPTED_STATE}"

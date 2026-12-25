@@ -20,6 +20,18 @@
 # Env: PRIOR_CONTEXTS (JSON array of {step, context, structured_output, ...}).
 set -uo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-env-value.sh
+source "$(lib_path lib-env-value.sh)"
+# Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
+# can't be read fails the step: the history is there but unknown.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "verify-progress: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the earlier verifies aren't known, so progress can't be judged" >&2
+  exit 1
+}
+
 emit() {
   # $1 = markers JSON, $2 = context
   echo "<<<FLOW_OUTPUT>>>"
@@ -27,7 +39,7 @@ emit() {
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
-result=$(printf '%s' "${PRIOR_CONTEXTS:-}" | jq -c '
+result=$(printf '%s' "${PRIOR_CONTEXTS}" | jq -c '
   def sig: (.structured_output | if type == "string" then (try fromjson catch null) else . end)
     | if type == "object" and (.failures | type) == "array" and (.failure_count | type) == "number"
       then {failures, count: .failure_count} else null end;
