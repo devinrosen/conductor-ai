@@ -54,7 +54,9 @@ use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingChe
 use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
-use crate::queue::readiness::{done_after, evaluate_with, prefetch_states_of, waits_to_start};
+use crate::queue::readiness::{
+    evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
+};
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
     closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
@@ -1180,10 +1182,8 @@ impl QueueDriver {
                     }
                 }
             };
-            let done = done_after(&item.payload.done_blockers, &answers);
-            if done != item.payload.done_blockers {
-                self.host
-                    .edit(&item.id, |p| p.done_blockers = done.clone())?;
+            if let Some(done) = stored_done_after(&item.payload.done_blockers, &answers) {
+                self.host.edit(&item.id, |p| p.done_blockers = done)?;
             }
         }
         Ok(())

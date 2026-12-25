@@ -427,6 +427,22 @@ pub(super) fn done_after(stored: &[String], answers: &[(String, BlockerAnswer)])
     done
 }
 
+/// [`done_after`], only when it differs from what is `stored`: the list to write, or `None` when
+/// there is nothing to write.
+pub(super) fn stored_done_after(
+    stored: &[String],
+    answers: &[(String, BlockerAnswer)],
+) -> Option<Vec<String>> {
+    let done = done_after(stored, answers);
+    (done != stored).then_some(done)
+}
+
+/// Whether GitHub said the blocker `key` of `item` was done when last asked (#4399), for a read
+/// that asks nothing of GitHub.
+fn is_stored_done(lookup: &dyn MergeLookup, item: &QueueItem, key: &str) -> bool {
+    lookup.uses_stored_answers() && item.done_blockers.iter().any(|done| done == key)
+}
+
 /// Whether `item` waits to start, so that its blockers are evaluated: one the ready check held as
 /// not ready ([`is_held`]), or a `pending` or `ready` one that waits for no other item.
 pub(super) fn waits_to_start(item: &QueueItem) -> bool {
@@ -681,9 +697,6 @@ pub(super) fn evaluate_with(
     let repos = RepoManager::new(conn, config);
     let mut waiting_on = Vec::new();
     let mut answers = Vec::new();
-    let stored_done = |key: &str| {
-        lookup.uses_stored_answers() && item.done_blockers.iter().any(|done| done == key)
-    };
     for blocker in &blockers {
         let own = live(&blocker.id)?;
         // Merged, or closed as already fixed (#3891): either way it is done.
@@ -692,7 +705,7 @@ pub(super) fn evaluate_with(
             continue;
         }
         // GitHub said it was done when last asked (#4399).
-        if stored_done(&blocker.id) {
+        if is_stored_done(lookup, item, &blocker.id) {
             continue;
         }
         let blocker_repo = repos.get_by_id(&blocker.repo_id)?;
@@ -783,8 +796,7 @@ pub(super) fn evaluate_unresolved(
         };
         let key = issue.to_string();
         // GitHub said it was done when last asked (#4399). A person's answer stands anyway.
-        if !blocker.passed_over && lookup.uses_stored_answers() && item.done_blockers.contains(&key)
-        {
+        if !blocker.passed_over && is_stored_done(lookup, item, &key) {
             continue;
         }
         // What the lookup said of it, for the blockers stored as done. A passed-over one isn't
@@ -1336,8 +1348,7 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
         let mut readiness = Readiness::default();
         if waits_to_start(item) {
             readiness = evaluate_with(conn, config, item, lookup, &live)?;
-            let done = done_after(&item.done_blockers, &readiness.answers);
-            let done = (done != item.done_blockers).then_some(done);
+            let done = stored_done_after(&item.done_blockers, &readiness.answers);
             let mut unblocked = None;
             // A held item's state isn't changed (#3979).
             if !is_held(item) {
@@ -1518,6 +1529,15 @@ mod done_after_tests {
 
     fn keys(given: &[&str]) -> Vec<String> {
         given.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn stored_done_after_is_none_until_the_list_changes() {
+        let stored = keys(&["a"]);
+        let same = answers(&[("a", BlockerAnswer::Done)]);
+        assert_eq!(stored_done_after(&stored, &same), None);
+        let reopened = answers(&[("a", BlockerAnswer::NotDone)]);
+        assert_eq!(stored_done_after(&stored, &reopened), Some(vec![]));
     }
 
     #[test]
