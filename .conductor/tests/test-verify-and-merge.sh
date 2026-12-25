@@ -5006,7 +5006,11 @@ assert_refused
 
 case_begin "push-base-merge: conflict markers and uncommitted changes are refused"
 conflict_case
-merge_base "ours
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
 run_push_merge
 assert_refused
 assert_stderr_contains "conflict markers are left in shared.txt"
@@ -5057,7 +5061,11 @@ assert_stderr_contains "the merge of $BASE was left unfinished (conflicts in: sh
 assert_nothing_merged
 assert_eq "" "$(git status --porcelain)" "clean tree"
 [ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
-merge_base "ours
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
 run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
 assert_refused
 assert_stderr_contains "conflict markers are left in shared.txt (conflicts in: shared.txt)"
@@ -5072,7 +5080,11 @@ assert_nothing_merged
 
 case_begin "push-base-merge: without RESTORE_ON_REFUSE the attempt stays; a bad value is an error (#3869)"
 conflict_case
-merge_base "ours
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
 attempt=$(git rev-parse HEAD)
 run_push_merge CONFLICT_FILES="{{conflict_files}}"
 assert_refused
@@ -5088,7 +5100,11 @@ assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
 
 case_begin "push-base-merge at the start: a failed restore is named in the refusal (#3869)"
 conflict_case
-merge_base "ours
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
 real_git=$(command -v git)
 printf '#!/bin/sh\n[ "$1" != reset ] || { echo "reset boom" >&2; exit 128; }\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
 chmod +x "$stub/bin/git"
