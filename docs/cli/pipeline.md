@@ -245,6 +245,8 @@ Reads verify.toml and git; never opens the conductor database except read-only, 
 
 `--defer` (with `--stage device`) leaves the device stage for the end of a review: when a file it covers changed since it last passed, nothing runs and the stage is reported as `deferred`, a pass, with the `device_pending` marker. iterate-pr and quick-fix-pr defer it after review fixes; it runs once when the review approves (#4117).
 
+`--passed-suites` names the `[[test_when]]` suites an earlier step of the same workflow run passed: merge-prepared's merged-base-suites passes its `suites_passed_record` (#4410). A matched suite named there is reported as passed, "passed in <step> on <commit>", without running again, but only when the record's head is the commit under test, the tree is clean and its run is $CONDUCTOR_WORKFLOW_RUN_ID. Otherwise every suite runs, with a warning. Nothing else is skipped.
+
 Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer` without `--stage device`; 143 when cancelled.
 
 Usage: conductor pipeline verify [OPTIONS]
@@ -264,6 +266,9 @@ Options:
 
       --defer
           With `--stage device` only: when a file the stage covers changed since it last passed, don't run it; report it as `deferred` (a pass) with the commit it last passed on and the `device_pending` marker, and keep no record (#4117)
+
+      --passed-suites <JSON>
+          The `[[test_when]]` suites an earlier step of this run passed, as JSON `{"run", "step", "head", "suites"}` (merged-suites.sh's suites_passed_record): each matched one is reported as passed without running, when `head` is HEAD, the tree is clean and `run` is $CONDUCTOR_WORKFLOW_RUN_ID (#4410)
 
       --base <REF>
           The base branch (default: $FEATURE_BASE_BRANCH, else main)

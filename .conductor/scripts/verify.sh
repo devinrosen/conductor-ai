@@ -15,6 +15,13 @@
 #                        conductor 0.39.0 or later, #4117): nothing runs, the stage is
 #                        `deferred` and the result carries the device_pending marker. "1" too.
 #                        A runner without `--defer` runs the stage instead, with a warning.
+#   VERIFY_PASSED_SUITES the `[[test_when]]` suites an earlier step of the same run passed
+#                        (merged-suites.sh's suites_passed_record, #4410), passed on as
+#                        `--passed-suites` (conductor 0.45.0 or later): the command reports each
+#                        as passed without running it, when the record's head is HEAD, the tree
+#                        is clean and its run is this one. Empty or an unfilled `{{...}}` is
+#                        nothing. A runner without `--passed-suites` runs the suites again, with
+#                        a warning.
 #   FEATURE_BASE_BRANCH  the base branch the change is diffed against (default main)
 #   VERIFY_CONFIG, VERIFY_CRATES, VERIFY_RERUNS, VERIFY_RERUN_MAX_TESTS, VERIFY_RERUN_BUDGET,
 #   VERIFY_LOADAVG_FILE  read by the command, as before
@@ -38,7 +45,8 @@
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
 # (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117); device-pending.sh runs
 # it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
-# verify` without either, which runs every stage, or with after_review = "quick" (#4367) as
+# verify` without either, which runs every stage, with VERIFY_PASSED_SUITES =
+# {{suites_passed_record}} (#4410), or with after_review = "quick" (#4367) as
 # verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
 # VERIFY_STAGE=device; the quick-fix-pr.wft template runs it as
 # `script verify` too. Each passes FEATURE_BASE_BRANCH = {{feature_base_branch}}. A change to
@@ -61,6 +69,8 @@ args=()
 [ "${VERIFY_SUMMARY:-}" != 1 ] || args+=(--summary)
 defer=0
 case "${VERIFY_DEFER:-}" in true | 1) defer=1 ;; esac
+passed_suites="${VERIFY_PASSED_SUITES:-}"
+case "${passed_suites}" in *"{{"*) passed_suites="" ;; esac
 
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
@@ -128,6 +138,15 @@ if [ "${defer}" -eq 1 ]; then
   case "${PROBE_OUT}" in
     *--defer*) args+=(--defer) ;;
     *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --defer\` (conductor older than 0.39.0); running the device stage instead of deferring it" >&2 ;;
+  esac
+fi
+
+# VERIFY_PASSED_SUITES needs `--passed-suites` (conductor 0.45.0, #4410). An older runner runs
+# those suites again, as before #4410.
+if [ -n "${passed_suites}" ]; then
+  case "${PROBE_OUT}" in
+    *--passed-suites*) args+=(--passed-suites "${passed_suites}") ;;
+    *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --passed-suites\` (conductor older than 0.45.0); running the suites that passed in an earlier step again" >&2 ;;
   esac
 fi
 

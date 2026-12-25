@@ -2625,11 +2625,12 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
 
 - **Inputs.** `VERIFY_STAGE` (`lint`, `build`, `test` or `device`: run that stage only) or
   `VERIFY_SUMMARY=1` (merge the stages' results); `VERIFY_DEFER` (`true` or `1`, with
-  `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `FEATURE_BASE_BRANCH`;
+  `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `VERIFY_PASSED_SUITES`
+  (the suites an earlier step of the same run passed, below); `FEATURE_BASE_BRANCH`;
   `PRIOR_CONTEXTS` (the engine's, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
   `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as
-  before. The command takes `--stage`, `--summary`, `--defer`, `--base`, `--repo` and `--config`
-  for the same.
+  before. The command takes `--stage`, `--summary`, `--defer`, `--passed-suites`, `--base`,
+  `--repo` and `--config` for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
   The one exception is a runner too old to have `pipeline verify` (conductor older than
   0.38.0): no result, and a non-zero exit.
@@ -2715,6 +2716,25 @@ quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device`
   `device-pending.sh` then reads a `has_failures` result as pending too, so a failure still goes
   through the fix loop. An override that supports it passes `--defer` on, or reports `deferred`
   and `device_pending` itself.
+
+**Suites an earlier step of the run passed** (conductor 0.45.0+, #4410). merge-prepared runs
+the `[[test_when]]` suites as `merged-base-suites` (`merged-suites.sh`) and then `verify` on the
+same merged head, with `VERIFY_PASSED_SUITES = "{{suites_passed_record}}"`. merged-suites.sh's
+`suites_passed_record` is JSON, `{"run", "step", "head", "suites"}`: the run and the step from
+`CONDUCTOR_WORKFLOW_RUN_ID` and `CONDUCTOR_STEP`, the full head and the names of the suites that
+passed, empty unless the tree is still clean on that head. `verify.sh` passes it on as
+`--passed-suites`:
+
+- A matched `[[test_when]]` entry (test or device stage) named in `suites` is not run. It is
+  reported as a pass, `passed in merged-base-suites on <commit>`, with 0 seconds.
+- Only when `head` is exactly the commit verify tests, its tracked files are clean, and `run` is
+  the non-empty `CONDUCTOR_WORKFLOW_RUN_ID` of verify's own step. Anything else (another commit,
+  a dirty tree, another run, a hand run, an unreadable value) skips nothing, with a `WARNING:`
+  line on stderr. An empty value or an unfilled `{{...}}` placeholder is nothing.
+- Nothing else is skipped: the build, lint, the `[commands]` tests and device checks, and the
+  suites that aren't named run as before.
+- With a conductor older than 0.45.0 the base `verify.sh` warns and runs the suites again. An
+  override may ignore `VERIFY_PASSED_SUITES` at the same cost, or pass `--passed-suites` on.
 
 To change the result rather than replace the checks, wrap the command and keep the changed
 result with `conductor pipeline verify-result record`, which checks it against the schema,

@@ -30,6 +30,8 @@ fn run(sc: &Scratch, since: &str) -> QuickOutcome {
         summary: false,
         defer: false,
         compute_places: Some(2),
+        passed_suites: None,
+        run_id: None,
     };
     run_quick_with(&opts, since, Reporter::silent())
 }

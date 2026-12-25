@@ -11,7 +11,9 @@
 #     has has_failures, or wait-for-merged-checks
 #     has checks_failed: reason failed_after_base, with checks naming the failing suites, verify
 #     checks and CI checks. Any failure after the base moved counts, whatever caused it: prepare
-#     decides with its fix whether the PR or the base is wrong.
+#     decides with its fix whether the PR or the base is wrong. After a failure in
+#     merged-base-suites, verify and wait-for-merged-checks don't run (merge-prepared 1.3.0,
+#     #4410): their entries are missing and the outcome comes from the suites alone.
 #   - wait-for-refused-checks has checks_failed (merge-prepared runs it, and this script a second
 #     time, after squash-merge reported merge_refused, #4269): reason checks_failed, with its
 #     failed_checks in checks, unless the above already gave failed_after_base. The base may not

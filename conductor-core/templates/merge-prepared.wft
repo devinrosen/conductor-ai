@@ -1,14 +1,15 @@
 ---
 name: merge-prepared
 description: "verify-and-merge's second part: bring a prepared PR up to its latest base, check the merged head when the base moved, post the verification and squash-merge it, or end with prepare_again"
-version: "1.2.0"
+version: "1.3.0"
 target_types:
   - worktree
 hints:
   - "merge-prepared is the second part of verify-and-merge 2.0.0 (#4216): copy it together with the prepare-merge and verify-and-merge templates. The scripts (read-prepared.sh, sync-base.sh, merged-suites.sh, verify.sh, wait-for-pr-checks.sh, prepared-outcome.sh, post-prepared.sh, squash-merge.sh) are generic: copy them from conductor-ai as the reference implementation, together with the libraries they source (lib-gh-retry.sh, lib-git-retry.sh, lib-base-merge.sh, lib-dirty-tree.sh, lib-pr-checks.sh, lib-check-text.sh, lib-pipeline-conductor.sh, lib-verify-config.sh, lib-test-when.sh and verify.sh's own). Adapt the `as` identities to the ones the repo has (developer, reviewer, merger)"
   - "No gate and no `call workflow`, directly or through a callee: merge-prepared runs in the merge's place in the queue and must never wait for a person, and no agent may commit here. Keep it that way: a step that needs a person or an agent belongs in prepare-merge. verify is verify.sh run as a script named `verify`, not the verify workflow, whose fix agents would commit unreviewed changes"
   - "read-prepared.sh finds the PR of the branch and reads record-prepared.sh's markers (prepared-head, prepared-base, prepared-evidence), and emits pr_number, base_branch, prepared_head, head_sha, linked_issues, required_checks, review_withheld, signed_off_sha and accepted_unverified from them. A PR with no readable record emits prepare_again with reason not_prepared; a draft, a PR that isn't open and a release PR into the default branch refuse. Keep it of the same version as record-prepared.sh"
-  - "sync-base.sh (PREPARE_AGAIN = \"true\", ASKED = \"true\", BASE_DEFERRED = \"false\", HEAD_SHA = \"{{prepared_head}}\") brings in the latest base. The base hasn't moved: nothing more runs before the merge. A clean merge (base_synced, with synced_from) is pushed, and the `if sync-base.base_synced` block runs merged-base-suites (ON_FAIL = \"report\", MERGED_FROM = \"{{synced_from}}\"), verify and wait-for-merged-checks (wait-for-pr-checks.sh with ON_FAIL = \"report\"), but never verify-acceptance: the criteria and a person's answer stand across a clean base merge. A conflict, a hand-edited base merge, a commit that isn't a merge of the base or a rebased head emits prepare_again (reason conflict or head_moved, files) and pushes nothing new. The queue lets other merges pass while prepare-merge's gate waits only when the workflow it runs calls merge-prepared or has a step named sync-base, so keep both names. Clean merges are told from edited ones with git 2.38 or later; an older git treats every base merge it finds as edited"
+  - "sync-base.sh (PREPARE_AGAIN = \"true\", ASKED = \"true\", BASE_DEFERRED = \"false\", HEAD_SHA = \"{{prepared_head}}\") brings in the latest base. The base hasn't moved: nothing more runs before the merge. A clean merge (base_synced, with synced_from) is pushed, and the `if sync-base.base_synced` block runs merged-base-suites (ON_FAIL = \"report\", MERGED_FROM = \"{{synced_from}}\") and then, inside `unless merged-base-suites.suites_failed` (1.3.0, #4410), verify (VERIFY_PASSED_SUITES = \"{{suites_passed_record}}\") and wait-for-merged-checks (wait-for-pr-checks.sh with ON_FAIL = \"report\"), but never verify-acceptance: the criteria and a person's answer stand across a clean base merge. A conflict, a hand-edited base merge, a commit that isn't a merge of the base or a rebased head emits prepare_again (reason conflict or head_moved, files) and pushes nothing new. The queue lets other merges pass while prepare-merge's gate waits only when the workflow it runs calls merge-prepared or has a step named sync-base, so keep both names. Clean merges are told from edited ones with git 2.38 or later; an older git treats every base merge it finds as edited"
+  - "Each suite once (1.3.0, #4410): a failure in merged-base-suites already gives prepare again, so verify and wait-for-merged-checks don't run after it. merged-suites.sh emits suites_passed_record (the run, the step, the head and the suites that passed, only on a clean tree still on that head), and verify.sh passes it to `conductor pipeline verify --passed-suites` (conductor 0.45.0 or later): a [[test_when]] suite that passed there on exactly the commit verify tests, with a clean tree and in the same run, is reported as \"passed in merged-base-suites on <commit>\" without running again. Everything else verify runs stays. An older conductor warns and runs the suite again"
   - "The tests on the merged head in CI (1.2.0, #4367, conductor 0.44.0 or later): after-base-mode.sh emits ci_after_base when .conductor/verify.toml says after_review = \"quick\". Then verify-build (verify.sh with VERIFY_STAGE = \"build\"), wait-for-ci-merged-checks, merged-checks (acceptance-checks.sh, PART = \"checks\", MERGED_FROM = \"{{synced_from}}\") and, when it leaves a device check, merged-suites (PART = \"device\") replace merged-base-suites and verify, each only when the one before passed. Without the setting nothing changes. Copy after-base-mode.sh, acceptance-checks.sh, ci-check-result.sh and verified-sha.sh too. The setting needs CI on the repo's PRs with a `ran: <check>` step after each check"
   - "prepared-outcome.sh reads the steps above from prior_contexts and emits prepare_again (\"true\" or \"false\"), reason (not_prepared, conflict, head_moved, failed_after_base: any failure of the suites, verify or the checks after the base moved, or checks_failed: a check failed or didn't finish after a refused merge), files, checks and base_moved, with the marker prepare_again when true. post-prepared and squash-merge sit in `unless prepared-outcome.prepare_again`, so a prepare_again run ends completed with nothing merged; verify-and-merge stops on it with stop-prepare-again.sh. The milestone queue reads these outputs"
   - "post-prepared.sh posts the merge's short verification comment (the prepared head, the merged head, and whether the base moved and verify passed on it), once per merged head. squash-merge passes --match-head-commit with the head sync-base left, refuses a withheld review with no recorded sign-off (REVIEW_WITHHELD and SIGNED_OFF_SHA from the record), and reads the head's required checks again just before the merge (it sources lib-pr-checks.sh and lib-gh-retry.sh), refusing when one is failing or still running; an empty list merges. wait-for-pr-checks.sh and squash-merge.sh also read the contexts the base branch's rules require (rulesets and classic protection, through gh api), and count one not registered on the head yet as pending; when the rules can't be read they warn and use gh pr checks --required alone (#4269)"
@@ -21,9 +22,11 @@ hints:
 // gate and calls no workflow, so it never waits for a person and no agent commits anything here.
 // It brings in the latest base, and then:
 //   - the base hasn't moved: it posts the verification and squash-merges, without verifying again;
-//   - the base moved without conflict: it runs the suites, verify and the CI wait on the merged
-//     head, but not verify-acceptance, then posts and merges. With after_review = "quick"
-//     (#4367) it builds, waits for CI and runs only what CI has no result for;
+//   - the base moved without conflict: it runs the suites, then verify and the CI wait on the
+//     merged head when they passed, but not verify-acceptance, then posts and merges. verify
+//     doesn't run again a suite the suites step passed on that head (#4410). With
+//     after_review = "quick" (#4367) it builds, waits for CI and runs only what CI has no result
+//     for;
 //   - a conflict, a failure on the merged head, new commits on the PR or a PR with no record: it
 //     ends without a merge and without failing, with prepare_again (reason, files, checks) from
 //     prepared-outcome. The PR goes back to prepare-merge, where a fix or a person can act;
@@ -56,8 +59,9 @@ workflow merge-prepared {
     }
 
     // The base moved and merged cleanly: the merged head is new code nobody ran. The
-    // [[test_when]] suites that only the incoming base touches (#3980), then verify, which runs
-    // the checks and the suites the PR's own diff matches, then the head's required CI checks.
+    // [[test_when]] suites that the PR's diff or the incoming base touches (#3980), then, when
+    // they passed (#4410), verify, which runs the checks and the suites the PR's own diff matches
+    // that the suites step didn't pass on this head, then the head's required CI checks.
     // Each reports instead of stopping, so that prepared-outcome can say prepare again. No
     // verify-acceptance: the criteria were verified at the prepared head, and a person's answer
     // stands across a base merge.
@@ -75,17 +79,22 @@ workflow merge-prepared {
           timeout = 5400
         }
 
-        // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed changes
-        // here. A failure goes back to prepare-merge, where fix-failed-verification handles it.
-        script verify {
-          run = ".conductor/scripts/verify"
-          env = { FEATURE_BASE_BRANCH = "{{base_branch}}" }
-        }
+        // A failed suite already means prepare again (#4410): nothing after it runs.
+        unless merged-base-suites.suites_failed {
+          // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed
+          // changes here. A failure goes back to prepare-merge, where fix-failed-verification
+          // handles it. VERIFY_PASSED_SUITES: a suite merged-base-suites passed on this clean head
+          // in this run is reported as passed there, not run again (conductor 0.45.0, #4410).
+          script verify {
+            run = ".conductor/scripts/verify"
+            env = { FEATURE_BASE_BRANCH = "{{base_branch}}" VERIFY_PASSED_SUITES = "{{suites_passed_record}}" }
+          }
 
-        script wait-for-merged-checks {
-          run     = ".conductor/scripts/wait-for-pr-checks"
-          env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
-          timeout = 3000
+          script wait-for-merged-checks {
+            run     = ".conductor/scripts/wait-for-pr-checks"
+            env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+            timeout = 3000
+          }
         }
       }
 
