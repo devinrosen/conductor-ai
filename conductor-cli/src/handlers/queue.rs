@@ -1109,6 +1109,7 @@ mod tests {
                 fix_from_note: None,
                 base_conflict: None,
                 send_backs: Vec::new(),
+                done_blockers: Vec::new(),
             },
             waiting_on: vec![],
             blocker_warnings: vec![],

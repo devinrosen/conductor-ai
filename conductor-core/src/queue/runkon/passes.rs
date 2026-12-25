@@ -54,6 +54,9 @@ use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingChe
 use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
+use crate::queue::readiness::{
+    evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
+};
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
     closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
@@ -329,13 +332,14 @@ impl QueueDriver {
 
         report.poll = self.runner.poll_once(now)?;
 
-        let after: [(&str, Pass); 6] = [
+        let after: [(&str, Pass); 7] = [
             (
                 "putting the approved items in their phase",
                 Self::align_plans,
             ),
             ("queueing base checks", Self::queue_base_checks),
             ("storing which items are ready", Self::store_unblocked),
+            ("storing which blockers are done", Self::store_done_blockers),
             (
                 "announcing the tickets that aren't ready",
                 Self::notify_held,
@@ -1123,6 +1127,64 @@ impl QueueDriver {
                     self.host.edit(&item.id, |p| p.unblocked = *unblocked)?;
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Store which blockers of each item that waits to start GitHub says are done (#4399), for the
+    /// readers that don't ask it: the API, the app and the live events. An item whose run is next
+    /// was asked about in [`QueueHost::blocker`]; any other, such as one whose ready check is due
+    /// or running or that the check held, is asked here. That is so while the queue is paused too:
+    /// this starts nothing, and only the answers are written, when they changed. GitHub is asked
+    /// at most once per [`READINESS_EVERY`]: the lookup remembers its answers until
+    /// [`ConductorQueueHost::begin_poll`] forgets them. An item whose lookup fails keeps what was
+    /// stored, and is noted in the report.
+    fn store_done_blockers(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let mut found = self.host.take_answers();
+        let snapshot = self.host.snapshot(conn)?;
+        let waiting: Vec<(&RunkonItem, &QueueItem)> = snapshot
+            .pairs()
+            .filter(|(_, view)| waits_to_start(view))
+            .collect();
+        let unasked = waiting
+            .iter()
+            .filter(|(item, _)| !found.contains_key(&item.id))
+            .map(|(_, view)| *view);
+        let config = &self.host.config;
+        self.host
+            .with_lookup(|lookup| prefetch_states_of(conn, unasked, lookup))
+            .map_err(host_error)?;
+        let live = snapshot.live_items();
+        for (item, view) in &waiting {
+            let answers = match found.remove(&item.id) {
+                Some(answers) => answers,
+                None => {
+                    let read = self.host.with_lookup(|lookup| {
+                        evaluate_with(conn, config, view, lookup, &|ticket| {
+                            Ok(live.get(ticket).cloned())
+                        })
+                    });
+                    match read {
+                        Ok(readiness) => readiness.answers,
+                        Err(e) => {
+                            report.note(format!(
+                                "asking whether the blockers of {} are done: {e}",
+                                view.label()
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some(done) = stored_done_after(&item.payload.done_blockers, &answers) {
+                self.host
+                    .edit(&item.id, |p| p.done_blockers = done.clone())?;
             }
         }
         Ok(())
