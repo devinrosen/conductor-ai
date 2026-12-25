@@ -713,7 +713,11 @@ mod tests {
             };
             (ControlFlow::Break(()), vec![sync])
         });
-        assert_eq!(stopped.sources.len(), 1, "the break ends the round after the first repo");
+        assert_eq!(
+            stopped.sources.len(),
+            1,
+            "the break ends the round after the first repo"
+        );
     }
 
     #[test]
