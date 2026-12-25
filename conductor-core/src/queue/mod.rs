@@ -486,6 +486,11 @@ pub struct QueueItem {
     /// JSON when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub send_backs: Vec<ItemSendBack>,
+    /// The blockers that GitHub said were done when it was last asked (#4399), by the keys of
+    /// [`runkon::item::ConductorItem::done_blockers`]. A read that doesn't ask GitHub leaves them
+    /// out. Not in the JSON.
+    #[serde(skip_serializing)]
+    pub done_blockers: Vec<String>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -1845,6 +1850,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown as the `base_conflict` wait, with its files.
             base_conflict: _,
             send_backs,
+            // Left out of `waiting_on` already.
+            done_blockers: _,
         } = item.clone();
         QueueStatusItem {
             id,

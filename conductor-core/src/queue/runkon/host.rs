@@ -53,7 +53,7 @@ use crate::queue::priority::{
     combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
     MAX_RANK,
 };
-use crate::queue::readiness::{evaluate_with, start_held_by_merge};
+use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer};
 use crate::queue::runner::{
     finish_workflow, held_until, merge_end, merge_hold, merge_inputs, note_fix_inputs, run_end,
     run_inputs, start_failure_is_transient, unreadable_merge_holds, MergeEnd, PrepareAgain, RunEnd,
@@ -238,7 +238,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     /// Each queued ticket's item, for the readiness rule.
-    fn live_items(&self) -> &HashMap<String, LiveItem> {
+    pub(super) fn live_items(&self) -> &HashMap<String, LiveItem> {
         self.live.get_or_init(|| {
             self.views
                 .iter()
@@ -294,6 +294,9 @@ pub(super) struct HostState {
     pub(super) base_check_lanes: HashSet<String>,
     /// Whether the tickets that block an item waiting to run are done, as this poll found.
     unblocked: HashMap<ItemId, bool>,
+    /// What GitHub answered about each blocker of the items [`QueueHost::blocker`] evaluated in
+    /// this poll, for the blockers stored as done (#4399).
+    answers: HashMap<ItemId, Vec<(String, BlockerAnswer)>>,
     /// Items whose merge run completed since the driver last asked.
     pub(super) merged: Vec<QueueItem>,
     /// Whether each item's repo has `merge-prepared` (#4217), and when that was read: it is read
@@ -847,6 +850,12 @@ impl ConductorQueueHost {
     /// What [`QueueHost::blocker`] found since the last call, per item.
     pub(super) fn take_unblocked(&self) -> HashMap<ItemId, bool> {
         std::mem::take(&mut self.state().unblocked)
+    }
+
+    /// What GitHub answered about each blocker in [`QueueHost::blocker`] since the last call, per
+    /// item (#4399).
+    pub(super) fn take_answers(&self) -> HashMap<ItemId, Vec<(String, BlockerAnswer)>> {
+        std::mem::take(&mut self.state().answers)
     }
 
     /// The step the last failed run of `id` failed at.
@@ -2089,7 +2098,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 })
             })
             .map_err(host_error)?;
-        self.state().unblocked.insert(item.id, readiness.ready);
+        {
+            let mut state = self.state();
+            state.unblocked.insert(item.id, readiness.ready);
+            state.answers.insert(item.id, readiness.answers.clone());
+        }
         if readiness.ready {
             return Ok(BlockerStatus::Done);
         }
