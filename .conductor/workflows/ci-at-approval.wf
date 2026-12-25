@@ -3,6 +3,18 @@
 //
 // iterate-pr calls it, instead of verify-at-approval, at the end of a cycle that pushed nothing.
 // The run doesn't end as approved while CI is pending or red on the approved commit:
+//   0. it brings the base in first (merge-base-at-approval, #4417): when origin/<base> has moved,
+//      it merges it (`git merge --no-edit`, as check-pr-ready does) and pushes the merge as the
+//      developer, so CI runs once, on the head prepare-merge will find, instead of once here and
+//      again after check-pr-ready's merge. Every later step uses that head (approval_head), and
+//      approval-checks counts the files the merge brought in as changed (approval_merged_from).
+//      A conflict (aborted; prepare-merge resolves it, as before), a base already in the branch, a
+//      failed fetch, uncommitted changes, a refused push (undone) and a dry run merge and push
+//      nothing: the log line says why, and the run goes on with the approved commit. The step isn't
+//      named `push` and never emits pushed_new_commits, so iterate-pr starts no review round for
+//      the merge; the review still counts, since check-pr-ready and review-scope accept a head that
+//      differs from the reviewed commit only by plain merges of the base. prepare-merge doesn't
+//      change: it finds the base in the branch, or brings in what merged since;
 //   1. it waits for the required CI checks;
 //   2. it runs here what CI has no result for on this commit (acceptance-checks.sh): the checks
 //      without a passed `ran:` step and the tests missing from CI's list. Verify's record for the
@@ -22,7 +34,7 @@
 workflow ci-at-approval {
   meta {
     title       = "CI at Approval"
-    description = "Wait for CI on the approved commit, run what CI has no result for, and fix, check and push when something fails"
+    description = "Bring in a base that moved, wait for CI on that head, run what CI has no result for, and fix, check and push when something fails"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
@@ -32,7 +44,8 @@ workflow ci-at-approval {
     // approval-mode's count of the CI fixes the calling run already made.
     ci_fix_rounds default = "0"
     // The hook's caller values, computed by the caller's own hook-context step, because a child
-    // starts with no prior contexts. hook_head_sha is the approved commit.
+    // starts with no prior contexts. hook_head_sha is the approved commit; after a base merge the
+    // steps use approval_head instead.
     hook_pr_number       default = ""
     hook_pr_url          default = ""
     hook_head_sha        default = ""
@@ -46,6 +59,17 @@ workflow ci-at-approval {
     hook_pr_created      default = ""
   }
 
+  // Before the wait, so CI is waited for once, on the merged head: see the top of this file.
+  script merge-base-at-approval {
+    run = ".conductor/scripts/merge-base-at-approval"
+    as  = "developer"
+    env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      HEAD_SHA            = "{{hook_head_sha}}"
+      DRY_RUN             = "{{dry_run}}"
+    }
+  }
+
   script wait-for-approval-checks {
     run     = ".conductor/scripts/wait-for-pr-checks"
     env     = { PR_NUMBER = "{{pr_number}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
@@ -56,7 +80,14 @@ workflow ci-at-approval {
     // It may wait for CI's checks that aren't required, so it holds no pool.
     script approval-checks {
       run     = ".conductor/scripts/acceptance-checks"
-      env     = { PART = "checks" HEAD_SHA = "{{hook_head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{feature_base_branch}}" DRY_RUN = "{{dry_run}}" }
+      env     = {
+        PART        = "checks"
+        HEAD_SHA    = "{{approval_head}}"
+        MERGED_FROM = "{{approval_merged_from}}"
+        PR_NUMBER   = "{{pr_number}}"
+        BASE_BRANCH = "{{feature_base_branch}}"
+        DRY_RUN     = "{{dry_run}}"
+      }
       timeout = 9000
     }
 
@@ -85,7 +116,7 @@ workflow ci-at-approval {
     run = ".conductor/scripts/approval-outcome"
     env = {
       PRIOR_CONTEXTS = "{{prior_contexts}}"
-      HEAD_SHA       = "{{hook_head_sha}}"
+      HEAD_SHA       = "{{approval_head}}"
       CI_FIX_ROUNDS  = "{{ci_fix_rounds}}"
     }
   }
@@ -129,7 +160,7 @@ workflow ci-at-approval {
       inputs {
         pr_number       = "{{hook_pr_number}}"
         pr_url          = "{{hook_pr_url}}"
-        head_sha        = "{{hook_head_sha}}"
+        head_sha        = "{{approval_head}}"
         verify_result   = "{{hook_verify_result}}"
         verify_failures = "{{hook_verify_failures}}"
         verify_runs     = "{{hook_verify_runs}}"
@@ -148,7 +179,7 @@ workflow ci-at-approval {
     }
   }
 
-  // The PR body's ## Verification: what ran where on the approved commit, or the fix's quick check.
+  // The PR body's ## Verification: what ran where on the head CI ran on, or the fix's quick check.
   script update-pr-smokes {
     run = ".conductor/scripts/update-pr-smokes"
     env = {

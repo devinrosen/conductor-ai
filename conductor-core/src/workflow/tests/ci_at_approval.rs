@@ -4,14 +4,16 @@
 //!
 //! The stubs log what matters to `log` in a state directory: `review`, `agent`, `quick`, `verify`,
 //! `push` or `push-nothing`, `wait` (for CI), `checks` (what CI has no result for) and
-//! `device-pending`. Files there drive them:
+//! `device-pending`, and `base-in` (the base merged before the wait). The checks and the outcome
+//! write the head they were given to `env`, so `log` stays as it was. Files there drive them:
 //! - `quick`: the repo has `after_review = "quick"`; `quick-fails` makes the quick check fail;
 //! - `findings-<n>`: review `n` (from 1) has findings to address;
 //! - `red-<n>`: a CI check fails while `n` pushes were made; `red` always; `slow`: CI never ends;
-//! - `no-commit`: the agent commits nothing.
+//! - `no-commit`: the agent commits nothing;
+//! - `base-moved`: the base moved, so the first `merge-base-at-approval` merges it (#4417).
 //!
-//! What the scripts themselves decide is in `.conductor/tests/test-quick-check.sh` and
-//! `test-ci-at-approval.sh`.
+//! What the scripts themselves decide is in `.conductor/tests/test-quick-check.sh`,
+//! `test-ci-at-approval.sh` and `test-merge-base-at-approval.sh`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -68,7 +70,19 @@ else
   out '"checks_green"' green
 fi"#,
     ),
-    ("acceptance-checks", "log checks; out '' ran"),
+    (
+        "merge-base-at-approval",
+        r#"if [ -e "$S/base-moved" ]; then
+  rm "$S/base-moved"; log base-in
+  out '"base_merged"' merged '"approval_head": "m3rg3d", "approval_merged_from": "4pprov3d"'
+else
+  out '' 'up to date' "\"approval_head\": \"$HEAD_SHA\", \"approval_merged_from\": \"\""
+fi"#,
+    ),
+    (
+        "acceptance-checks",
+        r#"log checks; echo "checks $HEAD_SHA $MERGED_FROM" >> "$S/env"; out '' ran"#,
+    ),
     ("device-pending", "log device-pending; out '' 'not pending'"),
     // The real script needs a git repo to tell whether the fix is committed.
     (
@@ -77,6 +91,7 @@ fi"#,
   [ -e "$S/commit" ] || { echo 'no new commit to push' >&2; exit 1; }
   out '' committed
 else
+  echo "outcome $HEAD_SHA" >> "$S/env"
   exec bash "$(dirname "$0")/approval-outcome-real.sh"
 fi"#,
     ),
@@ -271,7 +286,11 @@ impl Iterate {
     }
 
     fn log(&self) -> Vec<String> {
-        std::fs::read_to_string(self.state.path().join("log"))
+        self.lines("log")
+    }
+
+    fn lines(&self, file: &str) -> Vec<String> {
+        std::fs::read_to_string(self.state.path().join(file))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
@@ -403,4 +422,97 @@ fn ci_at_approval_pushes_from_a_step_named_push_and_reviews_nothing_itself() {
     assert!(src.contains(
         "unless quick-check.quick_passed { call workflow verify { inputs { defer_device = \"true\" } } }"
     ));
+}
+
+#[test]
+fn a_base_merge_at_the_approval_starts_no_review_round_and_ci_is_waited_for_once() {
+    let it = iterate("7.7.8", &["quick", "base-moved"]);
+    let (status, errors) = it.run();
+    let log = it.log();
+    assert_eq!(
+        status,
+        WorkflowRunStatus::Completed,
+        "{errors}\nlog: {log:?}"
+    );
+    assert_eq!(
+        log,
+        [
+            "review",
+            "push-nothing",
+            "base-in",
+            "wait",
+            "checks",
+            "device-pending",
+        ]
+    );
+    // The checks count the merge's files, and both they and the outcome read the merged head.
+    assert_eq!(
+        it.lines("env"),
+        ["checks m3rg3d 4pprov3d", "outcome m3rg3d"]
+    );
+}
+
+#[test]
+fn a_red_ci_on_the_merged_head_goes_to_fix_ci_failures() {
+    let it = iterate("7.7.9", &["quick", "base-moved", "red-0"]);
+    let (status, errors) = it.run();
+    let log = it.log();
+    assert_eq!(
+        status,
+        WorkflowRunStatus::Completed,
+        "{errors}\nlog: {log:?}"
+    );
+    assert_eq!(
+        log,
+        [
+            "review",
+            "push-nothing",
+            "base-in",
+            "wait",
+            "agent", // fix-ci-failures
+            "quick",
+            "push",
+            "review",
+            "push-nothing",
+            "wait",
+            "checks",
+            "device-pending",
+        ]
+    );
+    let env = it.lines("env");
+    assert_eq!(
+        env.first().map(String::as_str),
+        Some("outcome m3rg3d"),
+        "{env:?}"
+    );
+}
+
+#[test]
+fn ci_at_approval_brings_the_base_in_before_the_wait_from_a_step_not_named_push() {
+    let src = real(".conductor/workflows/ci-at-approval.wf");
+    let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
+    let step =
+        "script merge-base-at-approval { run = \".conductor/scripts/merge-base-at-approval\"";
+    let merge = src.find(step).expect("the merge step");
+    let wait = src
+        .find("script wait-for-approval-checks {")
+        .expect("the wait");
+    assert!(merge < wait, "the base must come in before the wait for CI");
+    // The only push iterate-pr loops on stays the step named push.
+    assert_eq!(src.matches("run = \".conductor/scripts/push\"").count(), 1);
+    assert!(
+        src.contains("HEAD_SHA = \"{{approval_head}}\" MERGED_FROM = \"{{approval_merged_from}}\"")
+    );
+    assert!(src.contains("HEAD_SHA = \"{{approval_head}}\" CI_FIX_ROUNDS = \"{{ci_fix_rounds}}\""));
+    assert!(src.contains("head_sha = \"{{approval_head}}\""));
+    // It never sets the marker iterate-pr's loop reads, outside its comments.
+    let script = real(".conductor/scripts/merge-base-at-approval.sh");
+    let code: Vec<&str> = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    assert!(
+        !code.iter().any(|l| l.contains("pushed_new_commits")),
+        "merge-base-at-approval.sh must not emit pushed_new_commits"
+    );
 }
