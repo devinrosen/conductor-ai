@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
-use crate::workflow::coordinator::{execute_child_workflow, resume_child_workflow, ParentRun, RunPlaces};
+use crate::workflow::coordinator::{
+    execute_child_workflow, resume_child_workflow, ParentRun, RunPlaces,
+};
 use crate::workflow::manager::definitions::load_layered;
 
 /// Load `workflow_name` through the parent run's layers (worktree, repo, pinned base): the

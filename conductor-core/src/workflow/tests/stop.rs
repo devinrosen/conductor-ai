@@ -595,12 +595,8 @@ fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {
     let def = runkon_flow::dsl::parse_workflow_str(&wf("pausable", &body), "<test>").unwrap();
     // With a worktree and a repo: a run without them waits for its places in its own process,
     // and a pause doesn't suspend it (#4416).
-    let (engine, run_id) = super::gates::spawn_standalone_in(
-        def,
-        e.ws.path(),
-        &e.db_path,
-        Some(("w1", "r1")),
-    );
+    let (engine, run_id) =
+        super::gates::spawn_standalone_in(def, e.ws.path(), &e.db_path, Some(("w1", "r1")));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !started.exists() {
         assert!(
