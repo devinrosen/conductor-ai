@@ -376,7 +376,6 @@ pub(crate) fn format_run_summary_line(
     run: &conductor_core::workflow::WorkflowRun,
     worktree_slug: Option<&str>,
     worktree_branch: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let mut out = format!(
         "id: {}\nworkflow: {}\nstatus: {}\nstarted_at: {}\n",
@@ -562,6 +561,7 @@ fn format_run_detail(
     steps: &[conductor_core::workflow::WorkflowRunStep],
     worktree_slug: Option<&str>,
     worktree_branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let mut out = format!(
         "id: {}\nworkflow: {}\nstatus: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\n",

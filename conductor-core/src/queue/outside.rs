@@ -543,7 +543,7 @@ impl<'a> OutsideServer<'a> {
         if !self.renew_lease(conn, now)? {
             return Ok(Some(ServeEnd::AlreadyServed));
         }
-        if queue_runner_stays(conn)? {
+        if queue_runner_stays(conn, now)? {
             self.give_up(conn)?;
             return Ok(Some(ServeEnd::QueueRunner));
         }
@@ -636,7 +636,7 @@ impl<'a> OutsideServer<'a> {
                 Waits::Gone => break,
             }
             // As late as possible: both could resume the run otherwise.
-            if queue_runner_stays(conn)? {
+            if queue_runner_stays(conn, now)? {
                 return Ok(false);
             }
             let Some(place) =
