@@ -10,7 +10,6 @@ use conductor_core::agent::AgentManager;
 use conductor_core::config::{db_path, load_config, Config};
 use conductor_core::db::open_database;
 use conductor_core::error::ConductorError;
-use conductor_core::github;
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::{LiveFetch, RepoTarget, SourceSync, TicketSyncer};
 use conductor_core::workflow::WorkflowHistory;
