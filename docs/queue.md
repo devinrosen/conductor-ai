@@ -1760,6 +1760,22 @@ blocker whose PR a person merged outside the queue counts as done without anyone
 conductor. A blocker repo with no GitHub remote is never looked up this way. Each runner poll
 asks GitHub afresh (at most once a minute), so such a merge shows up within a minute or so.
 
+**Readers that don't ask GitHub (#4399).** The API (`GET /api/queue`: `detail.waiting_on` and
+`wait`), and so the app, and the server's live events don't ask GitHub. They go by the answer the
+runner stored: which of a ticket's blockers GitHub said were done when it was last asked, and they
+leave those out.
+
+- **When it is refreshed.** The runner stores it at every poll for each ticket waiting to start,
+  also while its ready check is due or running and while the queue is paused, asking GitHub at most
+  once a minute. A paused queue still starts nothing. `conductor queue status` and
+  `conductor_queue_status` ask GitHub themselves, and store what they find too. With no runner
+  running, the stored answer is the one of the last `queue status`.
+- **A failed lookup** keeps the stored answer. **A blocker that is reopened** is listed again after
+  the next lookup, within a minute or so while the runner runs.
+- **Once only the ready check is left**, the item names no blocker: its wait is that of its check
+  (a place in the `check` pool, or the pause while the queue is paused), and `check.state` says
+  `due` or `checking`.
+
 **A blocker that isn't a synced ticket (#4324).** GitHub's "blocked by" links and the `Depends on`
 and `Blocked by` lines of a ticket's text can name an issue that conductor has no ticket for: its
 repo isn't registered (`conductor repo register`), or it was never synced. The ticket sync stores
@@ -1779,8 +1795,10 @@ it with its state on GitHub, and the queue goes by that state:
   item. In the JSON the blocker is in `waiting_on` with `ticket_id` `null`, and the warnings are in
   `blocker_warnings`. `queue add` prints both for the tickets it adds, and its report has them in
   `held_by` and `blocker_warnings`.
-- **It clears by itself.** The runner asks GitHub for the state at each poll, as for other blockers.
-  Each ticket sync, of any repo, also tries every stored blocker again. Once the blocker's repo is
+- **It clears by itself.** The runner asks GitHub for the state at each poll, as for other blockers,
+  and stores the answer for the readers that don't ask (see above), also while the ticket's check is
+  due and while the queue is paused. Each ticket sync, of any repo, also tries every stored blocker
+  again. Once the blocker's repo is
   registered and synced, it is an ordinary blocker, whichever repo was synced first.
 - **Starting without it.** `conductor queue approve <ticket>` starts a `pending` ticket that waits
   only for such blockers, and names them. The answer is for exactly those: later syncs keep it, and

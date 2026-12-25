@@ -263,6 +263,11 @@ pub struct ConductorItem {
     /// that, so a reader that may not wait for it goes by this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unblocked: bool,
+    /// The blockers of the ticket that GitHub said were done when it was last asked (#4399): a
+    /// synced blocker by its ticket ID, one that isn't a synced ticket by `owner/name#n`. A reader
+    /// that doesn't ask GitHub leaves these out. Kept sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_blockers: Vec<String>,
     /// The PR's conflict with its base is its own `prepare-merge` run's to resolve (#4218): a base
     /// check or `merge-prepared` sent it back to prepare, or a person retried it from a park in
     /// the merge lane. No base check runs on it, or parks it, until that run completes.
@@ -315,6 +320,7 @@ impl ConductorItem {
             hold_ended: None,
             resume_from_step: None,
             unblocked: false,
+            done_blockers: Vec::new(),
             base_to_prepare: false,
             transient_retries: 0,
             transient_retry_at: None,

@@ -15,7 +15,9 @@
 //! and isn't evaluated: the runner retries it once that item is done.
 //!
 //! [`refresh`] applies the rule to every item and stores the result. [`snapshot`] only reads the
-//! database, for a caller that asks too often to wait for GitHub (#3817).
+//! database, for a caller that asks too often to wait for GitHub (#3817). It leaves out the
+//! blockers that GitHub said were done when last asked, which the runner stores at every poll and
+//! `refresh` stores too (`done_blockers`, #4399).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -90,6 +92,13 @@ pub trait MergeLookup {
     /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
     /// it once per tick: a merge made outside the queue must show up (#3880).
     fn forget(&self) {}
+
+    /// Whether the blockers that GitHub said were done when last asked
+    /// ([`QueueItem::done_blockers`]) count as done without asking (#4399). Only a lookup that
+    /// asks GitHub nothing says so; one that asks refreshes them instead.
+    fn uses_stored_answers(&self) -> bool {
+        false
+    }
 }
 
 /// A repo's merged PRs for one base, or the message of the failed listing.
@@ -275,10 +284,15 @@ impl MergeLookup for GhMergeLookup {
 }
 
 /// [`MergeLookup`] for [`snapshot`]: no answer from GitHub, so a GitHub blocker counts as done
-/// only through its own merged queue item.
+/// through its own merged queue item, or when GitHub said it was done when last asked
+/// ([`QueueItem::done_blockers`], #4399).
 pub(super) struct StoredLookup;
 
 impl MergeLookup for StoredLookup {
+    fn uses_stored_answers(&self) -> bool {
+        true
+    }
+
     fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
         Ok(None)
     }
@@ -379,6 +393,61 @@ pub struct Readiness {
     pub warnings: Vec<String>,
     /// Blockers that a person started the ticket without (`queue approve`).
     pub passed_over: Vec<WaitingOn>,
+    /// What the lookup answered for each blocker it judged, by the key of
+    /// [`QueueItem::done_blockers`] (#4399). Passed-over blockers and warnings aren't in it, nor
+    /// those left out as stored done.
+    pub(super) answers: Vec<(String, BlockerAnswer)>,
+}
+
+/// What a lookup answered about one blocker (#4399).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockerAnswer {
+    Done,
+    NotDone,
+    /// It couldn't be asked: what was stored stays.
+    Failed,
+}
+
+/// The blockers stored as done after `answers` (#4399): one answered done is added, one answered
+/// not done is taken out, so a reopened blocker is listed again, and one whose lookup failed keeps
+/// what was stored. A key with no answer is no longer a blocker and is dropped. Sorted, so an
+/// unchanged set compares equal.
+pub(super) fn done_after(stored: &[String], answers: &[(String, BlockerAnswer)]) -> Vec<String> {
+    let mut done: Vec<String> = answers
+        .iter()
+        .filter(|(key, answer)| match answer {
+            BlockerAnswer::Done => true,
+            BlockerAnswer::NotDone => false,
+            BlockerAnswer::Failed => stored.contains(key),
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    done.sort();
+    done.dedup();
+    done
+}
+
+/// [`done_after`], only when it differs from what is `stored`: the list to write, or `None` when
+/// there is nothing to write.
+pub(super) fn stored_done_after(
+    stored: &[String],
+    answers: &[(String, BlockerAnswer)],
+) -> Option<Vec<String>> {
+    let done = done_after(stored, answers);
+    (done != stored).then_some(done)
+}
+
+/// Whether GitHub said the blocker `key` of `item` was done when last asked (#4399), for a read
+/// that asks nothing of GitHub.
+fn is_stored_done(lookup: &dyn MergeLookup, item: &QueueItem, key: &str) -> bool {
+    lookup.uses_stored_answers() && item.done_blockers.iter().any(|done| done == key)
+}
+
+/// Whether `item` waits to start, so that its blockers are evaluated: one the ready check held as
+/// not ready ([`is_held`]), or a `pending` or `ready` one that waits for no other item.
+pub(super) fn waits_to_start(item: &QueueItem) -> bool {
+    is_held(item)
+        || (matches!(item.state, QueueState::Pending | QueueState::Ready) && item.after.is_none())
 }
 
 /// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead_where`]), or a
@@ -627,31 +696,41 @@ pub(super) fn evaluate_with(
     )?;
     let repos = RepoManager::new(conn, config);
     let mut waiting_on = Vec::new();
+    let mut answers = Vec::new();
     for blocker in &blockers {
         let own = live(&blocker.id)?;
         // Merged, or closed as already fixed (#3891): either way it is done.
         if own.as_ref().is_some_and(|own| own.state.is_done()) {
+            answers.push((blocker.id.clone(), BlockerAnswer::Done));
+            continue;
+        }
+        // GitHub said it was done when last asked (#4399).
+        if is_stored_done(lookup, item, &blocker.id) {
             continue;
         }
         let blocker_repo = repos.get_by_id(&blocker.repo_id)?;
         let base = dependency_base(own.as_ref(), item, blocker, &blocker_repo);
         let own_pr = blocker_pr(conn, blocker, own.as_ref())?;
-        let reason = if blocker.source_type == "github" {
-            match github_done(lookup, &blocker_repo, &blocker.source_id, &own_pr, &base) {
-                Ok(true) => continue,
-                Ok(false) => REASON_NOT_MERGED.to_string(),
-                Err(e) => format!("{REASON_LOOKUP_FAILED_PREFIX}{e}"),
-            }
+        let done = if blocker.source_type == "github" {
+            github_done(lookup, &blocker_repo, &blocker.source_id, &own_pr, &base)
         } else if blocker.state == "closed" {
             // Jira and upserted tickets: the tracker's own state, when conductor knows it.
-            continue;
+            Ok(true)
         } else {
             // Or its own PR merged, which a person may have done outside the queue (#3880).
-            match own_pr_merged(lookup, &blocker_repo, &own_pr, &base) {
-                Ok(true) => continue,
-                Ok(false) => REASON_NOT_MERGED.to_string(),
-                Err(e) => format!("{REASON_LOOKUP_FAILED_PREFIX}{e}"),
-            }
+            own_pr_merged(lookup, &blocker_repo, &own_pr, &base)
+        };
+        let (answer, reason) = match done {
+            Ok(true) => (BlockerAnswer::Done, None),
+            Ok(false) => (BlockerAnswer::NotDone, Some(REASON_NOT_MERGED.to_string())),
+            Err(e) => (
+                BlockerAnswer::Failed,
+                Some(format!("{REASON_LOOKUP_FAILED_PREFIX}{e}")),
+            ),
+        };
+        answers.push((blocker.id.clone(), answer));
+        let Some(reason) = reason else {
+            continue;
         };
         waiting_on.push(WaitingOn {
             ticket_id: Some(blocker.id.clone()),
@@ -665,6 +744,7 @@ pub(super) fn evaluate_with(
     }
     let mut readiness = Readiness {
         waiting_on,
+        answers,
         ..Readiness::default()
     };
     evaluate_unresolved(conn, config, item, lookup, &mut readiness)?;
@@ -684,7 +764,8 @@ pub(super) fn evaluate_with(
 /// - One that a person started the ticket without: it is in `passed_over`.
 ///
 /// A stored state is asked about again with `lookup`, except a completed one and a reference that
-/// is no issue: those change only with a sync.
+/// is no issue: those change only with a sync. A lookup that asks GitHub nothing counts one that
+/// GitHub said was done when last asked as done ([`MergeLookup::uses_stored_answers`], #4399).
 pub(super) fn evaluate_unresolved(
     conn: &Connection,
     config: &Config,
@@ -713,6 +794,18 @@ pub(super) fn evaluate_unresolved(
             Some(repo) => repo.default_branch.clone(),
             None => String::new(),
         };
+        let key = issue.to_string();
+        // GitHub said it was done when last asked (#4399). A person's answer stands anyway.
+        if !blocker.passed_over && is_stored_done(lookup, item, &key) {
+            continue;
+        }
+        // What the lookup said of it, for the blockers stored as done. A passed-over one isn't
+        // judged.
+        let mut answer = |given: BlockerAnswer| {
+            if !blocker.passed_over {
+                out.answers.push((key.clone(), given));
+            }
+        };
         let stored = blocker.info.state;
         let settled = matches!(stored, IssueState::Completed | IssueState::NotAnIssue);
         // A person's answer stands whatever GitHub says now.
@@ -726,7 +819,10 @@ pub(super) fn evaluate_unresolved(
         let state = asked.map(|state| state.unwrap_or(stored));
         let registered = repo.is_some();
         let reason = match state {
-            Ok(IssueState::Completed) => continue,
+            Ok(IssueState::Completed) => {
+                answer(BlockerAnswer::Done);
+                continue;
+            }
             Ok(IssueState::NotAnIssue) if !blocker.is_link() => {
                 out.warnings.push(format!(
                     "{issue} in the ticket's text is no such issue, or not readable; it doesn't \
@@ -735,10 +831,17 @@ pub(super) fn evaluate_unresolved(
                 continue;
             }
             Ok(IssueState::NotAnIssue) => {
+                answer(BlockerAnswer::NotDone);
                 lookup_failed(Some("GitHub finds no such issue, or it isn't readable"))
             }
-            Ok(IssueState::Unknown) => lookup_failed(blocker.info.error.as_deref()),
-            Err(message) => lookup_failed(Some(&message)),
+            Ok(IssueState::Unknown) => {
+                answer(BlockerAnswer::Failed);
+                lookup_failed(blocker.info.error.as_deref())
+            }
+            Err(message) => {
+                answer(BlockerAnswer::Failed);
+                lookup_failed(Some(&message))
+            }
             Ok(state @ (IssueState::Open | IssueState::NotPlanned)) => {
                 let merged = match &repo {
                     Some(repo) if !blocker.passed_over => {
@@ -747,9 +850,18 @@ pub(super) fn evaluate_unresolved(
                     _ => Ok(None),
                 };
                 match merged {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => open_reason(issue, state, registered),
-                    Err(e) => lookup_failed(Some(&e.into_lookup_message())),
+                    Ok(Some(_)) => {
+                        answer(BlockerAnswer::Done);
+                        continue;
+                    }
+                    Ok(None) => {
+                        answer(BlockerAnswer::NotDone);
+                        open_reason(issue, state, registered)
+                    }
+                    Err(e) => {
+                        answer(BlockerAnswer::Failed);
+                        lookup_failed(Some(&e.into_lookup_message()))
+                    }
                 }
             }
         };
@@ -1223,7 +1335,8 @@ pub fn refresh_queue(
     read_evaluated(conn, config, evaluated)
 }
 
-/// Ask `lookup` about every item that waits to start, and store which of them are unblocked.
+/// Ask `lookup` about every item that waits to start, and store which of them are unblocked and
+/// which of their blockers are done (#4399).
 fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) -> Result<Evaluated> {
     let stores = Stores::on(conn)?;
     let tickets = TicketItems::new(conn, &stores);
@@ -1233,21 +1346,26 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
     let mut evaluated = Vec::with_capacity(rows.len());
     for Row { view: item, .. } in &mut rows {
         let mut readiness = Readiness::default();
-        if is_held(item) {
+        if waits_to_start(item) {
             readiness = evaluate_with(conn, config, item, lookup, &live)?;
-        } else if matches!(item.state, QueueState::Pending | QueueState::Ready)
-            && item.after.is_none()
-        {
-            readiness = evaluate_with(conn, config, item, lookup, &live)?;
-            // An item isn't ready before its check passes (#3872).
-            let want = if readiness.ready && !super::check::awaits_check(item) {
-                QueueState::Ready
-            } else {
-                QueueState::Pending
-            };
-            if want != item.state {
-                note_unblocked(&stores, &item.id, readiness.ready)?;
-                item.state = want;
+            let done = stored_done_after(&item.done_blockers, &readiness.answers);
+            let mut unblocked = None;
+            // A held item's state isn't changed (#3979).
+            if !is_held(item) {
+                // An item isn't ready before its check passes (#3872).
+                let want = if readiness.ready && !super::check::awaits_check(item) {
+                    QueueState::Ready
+                } else {
+                    QueueState::Pending
+                };
+                if want != item.state {
+                    unblocked = Some(readiness.ready);
+                    item.state = want;
+                }
+            }
+            note_answers(&stores, &item.id, unblocked, done.as_deref())?;
+            if let Some(done) = done {
+                item.done_blockers = done;
             }
         }
         evaluated.push(readiness);
@@ -1265,12 +1383,18 @@ fn prefetch_unresolved_states(
     rows: &[Row],
     lookup: &dyn MergeLookup,
 ) -> Result<()> {
+    prefetch_states_of(conn, rows.iter().map(|row| &row.view), lookup)
+}
+
+/// [`prefetch_unresolved_states`] for these items, of which those that wait to start count.
+pub(super) fn prefetch_states_of<'a>(
+    conn: &Connection,
+    items: impl IntoIterator<Item = &'a QueueItem>,
+    lookup: &dyn MergeLookup,
+) -> Result<()> {
     let mut keys: Vec<IssueKey> = Vec::new();
-    for Row { view: item, .. } in rows {
-        let waits = is_held(item)
-            || (matches!(item.state, QueueState::Pending | QueueState::Ready)
-                && item.after.is_none());
-        if !waits {
+    for item in items {
+        if !waits_to_start(item) {
             continue;
         }
         for blocker in unresolved_blockers(conn, &item.ticket_id)? {
@@ -1291,10 +1415,25 @@ fn prefetch_unresolved_states(
     Ok(())
 }
 
-/// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
-pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool) -> Result<()> {
+/// Store whether what blocks the item's ticket is done, and which of its blockers are (#4399), for
+/// the readers that may not ask GitHub. `None` leaves that one as it is; with both `None` nothing
+/// is written.
+fn note_answers(
+    stores: &Stores<'_>,
+    item_id: &str,
+    unblocked: Option<bool>,
+    done_blockers: Option<&[String]>,
+) -> Result<()> {
+    if unblocked.is_none() && done_blockers.is_none() {
+        return Ok(());
+    }
     stores.update(item_id, Utc::now(), |item| {
-        item.payload.unblocked = unblocked;
+        if let Some(unblocked) = unblocked {
+            item.payload.unblocked = unblocked;
+        }
+        if let Some(done) = done_blockers {
+            item.payload.done_blockers = done.to_vec();
+        }
         Ok(())
     })
 }
@@ -1304,13 +1443,16 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 ///
 /// A stored `ready` is trusted, because whoever stored it had GitHub's answer. A `pending` item
 /// is evaluated with what the database knows: a blocker is done when its own queue item is
-/// `merged` or `closed`, or it is a closed ticket of another tracker. With no blocker left the entry says
-/// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
-/// (a closing PR, or its own PR from its queue item or worktree branch, merged into the base) is
-/// still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
-/// whether it was closed as completed isn't stored.) A blocker that isn't a synced ticket counts
-/// with the state the last sync of the blocked ticket stored (#4324). An item the ready check held
-/// as not ready gets its `waiting_on` the same way, and stays parked (#3979).
+/// `merged` or `closed`, or it is a closed ticket of another tracker, or GitHub said it was done
+/// when last asked (#4399). The runner asks that at every poll for each item that waits to start,
+/// also while its check is due and while the queue is paused, and `refresh` asks it too
+/// ([`QueueItem::done_blockers`]). With no blocker left the entry says `ready`, like `refresh`,
+/// but the stored state stays. A blocker that only GitHub knows is done (a closing PR, or its own
+/// PR from its queue item or worktree branch, merged into the base, or a GitHub ticket closed as
+/// completed) is still listed, as `not_merged`, until one of them has asked. A blocker that isn't
+/// a synced ticket counts with the state the last sync of the blocked ticket stored, or the stored
+/// answer (#4324). An item the ready check held as not ready gets its `waiting_on` the same way,
+/// and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
     let limits = &mut StepLimits::default();
     Ok(read_queue(conn, config, ItemFilter::Open, limits)?.entries)
@@ -1374,5 +1516,58 @@ mod waiting_on_reason_tests {
         let failed = waiting(&format!("{REASON_LOOKUP_FAILED_PREFIX}boom"));
         assert!(!failed.is_not_merged());
         assert_eq!(failed.lookup_failed_message(), Some("boom"));
+    }
+}
+
+#[cfg(test)]
+mod done_after_tests {
+    use super::*;
+
+    fn answers(given: &[(&str, BlockerAnswer)]) -> Vec<(String, BlockerAnswer)> {
+        given.iter().map(|(k, a)| (k.to_string(), *a)).collect()
+    }
+
+    fn keys(given: &[&str]) -> Vec<String> {
+        given.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn stored_done_after_is_none_until_the_list_changes() {
+        let stored = keys(&["a"]);
+        let same = answers(&[("a", BlockerAnswer::Done)]);
+        assert_eq!(stored_done_after(&stored, &same), None);
+        let reopened = answers(&[("a", BlockerAnswer::NotDone)]);
+        assert_eq!(stored_done_after(&stored, &reopened), Some(vec![]));
+    }
+
+    #[test]
+    fn an_answer_done_adds_its_blocker() {
+        let got = done_after(&[], &answers(&[("b", BlockerAnswer::Done)]));
+        assert_eq!(got, keys(&["b"]));
+    }
+
+    #[test]
+    fn an_answer_not_done_takes_it_out() {
+        let stored = keys(&["a", "b"]);
+        let given = answers(&[("a", BlockerAnswer::Done), ("b", BlockerAnswer::NotDone)]);
+        assert_eq!(done_after(&stored, &given), keys(&["a"]));
+    }
+
+    #[test]
+    fn a_failed_lookup_keeps_what_was_stored() {
+        let stored = keys(&["a"]);
+        let given = answers(&[("a", BlockerAnswer::Failed), ("b", BlockerAnswer::Failed)]);
+        assert_eq!(done_after(&stored, &given), keys(&["a"]));
+    }
+
+    #[test]
+    fn a_key_that_is_no_longer_a_blocker_is_dropped() {
+        let stored = keys(&["gone", "o/r#3"]);
+        let given = answers(&[
+            ("o/r#3", BlockerAnswer::Done),
+            ("c", BlockerAnswer::Done),
+            ("c", BlockerAnswer::Done),
+        ]);
+        assert_eq!(done_after(&stored, &given), keys(&["c", "o/r#3"]));
     }
 }
