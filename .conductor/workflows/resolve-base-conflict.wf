@@ -30,7 +30,9 @@ workflow resolve-base-conflict {
   }
 
   // A refusal names the files, pushes nothing and puts the checkout back on head_sha, so a
-  // retry starts clean (#3869).
+  // retry starts clean (#3869). It also refuses a merge that loses more than 20 lines in one
+  // file outside the conflicts git reported, or deletes a file outside a conflict, naming each
+  // with its count; smaller changes there go on, listed in outside_conflicts (#4407).
   script push-base-merge {
     run = ".conductor/scripts/push-base-merge"
     as  = "developer"
@@ -40,11 +42,13 @@ workflow resolve-base-conflict {
   // "resolution" (#4211): the agent's resolution and the PR's files the base changed, since
   // the last review, so code nobody changed isn't reopened; review-pr falls back to the full
   // review when it can't tell. "full": the resolution and everything the base brought in are
-  // reviewed with the PR.
+  // reviewed with the PR. outside_conflicts, push-base-merge's list of the files the
+  // resolution changed outside git's conflicts, goes to the reviewers' prompt (#4407).
   call workflow review-pr {
     inputs {
-      scope = "{{rereview_scope}}"
-      since = "{{rereview_since}}"
+      scope             = "{{rereview_scope}}"
+      since             = "{{rereview_since}}"
+      outside_conflicts = "{{outside_conflicts}}"
     }
   }
 
