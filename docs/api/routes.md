@@ -55,6 +55,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/workflows/runs/{id}/gate/approve` | Approve the gate a workflow run is waiting at. | **changes** | **localhost only** |
 | GET | `/api/workflows/runs/{id}/gate/plan` | Read the plan that a run's waiting gate asks to review. | reads | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/gate/reject` | Reject the gate a workflow run is waiting at. | **changes** | **localhost only** |
+| POST | `/api/workflows/runs/{id}/pause` | Pause a workflow run at its next step. | **changes** | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/resume` | Resume a failed or stopped workflow run, or restart it. | **changes** | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}/steps` | List a workflow run's steps, with their attempt numbers. | reads | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}/steps/{step_name}/log` | Read the log of a workflow run's step. | reads | anyone who can reach the server |

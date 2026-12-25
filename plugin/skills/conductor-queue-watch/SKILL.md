@@ -44,7 +44,7 @@ The exit code and `outcome` say what ended the wait; `items` lists every item be
 
 - `outcome`: `gate_waiting` (4), `parked` (5), `stalled` (3), `slow` (7), `nothing_to_run` (0), `runner_gone` (6) or `timeout` (2). Any other exit code is an error (an unknown repo, say): report it and stop, don't loop on it.
 - `remaining`: how many items are left to run. `runner`: as in `queue status`.
-- `items[]`, each with `cause`: act on `gate`, `parked`, `not_ready`, `stalled` and `slow`. `dependency`, `left_to_run` and `paused` are context only. Each item also has `state`, `parked_reason`, `parked_from` (`run` or `merge`), `sign_off`, `waiting_gate` (`run_id`, `step_id`, `step_name`, `prompt`), `retry` (`options`, the recommended one first), `check` (with `questions`, for `not_ready`), `delayed_step`, `run_id`, `run_status`, `being_fixed` and `waiting_after`. One with `ignored: true` didn't end the wait: it still waits for the owner.
+- `items[]`, each with `cause`: act on `gate`, `parked`, `not_ready`, `stalled` and `slow`. `dependency`, `left_to_run`, `paused` and `run_paused` are context only (see [A paused run](#a-paused-run-run_paused)). Each item also has `state`, `parked_reason`, `parked_from` (`run` or `merge`), `sign_off`, `waiting_gate` (`run_id`, `step_id`, `step_name`, `prompt`), `retry` (`options`, the recommended one first), `check` (with `questions`, for `not_ready`), `delayed_step`, `run_id`, `run_status`, `being_fixed` and `waiting_after`. One with `ignored: true` didn't end the wait: it still waits for the owner.
 - `nothing_to_ignore`: the items passed to `--ignore` that needed nobody when the wait started.
 
 Several items can need a person at once (a gate goes first in `outcome`, but `items` lists the failed ones too). Handle each before waiting again.
@@ -109,6 +109,15 @@ A step is past its usual time and makes no progress: an agent, or a script that 
 2. Look at the step's log timeline before doing anything: `conductor_get_step_log` with `run_id`, `step_name` and `mode: "timeline"`. It shows the agent's text updates and the commands between them, with their durations: a long build or test is not a hang. For a script, leave `mode` out to read its log; the item's `running_step` in `conductor_queue_status` usually has the last progress it reported.
 3. Usually leave it. A stalled step is reported again every `[queue] stall_repeat_minutes` (default 30), or after it made progress. Tell the owner what it is doing. Cancel it only with the owner's say.
 
+### A paused run (`run_paused`)
+
+Someone paused the item's run (`conductor workflow pause`, or `conductor queue pause --in-flight`). It ends no wait and needs nothing from you.
+
+- **It is not a failure.** Don't retry it, cancel it or remove it. A gate it waits at asks nobody until the run is resumed.
+- **Leave it to whoever paused it:** `by` in its `wait` (`queue status`), with the reason and since when. `queue pause` as `by` means the queue pause paused it.
+- **Resume only when told to:** `conductor workflow resume <run>` for a run a person paused, `conductor queue resume` for the runs the queue pause paused. The owner, or whoever paused it, says when.
+- Mention it in the next message to the owner, once, and in the final report.
+
 ### `slow` (only when asked for with `--exit-on`)
 
 A step takes longer than usual for its repo. Note it to the owner with `delayed_step.description`; there is usually nothing to do.
@@ -119,7 +128,7 @@ Items are left to run, but no runner is running. Call `conductor_queue_status` a
 
 ### `nothing_to_run`
 
-Nothing is left to run, and nothing needs a person but the items with `ignored: true`. Give the final report: what merged, each ignored item and what it still waits for from the owner, what is still parked or held for a person to merge, what is being fixed, and items left with cause `dependency` or `paused`. Take one more usage reading (`conductor usage --json`) and end the loop.
+Nothing is left to run, and nothing needs a person but the items with `ignored: true`. Give the final report: what merged, each ignored item and what it still waits for from the owner, what is still parked or held for a person to merge, what is being fixed, and items left with cause `dependency`, `paused` or `run_paused` (with who paused the run). Take one more usage reading (`conductor usage --json`) and end the loop.
 
 ### `timeout`
 
@@ -165,3 +174,5 @@ The same steps work from the CLI:
 | `conductor_reject_gate` | `conductor workflow gate-reject <run_id> --step-id <step_id> --feedback <text>` |
 | `conductor_get_review` | `conductor workflow review-show <run_id>` |
 | `conductor_get_step_log` | `conductor workflow step-log <run_id> <step_name> --mode <result\|tail\|timeline>` |
+| `conductor_resume_run` (only when told) | `conductor workflow resume <run_id>` |
+| `conductor_queue_resume` (only when told) | `conductor queue resume` |

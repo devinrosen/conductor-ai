@@ -107,6 +107,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close
         crate::routes::workflows::get_workflow_step_log,
         crate::routes::workflows::cancel_workflow,
         crate::routes::workflows::dismiss_workflow_run,
+        crate::routes::workflows::pause_workflow_run,
         crate::routes::workflows::resume_workflow_endpoint,
         crate::routes::workflows::get_gate_plan,
         crate::routes::workflows::approve_gate,
@@ -342,7 +343,11 @@ Nothing new starts, and the runs that are going finish. `reason` is needed and h
 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. \
 `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered \
 from getting a place. `conductor queue pause` sends `started_runs`, and \
-`started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before."
+`started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. \
+Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at \
+their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The \
+answer then has `paused_runs`, `kept_runs` and `unknown_except`. Clearing the pause also resumes \
+the runs that `in_flight` paused, and its answer lists them in `resumed_runs`."
         }
         _ => return None,
     })

@@ -198,6 +198,7 @@ impl ConductorQueueHost {
                     (pool_name.as_str(), run_id.as_str(), "", "granted")
                 }
                 ResumeReason::Died => ("", run_id.as_str(), "", "died"),
+                ResumeReason::Unpaused => ("", run_id.as_str(), "", "unpaused"),
                 ResumeReason::Retried { step } => (
                     "",
                     run_id.as_str(),

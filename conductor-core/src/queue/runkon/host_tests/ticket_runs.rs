@@ -535,6 +535,7 @@ impl Fixture {
             reason: Some("cutting a release".into()),
             for_: None,
             let_merges_finish,
+            ..Default::default()
         };
         pause_queue(&self.conn, &request, self.now.get()).unwrap();
     }
@@ -837,4 +838,218 @@ fn the_readers_and_the_host_name_the_same_pool() {
         }
     }
     assert_eq!(of_the_ticket_run, [kept, PoolKey::new("assigned")]);
+}
+
+// ---------------------------------------------------------------------------
+// Pausing runs (#3911)
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// A person pauses `run_id`, as `conductor workflow pause` does.
+    fn person_pauses(&self, run_id: &str) {
+        let paused = crate::queue::run_ops::pause_run_at(
+            &self.conn,
+            run_id,
+            "devin",
+            Some("switching accounts"),
+            self.now.get(),
+        )
+        .unwrap();
+        assert!(paused.in_effect, "no engine holds a fake run: {paused:?}");
+    }
+
+    /// The pause request on `run_id`'s tree: who asked for it.
+    fn paused_by(&self, run_id: &str) -> Option<String> {
+        crate::workflow::get_workflow_run(&self.conn, run_id)
+            .unwrap()
+            .unwrap()
+            .pause
+            .clone()
+            .map(|p| p.by)
+    }
+
+    /// `queue status --json`'s `in_flight`.
+    fn in_flight(&self) -> bool {
+        let read = crate::queue::read_queue(
+            &self.conn,
+            &self.config,
+            crate::queue::ItemFilter::All,
+            &mut crate::workflow::StepLimits::default(),
+        )
+        .unwrap();
+        crate::queue::QueueStatus::new(&read.entries, &read.runner.unwrap()).in_flight
+    }
+}
+
+/// `queue pause --in-flight` pauses each run under way, and `queue resume` resumes exactly those:
+/// not the run a person had paused before.
+#[test]
+fn queue_pause_in_flight_pauses_the_runs_under_way_and_queue_resume_resumes_exactly_those() {
+    let f = Fixture::with_slots(2, 2);
+    f.settle();
+    let (theirs, ours) = (f.run_of(1), f.run_of(2));
+    assert_eq!(f.state(2), QueueState::Running);
+    f.person_pauses(&theirs);
+    f.settle();
+
+    let request = PauseRequest {
+        reason: Some("installing".into()),
+        in_flight: true,
+        ..Default::default()
+    };
+    let paused = crate::queue::pause_queue_reporting(&f.conn, &request, f.now.get()).unwrap();
+    let ids = |runs: &[crate::queue::RunPause]| -> Vec<String> {
+        runs.iter().map(|r| r.run_id.clone()).collect()
+    };
+    assert_eq!(ids(&paused.paused), std::slice::from_ref(&ours));
+    assert_eq!(
+        ids(&paused.kept),
+        std::slice::from_ref(&theirs),
+        "a person's pause is kept"
+    );
+    assert_eq!(paused.pause.paused_runs, std::slice::from_ref(&ours));
+    assert_eq!(
+        f.paused_by(&ours).as_deref(),
+        Some(crate::queue::QUEUE_PAUSE_BY)
+    );
+    assert_eq!(f.paused_by(&theirs).as_deref(), Some("devin"));
+
+    // Nothing new starts while the queue is paused, though both places are free.
+    f.add("alpha", "3", "main", None);
+    f.settle();
+    assert_eq!(f.state(3), QueueState::Ready);
+    assert!(f.resumed().is_empty());
+
+    // The runner resumes no run it started less than its `start_grace` (2 minutes) ago.
+    f.advance(120);
+    let resumed = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert_eq!(resumed.resumed_runs, std::slice::from_ref(&ours));
+    f.settle();
+    assert_eq!(
+        f.resumed(),
+        std::slice::from_ref(&ours),
+        "only the run the queue pause paused"
+    );
+    assert_eq!(f.paused_by(&ours), None);
+    assert_eq!(f.paused_by(&theirs).as_deref(), Some("devin"));
+    assert_eq!(f.run_status(&theirs).as_deref(), Some("waiting"));
+    // The run a person paused holds no place, so the new ticket has the second one.
+    assert_eq!(f.state(3), QueueState::Running);
+}
+
+/// `queue pause --except` starts, finishes and merges the named ticket while the others wait.
+#[test]
+fn queue_pause_except_starts_finishes_and_merges_the_named_ticket_while_the_others_wait() {
+    let f = Fixture::new(3);
+    let request = PauseRequest {
+        reason: Some("the release waits for #2".into()),
+        except: vec!["alpha#2".into()],
+        ..Default::default()
+    };
+    let paused = crate::queue::pause_queue_reporting(&f.conn, &request, f.now.get()).unwrap();
+    assert!(paused.unknown_except.is_empty(), "{paused:?}");
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Running, "the named ticket starts");
+    assert_eq!(f.state(1), QueueState::Ready);
+    assert_eq!(f.state(3), QueueState::Ready);
+    assert_eq!(f.runs(), 1);
+
+    f.finish_approved(2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Merging, "{:?}", f.item(2));
+    f.finish_merge(2);
+    assert_eq!(f.merges(), [f.item(2).id]);
+    assert_eq!(f.state(1), QueueState::Ready);
+    assert_eq!(f.state(3), QueueState::Ready);
+    assert_eq!(f.runs(), 1, "the others waited");
+
+    resume_queue(&f.conn, f.now.get()).unwrap();
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+}
+
+/// A paused item takes no pool place: the next ticket gets it. And it isn't in flight, so
+/// `finish.sh` and the `release` run don't wait for it.
+#[test]
+fn a_paused_item_takes_no_pool_place_and_is_not_in_flight() {
+    let f = Fixture::new(2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Ready);
+    let run = f.run_of(1);
+    f.person_pauses(&run);
+    f.settle();
+    assert_eq!(
+        f.state(2),
+        QueueState::Running,
+        "the paused item gave its place up"
+    );
+    assert!(f.in_flight());
+
+    f.cancel(2);
+    assert!(
+        !f.in_flight(),
+        "with only a paused item left, nothing is in flight"
+    );
+    assert_eq!(f.run_status(&run).as_deref(), Some("waiting"));
+}
+
+/// A pause the queue can't read holds the start: a read that fails doesn't release what the pause
+/// may be holding (#3911).
+#[test]
+fn an_unreadable_queue_pause_holds_the_start_with_its_reason() {
+    let f = Fixture::new(1);
+    f.conn
+        .execute(
+            "INSERT INTO conductor_queue_pause (id, except_tickets, paused_runs, let_merges_finish) \
+             VALUES (1, 'not json', '[]', 0)",
+            [],
+        )
+        .unwrap();
+    let now = f.now.get();
+    f.host.begin_poll(&f.conn, now).unwrap();
+    let phases = f.host.phases();
+    let phase = phases.get(&RUN_PHASE.into()).unwrap();
+    match f.host.may_start(&f.raw(1), phase, now).unwrap() {
+        runkon_queue::StartGate::NotYet { reason } => {
+            assert!(
+                reason.contains("could not read the queue pause"),
+                "{reason}"
+            );
+        }
+        other => panic!("an unreadable pause must hold the start, got {other:?}"),
+    }
+}
+
+/// A run `queue resume` can't resume stays recorded, is reported, and the next resume tries it
+/// again (#3911).
+#[test]
+fn queue_resume_reports_a_run_it_could_not_resume_and_keeps_it_for_the_next_resume() {
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    let request = PauseRequest {
+        in_flight: true,
+        ..Default::default()
+    };
+    let paused = crate::queue::pause_queue_reporting(&f.conn, &request, f.now.get()).unwrap();
+    assert_eq!(paused.pause.paused_runs, std::slice::from_ref(&run));
+
+    // The item is gone, so the run is no queue item's and nothing resumes it.
+    f.remove(1);
+    let first = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert!(first.resumed_runs.is_empty(), "{first:?}");
+    assert_eq!(first.failed_runs.len(), 1, "{first:?}");
+    assert_eq!(first.failed_runs[0].run_id, run);
+    assert!(!first.failed_runs[0].error.is_empty());
+    let own = crate::queue::pause::read_own_pause(&f.conn).unwrap();
+    assert_eq!(own.paused_runs, std::slice::from_ref(&run));
+
+    // The next resume tries it again, and settles once the run has ended.
+    let second = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert_eq!(second.failed_runs.len(), 1, "retried: {second:?}");
+    f.set_run_status(&run, "cancelled");
+    let third = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
+    assert!(third.failed_runs.is_empty(), "{third:?}");
+    let own = crate::queue::pause::read_own_pause(&f.conn).unwrap();
+    assert!(own.paused_runs.is_empty());
 }

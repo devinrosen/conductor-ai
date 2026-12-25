@@ -224,6 +224,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             reason,
             for_,
             let_merges_finish,
+            in_flight,
+            except,
         } => println!(
             "{}",
             crate::queue_host::pause(
@@ -232,6 +234,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     reason,
                     for_,
                     let_merges_finish,
+                    in_flight,
+                    except,
                 },
             )?
         ),
@@ -822,6 +826,8 @@ mod tests {
                 since: "2026-12-17T10:00:00+00:00".into(),
                 until: Some("2026-12-17T12:00:00+00:00".into()),
                 let_merges_finish: true,
+                except: Vec::new(),
+                paused_runs: Vec::new(),
             }),
             ..Default::default()
         };
@@ -1025,6 +1031,7 @@ mod tests {
                 reason: Some("release".into()),
                 for_: None,
                 let_merges_finish: true,
+                ..Default::default()
             },
         )
         .unwrap();

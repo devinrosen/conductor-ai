@@ -552,3 +552,176 @@ fn cancelling_a_run_during_a_step_with_retries_starts_no_retry() {
     assert_eq!(run.status, WorkflowRunStatus::Cancelled);
     assert_eq!(run.result_summary.as_deref(), Some("Cancelled by user"));
 }
+
+// ---------------------------------------------------------------------------
+// Pausing a run at its next step (#3911)
+// ---------------------------------------------------------------------------
+
+/// A run of `first`, `slow` and `after`, each counting its runs in a file; `slow` waits for
+/// `release`: the run id, and the paths of `release` and the counts.
+struct PausedRun {
+    run_id: String,
+    release: std::path::PathBuf,
+    ran: std::path::PathBuf,
+}
+
+type Engine = std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>;
+
+/// Start the run, and return once `slow` runs.
+fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {
+    let ran = e.ws.path().join("ran");
+    let started = e.ws.path().join("slow-started");
+    let release = e.ws.path().join("release");
+    write_script(e, "first", &format!("echo first >> '{}'\n", ran.display()));
+    write_script(
+        e,
+        "slow",
+        &format!(
+            "echo slow >> '{ran}'\ntouch '{started}'\nn=0\n\
+             while [ ! -f '{release}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n",
+            ran = ran.display(),
+            started = started.display(),
+            release = release.display()
+        ),
+    );
+    write_script(e, "after", &format!("echo after >> '{}'\n", ran.display()));
+    let body = format!(
+        "{}\n{}\n{}",
+        script_step("first"),
+        script_step("slow"),
+        script_step("after")
+    );
+    write_workflow(e, "pausable", &body);
+    let def = runkon_flow::dsl::parse_workflow_str(&wf("pausable", &body), "<test>").unwrap();
+    let (engine, run_id) = super::gates::spawn_standalone(def, e.ws.path(), &e.db_path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the step `slow` never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (
+        engine,
+        PausedRun {
+            run_id,
+            release,
+            ran,
+        },
+    )
+}
+
+/// Pause the run while `slow` runs, let `slow` end, and wait for the engine to return.
+fn pause_mid_step(
+    e: &Env,
+) -> (
+    PausedRun,
+    crate::queue::RunPause,
+    crate::workflow::WorkflowResult,
+) {
+    let (engine, run) = start_three_step_run(e);
+    let answer = crate::queue::pause_run(&conn(e), &run.run_id, "devin", Some("upgrading"))
+        .expect("the pause is asked for");
+    std::fs::write(&run.release, "").unwrap();
+    let result = engine.join().unwrap().expect("a paused run is no error");
+    (run, answer, result)
+}
+
+fn ran_lines(run: &PausedRun) -> Vec<String> {
+    std::fs::read_to_string(&run.ran)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// Pausing a run mid-step lets the step finish, then the run is `paused` before its next step,
+/// and its engine returns (the process ends).
+#[test]
+fn a_pause_mid_step_lets_the_step_finish_then_the_run_is_paused_at_its_next_step() {
+    let e = env();
+    let (run, answer, result) = pause_mid_step(&e);
+
+    assert!(
+        !answer.in_effect,
+        "a running step finishes first: {answer:?}"
+    );
+    assert!(!answer.already_requested);
+    assert_eq!(answer.step.as_deref(), Some("slow"), "{answer:?}");
+    assert!(answer.message.contains("slow"), "{}", answer.message);
+
+    // The engine returned: a pause suspends the run, it doesn't end or fail it.
+    let suspended = result.suspended.as_ref().expect("the run suspended");
+    assert_eq!(suspended.step, "after");
+    assert!(
+        matches!(
+            &suspended.kind,
+            runkon_flow::types::SuspensionKind::Paused { by, .. } if by == "devin"
+        ),
+        "{:?}",
+        suspended.kind
+    );
+    let said = crate::workflow::result_wait(&result).expect("a wait");
+    assert!(said.contains("paused before the step after"), "{said}");
+
+    let stored = crate::workflow::get_workflow_run(&conn(&e), &run.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, WorkflowRunStatus::Waiting);
+    match &stored.waiting_on {
+        Some(runkon_flow::types::WaitingOn::Paused {
+            by, reason, step, ..
+        }) => {
+            assert_eq!(by, "devin");
+            assert_eq!(reason.as_deref(), Some("upgrading"));
+            assert_eq!(step, "after");
+        }
+        other => panic!("the run waits on its pause: {other:?}"),
+    }
+    let slow = steps_named(&e, &run.run_id, "slow");
+    assert_eq!(slow.len(), 1, "{slow:?}");
+    assert_eq!(slow[0].status, WorkflowStepStatus::Completed);
+    assert!(steps_named(&e, &run.run_id, "after").is_empty());
+    assert_eq!(ran_lines(&run), vec!["first", "slow"]);
+}
+
+/// Resuming a paused run goes on from its next step and runs no finished step again.
+#[test]
+fn resuming_a_paused_run_goes_on_from_its_next_step_and_runs_no_finished_step_again() {
+    let e = env();
+    let (run, _, _) = pause_mid_step(&e);
+    // The helper starts a run without a worktree, which can't be resumed.
+    conn(&e)
+        .execute(
+            "UPDATE workflow_runs SET worktree_id = 'w1', repo_id = 'r1' WHERE id = ?1",
+            [&run.run_id],
+        )
+        .unwrap();
+
+    let params = WorkflowResumeStandalone {
+        config: Config::default(),
+        workflow_run_id: run.run_id.clone(),
+        model: None,
+        runtime: None,
+        from_step: None,
+        restart: false,
+        db_path: Some(e.db_path.clone()),
+        conductor_bin_dir: None,
+        shutdown: None,
+        event_sinks: vec![],
+        usage_admission: crate::workflow::UsageAdmission::Skip,
+    };
+    let result = crate::workflow::resume_workflow_standalone(&params).expect("the resume runs");
+    assert!(result.suspended.is_none(), "{:?}", result.suspended);
+
+    let stored = crate::workflow::get_workflow_run(&conn(&e), &run.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, WorkflowRunStatus::Completed);
+    assert!(stored.pause.is_none(), "the resume ends the pause request");
+    assert_eq!(ran_lines(&run), vec!["first", "slow", "after"]);
+    for step in ["first", "slow", "after"] {
+        assert_eq!(steps_named(&e, &run.run_id, step).len(), 1, "{step}");
+    }
+}

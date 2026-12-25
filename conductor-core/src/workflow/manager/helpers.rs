@@ -51,7 +51,9 @@ pub(in crate::workflow) fn read_waiting_on(
     };
     let (id, since) = match &mut waiting_on {
         WaitingOn::Person(w) | WaitingOn::Automatic(w) => (&mut w.run_id, &mut w.since),
-        WaitingOn::Resource { run_id, since, .. } => (run_id, since),
+        WaitingOn::Resource { run_id, since, .. } | WaitingOn::Paused { run_id, since, .. } => {
+            (run_id, since)
+        }
     };
     if id.is_empty() {
         *id = run_id.to_string();
@@ -60,6 +62,25 @@ pub(in crate::workflow) fn read_waiting_on(
         *since = started_at.to_string();
     }
     Some(waiting_on)
+}
+
+/// The pause asked for a run's tree, from the columns of runkon-flow's schema 10 (migration
+/// 115): a request when `pause_requested_by` is set. A statement that doesn't select the columns
+/// reads as no request.
+fn read_pause(row: &rusqlite::Row) -> rusqlite::Result<Option<runkon_flow::types::PauseRequest>> {
+    if row.as_ref().column_index("pause_requested_by").is_err() {
+        return Ok(None);
+    }
+    let Some(by) = row.get::<_, Option<String>>("pause_requested_by")? else {
+        return Ok(None);
+    };
+    Ok(Some(runkon_flow::types::PauseRequest {
+        by,
+        reason: row.get("pause_reason")?,
+        requested_at: row
+            .get::<_, Option<String>>("pause_requested_at")?
+            .unwrap_or_default(),
+    }))
 }
 
 pub(in crate::workflow) fn row_to_workflow_run(
@@ -90,6 +111,7 @@ pub(in crate::workflow) fn row_to_workflow_run(
     let dismissed_int: i64 = row.get("dismissed")?;
     let definition_snapshot: Option<String> = row.get("definition_snapshot")?;
     let workflow_title: Option<String> = row.get("workflow_title")?;
+    let pause = read_pause(row)?;
     let mut run = WorkflowRun {
         id,
         workflow_name: row.get("workflow_name")?,
@@ -110,6 +132,7 @@ pub(in crate::workflow) fn row_to_workflow_run(
         total_duration_ms,
         extensions: Default::default(),
         dismissed: dismissed_int != 0,
+        pause,
         owner_token: row.get("owner_token")?,
         lease_until: row.get("lease_until")?,
         generation: row.get("generation")?,

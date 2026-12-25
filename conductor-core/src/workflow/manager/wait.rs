@@ -242,6 +242,10 @@ pub struct WaitSummary {
     /// Gates waiting for a person, oldest first. Only set for `GateWaiting`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<WaitGateSummary>,
+    /// The run's pause (#3911), while it is paused: by whom, why, since when and the step it
+    /// goes on with. A wait goes on through a pause, so only a `Timeout` has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<crate::waits::ResourceWait>,
 }
 
 /// Snapshot passed to the progress callback while a wait is in flight.
@@ -255,6 +259,9 @@ pub struct WaitProgress {
     pub step_path: Vec<String>,
     /// Seconds the deepest step has been running, if known.
     pub step_running_secs: Option<i64>,
+    /// The run's pause (#3911), while it is paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<crate::waits::ResourceWait>,
 }
 
 /// Recursive CTE yielding `tree(id)` for `:root` and all its descendant runs.
@@ -449,6 +456,7 @@ fn build_summary(
         stall_after_secs: opts.stall_after.as_secs(),
         last_step: last_step_summary(conn, run_id)?,
         gates: Vec::new(),
+        paused: crate::queue::paused_wait(run),
     })
 }
 
@@ -746,6 +754,11 @@ fn evaluate(
         return Ok(Some(build_summary(conn, &run, outcome, opts, started)?));
     }
 
+    // A paused run (#3911) has no engine and waits for a person to resume it: not a stall, and
+    // its gates wait for the resume, not for an answer. The wait goes on.
+    if crate::queue::paused_wait(&run).is_some() {
+        return Ok(None);
+    }
     // A run suspended for a pool place has no engine. It goes on while a queue runner runs, or
     // for one started outside the queue, while its server does (#4086), which this starts.
     let in_line = crate::queue::waits_for_place(conn, run_id)?
@@ -938,6 +951,13 @@ fn format_minutes(secs: u64) -> String {
 
 /// One-line progress message, e.g. `iterate-pr › verify (running 3m)`.
 pub fn format_wait_progress(p: &WaitProgress) -> String {
+    if let Some(paused) = &p.paused {
+        return format!(
+            "{} (waited {})",
+            paused.describe(),
+            format_minutes(p.elapsed_secs)
+        );
+    }
     if p.step_path.is_empty() {
         return format!("{} (waited {})", p.status, format_minutes(p.elapsed_secs));
     }
@@ -1010,6 +1030,7 @@ pub fn wait_for_workflow_run_with_progress(
                     elapsed_secs: started.elapsed().as_secs(),
                     step_path,
                     step_running_secs,
+                    paused: crate::queue::paused_wait(&run),
                 })
             });
             match snapshot {
@@ -1112,6 +1133,16 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
                 "hint: waiting for a person. Approve with the command above (or \
                  conductor_approve_gate with the gate's run_id and step_id), then wait again.\n",
             );
+        }
+        WaitOutcome::Timeout if s.paused.is_some() => {
+            if let Some(paused) = &s.paused {
+                out.push_str(&format!("paused: {}\n", paused.describe()));
+            }
+            out.push_str(&format!(
+                "hint: the run is paused, which isn't a failure; it goes on after `conductor \
+                 workflow resume {}`. Wait again to keep waiting.\n",
+                s.run_id
+            ));
         }
         WaitOutcome::Timeout => {
             out.push_str(&format!(
@@ -1364,6 +1395,57 @@ mod tests {
         let s = wait_for_workflow_run(&conn, "r", &o).unwrap();
         assert_eq!(s.outcome, WaitOutcome::Timeout);
         assert_eq!(s.outcome.exit_code(), 2);
+    }
+
+    /// A run paused at its gate (#3911), with no engine and no lease since an hour.
+    fn paused_at_a_gate(conn: &Connection) {
+        insert_run(conn, "r", None, "waiting", None, "-1 hours");
+        insert_gate_step(conn, "g", "r", "review", 1, "waiting", None, false);
+        let paused = serde_json::json!({
+            "type": "paused",
+            "run_id": "r",
+            "by": "devin",
+            "reason": "an upgrade",
+            "step": "review",
+            "since": "2026-12-24T10:00:00Z",
+        });
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = :w, pause_requested_by = 'devin', \
+             pause_reason = 'an upgrade', pause_requested_at = '2026-12-24T09:59:00Z' \
+             WHERE id = 'r'",
+            named_params![":w": paused.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_paused_run_is_waited_through_and_neither_stalls_nor_waits_for_a_person() {
+        let conn = setup();
+        paused_at_a_gate(&conn);
+        assert!(eval(&conn, "r").is_none(), "no stall and no gate_waiting");
+
+        let o = WaitOptions {
+            timeout: Some(Duration::ZERO),
+            ..opts()
+        };
+        let s = wait_for_workflow_run(&conn, "r", &o).unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Timeout);
+        assert_eq!(s.outcome.exit_code(), 2, "the exit codes are as before");
+        let paused = crate::waits::ResourceWait::Paused {
+            by: "devin".into(),
+            reason: Some("an upgrade".into()),
+            since: "2026-12-24T10:00:00Z".into(),
+            step: "review".into(),
+        };
+        assert_eq!(s.paused.as_ref(), Some(&paused));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["paused"]["kind"], "paused");
+        assert_eq!(json["paused"]["step"], "review");
+        let text = format_wait_summary(&s);
+        assert!(
+            text.contains("paused: Paused by devin since 2026-12-24T10:00:00Z, before step review"),
+            "{text}"
+        );
     }
 
     /// The #3504 wake case: the lease was last renewed ~600 s ago (the machine slept), and
@@ -1641,6 +1723,7 @@ mod tests {
             stall_after_secs: 60,
             last_step: None,
             gates: Vec::new(),
+            paused: None,
         }
     }
 
@@ -2037,6 +2120,7 @@ mod tests {
             elapsed_secs: 300,
             step_path: vec!["iterate-pr".into(), "verify".into()],
             step_running_secs: Some(190),
+            paused: None,
         };
         assert_eq!(format_wait_progress(&p), "iterate-pr › verify (running 3m)");
         let p = WaitProgress {

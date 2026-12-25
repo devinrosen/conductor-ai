@@ -135,9 +135,10 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use change::{
-    add_items, add_items_at, add_items_checked, clear, clear_fixing, mark_fixing, move_items_to,
-    pause_queue, remove_item, remove_items, resume_queue, retry_item, retry_item_after,
-    retry_item_by_id, ClearReport,
+    add_items, add_items_at, add_items_checked, clear, clear_fixing, drop_pause_exceptions,
+    mark_fixing, move_items_to, pause_queue, pause_queue_reporting, remove_item, remove_items,
+    restore_pause, resume_queue, resume_queue_reporting, retry_item, retry_item_after,
+    retry_item_by_id, ClearReport, FailedResume, QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};
@@ -174,10 +175,10 @@ pub use retry::{
     RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use run_ops::{
-    resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart,
-    ResumedRun,
+    local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
+    ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
 };
-pub use run_wait::{run_wait_for, RunWaits};
+pub use run_wait::{paused_wait, run_wait_for, RunWaits};
 pub use runner::RunnerStatus;
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_live_items, live_item_for_ticket, live_run_ids,
@@ -1764,9 +1765,11 @@ pub struct QueueStatusDelay {
 impl QueueStatus {
     /// Every entry given, finished or not: a caller that hides some leaves them out first.
     pub fn new(entries: &[StatusEntry], runner: &RunnerStatus) -> Self {
+        // An item whose run is paused (#3911) is idle: nothing of it goes on until a person
+        // resumes the run, so `finish.sh` and the release run don't wait for it.
         let in_flight = entries
             .iter()
-            .any(|e| item_wait::under_way(&e.item, runner.pause.as_ref()));
+            .any(|e| item_wait::under_way_entry(e, runner.pause.as_ref()));
         QueueStatus {
             runner: runner.clone(),
             items: entries.iter().map(QueueStatusItem::from).collect(),

@@ -1398,6 +1398,7 @@ mod tests {
                 total_duration_ms: None,
                 extensions: Default::default(),
                 dismissed,
+                pause: None,
                 owner_token: None,
                 lease_until: None,
                 generation: 0,

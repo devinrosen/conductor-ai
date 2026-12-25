@@ -21,6 +21,7 @@ Commands:
   validate               Validate a workflow definition (agents, schemas, scripts, gate types, variables)
   resume                 Resume a failed or stalled workflow run
   cancel                 Cancel a running or waiting workflow
+  pause                  Pause a workflow run at its next step: the step that runs finishes first, then the run waits, paused, and its process ends. `workflow resume` goes on from the next step
   dismiss                Dismiss an ended workflow run so lists that leave out dismissed runs drop it (`--undo` to clear)
   gate-approve           Approve a pending human gate
   gate-reject            Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
@@ -495,6 +496,33 @@ Arguments:
 Options:
   -h, --help
           Print help
+```
+
+## conductor workflow pause
+
+```text
+Pause a workflow run at its next step: the step that runs finishes first, then the run waits, paused, and its process ends. `workflow resume` goes on from the next step
+
+Usage: conductor workflow pause [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>
+          Workflow run ID
+
+Options:
+      --reason <REASON>
+          Why, shown with the pause
+
+  -h, --help
+          Print help
+
+A run that waits at a gate, for a pool place or for its engine pauses at once. A gate it waits at can still be answered, and the answer counts after the resume. The pause is of the run's whole tree: a child run pauses its root. A paused run isn't a failure and asks nobody: `workflow wait` keeps waiting through it.
+
+`conductor workflow resume <RUN_ID>` takes the pause back before it took effect, or goes on from the step the run paused before, on the conductor installed then. A queue item's paused run is resumed by the queue runner.
+
+Examples:
+  conductor workflow pause 01ABC123 --reason "upgrading conductor"
+  conductor workflow resume 01ABC123
 ```
 
 ## conductor workflow dismiss

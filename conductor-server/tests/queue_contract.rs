@@ -129,10 +129,18 @@ async fn get_queue() {
     let (status, paused) = server.json("GET", "/api/queue", LOCALHOST, "").await;
     assert_eq!(status, 200, "{paused}");
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
+
+    fx::pause_except(&server.conn);
+    let (status, except) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{except}");
+    let except = &except["runner_status"]["pause"];
+    let surface = "GET /api/queue (paused except for a ticket): runner_status.pause";
+    goldens.check("pause-except", surface, except);
     goldens.finish();
+    let except = json!({"runner_status": {"pause": except}});
     assert_every_field_seen(
         "GET /api/queue",
-        &[&queue, &paused],
+        &[&queue, &paused, &except],
         fx::UNSET_IN_QUEUE_VIEW,
     );
 }
@@ -409,6 +417,42 @@ async fn runkons_changes_of_the_queue_are_served() {
     assert!(in_force.let_merges_finish);
     let resumed = server.change("DELETE", "/api/queue/pause", json!({})).await;
     assert_eq!(resumed["cleared"]["reason"], "release", "{resumed}");
+    assert!(queue::read_pause(&server.conn).unwrap().is_none());
+
+    // `in_flight` and `except` (#3911): conductor's own pause, and the answer lists the runs.
+    let pause = json!({"reason": "go first", "in_flight": true, "except": ["424242"]});
+    let paused = server.change("PUT", "/api/queue/pause", pause).await;
+    assert!(paused["paused_runs"].is_array(), "{paused}");
+    assert!(paused["kept_runs"].is_array(), "{paused}");
+    assert_eq!(paused["unknown_except"], json!(["424242"]), "{paused}");
+    let in_force = queue::read_pause(&server.conn).unwrap().unwrap();
+    assert_eq!(in_force.reason.as_deref(), Some("go first"));
+    assert_eq!(in_force.except, vec!["424242".to_string()]);
+    let paused_runs = in_force.paused_runs;
+    assert_eq!(
+        paused_runs.len(),
+        paused["paused_runs"].as_array().unwrap().len()
+    );
+    let resumed = server.change("DELETE", "/api/queue/pause", json!({})).await;
+    assert_eq!(resumed["cleared"]["reason"], "go first", "{resumed}");
+    assert_eq!(resumed["resumed_runs"], json!(paused_runs), "{resumed}");
+    assert!(queue::read_pause(&server.conn).unwrap().is_none());
+
+    // A pause of the whole queue replaces one with `except`, which doesn't hold again after it.
+    let pause = json!({"reason": "go first", "except": ["424242"]});
+    server.change("PUT", "/api/queue/pause", pause).await;
+    let pause = json!({"reason": "everything", "allow": "started_runs"});
+    server.change("PUT", "/api/queue/pause", pause).await;
+    let in_force = queue::read_pause(&server.conn).unwrap().unwrap();
+    assert_eq!(in_force.reason.as_deref(), Some("everything"));
+    let stored: i64 = server
+        .conn
+        .query_row("SELECT COUNT(*) FROM conductor_queue_pause", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, 0, "the exceptions are forgotten");
+    server.change("DELETE", "/api/queue/pause", json!({})).await;
     assert!(queue::read_pause(&server.conn).unwrap().is_none());
 
     let runner = |change: &str| format!("/api/queue/runner/{change}");

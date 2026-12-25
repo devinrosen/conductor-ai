@@ -15,13 +15,14 @@ pub struct ErrorResponse {
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionDecision>,
-    /// Why a gate answer, a queue retry, a queue recheck or a resume was refused. Only on those
-    /// refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or
+    /// Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on
+    /// those refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or
     /// `gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,
     /// `queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or
     /// `queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
-    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled).
+    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled). A
+    /// pause: `run_not_pausable` (the run has ended or is being cancelled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate

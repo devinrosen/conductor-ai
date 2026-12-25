@@ -636,8 +636,12 @@ pub enum QueueCommands {
     Stop,
     /// Pause the queue: the runner keeps running, records the runs that end, resumes runs after
     /// a usage limit or a dead engine and keeps its claim, but starts no ticket run and no
-    /// ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run`
-    /// and holds with no runner running. Pausing a paused queue replaces the pause
+    /// ticket check. Runs in flight keep going, unless --in-flight pauses them too. Stored, so it
+    /// outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused
+    /// queue replaces the pause
+    #[command(
+        after_help = "--in-flight pauses the run of each item under way (ticket runs, preparations and merges) at its next step: the step that runs finishes first. A run someone had paused before is left as it is. `conductor queue resume` resumes the runs this pause paused, before anything new starts, and no others.\n\n--except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.\n\nExamples:\n  conductor queue pause --in-flight --reason \"installing 1.2.0\"\n  conductor queue pause --except 4351 --in-flight\n  conductor queue pause --except alpha#12 alpha#13 --let-merges-finish"
+    )]
     Pause {
         /// Why the queue is paused (at most 200 characters), shown by `queue status`
         #[arg(long)]
@@ -650,8 +654,16 @@ pub enum QueueCommands {
         /// too
         #[arg(long)]
         let_merges_finish: bool,
+        /// Also pause the runs of the items under way at their next step. `queue resume`
+        /// resumes the runs this paused, and no others
+        #[arg(long)]
+        in_flight: bool,
+        /// Leave these tickets out (`N` or `repo#N`): they start, go on and merge as usual
+        #[arg(long, value_name = "TICKET", num_args = 1..)]
+        except: Vec<String>,
     },
-    /// End the queue pause: the runner's next poll starts the next item
+    /// End the queue pause: first resume the runs `queue pause --in-flight` paused, then the
+    /// runner's next poll starts the next item
     Resume,
     /// See the queue's pools, with who holds and who waits for a place, and change how many
     /// places one has, and which workflows use it, while the runner goes on
@@ -1171,6 +1183,19 @@ pub enum WorkflowCommands {
     Cancel {
         /// Workflow run ID
         id: String,
+    },
+    /// Pause a workflow run at its next step: the step that runs finishes first, then the run
+    /// waits, paused, and its process ends. `workflow resume` goes on from the next step
+    #[command(
+        after_help = "A run that waits at a gate, for a pool place or for its engine pauses at once. A gate it waits at can still be answered, and the answer counts after the resume. The pause is of the run's whole tree: a child run pauses its root. A paused run isn't a failure and asks nobody: `workflow wait` keeps waiting through it.\n\n`conductor workflow resume <RUN_ID>` takes the pause back before it took effect, or goes on from the step the run paused before, on the conductor installed then. A queue item's paused run is resumed by the queue runner.\n\nExamples:\n  conductor workflow pause 01ABC123 --reason \"upgrading conductor\"\n  conductor workflow resume 01ABC123"
+    )]
+    Pause {
+        /// Workflow run ID
+        #[arg(value_name = "RUN_ID")]
+        id: String,
+        /// Why, shown with the pause
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Dismiss an ended workflow run so lists that leave out dismissed runs drop it (`--undo` to
     /// clear)
@@ -1813,6 +1838,32 @@ mod tests {
     }
 
     #[test]
+    fn test_workflow_pause_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "workflow", "pause", "r1"], None),
+            (
+                vec![
+                    "conductor",
+                    "workflow",
+                    "pause",
+                    "r1",
+                    "--reason",
+                    "an upgrade",
+                ],
+                Some("an upgrade"),
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Workflow {
+                    command: WorkflowCommands::Pause { id, reason },
+                } => assert_eq!((id.as_str(), reason.as_deref()), ("r1", want)),
+                _ => panic!("expected workflow pause"),
+            }
+        }
+        assert!(Cli::try_parse_from(["conductor", "workflow", "pause"]).is_err());
+    }
+
+    #[test]
     fn test_workflow_purge_run_is_repeatable_and_conflicts_with_filters() {
         let argv = ["conductor", "workflow", "purge", "--run", "a", "--run", "b"];
         match Cli::try_parse_from(argv).unwrap().command {
@@ -2127,10 +2178,13 @@ mod tests {
                 reason,
                 for_,
                 let_merges_finish,
+                in_flight,
+                except,
             } => {
                 assert_eq!(reason.as_deref(), Some("cutting 0.34.2"));
                 assert_eq!(for_.as_deref(), Some("2h"));
                 assert!(let_merges_finish);
+                assert!(!in_flight && except.is_empty());
             }
             _ => panic!("expected pause"),
         }
@@ -2139,9 +2193,27 @@ mod tests {
                 reason,
                 for_,
                 let_merges_finish,
-            } => assert!(reason.is_none() && for_.is_none() && !let_merges_finish),
+                in_flight,
+                except,
+            } => assert!(
+                reason.is_none()
+                    && for_.is_none()
+                    && !let_merges_finish
+                    && !in_flight
+                    && except.is_empty()
+            ),
             _ => panic!("expected pause"),
         }
+        match queue_command(&["pause", "--in-flight", "--except", "4351", "alpha#12"]) {
+            QueueCommands::Pause {
+                in_flight, except, ..
+            } => {
+                assert!(in_flight);
+                assert_eq!(except, ["4351", "alpha#12"]);
+            }
+            _ => panic!("expected pause"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "pause", "--except"]).is_err());
         assert!(matches!(queue_command(&["resume"]), QueueCommands::Resume));
         assert!(Cli::try_parse_from(["conductor", "queue", "resume", "--reason", "x"]).is_err());
     }

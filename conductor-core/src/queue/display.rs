@@ -285,6 +285,8 @@ fn icon(e: &StatusEntry, stage: QueueStage) -> DisplayIcon {
         Some(Wait::Resource(ResourceWait::TransientRetry { .. })) => DisplayIcon::Clock,
         // Its turn comes, and its merge run resolves the conflict (#4143).
         Some(Wait::Resource(ResourceWait::BaseConflict { .. })) => DisplayIcon::Clock,
+        // A paused run (#3911) goes on when it is resumed.
+        Some(Wait::Resource(ResourceWait::Paused { .. })) => DisplayIcon::Clock,
         Some(Wait::Resource(ResourceWait::Slot { .. })) => DisplayIcon::Pool,
         Some(Wait::Resource(ResourceWait::Usage { .. })) => DisplayIcon::Gauge,
         Some(Wait::Resource(ResourceWait::Blocker { .. } | ResourceWait::Merge { .. })) => {

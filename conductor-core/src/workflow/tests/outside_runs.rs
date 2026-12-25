@@ -151,7 +151,7 @@ fn a_run_suspends_while_its_pool_is_full() {
 
     let result = execute_workflow_standalone(&outside_params(&e, "call a")).unwrap();
     let suspended = result.suspended.expect("the pool is full");
-    assert_eq!(suspended.pool.as_str(), POOL);
+    assert_eq!(suspended.pool().expect("a pool wait").as_str(), POOL);
     let run_id = last_run(&e).unwrap();
     assert_eq!(
         run_status_of(&conn(&e), &run_id).as_deref(),
@@ -167,7 +167,8 @@ fn a_run_suspends_while_its_pool_is_full() {
         .execute("DELETE FROM queue_pool_assignments", [])
         .unwrap();
     let resumed = resume_workflow_standalone(&resume_params(&e, &run_id)).unwrap();
-    assert_eq!(resumed.suspended.expect("still full").pool.as_str(), POOL);
+    let still = resumed.suspended.expect("still full");
+    assert_eq!(still.pool().expect("a pool wait").as_str(), POOL);
 }
 
 /// `[resources]` is for the queue's runs: an outside run takes places for agent steps only. The

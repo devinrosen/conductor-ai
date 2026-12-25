@@ -635,6 +635,47 @@ fn on_queue(conn: &Connection) -> Result<CommandOps<'_>> {
     command(conn, None, None)
 }
 
+/// Who a queue pause's `--in-flight` pauses runs as (#3911): `queue resume` resumes the runs
+/// whose request has this `by`, never one a person paused.
+pub const QUEUE_PAUSE_BY: &str = "queue pause";
+
+/// What [`pause_queue_reporting`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueuePaused {
+    /// The pause in force now.
+    pub pause: QueuePause,
+    /// The runs this pause paused at their next step (`--in-flight`), each with the step that
+    /// finishes first. A run that had a pause already is in `kept`, not here.
+    pub paused: Vec<super::run_ops::RunPause>,
+    /// The runs under way that had a pause already, which `queue resume` leaves alone.
+    pub kept: Vec<super::run_ops::RunPause>,
+    /// The `--except` tickets that no live item has (they may be added later).
+    pub unknown_except: Vec<String>,
+}
+
+/// What [`resume_queue_reporting`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueResumed {
+    /// The pause that was in force, `None` when there was none.
+    pub pause: Option<QueuePause>,
+    /// The runs `--in-flight` had paused that this resumed, before anything new starts.
+    pub resumed_runs: Vec<String>,
+    /// The runs that couldn't be resumed, which stay paused. They are kept for the next
+    /// `queue resume`, which tries them again.
+    pub failed_runs: Vec<FailedResume>,
+}
+
+/// A run `queue resume` couldn't resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FailedResume {
+    pub run_id: String,
+    /// Why, as the resume said.
+    pub error: String,
+}
+
 /// Pause the queue at `now`, replacing any pause already in force (its reason, length and
 /// merge setting; `since` starts again). Returns the stored pause.
 pub fn pause_queue(
@@ -642,25 +683,198 @@ pub fn pause_queue(
     request: &PauseRequest,
     now: DateTime<Utc>,
 ) -> Result<QueuePause> {
-    let request = request.to_runkon(now)?;
-    let paused = on_queue(conn)?.pause(&request, now).map_err(|e| {
-        let limit = e
-            .refusal()
-            .filter(|r| r.code == RefusalCode::InvalidPause)
-            .map(|r| r.message.trim_start_matches("invalid pause: "));
-        match limit {
-            Some(why) => ConductorError::InvalidInput(why.to_string()),
-            None => in_words(e),
+    Ok(pause_queue_reporting(conn, request, now)?.pause)
+}
+
+/// [`pause_queue`], saying which runs `--in-flight` paused (#3911).
+///
+/// Without `except`, runkon's pause is stored, as before. With it, the pause is conductor's own
+/// (`conductor_queue_pause`), and runkon's is cleared: the host's start check holds every item it
+/// doesn't name. With `in_flight`, the current run of each item under way that the pause doesn't
+/// leave out is paused at its next step, and only the runs that had no pause yet are recorded,
+/// with those an earlier `--in-flight` recorded, for `queue resume`.
+pub fn pause_queue_reporting(
+    conn: &Connection,
+    request: &PauseRequest,
+    now: DateTime<Utc>,
+) -> Result<QueuePaused> {
+    let runkon_request = request.to_runkon(now)?;
+    let except: Vec<String> = request
+        .except
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut own = super::pause::read_own_pause(conn)?;
+    let pause = if except.is_empty() {
+        let paused = on_queue(conn)?.pause(&runkon_request, now).map_err(|e| {
+            let limit = e
+                .refusal()
+                .filter(|r| r.code == RefusalCode::InvalidPause)
+                .map(|r| r.message.trim_start_matches("invalid pause: "));
+            match limit {
+                Some(why) => ConductorError::InvalidInput(why.to_string()),
+                None => in_words(e),
+            }
+        })?;
+        own.except.clear();
+        QueuePause::from_runkon(&paused.pause)
+    } else {
+        if let Some(why) =
+            super::pause::over_limit(&runkon_request.reason, runkon_request.until, now)
+        {
+            return Err(ConductorError::InvalidInput(why));
         }
-    })?;
-    Ok(QueuePause::from_runkon(&paused.pause))
+        // runkon's runner doesn't ask about an item its pause holds, so it mustn't hold one.
+        on_queue(conn)?.resume(now).map_err(in_words)?;
+        own.except = except.clone();
+        own.reason = request
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(String::from);
+        own.since = Some(now.to_rfc3339());
+        own.until = runkon_request.until.map(|u| u.to_rfc3339());
+        own.let_merges_finish = request.let_merges_finish;
+        own.to_queue_pause(&now.to_rfc3339())
+    };
+    let items = super::store::list_live_items(conn)?;
+    let unknown_except = except
+        .iter()
+        .filter(|spec| {
+            !items
+                .iter()
+                .any(|i| super::pause::names_ticket(spec, &i.label()))
+        })
+        .cloned()
+        .collect();
+    let mut paused = Vec::new();
+    let mut kept = Vec::new();
+    if request.in_flight {
+        let reason = request
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        for item in &items {
+            if pause.excepts(item) || !super::item_wait::under_way(item, None) {
+                continue;
+            }
+            let Some(run_id) = item.own_run_id() else {
+                continue;
+            };
+            match super::run_ops::pause_run_at(conn, run_id, QUEUE_PAUSE_BY, reason, now) {
+                Ok(run) if run.already_requested => kept.push(run),
+                Ok(run) => {
+                    if !own.paused_runs.contains(&run.run_id) {
+                        own.paused_runs.push(run.run_id.clone());
+                    }
+                    paused.push(run);
+                }
+                // One that ended or is being cancelled meanwhile has nothing to pause.
+                Err(super::run_ops::PauseError::Refused { message, .. }) => {
+                    tracing::info!(
+                        "queue pause --in-flight: {} not paused: {message}",
+                        item.label()
+                    );
+                }
+                Err(super::run_ops::PauseError::Failed(e)) => return Err(e),
+            }
+        }
+    }
+    super::pause::write_own_pause(conn, &own)?;
+    Ok(QueuePaused {
+        pause: QueuePause {
+            paused_runs: own.paused_runs.clone(),
+            ..pause
+        },
+        paused,
+        kept,
+        unknown_except,
+    })
+}
+
+/// Put runkon's pause back as `before` (what [`read_pause_at`](super::pause::read_pause_at) read
+/// before a change), after a pause that runkon's own route stored couldn't be completed (the API's
+/// `PUT /api/queue/pause` with `in_flight` or `except`). Without it, runkon's blanket pause would
+/// stay in force for a request that failed. A pause that was conductor's own (`except`) isn't
+/// runkon's, so runkon's is cleared for it.
+pub fn restore_pause(
+    conn: &Connection,
+    before: Option<&QueuePause>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let ops = on_queue(conn)?;
+    match before.filter(|p| p.except.is_empty()) {
+        Some(pause) => ops.pause(&pause.to_runkon_request()?, now).map(drop),
+        None => ops.resume(now).map(drop),
+    }
+    .map_err(in_words)
+}
+
+/// Forget the tickets an earlier `--except` pause left out, after a pause of the whole queue was
+/// stored by runkon alone (the API's plain `PUT /api/queue/pause`), as [`pause_queue_reporting`]
+/// does. Otherwise the old pause would hold again once the new one runs out. The record of the
+/// runs `--in-flight` paused is kept.
+pub fn drop_pause_exceptions(conn: &Connection) -> Result<()> {
+    let own = super::pause::read_own_pause(conn)?;
+    if own.except.is_empty() {
+        return Ok(());
+    }
+    let own = super::pause::OwnPause {
+        paused_runs: own.paused_runs,
+        ..Default::default()
+    };
+    super::pause::write_own_pause(conn, &own)
 }
 
 /// End the pause. Returns the pause that was in force at `now`, `None` when there was none (an
 /// expired one is deleted too).
 pub fn resume_queue(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
+    Ok(resume_queue_reporting(conn, now)?.pause)
+}
+
+/// [`resume_queue`], first resuming the runs `--in-flight` paused (#3911): each one whose tree
+/// still has the queue pause's request, which is taken back, so the queue runner resumes it where
+/// it paused before anything new starts. A run a person resumed, paused again or that ended is
+/// left alone. Then both pauses are lifted and the record of the runs is cleared.
+pub fn resume_queue_reporting(conn: &Connection, now: DateTime<Utc>) -> Result<QueueResumed> {
+    let in_force = super::pause::read_pause_at(conn, now)?;
+    let own = super::pause::read_own_pause(conn)?;
+    let mut resumed_runs = Vec::new();
+    let mut failed_runs = Vec::new();
+    for run_id in &own.paused_runs {
+        match super::run_ops::take_back_queue_pause(conn, run_id)? {
+            super::run_ops::TakenBack::Resumed => resumed_runs.push(run_id.clone()),
+            super::run_ops::TakenBack::NotOurs => {}
+            super::run_ops::TakenBack::Failed(error) => failed_runs.push(FailedResume {
+                run_id: run_id.clone(),
+                error,
+            }),
+        }
+    }
+    // A run that couldn't be resumed stays recorded, so the next resume tries it again.
+    let kept = super::pause::OwnPause {
+        paused_runs: failed_runs.iter().map(|f| f.run_id.clone()).collect(),
+        ..Default::default()
+    };
+    super::pause::write_own_pause(conn, &kept)?;
     let resumed = on_queue(conn)?.resume(now).map_err(in_words)?;
-    Ok(resumed.cleared.as_ref().map(QueuePause::from_runkon))
+    let pause = resumed
+        .cleared
+        .as_ref()
+        .map(QueuePause::from_runkon)
+        .or_else(|| in_force.filter(|p| !p.except.is_empty()))
+        .map(|p| QueuePause {
+            paused_runs: own.paused_runs.clone(),
+            ..p
+        });
+    Ok(QueueResumed {
+        pause,
+        resumed_runs,
+        failed_runs,
+    })
 }
 
 /// Ask the live runner to stop starting items and exit, and keep that the queue is stopped.

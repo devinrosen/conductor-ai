@@ -307,6 +307,12 @@ pub(super) struct HostState {
     pr_runs: HashSet<String>,
     /// Each item's repo slug, which picks its `[repos.<slug>.queue.priority]`.
     repo_slugs: HashMap<ItemId, String>,
+    /// The queue pause as this poll read it (#3911), read once in
+    /// [`ConductorQueueHost::begin_poll`] so neither the start check nor the pool ranking reads
+    /// it per item. `None` until a poll has read it. A failed read is kept as its message.
+    pause: Option<std::result::Result<Option<crate::queue::QueuePause>, String>>,
+    /// The items a `--except` pause in force names, as this poll found.
+    excepted: HashSet<ItemId>,
 }
 
 /// The shortest time between two forgets of the GitHub lookups after an item moved: the default
@@ -608,7 +614,7 @@ impl ConductorQueueHost {
             self.with_lookup(|l| l.forget());
         }
         let snapshot = self.snapshot(conn)?;
-        self.read_stages(conn, &snapshot);
+        self.read_stages(conn, &snapshot, now);
         let labels = snapshot
             .pairs()
             .map(|(item, view)| {
@@ -633,7 +639,7 @@ impl ConductorQueueHost {
     /// run opened its PR (a completed `push-and-pr` step), and each item's repo slug. A run seen
     /// with its PR open isn't asked again. A read that fails is logged, and the item ranks as
     /// before its PR until a later poll reads it.
-    fn read_stages(&self, conn: &Connection, snapshot: &Snapshot) {
+    fn read_stages(&self, conn: &Connection, snapshot: &Snapshot, now: DateTime<Utc>) {
         let mut seen = std::mem::take(&mut self.state().pr_runs);
         let mut pr_open = HashSet::new();
         let mut runs = HashSet::new();
@@ -661,6 +667,20 @@ impl ConductorQueueHost {
         state.pr_runs = seen;
         state.pr_open = pr_open;
         state.repo_slugs = slugs;
+        // The pause is read once here: a pool ranking and a start check only look it up.
+        let pause = crate::queue::read_pause_at(conn, now).map_err(|e| {
+            tracing::warn!("reading the queue pause failed: {e}");
+            e.to_string()
+        });
+        state.excepted = match &pause {
+            Ok(Some(pause)) if !pause.except.is_empty() => snapshot
+                .pairs()
+                .filter(|(_, view)| pause.excepts(view))
+                .map(|(item, _)| item.id)
+                .collect(),
+            _ => HashSet::new(),
+        };
+        state.pause = Some(pause);
     }
 
     /// The whole queue, read once and again after a change the host makes or hears of. An item
@@ -717,6 +737,21 @@ impl ConductorQueueHost {
 
     /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
     /// to run is `ready`.
+    /// The queue pause as this poll read it, or read now when no poll has (#3911).
+    fn pause_now(
+        &self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<Option<crate::queue::QueuePause>, String> {
+        if let Some(read) = self.state().pause.clone() {
+            return read;
+        }
+        crate::queue::read_pause_at(conn, now).map_err(|e| {
+            tracing::warn!("reading the queue pause failed: {e}");
+            e.to_string()
+        })
+    }
+
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
         let facts = self.facts(conn, item, AnswerFrom::Store)?;
         Ok(show(item, facts).map_err(ViewError::from)?)
@@ -2083,6 +2118,10 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let conn = self.conn()?;
         let snapshot = self.snapshot(&conn)?;
         let view = self.view(&conn, item)?;
+        let pause = self.pause_now(&conn, now);
+        if let Some(reason) = held_by_except_pause(pause, &view, phase) {
+            return Ok(StartGate::NotYet { reason });
+        }
         let wait = match phase.name.as_str() {
             CHECK_PHASE => match self.check_waits(&conn, &snapshot, item, phase, &view, now)? {
                 None => self.check_refused(&conn, item, &view, now)?,
@@ -2143,6 +2182,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         };
         let rank = self.ranking.rank(&waiting).min(MAX_RANK);
         let max_wait = self.ranking.max_wait(&waiting);
+        // The tickets a `queue pause --except` names go first (#3911): they are the ones the
+        // pause is for.
+        if self.state().excepted.contains(&item.id) {
+            return combine(0, item.position);
+        }
         combine(
             effective_rank(rank, waiting_since, now, max_wait),
             item.position,
@@ -2437,4 +2481,35 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         }
         Ok(StartVerdict::Fail { error: reason })
     }
+}
+
+/// Why a queue pause with `--except` (#3911) holds the start of `item`'s `phase`, or
+/// `None` when it doesn't: there is no such pause, it names the item, or the phase finishes the
+/// item (a preparation or a merge) and the pause lets merges finish. Such a pause is
+/// conductor's, so this start check is what holds the queue. A failed read is logged and holds the
+/// item: the queue never starts what a pause it couldn't read may be holding.
+fn held_by_except_pause(
+    pause: std::result::Result<Option<crate::queue::QueuePause>, String>,
+    item: &QueueItem,
+    phase: &PhaseDef,
+) -> Option<String> {
+    let pause = match pause {
+        Ok(pause) => pause?,
+        Err(e) => return Some(format!("could not read the queue pause: {e}")),
+    };
+    if pause.except.is_empty() || pause.excepts(item) {
+        return None;
+    }
+    if phase.finishing && pause.let_merges_finish {
+        return None;
+    }
+    let why = pause
+        .reason
+        .as_deref()
+        .map(|r| format!(": {r}"))
+        .unwrap_or_default();
+    Some(format!(
+        "the queue is paused except for {}{why}",
+        pause.except.join(", ")
+    ))
 }

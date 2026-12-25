@@ -454,7 +454,8 @@ fn two_runs_take_turns_at_a_step_that_the_repo_gave_a_pool() {
         std::fs::write(e.ws.path().join("go"), "").unwrap();
         assert!(verifying.join().unwrap());
         let suspended = waits.expect("the run is driven").suspended;
-        assert_eq!(suspended.expect("it waits").pool.as_str(), "simulator");
+        let suspended = suspended.expect("it waits");
+        assert_eq!(suspended.pool().expect("a pool wait").as_str(), "simulator");
         assert_eq!(started, 1, "only the first run's script was started");
     });
     assert_eq!(
@@ -541,7 +542,8 @@ fn a_wait_for_an_agent_place_is_one_pool_wait_and_not_working_time() {
 
     let waits = drive_pending_run(&pending(&e, &run_id, Some(agent))).unwrap();
     let suspended = waits.expect("the run is driven").suspended;
-    assert_eq!(suspended.expect("it waits").pool.as_str(), "agent");
+    let suspended = suspended.expect("it waits");
+    assert_eq!(suspended.pool().expect("a pool wait").as_str(), "agent");
     let pool_wait = |ended| ("pool".to_string(), "agent".to_string(), ended);
     assert_eq!(waits_of(&e, &run_id), [pool_wait(false)]);
 
