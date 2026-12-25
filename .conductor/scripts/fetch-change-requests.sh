@@ -34,8 +34,11 @@ emit() {
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-# A file that can't be read counts as no history, as unreadable JSON does.
-PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
+# A file that can't be read fails the step: the history is there but unknown.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "fetch-change-requests: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the earlier review isn't known, so the change requests can't be told apart" >&2
+  exit 1
+}
 if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi

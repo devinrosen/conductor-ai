@@ -119,4 +119,11 @@ big_compare "$( { fcr_entry 0; agg_entry true; stop_entry true; rejected_entry; 
 assert_marker needs_triage
 assert_jq '.review_gate_feedback == "Keep the fast path."'
 
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails the step and names the file"
+D=$(scratch_dir)
+run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_script needs-triage.sh GATE_FEEDBACK=
+assert_exit 1
+assert_stderr_contains "$D/missing.json"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+
 finish

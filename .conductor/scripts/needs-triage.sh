@@ -34,8 +34,11 @@ source "$(lib_path lib-findings.sh)"
 source "$(lib_path lib-env-value.sh)"
 
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that
-# can't be read counts as no history, as unreadable JSON does; the helper says why on stderr.
-PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
+# can't be read fails the step: the history is there but unknown.
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
+  echo "needs-triage: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the earlier reviews aren't known, so triage can't be decided" >&2
+  exit 1
+}
 if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi

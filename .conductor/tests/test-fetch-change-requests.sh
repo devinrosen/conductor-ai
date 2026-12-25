@@ -76,11 +76,11 @@ big_compare "$HISTORY" run_fcr
 assert_exit 0
 assert_eq '[11]' "$(ids)" "change requests"
 
-case_begin "a PRIOR_CONTEXTS_FILE that can't be read counts as no history, and stderr names the file"
+case_begin "a PRIOR_CONTEXTS_FILE that can't be read fails the step and names the file"
 D=$(scratch_dir)
 run_with_prior_file "$D/missing.json" "$(big_exec_guard)" run_fcr
-assert_exit 0
-assert_eq '[10,11]' "$(ids)" "change requests"
+assert_exit 1
 assert_stderr_contains "$D/missing.json"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
 finish
