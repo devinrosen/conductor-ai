@@ -219,6 +219,39 @@ pub(crate) mod test_support {
     use rusqlite::{named_params, Connection};
     use std::time::Duration;
 
+    /// Whether the run's lease runs out in the future.
+    pub(crate) fn lease_is_live(conn: &Connection, run_id: &str) -> bool {
+        conn.query_row(
+            "SELECT COALESCE(datetime(lease_until) > datetime('now'), 0) \
+             FROM workflow_runs WHERE id = :id",
+            named_params! { ":id": run_id },
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Poll `cond` until it holds, for at most five seconds.
+    pub(crate) fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A workflow run its creator has claimed (`running`, no owner yet).
+    pub(crate) fn create_claimed_run(conn: &Connection) -> crate::workflow::ConductorWorkflowRun {
+        let parent = crate::agent::AgentManager::new(conn)
+            .create_run(None, "workflow", None)
+            .unwrap();
+        let run = crate::workflow::create_workflow_run(
+            conn, "test-wf", None, &parent.id, true, "manual", None,
+        )
+        .unwrap();
+        assert!(crate::workflow::claim_pending_run(conn, &run.id).unwrap());
+        run
+    }
+
     /// A lease last renewed ~600s ago: expired by the whole sleep.
     pub(crate) const SLEPT_LEASE: &str = "datetime('now', '-570 seconds')";
 
@@ -355,6 +388,7 @@ pub(crate) mod test_support {
 mod tests {
     use rusqlite::Connection;
 
+    use super::test_support::{lease_is_live, wait_until};
     use super::*;
 
     #[test]
@@ -416,39 +450,12 @@ mod tests {
         assert!(!reapable(r#"{"type":"resource"}"#));
     }
 
-    /// Whether the run's lease runs out in the future.
-    fn lease_is_live(conn: &Connection, run_id: &str) -> bool {
-        conn.query_row(
-            "SELECT COALESCE(datetime(lease_until) > datetime('now'), 0) \
-             FROM workflow_runs WHERE id = ?1",
-            [run_id],
-            |r| r.get(0),
-        )
-        .unwrap()
-    }
-
-    /// Poll `cond` until it holds, for at most five seconds.
-    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !cond() {
-            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     /// The start lease is renewed while no engine owns the run, no longer once one does, and the
     /// guard drops at once (#4441).
     #[test]
     fn start_lease_renews_until_the_engine_owns_the_run() {
         let (db, conn) = crate::test_helpers::TestDb::open();
-        let parent = crate::agent::AgentManager::new(&conn)
-            .create_run(None, "workflow", None)
-            .unwrap();
-        let run = crate::workflow::create_workflow_run(
-            &conn, "test-wf", None, &parent.id, true, "manual", None,
-        )
-        .unwrap();
-        assert!(crate::workflow::claim_pending_run(&conn, &run.id).unwrap());
+        let run = test_support::create_claimed_run(&conn);
         let expire = || {
             test_support::set_lease(&conn, &run.id, "datetime('now', '-5 seconds')");
         };

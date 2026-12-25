@@ -3,8 +3,8 @@
 use super::*;
 use crate::agent::AgentManager;
 use crate::workflow::manager::lease::test_support::{
-    assert_reaps_only_what_is_its_own, get_run_status, just_woke, long_awake, set_lease,
-    SLEPT_LEASE,
+    assert_reaps_only_what_is_its_own, create_claimed_run, get_run_status, just_woke,
+    lease_is_live, long_awake, set_lease, wait_until, SLEPT_LEASE,
 };
 use rusqlite::{named_params, Connection};
 use std::collections::HashMap;
@@ -3252,26 +3252,6 @@ fn insert_unstarted_root_run(conn: &Connection, run_id: &str, secs_ago: i64, lea
     .unwrap();
 }
 
-/// Poll `cond` until it holds, for at most five seconds.
-fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !cond() {
-        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-/// Whether the run's lease runs out in the future.
-fn lease_is_live(conn: &Connection, run_id: &str) -> bool {
-    conn.query_row(
-        "SELECT COALESCE(datetime(lease_until) > datetime('now'), 0) \
-         FROM workflow_runs WHERE id = :id",
-        named_params! { ":id": run_id },
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 #[test]
 fn reap_finalization_skips_a_run_whose_live_creator_holds_its_start_lease() {
     use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
@@ -3294,14 +3274,7 @@ fn reap_finalization_skips_a_run_whose_creator_holds_a_start_lease_guard() {
     use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
 
     let (db, conn) = crate::test_helpers::TestDb::open();
-    let parent = AgentManager::new(&conn)
-        .create_run(None, "workflow", None)
-        .unwrap();
-    let run = crate::workflow::create_workflow_run(
-        &conn, "test-wf", None, &parent.id, true, "manual", None,
-    )
-    .unwrap();
-    assert!(crate::workflow::claim_pending_run(&conn, &run.id).unwrap());
+    let run = create_claimed_run(&conn);
     conn.execute(
         "UPDATE workflow_runs SET \
              started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-65 seconds'), \
