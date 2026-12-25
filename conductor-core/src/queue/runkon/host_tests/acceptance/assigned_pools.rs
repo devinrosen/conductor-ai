@@ -39,6 +39,20 @@ impl World {
         run
     }
 
+    /// A `release` run that a person started in ticket `n`'s worktree, with no assignment: its
+    /// agent steps take no place, and its script steps take their pools' places (#4416).
+    fn unassigned_outside_run(&self, n: &str) -> String {
+        let run = new_run(&self.conn, n, "release", None);
+        set_run_place(&self.conn, &run, Runs::Outside, None).unwrap();
+        let places = Places {
+            agent_pool: Some(PoolKey::new(NO_AGENT_POOL)),
+            priority: OUTSIDE_PRIORITY,
+            ..Places::default()
+        };
+        self.engines.take(&run, None, places);
+        run
+    }
+
     /// The engine of `run` asks for a place and waits in its own process when there is none, as
     /// for a run that can't be resumed.
     fn ask_in_process(&self, run: &str, pool: &PoolKey) -> bool {
@@ -181,6 +195,95 @@ fn a_killed_run_that_waited_in_its_process_leaves_the_line() {
     w.engines.leave(&first);
     w.settle();
     assert_eq!(w.engines.holders(&agent_pool()), [w.run_of(&queued)]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Script steps of a run outside the queue with no assignment (#4416)
+// ---------------------------------------------------------------------------------------
+
+/// Queued tickets 1 and 2 verify and hold both `compute` places, and ticket 3's run waits for one.
+/// A run started outside the queue with no assignment then gets to its `verify` and waits too,
+/// ahead of ticket 3's. Returns the queued runs and the outside one.
+fn compute_full_with_an_outside_run_in_line() -> (World, [String; 3], String) {
+    let w = World::new(3);
+    let compute = compute();
+    let ids = ["1", "2", "3"].map(|n| w.add(n));
+    w.settle();
+    let runs = ids.each_ref().map(|id| w.run_of(id));
+    assert!(w.engines.enter_pool(&runs[0], "verify", Some(&compute)));
+    assert!(w.engines.enter_pool(&runs[1], "verify", Some(&compute)));
+    assert!(!w.engines.enter_pool(&runs[2], "verify", Some(&compute)));
+    w.settle();
+    assert_eq!(w.engines.pool(&compute).unwrap().capacity, Some(2));
+
+    let outside = w.unassigned_outside_run("9");
+    // Its agent steps take no place.
+    assert!(w.engines.enter(&outside, "review"));
+    assert!(!w.engines.holders(&agent_pool()).contains(&outside));
+    assert!(!w.engines.enter_pool(&outside, "verify", Some(&compute)));
+    assert_eq!(w.status(&outside), WorkflowRunStatus::Waiting);
+    w.settle();
+    assert_eq!(w.line(&compute), [outside.as_str(), runs[2].as_str()]);
+    (w, runs, outside)
+}
+
+/// The outside run gets the next free `compute` place, and goes on; the queued run after it.
+#[test]
+fn an_unassigned_outside_runs_script_step_gets_compute_ahead_of_a_queued_run() {
+    let (w, [one, two, three], outside) = compute_full_with_an_outside_run_in_line();
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&outside), [granted(compute())]);
+    assert!(w.engines.resumes_of(&three).is_empty());
+    let mut holders = vec![two.clone(), outside.clone()];
+    holders.sort();
+    assert_eq!(sorted_holders(&w, &compute()), holders);
+
+    w.engines.finish(&outside);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&three), [granted(compute())]);
+    let mut holders = vec![two, three];
+    holders.sort();
+    assert_eq!(sorted_holders(&w, &compute()), holders);
+}
+
+/// A pause holds the queue's own runs only: the outside run's script step still gets its place.
+#[test]
+fn an_unassigned_outside_runs_script_step_gets_compute_while_the_queue_is_paused() {
+    let (w, [one, _, three], outside) = compute_full_with_an_outside_run_in_line();
+    let pause = PauseRequest {
+        reason: None,
+        for_: None,
+        let_merges_finish: false,
+        ..Default::default()
+    };
+    pause_queue(&w.conn, &pause, w.now.get()).unwrap();
+
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&outside), [granted(compute())]);
+    assert!(w.engines.holders(&compute()).contains(&outside));
+    assert!(w.engines.resumes_of(&three).is_empty());
+}
+
+/// With no queue runner live, `queue serve-outside` gives the outside run its `compute` place, and
+/// starts nothing for the queue.
+#[test]
+fn serve_outside_gives_an_unassigned_outside_runs_script_step_its_compute_place() {
+    let (w, [one, _, three], outside) = compute_full_with_an_outside_run_in_line();
+    request_stop(&w.conn).unwrap();
+    w.stop_runner();
+
+    let mut server = w.server();
+    assert_eq!(w.serve(&mut server), None);
+    w.engines.leave(&one);
+    assert_eq!(w.serve(&mut server), None);
+    assert_eq!(w.engines.resumes_of(&outside), [granted(compute())]);
+    assert!(w.engines.holders(&compute()).contains(&outside));
+    assert!(w.engines.resumes_of(&three).is_empty());
+    w.engines.finish(&outside);
+    assert_eq!(w.serve(&mut server), Some(ServeEnd::NobodyWaits));
+    assert!(w.engines.resumes_of(&three).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------

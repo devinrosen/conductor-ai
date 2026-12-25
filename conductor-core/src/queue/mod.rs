@@ -84,7 +84,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::tickets::{Ticket, TicketInput, TicketSyncer};
+use crate::tickets::{LiveFetch, RepoSyncSummary, Ticket, TicketFetch, TicketInput, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
 use crate::workflow::step_delay::RunningStep;
 use crate::workflow::{
@@ -486,6 +486,11 @@ pub struct QueueItem {
     /// JSON when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub send_backs: Vec<ItemSendBack>,
+    /// The blockers that GitHub said were done when it was last asked (#4399), by the keys of
+    /// [`runkon::item::ConductorItem::done_blockers`]. A read that doesn't ask GitHub leaves them
+    /// out. Not in the JSON.
+    #[serde(skip_serializing)]
+    pub done_blockers: Vec<String>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -1121,9 +1126,13 @@ pub fn milestone_base(
 /// ([`Config::queue_check_enabled`]). With `at` ([`resolve_place`]), the added tickets go
 /// as one block before or after the anchor, first or last ([`QueuePlace`]) instead of at the
 /// end.
+///
+/// A ticket the database doesn't know syncs the repo's tickets once, then is added
+/// ([`enqueue_listing`]).
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
+    config: &Config,
     repo: &Repo,
     source: AddSource<'_>,
     base: Option<&str>,
@@ -1134,19 +1143,100 @@ pub fn enqueue(
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
-    enqueue_listing(
-        conn,
-        repo,
+    let listing = Listing {
         source,
         base,
         workflow,
         force,
         force_base,
-        lookup,
         check,
         at,
-        &list_milestone_tickets,
-    )
+    };
+    enqueue_listing(conn, config, repo, &listing, &AddIo::live(lookup))
+}
+
+/// What [`enqueue_listing`] queues and how: [`enqueue`]'s arguments by name.
+#[derive(Clone, Copy)]
+pub struct Listing<'a> {
+    pub source: AddSource<'a>,
+    pub base: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+    pub force: bool,
+    pub force_base: bool,
+    /// The runner checks each new ticket is ready before it starts it.
+    pub check: bool,
+    pub at: Option<&'a QueuePlace>,
+}
+
+/// What an add asks of the outside, which tests stub: GitHub's merged PRs, a milestone's tickets,
+/// and the ticket sync.
+#[derive(Clone, Copy)]
+pub struct AddIo<'a> {
+    pub lookup: &'a dyn MergeLookup,
+    pub list_milestone: &'a dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
+    pub fetch: &'a dyn TicketFetch,
+}
+
+impl<'a> AddIo<'a> {
+    /// `gh` for the merge lookup (`lookup`), the milestone listing and the ticket sync.
+    pub fn live(lookup: &'a dyn MergeLookup) -> Self {
+        AddIo {
+            lookup,
+            list_milestone: &list_milestone_tickets,
+            fetch: &LiveFetch,
+        }
+    }
+}
+
+/// What `conductor queue add` and `conductor_queue_add` were asked, before the repo is found, the
+/// placement resolved and the repo's `queue_check` setting applied.
+#[derive(Clone, Copy)]
+pub struct AddRequest<'a> {
+    pub repo: &'a str,
+    pub source: AddSource<'a>,
+    pub base: Option<&'a str>,
+    pub workflow: Option<&'a str>,
+    pub force: bool,
+    pub force_base: bool,
+    /// Skip the readiness check of the new tickets.
+    pub no_check: bool,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The whole of an add, for the CLI and the MCP tool: find the repo, resolve the placement, queue
+/// ([`enqueue_listing`], which syncs the repo once when a ticket is unknown) and note the
+/// unresolved blockers.
+pub fn add_to_queue(
+    conn: &Connection,
+    config: &Config,
+    request: &AddRequest<'_>,
+    io: &AddIo<'_>,
+) -> Result<AddReport> {
+    let repo = find_repo(conn, config, request.repo)?;
+    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
+    let at = resolve_place(
+        conn,
+        request.before,
+        request.after,
+        request.first,
+        request.last,
+    )?;
+    let listing = Listing {
+        source: request.source,
+        base: request.base,
+        workflow: request.workflow,
+        force: request.force,
+        force_base: request.force_base,
+        // On unless `no_check`, or the repo's `queue_check = false` (#3872).
+        check: !request.no_check && config.queue_check_enabled(&repo.slug),
+        at: at.as_ref(),
+    };
+    let mut report = enqueue_listing(conn, config, &repo, &listing, io)?;
+    note_unresolved_blockers(conn, config, io.lookup, &mut report);
+    Ok(report)
 }
 
 /// Lists a milestone's open tickets on GitHub, by the milestone's title.
@@ -1161,21 +1251,34 @@ pub fn list_milestone_tickets(repo: &Repo, title: &str) -> Result<Vec<TicketInpu
     crate::github::fetch_milestone_issues(&owner, &name, number, None)
 }
 
-/// [`enqueue`], with the milestone listing given by the caller, so tests run without `gh`.
-#[allow(clippy::too_many_arguments)]
+/// [`enqueue`], with the milestone listing and the ticket fetch given by the caller, so tests run
+/// without `gh`.
+///
+/// When tickets are given and some aren't known, the repo's tickets are synced with `fetch` once,
+/// however many there are, and then all are resolved. One still unknown refuses the add
+/// ([`not_found_after_sync`]). Known tickets cause no sync. The sync opens no transaction while it
+/// fetches.
 pub fn enqueue_listing(
     conn: &Connection,
+    config: &Config,
     repo: &Repo,
-    source: AddSource<'_>,
-    base: Option<&str>,
-    workflow: Option<&str>,
-    force: bool,
-    force_base: bool,
-    lookup: &dyn MergeLookup,
-    check: bool,
-    at: Option<&QueuePlace>,
-    list_milestone: &dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
+    listing: &Listing<'_>,
+    io: &AddIo<'_>,
 ) -> Result<AddReport> {
+    let Listing {
+        source,
+        base,
+        workflow,
+        force,
+        force_base,
+        check,
+        at,
+    } = *listing;
+    let AddIo {
+        lookup,
+        list_milestone,
+        fetch,
+    } = *io;
     // A milestone's base is chosen first, so a refusal lists and writes nothing.
     let chosen = match source {
         AddSource::Milestone(title) => {
@@ -1198,10 +1301,30 @@ pub fn enqueue_listing(
                 .map(|t| syncer.get_by_source_id(&repo.id, &t.source_id))
                 .collect::<Result<_>>()?
         }
-        AddSource::Tickets(specs) => specs
-            .iter()
-            .map(|s| resolve_ticket(&syncer, repo, s))
-            .collect::<Result<_>>()?,
+        AddSource::Tickets(specs) => {
+            let unknown = unknown_tickets(conn, repo, specs)?;
+            if unknown.is_empty() {
+                specs
+                    .iter()
+                    .map(|s| resolve_ticket(&syncer, repo, s))
+                    .collect::<Result<_>>()?
+            } else {
+                // Once for all of them.
+                let sources = crate::tickets::sync_repo(conn, config, repo, fetch);
+                let synced = RepoSyncSummary::from_sources(&repo.id, &repo.slug, &sources);
+                specs
+                    .iter()
+                    .map(|s| match find_ticket(&syncer, repo, s)? {
+                        Some(ticket) => Ok(ticket),
+                        None => Err(not_found_after_sync(
+                            &repo.slug,
+                            s.trim(),
+                            synced.error.as_deref(),
+                        )),
+                    })
+                    .collect::<Result<_>>()?
+            }
+        }
     };
     // An umbrella never belongs in a milestone run. A named one is refused unless forced.
     let umbrellas = match source {
@@ -1428,25 +1551,62 @@ pub fn add_resolved_placed(
 
 fn resolve_ticket(syncer: &TicketSyncer<'_>, repo: &Repo, spec: &str) -> Result<Ticket> {
     let spec = spec.trim();
-    let not_found = || {
+    find_ticket(syncer, repo, spec)?.ok_or_else(|| {
         ConductorError::InvalidInput(format!(
             "ticket {spec} not found in {}; sync the repo's tickets first (`conductor tickets sync {}`)",
             repo.slug, repo.slug
         ))
-    };
+    })
+}
+
+/// The ticket `spec` (a ULID, a source ID or `#n`) of `repo`, or `None` when the database doesn't
+/// know it.
+fn find_ticket(syncer: &TicketSyncer<'_>, repo: &Repo, spec: &str) -> Result<Option<Ticket>> {
+    let spec = spec.trim();
     if spec.len() == 26 {
         if let Ok(t) = syncer.get_by_id(spec) {
             if t.repo_id == repo.id {
-                return Ok(t);
+                return Ok(Some(t));
             }
         }
     }
-    syncer
-        .get_by_source_id(&repo.id, spec.trim_start_matches('#'))
-        .map_err(|e| match e {
-            ConductorError::TicketNotFound { .. } => not_found(),
-            other => other,
-        })
+    match syncer.get_by_source_id(&repo.id, spec.trim_start_matches('#')) {
+        Ok(ticket) => Ok(Some(ticket)),
+        Err(ConductorError::TicketNotFound { .. }) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// Those of `specs` that the database doesn't know as tickets of `repo`, trimmed, in order: the
+/// ones a sync of the repo may find.
+pub fn unknown_tickets(conn: &Connection, repo: &Repo, specs: &[String]) -> Result<Vec<String>> {
+    let syncer = TicketSyncer::new(conn);
+    let mut unknown = Vec::new();
+    for spec in specs {
+        if find_ticket(&syncer, repo, spec)?.is_none() {
+            unknown.push(spec.trim().to_string());
+        }
+    }
+    Ok(unknown)
+}
+
+/// The refusal of a ticket still unknown after its repo's tickets were synced just now, with the
+/// sync's error when it had one. The CLI, the MCP tool and `POST /api/queue` say the same.
+pub fn not_found_after_sync(
+    repo_slug: &str,
+    spec: &str,
+    sync_error: Option<&str>,
+) -> ConductorError {
+    ConductorError::InvalidInput(match sync_error {
+        None => format!(
+            "ticket {spec} not found in {repo_slug}: its tickets were synced just now and it has \
+             no open ticket {spec}; nothing was added"
+        ),
+        Some(error) => format!(
+            "ticket {spec} not found in {repo_slug}, and syncing its tickets failed: {error}; \
+             nothing was added"
+        ),
+    })
 }
 
 /// Look up a registered repo by slug, with its resolved default branch.
@@ -1845,6 +2005,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown as the `base_conflict` wait, with its files.
             base_conflict: _,
             send_backs,
+            // Left out of `waiting_on` already.
+            done_blockers: _,
         } = item.clone();
         QueueStatusItem {
             id,

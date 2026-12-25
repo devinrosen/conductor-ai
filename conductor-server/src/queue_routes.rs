@@ -19,15 +19,15 @@ use axum::{Json, Router};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::ops::{QueueSummary, SettledQueue};
 use conductor_core::queue::pools::PoolOps;
-use conductor_core::queue::ItemFilter;
+use conductor_core::queue::{find_repo, not_found_after_sync, unknown_tickets, ItemFilter};
 use runkon_http::{with_changes, HttpConfig, Ops};
 use serde::Deserialize;
 use tower::ServiceExt;
 
 use crate::fallback::not_found;
 use crate::pools::{WebAccess, LIST_LIMIT};
-use crate::routes::queue;
-use crate::state::AppState;
+use crate::routes::{queue, tickets};
+use crate::state::{AppState, DbWorkError};
 
 /// The list. `?items=all` also lists the finished items.
 pub(crate) const LIST: &str = "/api/queue";
@@ -48,7 +48,8 @@ struct Parts {
 
 /// The routes, which need `token` when there is one. Without one, only this machine may change the
 /// queue. `pools` are the ones [`crate::pools::router`] serves; runkon's routes are made with them,
-/// but only the queue's are reachable here.
+/// but only the queue's are reachable here. `POST /api/tickets/sync` is here too: it has the queue's
+/// rule, and `POST /api/queue` syncs through the same [`crate::ticket_sync::TicketSyncs`].
 pub fn router(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router<AppState> {
     let parts = Parts {
         pools,
@@ -63,6 +64,7 @@ pub fn router(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router
         .route(ITEM, any(forward.clone()))
         .route(CHANGE, any(forward))
         .merge(queue::router(token))
+        .merge(tickets::router(token))
 }
 
 /// The query of the list, read as runkon reads it.
@@ -74,6 +76,11 @@ struct ListQuery {
 
 /// Answer `request` with runkon's route for it, over a queue opened for this request.
 async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
+    // An add of tickets conductor doesn't know yet syncs their repos first (#4404).
+    let request = match sync_unknown_before_add(&parts, &state, request).await {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
     // The pause's two options of conductor's (#3911) aren't in runkon's body, which refuses
     // unknown fields: they are taken out here, runkon answers the pause (and checks who may make
     // it), and the options are applied after.
@@ -232,6 +239,126 @@ async fn take_pause_extras(
     ))
 }
 
+/// The tickets of an add, by repo slug, in the order the body has them: read loosely, so that
+/// runkon refuses a body it can't read, as it would without this.
+fn tickets_to_add(body: &[u8]) -> Vec<(String, Vec<String>)> {
+    let mut by_repo: Vec<(String, Vec<String>)> = Vec::new();
+    let Ok(serde_json::Value::Object(add)) = serde_json::from_slice(body) else {
+        return by_repo;
+    };
+    let Some(serde_json::Value::Array(items)) = add.get("items") else {
+        return by_repo;
+    };
+    for item in items {
+        let (Some(repo), Some(ticket)) = (
+            item.get("repo").and_then(serde_json::Value::as_str),
+            item.get("ticket").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        match by_repo.iter_mut().find(|(slug, _)| slug == repo) {
+            Some((_, tickets)) => tickets.push(ticket.to_string()),
+            None => by_repo.push((repo.to_string(), vec![ticket.to_string()])),
+        }
+    }
+    by_repo
+}
+
+/// Before runkon adds tickets (`POST /api/queue`): each repo with a ticket that conductor doesn't
+/// know yet is synced once, however many such tickets it has, through
+/// [`crate::ticket_sync::TicketSyncs`], so a sync of it that is running already is joined. A ticket
+/// still unknown then refuses the add, as runkon refuses an unknown ticket (422 `invalid_request`),
+/// with words that say the repo was synced, and nothing is added. Otherwise `request` goes on with
+/// its body as it was.
+///
+/// A caller that may not change the queue causes no sync: its request goes on for runkon to
+/// refuse. No connection is held while the repos sync.
+async fn sync_unknown_before_add(
+    parts: &Parts,
+    state: &AppState,
+    request: Request,
+) -> Result<Request, Box<Response>> {
+    if request.method() != Method::POST || request.uri().path() != LIST {
+        return Ok(request);
+    }
+    if parts
+        .access
+        .check(request.headers(), request.extensions(), false)
+        .is_err()
+    {
+        return Ok(request);
+    }
+    let (head, body) = request.into_parts();
+    let bytes = to_bytes(body, LIST_LIMIT)
+        .await
+        .map_err(|e| Box::new(failed("reading the add", e)))?;
+    let by_repo = tickets_to_add(&bytes);
+    let rebuilt = move || Request::from_parts(head, Body::from(bytes));
+    if by_repo.is_empty() {
+        return Ok(rebuilt());
+    }
+
+    let config = state.config.read().await.clone();
+    let unknown = on_database(
+        state.db_path.clone(),
+        "finding the tickets to sync",
+        move |conn| {
+            let mut unknown = Vec::new();
+            for (slug, tickets) in by_repo {
+                // runkon refuses a repo that isn't registered.
+                let Ok(repo) = find_repo(conn, &config, &slug) else {
+                    continue;
+                };
+                let missing = unknown_tickets(conn, &repo, &tickets)?;
+                if !missing.is_empty() {
+                    unknown.push((repo, missing));
+                }
+            }
+            Ok(unknown)
+        },
+    )
+    .await?;
+    if unknown.is_empty() {
+        return Ok(rebuilt());
+    }
+
+    let mut synced = Vec::with_capacity(unknown.len());
+    for (repo, missing) in unknown {
+        let outcome = state.ticket_syncs.sync(state, repo.clone()).await;
+        synced.push((repo, missing, outcome.summary().error));
+    }
+    // A connection of its own, opened after the syncs, sees what they wrote.
+    let still_unknown = on_database(
+        state.db_path.clone(),
+        "finding the synced tickets",
+        move |conn| {
+            for (repo, missing, error) in synced {
+                let still = unknown_tickets(conn, &repo, &missing)?;
+                if let Some(spec) = still.first() {
+                    // runkon's words for a refusal: the message alone.
+                    let message = match not_found_after_sync(&repo.slug, spec, error.as_deref()) {
+                        ConductorError::InvalidInput(message) => message,
+                        other => other.to_string(),
+                    };
+                    return Ok(Some(message));
+                }
+            }
+            Ok(None)
+        },
+    )
+    .await?;
+    match still_unknown {
+        Some(message) => Err(Box::new(add_refusal(&message))),
+        None => Ok(rebuilt()),
+    }
+}
+
+/// An add refused, as runkon refuses an unknown ticket.
+fn add_refusal(message: &str) -> Response {
+    let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+}
+
 /// runkon's answer, read: its parts and its body.
 async fn read_answer(
     answered: Response,
@@ -255,16 +382,13 @@ async fn on_database<T: Send + 'static>(
     what: &str,
     work: impl FnOnce(&rusqlite::Connection) -> conductor_core::error::Result<T> + Send + 'static,
 ) -> Result<T, Box<Response>> {
-    let done = tokio::task::spawn_blocking(move || {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        work(&conn)
-    })
-    .await;
-    match done {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(ConductorError::InvalidInput(message))) => Err(Box::new(refusal(&message))),
-        Ok(Err(e)) => Err(Box::new(failed(what, e))),
-        Err(e) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
+    match crate::state::on_database(db_path, work).await {
+        Ok(value) => Ok(value),
+        Err(DbWorkError::Core(ConductorError::InvalidInput(message))) => {
+            Err(Box::new(refusal(&message)))
+        }
+        Err(e @ DbWorkError::Core(_)) => Err(Box::new(failed(what, e))),
+        Err(DbWorkError::Join(e)) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
     }
 }
 
@@ -482,4 +606,148 @@ fn failed(what: &str, e: impl std::fmt::Display) -> Response {
         "ids": [],
     });
     (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use axum::extract::ConnectInfo;
+    use conductor_core::queue::pools::open_pools;
+    use conductor_core::test_helpers::{insert_test_repo, make_ticket, StubTicketFetch, TestDb};
+    use conductor_core::tickets::TicketSyncer;
+    use http_body_util::BodyExt;
+    use rusqlite::Connection;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::test_helpers::empty_state;
+
+    const LOCALHOST: &str = "127.0.0.1:4000";
+
+    /// A state with repo `alpha` (remote `test/repo`) whose ticket syncs fetch with `fetch`. The
+    /// tickets' numbers aren't numbers, so the merged-PR check of an add never asks GitHub.
+    fn alpha_with(fetch: &Arc<StubTicketFetch>) -> (TestDb, AppState) {
+        let (db, state) = empty_state();
+        let state = state.with_ticket_fetch(fetch.clone());
+        let conn = Connection::open(&state.db_path).unwrap();
+        insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-routes-alpha");
+        (db, state)
+    }
+
+    /// `POST /api/queue` of `tickets` of alpha, from `peer`.
+    async fn add(state: &AppState, tickets: &[&str], peer: &str) -> (u16, Value) {
+        let items: Vec<Value> = tickets
+            .iter()
+            .map(|t| json!({"repo": "alpha", "ticket": t, "base": "main"}))
+            .collect();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(LIST)
+            .header("host", LOCALHOST)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "items": items }).to_string()))
+            .unwrap();
+        let peer: SocketAddr = peer.parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let config = crate::pools::http_config([127, 0, 0, 1].into(), 4000, &[]).unwrap();
+        let pools = open_pools(&state.db_path).unwrap();
+        let response = router(pools, config, None)
+            .with_state(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn queued(state: &AppState) -> Vec<String> {
+        let conn = Connection::open(&state.db_path).unwrap();
+        let items = conductor_core::queue::list_items(&conn).unwrap();
+        items.iter().map(|item| item.label()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ticket_is_synced_and_queued_in_one_post() {
+        let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7"]));
+        let (_db, state) = alpha_with(&fetch);
+        let (status, added) = add(&state, &["draft-7"], LOCALHOST).await;
+        assert_eq!(status, 200, "{added}");
+        assert_eq!(added["items"][0]["already_queued"], false, "{added}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&state), ["alpha#draft-7"]);
+    }
+
+    #[tokio::test]
+    async fn two_unknown_tickets_of_one_repo_cause_one_fetch() {
+        let fetch =
+            Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7", "draft-8"]));
+        let (_db, state) = alpha_with(&fetch);
+        let (status, added) = add(&state, &["draft-7", "draft-8"], LOCALHOST).await;
+        assert_eq!(status, 200, "{added}");
+        assert_eq!(fetch.fetches(), 1);
+        assert_eq!(queued(&state), ["alpha#draft-7", "alpha#draft-8"]);
+    }
+
+    #[tokio::test]
+    async fn a_known_ticket_causes_no_fetch() {
+        let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-1"]));
+        let (_db, state) = alpha_with(&fetch);
+        let conn = Connection::open(&state.db_path).unwrap();
+        TicketSyncer::new(&conn)
+            .upsert_tickets("r1", &[make_ticket("draft-1", "known")])
+            .unwrap();
+        let (status, added) = add(&state, &["draft-1"], LOCALHOST).await;
+        assert_eq!(status, 200, "{added}");
+        assert_eq!(fetch.fetches(), 0);
+        assert_eq!(queued(&state), ["alpha#draft-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_does_not_exist_is_refused_after_a_sync_and_nothing_is_queued() {
+        let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7"]));
+        let (_db, state) = alpha_with(&fetch);
+        let (status, refused) = add(&state, &["draft-7", "draft-99"], LOCALHOST).await;
+        assert_eq!(status, 422, "{refused}");
+        assert_eq!(refused["code"], "invalid_request", "{refused}");
+        let ConductorError::InvalidInput(expected) =
+            not_found_after_sync("alpha", "draft-99", None)
+        else {
+            unreachable!("the refusal is invalid input");
+        };
+        assert_eq!(refused["message"], expected.as_str(), "{refused}");
+        assert!(expected.contains("synced just now"), "{expected}");
+        assert_eq!(fetch.fetches(), 1);
+        assert!(queued(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_may_not_change_the_queue_causes_no_fetch() {
+        let fetch = Arc::new(StubTicketFetch::default().with_tickets("test/repo", &["draft-7"]));
+        let (_db, state) = alpha_with(&fetch);
+        let (status, refused) = add(&state, &["draft-7"], "192.168.1.100:4000").await;
+        assert_eq!(status, 403, "{refused}");
+        assert_eq!(fetch.fetches(), 0);
+        assert!(queued(&state).is_empty());
+    }
+
+    #[test]
+    fn the_tickets_of_an_add_are_read_by_repo() {
+        let body = json!({"items": [
+            {"repo": "alpha", "ticket": "1"},
+            {"repo": "beta", "ticket": "2"},
+            {"repo": "alpha", "ticket": "3", "base": "main"},
+            {"repo": "alpha"},
+            "nonsense",
+        ]});
+        let by_repo = tickets_to_add(body.to_string().as_bytes());
+        let alpha = ("alpha".to_string(), vec!["1".to_string(), "3".to_string()]);
+        assert_eq!(by_repo, [alpha, ("beta".into(), vec!["2".into()])]);
+        assert!(tickets_to_add(b"{").is_empty());
+    }
 }

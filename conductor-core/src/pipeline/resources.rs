@@ -9,7 +9,8 @@
 //! Every `script` step named `verify`, in any workflow the repo runs, then gets
 //! `resource = "simulator"`, unless its workflow file gives it a `resource`. It is set on the
 //! definition right before a run stores its snapshot, so the run, its resumes and its child runs
-//! agree. Only a queue's run takes places. The pool's size is `[queue.pools]` in the user's
+//! agree. A queue's run takes places for them, and so does a run started outside the queue
+//! (#4416), unless it is assigned to `none` or was created before 0.45.1. The pool's size is `[queue.pools]` in the user's
 //! config, one place by default.
 //!
 //! The pipeline base's CPU-heavy script steps ([`BASE_COMPUTE_STEPS`]) take a place in the
@@ -171,27 +172,49 @@ fn apply_to(nodes: &mut [WorkflowNode], resources: &BTreeMap<String, String>) {
 }
 
 /// Take every step's own pool away, also one the workflow file wrote: the engine then takes
-/// places for agent steps only. For a run started outside the queue (#4086).
+/// places for agent steps only. For a run started outside the queue that takes no place for its
+/// script steps: one assigned to `none`, or one created before 0.45.1 ([`takes_script_places`]).
+///
+/// [`takes_script_places`]: crate::workflow::takes_script_places
 pub(crate) fn clear_step_resources(def: &mut WorkflowDef) {
-    clear(&mut def.body);
-    clear(&mut def.always);
+    clear(&mut def.body, Keep::Nothing);
+    clear(&mut def.always, Keep::Nothing);
 }
 
-fn clear(nodes: &mut [WorkflowNode]) {
+/// Take the pool away from every step but the script steps. For a run started outside the queue
+/// whose script steps take places as a queued run's do (#4416): its agent steps take places only
+/// in the pool it is assigned to, never in one a step names.
+pub(crate) fn clear_agent_step_resources(def: &mut WorkflowDef) {
+    clear(&mut def.body, Keep::Scripts);
+    clear(&mut def.always, Keep::Scripts);
+}
+
+/// Which steps [`clear`] leaves their pool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    Nothing,
+    Scripts,
+}
+
+fn clear(nodes: &mut [WorkflowNode], keep: Keep) {
     for node in nodes {
         // Every variant is named, as in [`apply_to`].
         match node {
-            WorkflowNode::Script(n) => n.resource = None,
+            WorkflowNode::Script(n) => {
+                if keep == Keep::Nothing {
+                    n.resource = None;
+                }
+            }
             WorkflowNode::Call(n) => n.resource = None,
             WorkflowNode::CallWorkflow(n) => n.resource = None,
             WorkflowNode::Parallel(n) => n.resource = None,
             WorkflowNode::ForEach(n) => n.resource = None,
-            WorkflowNode::If(n) => clear(&mut n.body),
-            WorkflowNode::Unless(n) => clear(&mut n.body),
-            WorkflowNode::While(n) => clear(&mut n.body),
-            WorkflowNode::DoWhile(n) => clear(&mut n.body),
-            WorkflowNode::Do(n) => clear(&mut n.body),
-            WorkflowNode::Always(n) => clear(&mut n.body),
+            WorkflowNode::If(n) => clear(&mut n.body, keep),
+            WorkflowNode::Unless(n) => clear(&mut n.body, keep),
+            WorkflowNode::While(n) => clear(&mut n.body, keep),
+            WorkflowNode::DoWhile(n) => clear(&mut n.body, keep),
+            WorkflowNode::Do(n) => clear(&mut n.body, keep),
+            WorkflowNode::Always(n) => clear(&mut n.body, keep),
             WorkflowNode::Gate(_) | WorkflowNode::Stop(_) => {}
         }
     }

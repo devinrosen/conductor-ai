@@ -155,6 +155,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             .clone()
             .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
         unblocked: item.state == QueueState::Ready,
+        done_blockers: item.done_blockers.clone(),
         base_to_prepare: false,
         // How many retries the runner made isn't in the view; a command keeps the count.
         transient_retries: 0,
@@ -842,6 +843,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             since: mark.since.to_rfc3339(),
         }),
         send_backs: item.send_backs.iter().map(item_send_back).collect(),
+        done_blockers: payload.done_blockers.clone(),
     })
 }
 

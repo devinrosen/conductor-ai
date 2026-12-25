@@ -10,6 +10,7 @@ use utoipa::OpenApi;
 
 use crate::openapi::ApiDoc;
 use crate::queue_routes;
+use crate::routes::tickets;
 
 /// The command that writes both files.
 pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
@@ -100,7 +101,7 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
         };
         let callers = if op.value[LOCALHOST_ONLY] != true {
             "anyone who can reach the server"
-        } else if op.path.starts_with(queue_routes::LIST) {
+        } else if op.path.starts_with(queue_routes::LIST) || op.path == tickets::SYNC {
             "**localhost only** without a token"
         } else {
             "**localhost only**"

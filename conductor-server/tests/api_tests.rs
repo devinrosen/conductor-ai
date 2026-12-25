@@ -85,7 +85,10 @@ impl TestServer {
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
         setup(&conn);
 
-        let state = AppState::new(conn, Config::default(), db_path.clone(), 64);
+        // A ticket sync never runs `gh` here.
+        let state = AppState::new(conn, Config::default(), db_path.clone(), 64).with_ticket_fetch(
+            std::sync::Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2616,6 +2619,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/milestones"),
     ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
+    ("post", "/api/tickets/sync"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
     ("get", "/api/workflows/runs/{id}/steps"),
@@ -2745,8 +2749,10 @@ async fn localhost_only_marks_match_the_server() {
         );
         if refused {
             // The pool and queue routes are runkon's, which answers a refused caller with a 403.
-            // Conductor's own beside them do the same.
-            let expected = if path.starts_with("/api/pool") || path.starts_with("/api/queue") {
+            // Conductor's own beside them do the same, and so does the ticket sync, which has the
+            // queue's rule.
+            let queue_rule = path.starts_with("/api/queue") || *path == "/api/tickets/sync";
+            let expected = if path.starts_with("/api/pool") || queue_rule {
                 403
             } else {
                 400

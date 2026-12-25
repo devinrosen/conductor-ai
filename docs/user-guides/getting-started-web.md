@@ -91,7 +91,7 @@ The server has only the routes for the iPhone app, plus `/health` and the API re
 
 The API has no login: anyone who can reach the port can call it.
 
-For anything else, such as registering repos, creating worktrees, syncing tickets or starting runs, use the CLI, the TUI or the MCP server.
+For anything else, such as registering repos, creating worktrees or starting runs, use the CLI, the TUI or the MCP server. Tickets can be synced now with `POST /api/tickets/sync` ([ticket sync](#ticket-sync)).
 
 ### Filtering the run list
 
@@ -249,7 +249,7 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 
 | Route | Body | What it does |
 |---|---|---|
-| `POST /api/queue` | `{"items": [{"repo": "alpha", "ticket": "12"}], "place": "last"}` | Adds tickets as one block. Each item can have `base`, `workflow`, `milestone`, `force`, `force_base` and `check`; `place` can be left out. When one is refused, none is added |
+| `POST /api/queue` | `{"items": [{"repo": "alpha", "ticket": "12"}], "place": "last"}` | Adds tickets as one block. Each item can have `base`, `workflow`, `milestone`, `force`, `force_base` and `check`; `place` can be left out. When one is refused, none is added. A ticket the server doesn't know yet syncs its repo first ([ticket sync](#ticket-sync)) |
 | `POST /api/queue/move` | `{"items": ["<item_id>"], "place": "last"}` | Moves items as one block |
 | `POST /api/queue/remove` | `{"items": ["<item_id>"]}` | Removes items, all or none |
 | `POST /api/queue/{item_id}/retry` | `{"option": ...}` | Retries a failed item ([above](#retrying-a-failed-item)) |
@@ -316,6 +316,20 @@ The routes of 0.42 are gone:
 - **A blocker's `repo`** is the slug, or `owner/name` for a repo that isn't registered. One that this account can't read is listed too, with the state `unknown` and the reason in `error`. When nothing says which issue it is, `repo` and `number` are `null` and `reference` says what is known, such as `part 2`.
 - **The queue's own state** is in `/api/queue`: join it by `ticket_id`, which is `null` for an issue that the ticket sync hasn't seen. What the queue waits for comes from the [ticket sync](../queue.md#when-a-blocker-counts-as-done), not from here.
 - **Servers with these routes** have an `api` of 5 or more in `GET /health`.
+
+## Ticket sync
+
+The server syncs the tickets of every registered repo from its issue sources, as `conductor tickets sync` does: new tickets, edits, "blocked by" links and closed tickets. Nobody has to open the TUI for it.
+
+- **When.** The first round runs 10 seconds after the server starts, then one every `sync_interval_minutes` under `[general]` in `~/.conductor/config.toml`. The default is 15. The value is read when the server starts.
+- **`sync_interval_minutes = 0`** turns the timer off, in the server and in the TUI. `conductor tickets sync` and the TUI's `s` key still sync.
+- **One round at a time.** A round that takes longer than the interval delays the next one; two never run side by side.
+- **A failing repo stops nothing.** The other repos are synced, and the error is logged with the repo. The same error of the same repo is logged at WARN once, and again only when it changes or after the repo has synced.
+- **Live event.** A repo whose sync added or closed a ticket is followed by `milestones_changed` on `/api/events`, since `/api/milestones` is the response built from the tickets. There is no ticket event of its own.
+- **The TUI stands down.** While a server runs on this conductor home, the TUI's timer syncs nothing; without one, it syncs on the same interval. Its `s` key works either way.
+- **Sync now.** `POST /api/tickets/sync` syncs every repo, and `POST /api/tickets/sync?repo=<slug>` one, without waiting for the timer. It takes no body and answers when the sync is done: `{"repos": [{"repo": "alpha", "repo_id": "01…", "synced": 12, "added": 1, "closed": 2, "error": null}]}`, one entry per repo in the order of `GET /api/repos`. `synced`, `added` and `closed` count the tickets of the sources that succeeded; `error` is `null`, or the errors of the sources that failed, each after its source type (`github: …`). A failing repo doesn't stop the others. It may be called as `POST /api/queue` may: from this machine, or with the token when the server has one.
+- **One sync per repo at a time.** The timer, `POST /api/tickets/sync` and `POST /api/queue` share it: a sync asked for while one of the repo runs waits for that one and gets its result. A sync goes on when the client stops waiting. Send the same request again to wait for it again; once it has ended, a new one starts. A sync that added or closed a ticket emits `milestones_changed`, once per repo.
+- **Queueing a ticket filed a moment ago.** `POST /api/queue` with a ticket the server doesn't know yet syncs its repo first, once for all such tickets of the repo, then adds them. A ticket still unknown then is refused with a 422 `invalid_request` whose message says the repo was synced and has no such open ticket, and nothing is added.
 
 ## Moving from conductor-web
 

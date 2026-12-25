@@ -31,7 +31,8 @@ already fixed is `closed`: finished, with no PR merged.
   Runs already started live in their own processes and keep going. `queue run` starts a new
   runner, which picks them up again. Until then nothing records a run that ends or merges an
   approved PR; to hold the queue and keep the runner up, pause it instead. `queue status` says since
-  when the queue is stopped. Runs started outside the queue still get their places in a pool (see
+  when the queue is stopped. Runs started outside the queue still get their places in their pools,
+  for their script steps and for the agent steps of an assigned one (see
   [Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)).
 - `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish] [--in-flight]
   [--except <ticket>...]` holds the queue without stopping the runner, and `conductor queue resume`
@@ -147,7 +148,23 @@ already fixed is `closed`: finished, with no PR merged.
   the item's `detail`, and those of `runner` in `runner_status`. `?items=all` adds the finished
   items, and `GET /api/queue/{item_id}` returns one item, open or finished.
   The API can also add, move, remove and retry items, pause the queue and stop the runner
-  ([routes](user-guides/getting-started-web.md#changing-the-queue)).
+  ([routes](user-guides/getting-started-web.md#changing-the-queue)), and
+  `POST /api/tickets/sync[?repo=<slug>]` syncs the tickets of every repo, or of one, now
+  ([ticket sync](user-guides/getting-started-web.md#ticket-sync)), with the queue's access rule.
+- **A ticket conductor doesn't know yet** (#4404). `conductor queue add <repo> <ticket>...`, MCP
+  `conductor_queue_add` and `POST /api/queue` first look up each ticket given. When one isn't in the
+  database, for example an issue filed after the last ticket sync, the repo's tickets are synced
+  once, however many of its tickets are unknown, and then the tickets are added. A ticket still
+  unknown after that is refused, and nothing is added:
+  `ticket <n> not found in <repo>: its tickets were synced just now and it has no open ticket <n>;
+  nothing was added`. When the sync itself failed, the error says so instead:
+  `ticket <n> not found in <repo>, and syncing its tickets failed: <error>; nothing was added`.
+  Tickets that are known cause no sync. The sync fetches before it writes, with no transaction
+  open meanwhile. In the API server it goes through the same per-repo sync as the timer and
+  `POST /api/tickets/sync`, so it joins a sync of the repo that is running already. The server
+  checks who may change the queue before it syncs: a caller that may not gets runkon's refusal,
+  and nothing is fetched. A refused ticket gets a 422 `invalid_request`, as an unknown ticket did
+  before.
 - **Base** (#4146). `conductor queue add <repo> --milestone X.Y.Z` (MCP `conductor_queue_add`
   with `milestone`) targets the milestone's release branch, `release/X.Y.Z`, when `--base` is
   left out and that branch is on origin (asked with `git ls-remote`, so a branch cut elsewhere
@@ -493,8 +510,11 @@ conductor queue pool list                                    # each pool with th
   pool, `--capacity` is `pool set`, with the same `--for`.
 - **In the config**, `[[queue.pool_assignments]]` has the same choices ([Config](#config)).
 - **Agent steps only.** An assignment covers the agent steps of a run. A queued item's merge run has its
-  place from start to end, whatever its pool. The pools that a repo's `[resources]` name stay for the
-  queue's runs: a run started outside the queue ignores them, with a pool or without.
+  place from start to end, whatever its pool. The script steps take the pool that the workflow file's
+  `resource`, the repo's `[resources]` or the built-in [`compute`](#the-compute-pool) and
+  [`external`](#the-external-pool) steps give them, in a run started outside the queue as in a queued
+  one (#4416), with an assignment or without. Only `none` takes that away: a run assigned to `none`
+  takes no place for its script steps either.
 - **Merges need a pool with one place.** The built-in `merge:{repo}/{base}` is one pool per repo and base
   branch. In a pool with more places two PRs can merge into the same base at the same time, untested
   together. `assign` warns about that. Only `--runs queue` can use `{repo}` and `{base}`.
@@ -504,8 +524,20 @@ conductor queue pool list                                    # each pool with th
 
 ### Runs outside the queue in a pool
 
-A run started outside the queue that has a pool takes a place before each agent step and gives it back
-after it, as a ticket run does. When the pool is full:
+A run started outside the queue takes a place before each step that has a pool and gives it back after
+it, as a ticket run does:
+
+- **Its script steps** take the place the same step of a queued run takes: the workflow file's
+  `resource`, then the repo's `[resources]`, then the built-in [`compute`](#the-compute-pool) and
+  [`external`](#the-external-pool) steps (#4416). No setting turns it on. A command in such a step
+  that runs with `conductor queue pool run` for the pool the step holds runs under the step's place.
+- **Its agent steps** take a place only when the workflow has a pool assigned. Without one they take
+  none.
+- **Assigned to `none`,** it takes no place at all, for its agent steps or its script steps.
+- **A run created before 0.45.1** keeps what it did then, also when it is resumed: its script steps
+  take no place.
+
+When the pool is full:
 
 - **`conductor workflow run` says so at once,** on stderr, with who has the places.
   `conductor_run_workflow` says it in its reply.
@@ -1044,9 +1076,10 @@ agents at work.
   gate's timeout isn't checked any more. Cancelling the run works as usual.
 - **A usage admission hold doesn't apply:** the run was admitted when it started.
 - **Child runs** take their places as part of the item's run.
-- **A run started outside the queue takes no place by default,** and neither waits for the queue nor
-  holds it up. The queue doesn't see it, except through the usage check. With
-  [a pool assigned](#runs-outside-the-queue-in-a-pool) it takes turns in that one.
+- **A run started outside the queue takes no agent place by default,** and its agent steps neither
+  wait for the queue nor hold it up. With [a pool assigned](#runs-outside-the-queue-in-a-pool) they
+  take turns in that one. Its script steps take their pools' places as a queued run's do, ahead of
+  the queued runs' waiters.
 - **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
 - **No deadlock between pools.** A run holds at most one place of its own, and gives it back before
   it asks for the next: a step that waits for `compute` or `simulator` holds no `agent` place, and
@@ -1190,7 +1223,9 @@ suspended until one of the first two ends its step.
   of its own.
 - **Any repo's script step** with one of those names takes the place in a queued run, whether or not
   the repo pins the pipeline base.
-- **Runs started outside the queue** take no `compute` place, as they take no `[resources]` place.
+- **Runs started outside the queue** take the `compute` place too, as they take a `[resources]` place
+  ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)), unless they are assigned
+  to `none`.
 - **A run created before the upgrade** keeps the definition it stored, and its resumes take no
   `compute` place.
 - **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take a place only when
@@ -1220,8 +1255,9 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
 - **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's
   working time leaves out.
-- **Runs started outside the queue** take no `external` place, as they take no `[resources]` place. The
-  `release` workflow is such a run, so its `wait-for-release-checks` isn't in the pool.
+- **Runs started outside the queue** take the `external` place too, as they take a `[resources]` place,
+  unless they are assigned to `none`. The `release` workflow is such a run: its
+  `wait-for-release-checks` is in the pool.
 - **A run created before the upgrade** keeps the definition it stored, and takes no `external` place.
 
 ### Who gets the next place
@@ -1358,8 +1394,9 @@ else: the TUI and the API server don't resume runs any more (#4021). Start the r
 once its lease has run out, unless it is a queue item's run
 ([Resuming a queue item's run](#resuming-a-queue-items-run)).
 
-- **Runs started outside the queue** are resumed too, while the runner runs. They take places only in
-  the pool they started with, if any. After a reboot the API server and `conductor workflow wait`
+- **Runs started outside the queue** are resumed too, while the runner runs. Their agent steps take
+  places only in the pool they started with, if any, and their script steps in the pools their
+  stored definition names. After a reboot the API server and `conductor workflow wait`
   see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
@@ -1739,6 +1776,22 @@ blocker whose PR a person merged outside the queue counts as done without anyone
 conductor. A blocker repo with no GitHub remote is never looked up this way. Each runner poll
 asks GitHub afresh (at most once a minute), so such a merge shows up within a minute or so.
 
+**Readers that don't ask GitHub (#4399).** The API (`GET /api/queue`: `detail.waiting_on` and
+`wait`), and so the app, and the server's live events don't ask GitHub. They go by the answer the
+runner stored: which of a ticket's blockers GitHub said were done when it was last asked, and they
+leave those out.
+
+- **When it is refreshed.** The runner stores it at every poll for each ticket waiting to start,
+  also while its ready check is due or running and while the queue is paused, asking GitHub at most
+  once a minute. A paused queue still starts nothing. `conductor queue status` and
+  `conductor_queue_status` ask GitHub themselves, and store what they find too. With no runner
+  running, the stored answer is the one of the last `queue status`.
+- **A failed lookup** keeps the stored answer. **A blocker that is reopened** is listed again after
+  the next lookup, within a minute or so while the runner runs.
+- **Once only the ready check is left**, the item names no blocker: its wait is that of its check
+  (a place in the `check` pool, or the pause while the queue is paused), and `check.state` says
+  `due` or `checking`.
+
 **A blocker that isn't a synced ticket (#4324).** GitHub's "blocked by" links and the `Depends on`
 and `Blocked by` lines of a ticket's text can name an issue that conductor has no ticket for: its
 repo isn't registered (`conductor repo register`), or it was never synced. The ticket sync stores
@@ -1758,8 +1811,10 @@ it with its state on GitHub, and the queue goes by that state:
   item. In the JSON the blocker is in `waiting_on` with `ticket_id` `null`, and the warnings are in
   `blocker_warnings`. `queue add` prints both for the tickets it adds, and its report has them in
   `held_by` and `blocker_warnings`.
-- **It clears by itself.** The runner asks GitHub for the state at each poll, as for other blockers.
-  Each ticket sync, of any repo, also tries every stored blocker again. Once the blocker's repo is
+- **It clears by itself.** The runner asks GitHub for the state at each poll, as for other blockers,
+  and stores the answer for the readers that don't ask (see above), also while the ticket's check is
+  due and while the queue is paused. Each ticket sync, of any repo, also tries every stored blocker
+  again. Once the blocker's repo is
   registered and synced, it is an ordinary blocker, whichever repo was synced first.
 - **Starting without it.** `conductor queue approve <ticket>` starts a `pending` ticket that waits
   only for such blockers, and names them. The answer is for exactly those: later syncs keep it, and
