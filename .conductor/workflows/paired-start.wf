@@ -1,0 +1,209 @@
+// Starts a conductor milestone paired with an unreleased runkon milestone (#4389), the counterpart
+// of paired-release, which ends the pairing. Scripts do every step; an agent runs only after a
+// failed compile or red CI. Start it in a worktree cut from main:
+//
+//   conductor worktree create conductor-ai chore-paired-start-<host version> --from main
+//   conductor workflow run paired-start conductor-ai chore-paired-start-<host version> \
+//     --input library_version=<library version> --input host_version=<host version>
+//
+// A resume goes on where it stopped and reuses the branches, the switch commit and the PR. When
+// release/<host version> already takes the library from its branch, only the queue command is
+// left. docs/development.md, "Building on an unreleased runkon", has the steps by hand.
+workflow paired-start {
+  meta {
+    title       = "Paired start"
+    description = "Start a conductor milestone paired with an unreleased runkon milestone: check the pairing, cut both release branches, switch conductor to runkon's release branch, prove it compiles and opens the live database, merge it after CI and a person's approval, and print the queue command"
+    trigger     = "manual"
+    targets     = ["worktree"] // chore-paired-start-<host version>, cut --from main
+    group       = "Release"
+  }
+
+  // No input is `required`, so that `conductor workflow validate --dry-run` needs none;
+  // paired-start-check refuses an empty library_version or host_version.
+  inputs {
+    library         default = "runkon" // the library's conductor repo slug and crate prefix
+    library_version default = ""       // 0.27.0-alpha
+    host_version    default = ""       // 0.46.0
+    // Runs the check, the switch and the compile in this worktree, then stops: no branch, commit,
+    // push or PR. {{dry_run}} is always the engine's --dry-run, so the scripts read this input as
+    // CONDUCTOR_DRY_RUN.
+    dry_run boolean
+  }
+
+  // Step 1, read-only: both milestones open and paired, every library issue used by a host issue
+  // (or labelled no-host-use), no [patch] on main. Exports the paired_* values; the marker
+  // already_switched when release/<host version> takes the library from its branch already.
+  script paired-start-check {
+    run     = ".conductor/scripts/paired-start-check"
+    env     = { LIBRARY = "{{library}}" LIBRARY_VERSION = "{{library_version}}" HOST_VERSION = "{{host_version}}" }
+    timeout = 900
+  }
+
+  // Step 2: both release branches from main when missing; this worktree's base becomes the host's.
+  unless dry_run {
+    script paired-start-branches {
+      run     = ".conductor/scripts/paired-start-branches"
+      env     = {
+        LIBRARY_REPO    = "{{paired_library_repo}}"
+        LIBRARY_VERSION = "{{paired_library_version}}"
+        HOST_REPO       = "{{paired_host_repo}}"
+        HOST_VERSION    = "{{paired_host_version}}"
+        REPO_NAME       = "{{repo_name}}"
+        DRY_RUN         = "{{dry_run}}"
+      }
+      timeout = 600
+    }
+  }
+
+  unless paired-start-check.already_switched {
+    // Step 3: [patch.crates-io], runkon-test-support on the branch, and Cargo.lock edited by hand
+    // with only the library's packages changed. A dry run edits and doesn't commit.
+    script paired-start-switch {
+      run     = ".conductor/scripts/paired-start-switch"
+      env     = {
+        LIBRARY         = "{{paired_library}}"
+        LIBRARY_VERSION = "{{paired_library_version}}"
+        LIBRARY_REPO    = "{{paired_library_repo}}"
+        HOST_VERSION    = "{{paired_host_version}}"
+        DRY_RUN         = "{{dry_run}}"
+      }
+      timeout = 1800
+    }
+
+    // Steps 4 and 5: clippy over every target, and after a failure the fix agent, then clippy
+    // again. The compile refuses its fourth failure, so the agent has at most three rounds. When
+    // clippy passes, no agent runs. A dry run's failed compile refuses instead.
+    do {
+      max_iterations = 4
+      on_max_iter    = fail
+
+      script paired-start-compile {
+        run      = ".conductor/scripts/paired-start-compile"
+        env      = {
+          LIBRARY         = "{{paired_library}}"
+          LIBRARY_VERSION = "{{paired_library_version}}"
+          LIBRARY_PATH    = "{{paired_library_path}}"
+          LINKS           = "{{paired_links}}"
+          DRY_RUN         = "{{dry_run}}"
+        }
+        resource = "compute"
+        timeout  = 7200
+      }
+
+      if paired-start-compile.compile_failed {
+        call paired-start-fix-build
+      }
+    } while paired-start-compile.compile_failed
+
+    unless dry_run {
+      // Step 6: docs/api and docs/cli regenerated and committed when they changed.
+      script paired-start-generate {
+        run      = ".conductor/scripts/paired-start-generate"
+        env      = { LIBRARY = "{{paired_library}}" LIBRARY_VERSION = "{{paired_library_version}}" DRY_RUN = "{{dry_run}}" }
+        resource = "compute"
+        timeout  = 3600
+      }
+
+      // Step 7: the new build opens a copy of the live database; the schema versions,
+      // quick_check and the row counts are compared. The live database is only read.
+      script paired-start-database {
+        run      = ".conductor/scripts/paired-start-database"
+        env      = { DRY_RUN = "{{dry_run}}" }
+        resource = "compute"
+        timeout  = 7200
+      }
+
+      // Steps 8 and 9: push and open (or update) the PR into release/<host version>, and wait
+      // for CI. After red CI the fix agent commits, and the next round pushes it. The CI step
+      // refuses its third failure, so the agent has at most two rounds; on green CI none runs.
+      do {
+        max_iterations = 3
+        on_max_iter    = fail
+
+        script paired-start-pr {
+          run     = ".conductor/scripts/paired-start-pr"
+          env     = {
+            LIBRARY         = "{{paired_library}}"
+            LIBRARY_VERSION = "{{paired_library_version}}"
+            LIBRARY_REPO    = "{{paired_library_repo}}"
+            LIBRARY_SHA     = "{{paired_library_sha}}"
+            HOST_VERSION    = "{{paired_host_version}}"
+            HOST_REPO       = "{{paired_host_repo}}"
+            LOCK_ADDED      = "{{paired_lock_added}}"
+            SCHEMA_RAISED   = "{{paired_schema_raised}}"
+            DB_RESULT       = "{{paired_db_result}}"
+            WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+            DRY_RUN         = "{{dry_run}}"
+          }
+          timeout = 900
+        }
+
+        script paired-start-ci {
+          run      = ".conductor/scripts/paired-start-ci"
+          env      = { PR_NUMBER = "{{paired_pr_number}}" HOST_REPO = "{{paired_host_repo}}" LINKS = "{{paired_links}}" DRY_RUN = "{{dry_run}}" }
+          resource = "external"
+          timeout  = 5400
+        }
+
+        if paired-start-ci.ci_failed {
+          call paired-start-fix-ci
+        }
+      } while paired-start-ci.ci_failed
+
+      // Step 10: a person approves the merge of the head the prompt names; the script merges that
+      // head only. A head that moved in between asks again.
+      do {
+        max_iterations = 5
+        on_max_iter    = fail
+
+        script paired-start-gate-info {
+          run     = ".conductor/scripts/paired-start-gate-info"
+          env     = {
+            PR_NUMBER     = "{{paired_pr_number}}"
+            PR_URL        = "{{paired_pr_url}}"
+            HOST_REPO     = "{{paired_host_repo}}"
+            HOST_VERSION  = "{{paired_host_version}}"
+            AGENT_LINES   = "{{paired_agent_lines}}"
+            SCHEMA_RAISED = "{{paired_schema_raised}}"
+            GOLDEN_FILES  = "{{paired_golden_files}}"
+            DRY_RUN       = "{{dry_run}}"
+          }
+          timeout = 600
+        }
+
+        gate human_approval {
+          prompt  = "{{paired_gate_prompt}}"
+          timeout = none
+        }
+
+        script paired-start-merge {
+          run     = ".conductor/scripts/paired-start-merge"
+          env     = {
+            PR_NUMBER     = "{{paired_pr_number}}"
+            APPROVED_HEAD = "{{paired_approved_head}}"
+            HOST_REPO     = "{{paired_host_repo}}"
+            HOST_VERSION  = "{{paired_host_version}}"
+            DRY_RUN       = "{{dry_run}}"
+          }
+          timeout = 1800
+        }
+      } while paired-start-merge.head_moved
+    }
+  }
+
+  // Step 11: sync both repos' tickets and print the `conductor queue add` command; nothing is
+  // queued.
+  unless dry_run {
+    script paired-start-queue {
+      run     = ".conductor/scripts/paired-start-queue"
+      env     = {
+        LIBRARY      = "{{paired_library}}"
+        HOST_REPO    = "{{paired_host_repo}}"
+        HOST_VERSION = "{{paired_host_version}}"
+        REPO_NAME    = "{{repo_name}}"
+        DRY_RUN      = "{{dry_run}}"
+      }
+      timeout = 900
+    }
+  }
+}

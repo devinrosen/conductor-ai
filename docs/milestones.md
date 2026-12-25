@@ -14,6 +14,8 @@ The steps that take a planned milestone into the queue. Each is a command, so a 
 
 Before queuing, write and check each ticket against [Writing tickets the pipeline can prove](../.conductor/prompts/writing-tickets.md): settled numbers, provable criteria, by-hand checks with a fallback, reversals cited and "blocked by" links. The ready check holds a ticket that misses one, and cites the guide's section.
 
+For a milestone [paired with a runkon milestone](#pairing-with-a-runkon-milestone), after step 2 the `paired-start` workflow does steps 1 and 3 and what comes before queuing: it cuts both release branches, switches conductor to runkon's branch, proves and merges it, and prints the `conductor queue add … --base release/X.Y.Z` command for step 5 ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon)). The steps below stay the fallback.
+
 1. **Cut the release branch** from `main`, unless the milestone continues an open release (then from that branch). The version comes from [Choosing the version](#choosing-the-version).
 
    ```bash
@@ -41,11 +43,12 @@ Before queuing, write and check each ticket against [Writing tickets the pipelin
 
 ## Pairing with a runkon milestone
 
-A conductor milestone that uses unreleased runkon work is paired with the runkon milestone holding it, so that runkon publishes only what conductor has built and run. [`paired-release`](releasing.md#paired-release) checks the pairing first, and runkon's own release checks it again. Set it up when the milestones are planned:
+A conductor milestone that uses unreleased runkon work is paired with the runkon milestone holding it, so that runkon publishes only what conductor has built and run. `paired-start` checks the pairing when the milestone starts, [`paired-release`](releasing.md#paired-release) checks it again before the release, and runkon's own release checks it a third time. Set it up when the milestones are planned:
 
 - **The `Pairs with` line.** The conductor milestone's description says `Pairs with runkon X.Y.Z-alpha`, with exactly that wording and the whole version. Without it both checks refuse.
 - **Every runkon issue is used.** Each issue in the runkon milestone, open or closed, blocks an issue in the paired conductor milestone, with GitHub's own "blocked by" link (step 2 above). An issue nobody here uses gets a conductor ticket that uses it, or moves to a later runkon milestone.
 - **`no-host-use`** is the label, on the runkon issue, for one that changes no published crate (CI, docs, release scripts). It needs no conductor issue.
+- **Starting it** is the `paired-start` workflow, once both milestones and their links are set up and before any ticket that needs runkon's branch is queued: `conductor worktree create conductor-ai chore-paired-start-X.Y.Z --from main`, then `conductor workflow run paired-start conductor-ai chore-paired-start-X.Y.Z --input library_version=<runkon version> --input host_version=X.Y.Z`. It refuses while a runkon issue blocks no conductor issue, so a conductor ticket that needs runkon's branch can't start without it. What it does, and the steps by hand as the fallback: [Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon).
 - **`allow_unvalidated`** is an input of `paired-release`: the numbers of runkon issues a person lets through this once, for example `--input allow_unvalidated="12 13"`. It excuses only those. An open issue in the conductor milestone, or an open PR into its release branch, still refuses the release.
 
 ## Changing a milestone
