@@ -3298,13 +3298,7 @@ fn reap_finalization_skips_a_run_whose_creator_holds_a_start_lease_guard() {
         .create_run(None, "workflow", None)
         .unwrap();
     let run = crate::workflow::create_workflow_run(
-        &conn,
-        "test-wf",
-        None,
-        &parent.id,
-        true,
-        "manual",
-        None,
+        &conn, "test-wf", None, &parent.id, true, "manual", None,
     )
     .unwrap();
     assert!(crate::workflow::claim_pending_run(&conn, &run.id).unwrap());
@@ -3363,7 +3357,10 @@ fn reap_finalization_defers_an_expired_start_lease_right_after_wake() {
     insert_unstarted_root_run(&conn, "woke-start", 65, "datetime('now', '-10 seconds')");
 
     let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
-    assert_eq!(reaped, 0, "a start lease stale only from sleep isn't trusted");
+    assert_eq!(
+        reaped, 0,
+        "a start lease stale only from sleep isn't trusted"
+    );
     assert_eq!(get_run_status(&conn, "woke-start"), "running");
 }
 
@@ -3390,7 +3387,10 @@ fn renew_start_lease_extends_only_an_unowned_running_run() {
         )
         .unwrap();
         assert!(!renew_start_lease(&conn, "run").unwrap(), "{what}");
-        assert!(!lease_is_live(&conn, "run"), "{what}: the lease is unchanged");
+        assert!(
+            !lease_is_live(&conn, "run"),
+            "{what}: the lease is unchanged"
+        );
     }
 }
 

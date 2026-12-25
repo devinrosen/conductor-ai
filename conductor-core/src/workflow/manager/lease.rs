@@ -445,13 +445,7 @@ mod tests {
             .create_run(None, "workflow", None)
             .unwrap();
         let run = crate::workflow::create_workflow_run(
-            &conn,
-            "test-wf",
-            None,
-            &parent.id,
-            true,
-            "manual",
-            None,
+            &conn, "test-wf", None, &parent.id, true, "manual", None,
         )
         .unwrap();
         assert!(crate::workflow::claim_pending_run(&conn, &run.id).unwrap());
@@ -462,7 +456,9 @@ mod tests {
 
         let interval = Duration::from_millis(20);
         let held = StartLease::hold_every(db.path(), &run.id, interval);
-        wait_until("the start lease is renewed", || lease_is_live(&conn, &run.id));
+        wait_until("the start lease is renewed", || {
+            lease_is_live(&conn, &run.id)
+        });
 
         // The engine takes the run over: the heartbeat stops.
         conn.execute(
@@ -479,7 +475,10 @@ mod tests {
 
         let dropped = std::time::Instant::now();
         drop(held);
-        assert!(dropped.elapsed() < Duration::from_secs(2), "the guard drops at once");
+        assert!(
+            dropped.elapsed() < Duration::from_secs(2),
+            "the guard drops at once"
+        );
     }
 
     #[test]
