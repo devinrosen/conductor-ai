@@ -268,7 +268,8 @@ impl PoolStore for RunPoolStore {
         // The holder waits in line, as runkon expects of a `None`, until the hold ends.
         if self.disk_holds(pool) && !self.has_place(pool, holder, now)? {
             self.sized(pool, || {
-                self.inner.join(pool, holder, priority, Some(lease), now)
+                self.inner
+                    .join(pool, holder, priority, holder.is_process().then_some(lease), now)
             })?;
             return Ok(self.served(None));
         }

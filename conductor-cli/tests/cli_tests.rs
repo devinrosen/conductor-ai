@@ -6376,7 +6376,15 @@ fn queue_wait_exit_codes_and_json() {
     assert_eq!(shown["cost_usd"], 21.5);
 
     // A disk space hold (#4449) ends the wait with exit 10 once per hold, with its path and
-    // free space, and `queue status --json` shows it on the runner.
+    // free space, and `queue status --json` shows it on the runner. Only a live runner holds, so
+    // this process is the runner again, at the real clock the `conductor` it runs reads.
+    queue::seed_runner_at(
+        &conn,
+        std::process::id(),
+        "test",
+        chrono::Duration::hours(1),
+        chrono::Utc::now(),
+    );
     queue::seed_disk_hold(
         &conn,
         Some(queue::DiskHold {

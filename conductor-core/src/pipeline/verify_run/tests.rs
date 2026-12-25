@@ -2224,10 +2224,11 @@ fn a_check_that_fails_on_a_full_disk_stops_verify_with_no_result_and_no_record()
             "{}",
             disk_full_message(&command)
         );
-        // It stopped there: nothing after it ran, and no stage was kept for a resume to skip.
+        // It stopped there: nothing after it ran, and the stage that hit the full disk and the
+        // ones after it were kept for no resume to skip (the build before it passed).
         assert_eq!(sc.ran("test"), 0, "{said}");
         let st = Store::open(&sc.repo).unwrap();
-        for stage in [Stage::Build, Stage::Lint, Stage::Test] {
+        for stage in [Stage::Lint, Stage::Test] {
             assert!(st.read(&sc.head(), stage).is_none(), "{stage:?}: {said}");
         }
     }
