@@ -1,18 +1,27 @@
-//! Block until a queue item needs a person, a step takes longer than usual or nothing is left to
-//! run (#3794).
+//! Block until a queue item needs a person, a step takes longer than usual, an item costs more
+//! than a cap, the runner holds starts for the usage limit or nothing is left to run (#3794).
 //!
 //! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
 //! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
-//! `parked`), nothing is left to run, a step is stalled or slow, the runner is gone. A gate goes
-//! before a park because a live run, and the gate's own timeout, wait on it. A delayed step goes
-//! before a gone runner, which every call returns and which would hide it.
+//! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
+//! stalled or slow, the runner holds new starts for the usage limit (`usage_hold`, #3998), the
+//! runner is gone. A gate goes before a park because a live run, and the gate's own timeout, wait
+//! on it. A delayed step goes before a gone runner, which every call returns and which would hide
+//! it.
 //!
-//! The loop writes one thing: which slow and stalled steps it has reported (#4003), so that the
+//! `over_cost` is asked for with a cap ([`QueueWaitOptions::cost_cap`]): a `running`, `gated`,
+//! `preparing` or `merging` item whose runs, with their child runs, have recorded more than the
+//! cap ([`super::cost::item_cost`]). The wait only reports it: it stops and parks nothing. Nothing
+//! is recorded of it either, so the next wait returns it again at once, as it does a failed item,
+//! until the item is retried, removed or the cap is raised.
+//!
+//! The loop writes two things: which slow and stalled steps it has reported (#4003), so that the
 //! next wait, and any other watcher, doesn't return for them again
-//! ([`crate::workflow::step_delay`]). It records a step only when it returns it, so a wait that
-//! returns a gate uses up no report. It never calls [`refresh`](super::refresh), which asks `gh`
-//! and writes item states.
+//! ([`crate::workflow::step_delay`]), and the reset time of the last usage hold it reported
+//! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits. It
+//! records a report only when it returns it, so a wait that returns a gate uses up no report. It
+//! never calls [`refresh`](super::refresh), which asks `gh` and writes item states.
 //!
 //! Which items need a person is [`super::needs_person`], the rule `queue status` uses too. (The
 //! runner's park and `queue.empty` notifications don't call it: they cover only failed and
@@ -57,12 +66,13 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use self::ignore::{Ignored, Ignores};
 use super::after::waiting_after;
+use super::cost::{item_cost, over_cost_state};
 use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, park_kind_at, ParkKind};
 use super::person::NeedsPerson;
@@ -75,7 +85,7 @@ use super::{
 };
 use crate::config::{Config, QueueConfig};
 use crate::error::{ConductorError, Result};
-use crate::waits::PersonRequest;
+use crate::waits::{admission_hold, PersonRequest, ResourceWait};
 use crate::workflow::step_delay::{self, DelayLevel, StepDelay, StepDelays, StepLimits};
 use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
@@ -91,6 +101,10 @@ pub enum QueueWaitOutcome {
     Parked,
     /// Items are left to run, but no runner is running.
     RunnerGone,
+    /// An item in flight has cost more than [`QueueWaitOptions::cost_cap`] (#3998).
+    OverCost,
+    /// The runner holds new starts until the usage window resets (#3998). Nothing needs doing.
+    UsageHold,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -108,6 +122,8 @@ impl QueueWaitOutcome {
             Self::Parked => 5,
             Self::RunnerGone => 6,
             Self::Delayed(DelayLevel::Slow) => 7,
+            Self::OverCost => 8,
+            Self::UsageHold => 9,
         }
     }
 
@@ -119,6 +135,8 @@ impl QueueWaitOutcome {
             Self::Parked => "parked",
             Self::RunnerGone => "runner_gone",
             Self::Delayed(level) => level.as_str(),
+            Self::OverCost => "over_cost",
+            Self::UsageHold => "usage_hold",
         }
     }
 }
@@ -141,16 +159,22 @@ pub enum QueueWaitEvent {
     Done,
     /// [`QueueWaitOutcome::RunnerGone`].
     RunnerGone,
+    /// [`QueueWaitOutcome::OverCost`]; only with a cost cap.
+    OverCost,
+    /// [`QueueWaitOutcome::UsageHold`].
+    UsageHold,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
         Self::Slow,
         Self::Done,
         Self::RunnerGone,
+        Self::OverCost,
+        Self::UsageHold,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -161,6 +185,8 @@ impl QueueWaitEvent {
             Self::Slow => "slow",
             Self::Done => "done",
             Self::RunnerGone => "runner-gone",
+            Self::OverCost => "over-cost",
+            Self::UsageHold => "usage-hold",
         }
     }
 
@@ -241,6 +267,22 @@ pub struct QueueWaitOptions {
     /// Tickets, in the forms [`resolve_item`](super::resolve_item) takes, whose present need of a
     /// person doesn't end the wait (#4302).
     pub ignore: Vec<String>,
+    /// The most, in US dollars, that a `running`, `gated`, `preparing` or `merging` item may have
+    /// cost before the wait returns `over_cost` (#3998). `None` checks no cost.
+    pub cost_cap: Option<f64>,
+}
+
+/// Read a cost cap (#3998): a finite number of US dollars, not below zero. The one check behind
+/// `--cost-cap` and the MCP `cost_cap`; the error is the text to show.
+pub fn parse_cost_cap(value: &str) -> std::result::Result<f64, String> {
+    let cap: f64 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{value}` isn't a number of US dollars"))?;
+    if !cap.is_finite() || cap < 0.0 {
+        return Err(format!("`{value}` isn't a cost: give 0 or more US dollars"));
+    }
+    Ok(cap)
 }
 
 impl Default for QueueWaitOptions {
@@ -253,6 +295,7 @@ impl Default for QueueWaitOptions {
             silent_grace: SILENT_RUNNER_GRACE,
             exit_on: QueueWaitEvent::ALL.to_vec(),
             ignore: Vec::new(),
+            cost_cap: None,
         }
     }
 }
@@ -275,6 +318,8 @@ pub enum QueueWaitCause {
     /// Its run is paused (#3911): it goes on once the run is resumed. Neither a failure nor a
     /// wait for a person, and it isn't left to run meanwhile.
     RunPaused,
+    /// Its runs have cost more than the wait's cap (#3998).
+    OverCost,
     /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -357,6 +402,8 @@ pub struct QueueWaitItem {
     /// It still needs a person only for what the wait was told to ignore (#4302), so it isn't
     /// behind the outcome.
     pub ignored: bool,
+    /// What the item has cost ([`super::cost::item_cost`]), for [`QueueWaitCause::OverCost`].
+    pub cost_usd: Option<f64>,
 }
 
 impl QueueWaitItem {
@@ -418,6 +465,19 @@ pub struct QueueWaitSummary {
     /// The labels of the items named in [`QueueWaitOptions::ignore`] that needed nobody when the
     /// wait started, so nothing was ignored for them.
     pub nothing_to_ignore: Vec<String>,
+    /// [`QueueWaitOptions::cost_cap`], as the wait was given it.
+    pub cost_cap: Option<f64>,
+    /// The usage hold behind [`QueueWaitOutcome::UsageHold`]; `None` for every other outcome.
+    pub usage_hold: Option<UsageHoldReport>,
+}
+
+/// The runner's usage hold, as a wait reports it (#3998).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageHoldReport {
+    /// When the usage window resets and the runner starts new runs again (RFC 3339).
+    pub resets_at: String,
+    /// What the runner said when it held them.
+    pub message: Option<String>,
 }
 
 /// Snapshot passed to the progress callback while a wait is in flight.
@@ -436,7 +496,7 @@ struct Evaluation {
     remaining: usize,
     /// The items with steps past their limit, each with those steps, the worst first. They go
     /// before `outcome` when one of them can still be reported ([`claim_delays`]). Empty when a
-    /// person is needed or nothing is left to run, which go first.
+    /// person is needed, nothing is left to run or an item is over the cost cap, which go first.
     delayed: Vec<(QueueWaitItem, Vec<StepDelay>)>,
 }
 
@@ -447,6 +507,11 @@ type AwakeFor<'a> = &'a dyn Fn() -> Option<Duration>;
 /// Only the events of `exit_on` give an outcome or a delayed step (#4174). An item that needs a
 /// person for an event left out is dropped, and a delayed step of a level left out isn't kept,
 /// so it isn't claimed and its report stays for a watcher that asks for it.
+///
+/// With a `cost_cap`, the items at work whose cost is over it give `over_cost` (#3998), after a
+/// person and an empty queue and before a delayed step, whose report it then doesn't use up. An
+/// item whose run is paused isn't checked: nothing of it goes on. A cost that can't be read is an
+/// error, as a gate is: the wait must not pass over it.
 #[allow(clippy::too_many_arguments)]
 fn evaluate(
     conn: &Connection,
@@ -456,6 +521,7 @@ fn evaluate(
     delays: &mut StepDelays<'_>,
     awake: AwakeFor<'_>,
     exit_on: &[QueueWaitEvent],
+    cost_cap: Option<f64>,
     now: DateTime<Utc>,
 ) -> Result<Evaluation> {
     let on = |event: QueueWaitEvent| exit_on.contains(&event);
@@ -495,6 +561,7 @@ fn evaluate(
                 waiting_for_slot,
                 delayed_step: None,
                 ignored: false,
+                cost_usd: None,
             });
             continue;
         }
@@ -542,7 +609,8 @@ fn evaluate(
             | QueueWaitCause::LeftToRun
             | QueueWaitCause::Paused
             | QueueWaitCause::RunPaused
-            | QueueWaitCause::Delayed(_) => &mut others,
+            | QueueWaitCause::Delayed(_)
+            | QueueWaitCause::OverCost => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
         list.push(QueueWaitItem {
@@ -555,17 +623,36 @@ fn evaluate(
             waiting_for_slot,
             delayed_step: None,
             ignored,
+            cost_usd: None,
         });
     }
 
     let mut delayed = Vec::new();
-    // The steps of an ignored item count too: one can run beside its gate.
+    // The steps of an ignored item count too: one can run beside its gate. So does its cost.
     let at_work: Vec<&QueueWaitItem> = others
         .iter()
         .filter(|w| w.cause == QueueWaitCause::LeftToRun)
         .chain(&ignored_items)
         .collect();
-    if need_person.is_empty() && !at_work.is_empty() {
+    let mut over_cost = Vec::new();
+    let cap = cost_cap
+        .filter(|_| need_person.is_empty() && remaining > 0 && on(QueueWaitEvent::OverCost));
+    if let Some(cap) = cap {
+        for w in at_work.iter().filter(|w| over_cost_state(w.item.state)) {
+            let Some(cost) = item_cost(conn, &w.item)? else {
+                continue;
+            };
+            if cost > cap {
+                over_cost.push(QueueWaitItem {
+                    cause: QueueWaitCause::OverCost,
+                    cost_usd: Some(cost),
+                    ignored: false,
+                    ..(*w).clone()
+                });
+            }
+        }
+    }
+    if need_person.is_empty() && over_cost.is_empty() && !at_work.is_empty() {
         let awake = awake();
         for w in at_work {
             let mut steps = delayed_steps(conn, &w.item, delays, now, awake);
@@ -591,6 +678,8 @@ fn evaluate(
         } else {
             (None, Vec::new())
         }
+    } else if !over_cost.is_empty() {
+        (Some(QueueWaitOutcome::OverCost), over_cost)
     } else if !runner.running && for_runner > 0 && on(QueueWaitEvent::RunnerGone) {
         others.retain(|i| i.cause == QueueWaitCause::LeftToRun);
         (Some(QueueWaitOutcome::RunnerGone), others)
@@ -637,10 +726,64 @@ fn claim_delays(
     reported
 }
 
-/// Block until an item of `opts.repos` needs a person, none of them is left to run, a step of one
-/// is slow or stalled and wasn't reported yet, the runner is gone while some are left, or
-/// `opts.timeout` passes. Calls `on_progress` every
-/// `opts.progress_interval`.
+/// The `_conductor_meta` key of the reset time of the last usage hold a wait reported (#3998).
+const USAGE_HOLD_REPORTED_KEY: &str = "queue_wait_usage_hold_reported";
+
+/// Record that the usage hold until `resets_at` is reported, unless it already was, by this wait
+/// or another. Returns whether this call recorded it: of two waits at once only one does. A hold
+/// already reported is only read, so a wait that polls through it takes no write lock.
+fn claim_usage_hold(conn: &Connection, resets_at: &str) -> Result<bool> {
+    let reported: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = :key",
+            named_params! { ":key": USAGE_HOLD_REPORTED_KEY },
+            |r| r.get(0),
+        )
+        .optional()?;
+    if reported.as_deref() == Some(resets_at) {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :until) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
+        named_params! { ":key": USAGE_HOLD_REPORTED_KEY, ":until": resets_at },
+    )?;
+    Ok(changed > 0)
+}
+
+/// The usage hold of `runner` at `now` that no wait has reported yet, recorded as reported now
+/// ([`claim_usage_hold`]). Only a running runner holds. A failed claim is logged and reports
+/// nothing.
+fn report_usage_hold(
+    conn: &Connection,
+    runner: &RunnerStatus,
+    now: DateTime<Utc>,
+) -> Option<UsageHoldReport> {
+    if !runner.running {
+        return None;
+    }
+    let Some(ResourceWait::Usage { resets_at }) =
+        admission_hold(runner.admission_hold_until.as_deref(), now)
+    else {
+        return None;
+    };
+    let claimed = claim_usage_hold(conn, &resets_at).unwrap_or_else(|e| {
+        tracing::warn!("could not record that the usage hold until {resets_at} was reported: {e}");
+        false
+    });
+    claimed.then(|| UsageHoldReport {
+        resets_at,
+        message: runner.admission_message.clone(),
+    })
+}
+
+/// Block until an item of `opts.repos` needs a person, none of them is left to run, one in flight
+/// costs more than `opts.cost_cap`, a step of one is slow or stalled and wasn't reported yet, the
+/// runner holds new starts for a usage limit that wasn't reported yet, the runner is gone while
+/// some are left, or `opts.timeout` passes. Calls `on_progress` every `opts.progress_interval`.
+///
+/// An item over the cost cap is only reported, and is reported by every wait until it is retried,
+/// removed or the cap is raised. A usage hold is reported once per reset time, whoever waits.
 ///
 /// Only the events of `opts.exit_on` end the wait (#4174); the timeout always does. A wait that
 /// leaves out `slow` or `stalled` doesn't use up the report of such a step, and one that leaves
@@ -716,6 +859,7 @@ fn wait_with(
             &mut delays,
             awake,
             &opts.exit_on,
+            opts.cost_cap,
             now,
         )?;
         let reported = claim_delays(conn, &config.queue, evaluation.delayed, now);
@@ -727,7 +871,7 @@ fn wait_with(
             false
         };
         let timed_out = opts.timeout.is_some_and(|t| started.elapsed() >= t);
-        let (outcome, mut items) = match evaluation.outcome {
+        let (mut outcome, mut items) = match evaluation.outcome {
             _ if !reported.is_empty() => {
                 let level = reported[0].delayed_step.as_ref().map(|d| d.level);
                 (level.map(QueueWaitOutcome::Delayed), reported)
@@ -735,8 +879,19 @@ fn wait_with(
             Some(outcome) if !held || outcome != QueueWaitOutcome::RunnerGone => {
                 (Some(outcome), evaluation.items)
             }
-            _ => (timed_out.then_some(QueueWaitOutcome::Timeout), Vec::new()),
+            _ => (None, Vec::new()),
         };
+        // A gone runner holds nothing, so a hold never meets `runner_gone`.
+        let mut usage_hold = None;
+        if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::UsageHold) {
+            usage_hold = report_usage_hold(conn, &runner, now);
+            if usage_hold.is_some() {
+                outcome = Some(QueueWaitOutcome::UsageHold);
+            }
+        }
+        if outcome.is_none() && timed_out {
+            outcome = Some(QueueWaitOutcome::Timeout);
+        }
         if let Some(outcome) = outcome {
             // One listed for its delayed step isn't listed again.
             let mut ignored = evaluation.ignored;
@@ -750,6 +905,8 @@ fn wait_with(
                 runner,
                 items,
                 nothing_to_ignore: ignores.nothing_to_ignore,
+                cost_cap: opts.cost_cap,
+                usage_hold,
             });
         }
         if last_progress.elapsed() >= opts.progress_interval {
@@ -811,6 +968,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "waiting_after": w.waiting_after,
                 "being_fixed": i.being_fixed_now(),
                 "check": i.check,
+                "cost_usd": w.cost_usd,
             })
         })
         .collect();
@@ -822,6 +980,8 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "runner": s.runner,
         "items": items,
         "nothing_to_ignore": s.nothing_to_ignore,
+        "cost_cap": s.cost_cap,
+        "usage_hold": s.usage_hold,
     })
 }
 
@@ -905,6 +1065,19 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                     ));
                 }
             }
+            (QueueWaitCause::OverCost, _) => {
+                let cost = w.cost_usd.unwrap_or_default();
+                let cap = s.cost_cap.unwrap_or_default();
+                out.push_str(&format!(
+                    "over cost: {label} ({}): ${cost:.2} is over the cap of ${cap:.2}\n{run}",
+                    w.item.state
+                ));
+                if let Some(id) = w.run_id() {
+                    out.push_str(&format!(
+                        "  next: conductor workflow run-stats {id}; stop it, or raise --cost-cap\n"
+                    ));
+                }
+            }
             (QueueWaitCause::NotReady, _) => {
                 out.push_str(&format!("not ready: {label}: {reason}\n"));
                 if let Some(questions) = w.item.check.as_ref().and_then(|c| c.questions.as_deref())
@@ -960,6 +1133,18 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             ));
         }
     }
+    if let Some(hold) = &s.usage_hold {
+        let said = hold
+            .message
+            .as_deref()
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "the runner holds new starts for the usage limit until {}{said}\nnothing to do: it \
+             starts them again then\n",
+            hold.resets_at
+        ));
+    }
     if s.outcome == QueueWaitOutcome::RunnerGone {
         let ended: Vec<String> = s
             .items
@@ -986,6 +1171,7 @@ mod tests {
 
     use super::*;
     use crate::queue::check::{upsert_verdict, StoredVerdict};
+    use crate::queue::cost::tests::{link_child, spend};
     use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
         add_items, edit_item, inherit_wait, park_item, resolve_item, seed_runner_at, set_merge_run,
@@ -1143,6 +1329,8 @@ mod tests {
             (QueueWaitOutcome::Parked, 5),
             (QueueWaitOutcome::RunnerGone, 6),
             (QueueWaitOutcome::Delayed(DelayLevel::Slow), 7),
+            (QueueWaitOutcome::OverCost, 8),
+            (QueueWaitOutcome::UsageHold, 9),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -2849,6 +3037,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_cost_cap_takes_zero_or_more_finite_dollars() {
+        assert_eq!(parse_cost_cap(" 20 "), Ok(20.0));
+        assert_eq!(parse_cost_cap("0"), Ok(0.0));
+        for bad in ["-1", "inf", "NaN", "lots", ""] {
+            assert!(parse_cost_cap(bad).is_err(), "{bad} was taken");
+        }
+    }
+
+    #[test]
     fn wait_events_parse_by_name() {
         for event in QueueWaitEvent::ALL {
             assert_eq!(event.as_str().parse::<QueueWaitEvent>(), Ok(event));
@@ -2873,6 +3070,271 @@ mod tests {
         assert!(QueueWaitEvent::parse_list(&[" , ".into()]).is_err());
         assert!(QueueWaitEvent::parse_list(&["gate,nope".into()]).is_err());
         assert_eq!(QueueWaitOptions::default().exit_on, QueueWaitEvent::ALL);
+        assert_eq!(
+            QueueWaitEvent::parse_list(&["over-cost,usage-hold".into()]).unwrap(),
+            [QueueWaitEvent::OverCost, QueueWaitEvent::UsageHold]
+        );
+        assert!(QueueWaitEvent::ALL.contains(&QueueWaitEvent::OverCost));
+        assert!(QueueWaitEvent::ALL.contains(&QueueWaitEvent::UsageHold));
+        assert_eq!(QueueWaitOptions::default().cost_cap, None);
+    }
+
+    /// [`options`] with a cost cap of `cap` dollars (#3998).
+    fn capped(cap: f64) -> QueueWaitOptions {
+        QueueWaitOptions {
+            cost_cap: Some(cap),
+            ..options(&[])
+        }
+    }
+
+    fn wait_capped(f: &Fixture, cap: f64) -> QueueWaitSummary {
+        f.try_wait(&capped(cap), &mut |_| {}).unwrap()
+    }
+
+    /// `alpha#1` running `run1`, which has cost `cost`.
+    fn running_at_cost(f: &Fixture, cost: f64) {
+        run_item(f, "alpha#1", "run1", "running");
+        spend(&f.conn, "run1", cost);
+    }
+
+    #[test]
+    fn a_child_run_that_takes_an_item_over_the_cap_ends_the_wait() {
+        let f = Fixture::new();
+        running_at_cost(&f, 15.0);
+        insert_test_wf_run(&f.conn, "child1", "iterate-pr", "running", None);
+        link_child(&f.conn, "run1", "child1");
+        // Its own run is under the cap.
+        assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::Timeout);
+
+        spend(&f.conn, "child1", 8.25);
+        let s = wait_capped(&f, 20.0);
+        assert_eq!(s.outcome, QueueWaitOutcome::OverCost);
+        assert_eq!(s.outcome.exit_code(), 8);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::OverCost)]
+        );
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "over_cost");
+        assert_eq!(json["cost_cap"], 20.0);
+        assert!(json["usage_hold"].is_null());
+        let item = &json["items"][0];
+        assert_eq!(item["cause"], "over_cost");
+        assert_eq!(item["repo"], "alpha");
+        assert_eq!(item["ticket"], "1");
+        assert_eq!(item["state"], "running");
+        assert_eq!(item["run_id"], "run1");
+        assert_eq!(item["cost_usd"], 23.25);
+        let text = format_queue_wait(&s);
+        assert!(text.starts_with("outcome: over_cost\n"), "{text}");
+        assert!(
+            text.contains("over cost: alpha#1 (running): $23.25 is over the cap of $20.00\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("next: conductor workflow run-stats run1; stop it, or raise --cost-cap"),
+            "{text}"
+        );
+        // The wait only reports: the item and its run are as they were.
+        assert_eq!(
+            resolve_item(&f.conn, "alpha#1").unwrap().state,
+            QueueState::Running
+        );
+    }
+
+    #[test]
+    fn a_gate_and_a_failure_go_before_over_cost() {
+        let f = Fixture::new();
+        running_at_cost(&f, 30.0);
+        f.park("alpha#2", ParkedFrom::Run, None);
+        let s = wait_capped(&f, 20.0);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            causes(&s),
+            [("alpha#2".to_string(), QueueWaitCause::Parked)]
+        );
+
+        f.gate("alpha#3", "run3", "human_approval", false);
+        assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::GateWaiting);
+
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
+        assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::OverCost);
+    }
+
+    #[test]
+    fn without_a_cap_no_cost_ends_the_wait() {
+        let f = Fixture::new();
+        running_at_cost(&f, 1000.0);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        let json = wait_json(&s);
+        assert!(json["cost_cap"].is_null(), "{json}");
+        assert!(json["usage_hold"].is_null(), "{json}");
+
+        // Nor does a wait whose events leave `over-cost` out.
+        let opts = QueueWaitOptions {
+            exit_on: NOT_SLOW.to_vec(),
+            ..capped(20.0)
+        };
+        let s = f.try_wait(&opts, &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn over_cost_goes_before_a_slow_step_and_uses_up_no_report() {
+        let f = Fixture::new();
+        working(&f, "alpha#1", "run1", "script", 600);
+        spend(&f.conn, "run1", 25.0);
+        let s = wait_capped(&f, 20.0);
+        assert_eq!(s.outcome, QueueWaitOutcome::OverCost);
+        assert!(s.items[0].delayed_step.is_none());
+        assert_eq!(s.items[0].run_id(), Some("run1"));
+
+        // The slow step's report is still there.
+        assert_eq!(
+            f.wait(&[]).outcome,
+            QueueWaitOutcome::Delayed(DelayLevel::Slow)
+        );
+    }
+
+    #[test]
+    fn an_item_over_the_cap_ends_every_wait_until_the_cap_is_raised() {
+        let f = Fixture::new();
+        running_at_cost(&f, 25.0);
+        for _ in 0..2 {
+            assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::OverCost);
+        }
+        assert_eq!(wait_capped(&f, 30.0).outcome, QueueWaitOutcome::Timeout);
+        // Equal to the cap isn't over it.
+        assert_eq!(wait_capped(&f, 25.0).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_merging_items_merge_run_counts_toward_the_cap() {
+        let f = Fixture::new();
+        run_item(&f, "alpha#1", "run1", "completed");
+        spend(&f.conn, "run1", 12.0);
+        insert_test_wf_run(&f.conn, "merge1", "merge-prepared", "running", None);
+        set_merge_run(&f.conn, &f.id("alpha#1"), Some("merge1")).unwrap();
+        f.set(QueueState::Merging, &["alpha#1"]);
+        assert_eq!(wait_capped(&f, 20.0).outcome, QueueWaitOutcome::Timeout);
+
+        spend(&f.conn, "merge1", 9.0);
+        let s = wait_capped(&f, 20.0);
+        assert_eq!(s.outcome, QueueWaitOutcome::OverCost);
+        assert_eq!(s.items[0].cost_usd, Some(21.0));
+        assert_eq!(s.items[0].run_id(), Some("merge1"));
+    }
+
+    #[test]
+    fn queue_status_has_each_items_cost_with_its_child_and_merge_runs() {
+        let f = Fixture::new();
+        run_item(&f, "alpha#1", "run1", "completed");
+        insert_test_wf_run(&f.conn, "child1", "iterate-pr", "completed", None);
+        link_child(&f.conn, "run1", "child1");
+        insert_test_wf_run(&f.conn, "merge1", "merge-prepared", "running", None);
+        spend(&f.conn, "run1", 2.0);
+        spend(&f.conn, "child1", 1.5);
+        spend(&f.conn, "merge1", 0.25);
+        set_merge_run(&f.conn, &f.id("alpha#1"), Some("merge1")).unwrap();
+        f.set(QueueState::Merging, &["alpha#1"]);
+        f.set(QueueState::Approved, &["alpha#2"]);
+
+        let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
+        let json = crate::queue::status_json(&entries, &RunnerStatus::default());
+        let item = |ticket: &str| {
+            json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["repo"] == "alpha" && i["ticket"] == ticket)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(item("1")["cost_usd"], 3.75);
+        // Nothing recorded yet.
+        assert_eq!(item("2")["cost_usd"], 0.0);
+        // A pending item leaves it out.
+        assert!(item("3").get("cost_usd").is_none());
+    }
+
+    /// The runner holds new starts until `until`, as a usage refusal makes it.
+    fn hold_until(f: &Fixture, until: DateTime<Utc>) {
+        crate::queue::seed_usage_hold(&f.conn, until, "the five-hour window is at 92%");
+    }
+
+    fn hours_ahead(hours: i64) -> DateTime<Utc> {
+        t0() + chrono::Duration::hours(hours)
+    }
+
+    #[test]
+    fn a_usage_hold_ends_the_wait_once_per_reset_time() {
+        let f = Fixture::new();
+        f.set(QueueState::Running, &["alpha#1"]);
+        let until = hours_ahead(1);
+        hold_until(&f, until);
+        let until = until.to_rfc3339();
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::UsageHold);
+        assert_eq!(s.outcome.exit_code(), 9);
+        assert!(s.items.is_empty());
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "usage_hold");
+        assert_eq!(json["usage_hold"]["resets_at"], until.as_str());
+        assert_eq!(
+            json["usage_hold"]["message"],
+            "the five-hour window is at 92%"
+        );
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(&format!(
+                "the runner holds new starts for the usage limit until {until}: the five-hour \
+                 window is at 92%\nnothing to do: it starts them again then\n"
+            )),
+            "{text}"
+        );
+
+        // The same hold doesn't end the next wait, of this watcher or any other.
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::Timeout);
+
+        // A new reset time is a new hold.
+        let later = hours_ahead(2);
+        hold_until(&f, later);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::UsageHold);
+        assert_eq!(s.usage_hold.unwrap().resets_at, later.to_rfc3339());
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_gate_goes_before_a_usage_hold_and_uses_up_no_report() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        hold_until(&f, hours_ahead(1));
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::GateWaiting);
+        // A wait that leaves `usage-hold` out claims nothing either.
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Parked]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+
+        answer(&f, "run1");
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::UsageHold);
+    }
+
+    #[test]
+    fn a_past_hold_is_none_and_a_gone_runner_is_runner_gone() {
+        let f = Fixture::new();
+        hold_until(&f, t0() - chrono::Duration::minutes(1));
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+
+        hold_until(&f, hours_ahead(1));
+        f.no_runner();
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::RunnerGone);
+        // That wait reported no hold: a runner that starts again with it reports it.
+        f.runner(0);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::UsageHold);
     }
 
     #[test]

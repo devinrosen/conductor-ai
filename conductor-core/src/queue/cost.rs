@@ -1,0 +1,198 @@
+//! What a queue item has cost so far (#3998): `cost_usd` in `queue status`, and what
+//! `queue wait --cost-cap` compares with its cap.
+//!
+//! The cost of an item is the run-tree cost of each of its runs (its ticket run, its
+//! `prepare-merge` run and its merge run, [`QueueItem::run_ids`]), each with its child runs: the
+//! sum `workflow run-stats` reports ([`run_stats::tree_cost`]). A run that has ended has that
+//! figure stored (`workflow_runs.tree_cost_usd`, [`crate::workflow::run_figures`]), which is read
+//! instead, so that listing every merged item stays cheap.
+
+use rusqlite::{named_params, Connection, OptionalExtension};
+
+use super::{QueueItem, QueueState};
+use crate::error::Result;
+use crate::workflow::run_figures::current_figures_sql;
+use crate::workflow::run_stats;
+
+/// Whether an item in `state` has a cost to show: it has run, or runs, a ticket run.
+pub(crate) fn costed_state(state: QueueState) -> bool {
+    matches!(
+        state,
+        QueueState::Running
+            | QueueState::Gated
+            | QueueState::Approved
+            | QueueState::Preparing
+            | QueueState::Prepared
+            | QueueState::Merging
+            | QueueState::Merged
+    )
+}
+
+/// Whether `queue wait --cost-cap` checks an item in `state`: one of its runs is in flight.
+pub(crate) fn over_cost_state(state: QueueState) -> bool {
+    matches!(
+        state,
+        QueueState::Running | QueueState::Gated | QueueState::Preparing | QueueState::Merging
+    )
+}
+
+/// The cost `item` has recorded, its runs and their child runs together, in US dollars. `None`
+/// when its state has no cost to show ([`costed_state`]); `Some(0.0)` when nothing is recorded
+/// yet. A run that no longer exists counts nothing.
+pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f64>> {
+    if !costed_state(item.state) {
+        return Ok(None);
+    }
+    let mut total = 0.0;
+    for run_id in item.run_ids() {
+        total += run_cost(conn, &run_id)?;
+    }
+    Ok(Some(total))
+}
+
+/// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
+fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
+    let stored: Option<(bool, Option<f64>)> = conn
+        .query_row(
+            &format!(
+                "SELECT {current}, tree_cost_usd FROM workflow_runs WHERE id = :id",
+                current = current_figures_sql()
+            ),
+            named_params! { ":id": run_id },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match stored {
+        None => Ok(0.0),
+        Some((true, Some(cost))) => Ok(cost),
+        Some(_) => Ok(run_stats::tree_cost(conn, run_id)?.unwrap_or(0.0)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::queue::{add_items, find_repo, list_items, DEFAULT_WORKFLOW};
+    use crate::test_helpers::{
+        create_test_conn, insert_test_repo, insert_test_wf_run, make_ticket,
+    };
+    use crate::tickets::TicketSyncer;
+
+    /// Record an agent run of `cost` in `run`, and give the run its own agent parent, so that its
+    /// agents aren't those of another test run.
+    pub(crate) fn spend(conn: &Connection, run: &str, cost: f64) {
+        let parent = format!("{run}-agent");
+        conn.execute(
+            "UPDATE workflow_runs SET parent_run_id = ?1 WHERE id = ?2",
+            [&parent, run],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, \
+             cost_usd, parent_run_id) VALUES (?1, 'w', 'p', 'completed', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', ?2, ?3)",
+            rusqlite::params![crate::new_id(), cost, parent],
+        )
+        .unwrap();
+    }
+
+    /// Make `child` a child run of `parent`.
+    pub(crate) fn link_child(conn: &Connection, parent: &str, child: &str) {
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+            [parent, child],
+        )
+        .unwrap();
+    }
+
+    fn queued_item(conn: &Connection) -> QueueItem {
+        insert_test_repo(conn, "r1", "alpha", "/tmp/queue-cost-alpha");
+        let syncer = TicketSyncer::new(conn);
+        syncer
+            .upsert_tickets("r1", &[make_ticket("1", "t")])
+            .unwrap();
+        let ticket = syncer.get_by_source_id("r1", "1").unwrap();
+        let config = crate::config::Config::default();
+        let repo = find_repo(conn, &config, "alpha").unwrap();
+        add_items(conn, &repo, &[ticket], "main", DEFAULT_WORKFLOW).unwrap();
+        list_items(conn).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_child_run_takes_its_parent_over_and_the_sum_is_the_run_stats_one() {
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        insert_test_wf_run(&conn, "child1", "iterate-pr", "running", None);
+        link_child(&conn, "run1", "child1");
+        spend(&conn, "run1", 12.0);
+        spend(&conn, "child1", 9.5);
+        item.workflow_run_id = Some("run1".into());
+        item.state = QueueState::Running;
+
+        assert_eq!(item_cost(&conn, &item).unwrap(), Some(21.5));
+        let stats = run_stats::collect_run_stats(&conn, &["run1".to_string()]).unwrap();
+        assert_eq!(stats.usage.cost_usd, 21.5);
+    }
+
+    #[test]
+    fn the_prepare_and_merge_runs_count_too() {
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        for (run, cost) in [("run1", 3.0), ("prep1", 1.0), ("merge1", 2.5)] {
+            insert_test_wf_run(&conn, run, "wf", "running", None);
+            spend(&conn, run, cost);
+        }
+        item.workflow_run_id = Some("run1".into());
+        item.prepare_run_id = Some("prep1".into());
+        item.merge_run_id = Some("merge1".into());
+        item.state = QueueState::Merging;
+        assert_eq!(item_cost(&conn, &item).unwrap(), Some(6.5));
+    }
+
+    #[test]
+    fn only_the_costed_states_have_a_cost_and_nothing_recorded_is_zero() {
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        assert_eq!(item_cost(&conn, &item).unwrap(), None, "pending");
+        for state in QueueState::ALL {
+            item.state = state;
+            assert_eq!(
+                item_cost(&conn, &item).unwrap().is_some(),
+                costed_state(state),
+                "{state:?}"
+            );
+        }
+        // A run with no recorded cost, and one that is gone.
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        item.workflow_run_id = Some("run1".into());
+        item.merge_run_id = Some("gone".into());
+        item.state = QueueState::Running;
+        assert_eq!(item_cost(&conn, &item).unwrap(), Some(0.0));
+    }
+
+    #[test]
+    fn an_ended_run_uses_its_stored_figure() {
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "completed", None);
+        spend(&conn, "run1", 4.0);
+        conn.execute(
+            "UPDATE workflow_runs SET ended_at = '2026-01-01T01:00:00Z', \
+             figures_ended_at = '2026-01-01T01:00:00Z', tree_cost_usd = 7.0 WHERE id = 'run1'",
+            [],
+        )
+        .unwrap();
+        item.workflow_run_id = Some("run1".into());
+        item.state = QueueState::Merged;
+        assert_eq!(item_cost(&conn, &item).unwrap(), Some(7.0));
+
+        // Resumed since: the stored figure isn't current, so the live sum counts.
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'running', ended_at = NULL WHERE id = 'run1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(item_cost(&conn, &item).unwrap(), Some(4.0));
+    }
+}

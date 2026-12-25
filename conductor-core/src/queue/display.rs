@@ -598,6 +598,7 @@ mod tests {
             delayed_step: None,
             running_step: None,
             waiting_external: None,
+            cost_usd: None,
         }
     }
 
