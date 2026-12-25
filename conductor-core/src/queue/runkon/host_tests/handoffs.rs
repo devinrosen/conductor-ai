@@ -6,8 +6,8 @@ use super::*;
 use crate::queue::display::display;
 use crate::queue::runner::PREPARE_WORKFLOW;
 use crate::queue::{
-    approve_item, get_item, remove_item, retry_item, snapshot, status_json, IssueCloser, QueueStage,
-    RetryRequest, RunnerStatus,
+    approve_item, get_item, remove_item, retry_item, snapshot, status_json, IssueCloser,
+    QueueStage, RetryRequest, RunnerStatus,
 };
 use crate::waits::{ResourceWait, Wait};
 
