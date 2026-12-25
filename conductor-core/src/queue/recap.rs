@@ -308,7 +308,7 @@ fn merged_items(
             continue;
         }
         let Some(at) = merged_at(conn, item)? else {
-            continue;
+            continue; // logged by `merged_at`
         };
         if !in_window(at) {
             continue;
@@ -356,7 +356,21 @@ fn merged_at(conn: &Connection, item: &QueueItem) -> Result<Option<DateTime<Utc>
             return Ok(Some(at));
         }
     }
-    Ok(parse_time(&item.updated_at))
+    Ok(parse_time_or_warn(&item.updated_at, "the merge time of queue item", &item.id))
+}
+
+/// `value` as a time. One that can't be read is logged with what it was and `id`, since the entry
+/// it belongs to is left out of the recap.
+fn parse_time_or_warn(value: &str, what: &str, id: &str) -> Option<DateTime<Utc>> {
+    let parsed = parse_time(value);
+    if parsed.is_none() {
+        tracing::warn!(
+            id,
+            value,
+            "queue recap: {what} can't be read as a time; it is left out"
+        );
+    }
+    parsed
 }
 
 /// The open items of `rows` that need a person at `now`, oldest request first. The rule is the
@@ -498,7 +512,8 @@ fn not_recorded(
     }
     let mut listed_answers = Vec::new();
     for answer in answers {
-        let Some(at) = parse_time(&answer.at) else {
+        let Some(at) = parse_time_or_warn(&answer.at, "the time of the answer to gate", &answer.step_id)
+        else {
             continue;
         };
         let is_recorded = recorded

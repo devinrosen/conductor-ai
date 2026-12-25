@@ -16,7 +16,7 @@ use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
+use super::actor::{record_on_item, Actor, QueueActionKind};
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};
@@ -568,8 +568,7 @@ fn record_retry(
         Some(target) => format!("{} after:{}", action.as_str(), target.label()),
         None => action.as_str().to_string(),
     };
-    let record = ActionRecord::on_item(item).with_detail(detail);
-    record_action(conn, actor, QueueActionKind::Retry, record, now);
+    record_on_item(conn, actor, QueueActionKind::Retry, item, Some(detail), None, now);
 }
 
 /// Why the retry of `item`, which conductor's own checks allowed, wasn't made.
@@ -712,8 +711,7 @@ pub fn mark_fixing(
             in_words(e)
         }
     })?;
-    let record = ActionRecord::on_item(&item).with_note(Some(note));
-    record_action(conn, actor, QueueActionKind::Fixing, record, now);
+    record_on_item(conn, actor, QueueActionKind::Fixing, &item, None, Some(note), now);
     get_item(conn, &item.id)
 }
 
@@ -735,8 +733,7 @@ pub fn clear_fixing(conn: &Connection, spec: &str, actor: Actor) -> Result<Queue
         Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::ItemNotParked) => {}
         cleared => {
             cleared.map_err(in_words)?;
-            let record = ActionRecord::on_item(&item);
-            record_action(conn, actor, QueueActionKind::FixingClear, record, now);
+            record_on_item(conn, actor, QueueActionKind::FixingClear, &item, None, None, now);
         }
     }
     get_item(conn, &item.id)

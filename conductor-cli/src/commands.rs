@@ -17,6 +17,21 @@ pub fn parse_actor(value: &str) -> Result<conductor_core::queue::Actor, String> 
         .map_err(|e: conductor_core::error::ConductorError| e.to_string())
 }
 
+/// The `--actor` option, on each command whose answer or change is recorded with who made it.
+#[derive(clap::Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActorArg {
+    #[arg(long = "actor", value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
+    pub flag: Option<conductor_core::queue::Actor>,
+}
+
+impl ActorArg {
+    /// Who took the action: `--actor` when given, else what the environment says
+    /// ([`Actor::from_cli`](conductor_core::queue::Actor::from_cli)).
+    pub fn resolve(self) -> conductor_core::queue::Actor {
+        conductor_core::queue::Actor::from_cli(self.flag)
+    }
+}
+
 /// The fields of `queue milestone-report --json`.
 const MILESTONE_REPORT_JSON: &str = "JSON (--json), with every length in milliseconds and null for an absent value:\n  milestone, repo\n  wall_ms              first ticket queued to last merge, or to now while none is merged\n  running_ms           time with any run going; runs that overlap count once\n  waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),\n                       usage (a usage limit), stopped (a failed run until its resume)\n  pool_waits_recorded  all, some or none; waits_ms.pool is null unless all\n  active_ms            running_ms less the time in which the runs only waited\n  idle                 stretches with nothing running: from, to, label, item (the ticket)\n  tickets              ticket, queued_at, started_at, merged_at, working_ms\n  chain                the tickets that set the end, first to last";
 
@@ -571,8 +586,8 @@ pub enum QueueCommands {
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Retry a failed item: a failed ticket run resumes from the step `queue status` recommends,
     /// keeping its finished steps, or from --from-step; --start-over starts it over with a new
@@ -617,8 +632,8 @@ pub enum QueueCommands {
         /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Check a ticket that hasn't started again, whatever its ready check said: passed, not ready,
     /// failed to run or overridden. The check is due at once and the ticket doesn't start before
@@ -630,8 +645,8 @@ pub enum QueueCommands {
     Recheck {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as
     /// waiting, the runner doesn't start it and the items behind it keep waiting. A retry,
@@ -649,8 +664,8 @@ pub enum QueueCommands {
         /// Remove the mark: the item is failed again and needs a person
         #[arg(long)]
         clear: bool,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Hold an item's merge until another queued ticket merges (or is closed as fixed). The
     /// item keeps its state, its ticket run goes on and its PR is still prepared; only its merge
@@ -1284,8 +1299,8 @@ pub enum WorkflowCommands {
         /// Step ID of the gate to approve (required)
         #[arg(long, value_name = "STEP_ID")]
         step_id: Option<String>,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
     #[command(
@@ -1307,8 +1322,8 @@ pub enum WorkflowCommands {
         /// Feedback to record with the rejection
         #[arg(long)]
         feedback: Option<String>,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Provide feedback and approve a pending human gate
     #[command(
@@ -1323,8 +1338,8 @@ pub enum WorkflowCommands {
         step_id: Option<String>,
         /// Feedback text
         feedback: String,
-        #[arg(long, value_name = "ACTOR", value_parser = parse_actor, help = ACTOR_HELP)]
-        actor: Option<conductor_core::queue::Actor>,
+        #[command(flatten)]
+        actor: ActorArg,
     },
     /// Delete completed, failed, stopped and cancelled workflow runs, or only the runs named with
     /// `--run`
@@ -2918,7 +2933,7 @@ mod tests {
         match queue_command(&["approve", "alpha#7"]) {
             QueueCommands::Approve { ticket, actor } => {
                 assert_eq!(ticket, "alpha#7");
-                assert_eq!(actor, None);
+                assert_eq!(actor.flag, None);
             }
             _ => panic!("expected approve"),
         }
@@ -2946,7 +2961,7 @@ mod tests {
                 actor,
             } => {
                 assert_eq!(ticket, "alpha#7");
-                assert_eq!(actor, None);
+                assert_eq!(actor.flag, None);
                 assert_eq!(from_step, None);
                 assert!(!close_as_fixed && !start_over && !fix_from_note);
                 assert_eq!(after, None);
@@ -3064,11 +3079,11 @@ mod tests {
     fn test_actor_parses_on_the_commands_that_record_it() {
         use conductor_core::queue::Actor;
         match queue_command(&["fixing", "7", "--clear", "--actor", "agent"]) {
-            QueueCommands::Fixing { actor, .. } => assert_eq!(actor, Some(Actor::Agent)),
+            QueueCommands::Fixing { actor, .. } => assert_eq!(actor.flag, Some(Actor::Agent)),
             _ => panic!("expected fixing"),
         }
         match queue_command(&["recheck", "7", "--actor", "person"]) {
-            QueueCommands::Recheck { actor, .. } => assert_eq!(actor, Some(Actor::Person)),
+            QueueCommands::Recheck { actor, .. } => assert_eq!(actor.flag, Some(Actor::Person)),
             _ => panic!("expected recheck"),
         }
         assert!(

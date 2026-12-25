@@ -36,11 +36,9 @@ impl Actor {
     /// The forms `--actor` takes.
     pub const ACCEPTED: &'static str = "person or agent";
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Actor::Person => "person",
-            Actor::Agent => "agent",
-        }
+    /// Its name, as serde writes it: the one place the names are written.
+    pub fn name(self) -> String {
+        serde_name(&self)
     }
 
     /// The actor of a CLI command: `flag` (`--actor`) when given, else an agent when the
@@ -62,7 +60,7 @@ impl Actor {
 
 impl fmt::Display for Actor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.name())
     }
 }
 
@@ -70,14 +68,13 @@ impl FromStr for Actor {
     type Err = ConductorError;
 
     fn from_str(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "person" => Ok(Actor::Person),
-            "agent" => Ok(Actor::Agent),
-            other => Err(ConductorError::InvalidInput(format!(
-                "unknown actor `{other}`: give {}",
+        let name = value.trim().to_ascii_lowercase();
+        from_serde_name(&name).ok_or_else(|| {
+            ConductorError::InvalidInput(format!(
+                "unknown actor `{name}`: give {}",
                 Actor::ACCEPTED
-            ))),
-        }
+            ))
+        })
     }
 }
 
@@ -103,31 +100,29 @@ pub enum QueueActionKind {
 }
 
 impl QueueActionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            QueueActionKind::GateApprove => "gate_approve",
-            QueueActionKind::GateReject => "gate_reject",
-            QueueActionKind::Approve => "approve",
-            QueueActionKind::Retry => "retry",
-            QueueActionKind::Fixing => "fixing",
-            QueueActionKind::FixingClear => "fixing_clear",
-            QueueActionKind::Recheck => "recheck",
-        }
+    /// Its name, as serde writes it (the `kind` column).
+    pub fn name(self) -> String {
+        serde_name(&self)
     }
 
+    /// The kind named `value`; `None` for a name this build doesn't know.
     fn parse(value: &str) -> Option<Self> {
-        [
-            QueueActionKind::GateApprove,
-            QueueActionKind::GateReject,
-            QueueActionKind::Approve,
-            QueueActionKind::Retry,
-            QueueActionKind::Fixing,
-            QueueActionKind::FixingClear,
-            QueueActionKind::Recheck,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == value)
+        from_serde_name(value)
     }
+}
+
+/// The name serde gives a unit variant: the one place a variant's name is written, so the
+/// column, the JSON and the parse can't disagree.
+pub(crate) fn serde_name<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+/// The unit variant that serde names `name`.
+pub(crate) fn from_serde_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_string())).ok()
 }
 
 /// An action to record.
@@ -203,11 +198,52 @@ pub(crate) fn record_action(
 ) {
     if let Err(e) = insert_action(conn, actor, kind, &record, at) {
         tracing::warn!(
-            kind = kind.as_str(),
+            kind = kind.name(),
             item = record.item_id.as_deref().unwrap_or_default(),
             run = record.run_id.as_deref().unwrap_or_default(),
             "queue: recording who took the action: {e}"
         );
+    }
+}
+
+/// Record `actor`'s action `kind` on `item`, with the `detail` and the `note` when there are
+/// some: the one place an action on an item is put together.
+pub(crate) fn record_on_item(
+    conn: &Connection,
+    actor: Actor,
+    kind: QueueActionKind,
+    item: &QueueItem,
+    detail: Option<String>,
+    note: Option<&str>,
+    now: DateTime<Utc>,
+) {
+    let mut record = ActionRecord::on_item(item);
+    record.detail = detail;
+    record_action(conn, actor, kind, record.with_note(note), now);
+}
+
+/// [`record_on_item`] for the item `item_id`, which is looked up. When it can't be read, the
+/// action is recorded with the ID alone.
+pub(crate) fn record_on_item_id(
+    conn: &Connection,
+    actor: Actor,
+    kind: QueueActionKind,
+    item_id: &str,
+    detail: Option<String>,
+    note: Option<&str>,
+    now: DateTime<Utc>,
+) {
+    match super::store::get_item(conn, item_id) {
+        Ok(item) => record_on_item(conn, actor, kind, &item, detail, note, now),
+        Err(e) => {
+            tracing::warn!("queue: the item {item_id} of a recorded action: {e}");
+            let record = ActionRecord {
+                item_id: Some(item_id.to_string()),
+                detail,
+                ..ActionRecord::default()
+            };
+            record_action(conn, actor, kind, record.with_note(note), now);
+        }
     }
 }
 
@@ -226,8 +262,8 @@ fn insert_action(
         named_params! {
             ":id": crate::new_id(),
             ":at": stored_time(at),
-            ":actor": actor.as_str(),
-            ":kind": kind.as_str(),
+            ":actor": actor.name(),
+            ":kind": kind.name(),
             ":repo_id": record.repo_id,
             ":item_id": record.item_id,
             ":ticket": record.ticket,
@@ -316,9 +352,17 @@ pub(crate) fn recorded_since(conn: &Connection) -> Result<Option<DateTime<Utc>>>
             |r| r.get(0),
         )
         .optional()?;
-    Ok(value
-        .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
-        .map(|at| at.with_timezone(&Utc)))
+    Ok(value.and_then(|value| match DateTime::parse_from_rfc3339(&value) {
+        Ok(at) => Some(at.with_timezone(&Utc)),
+        Err(e) => {
+            tracing::warn!(
+                value,
+                "queue: when actions began to be recorded can't be read ({e}); answers from \
+                 before it aren't listed as not recorded"
+            );
+            None
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -357,6 +401,39 @@ mod tests {
         assert_eq!("person".parse::<Actor>().unwrap(), Actor::Person);
         assert_eq!("Agent".parse::<Actor>().unwrap(), Actor::Agent);
         assert!("tui-user".parse::<Actor>().is_err());
+    }
+
+    #[test]
+    fn every_kind_is_stored_under_its_serde_name_and_read_back() {
+        use QueueActionKind::*;
+        let kinds = [
+            (GateApprove, "gate_approve"),
+            (GateReject, "gate_reject"),
+            (Approve, "approve"),
+            (Retry, "retry"),
+            (Fixing, "fixing"),
+            (FixingClear, "fixing_clear"),
+            (Recheck, "recheck"),
+        ];
+        for (kind, name) in kinds {
+            assert_eq!(kind.name(), name);
+            assert_eq!(QueueActionKind::parse(name), Some(kind));
+        }
+        assert_eq!(QueueActionKind::parse("unknown"), None);
+        assert_eq!(Actor::Agent.name(), "agent");
+        assert_eq!(Actor::Person.to_string(), "person");
+    }
+
+    #[test]
+    fn an_unreadable_recording_start_is_none_rather_than_an_error() {
+        let conn = create_test_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO _conductor_meta (key, value) \
+             VALUES ('queue_actions_since', 'not a time')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(recorded_since(&conn).unwrap(), None);
     }
 
     #[test]

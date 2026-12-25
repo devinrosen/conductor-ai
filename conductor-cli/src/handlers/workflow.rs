@@ -2361,18 +2361,17 @@ fn run_and_report(
 
 /// Record the current user's answer to the gate `step_id` and print what happened. A refused
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing. The
-/// answer is recorded as `actor`'s (`--actor`), or else as the environment says
-/// ([`Actor::from_cli`](conductor_core::queue::Actor::from_cli)).
+/// answer is recorded as `actor` resolves it ([`ActorArg::resolve`](crate::commands::ActorArg::resolve)).
 fn answer_named_gate(
     conn: &Connection,
     holder: GateHolder<'_>,
     step_id: Option<&str>,
     answer: GateAnswer<'_>,
     done: &str,
-    actor: Option<conductor_core::queue::Actor>,
+    actor: crate::commands::ActorArg,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let actor = conductor_core::queue::Actor::from_cli(actor);
+    let actor = actor.resolve();
     let gate = answer_held_gate(conn, holder, step_id, &user, answer, actor)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
+use super::actor::{record_on_item, Actor, QueueActionKind};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};
@@ -194,8 +194,9 @@ pub fn approve_item(
     } else {
         "sign_off"
     };
-    let record = ActionRecord::on_item(&approval.item).with_detail(detail);
-    record_action(conn, actor, QueueActionKind::Approve, record, Utc::now());
+    let detail = Some(detail.to_string());
+    let item = &approval.item;
+    record_on_item(conn, actor, QueueActionKind::Approve, item, detail, None, Utc::now());
     Ok(approval)
 }
 

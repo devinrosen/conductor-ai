@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
+use super::actor::{record_on_item, Actor, QueueActionKind};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
 use super::retry::{picked_up, refusal_reasons};
@@ -73,12 +73,8 @@ pub enum RecheckStatus {
 
 impl RecheckStatus {
     /// Its name in JSON.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RecheckStatus::Due => "due",
-            RecheckStatus::AlreadyDue => "already_due",
-            RecheckStatus::Checking => "checking",
-        }
+    pub fn name(self) -> String {
+        super::actor::serde_name(&self)
     }
 }
 
@@ -163,8 +159,8 @@ fn recheck_loaded(
     actor: Actor,
 ) -> Result<RecheckOutcome> {
     let outcome = recheck_unrecorded(conn, config, item, now)?;
-    let record = ActionRecord::on_item(item).with_detail(outcome.status.as_str());
-    record_action(conn, actor, QueueActionKind::Recheck, record, now);
+    let detail = Some(outcome.status.name());
+    record_on_item(conn, actor, QueueActionKind::Recheck, item, detail, None, now);
     Ok(outcome)
 }
 

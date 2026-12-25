@@ -42,7 +42,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
-use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
+use super::actor::{record_on_item_id, Actor, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -267,22 +267,13 @@ pub(super) struct ChangeMade {
 impl ChangeMade {
     /// Record it as `actor`'s action. A failure is logged.
     fn record(&self, conn: &Connection, actor: Actor, now: DateTime<Utc>) {
-        let mut record = match get_item(conn, &self.item_id) {
-            Ok(item) => ActionRecord::on_item(&item),
-            Err(e) => {
-                tracing::warn!("queue: the item {} of a recorded change: {e}", self.item_id);
-                ActionRecord {
-                    item_id: Some(self.item_id.clone()),
-                    ..ActionRecord::default()
-                }
-            }
-        };
-        record.detail = self.detail.clone();
-        record_action(
+        record_on_item_id(
             conn,
             actor,
             self.kind,
-            record.with_note(self.note.as_deref()),
+            &self.item_id,
+            self.detail.clone(),
+            self.note.as_deref(),
             now,
         );
     }

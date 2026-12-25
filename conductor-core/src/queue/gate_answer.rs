@@ -939,7 +939,7 @@ mod tests {
             assert_eq!(
                 actions(&conn),
                 [(
-                    actor.as_str().to_string(),
+                    actor.name(),
                     kind.to_string(),
                     Some(item),
                     run,

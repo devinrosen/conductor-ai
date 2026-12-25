@@ -228,7 +228,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             )?
         ),
         QueueCommands::Approve { ticket, actor } => {
-            let actor = queue::Actor::from_cli(actor);
+            let actor = actor.resolve();
             println!(
                 "{}",
                 crate::queue_host::approve(conn, config, &ticket, actor)?
@@ -261,12 +261,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     &ticket,
                     &request,
                     after.as_deref(),
-                    queue::Actor::from_cli(actor)
+                    actor.resolve()
                 )?
             )
         }
         QueueCommands::Recheck { ticket, actor } => {
-            let actor = queue::Actor::from_cli(actor);
+            let actor = actor.resolve();
             println!(
                 "{}",
                 crate::queue_host::recheck(conn, config, &ticket, actor)?
@@ -279,7 +279,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             clear,
             actor,
         } => {
-            let actor = queue::Actor::from_cli(actor);
+            let actor = actor.resolve();
             println!(
                 "{}",
                 crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear, actor)?
