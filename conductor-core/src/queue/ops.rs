@@ -1407,13 +1407,7 @@ impl OpsHost<StoredPayload> for CommandHost {
     }
 
     fn may(&self, item: &OpsItem, action: &ItemAction) -> std::result::Result<(), Refusal> {
-        may_change(
-            &lock(&self.conn),
-            item,
-            action,
-            &self.caller,
-            self.clock(),
-        )
+        may_change(&lock(&self.conn), item, action, &self.caller, self.clock())
     }
 
     changes_hooks!(self);

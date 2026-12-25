@@ -666,7 +666,8 @@ pub fn mark_fixing(
     now: DateTime<Utc>,
 ) -> Result<QueueItem> {
     let (item, mark) = mark_for(conn, spec, note, hours, now)?;
-    let marked = command_at(conn, Some(&item), None, now)?.mark_being_fixed(&item.id, &mark, None, now);
+    let marked =
+        command_at(conn, Some(&item), None, now)?.mark_being_fixed(&item.id, &mark, None, now);
     marked.map_err(|e| {
         if has_changed(&e) {
             ConductorError::InvalidInput(format!(
