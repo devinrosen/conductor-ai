@@ -123,10 +123,10 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Detect Changes** | the path filters; uploads the base commit of the PR's merge commit as the `ci-base` artifact |
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the halves skip |
-| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --profile ci --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N`, and the JUnit results as `test-results-N` |
-| **Query Plans** | `check-query-plans` over the SQL both halves recorded ([Query plan check](#query-plan-check)); skipped when a half fails. Not a required check of its own: Test waits for it |
-| **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and the two halves and Query Plans succeeded or were skipped. Before that it joins the halves' results into the `passed-tests` artifact (`scripts/passed-tests.py`), also after a failure |
+| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the partitions skip. Both are built with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, set on this job only, which makes the archive smaller: a failed test's backtrace still names file and line, and local builds and the other jobs keep full debug information |
+| **Test (1/3)**, **Test (2/3)**, **Test (3/3)** | the tests in three partitions: `cargo nextest run --profile ci --archive-file … --workspace-remap . --partition hash:N/3` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N`, and the JUnit results as `test-results-N` |
+| **Query Plans** | `check-query-plans` over the SQL every partition recorded ([Query plan check](#query-plan-check)); skipped when a partition fails. Not a required check of its own: Test waits for it |
+| **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and all three partitions and Query Plans succeeded or were skipped. Before that it joins the partitions' results into the `passed-tests` artifact (`scripts/passed-tests.py`), also after a failure |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
 | **Pipeline Scripts** | `.conductor/tests/run.sh` (every file; verify runs only the affected ones), after `cargo build --workspace` and building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
@@ -266,7 +266,7 @@ filter = 'test(=lease::tests::expires_after_six_minutes)'
 slow-timeout = { period = "60s", terminate-after = 8 }  # 8 minutes
 ```
 
-A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run. `[profile.ci.junit]` in the same file makes CI's halves write their results as JUnit; the limit applies there too.
+A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run. `[profile.ci.junit]` in the same file makes CI's test partitions write their results as JUnit; the limit applies there too.
 
 ## Query plan check
 

@@ -1898,7 +1898,13 @@ runs the full verify each time, as before. `ticket-to-pr`'s first verify is alwa
   `tests/` its test binary, and a `[path_tests]` path its filters. A fix to documents alone runs
   nothing. Any other file gets the full verify: a `Cargo.toml` or `Cargo.lock`, a `build.rs`, a
   migration, a `[path_crates]` path, a crate's `lib.rs` or `main.rs`, a snapshot or a fixture.
-- **Before the run ends as approved** `ci-at-approval` waits for the required checks on that commit,
+- **The base first.** `ci-at-approval` starts with `merge-base-at-approval` (#4417): when the base
+  has moved, it merges it into the approved commit and pushes the merge, so CI runs once, on the
+  head `prepare-merge` will find, and not a second time after `check-pr-ready`'s merge. A conflict,
+  a base already in the branch, a failed fetch, uncommitted changes, a refused push and a dry run
+  merge and push nothing: the step says why, and the run goes on with the approved commit. The
+  merge starts no review round (the step isn't `push`), and the review counts for the merged head.
+- **Before the run ends as approved** `ci-at-approval` waits for the required checks on that head,
   runs here what CI has no result for ([What CI already ran](#what-ci-already-ran)), and then a
   pending device stage. This holds for a clean first review too. When something fails,
   `fix-ci-failures` gets the failed checks and tests, and its fix is checked, pushed and reviewed. A
