@@ -429,7 +429,11 @@ fn a_base_merge_at_the_approval_starts_no_review_round_and_ci_is_waited_for_once
     let it = iterate("7.7.8", &["quick", "base-moved"]);
     let (status, errors) = it.run();
     let log = it.log();
-    assert_eq!(status, WorkflowRunStatus::Completed, "{errors}\nlog: {log:?}");
+    assert_eq!(
+        status,
+        WorkflowRunStatus::Completed,
+        "{errors}\nlog: {log:?}"
+    );
     assert_eq!(
         log,
         [
@@ -442,7 +446,10 @@ fn a_base_merge_at_the_approval_starts_no_review_round_and_ci_is_waited_for_once
         ]
     );
     // The checks count the merge's files, and both they and the outcome read the merged head.
-    assert_eq!(it.lines("env"), ["checks m3rg3d 4pprov3d", "outcome m3rg3d"]);
+    assert_eq!(
+        it.lines("env"),
+        ["checks m3rg3d 4pprov3d", "outcome m3rg3d"]
+    );
 }
 
 #[test]
@@ -450,7 +457,11 @@ fn a_red_ci_on_the_merged_head_goes_to_fix_ci_failures() {
     let it = iterate("7.7.9", &["quick", "base-moved", "red-0"]);
     let (status, errors) = it.run();
     let log = it.log();
-    assert_eq!(status, WorkflowRunStatus::Completed, "{errors}\nlog: {log:?}");
+    assert_eq!(
+        status,
+        WorkflowRunStatus::Completed,
+        "{errors}\nlog: {log:?}"
+    );
     assert_eq!(
         log,
         [
@@ -469,25 +480,30 @@ fn a_red_ci_on_the_merged_head_goes_to_fix_ci_failures() {
         ]
     );
     let env = it.lines("env");
-    assert_eq!(env.first().map(String::as_str), Some("outcome m3rg3d"), "{env:?}");
+    assert_eq!(
+        env.first().map(String::as_str),
+        Some("outcome m3rg3d"),
+        "{env:?}"
+    );
 }
 
 #[test]
 fn ci_at_approval_brings_the_base_in_before_the_wait_from_a_step_not_named_push() {
     let src = real(".conductor/workflows/ci-at-approval.wf");
     let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
-    let step = "script merge-base-at-approval { run = \".conductor/scripts/merge-base-at-approval\"";
+    let step =
+        "script merge-base-at-approval { run = \".conductor/scripts/merge-base-at-approval\"";
     let merge = src.find(step).expect("the merge step");
-    let wait = src.find("script wait-for-approval-checks {").expect("the wait");
+    let wait = src
+        .find("script wait-for-approval-checks {")
+        .expect("the wait");
     assert!(merge < wait, "the base must come in before the wait for CI");
     // The only push iterate-pr loops on stays the step named push.
     assert_eq!(src.matches("run = \".conductor/scripts/push\"").count(), 1);
-    assert!(src.contains(
-        "HEAD_SHA = \"{{approval_head}}\" MERGED_FROM = \"{{approval_merged_from}}\""
-    ));
-    assert!(src.contains(
-        "HEAD_SHA = \"{{approval_head}}\" CI_FIX_ROUNDS = \"{{ci_fix_rounds}}\""
-    ));
+    assert!(
+        src.contains("HEAD_SHA = \"{{approval_head}}\" MERGED_FROM = \"{{approval_merged_from}}\"")
+    );
+    assert!(src.contains("HEAD_SHA = \"{{approval_head}}\" CI_FIX_ROUNDS = \"{{ci_fix_rounds}}\""));
     assert!(src.contains("head_sha = \"{{approval_head}}\""));
     // It never sets the marker iterate-pr's loop reads, outside its comments.
     let script = real(".conductor/scripts/merge-base-at-approval.sh");
