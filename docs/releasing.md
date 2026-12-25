@@ -80,7 +80,7 @@ The run stops before the gate and names the failed checks with links to their jo
 
 ## Paired release
 
-A conductor milestone that [pairs with a runkon milestone](milestones.md#pairing-with-a-runkon-milestone) is released together with it by the `paired-release` workflow. Start it when the conductor milestone is done, from a worktree of its own (`chore-release-X.Y.Z` is the one its last step needs, so it refuses to run there):
+A conductor milestone that [pairs with a runkon milestone](milestones.md#pairing-with-a-runkon-milestone) is released together with it by the `paired-release` workflow. Its counterpart at the start of the milestone is `paired-start`, which switches conductor to runkon's release branch ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon)). Start it when the conductor milestone is done, from a worktree of its own (`chore-release-X.Y.Z` is the one its last step needs, so it refuses to run there):
 
 ```bash
 conductor worktree create conductor-ai chore-paired-0.42.0 --from release/0.42.0

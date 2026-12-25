@@ -1,11 +1,13 @@
 {
   "content": [
     {
+      "cost_cap": null,
       "items": [
         {
           "being_fixed": null,
           "cause": "parked",
           "check": null,
+          "cost_usd": null,
           "delayed_step": null,
           "id": "<item beta#1>",
           "ignored": true,
@@ -64,6 +66,7 @@
         "started_at": "<time>",
         "stop_requested_at": null
       },
+      "usage_hold": null,
       "waited_secs": 0
     }
   ],

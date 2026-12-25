@@ -10,9 +10,10 @@
 #      `Pairs with <library> <library version>`, which the library's own release check looks for.
 #   3. No PR is open into the host's release branch.
 #   4. Every issue of the library milestone, open or closed, blocks (GitHub's own blocked-by link)
-#      an issue of the host milestone. One labelled no-host-use, or named in ALLOW_UNVALIDATED,
-#      is exempt. ALLOW_UNVALIDATED never excuses 2 or 3, and a number in it that isn't in the
-#      library milestone is a reason.
+#      an issue of the host milestone; lib-paired-release.sh's paired_library_links reads it, for
+#      paired-start too. One labelled no-host-use, or named in ALLOW_UNVALIDATED, is exempt.
+#      ALLOW_UNVALIDATED never excuses 2 or 3, and a number in it that isn't in the library
+#      milestone is a reason.
 # An open library issue is only a warning: the library's own release refuses it.
 #
 # Read-only, so it is the same in a dry run. Not in the pipeline base.
@@ -97,10 +98,8 @@ HOST_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner 2>"${ER
   || paired_refuse "could not resolve this repository on GitHub: $(why)"
 HOST_BRANCH="release/${HOST_VERSION}"
 
-# 2. The host milestone. The version, regex-escaped, then the end, a character that can't continue
-# a version, or a `.` that ends a sentence, as the library's check matches it: 0.24.0-alpha
-# doesn't match 0.24.0-alpha.1.
-PAIRS_RE="Pairs with ${LIBRARY} ${LIBRARY_VERSION//./\\.}([^0-9A-Za-z.-]|\\.([^0-9A-Za-z]|\$)|\$)"
+# 2. The host milestone.
+PAIRS_RE=$(paired_pairs_re "${LIBRARY}" "${LIBRARY_VERSION}")
 if ! ms=$(gh_retry gh api --paginate "repos/${HOST_REPO}/milestones?state=all&per_page=100" 2>"${ERR}"); then
   reasons+=("could not list ${HOST_REPO}'s milestones: $(why)")
 elif ! found=$(jq -rs --arg t "${HOST_VERSION}" --arg re "${PAIRS_RE}" '
@@ -133,53 +132,35 @@ elif [ -n "${open}" ]; then
   reasons+=("PRs are open into ${HOST_BRANCH}: $(paired_join ', ' "${open}")")
 fi
 
-# 4. Pairing.
+# 4. Pairing: the link check paired-start shares (paired_library_links).
 numbers=""
 paired=""
 unpaired=""
 no_host=""
 excused=""
 still_open=""
-if ! issues=$(gh_retry gh issue list --repo "${LIBRARY_REPO}" --milestone "${LIBRARY_VERSION}" --state all \
-       --limit 500 --json number,title,labels,state 2>"${ERR}"); then
-  reasons+=("could not list ${LIBRARY_REPO}'s milestone ${LIBRARY_VERSION}: $(why)")
-elif ! rows=$(jq -r '.[] | [ (.number | tostring),
-         (if ([.labels[]?.name] | index("no-host-use")) != null then "1" else "0" end),
-         (.state // ""), .title ] | @tsv' <<< "${issues}" 2>"${ERR}"); then
-  reasons+=("could not read ${LIBRARY_REPO}'s milestone ${LIBRARY_VERSION}: $(why)")
-elif [ -z "${rows}" ]; then
-  reasons+=("${LIBRARY_REPO}'s milestone ${LIBRARY_VERSION} has no issues")
-else
-  while IFS=$'\t' read -r n exempt state title; do
-    [ -n "${n}" ] || continue
-    numbers+="${n}"$'\n'
-    [ "${state}" != "OPEN" ] || still_open+="#${n} ${title}"$'\n'
-    if [ "${exempt}" = 1 ]; then
-      no_host+="#${n} ${title}"$'\n'
-    elif grep -qxF -- "${n}" <<< "${ALLOWED}"; then
-      excused+="#${n} ${title}"$'\n'
-    elif ! blocks=$(gh_retry gh api --paginate "repos/${LIBRARY_REPO}/issues/${n}/dependencies/blocking?per_page=100" \
-             < /dev/null 2>"${ERR}"); then
-      reasons+=("could not read the issues ${LIBRARY}#${n} blocks: $(why)")
-    elif ! host=$(jq -rs --arg repo "${HOST_REPO}" --arg t "${HOST_VERSION}" '
-             [ add // [] | .[]
-               | select(((.repository_url // "") | ascii_downcase | endswith("/repos/" + ($repo | ascii_downcase)))
-                        and .milestone.title == $t) | .number ] | first // empty' <<< "${blocks}" 2>"${ERR}"); then
-      reasons+=("could not read the issues ${LIBRARY}#${n} blocks: $(why)")
-    elif [ -n "${host}" ]; then
-      paired+="${LIBRARY}#${n} by #${host}"$'\n'
-    else
-      unpaired+="${LIBRARY}#${n} ${title}"$'\n'
-    fi
-  done <<< "${rows}"
+links=$(paired_library_links "${LIBRARY}" "${LIBRARY_REPO}" "${LIBRARY_VERSION}" "${HOST_REPO}" \
+  "${HOST_VERSION}" "${ALLOWED}")
+while IFS=$'\t' read -r kind n rest; do
+  case "${kind}" in
+    number) numbers+="${n}"$'\n' ;;
+    open) still_open+="#${n} ${rest}"$'\n' ;;
+    no_host) no_host+="#${n} ${rest}"$'\n' ;;
+    excused) excused+="#${n} ${rest}"$'\n' ;;
+    used) paired+="${LIBRARY}#${n} by #${rest}"$'\n' ;;
+    unused) unpaired+="${LIBRARY}#${n} ${rest}"$'\n' ;;
+    reason) reasons+=("${n}") ;;
+  esac
+done <<< "${links}"
+if [ -n "${numbers}" ]; then
   while read -r a; do
     [ -n "${a}" ] || continue
     grep -qxF -- "${a}" <<< "${numbers}" \
       || reasons+=("allow_unvalidated names #${a}, which is not in ${LIBRARY}'s milestone ${LIBRARY_VERSION}")
   done <<< "${ALLOWED}"
-  [ -z "${unpaired}" ] \
-    || reasons+=("no issue in milestone ${HOST_VERSION} is blocked by: $(paired_join ', ' "${unpaired}") (link one, label it no-host-use, or pass it in allow_unvalidated)")
 fi
+[ -z "${unpaired}" ] \
+  || reasons+=("no issue in milestone ${HOST_VERSION} is blocked by: $(paired_join ', ' "${unpaired}") (link one, label it no-host-use, or pass it in allow_unvalidated)")
 
 if [ "${#reasons[@]}" -gt 0 ]; then
   printf '%s\n' "${reasons[@]}" >&2

@@ -86,10 +86,7 @@ SHA=$(paired_released_sha "${LIBRARY_PATH}" "${LIB_REF}" "${LIBRARY_VERSION}") \
   || paired_fail "could not find the commit ${LIBRARY} ${LIBRARY_VERSION} releases on ${LIB_REF}"
 
 ROOT_MANIFEST=$(git show "${HOST_REF}:Cargo.toml" 2>/dev/null) || paired_fail "no Cargo.toml on ${HOST_REF}"
-if ! awk -v lib="${LIBRARY}-flow" -v branch="branch = \"release/${LIBRARY_VERSION}\"" '
-       /^[ \t]*\[/ { in_patch = ($0 ~ /^[ \t]*\[patch\.crates-io\]/); next }
-       in_patch && $1 == lib && index($0, branch) { found = 1 }
-       END { exit !found }' <<< "${ROOT_MANIFEST}"; then
+if ! paired_takes_branch "${ROOT_MANIFEST}" "${LIBRARY}" "${LIBRARY_VERSION}"; then
   paired_refuse "release/${HOST_VERSION} doesn't build on ${LIBRARY}'s release/${LIBRARY_VERSION}: its Cargo.toml has no [patch.crates-io] entry for ${LIBRARY}-flow on that branch (docs/development.md, \"Building on an unreleased runkon\")"
 fi
 
