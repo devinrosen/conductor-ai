@@ -776,10 +776,14 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_status",
             "The machine-wide milestone queue: each item's state (pending, ready, running, \
-             gated, approved, preparing, prepared, merging, merged, closed, parked, failed, \
-             cancelled; show a state you don't know as running), base branch, \
+             gated, approved, preparing, prepared, merging, merged, closed, handed_off, parked, \
+             failed, cancelled; show a state you don't know as running), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo; for an item held as not ready, the ones it will wait for once started). Finished (merged, closed and cancelled) items are left out by default and \
+             (any repo; for an item held as not ready, the ones it will wait for once started). \
+             A `handed_off` item is finished with its PR open, not failed: a \
+             `[[queue.finish_on_approve]]` rule leaves the merge to a person, `handed_off` gives \
+             the rule's reason, and the items that wait on it wait until that PR merges. \
+             Finished (merged, closed, handed_off and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
              `running_step` is the step at work in the item's run, or null, with the `progress` a \
              script reports (`doing`, and maybe `done` of `total`) and its `last_output_at`; both \
@@ -875,7 +879,7 @@ fn all_tools() -> Vec<Tool> {
             schema_typed(&[(
                 "all",
                 "boolean",
-                "Return finished (merged, closed and cancelled) items too (default false)",
+                "Return finished (merged, closed, handed_off and cancelled) items too (default false)",
                 false,
             )]),
         ),

@@ -32,12 +32,13 @@ use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
     phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
-    MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
+    HANDOFF_PHASE, MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+    TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    check_fingerprint, forget_preparation, has_prepare, RowFacts, RunkonItem, SendBackDetails,
-    TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
+    check_fingerprint, finish_handoff, forget_preparation, has_prepare, RowFacts, RunkonItem,
+    SendBackDetails, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
 };
 use crate::config::{Config, QueueConfig};
 use crate::db;
@@ -55,8 +56,9 @@ use crate::queue::priority::{
 };
 use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer};
 use crate::queue::runner::{
-    finish_workflow, held_until, merge_end, merge_hold, merge_inputs, note_fix_inputs, run_end,
-    run_inputs, start_failure_is_transient, unreadable_merge_holds, MergeEnd, PrepareAgain, RunEnd,
+    approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
+    merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
+    unreadable_merge_holds, ApprovedEnding, HandoffEnd, MergeEnd, PrepareAgain, RunEnd,
     DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
@@ -440,6 +442,20 @@ fn person_merges(reason: &str) -> String {
     format!("a person merges it: {reason}")
 }
 
+/// What a handed-off item says where its merge or preparation would start (#4076): the rule's
+/// `reason`.
+fn handed_off_text(reason: &str) -> String {
+    format!("it is handed off, and a person merges it: {reason}")
+}
+
+/// The workflow of `item`'s hand-off (#4076), which its `handoff` phase runs.
+fn handoff_workflow(item: &RunkonItem) -> Option<&str> {
+    item.payload
+        .handed_off
+        .as_ref()
+        .and_then(|h| h.workflow.as_deref())
+}
+
 /// The run a retry resumes, when `item`'s next start is one.
 fn resumed_run(item: &RunkonItem) -> Option<&str> {
     match &item.phase {
@@ -508,6 +524,7 @@ pub(in crate::queue) fn phase_pool(
     let workflow = match kind {
         RunKind::Ticket => payload.workflow.as_str(),
         RunKind::Merge => merge_workflow(item),
+        RunKind::Handoff => handoff_workflow(item).unwrap_or(phase.workflow.as_str()),
         RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
     };
     assigned_pool(
@@ -1414,12 +1431,14 @@ impl ConductorQueueHost {
 
     /// The inputs of `item`'s run in `phase`. `prepares` says the item has a `prepare` phase,
     /// whose `prepare-merge` takes the sign-off inputs; a `merge-prepared` run has none.
+    /// `handoff` is the workflow of its hand-off (#4076), for the `handoff` phase.
     fn inputs(
         &self,
         conn: &Connection,
         item: &QueueItem,
         phase: &PhaseDef,
         prepares: bool,
+        handoff: Option<&str>,
     ) -> Result<HashMap<String, String>> {
         let mut inputs = match phase.name.as_str() {
             CHECK_PHASE => {
@@ -1454,6 +1473,10 @@ impl ConductorQueueHost {
                 inputs
             }
             RUN_PHASE => run_inputs(conn, &self.config, item),
+            HANDOFF_PHASE => match handoff {
+                Some(workflow) => handoff_inputs(conn, &self.config, item, workflow),
+                None => HashMap::new(),
+            },
             _ => HashMap::new(),
         };
         inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
@@ -1476,6 +1499,7 @@ impl ConductorQueueHost {
             CHECK_PHASE => self.check_is_over(&conn, item, run_id, class),
             PREPARE_PHASE => self.merge_is_over(&conn, item, run_id, PREPARE_WORKFLOW, class),
             MERGE_PHASE => self.merge_is_over(&conn, item, run_id, merge_workflow(item), class),
+            HANDOFF_PHASE => self.handoff_is_over(&conn, item, run_id, class),
             _ => self.ticket_run_is_over(&conn, item, run_id, class),
         }
     }
@@ -1620,6 +1644,41 @@ impl ConductorQueueHost {
                 if let Err(e) = self.record_pr_number(conn, item) {
                     tracing::warn!("queue: PR number for {}: {e}", self.label(conn, item));
                 }
+                if let Some(step) = failed_step {
+                    self.state().failed_steps.insert(item.id, step);
+                }
+                RunVerdict::Fail { error: reason }
+            }
+        })
+    }
+
+    /// The end of the run of `item`'s hand-off workflow (#4076). Completed, the hand-off is
+    /// finished and the item advances to its `merge` phase, which never starts for it: it is
+    /// `handed_off`. Failed, it parks as a failed run, which a retry resumes or runs again.
+    fn handoff_is_over(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        class: RunClass,
+    ) -> HostResult<RunVerdict> {
+        let workflow = handoff_workflow(item).unwrap_or(HANDOFF_PHASE).to_string();
+        Ok(match handoff_end(conn, run_id, &workflow, class) {
+            HandoffEnd::GoesOn => RunVerdict::Wait,
+            HandoffEnd::Completed => {
+                // The payload goes first: a runner that dies in between asks again and gets the
+                // same answer.
+                self.edit(&item.id, finish_handoff)?;
+                tracing::info!(
+                    "queue: {}: handed off after {workflow}",
+                    self.label(conn, item)
+                );
+                RunVerdict::advance()
+            }
+            HandoffEnd::Failed {
+                reason,
+                failed_step,
+            } => {
                 if let Some(step) = failed_step {
                     self.state().failed_steps.insert(item.id, step);
                 }
@@ -1930,9 +1989,9 @@ impl ConductorQueueHost {
         set_run_place(conn, run_id, Runs::Queue, pool)
     }
 
-    /// Why a rule leaves `item`'s merge to a person: the flag the driver recorded, or the rules
-    /// read now, where a merge starts. Rules that can't be read let it through to the start,
-    /// which parks it.
+    /// Why a rule leaves `item`'s merge to a person: the hold or hand-off the driver recorded
+    /// (#4076), or the rules read now, where a merge or preparation starts. Rules that can't be
+    /// read, or that refuse the item, let it through to the start, which parks it.
     fn held_for_person(
         &self,
         conn: &Connection,
@@ -1942,20 +2001,38 @@ impl ConductorQueueHost {
         if let Some(reason) = &item.payload.hold_merge {
             return Some(person_merges(reason));
         }
-        match merge_hold(conn, &self.config, view) {
-            Ok(Some(reason)) => Some(person_merges(&reason)),
+        if let Some(handoff) = &item.payload.handed_off {
+            return Some(handed_off_text(&handoff.reason));
+        }
+        match approved_ending(conn, &self.config, view) {
+            Ok(ApprovedEnding::Hold(reason)) => Some(person_merges(&reason)),
+            Ok(ApprovedEnding::HandOff { reason, .. }) => Some(handed_off_text(&reason)),
             _ => None,
         }
     }
 
-    /// For rules that broke or changed since `may_start`: a hold found here puts the start off,
-    /// and the next `may_start` holds it. Rules that can't be read park the item.
-    fn check_person_hold(&self, conn: &Connection, view: &QueueItem) -> HostResult<()> {
-        let held = merge_hold(conn, &self.config, view)
+    /// For rules that broke or changed since `may_start`: a hold or a hand-off found here puts
+    /// the start off, and the driver's next pass applies it. A handed-off item never starts, so
+    /// nothing is pushed to its branch (#4076). Rules that can't be read, or that refuse the
+    /// item, park it.
+    fn check_person_hold(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+    ) -> HostResult<()> {
+        if let Some(handoff) = &item.payload.handed_off {
+            return Err(QueueError::transient(handed_off_text(&handoff.reason)));
+        }
+        let ending = approved_ending(conn, &self.config, view)
             .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
-        match held {
-            Some(reason) => Err(QueueError::transient(person_merges(&reason))),
-            None => Ok(()),
+        match ending {
+            ApprovedEnding::Merge => Ok(()),
+            ApprovedEnding::Hold(reason) => Err(QueueError::transient(person_merges(&reason))),
+            ApprovedEnding::HandOff { reason, .. } => {
+                Err(QueueError::transient(handed_off_text(&reason)))
+            }
+            ApprovedEnding::Refuse(reason) => Err(StartProblem::Park(reason).into_error()),
         }
     }
 
@@ -2063,10 +2140,24 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let workflow = match phase.name.as_str() {
             RUN_PHASE => view.workflow.clone(),
             MERGE_PHASE => merge_workflow(&item).to_string(),
+            HANDOFF_PHASE => handoff_workflow(&item)
+                .ok_or_else(|| {
+                    StartProblem::Park(
+                        "its hand-off has no workflow to run; retry it to decide again".to_string(),
+                    )
+                    .into_error()
+                })?
+                .to_string(),
             _ => phase.workflow.clone(),
         };
         let inputs = self
-            .inputs(&conn, &view, phase, has_prepare(&item))
+            .inputs(
+                &conn,
+                &view,
+                phase,
+                has_prepare(&item),
+                handoff_workflow(&item),
+            )
             .map_err(|e| start_error(e.to_string(), &e))?;
         Ok(PhaseLaunch { workflow, inputs })
     }
@@ -2129,6 +2220,18 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         phase: &PhaseDef,
         now: DateTime<Utc>,
     ) -> HostResult<StartGate> {
+        // A handed-off item (#4076) waits in its merge phase until its PR merges: that phase
+        // never starts.
+        if let Some(handoff) = item
+            .payload
+            .handed_off
+            .as_ref()
+            .filter(|_| phase.name.as_str() != HANDOFF_PHASE)
+        {
+            return Ok(StartGate::NotYet {
+                reason: handed_off_text(&handoff.reason),
+            });
+        }
         let conn = self.conn()?;
         let snapshot = self.snapshot(&conn)?;
         let view = self.view(&conn, item)?;
@@ -2161,6 +2264,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 }
             }
             PREPARE_PHASE => self.prepare_waits(&conn, item, &view, now)?,
+            // The workflow of a hand-off (#4076) is admitted as a ticket run is.
+            HANDOFF_PHASE => match handoff_workflow(item) {
+                Some(workflow) => self.run_refused(&conn, item, workflow, now)?,
+                None => None,
+            },
             _ => match self.merge_order(&conn, item)? {
                 None => self.merge_waits(&conn, &snapshot, item, &view, now)?,
                 waits => waits,
@@ -2288,13 +2396,29 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 admission.map_err(StartProblem::into_error)?;
                 let view = self.view(&conn, item)?;
                 self.needs_worktree(&conn, &view, "prepare and merge its PR by hand")?;
-                self.check_person_hold(&conn, &view)?;
+                self.check_person_hold(&conn, item, &view)?;
+            }
+            // The hand-off's workflow runs on the item's worktree (#4076).
+            HANDOFF_PHASE => {
+                admission.map_err(StartProblem::into_error)?;
+                let view = self.view(&conn, item)?;
+                self.needs_worktree(&conn, &view, "run the hand-off's workflow by hand")?;
+                if let Some(run_id) = resumed_run(item) {
+                    let run = crate::workflow::get_workflow_run(&conn, run_id)
+                        .map_err(|e| start_error(e.to_string(), &e))?;
+                    if run.is_none() {
+                        return Err(StartProblem::Park(format!(
+                            "the run {run_id} to resume no longer exists"
+                        ))
+                        .into_error());
+                    }
+                }
             }
             _ => {
                 admission.map_err(StartProblem::into_error)?;
                 let view = self.view(&conn, item)?;
                 self.needs_worktree(&conn, &view, "verify and merge its PR by hand")?;
-                self.check_person_hold(&conn, &view)?;
+                self.check_person_hold(&conn, item, &view)?;
             }
         }
         Ok(HashMap::new())
@@ -2336,6 +2460,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                     CHECK_PHASE => return start_error(e.to_string(), &e),
                     PREPARE_PHASE => "preparation",
                     MERGE_PHASE => "merge",
+                    HANDOFF_PHASE => "hand-off's workflow",
                     _ => "run",
                 };
                 let message = format!("starting the {what} for {}: {e}", view.label());
@@ -2374,6 +2499,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 p.hold_merge = None;
                 p.fix_from_note = None;
             }
+            HANDOFF_PHASE => p.runs.handoff = Some(run_id.clone()),
             // The run has the note's inputs now (#4251): a later run is a plain one.
             PREPARE_PHASE => {
                 p.runs.prepare = Some(run_id.clone());
@@ -2465,6 +2591,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             "couldn't start the merge"
         } else if preparing {
             "couldn't start the preparation"
+        } else if phase.name.as_str() == HANDOFF_PHASE {
+            "couldn't start the hand-off's workflow"
         } else {
             "couldn't start"
         };

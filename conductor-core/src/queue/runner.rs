@@ -5,8 +5,8 @@
 //! [`QueueDriver`](super::runkon::QueueDriver). One runs per database, as `conductor queue run`'s
 //! detached process. The rules both ask are here, as functions of the database: how a ticket run
 //! ([`run_end`]) and a `prepare-merge`, `merge-prepared` or `verify-and-merge` run
-//! ([`merge_end`]) ended, which PRs a person merges
-//! ([`merge_hold`], #3920), what became of a PR merged outside the queue ([`outside_end`],
+//! ([`merge_end`]) ended, how an approved item ends: merged, held or handed off for a person to
+//! merge ([`approved_ending`], #3920, #4076), what became of a PR merged outside the queue ([`outside_end`],
 //! #3880), and what `queue.empty` says ([`empty_summary`]).
 //!
 //! The runner's lease, its stop request and the queue pause are runkon's
@@ -426,8 +426,9 @@ pub(super) fn outside_end(
     if let Some(n) = readiness::merged_own_pr(lookup, repo, &own, &item.base_branch)? {
         return Ok(Outside::Merged(n));
     }
-    // A held PR that was closed unmerged leaves the hold (#3920).
-    if super::park_kind(item) != Some(ParkKind::Held) {
+    // A held PR that was closed unmerged leaves the hold (#3920), and a handed-off one its
+    // hand-off (#4076).
+    if super::park_kind(item) != Some(ParkKind::Held) && item.state != QueueState::HandedOff {
         return Ok(Outside::Nothing);
     }
     let pr = match item.pr_number {
@@ -527,6 +528,100 @@ pub(super) fn run_end(
     })
 }
 
+/// How the run of a hand-off's workflow ended (#4076).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HandoffEnd {
+    GoesOn,
+    /// It completed: the item is handed off.
+    Completed,
+    /// It failed, stopped, was cancelled or is gone, as [`RunEnd::Failed`] says it of a ticket
+    /// run: the item parks as a failed run, which a retry resumes.
+    Failed {
+        reason: String,
+        failed_step: Option<String>,
+    },
+}
+
+/// How the run `run_id` of the hand-off's `workflow` ended, by its `class`. Its failures are
+/// worded as a ticket run's, with the workflow's name.
+pub(super) fn handoff_end(
+    conn: &Connection,
+    run_id: &str,
+    workflow: &str,
+    class: crate::workflow::RunClass,
+) -> HandoffEnd {
+    use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+
+    let failed = |reason: String| HandoffEnd::Failed {
+        reason,
+        failed_step: None,
+    };
+    match class {
+        RunClass::Live { .. }
+        | RunClass::Failed {
+            pending_resume: true,
+            ..
+        } => HandoffEnd::GoesOn,
+        RunClass::Completed => HandoffEnd::Completed,
+        RunClass::Failed {
+            pending_resume: false,
+            reason,
+        } => {
+            let step = find_failed_step(conn, run_id, 0);
+            let message = failed_step_message(conn, run_id).unwrap_or(reason);
+            HandoffEnd::Failed {
+                reason: match &step {
+                    Some(step) => format!("{workflow} failed at {step}: {message}"),
+                    None => format!("the {workflow} run failed: {message}"),
+                },
+                failed_step: step,
+            }
+        }
+        RunClass::Stopped { reason } => {
+            let step = find_failed_step(conn, run_id, 0);
+            HandoffEnd::Failed {
+                reason: match &step {
+                    Some(step) => format!("{workflow} stopped at {step}: {reason}"),
+                    None => format!("the {workflow} run stopped: {reason}"),
+                },
+                failed_step: step,
+            }
+        }
+        RunClass::Cancelled => failed(format!("the {workflow} run was cancelled")),
+        RunClass::Missing => failed(format!("the {workflow} run no longer exists")),
+    }
+}
+
+/// The inputs of the run of a hand-off's `workflow` on `item` (#4076), beside `ticket_id`, which
+/// every run of the queue gets: `pr_number` when the workflow declares it and the item has a PR.
+/// An undeclared input isn't passed.
+pub(super) fn handoff_inputs(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    workflow: &str,
+) -> HashMap<String, String> {
+    let mut inputs = HashMap::new();
+    let Some(pr) = item.pr_number else {
+        return inputs;
+    };
+    match super::item_workflow_def(conn, config, item, workflow) {
+        Ok(def) if def.inputs.iter().any(|i| i.name == HANDOFF_PR_INPUT) => {
+            inputs.insert(HANDOFF_PR_INPUT.to_string(), pr.to_string());
+        }
+        Ok(_) => {}
+        // The launch reports a definition it can't load.
+        Err(e) => tracing::warn!(
+            "{}: couldn't load {workflow} to see whether it has the {HANDOFF_PR_INPUT} input: {e}",
+            item.label()
+        ),
+    }
+    inputs
+}
+
+/// The input of a hand-off's workflow that gets the item's PR number (#4076).
+pub(super) const HANDOFF_PR_INPUT: &str = "pr_number";
+
 /// What a completed ticket run's review says about merging its PR.
 enum ReviewVerdict {
     /// The newest review approved it.
@@ -563,32 +658,109 @@ fn review_verdict(conn: &Connection, run_id: &str) -> Result<ReviewVerdict> {
     })
 }
 
-/// The reason of the first `[[queue.hold_merge]]` rule (#3920) that `item` matches, read from
-/// the `.conductor/pipeline.toml` of its repo's registered checkout. `None` when no rule
-/// matches or the repo has none. An error when the file can't be read or a rule is invalid.
-pub(super) fn merge_hold(
+/// How an approved item ends, by the `[queue]` rules of its repo (#3920, #4076).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ApprovedEnding {
+    /// No rule matches: the queue prepares and merges its PR.
+    Merge,
+    /// A `[[queue.hold_merge]]` rule matches, with this reason: it is held until a person merges
+    /// the PR.
+    Hold(String),
+    /// A `[[queue.finish_on_approve]]` rule matches: it is handed off, after the rule's workflow
+    /// when it has one, and a person merges the PR.
+    HandOff {
+        reason: String,
+        workflow: Option<String>,
+    },
+    /// The rules can't decide, for the reason given: rules of both lists match, or the matching
+    /// rule's workflow doesn't resolve. The item parks as a failed merge.
+    Refuse(String),
+}
+
+/// How `item`, approved, ends ([`ApprovedEnding`]), by the first `[[queue.hold_merge]]` and the
+/// first `[[queue.finish_on_approve]]` rule it matches, read from the `.conductor/pipeline.toml`
+/// of its repo's registered checkout. A match in both lists is refused: neither wins silently.
+/// So is a `finish_on_approve` workflow that doesn't load from the item's worktree (the
+/// checkout without one). An error when the file can't be read or a rule is invalid.
+pub(super) fn approved_ending(
     conn: &Connection,
     config: &Config,
     item: &QueueItem,
-) -> Result<Option<String>> {
+) -> Result<ApprovedEnding> {
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-    let rules = crate::pipeline::read_hold_merge_rules(std::path::Path::new(&repo.local_path))?;
-    if rules.is_empty() {
-        return Ok(None);
+    let rules = crate::pipeline::read_queue_rules(std::path::Path::new(&repo.local_path))?;
+    if rules.hold_merge.is_empty() && rules.finish_on_approve.is_empty() {
+        return Ok(ApprovedEnding::Merge);
     }
     // A ticket row that is gone matches only the rules for any tracker.
     let source_type = super::retry::ticket_source_type(conn, item)?.unwrap_or_default();
-    Ok(rules
-        .into_iter()
-        .find(|r| r.matches(&source_type, &item.base_branch))
-        .map(|r| r.reason))
+    let hold = (rules.hold_merge.iter().enumerate())
+        .find(|(_, r)| r.matches(&source_type, &item.base_branch));
+    let finish = (rules.finish_on_approve.iter().enumerate())
+        .find(|(_, r)| r.matches(&source_type, &item.base_branch));
+    Ok(match (hold, finish) {
+        (None, None) => ApprovedEnding::Merge,
+        (Some((_, rule)), None) => ApprovedEnding::Hold(rule.reason.clone()),
+        (Some((h, hold)), Some((f, finish))) => ApprovedEnding::Refuse(format!(
+            "`[[queue.hold_merge]]` rule {} (\"{}\") and `[[queue.finish_on_approve]]` rule {} \
+             (\"{}\") both match its PR into {}; a PR may match only one of them. Fix \
+             .conductor/pipeline.toml, then `conductor queue retry`",
+            h + 1,
+            hold.reason,
+            f + 1,
+            finish.reason,
+            item.base_branch
+        )),
+        (None, Some((f, rule))) => match &rule.workflow {
+            None => ApprovedEnding::HandOff {
+                reason: rule.reason.clone(),
+                workflow: None,
+            },
+            Some(name) => match handoff_workflow_problem(conn, config, item, &repo, name)? {
+                None => ApprovedEnding::HandOff {
+                    reason: rule.reason.clone(),
+                    workflow: Some(name.clone()),
+                },
+                Some(problem) => ApprovedEnding::Refuse(format!(
+                    "`[[queue.finish_on_approve]]` rule {}: its workflow \"{name}\" {problem}. \
+                     Fix .conductor/pipeline.toml or add the workflow, then `conductor queue \
+                     retry`",
+                    f + 1
+                )),
+            },
+        },
+    })
 }
 
-/// The reason an item parks with when [`merge_hold`] can't read the rules.
+/// Why the workflow `name` of a `[[queue.finish_on_approve]]` rule doesn't load for `item`, from
+/// its worktree, or from `repo`'s checkout when it has none; `None` when it loads.
+fn handoff_workflow_problem(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    repo: &Repo,
+    name: &str,
+) -> Result<Option<String>> {
+    let worktree_path = match super::item_worktree(conn, config, item)? {
+        Some(wt) => wt.path,
+        None => repo.local_path.clone(),
+    };
+    Ok(
+        match crate::workflow::load_def_for_validation(&worktree_path, &repo.local_path, name) {
+            Ok(_) => None,
+            Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => {
+                Some("doesn't exist in the repo or its pipeline base".to_string())
+            }
+            Err(e) => Some(format!("can't be loaded: {e}")),
+        },
+    )
+}
+
+/// The reason an item parks with when [`approved_ending`] can't read the rules.
 pub(super) fn unreadable_merge_holds(e: &ConductorError) -> String {
     format!(
-        "couldn't read the merge holds in .conductor/pipeline.toml: {e}; fix them, then \
-         `conductor queue retry`"
+        "couldn't read the merge holds and hand-offs in .conductor/pipeline.toml: {e}; fix them, \
+         then `conductor queue retry`"
     )
 }
 

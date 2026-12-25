@@ -13,7 +13,10 @@
 //!    runkon releases the retry itself.
 //! 5. A `queue hold` is released or ended (#3933).
 //! 6. A being-fixed mark that ran out is announced again (#3877).
-//! 7. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
+//! 7. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920), and one that a
+//!    `[[queue.finish_on_approve]]` rule matches is handed off (#4076), after the rule's workflow
+//!    when it has one. Rules of both lists that match, or rules that can't be read, park it as a
+//!    failed merge.
 //! 8. The base checks after a merge go on (#3934). Before them, about once a minute, the head
 //!    of each base that has `prepared` items is read from `origin`, and a new one queues the
 //!    same checks (#4218): a direct push or a hand merge changes the base too.
@@ -42,8 +45,8 @@ use rusqlite::Connection;
 use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
-    add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park, is_prepared,
-    merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
+    add_handoff, add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park,
+    is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
 };
 use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
@@ -59,8 +62,9 @@ use crate::queue::readiness::{
 };
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
-    closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
-    write_notes, Outside, PrepareAgain, RunnerNotes, SendBackKind, READINESS_EVERY,
+    approved_ending, closed_unmerged, empty_summary, outside_end, read_notes,
+    unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, RunnerNotes,
+    SendBackKind, READINESS_EVERY,
 };
 use crate::queue::transient_retry;
 use crate::queue::{
@@ -187,6 +191,31 @@ fn runs_of(view: &QueueItem) -> PhaseRuns {
         run: view.workflow_run_id.clone(),
         prepare: view.prepare_run_id.clone(),
         merge: view.merge_run_id.clone(),
+        // The view names no hand-off run: the caller keeps the item's.
+        handoff: None,
+    }
+}
+
+/// Whether `item`, approved, has nothing started since: its ticket run is done, or it waits in
+/// `prepare` or `merge` with no run, unparked. Only such an item is handed off (#4076).
+fn waits_after_approval(item: &RunkonItem) -> bool {
+    if item.is_parked() || waits_for_retry(item) {
+        return false;
+    }
+    match &item.phase {
+        PhaseState::InPhase {
+            name,
+            step: PhaseStep::Done,
+            ..
+        } => name.as_str() == RUN_PHASE,
+        PhaseState::InPhase {
+            name,
+            step: PhaseStep::Waiting,
+            run_id: None,
+            resume: None,
+            ..
+        } => matches!(name.as_str(), PREPARE_PHASE | MERGE_PHASE),
+        _ => false,
     }
 }
 
@@ -309,7 +338,7 @@ impl QueueDriver {
                 Self::convert_legacy_holds,
             ),
             ("ending being-fixed marks", Self::expire_fixing_marks),
-            ("holding the PRs a person merges", Self::hold_merges),
+            ("deciding how the approved items end", Self::hold_merges),
             (
                 "looking for base changes made outside the queue",
                 Self::watch_remote_bases,
@@ -452,7 +481,8 @@ impl QueueDriver {
         let candidates: Vec<(&RunkonItem, &QueueItem)> = snapshot
             .pairs()
             .filter(|(_, v)| {
-                v.state == QueueState::Parked && v.parked_from == Some(ParkedFrom::Merge)
+                (v.state == QueueState::Parked && v.parked_from == Some(ParkedFrom::Merge))
+                    || v.state == QueueState::HandedOff
             })
             .collect();
         if candidates.is_empty() {
@@ -489,8 +519,13 @@ impl QueueDriver {
         match found {
             Outside::Nothing => {}
             Outside::Closed(pr) => {
+                let what = if view.state == QueueState::HandedOff {
+                    "handed-off"
+                } else {
+                    "held"
+                };
                 tracing::info!(
-                    "queue: {}: held PR #{pr} was closed without merging",
+                    "queue: {}: {what} PR #{pr} was closed without merging",
                     view.label()
                 );
                 host.park_failed(
@@ -499,6 +534,7 @@ impl QueueDriver {
                     &closed_unmerged(pr),
                     |p| {
                         p.hold_merge = None;
+                        p.handed_off = None;
                         p.pr_number = Some(pr);
                     },
                 )?;
@@ -522,9 +558,13 @@ impl QueueDriver {
                     };
                     let p = &mut item.payload;
                     p.hold_merge = None;
+                    p.handed_off = None;
                     p.waits_behind = None;
                     p.pr_number = p.pr_number.or(Some(pr));
-                    p.runs = runs_of(view);
+                    p.runs = PhaseRuns {
+                        handoff: p.runs.handoff.take(),
+                        ..runs_of(view)
+                    };
                     Ok(vec![QueueEvent::ItemDone {
                         item: item.id,
                         closed_by_person: false,
@@ -796,8 +836,10 @@ impl QueueDriver {
         Ok(())
     }
 
-    /// A held item isn't parked: it needs no person. `queue hold` comes first, as its end may
-    /// park the item.
+    /// A held item isn't parked: it needs no person. Nor is a handed-off one (#4076), which never
+    /// prepares or merges: one whose rule has a workflow waits in the `handoff` phase for it. A
+    /// refusal of the rules parks the item as a failed merge. `queue hold` comes first, as its end
+    /// may park the item.
     fn hold_merges(
         &mut self,
         conn: &Connection,
@@ -814,7 +856,10 @@ impl QueueDriver {
             .collect();
         self.merge_holds_read.retain(|id, _| approved.contains(id));
         for (item, view) in snapshot.pairs() {
-            if view.state != QueueState::Approved || view.hold.is_some() {
+            if view.state != QueueState::Approved
+                || view.hold.is_some()
+                || item.payload.handed_off.is_some()
+            {
                 continue;
             }
             // Always due the first time the item is seen approved, so a hold is decided before
@@ -822,14 +867,35 @@ impl QueueDriver {
             if !throttle_due_every(&mut self.merge_holds_read, item.id, now, READINESS_EVERY) {
                 continue;
             }
-            let held = match merge_hold(conn, &host.config, view) {
-                Ok(None) => Ok(()),
-                Ok(Some(reason)) => {
+            let held = match approved_ending(conn, &host.config, view) {
+                Ok(ApprovedEnding::Merge) => Ok(()),
+                Ok(ApprovedEnding::Hold(reason)) => {
                     tracing::info!(
                         "queue: {}: held for a person to merge ({reason})",
                         view.label()
                     );
                     host.edit(&item.id, |p| p.hold_merge = Some(reason.clone()))
+                }
+                Ok(ApprovedEnding::HandOff { reason, workflow }) => {
+                    match &workflow {
+                        Some(name) => tracing::info!(
+                            "queue: {}: handed off after workflow {name} ({reason})",
+                            view.label()
+                        ),
+                        None => tracing::info!("queue: {}: handed off ({reason})", view.label()),
+                    }
+                    host.update(&item.id, |item| {
+                        // Changed meanwhile: the next poll looks again.
+                        if !waits_after_approval(item) || item.payload.handed_off.is_some() {
+                            return Ok(Vec::new());
+                        }
+                        add_handoff(item, reason.clone(), workflow.clone());
+                        Ok(Vec::new())
+                    })
+                    .map(|_| ())
+                }
+                Ok(ApprovedEnding::Refuse(reason)) => {
+                    host.park_failed(&item.id, view.merge_run_id.as_deref(), &reason, |_| {})
                 }
                 Err(e) => host.park_failed(
                     &item.id,
@@ -1014,6 +1080,10 @@ impl QueueDriver {
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
         for (item, view) in snapshot.pairs() {
+            // A handed-off item never prepares or merges (#4076).
+            if item.payload.handed_off.is_some() {
+                continue;
+            }
             let change: fn(&mut RunkonItem) -> bool = if has_sent_back_park(item) {
                 upgrade_sent_back_park
             } else if waits_in(item, PREPARE_PHASE) {
@@ -1291,8 +1361,8 @@ impl StoreHost<'_> {
             }
         }
         Ok(matches!(
-            merge_hold(self.conn, &self.host.config, &view),
-            Ok(None)
+            approved_ending(self.conn, &self.host.config, &view),
+            Ok(ApprovedEnding::Merge)
         ))
     }
 

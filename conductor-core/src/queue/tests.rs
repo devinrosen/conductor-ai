@@ -1672,15 +1672,18 @@ fn only_merged_closed_and_cancelled_items_are_finished() {
         .into_iter()
         .filter(|s| s.is_finished())
         .collect();
+    // A handed-off item (#4076) is finished too: a person merges its PR.
     assert_eq!(
         finished,
         [
             QueueState::Merged,
             QueueState::Closed,
+            QueueState::HandedOff,
             QueueState::Cancelled
         ]
     );
     // Merged and closed (as already fixed, #3891) count as done for the items waiting on them.
+    // A handed-off one doesn't: they wait for its PR to merge.
     let done: Vec<_> = QueueState::ALL
         .into_iter()
         .filter(|s| s.is_done())

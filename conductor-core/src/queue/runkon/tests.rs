@@ -188,6 +188,7 @@ impl Db {
             base_conflict: None,
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
+            handed_off: None,
         };
         change(&mut row);
         row
@@ -253,6 +254,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         base_conflict,
         send_backs,
         done_blockers,
+        handed_off,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -284,6 +286,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("fix_from_note", format!("{fix_from_note:?}")),
         ("send_backs", format!("{send_backs:?}")),
         ("done_blockers", format!("{done_blockers:?}")),
+        ("handed_off", format!("{handed_off:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(
@@ -635,6 +638,13 @@ fn every_state_and_check_state_round_trips() {
             item.state = QueueState::Closed;
             item.workflow_run_id = some("run-h");
             item.already_fixed = Some(found.clone());
+        },
+        // Handed off to a person to merge its PR (#4076).
+        &|item: &mut QueueItem| {
+            item.state = QueueState::HandedOff;
+            item.workflow_run_id = some("run-h2");
+            item.pr_number = Some(12);
+            item.handed_off = some("QA merges it");
         },
         // Failed before it had a run.
         &|item: &mut QueueItem| park(item, ParkedFrom::Run, "couldn't start"),

@@ -4284,6 +4284,7 @@
           "merging",
           "merged",
           "closed",
+          "handed_off",
           "parked",
           "failed",
           "cancelled"
@@ -4584,6 +4585,13 @@
           "display": {
             "$ref": "#/components/schemas/QueueDisplay",
             "description": "What a client shows for the item, whatever its state: a short `label`, the `detail` that\n`conductor queue status` prints under WAITS ON (`null` where it prints `-`), a `tone` and\nan `icon` token. A client maps the tone and icon to its own colors and symbols, with a\nfallback for a token it doesn't know."
+          },
+          "handed_off": {
+            "description": "Why a person merges the PR of a `handed_off` item (#4076): the reason of the\n`[[queue.finish_on_approve]]` rule it matched. Absent for any other item.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "type": "string"

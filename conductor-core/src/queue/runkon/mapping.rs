@@ -16,6 +16,8 @@
 //! | sign-off, already fixed, not ready | parked as `NeedsPerson`, with that kind |
 //! | parked behind another item | not parked: where it was, with `waits_behind` |
 //! | held for a person to merge | not parked: waiting in `prepare` (in `merge` without it), with `hold_merge` |
+//! | `approved`, `running` or `gated` in a hand-off's workflow (#4076) | waiting, running or gated in `handoff`, with `handed_off`; the view's `workflow_run_id` is that workflow's run once it has one |
+//! | `handed_off` | not parked and not done: waiting in `merge` (no `prepare` in its plan), with `handed_off` finished, which the host never starts |
 //! | sent back by `merge-prepared`, or while `prepared` by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare`, and a record in runkon's `send_backs` (#4351) |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | runkon's `after` on the `merge` phase, with no retry; one stored by 0.43 or 0.44 is `hold` in the payload until the runner's next poll |
@@ -42,8 +44,8 @@ use rusqlite::{named_params, Connection, Row};
 use serde::Deserialize;
 
 use super::item::{
-    plan, ticket_blockers, CheckRecord, ConductorItem, PhaseRuns, WaitsBehind, CHECK_PHASE,
-    MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+    plan, ticket_blockers, CheckRecord, ConductorItem, HandOff, PhaseRuns, WaitsBehind,
+    CHECK_PHASE, HANDOFF_PHASE, MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
 };
 use crate::error::{ConductorError, Result};
 use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
@@ -133,6 +135,8 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             run: run_of(RUN_PHASE, &item.workflow_run_id),
             prepare: run_of(PREPARE_PHASE, &item.prepare_run_id),
             merge: run_of(MERGE_PHASE, &item.merge_run_id),
+            // The view doesn't name it; a command keeps it ([`keep_handoff`]).
+            handoff: None,
         },
         // Set below, once the phase is there to compare with.
         check: None,
@@ -161,6 +165,12 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         transient_retries: 0,
         transient_retry_at: item.transient_retry_at.clone(),
         fix_from_note: item.fix_from_note.clone(),
+        // What the view doesn't say of the rule, its workflow, [`keep_handoff`] carries over.
+        handed_off: (item.state == QueueState::HandedOff).then(|| HandOff {
+            reason: item.handed_off.clone().unwrap_or_default(),
+            workflow: None,
+            finished: true,
+        }),
     };
     let mut mapped = RunkonItem {
         id,
@@ -193,6 +203,10 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
     };
     mapped.payload.check = item.check.as_ref().and_then(|c| check_record(c, &mapped));
+    // A handed-off item waits in `merge` and never prepares (#4076).
+    if item.state == QueueState::HandedOff {
+        mapped.phases.retain(|p| p.as_str() != PREPARE_PHASE);
+    }
     Ok(mapped)
 }
 
@@ -349,6 +363,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
                 };
                 Ok(with_run(MERGE_PHASE, item.merge_run_id.as_deref(), step))
             }
+            // Not done to runkon: its dependents wait for the PR to merge (#4076).
+            QueueState::HandedOff => Ok(Place::at(waiting(MERGE_PHASE))),
             QueueState::Merged | QueueState::Closed => Ok(Place::at(PhaseState::Done {
                 closed_by_person: item.state == QueueState::Closed,
                 at: time(&item.id, "updated_at", &item.updated_at)?,
@@ -792,6 +808,18 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             .map(|(_, run)| run.to_string())
             .or_else(|| stored.clone())
     };
+    // In the `handoff` phase, the item's run is the hand-off's workflow's (#4076), which a retry
+    // resumes; the ticket run until that one starts, unless the item parked before it did.
+    let workflow_run_id = if in_handoff(item) {
+        let handoff = run_of(HANDOFF_PHASE, &payload.runs.handoff);
+        if item.park.is_some() {
+            handoff
+        } else {
+            handoff.or_else(|| payload.runs.run.clone())
+        }
+    } else {
+        run_of(RUN_PHASE, &payload.runs.run)
+    };
     Ok(QueueItem {
         id: item.id.to_string(),
         repo_id: payload.repo_id.clone(),
@@ -804,7 +832,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         workflow: payload.workflow.clone(),
         position: item.position,
         state,
-        workflow_run_id: run_of(RUN_PHASE, &payload.runs.run),
+        workflow_run_id,
         worktree_id: payload.worktree_id.clone(),
         pr_number: payload.pr_number,
         parked_reason,
@@ -844,6 +872,11 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         }),
         send_backs: item.send_backs.iter().map(item_send_back).collect(),
         done_blockers: payload.done_blockers.clone(),
+        handed_off: payload
+            .handed_off
+            .as_ref()
+            .filter(|h| state == QueueState::HandedOff && !h.reason.is_empty())
+            .map(|h| h.reason.clone()),
     })
 }
 
@@ -909,6 +942,10 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
     } else {
         QueueState::Ready
     };
+    // Handed off (#4076): it waits in its merge phase, which never starts, until its PR merges.
+    if is_handed_off(item) {
+        return Ok(QueueState::HandedOff);
+    }
     let (name, step) = match &item.phase {
         PhaseState::Done {
             closed_by_person: true,
@@ -928,6 +965,11 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
         (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
         (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
+        // The workflow of a hand-off (#4076): approved work that runs, as a preparation does.
+        (HANDOFF_PHASE, PhaseStep::Waiting) if waits_for_retry(item) => QueueState::Pending,
+        (HANDOFF_PHASE, PhaseStep::Waiting | PhaseStep::Done) => QueueState::Approved,
+        (HANDOFF_PHASE, PhaseStep::Running) => QueueState::Running,
+        (HANDOFF_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (PREPARE_PHASE, PhaseStep::Waiting) if waits_for_retry(item) => QueueState::Pending,
         (PREPARE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
         (PREPARE_PHASE, PhaseStep::Running) => QueueState::Preparing,
@@ -1168,6 +1210,93 @@ pub fn from_remembered(result: &RememberedResult) -> Result<StoredVerdict> {
         run_id: result.run_id.clone(),
         checked_at: result.recorded_at.to_rfc3339(),
     })
+}
+
+/// Whether `item` is handed off (#4076): its hand-off is finished and it isn't done.
+pub(in crate::queue) fn is_handed_off(item: &RunkonItem) -> bool {
+    item.payload.handed_off.as_ref().is_some_and(|h| h.finished)
+        && !matches!(item.phase, PhaseState::Done { .. })
+}
+
+/// Whether `item` is in the `handoff` phase, where its rule's workflow runs (#4076).
+pub(in crate::queue) fn in_handoff(item: &RunkonItem) -> bool {
+    matches!(&item.phase, PhaseState::InPhase { name, .. } if name.as_str() == HANDOFF_PHASE)
+}
+
+/// Hand `item`, approved, off by a `[[queue.finish_on_approve]]` rule with `reason` (#4076). It
+/// never prepares, so nothing is pushed to its branch. With a `workflow` it waits in the `handoff`
+/// phase for that workflow to run; without one it is handed off now, waiting in `merge`, which the
+/// host never starts for it.
+pub(in crate::queue) fn add_handoff(item: &mut RunkonItem, reason: String, workflow: Option<String>) {
+    let finished = workflow.is_none();
+    item.phases.retain(|p| p.as_str() != PREPARE_PHASE);
+    if !finished && !item.phases.iter().any(|p| p.as_str() == HANDOFF_PHASE) {
+        let at = item
+            .phases
+            .iter()
+            .position(|p| p.as_str() == RUN_PHASE)
+            .map_or(item.phases.len(), |run| run + 1);
+        item.phases.insert(at, HANDOFF_PHASE.into());
+    }
+    item.phase = PhaseState::in_phase(
+        if finished { MERGE_PHASE } else { HANDOFF_PHASE },
+        PhaseStep::Waiting,
+    );
+    item.payload.handed_off = Some(HandOff {
+        reason,
+        workflow,
+        finished,
+    });
+    item.payload.hold_merge = None;
+}
+
+/// Mark the hand-off of `payload` finished: its workflow completed (#4076).
+pub(in crate::queue) fn finish_handoff(payload: &mut ConductorItem) {
+    if let Some(handoff) = payload.handed_off.as_mut() {
+        handoff.finished = true;
+    }
+}
+
+/// Carry over to `after`, the item `before` mapped again from its view by a command, what the view
+/// doesn't say of its hand-off (#4076): the rule's workflow, the hand-off's run, and the
+/// `handoff` phase in its plan and as its phase. The view shows the hand-off's run as the item's
+/// run, so the ticket run comes back from `before` too.
+///
+/// Only while the view says the item is still handed off, or still in the phase of its run (which
+/// the view shows as the ticket run's): a command that moved it elsewhere ended the hand-off.
+pub(in crate::queue) fn keep_handoff(before: &RunkonItem, after: &mut RunkonItem) {
+    let Some(handoff) = before.payload.handed_off.clone() else {
+        return;
+    };
+    let still_handed_off = !in_handoff(before) && after.payload.handed_off.is_some();
+    let still_in_handoff = in_handoff(before)
+        && matches!(&after.phase, PhaseState::InPhase { name, .. } if name.as_str() == RUN_PHASE);
+    if !still_handed_off && !still_in_handoff {
+        return;
+    }
+    after.payload.handed_off = Some(handoff);
+    after.payload.runs.handoff = before.payload.runs.handoff.clone();
+    after.phases.retain(|p| p.as_str() != PREPARE_PHASE);
+    if still_handed_off {
+        return;
+    }
+    if !after.phases.iter().any(|p| p.as_str() == HANDOFF_PHASE) {
+        after.phases = before.phases.clone();
+    }
+    after.payload.runs.run = before.payload.runs.run.clone();
+    if let PhaseState::InPhase { name, .. } = &mut after.phase {
+        *name = HANDOFF_PHASE.into();
+    }
+    if let Some(park) = after.park.as_mut() {
+        match &mut park.reason {
+            ParkReason::Failed { phase, .. } | ParkReason::NeedsPerson { phase, .. }
+                if phase.as_ref().is_some_and(|p| p.as_str() == RUN_PHASE) =>
+            {
+                *phase = Some(HANDOFF_PHASE.into());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether `item`'s plan has the `prepare` phase (#4217). One stored before it, or in a repo

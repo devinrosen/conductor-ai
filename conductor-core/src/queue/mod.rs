@@ -222,13 +222,19 @@ pub enum QueueState {
     /// Closed as already fixed (#3891): finished, with no PR merged. Counts as done for the
     /// items that wait on it, as `merged` does.
     Closed,
+    /// Its ticket run is approved and a `[[queue.finish_on_approve]]` rule matched (#4076): the
+    /// queue's work is done, after the rule's workflow when it has one, and a person merges the
+    /// open PR. Finished, but not done: the items that wait on it wait for that PR to merge, and
+    /// it becomes `merged` when it does.
+    #[serde(rename = "handed_off")]
+    HandedOff,
     Parked,
     Failed,
     Cancelled,
 }
 
 impl QueueState {
-    pub const ALL: [QueueState; 13] = [
+    pub const ALL: [QueueState; 14] = [
         QueueState::Pending,
         QueueState::Ready,
         QueueState::Running,
@@ -239,6 +245,7 @@ impl QueueState {
         QueueState::Merging,
         QueueState::Merged,
         QueueState::Closed,
+        QueueState::HandedOff,
         QueueState::Parked,
         QueueState::Failed,
         QueueState::Cancelled,
@@ -256,6 +263,7 @@ impl QueueState {
             QueueState::Merging => "merging",
             QueueState::Merged => "merged",
             QueueState::Closed => "closed",
+            QueueState::HandedOff => "handed_off",
             QueueState::Parked => "parked",
             QueueState::Failed => "failed",
             QueueState::Cancelled => "cancelled",
@@ -306,11 +314,12 @@ impl QueueState {
     }
 
     /// Done with, and nobody has to act: `queue status` and `conductor_queue_status` hide these
-    /// items by default. A parked or failed item isn't finished, because it needs a person.
+    /// items by default. A parked or failed item isn't finished, because it needs a person. A
+    /// handed-off one is, though its PR is still open (#4076).
     pub fn is_finished(self) -> bool {
         matches!(
             self,
-            QueueState::Merged | QueueState::Closed | QueueState::Cancelled
+            QueueState::Merged | QueueState::Closed | QueueState::HandedOff | QueueState::Cancelled
         )
     }
 
@@ -495,6 +504,10 @@ pub struct QueueItem {
     /// out. Not in the JSON.
     #[serde(skip_serializing)]
     pub done_blockers: Vec<String>,
+    /// The reason of the `[[queue.finish_on_approve]]` rule an item that is `handed_off` (#4076)
+    /// matched: why a person merges its PR. Not in the JSON when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handed_off: Option<String>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -1793,6 +1806,10 @@ pub struct QueueStatusItem {
     /// has it; it is absent for the other states.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Why a person merges the PR of a `handed_off` item (#4076): the reason of the
+    /// `[[queue.finish_on_approve]]` rule it matched. Absent for any other item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handed_off: Option<String>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -2030,6 +2047,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             send_backs,
             // Left out of `waiting_on` already.
             done_blockers: _,
+            handed_off,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -2076,6 +2094,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             check,
             send_backs,
             cost_usd: *cost_usd,
+            handed_off,
         }
     }
 }

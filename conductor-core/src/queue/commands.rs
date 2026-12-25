@@ -249,6 +249,11 @@ pub fn approve_item(
                  merges or closes",
                 hold_reason(&item).unwrap_or("no reason given")
             ),
+            _ if item.state == QueueState::HandedOff => format!(
+                "it is handed off, and a person merges its PR ({}); it becomes merged when the PR \
+                 merges",
+                item.handed_off.as_deref().unwrap_or("no reason given")
+            ),
             _ if check::awaits_check(&item) => {
                 "it is waiting for its check that the ticket is ready".to_string()
             }

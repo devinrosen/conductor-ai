@@ -185,6 +185,7 @@ pub fn state_default(state: QueueState) -> (QueueStage, &'static str) {
         QueueState::Merging => (S::Merging, "Merging"),
         QueueState::Merged => (S::Done, "Merged"),
         QueueState::Closed => (S::Done, "Closed as already fixed"),
+        QueueState::HandedOff => (S::Done, "Handed off"),
         QueueState::Parked | QueueState::Failed => (S::Failed, "Failed"),
         QueueState::Cancelled => (S::Cancelled, "Cancelled"),
     }
@@ -234,7 +235,9 @@ pub fn stage(e: &StatusEntry) -> QueueStage {
 pub fn stage_at(e: &StatusEntry, now: DateTime<Utc>) -> QueueStage {
     let i = &e.item;
     match i.state {
-        QueueState::Merged | QueueState::Closed => return QueueStage::Done,
+        QueueState::Merged | QueueState::Closed | QueueState::HandedOff => {
+            return QueueStage::Done
+        }
         QueueState::Cancelled => return QueueStage::Cancelled,
         _ => {}
     }
@@ -315,8 +318,13 @@ pub fn display(e: &StatusEntry) -> QueueDisplay {
 /// [`display`] at `now`.
 pub fn display_at(e: &StatusEntry, now: DateTime<Utc>) -> QueueDisplay {
     let stage = stage_at(e, now);
+    // A handed-off item says why a person merges its PR (#4076).
+    let label = match (&e.item.state, &e.item.handed_off) {
+        (QueueState::HandedOff, Some(reason)) => format!("Handed off: {reason}"),
+        _ => label_at(e, now).to_string(),
+    };
     QueueDisplay {
-        label: label_at(e, now).to_string(),
+        label,
         detail: waits_on_at(e, now),
         tone: tone(e, stage),
         icon: icon(e, stage),
@@ -577,6 +585,7 @@ mod tests {
             base_conflict: None,
             send_backs: Vec::new(),
             done_blockers: Vec::new(),
+            handed_off: None,
         }
     }
 
@@ -699,6 +708,7 @@ mod tests {
                 QueueState::Merging => (S::Merging, "Merging"),
                 QueueState::Merged => (S::Done, "Merged"),
                 QueueState::Closed => (S::Done, "Closed as already fixed"),
+                QueueState::HandedOff => (S::Done, "Handed off"),
                 QueueState::Parked | QueueState::Failed => (S::Failed, "Failed"),
                 QueueState::Cancelled => (S::Cancelled, "Cancelled"),
             };

@@ -698,6 +698,17 @@ pub(super) fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -
 /// Refuse an item that didn't fail (or wasn't found already fixed).
 pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
+    // Nothing failed: its queue work is done, and a person merges its PR (#4076).
+    if item.state == QueueState::HandedOff {
+        return Err(refusal(
+            RetryRefusalReason::NotFailed,
+            format!(
+                "{label} is handed off: a person merges its PR ({}); it becomes merged when the \
+                 PR merges, and fails if the PR is closed without merging",
+                item.handed_off.as_deref().unwrap_or("no reason given")
+            ),
+        ));
+    }
     match park_kind(item) {
         Some(
             ParkKind::Failed
