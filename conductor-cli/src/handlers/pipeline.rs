@@ -64,6 +64,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             stage,
             summary,
             defer,
+            passed_suites,
             base,
             repo,
             config,
@@ -71,6 +72,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             stage,
             summary,
             defer,
+            passed_suites,
             base,
             repo.as_deref(),
             config.as_deref(),
@@ -1129,6 +1131,8 @@ fn handle_quick_check(
         summary: false,
         defer: false,
         compute_places: compute_places(),
+        passed_suites: None,
+        run_id: None,
     };
     match pipeline::run_quick(&opts, since) {
         pipeline::QuickOutcome::Result(r) => {
@@ -1151,10 +1155,12 @@ fn handle_quick_check(
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
 /// schema, 2 for `--defer` without `--stage device`, 143 when a signal cancelled the run.
+/// `--passed-suites` is checked against the run in `$CONDUCTOR_WORKFLOW_RUN_ID` (#4410).
 pub fn handle_verify(
     stage: Option<VerifyStageArg>,
     summary: bool,
     defer: bool,
+    passed_suites: Option<String>,
     base: Option<String>,
     repo: Option<&Path>,
     config: Option<&Path>,
@@ -1179,6 +1185,10 @@ pub fn handle_verify(
         summary,
         defer,
         compute_places: compute_places(),
+        passed_suites,
+        run_id: std::env::var(conductor_core::workflow::step_env::RUN_ID_ENV)
+            .ok()
+            .filter(|v| !v.is_empty()),
     };
     match pipeline::run_verify(&opts) {
         pipeline::VerifyOutcome::Result(r) => {
@@ -1704,7 +1714,7 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, true, None, None, None).unwrap(),
+                handle_verify(stage, false, true, None, None, None, None).unwrap(),
                 2,
                 "--defer with {stage:?}"
             );

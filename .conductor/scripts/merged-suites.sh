@@ -40,6 +40,12 @@
 # the suites that passed, `- \`<check>\`: \`<command>\` (<summary>)`; empty when none ran) and
 # suites_head (the head they ran on; empty when none ran). The verify-acceptance brief reads the
 # last two: on that head it records each passing suite as a check and doesn't run it again.
+# Always emits suites_passed_record (#4410) too: JSON {"run", "step", "head", "suites"}, the
+# run and step from CONDUCTOR_WORKFLOW_RUN_ID and CONDUCTOR_STEP, the full head and the names
+# of the suites that passed, as verify names its checks. It is empty when none passed, on every
+# early exit, and when the tree has changes or HEAD moved by the end of the suites. merge-prepared
+# passes it to verify (VERIFY_PASSED_SUITES), which then doesn't run those suites again on the
+# same commit in the same run.
 # Also always emits verified_sha_script, the path of verified-sha.sh (#4022): a repo's
 # verify-recipe.md may run it, the verify-acceptance agent gets no CONDUCTOR_PIPELINE_BASE, and
 # in a repo that pins the pipeline base the script is only in the base cache.
@@ -75,11 +81,15 @@ BASE="${BASE_BRANCH:-}"
 # Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
 VERIFIED_SHA_SCRIPT=$(lib_path verified-sha) || VERIFIED_SHA_SCRIPT=""
 
-# emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD
+# Read here: the unset loop below keeps them, but the record names the step's own run.
+RUN_ID="${CONDUCTOR_WORKFLOW_RUN_ID:-}"
+STEP_NAME="${CONDUCTOR_STEP:-}"
+
+# emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD [PASSED_RECORD]
 emit() {
   local out
-  out=$(jq -n --arg helper "${VERIFIED_SHA_SCRIPT}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
-    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, verified_sha_script: $helper}') \
+  out=$(jq -n --arg helper "${VERIFIED_SHA_SCRIPT}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" --arg record "${6:-}" \
+    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, suites_passed_record: $record, verified_sha_script: $helper}') \
     || fail "could not write the suites result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
@@ -161,6 +171,7 @@ eval "${plan_vars}"
 
 # --- Run the matching suites -----------------------------------------------------------------
 passed_md=""
+passed_names='[]'
 ran=""
 skipped=""
 failed_n=0
@@ -180,6 +191,8 @@ while [ "${i}" -lt "${tw_count}" ]; do
     ran="${ran:+${ran}; }${name}: ${TW_SUMMARY}"
     passed_md="${passed_md:+${passed_md}
 }- \`${name}\`: \`${cmd}\` (${TW_SUMMARY})"
+    passed_names=$(jq -c --arg n "${name}" '. + [$n]' <<< "${passed_names}") \
+      || fail "could not list the suites that passed"
     checks=$(jq -c --arg c "${name}" --arg e "${TW_SUMMARY} on ${HEAD:0:7} after the base merge" \
       '. + [{command: $c, result: "pass", excerpt: $e}]' <<< "${checks}") \
       || fail "could not build the suite report for ${name}"
@@ -203,8 +216,17 @@ context="Path-triggered suites on ${HEAD:0:7} after the base merge (changes sinc
 suites_head="${HEAD}"
 [ -n "${ran}" ] || suites_head=""
 
+# The suites that passed, for verify in the same run (#4410): only on a clean tree still on HEAD.
+record=""
+if [ "${passed_names}" != '[]' ] && [ -z "$(git status --porcelain)" ] \
+  && [ "$(git rev-parse HEAD 2> /dev/null)" = "${HEAD}" ]; then
+  record=$(jq -c -n --arg run "${RUN_ID}" --arg step "${STEP_NAME}" --arg head "${HEAD}" \
+    --argjson suites "${passed_names}" '{run: $run, step: $step, head: $head, suites: $suites}') \
+    || fail "could not write the record of the suites that passed"
+fi
+
 if [ "${failed_n}" -eq 0 ]; then
-  emit '[]' "${context}" "" "${passed_md}" "${suites_head}"
+  emit '[]' "${context}" "" "${passed_md}" "${suites_head}" "${record}"
 fi
 
 if [ "${ON_FAIL}" = "stop" ]; then
@@ -215,4 +237,4 @@ summary="A path-triggered test suite failed on ${HEAD:0:7} after the merge of ${
 report=$(jq -c -n --arg s "${summary}" --argjson checks "${checks}" \
   '{verified: false, suite_failure: true, issues: [], criteria: [], checks: $checks, summary: $s, defects: []}') \
   || fail "could not build the suite report"
-emit '["suites_failed"]' "${context} FAILED: ${fail_lines}." "${report}" "${passed_md}" "${suites_head}"
+emit '["suites_failed"]' "${context} FAILED: ${fail_lines}." "${report}" "${passed_md}" "${suites_head}" "${record}"

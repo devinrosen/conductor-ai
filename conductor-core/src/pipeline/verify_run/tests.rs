@@ -1496,6 +1496,8 @@ impl Scratch {
             summary: false,
             defer,
             compute_places: Some(2),
+            passed_suites: None,
+            run_id: None,
         };
         match run_verify_with(&opts, Reporter::silent()) {
             VerifyOutcome::Result(r) => *r,
@@ -1919,6 +1921,8 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         summary: false,
         defer: false,
         compute_places: Some(2),
+        passed_suites: None,
+        run_id: None,
     };
     let result = match run_verify_with(&opts, progress) {
         VerifyOutcome::Result(r) => *r,
@@ -1984,4 +1988,187 @@ fn the_spool_keeps_a_commands_progress_lines() {
         printed,
         format!("<<<PROGRESS>>> {{\"doing\":\"check\"}}\n{own}")
     );
+}
+
+// --- suites an earlier step of the run passed (#4410) ----------------------------------------
+
+const UI: &str = "test_when: echo ui >> ../checks.log";
+const OTHER: &str = "test_when: echo other >> ../checks.log";
+const UNMATCHED: &str = "test_when: echo unmatched >> ../checks.log";
+const UI_DEVICE: &str = "test_when: echo ui-device >> ../checks.log";
+
+/// A [`Scratch`] whose verify.toml also has two test-stage suites and one device suite that
+/// the change matches (`ios/`) and one it doesn't (`web/`); each appends its own word to the log.
+/// The config goes on `main`, merged into `feat`, so the change is still only `ios/a.swift`.
+fn passed_scratch() -> Scratch {
+    let sc = Scratch::new();
+    sc.git(&["checkout", "-q", "main"]);
+    sc.write(
+        ".conductor/verify.toml",
+        &sc.config_text(
+            r#"
+[[test_when]]
+paths = ["ios/"]
+run = "echo ui >> ../checks.log"
+
+[[test_when]]
+paths = ["ios/"]
+run = "echo other >> ../checks.log"
+
+[[test_when]]
+paths = ["web/"]
+run = "echo unmatched >> ../checks.log"
+
+[[test_when]]
+paths = ["ios/"]
+run = "echo ui-device >> ../checks.log"
+stage = "device"
+"#,
+        ),
+    );
+    sc.commit("suites");
+    sc.git(&["checkout", "-q", "feat"]);
+    sc.git(&["merge", "-q", "--no-edit", "main"]);
+    sc
+}
+
+fn passed_record(run: &str, head: &str, suites: &[&str]) -> String {
+    json!({"run": run, "step": "merged-base-suites", "head": head, "suites": suites}).to_string()
+}
+
+fn run_passed(sc: &Scratch, stage: Stage, record: &str, run_id: Option<&str>) -> VerifyResult {
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: Some(stage),
+        summary: false,
+        defer: false,
+        compute_places: Some(2),
+        passed_suites: Some(record.to_string()),
+        run_id: run_id.map(str::to_string),
+    };
+    match run_verify_with(&opts, Reporter::silent()) {
+        VerifyOutcome::Result(r) => *r,
+        other => panic!("verify ended {other:?}"),
+    }
+}
+
+fn check<'a>(r: &'a VerifyResult, name: &str) -> &'a result::CheckRecord {
+    r.checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no check {name} in {:?}", r.checks))
+}
+
+#[test]
+fn a_suite_passed_in_the_same_run_on_this_clean_head_is_reported_without_running() {
+    let sc = passed_scratch();
+    let head = sc.head();
+    let r = run_passed(
+        &sc,
+        Stage::Test,
+        &passed_record("run-1", &head, &[UI]),
+        Some("run-1"),
+    );
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("ui"), 0, "not run again");
+    let ui = check(&r, UI);
+    assert_eq!(ui.status, "pass");
+    assert_eq!(
+        ui.summary,
+        format!("passed in merged-base-suites on {}", &head[..7])
+    );
+    assert_eq!(ui.seconds, 0);
+    // Everything else runs as before: the test command, an unlisted matched suite, and an
+    // unmatched suite is skipped as usual.
+    assert_eq!(sc.ran("test"), 1);
+    assert_eq!(sc.ran("other"), 1);
+    assert_eq!(check(&r, OTHER).summary, "ok");
+    assert_eq!(sc.ran("unmatched"), 0);
+    assert_eq!(check(&r, UNMATCHED).status, "skipped");
+    assert_eq!(
+        check(&r, UNMATCHED).summary,
+        "skipped: no change under web/"
+    );
+}
+
+#[test]
+fn a_listed_unmatched_suite_stays_skipped() {
+    let sc = passed_scratch();
+    let head = sc.head();
+    let r = run_passed(
+        &sc,
+        Stage::Test,
+        &passed_record("run-1", &head, &[UNMATCHED]),
+        Some("run-1"),
+    );
+    assert_eq!(check(&r, UNMATCHED).status, "skipped");
+    assert_eq!(sc.ran("ui"), 1);
+}
+
+#[test]
+fn another_head_a_dirty_tree_or_another_run_runs_the_suite() {
+    // Another head: the commit before the suites' config.
+    let sc = passed_scratch();
+    let before = sc.git(&["rev-parse", "HEAD~1"]);
+    let r = run_passed(
+        &sc,
+        Stage::Test,
+        &passed_record("run-1", &before, &[UI]),
+        Some("run-1"),
+    );
+    assert_eq!(sc.ran("ui"), 1, "another head");
+    assert_eq!(check(&r, UI).summary, "ok");
+
+    // A tracked file changed since the commit.
+    let sc = passed_scratch();
+    let head = sc.head();
+    sc.write("README.md", "# changed\n");
+    let r = run_passed(
+        &sc,
+        Stage::Test,
+        &passed_record("run-1", &head, &[UI]),
+        Some("run-1"),
+    );
+    assert_eq!(sc.ran("ui"), 1, "a dirty tree");
+    assert_eq!(check(&r, UI).summary, "ok");
+
+    // Another run, or none (a hand run).
+    for own in [Some("run-2"), None] {
+        let sc = passed_scratch();
+        let head = sc.head();
+        let r = run_passed(&sc, Stage::Test, &passed_record("run-1", &head, &[UI]), own);
+        assert_eq!(sc.ran("ui"), 1, "run {own:?}");
+        assert_eq!(check(&r, UI).summary, "ok");
+    }
+
+    // An unreadable or unfilled record.
+    for raw in ["not json", "{{suites_passed_record}}", ""] {
+        let sc = passed_scratch();
+        let r = run_passed(&sc, Stage::Test, raw, Some("run-1"));
+        assert_eq!(sc.ran("ui"), 1, "record {raw:?}");
+        assert_eq!(check(&r, UI).summary, "ok");
+    }
+}
+
+#[test]
+fn a_device_suite_passed_in_the_same_run_is_reported_without_running() {
+    let sc = passed_scratch();
+    let head = sc.head();
+    let r = run_passed(
+        &sc,
+        Stage::Device,
+        &passed_record("run-1", &head, &[UI_DEVICE]),
+        Some("run-1"),
+    );
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("ui-device"), 0);
+    assert_eq!(
+        check(&r, UI_DEVICE).summary,
+        format!("passed in merged-base-suites on {}", &head[..7])
+    );
+    // The scratch's own device suite isn't listed and runs.
+    assert_eq!(sc.ran("device"), 1);
 }
