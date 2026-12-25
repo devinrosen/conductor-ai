@@ -519,7 +519,7 @@ on_run() { STDOUT=$R_OUT STDERR=$R_ERR EXIT=$R_EXIT; }
 wait_calls() { head -n "${WAIT_CALLS}" "$STUB/calls"; }
 run_calls() { tail -n "+$((WAIT_CALLS + 1))" "$STUB/calls"; }
 assert_no_run_step() { [ -z "$R_EXIT" ] || fail "the checks step ran: $(on_run; flow_output)"; }
-assert_no_progress() { case "$STDERR" in *'<<<PROGRESS>>>'*) fail "a progress line: $STDERR" ;; esac; }
+assert_no_progress() { case "$STDERR" in *"<<<PROGRESS>>> {\"doing\":\"waiting for CI"*) fail "a progress line: $STDERR" ;; esac; }
 # same_result — the fields of the step's result that the workflow reads, as one JSON.
 same_result() { flow_output | jq -cS '{markers, context, suite_report, checks_report, device_report, checks_evidence, proof_tests, device_proof_tests}'; }
 

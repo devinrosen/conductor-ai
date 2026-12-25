@@ -932,7 +932,11 @@ fn a_resume_goes_on_from_the_wait_step_or_the_checks_step() {
 #[test]
 fn a_run_created_before_the_split_finishes_with_its_stored_definition() {
     let d = reverify_fixture("7.6.19", &["fail-once-whole", "fail-proof"]);
-    let def = runkon_flow::dsl::parse_workflow_str(ONE_STEP_REVERIFY, "<before #4400>").unwrap();
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &without_as_and_output(ONE_STEP_REVERIFY),
+        "<before #4400>",
+    )
+    .unwrap();
     d.run_def(def, &REVERIFY_INPUTS);
     let run = d.runs_of("reverify-acceptance-fix").pop().expect("a run");
     assert_eq!(run.status, WorkflowRunStatus::Stopped, "{:?}", d.log());
