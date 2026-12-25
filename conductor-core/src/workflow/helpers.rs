@@ -202,6 +202,22 @@ pub fn format_waiting_on(waiting_on: &WaitingOn) -> (String, Option<String>) {
         WaitingOn::Resource { pool, step, .. } => {
             return (format!("pool '{pool}' (step '{step}')"), None)
         }
+        WaitingOn::Paused {
+            by,
+            reason,
+            step,
+            since,
+            ..
+        } => {
+            let why = reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            return (
+                format!("paused by {by} since {since}, before step '{step}'{why}"),
+                None,
+            );
+        }
     };
     let gate_name = &wait.gate_name;
     match &wait.kind {
@@ -283,6 +299,18 @@ mod tests {
             since: String::new(),
         });
         assert_eq!(line, "pool 'merge' (step 'merge')");
+        assert!(prompt.is_none());
+        let (line, prompt) = format_waiting_on(&WaitingOn::Paused {
+            run_id: "run1".into(),
+            by: "devin".into(),
+            reason: Some("an upgrade".into()),
+            step: "review".into(),
+            since: "2026-12-24T10:00:00Z".into(),
+        });
+        assert_eq!(
+            line,
+            "paused by devin since 2026-12-24T10:00:00Z, before step 'review': an upgrade"
+        );
         assert!(prompt.is_none());
     }
 

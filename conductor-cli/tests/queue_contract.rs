@@ -107,10 +107,19 @@ fn queue_status_json() {
         "conductor queue status --json (paused)",
         &paused,
     );
+
+    fx::pause_except(&home.conn);
+    let except = home.queue_json(&["status", "--json"], 0);
+    goldens.check(
+        "pause-except",
+        "conductor queue status --json (paused except for a ticket): runner.pause",
+        &except["runner"]["pause"],
+    );
     goldens.finish();
+    let except = json!({"runner": {"pause": except["runner"]["pause"]}});
     assert_every_field_seen(
         "conductor queue status --json",
-        &[&status, &paused],
+        &[&status, &paused, &except],
         fx::UNSET_IN_STATUS,
     );
 }

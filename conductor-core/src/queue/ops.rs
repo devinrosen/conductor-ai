@@ -77,6 +77,7 @@ use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
 use crate::tickets::{umbrella_parts, TicketSyncer};
+use crate::waits::{ResourceWait, Wait};
 use crate::workflow::engine_store::ConductorPersistence;
 use crate::workflow::step_delay::{StepDelays, StepLimits};
 
@@ -819,10 +820,40 @@ fn read_with(
         .collect();
     let known_runner = runner.as_ref().ok();
     let waits = item_waits(&entries, &runkon_waits, known_runner, &run_limits, now);
-    for (entry, wait) in entries.iter_mut().zip(waits) {
+    for ((entry, wait), runkon) in entries.iter_mut().zip(waits).zip(&runkon_waits) {
         entry.wait = wait;
+        // The item's run is paused (#3911): it waits for the resume, not for a person, and a
+        // gate it waits at asks nobody until then.
+        if let Some(RunkonWait::RunPaused(pause)) = runkon {
+            entry.person_request = None;
+            entry.wait = Some(Wait::Resource(paused_item_wait(conn, pause)));
+        }
     }
     Ok(QueueRead { entries, runner })
+}
+
+/// The wait of an item whose run is paused, from runkon's `pause`, with the step the run goes on
+/// with read from the run that paused (runkon's wait doesn't have it).
+fn paused_item_wait(conn: &Connection, pause: &runkon_queue::RunPause) -> ResourceWait {
+    let run = match crate::workflow::get_workflow_run(conn, &pause.run_id) {
+        Ok(run) => run,
+        Err(e) => {
+            tracing::warn!("reading the paused run {}: {e}", pause.run_id);
+            None
+        }
+    };
+    let step = run
+        .and_then(|run| match crate::queue::paused_wait(&run) {
+            Some(ResourceWait::Paused { step, .. }) => Some(step),
+            _ => None,
+        })
+        .unwrap_or_else(|| "(unknown)".to_string());
+    ResourceWait::Paused {
+        by: pause.by.clone(),
+        reason: pause.reason.clone(),
+        since: pause.since.clone(),
+        step,
+    }
 }
 
 // ---------------------------------------------------------------------------------------

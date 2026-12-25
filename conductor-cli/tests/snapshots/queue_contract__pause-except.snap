@@ -1,0 +1,17 @@
+{
+  "except": [
+    "alpha#3"
+  ],
+  "let_merges_finish": false,
+  "paused_runs": [
+    "<run alpha#5>",
+    "<run alpha#7>",
+    "<merge run alpha#10>",
+    "<merge run alpha#11>",
+    "<run gamma#1>",
+    "<run epsilon#1>"
+  ],
+  "reason": "one ticket first",
+  "since": "<time>",
+  "until": null
+}

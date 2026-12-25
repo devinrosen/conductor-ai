@@ -109,7 +109,8 @@ fn launch(spec: &LaunchSpec) -> CoreResult<()> {
 fn resume_spec(conn: &Connection, run_id: &str, resume: &RunResume) -> LaunchSpec {
     let from_step = match &resume.reason {
         ResumeReason::Retried { step } => step.clone(),
-        ResumeReason::Granted { .. } | ResumeReason::Died => None,
+        // A paused run goes on before the step it paused at, as a died one does.
+        ResumeReason::Granted { .. } | ResumeReason::Died | ResumeReason::Unpaused => None,
     };
     LaunchSpec::Resume {
         run_id: run_id.to_string(),

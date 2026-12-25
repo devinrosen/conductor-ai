@@ -149,6 +149,11 @@ impl RunWaits {
         if run.status.is_terminal() {
             return run_wait(None, run_usage_limit(run));
         }
+        // A paused tree (#3911) waits for its resume, not for a person: a gate it waits at
+        // stays answerable, and its answer counts after the resume.
+        if let Some(paused) = paused_wait(run) {
+            return run_wait(None, Some(paused));
+        }
         let person = person_request_for_run(conn, &run.id).unwrap_or_else(|e| {
             tracing::warn!(
                 run_id = run.id.as_str(),
@@ -174,6 +179,30 @@ impl RunWaits {
     }
 }
 
+/// The wait of a run whose tree is paused (#3911): `waiting` on `WaitingOn::Paused`, its own
+/// pause or that of a run under it, which shows on its ancestors. `None` for any other run,
+/// one whose pause was asked for but hasn't taken effect yet among them.
+pub fn paused_wait(run: &crate::workflow::WorkflowRun) -> Option<ResourceWait> {
+    if run.status != WorkflowRunStatus::Waiting {
+        return None;
+    }
+    match run.waiting_on.as_ref()? {
+        WaitingOn::Paused {
+            by,
+            reason,
+            step,
+            since,
+            ..
+        } => Some(ResourceWait::Paused {
+            by: by.clone(),
+            reason: reason.clone(),
+            since: since.clone(),
+            step: step.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// The wait a `waiting` run's own `waiting_on` gives when nothing above applies: a PR gate,
 /// which a resolver decides (`Automatic`), waits for the PR's checks or approvals. A child's
 /// wait shows on its ancestors (runkon 0.16+), so a parent waits on the same PR.
@@ -191,7 +220,10 @@ fn automatic_wait(run: &ConductorWorkflowRun) -> Option<ResourceWait> {
         {
             Some(ResourceWait::PrChecks)
         }
-        WaitingOn::Automatic(_) | WaitingOn::Person(_) | WaitingOn::Resource { .. } => None,
+        WaitingOn::Automatic(_)
+        | WaitingOn::Person(_)
+        | WaitingOn::Resource { .. }
+        | WaitingOn::Paused { .. } => None,
     }
 }
 

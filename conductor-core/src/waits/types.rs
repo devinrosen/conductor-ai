@@ -349,6 +349,16 @@ pub enum ResourceWait {
     /// Merging the new base into the approved item's PR conflicts in `files` (#4143). Its own
     /// merge run resolves the conflict at its turn, with no person.
     BaseConflict { files: Vec<String> },
+    /// The run was paused (`conductor workflow pause`, #3911) and goes on before `step` when it
+    /// is resumed. Not a failure, and nothing a person is asked for: whoever paused it (`by`,
+    /// for `reason`, since `since`) resumes it. A pause asked for while a step ran takes effect
+    /// once that step ends.
+    Paused {
+        by: String,
+        reason: Option<String>,
+        since: String,
+        step: String,
+    },
 }
 
 impl ResourceWait {
@@ -450,6 +460,18 @@ impl ResourceWait {
                 "Waiting for its turn; merging the base conflicts in {}, which its merge resolves",
                 files.join(", ")
             ),
+            Self::Paused {
+                by,
+                reason,
+                since,
+                step,
+            } => {
+                let mut line = format!("Paused by {by} since {since}, before step {step}");
+                if let Some(reason) = reason {
+                    line.push_str(&format!(": {reason}"));
+                }
+                line
+            }
         }
     }
 }
@@ -708,6 +730,21 @@ mod tests {
                     files: vec!["a.rs".into(), "b.rs".into()],
                 },
                 json!({"kind": "base_conflict", "files": ["a.rs", "b.rs"]}),
+            ),
+            (
+                ResourceWait::Paused {
+                    by: "devin".into(),
+                    reason: Some("release".into()),
+                    since: "2026-12-24T10:00:00Z".into(),
+                    step: "review".into(),
+                },
+                json!({
+                    "kind": "paused",
+                    "by": "devin",
+                    "reason": "release",
+                    "since": "2026-12-24T10:00:00Z",
+                    "step": "review",
+                }),
             ),
         ];
         for (wait, want) in cases {
@@ -996,6 +1033,12 @@ mod tests {
             ResourceWait::BaseConflict {
                 files: vec!["a.rs".into()],
             },
+            ResourceWait::Paused {
+                by: "devin".into(),
+                reason: None,
+                since: "2026-12-24T10:00:00Z".into(),
+                step: "review".into(),
+            },
         ]
     }
 
@@ -1049,6 +1092,16 @@ mod tests {
             }
             .describe(),
             "Held by the queue pause until 2026-12-17T18:00:00Z: cutting 0.34.2"
+        );
+        assert_eq!(
+            ResourceWait::Paused {
+                by: "devin".into(),
+                reason: Some("an upgrade".into()),
+                since: "2026-12-24T10:00:00Z".into(),
+                step: "review".into(),
+            }
+            .describe(),
+            "Paused by devin since 2026-12-24T10:00:00Z, before step review: an upgrade"
         );
         assert_eq!(
             ResourceWait::start_held(" the admission check:\n  over the limit\n").describe(),

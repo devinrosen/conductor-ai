@@ -525,7 +525,13 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
             .get(..19)
             .unwrap_or(&run.started_at)
             .replace('T', " ");
-        let summary_display = run.result_summary.as_deref().unwrap_or("—").to_string();
+        // A paused run (#3911) says by whom, since when, why and the step it goes on with.
+        let summary_display = match run.waiting_on.as_ref() {
+            Some(paused @ conductor_core::workflow::WaitingOn::Paused { .. }) => {
+                conductor_core::workflow::format_waiting_on(paused).0
+            }
+            _ => run.result_summary.as_deref().unwrap_or("—").to_string(),
+        };
         let run_id_short = if run.id.len() >= 8 {
             &run.id[..8]
         } else {

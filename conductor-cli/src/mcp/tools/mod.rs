@@ -62,6 +62,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_take_over_session",
     "conductor_set_base_branch",
     "conductor_cancel_run",
+    // Writes the run's pause request, and gives a run no engine holds its pause at once.
+    "conductor_pause_run",
     "conductor_dismiss_run",
     // Blocks by design until the run finishes or times out, so it must not get the read timeout.
     "conductor_wait_run",
@@ -717,6 +719,31 @@ fn all_tools() -> Vec<Tool> {
             schema(&[("run_id", "Workflow run ID to cancel", true)]),
         ),
         Tool::new(
+            "conductor_pause_run",
+            "Pause a workflow run at its next step (#3911): the step that runs finishes first \
+             (an agent step can take a while), then the run waits, paused, and its process ends. \
+             A run that waits at a gate, for a pool place or for its engine pauses at once. The \
+             pause is of the run's whole tree, kept on its root run. A gate it waits at can still \
+             be answered, and the answer counts after the resume. A second pause keeps the \
+             first. The reply names the step that finishes first, or the step the run goes on \
+             with. A paused run is neither a failure nor a wait for a person: conductor_wait_run \
+             keeps waiting through it, and its `wait` is `{kind: paused, by, reason, since, \
+             step}`. conductor_resume_run takes the pause back before it took effect, or goes on \
+             from that step on the installed conductor; a queue item's paused run is resumed by \
+             the queue runner. Refused for a run that ended or is being cancelled. Same as \
+             `conductor workflow pause`.",
+            schema_typed(&[
+                ("run_id", "string", "Workflow run ID to pause", true),
+                ("reason", "string", "Why, shown with the pause", false),
+                (
+                    "by",
+                    "string",
+                    "Who pauses it, shown with the pause (default: the user conductor runs as)",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_dismiss_run",
             "Dismiss an ended workflow run (completed, failed, stopped, needs_resume or cancelled), \
              so run lists that leave out dismissed runs drop it. A pending, running, waiting or \
@@ -1356,10 +1383,16 @@ fn all_tools() -> Vec<Tool> {
              runner still records the ones that end, resumes runs after a usage limit or a dead \
              engine and keeps its claim, but starts no ticket run and no ticket check. With \
              `let_merges_finish` it still merges approved items, so the queue drains; without \
-             it they wait too. Stored, so it holds with no runner running and outlasts \
-             conductor_queue_stop + conductor_queue_run; `for` ends it by itself. Pausing a \
-             paused queue replaces the pause. conductor_queue_status shows it as \
-             `runner.pause`. Same as `conductor queue pause`.",
+             it they wait too. With `in_flight` it also pauses the run of each item under way \
+             at its next step (conductor_pause_run), leaving a run someone had paused before \
+             as it is; conductor_queue_resume resumes exactly the runs it paused, before \
+             anything new starts. `except` leaves the named tickets out: they start, go on and \
+             merge as usual, and go first in a pool's line. Stored, so it holds with no runner \
+             running and outlasts conductor_queue_stop + conductor_queue_run; `for` ends it by \
+             itself. Pausing a paused queue replaces the pause and keeps the record of the runs \
+             it paused. conductor_queue_status shows it as `runner.pause`, and an item whose \
+             run is paused has `wait` `paused` and doesn't count as in flight. Same as \
+             `conductor queue pause`.",
             schema_typed(&[
                 (
                     "reason",
@@ -1380,12 +1413,28 @@ fn all_tools() -> Vec<Tool> {
                     "Still merge approved items while paused (default false)",
                     false,
                 ),
+                (
+                    "in_flight",
+                    "boolean",
+                    "Also pause the runs of the items under way at their next step (default \
+                     false)",
+                    false,
+                ),
+                (
+                    "except",
+                    "string",
+                    "Tickets to leave out, as `N` or `repo#N`: a comma-separated string or an \
+                     array of strings",
+                    false,
+                ),
             ]),
         ),
         Tool::new(
             "conductor_queue_resume",
-            "End the queue pause (conductor_queue_pause): the runner's next poll starts the \
-             next item. Says whether a pause was in force. Same as `conductor queue resume`.",
+            "End the queue pause (conductor_queue_pause): first resume the runs its \
+             `in_flight` paused, and no others, then the runner's next poll starts the next \
+             item. Says whether a pause was in force and which runs it resumed. Same as \
+             `conductor queue resume`.",
             schema(&[]),
         ),
         Tool::new(
@@ -2005,6 +2054,7 @@ pub(super) fn dispatch_tool(
         "conductor_take_over_session" => worktrees::tool_take_over_session(conductor, args),
         "conductor_set_base_branch" => worktrees::tool_set_base_branch(conductor, args),
         "conductor_cancel_run" => runs::tool_cancel_run(conductor, args),
+        "conductor_pause_run" => runs::tool_pause_run(conductor, args),
         "conductor_dismiss_run" => runs::tool_dismiss_run(conductor, args),
         "conductor_wait_run" => runs::tool_wait_run(conductor, args, progress),
         "conductor_list_workflows" => workflows::tool_list_workflows(conductor, args),

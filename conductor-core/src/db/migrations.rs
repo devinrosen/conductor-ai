@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 114;
+pub const LATEST_SCHEMA_VERSION: u32 = 115;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -338,7 +338,8 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_transcript_index(conn)?;
     add_run_list_indexes(conn)?;
     add_ticket_unresolved_blockers(conn)?;
-    add_milestones(conn)
+    add_milestones(conn)?;
+    add_runkon_flow_schema_10(conn)
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -381,6 +382,40 @@ fn add_indexes_if_columns_exist(
         }
         Ok(())
     })
+}
+
+/// Migration 115: what runkon-flow's schema version 10 adds to the workflow tables (#3911), the
+/// three columns of a run tree's pause request, each added only when `workflow_runs` lacks it, and
+/// flow schema 10 recorded as 109 does 8; and `conductor_queue_pause`, the parts of a queue pause
+/// that runkon's doesn't hold. Every statement is guarded, so running it again is a no-op. Only a
+/// partial schema (in a test) lacks `workflow_runs`.
+fn add_runkon_flow_schema_10(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 115, |tx| {
+        let sql = include_str!("migrations/115_runkon_flow_schema_10.sql");
+        add_runkon_flow_schema_10_to(tx, sql)
+    })
+}
+
+/// The body of migration 115, without its version check.
+fn add_runkon_flow_schema_10_to(conn: &Connection, sql: &str) -> Result<()> {
+    // The statement of `sql` that starts with `start`, up to its `;`.
+    let statement = |start: &str| -> String {
+        let from = sql.find(start).expect("migration 115 has the statement");
+        let to = sql[from..].find(';').expect("a statement ends with `;`");
+        sql[from..=from + to].to_string()
+    };
+    if table_exists(conn, "workflow_runs")? {
+        add_missing_columns(conn, "workflow_runs", sql)?;
+        if table_exists(conn, "runkon_flow_schema_versions")? {
+            conn.execute_batch(&statement(
+                "INSERT OR IGNORE INTO runkon_flow_schema_versions",
+            ))?;
+        }
+    }
+    conn.execute_batch(&statement(
+        "CREATE TABLE IF NOT EXISTS conductor_queue_pause",
+    ))?;
+    Ok(())
 }
 
 /// Migration 114: the open milestones, their tickets and the blockers of those (#4323).
@@ -5412,6 +5447,14 @@ mod tests {
         "idx_workflow_runs_status_id",
     ];
 
+    /// The columns of `table` now, for [`rows_of`] after a later migration added some.
+    fn column_list(conn: &Connection, table: &str) -> String {
+        let stmt = conn
+            .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+            .unwrap();
+        stmt.column_names().join(", ")
+    }
+
     /// Every row of `table` as text, ordered by id, over the columns `columns`.
     fn rows_of(conn: &Connection, table: &str, columns: &str) -> Vec<Vec<Option<String>>> {
         let mut stmt = conn
@@ -5589,13 +5632,15 @@ mod tests {
         assert_eq!(read_schema_version(&conn).unwrap(), 108);
         assert!(!table_exists(&conn, "workflow_step_usage").unwrap());
         assert!(!table_exists(&conn, "runkon_flow_schema_versions").unwrap());
-        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        // Migration 115 adds columns to it.
+        let run_columns = column_list(&conn, "workflow_runs");
+        let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
         let steps_before = rows_of(&conn, "workflow_run_steps", "*");
         assert_eq!((runs_before.len(), steps_before.len()), (1, 1));
 
         run(&conn).expect("109 must migrate a database of 0.40.1");
         assert_schema(&conn);
-        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(rows_of(&conn, "workflow_runs", &run_columns), runs_before);
         assert_eq!(rows_of(&conn, "workflow_run_steps", "*"), steps_before);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 0);
 
@@ -5616,7 +5661,7 @@ mod tests {
             ),
             1
         );
-        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(rows_of(&conn, "workflow_runs", &run_columns), runs_before);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 1);
     }
 
@@ -5742,7 +5787,9 @@ mod tests {
             let open: Vec<bool> = waits.iter().map(|w| w.5.is_none()).collect();
             assert_eq!(open, [false, true], "a closed wait and an open one");
         }
-        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        // Migration 115 adds columns to it.
+        let run_columns = column_list(&conn, "workflow_runs");
+        let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
         let steps_before = rows_of(&conn, "workflow_run_steps", "*");
         assert_eq!((runs_before.len(), steps_before.len()), (2, 2));
 
@@ -5756,7 +5803,7 @@ mod tests {
             assert_eq!(read(conn, usage_waits), usage);
             let with_step = "SELECT COUNT(*) FROM workflow_run_waits WHERE step_id IS NOT NULL";
             assert_eq!(count(conn, with_step), 0);
-            assert_eq!(rows_of(conn, "workflow_runs", "*"), runs_before);
+            assert_eq!(rows_of(conn, "workflow_runs", &run_columns), runs_before);
             assert_eq!(rows_of(conn, "workflow_run_steps", "*"), steps_before);
         };
         run(&conn).expect("110 must migrate a database of 0.41.0");
@@ -5919,18 +5966,32 @@ mod tests {
         for (_, name, ..) in INDEXES_112 {
             assert!(!index_exists(&conn, name), "{name}");
         }
-        let rows_before = TABLES.map(|t| rows_of(&conn, t, "*"));
+        // Migration 115 adds columns to `workflow_runs`.
+        let columns = TABLES.map(|t| (t, column_list(&conn, t)));
+        let rows = |conn: &Connection| columns.each_ref().map(|(t, c)| rows_of(conn, t, c));
+        let rows_before = rows(&conn);
         assert_eq!(rows_before.each_ref().map(Vec::len), [4, 2, 2]);
         let schema_before = schema(&conn);
 
         run(&conn).expect("112 must migrate a database of 0.42.0");
         assert_schema_112(&conn);
-        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+        assert_eq!(rows(&conn), rows_before);
         // It drops nothing. runkon's tables have migrations of their own, which may change them.
         let schema_after = schema(&conn);
         for object in &schema_before {
             let kept = if object.0.starts_with("runkon_") {
                 schema_after.iter().any(|(name, _)| *name == object.0)
+            } else if object.0 == "workflow_runs" {
+                // Migration 115 adds columns at its end.
+                let before = object
+                    .1
+                    .as_deref()
+                    .unwrap()
+                    .trim_end_matches(')')
+                    .trim_end();
+                schema_after.iter().any(|(name, sql)| {
+                    *name == object.0 && sql.as_deref().unwrap().starts_with(before)
+                })
             } else {
                 schema_after.contains(object)
             };
@@ -5948,7 +6009,7 @@ mod tests {
         run(&conn).expect("112 must add what is missing");
         assert_schema_112(&conn);
         assert_eq!(schema(&conn), schema_after);
-        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+        assert_eq!(rows(&conn), rows_before);
     }
 
     #[test]
@@ -6122,5 +6183,74 @@ mod tests {
         for table in TABLES_114 {
             assert_eq!(crate::test_helpers::count_rows(&conn, table), 0, "{table}");
         }
+    }
+
+    // ── Migration 115 (runkon-flow schema 10, the run pause) ─────────────────
+
+    const PAUSE_COLUMNS_115: [&str; 3] =
+        ["pause_requested_by", "pause_reason", "pause_requested_at"];
+
+    fn assert_schema_115(conn: &Connection) {
+        for column in PAUSE_COLUMNS_115 {
+            assert!(
+                column_exists(conn, "workflow_runs", column).unwrap(),
+                "{column}"
+            );
+        }
+        assert!(table_exists(conn, "conductor_queue_pause").unwrap());
+        let flow: i64 = conn
+            .query_row(
+                "SELECT MAX(version) FROM runkon_flow_schema_versions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flow, runkon_flow::traits::schema::FLOW_SCHEMA_VERSION);
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_115_adds_the_pause_columns_and_table_to_a_database_of_0_42_0() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 115) };
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        for column in PAUSE_COLUMNS_115 {
+            assert!(
+                !column_exists(&conn, "workflow_runs", column).unwrap(),
+                "{column}"
+            );
+        }
+        run(&conn).expect("115 must migrate a database of 0.42.0");
+        assert_schema_115(&conn);
+
+        // Again with the columns and the table there, as a database that a newer build of the
+        // pause migrated and an older one marked back: a no-op.
+        conn.execute(
+            "INSERT INTO conductor_queue_pause (id, paused_runs) VALUES (1, '[\"r1\"]')",
+            [],
+        )
+        .unwrap();
+        set_version(&conn, 114);
+        run(&conn).expect("115 must tolerate what is there");
+        assert_schema_115(&conn);
+        let kept: String = conn
+            .query_row("SELECT paused_runs FROM conductor_queue_pause", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, "[\"r1\"]", "the row is kept");
+    }
+
+    #[test]
+    fn test_migration_115_keeps_one_queue_pause_row() {
+        let conn = crate::test_helpers::create_test_conn();
+        conn.execute("INSERT INTO conductor_queue_pause (id) VALUES (1)", [])
+            .unwrap();
+        assert!(conn
+            .execute("INSERT INTO conductor_queue_pause (id) VALUES (2)", [])
+            .is_err());
     }
 }

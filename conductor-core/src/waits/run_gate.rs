@@ -24,15 +24,26 @@ impl WaitSource for GateSource {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
         let mut out = Vec::new();
         for (step, workflow_name) in person_gates_outside(conn, &live_run_ids(conn)?)? {
-            let subject = Subject::Run {
-                id: root_run_id(conn, &step.workflow_run_id)?,
-            };
+            let root = root_run_id(conn, &step.workflow_run_id)?;
+            // A paused tree's gate waits for the resume, not for a person (#3911): it can
+            // still be answered, but nobody is asked to.
+            if tree_is_paused(conn, &root)? {
+                continue;
+            }
+            let subject = Subject::Run { id: root };
             if let Some(request) = gate_request(conn, &step, &workflow_name, subject.clone())? {
                 out.push((subject, Wait::Person(request)));
             }
         }
         Ok(out)
     }
+}
+
+/// Whether the tree of the root run `root` is paused (#3911): `waiting` on a pause, its own or
+/// that of a run under it.
+pub(crate) fn tree_is_paused(conn: &Connection, root: &str) -> Result<bool> {
+    Ok(crate::workflow::get_workflow_run(conn, root)?
+        .is_some_and(|run| crate::queue::paused_wait(&run).is_some()))
 }
 
 /// The root of `run_id`'s tree: the run reached by following `parent_workflow_run_id` up. A run
@@ -250,6 +261,30 @@ mod tests {
 
     fn subject(id: &str) -> Subject {
         Subject::Run { id: id.into() }
+    }
+
+    #[test]
+    fn a_gate_of_a_paused_tree_asks_no_person() {
+        let conn = create_test_conn();
+        run(&conn, "root", "ticket-to-pr", "waiting", None);
+        run(&conn, "kid", "review", "waiting", Some("root"));
+        gate(&conn, "g", "kid", "human_approval", "waiting");
+        assert_eq!(requests(&conn).len(), 1, "asked before the pause");
+        let paused = serde_json::json!({
+            "type": "paused", "run_id": "kid", "by": "devin", "reason": null,
+            "step": "human_approval", "since": "2026-12-24T10:00:00Z",
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = ?1 WHERE id IN ('root', 'kid')",
+            [paused],
+        )
+        .unwrap();
+        assert_eq!(
+            requests(&conn),
+            [],
+            "a paused tree isn't a person's to answer"
+        );
     }
 
     #[test]

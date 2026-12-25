@@ -238,14 +238,28 @@ pub fn result_stop_reason(result: &WorkflowResult) -> Option<String> {
         .map(|c| c.reason.clone())
 }
 
-/// What a run that didn't end but waits for a place in a pool does, to follow "the workflow".
-/// `None` for a run that ended. Check it before `all_succeeded`, which is false for such a run.
+/// What a run that didn't end but waits for a place in a pool, or was paused (#3911), does, to
+/// follow "the workflow". `None` for a run that ended. Check it before `all_succeeded`, which is
+/// false for such a run.
 pub fn result_wait(result: &WorkflowResult) -> Option<String> {
     let wait = result.suspended.as_ref()?;
-    Some(format!(
-        "waits for a place in the pool {} for the step {}, and goes on by itself once it has one",
-        wait.pool, wait.step
-    ))
+    Some(match &wait.kind {
+        runkon_flow::types::SuspensionKind::Pool { pool } => format!(
+            "waits for a place in the pool {pool} for the step {}, and goes on by itself once \
+             it has one",
+            wait.step
+        ),
+        runkon_flow::types::SuspensionKind::Paused { by, reason } => format!(
+            "is paused before the step {} by {by}{}, and goes on when it is resumed \
+             (`conductor workflow resume {}`)",
+            wait.step,
+            reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default(),
+            result.workflow_run_id
+        ),
+    })
 }
 
 /// Convert a DSL `AgentRef` to the `agent_config` layer's `AgentSpec`.

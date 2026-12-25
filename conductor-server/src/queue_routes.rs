@@ -74,6 +74,35 @@ struct ListQuery {
 
 /// Answer `request` with runkon's route for it, over a queue opened for this request.
 async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
+    // The pause's two options of conductor's (#3911) aren't in runkon's body, which refuses
+    // unknown fields: they are taken out here, runkon answers the pause (and checks who may make
+    // it), and the options are applied after.
+    let (request, extras) = match take_pause_extras(request).await {
+        Ok(taken) => taken,
+        Err(response) => return *response,
+    };
+    let db_path_for_extras = state.db_path.clone();
+    // The pause in force before runkon's route changes it, to put back if the options can't be
+    // applied.
+    let before_pause = match &extras {
+        Some(_) => {
+            let path = state.db_path.clone();
+            match on_database(path, "reading the queue pause", |conn| {
+                conductor_core::queue::read_pause(conn)
+            })
+            .await
+            {
+                Ok(pause) => pause,
+                Err(response) => return *response,
+            }
+        }
+        None => None,
+    };
+    let on_pause = request.uri().path() == PAUSE;
+    let (pauses, resumes) = (
+        on_pause && request.method() == Method::PUT,
+        on_pause && request.method() == Method::DELETE,
+    );
     // HEAD's answer has no body to add to. A change that was made is answered as runkon answers
     // it, a retry with a `message` too: a detail that couldn't be read is null then, and must not
     // report the change as failed.
@@ -113,6 +142,15 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     if response.status() != StatusCode::OK {
         return response;
     }
+    if let Some(extras) = extras {
+        return with_pause_extras(response, extras, before_pause, db_path_for_extras).await;
+    }
+    if pauses {
+        return without_old_exceptions(response, db_path_for_extras).await;
+    }
+    if resumes {
+        return with_own_pause_ended(response, db_path_for_extras).await;
+    }
     if !reads {
         return with_retry_message(response, queue).await;
     }
@@ -127,6 +165,227 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     } else {
         response
     }
+}
+
+/// The path of the pause.
+const PAUSE: &str = "/api/queue/pause";
+
+/// What `PUT /api/queue/pause` asks for beside runkon's own fields (#3911).
+struct PauseExtras {
+    in_flight: bool,
+    except: Vec<String>,
+    /// runkon's fields (`reason`, `until`, `allow`), for the pause conductor stores itself.
+    wire: serde_json::Value,
+}
+
+/// A refused request, as runkon refuses one.
+fn refusal(message: &str) -> Response {
+    let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// `request`, without the pause's `in_flight` and `except`, and those. A body that isn't a pause
+/// with one of them goes on as it is, for runkon to answer. An option of the wrong type is a 400.
+async fn take_pause_extras(
+    request: Request,
+) -> Result<(Request, Option<PauseExtras>), Box<Response>> {
+    if request.method() != Method::PUT || request.uri().path() != PAUSE {
+        return Ok((request, None));
+    }
+    let (head, body) = request.into_parts();
+    let bytes = to_bytes(body, LIST_LIMIT)
+        .await
+        .map_err(|e| Box::new(failed("reading the pause", e)))?;
+    let rebuilt = move |bytes: Vec<u8>| {
+        let mut head = head;
+        head.headers.remove(header::CONTENT_LENGTH);
+        Request::from_parts(head, Body::from(bytes))
+    };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&bytes) else {
+        return Ok((rebuilt(bytes.to_vec()), None));
+    };
+    if !fields.contains_key("in_flight") && !fields.contains_key("except") {
+        return Ok((rebuilt(bytes.to_vec()), None));
+    }
+    let in_flight = match fields.remove("in_flight") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => return Err(Box::new(refusal("`in_flight` must be true or false"))),
+    };
+    let except = match fields.remove("except") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<String>>(value).map_err(|_| {
+            Box::new(refusal(
+                "`except` must be a list of tickets, such as [\"12\"]",
+            ))
+        })?,
+    };
+    let wire = serde_json::Value::Object(fields);
+    let json = serde_json::to_vec(&wire).map_err(|e| Box::new(failed("reading the pause", e)))?;
+    Ok((
+        rebuilt(json),
+        Some(PauseExtras {
+            in_flight,
+            except,
+            wire,
+        }),
+    ))
+}
+
+/// runkon's answer, read: its parts and its body.
+async fn read_answer(
+    answered: Response,
+    what: &str,
+) -> Result<(axum::http::response::Parts, axum::body::Bytes), Box<Response>> {
+    let (parts, body) = answered.into_parts();
+    // Without a limit: the body is in memory already.
+    match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => Ok((parts, bytes)),
+        Err(e) => Err(Box::new(failed(
+            &format!("reading runkon's answer to {what}"),
+            e,
+        ))),
+    }
+}
+
+/// `work` on a connection of its own to the database at `db_path`, off the async threads. A
+/// refusal of conductor's is a 400, any other failure a 500 that `what` names in the log.
+async fn on_database<T: Send + 'static>(
+    db_path: std::path::PathBuf,
+    what: &str,
+    work: impl FnOnce(&rusqlite::Connection) -> conductor_core::error::Result<T> + Send + 'static,
+) -> Result<T, Box<Response>> {
+    let done = tokio::task::spawn_blocking(move || {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        work(&conn)
+    })
+    .await;
+    match done {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(ConductorError::InvalidInput(message))) => Err(Box::new(refusal(&message))),
+        Ok(Err(e)) => Err(Box::new(failed(what, e))),
+        Err(e) => Err(Box::new(failed(&format!("{what} didn't finish"), e))),
+    }
+}
+
+/// runkon's answer `bytes`, with the fields `edit` changes.
+fn with_answer_fields(
+    parts: axum::http::response::Parts,
+    bytes: &[u8],
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Response {
+    match with_fields(bytes, edit) {
+        Ok(json) => rewritten(parts, json),
+        Err(e) => unchanged(parts, bytes, e),
+    }
+}
+
+/// runkon's answer to a pause, once `extras` are applied: the answer adds `paused_runs` (the runs
+/// `in_flight` paused, each with the step that finishes first), `kept_runs` (those that had a pause
+/// already) and `unknown_except`.
+///
+/// runkon has stored its pause already. When the rest can't be applied, runkon's pause is put back
+/// as it was, so a failed request doesn't leave a blanket pause in force.
+async fn with_pause_extras(
+    answered: Response,
+    extras: PauseExtras,
+    before: Option<conductor_core::queue::QueuePause>,
+    db_path: std::path::PathBuf,
+) -> Response {
+    let (parts, bytes) = match read_answer(answered, "a pause").await {
+        Ok(read) => read,
+        Err(response) => return *response,
+    };
+    let paused = on_database(db_path, "pausing the runs", move |conn| {
+        let now = chrono::Utc::now();
+        let request = conductor_core::queue::PauseRequest::from_wire(
+            extras.wire,
+            now,
+            extras.in_flight,
+            extras.except,
+        )
+        .ok_or_else(|| ConductorError::InvalidInput("the pause can't be read".into()))?;
+        conductor_core::queue::pause_queue_reporting(conn, &request, now).inspect_err(|_| {
+            if let Err(e) = conductor_core::queue::restore_pause(conn, before.as_ref(), now) {
+                tracing::warn!("/api/queue: putting the earlier pause back: {e}");
+            }
+        })
+    })
+    .await;
+    let paused = match paused {
+        Ok(paused) => paused,
+        Err(response) => return *response,
+    };
+    with_answer_fields(parts, &bytes, |answer| {
+        answer.insert(
+            "paused_runs".to_string(),
+            serde_json::to_value(&paused.paused).unwrap_or_default(),
+        );
+        answer.insert(
+            "kept_runs".to_string(),
+            serde_json::to_value(&paused.kept).unwrap_or_default(),
+        );
+        answer.insert(
+            "unknown_except".to_string(),
+            serde_json::to_value(&paused.unknown_except).unwrap_or_default(),
+        );
+    })
+}
+
+/// runkon's answer to a pause of the whole queue, once the tickets an earlier pause left out are
+/// forgotten.
+async fn without_old_exceptions(answered: Response, db_path: std::path::PathBuf) -> Response {
+    match on_database(db_path, "replacing the earlier pause", |conn| {
+        conductor_core::queue::drop_pause_exceptions(conn)
+    })
+    .await
+    {
+        Ok(()) => answered,
+        Err(response) => *response,
+    }
+}
+
+/// runkon's answer to the end of the pause, once conductor's part has ended too (#3911), as
+/// `conductor queue resume` ends it: the runs `in_flight` paused are resumed, and a pause with
+/// `except`, which runkon doesn't know, is lifted. The answer adds `resumed_runs` (and
+/// `failed_runs`, when a run couldn't be resumed), and `cleared` is such a pause when it was the
+/// one in force. runkon answers first because it checks who may make the change.
+async fn with_own_pause_ended(answered: Response, db_path: std::path::PathBuf) -> Response {
+    let (parts, bytes) = match read_answer(answered, "a resume").await {
+        Ok(read) => read,
+        Err(response) => return *response,
+    };
+    let resumed = on_database(db_path, "resuming the queue", |conn| {
+        let resumed = conductor_core::queue::resume_queue_reporting(conn, chrono::Utc::now())?;
+        let cleared = resumed.pause.as_ref().and_then(|pause| {
+            pause
+                .to_wire()
+                .inspect_err(|e| tracing::warn!("/api/queue: showing the cleared pause: {e}"))
+                .ok()
+        });
+        Ok((resumed, cleared))
+    })
+    .await;
+    let (resumed, cleared) = match resumed {
+        Ok(done) => done,
+        Err(response) => return *response,
+    };
+    with_answer_fields(parts, &bytes, |answer| {
+        let cleared_by_runkon = answer.get("cleared").is_some_and(|c| !c.is_null());
+        if let Some(cleared) = cleared.filter(|_| !cleared_by_runkon) {
+            answer.insert("cleared".to_string(), cleared);
+        }
+        answer.insert(
+            "resumed_runs".to_string(),
+            serde_json::to_value(&resumed.resumed_runs).unwrap_or_default(),
+        );
+        if !resumed.failed_runs.is_empty() {
+            answer.insert(
+                "failed_runs".to_string(),
+                serde_json::to_value(&resumed.failed_runs).unwrap_or_default(),
+            );
+        }
+    })
 }
 
 /// runkon's list, with the fields of `summary` beside its own.

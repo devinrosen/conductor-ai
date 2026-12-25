@@ -898,6 +898,7 @@ pub fn pause(conn: &Connection) {
         reason: Some("cutting a release".into()),
         for_: Some("2h".into()),
         let_merges_finish: false,
+        ..Default::default()
     };
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
     size_pools(conn);
@@ -906,6 +907,18 @@ pub fn pause(conn: &Connection) {
     queue::fill_pool(conn, &simulator, &process);
     queue::runner::request_stop(conn).unwrap();
     queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));
+}
+
+/// A pause with both of conductor's options (#3911): it leaves out a ticket and pauses the runs
+/// under way. It replaces the one of [`pause`].
+pub fn pause_except(conn: &Connection) {
+    let request = queue::PauseRequest {
+        reason: Some("one ticket first".into()),
+        in_flight: true,
+        except: vec![READY.into()],
+        ..Default::default()
+    };
+    queue::pause_queue(conn, &request, Utc::now()).unwrap();
 }
 
 /// Assignments set live (#4086): `review-pr` runs started outside the queue use the agents' pool

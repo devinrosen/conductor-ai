@@ -1477,7 +1477,7 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer, a queue retry, a queue recheck or a resume was refused. Only on those\nrefusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled).",
+            "description": "Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on\nthose refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled). A\npause: `run_not_pausable` (the run has ended or is being cancelled).",
             "type": [
               "string",
               "null"
@@ -3174,6 +3174,19 @@
         ],
         "type": "object"
       },
+      "PauseWorkflowRequest": {
+        "description": "The body of POST /api/workflows/runs/{id}/pause.",
+        "properties": {
+          "reason": {
+            "description": "Why, shown with the pause.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Paused": {
         "description": "What [`QueueOps::pause`] did.",
         "properties": {
@@ -4058,9 +4071,23 @@
       "QueuePause": {
         "description": "A pause in force: `conductor queue pause`, `conductor_queue_pause` or `PUT /api/queue/pause`.",
         "properties": {
+          "except": {
+            "description": "The tickets the pause leaves out (`--except`, #3911), as given: `N` or `repo#N`. They start,\ngo on and merge as usual. Empty for a pause of the whole queue.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "let_merges_finish": {
             "description": "Approved items still merge while paused, so the queue drains. Without it they wait too.",
             "type": "boolean"
+          },
+          "paused_runs": {
+            "description": "The runs `--in-flight` paused (#3911), which `queue resume` resumes. A run a person had\npaused before isn't among them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "reason": {
             "description": "Why the queue is paused, as the person who paused it said.",
@@ -5513,6 +5540,39 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "The run was paused (`conductor workflow pause`, #3911) and goes on before `step` when it\nis resumed. Not a failure, and nothing a person is asked for: whoever paused it (`by`,\nfor `reason`, since `since`) resumes it. A pause asked for while a step ran takes effect\nonce that step ends.",
+            "properties": {
+              "by": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "paused"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "since": {
+                "type": "string"
+              },
+              "step": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "by",
+              "since",
+              "step",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -5724,6 +5784,58 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RunPause": {
+        "description": "What [`pause_run`] did (#3911). The CLI, MCP and API answer with it.",
+        "properties": {
+          "already_requested": {
+            "description": "Whether a pause had been asked for already. The first one is kept, with its `by`,\n`reason` and `since`.",
+            "type": "boolean"
+          },
+          "by": {
+            "description": "Who asked for the pause in force.",
+            "type": "string"
+          },
+          "in_effect": {
+            "description": "Whether the run is paused now: `true` for a run that waited at a gate, for a pool place or\nfor a usage reset, which pauses at once. `false` while a step runs: the run pauses once it\nends.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "For a person: what happens now.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, when they said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The root of the tree that was paused: the pause holds for every run under it.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When it was asked for (RFC 3339).",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step that finishes first when `in_effect` is false; the step the run goes on with\nwhen it is resumed when `in_effect` is true. `None` when none is known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run_id",
+          "in_effect",
+          "already_requested",
+          "by",
+          "since",
+          "message"
+        ],
         "type": "object"
       },
       "RunSize": {
@@ -5972,6 +6084,36 @@
           }
         ]
       },
+      "RunkonRunPause": {
+        "description": "The pause of an item's run, from its `WaitingOn::Paused`.",
+        "properties": {
+          "by": {
+            "description": "Who paused it.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, when they said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run where the pause took effect: the phase's run or a run under it.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the pause took effect, as an RFC 3339 UTC timestamp.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "by",
+          "since"
+        ],
+        "type": "object"
+      },
       "RunkonWait": {
         "description": "What an item waits for.",
         "oneOf": [
@@ -6123,6 +6265,29 @@
               "wait"
             ],
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunkonRunPause",
+                "description": "A person paused the run of the item's phase: the item keeps its phase, gives back\nits place, and waits until the run is resumed. Not a park."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "run_paused"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A person paused the run of the item's phase: the item keeps its phase, gives back\nits place, and waits until the run is resumed. Not a park."
           },
           {
             "description": "The host doesn't let the item start its next phase yet\n([`QueueHost::may_start`](crate::QueueHost::may_start)).",
@@ -9547,7 +9712,7 @@
         "x-localhost-only": true
       },
       "put": {
-        "description": "Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered from getting a place. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before.",
+        "description": "Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered from getting a place. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The answer then has `paused_runs`, `kept_runs` and `unknown_except`. Clearing the pause also resumes the runs that `in_flight` paused, and its answer lists them in `resumed_runs`.",
         "operationId": "queue.pause",
         "requestBody": {
           "content": {
@@ -12648,6 +12813,70 @@
           "workflows"
         ],
         "x-localhost-only": true
+      }
+    },
+    "/api/workflows/runs/{id}/pause": {
+      "post": {
+        "description": "The step that runs finishes first (#3911), then the run waits, paused, and its process ends.\nThe pause is of the run's whole tree, kept on its root, and it isn't a failure or a wait for a\nperson. `POST /api/workflows/runs/{id}/resume` takes it back before it took effect, or goes on\nfrom the step the run paused before. Who pauses is the user the server runs as.",
+        "operationId": "pause_workflow_run",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseWorkflowRequest"
+              }
+            }
+          },
+          "description": "Why the run is paused",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPause"
+                }
+              }
+            },
+            "description": "The pause is asked for: `in_effect` says whether the run is paused already (it waited at a gate, for a pool place or for its engine) or pauses once its step `step` ends; `already_requested` that an earlier pause is kept, whose `by`, `reason` and `since` the answer gives"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed: the run has ended or is being cancelled (`code` is `run_not_pausable`)"
+          }
+        },
+        "summary": "Pause a workflow run at its next step.",
+        "tags": [
+          "workflows"
+        ]
       }
     },
     "/api/workflows/runs/{id}/resume": {

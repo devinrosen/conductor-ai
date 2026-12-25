@@ -129,6 +129,11 @@ pub(super) fn tool_queue_pause(
             .filter(|f| !f.trim().is_empty())
             .map(str::to_string),
         let_merges_finish: get_bool_arg(args, "let_merges_finish"),
+        in_flight: get_bool_arg(args, "in_flight"),
+        except: match get_list_arg(args, "except") {
+            Ok(except) => except,
+            Err(e) => return tool_err(e),
+        },
     };
     match crate::queue_host::pause(&conductor.conn, &request) {
         Ok(message) => tool_ok(message),

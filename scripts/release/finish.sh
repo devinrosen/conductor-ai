@@ -2,7 +2,7 @@
 # Steps after the `release/X.Y.Z` -> `main` release PR merges.
 #
 # Usage:
-#   scripts/release/finish.sh [--dry-run] <version>
+#   scripts/release/finish.sh [--dry-run] [--in-flight] <version>
 #     e.g. scripts/release/finish.sh 0.21.1
 #
 # Run it from the main checkout, on `main`, with no uncommitted changes to tracked files.
@@ -57,9 +57,18 @@
 #      `claude plugin marketplace update conductor-ai` and
 #      `claude plugin update conductor@conductor-ai`, and check the plugin is at X.Y.Z.
 #      Steps 1-3 run before the pause, so the wait for the Release workflow holds nothing.
+#      With --in-flight the pause is `conductor queue pause --in-flight --reason "installing
+#      X.Y.Z"` instead: the runs of the items under way pause at their next step, rather than
+#      running to their end, and approved items wait. The wait is then only for the steps that
+#      run to end, since a paused item doesn't count as in flight. After the install, `conductor
+#      queue resume` resumes exactly the runs that pause paused, on the new conductor, and its
+#      output, which lists them, is printed. A queue paused before finish.sh keeps its pause, and
+#      --in-flight changes nothing then.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, and restart each stale
 #      server step 4 reported (a manual step, not a leftover), plus anything steps 1-4 could not
 #      do (a missing `claude` or a failed plugin update included).
+#
+# --in-flight: see step 4.
 #
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
 # prints each action it would take instead of taking it, the plugin commands included.
@@ -79,15 +88,20 @@ self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-  echo "usage: $0 [--dry-run] <version>   (e.g. 0.21.1)" >&2
+  echo "usage: $0 [--dry-run] [--in-flight] <version>   (e.g. 0.21.1)" >&2
+  echo "  --dry-run    print what it would do, and do nothing but the read-only checks" >&2
+  echo "  --in-flight  pause the queue's runs in flight at their next step for the install," >&2
+  echo "               instead of waiting for them to end; queue resume resumes them after it" >&2
   exit 2
 }
 
 dry=0
+in_flight=0
 v=
 for arg in "$@"; do
   case $arg in
     --dry-run) dry=1 ;;
+    --in-flight) in_flight=1 ;;
     -*) usage ;;
     *) [[ -z $v ]] || usage; v=$arg ;;
   esac
@@ -300,12 +314,24 @@ queue_wait_secs=$(number_env FINISH_QUEUE_WAIT_SECS 1800)
 queue_poll_secs=$(number_env FINISH_QUEUE_POLL_SECS 10)
 runner_stop_secs=$(number_env FINISH_RUNNER_STOP_SECS 120)
 
-# The items `in_flight` counts, as `repo#ticket (state)`.
+# The items `in_flight` counts, as `repo#ticket (state)`. An item whose run is paused
+# (`queue pause --in-flight`, `workflow pause`) isn't in flight.
 in_flight_jq='[ (.items // [])[]
   | select(.state == "running" or .state == "merging" or .state == "approved"
            or ((.check // {}).state == "checking"))
+  | select((try .wait.resource.kind catch null) != "paused")
   | "\(.repo)#\(.ticket) (\(if (.check // {}).state == "checking" then "check running" else .state end))" ]
   | join(", ")'
+
+# The pause around the install (step 4), and what the wait is for.
+if [[ $in_flight == 1 ]]; then
+  pause_flag=--in-flight
+  pause_desc="pausing the runs in flight at their next step"
+else
+  pause_flag=--let-merges-finish
+  pause_desc="letting approved merges finish"
+fi
+pause_cmd="conductor queue pause $pause_flag --reason \"installing $v\""
 
 # read_queue — sets q to `conductor queue status --json`, and q_paused, q_in_flight and
 # q_running (true/false) from it. Returns 1 when the status can't be read.
@@ -553,17 +579,22 @@ if [[ $dry == 1 ]]; then
     echo "queue: paused $q_paused, in flight $q_in_flight, runner running $q_running"
     if [[ $q_paused == true ]]; then
       echo "[dry-run] the queue is already paused; would keep that pause and not resume it"
+      [[ $in_flight == 0 ]] || echo "[dry-run] --in-flight changes nothing: the runs in flight would not be paused"
     else
-      echo "[dry-run] would run: conductor queue pause --let-merges-finish --reason \"installing $v\""
+      echo "[dry-run] would run: $pause_cmd"
     fi
     busy=$(jq -r "$in_flight_jq" <<<"$q" 2>/dev/null) || busy=
-    echo "[dry-run] would wait up to ${queue_wait_secs}s for nothing in flight${busy:+ (now: $busy)}"
+    if [[ $in_flight == 1 && $q_paused != true ]]; then
+      echo "[dry-run] would wait up to ${queue_wait_secs}s for the runs in flight to pause at their next step${busy:+ (now in flight: $busy)}"
+    else
+      echo "[dry-run] would wait up to ${queue_wait_secs}s for nothing in flight${busy:+ (now: $busy)}"
+    fi
     warn_live_runs
     [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue stop, and wait for the runner to exit"
   else
     q_paused=false
     q_running=false
-    echo "[dry-run] could not read the queue status; would pause the queue (conductor queue pause --let-merges-finish --reason \"installing $v\") and wait for nothing in flight"
+    echo "[dry-run] could not read the queue status; would pause the queue ($pause_cmd) and wait for nothing in flight"
   fi
   echo "[dry-run] would run: ./install-cli.sh"
   dry_run_agent
@@ -574,7 +605,13 @@ if [[ $dry == 1 ]]; then
   else
     echo "[dry-run] would skip conductor pipeline fetch $v (release assets missing)"
   fi
-  [[ $q_paused == true ]] || echo "[dry-run] would run: conductor queue resume"
+  if [[ $q_paused != true ]]; then
+    if [[ $in_flight == 1 ]]; then
+      echo "[dry-run] would run: conductor queue resume, which resumes the runs the pause paused, and print what it resumed"
+    else
+      echo "[dry-run] would run: conductor queue resume"
+    fi
+  fi
   echo "[dry-run] would run: claude plugin marketplace update $marketplace"
   echo "[dry-run] would run: claude plugin update $plugin"
   if command -v claude >/dev/null; then
@@ -593,11 +630,12 @@ else
   runner_was_running=$q_running
   if [[ $q_paused == true ]]; then
     echo "the queue is already paused; keeping that pause (finish.sh won't end it)"
+    [[ $in_flight == 0 ]] || echo "--in-flight changes nothing: the runs in flight are not paused, and finish.sh waits for them"
   else
-    conductor queue pause --let-merges-finish --reason "installing $v" \
+    conductor queue pause "$pause_flag" --reason "installing $v" \
       || die "could not pause the queue (conductor queue pause); nothing is installed"
     we_paused=1
-    echo "paused the queue (installing $v), letting approved merges finish"
+    echo "paused the queue (installing $v), $pause_desc"
   fi
   trap hold_exit EXIT
   wait_start=$SECONDS
@@ -606,7 +644,11 @@ else
     if (( SECONDS - wait_start >= queue_wait_secs )); then
       die "the queue still has work in flight after ${queue_wait_secs}s: ${busy:-in_flight is true}; nothing is installed (wait longer with FINISH_QUEUE_WAIT_SECS)"
     fi
-    echo "waiting for the queue to drain: ${busy:-in_flight is true}"
+    if [[ $in_flight == 1 && $we_paused == 1 ]]; then
+      echo "waiting for the runs in flight to pause at their next step: ${busy:-in_flight is true}"
+    else
+      echo "waiting for the queue to drain: ${busy:-in_flight is true}"
+    fi
     sleep "$queue_poll_secs"
     read_queue || die "could not read the milestone queue (conductor queue status --json) while waiting for it to drain; nothing is installed"
   done
@@ -652,7 +694,9 @@ else
   elif [[ $hold == 1 ]]; then
     echo "leaving the queue paused: a step of the install failed"
     leftover "the queue is still paused (installing $v); once the above is fixed: conductor queue resume"
-  elif conductor queue resume; then
+  elif resumed=$(conductor queue resume); then
+    # Its output lists the runs the pause paused, which it resumed first (--in-flight).
+    [[ -z $resumed ]] || echo "$resumed"
     echo "resumed the queue"
   else
     echo "warning: conductor queue resume failed"
