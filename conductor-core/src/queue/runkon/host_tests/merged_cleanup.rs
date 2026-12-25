@@ -173,14 +173,20 @@ fn the_fixture_waits_for_a_cleanup_held_back_after_the_removal() {
     f.assert_removed(&folder);
 
     // The folder and the branch are gone, and the thread, with its connection, is still there.
-    assert_eq!(f.driver.borrow().merged_cleanup_thread_finished(), Some(false));
+    assert_eq!(
+        f.driver.borrow().merged_cleanup_thread_finished(),
+        Some(false)
+    );
     assert!(!returned.load(Ordering::SeqCst));
 
     release.send(()).unwrap();
     f.wait_for_cleanup();
 
     assert!(returned.load(Ordering::SeqCst));
-    assert_eq!(f.driver.borrow().merged_cleanup_thread_finished(), Some(true));
+    assert_eq!(
+        f.driver.borrow().merged_cleanup_thread_finished(),
+        Some(true)
+    );
 }
 
 #[test]
