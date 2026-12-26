@@ -3,9 +3,12 @@ pub mod migrations;
 pub mod query_plan;
 pub(crate) mod record;
 pub mod seed;
+pub mod statements;
 pub(crate) mod trace;
 #[cfg(test)]
 mod workflow_table_rules;
+
+pub use statements::{current_statement_sink, with_statement_sink};
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::ToSql;
@@ -116,10 +119,10 @@ pub(crate) fn open_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
-/// Install both SQL profile hooks (the slow-statement trace and the query plan recorder) on a
-/// connection that needs no migrations, such as a test connection from a template. rusqlite has
-/// one profile slot per connection, so the recorder, installed last, chains to the trace's
-/// callback; it does nothing in a build without `test-helpers`. The open paths below install the
+/// Install the SQL profile hooks (the statement count, the slow-statement trace and the query plan
+/// recorder) on a connection that needs no migrations, such as a test connection from a template.
+/// rusqlite has one profile slot per connection, so the recorder, installed last, chains to the
+/// statement count's callback, which chains to the trace's; it does nothing in a build without `test-helpers`. The open paths below install the
 /// trace right after opening, so that it sees the migrations, and only the recorder after them, so
 /// that their SQL isn't recorded.
 pub(crate) fn install_profilers(conn: &mut Connection) {

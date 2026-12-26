@@ -5,7 +5,6 @@ pub mod milestones;
 pub mod needs_you;
 pub mod queue;
 pub mod repos;
-pub mod sessions;
 pub mod tickets;
 pub mod workflows;
 pub mod worktrees;
@@ -41,12 +40,6 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/events", get(events::event_stream))
         // Repos
         .route("/api/repos", get(repos::list_repos))
-        // Interactive Claude sessions
-        .route(
-            "/api/repos/{id}/sessions",
-            post(sessions::open_repo_session),
-        )
-        .route("/api/sessions/{handle}", get(sessions::get_session_link))
         // Worktrees
         .route("/api/repos/{id}/worktrees", get(worktrees::list_worktrees))
         .route("/api/worktrees/{id}", get(worktrees::get_worktree))
@@ -81,6 +74,11 @@ pub fn api_router() -> Router<AppState> {
         )
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
+        // What the requests since the server started cost (loopback only)
+        .route(
+            "/api/debug/timings",
+            get(crate::timings::report::get_timings),
+        )
         // Workflows
         .route(
             "/api/workflows/runs",

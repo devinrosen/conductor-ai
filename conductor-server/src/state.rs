@@ -8,8 +8,8 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::events::EventBus;
 use crate::milestone_sync::MilestoneSyncs;
-use crate::routes::sessions::OpenedSessions;
 use crate::ticket_sync::TicketSyncs;
+use crate::timings::Timings;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,9 +19,6 @@ pub struct AppState {
     /// Path to the SQLite database file. Used by `spawn_blocking` closures that
     /// need their own `rusqlite::Connection` (which is not `Send`).
     pub db_path: PathBuf,
-    /// Sessions `POST /api/repos/{id}/sessions` launched. A POST holds the lock for its whole
-    /// open, so two can't race to launch; no other route takes it.
-    pub opened_sessions: Arc<Mutex<OpenedSessions>>,
     /// Lets a repeated `GET /api/agent/runs/{id}/timeline` read only the end of the log.
     pub timelines: Arc<TimelineCache>,
     /// The repos whose milestones are being synced: one sync per repo at a time.
@@ -29,6 +26,9 @@ pub struct AppState {
     /// The ticket syncs of the repos: one per repo at a time, which a caller asking meanwhile
     /// joins. The timer, `POST /api/tickets/sync` and `POST /api/queue` go through it.
     pub ticket_syncs: Arc<TicketSyncs>,
+    /// What the requests since the server started cost, which `GET /api/debug/timings` reports.
+    /// The same as the measuring layer's ([`crate::checks::with_checks`]).
+    pub timings: Arc<Timings>,
 }
 
 impl AppState {
@@ -39,11 +39,17 @@ impl AppState {
             config: Arc::new(RwLock::new(config)),
             events: EventBus::new(event_capacity),
             db_path,
-            opened_sessions: Default::default(),
             timelines: Default::default(),
             milestone_syncs: Default::default(),
             ticket_syncs: Default::default(),
+            timings: Default::default(),
         }
+    }
+
+    /// This state, with `timings` in place of the default (which logs at 500 ms).
+    pub fn with_timings(mut self, timings: Arc<Timings>) -> Self {
+        self.timings = timings;
+        self
     }
 
     /// This state, with ticket syncs that fetch with `fetch` instead of `gh`: for tests.
@@ -90,7 +96,7 @@ pub async fn on_database<T: Send + 'static>(
     db_path: PathBuf,
     work: impl FnOnce(&Connection) -> conductor_core::error::Result<T> + Send + 'static,
 ) -> std::result::Result<T, DbWorkError> {
-    tokio::task::spawn_blocking(move || {
+    crate::timings::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
         work(&conn)
     })

@@ -238,7 +238,7 @@ mod tests {
         let first_state = state.clone();
         let first =
             tokio::spawn(async move { post_sync(&first_state, "?repo=repo-a", LOCALHOST).await });
-        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        crate::timings::spawn_blocking(move || started_rx.recv().unwrap())
             .await
             .unwrap();
         let second_state = state.clone();

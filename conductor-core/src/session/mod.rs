@@ -3,7 +3,6 @@
 pub mod hook;
 pub mod ingest;
 pub mod launch;
-pub mod remote_link;
 pub mod spool;
 pub mod takeover;
 mod transcript;

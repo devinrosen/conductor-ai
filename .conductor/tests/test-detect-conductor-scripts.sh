@@ -2,9 +2,15 @@
 # detect-engine-doc-changes.sh: the detect script that only conductor-ai's hook-reviewers
 # workflow runs. Excluded from the pipeline base (pipeline/base.toml), with the script.
 # conductor-ai's DB Migrations reviewer is declared in [[review.reviewers]] (#4069), and
-# test-detect-declared-reviewers.sh covers that path.
+# test-detect-declared-reviewers.sh covers that path. The last section runs
+# detect-declared-reviewers.sh against conductor-ai's own .conductor/pipeline.toml: the paths
+# declared for the Setting Names reviewer (#4500) select it, and other paths don't. It needs a real
+# conductor, which run.sh exports as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
+
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.35.0 or later"
 
 repo=$(scratch_repo)
 cd "$repo" || die "cd failed"
@@ -112,5 +118,38 @@ assert_jq '.runkon_version == "" and .runkon_src == ""'
 assert_stdout_not_contains "injected"
 assert_stdout_not_contains "../../x"
 assert_stderr_contains "malformed"
+
+# --- review-setting-names, declared in conductor-ai's pipeline.toml (#4500) ---
+# A scratch repo whose origin/main holds a copy of the real .conductor/pipeline.toml, so an edit to
+# the declared paths is tested, not a copy of them.
+names_repo=$(scratch_repo)
+commit_file "$names_repo" README.md base base
+commit_file "$names_repo" .conductor/pipeline.toml "$(cat "$REPO_ROOT/.conductor/pipeline.toml")" config
+git -C "$names_repo" update-ref refs/remotes/origin/main HEAD
+cd "$names_repo" || die "cd failed"
+
+names_case() { # FILE...: a feature branch that commits only these files, reviewed in full
+  git checkout -q -B names origin/main
+  local f
+  for f in "$@"; do commit_file "$names_repo" "$f" x "add $f"; done
+  run_script detect-declared-reviewers.sh BASE_BRANCH=main SCOPE=full
+}
+
+for f in \
+  conductor-core/src/config.rs \
+  conductor-core/src/pipeline/review_state/x.rs \
+  conductor-core/src/queue/watch/modes.rs \
+  .conductor/scripts/lib-verify-config.sh; do
+  case_begin "review-setting-names: a diff touching $f selects it"
+  names_case "$f"
+  assert_exit 0
+  assert_marker run_review_setting_names
+  assert_context_contains "review-setting-names ($f)"
+done
+
+case_begin "review-setting-names: a diff touching none of its paths doesn't select it"
+names_case conductor-core/src/queue/watch/other.rs conductor-core/src/configs.rs docs/setting-names.md
+assert_exit 0
+assert_no_marker run_review_setting_names
 
 finish

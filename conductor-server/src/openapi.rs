@@ -76,9 +76,6 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::events::event_stream,
         // Repos
         crate::routes::repos::list_repos,
-        // Interactive Claude sessions
-        crate::routes::sessions::open_repo_session,
-        crate::routes::sessions::get_session_link,
         // Worktrees
         crate::routes::worktrees::list_worktrees,
         crate::routes::worktrees::get_worktree,
@@ -119,6 +116,8 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::workflows::get_gate_plan,
         crate::routes::workflows::approve_gate,
         crate::routes::workflows::reject_gate,
+        // What the requests cost (#4072)
+        crate::timings::report::get_timings,
     ),
     components(schemas(
         ConductorWorkflowRun,

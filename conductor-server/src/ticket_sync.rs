@@ -262,7 +262,7 @@ async fn round(state: AppState, log: SyncErrorLog) -> SyncErrorLog {
     // its own waits for each sync, so the runtime isn't blocked.
     let runtime = tokio::runtime::Handle::current();
     let syncing = state.clone();
-    let round = tokio::task::spawn_blocking(move || {
+    let round = crate::timings::spawn_blocking(move || {
         sync_repos(&repos, |repo| {
             let outcome = runtime.block_on(syncing.ticket_syncs.sync(&syncing, repo.clone()));
             (ControlFlow::Continue(()), outcome.sources.clone())
@@ -390,7 +390,7 @@ mod tests {
 
         let (s1, r1) = (state.clone(), repo_a.clone());
         let first = tokio::spawn(async move { s1.ticket_syncs.sync(&s1, r1).await });
-        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        crate::timings::spawn_blocking(move || started_rx.recv().unwrap())
             .await
             .unwrap();
         let (s2, r2) = (state.clone(), repo_a.clone());

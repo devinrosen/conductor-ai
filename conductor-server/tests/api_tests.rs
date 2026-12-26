@@ -102,6 +102,7 @@ impl TestServer {
             &config,
             token,
             addr.port(),
+            state.timings.clone(),
         )
         .with_state(state);
 
@@ -2781,8 +2782,6 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/repos"),
     ("get", "/api/repos/{id}/worktrees"),
     ("get", "/api/worktrees/{id}"),
-    ("post", "/api/repos/{id}/sessions"),
-    ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
     ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/milestone-report"),
@@ -2815,6 +2814,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/milestones"),
     ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
+    ("get", "/api/debug/timings"),
     ("post", "/api/tickets/sync"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
@@ -2836,6 +2836,171 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
         "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
     ),
 ];
+
+/// The timings report of `base`, read until `done` holds of it (a request is recorded when its
+/// answer has been sent, which the client may see a moment earlier), for up to 5 seconds.
+async fn timings_when(
+    client: &reqwest::Client,
+    base: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let resp = client
+            .get(format!("{base}/api/debug/timings"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let report: Value = resp.json().await.unwrap();
+        if done(&report) || std::time::Instant::now() > deadline {
+            return report;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn route_entry<'a>(report: &'a Value, route: &str, method: &str) -> Option<&'a Value> {
+    report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["route"] == route && r["method"] == method)
+}
+
+/// Every request through the server's layers is measured by its route template, with its status,
+/// time, bytes and statements, and the report splits them by client and page.
+#[tokio::test]
+async fn timings_report_every_request_by_route_template() {
+    let server = TestServer::spawn(|conn| {
+        conn.execute(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+             VALUES ('r1', 'one', '/tmp/one', 'https://github.com/o/one.git', '/tmp/ws', \
+             '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    })
+    .await;
+    let base = &server.base;
+    let client = reqwest::Client::new();
+    for id in ["01AAA", "01BBB"] {
+        let resp = client
+            .get(format!("{base}/api/workflows/runs/{id}"))
+            .header("user-agent", "ConductorMac/1.4 (Macintosh)")
+            .header("referer", "conductor://history/run/01AAA?tab=steps")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+        resp.bytes().await.unwrap();
+    }
+    let repos = client
+        .get(format!("{base}/api/repos"))
+        .header("referer", "https://example.com/now")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    client
+        .get(format!("{base}/api/no-such-route"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let events = client
+        .get(format!("{base}/api/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), 200);
+
+    let report = timings_when(&client, base, |r| {
+        route_entry(r, "unmatched", "GET").is_some() && r["live_events"]["open"] == 1
+    })
+    .await;
+    assert_eq!(report["slow_request_ms"], 500);
+    assert!(report["since"].is_string());
+    assert!(report["uptime_seconds"].is_u64());
+    let run = route_entry(&report, "/api/workflows/runs/{id}", "GET")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(run["count"], 2, "two ids, one template: {report}");
+    assert_eq!(run["statuses"]["404"], 2);
+    for key in [
+        "median_ms",
+        "p95_ms",
+        "max_ms",
+        "median_bytes",
+        "median_statements",
+    ] {
+        assert!(run[key].is_number(), "{key}: {run}");
+    }
+    assert!(run["max_bytes"].as_u64().unwrap() > 0);
+    assert!(!report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["route"].as_str().unwrap().contains("01AAA")));
+    let listed = route_entry(&report, "/api/repos", "GET").unwrap();
+    assert_eq!(listed["statuses"]["200"], 1);
+    assert_eq!(listed["max_bytes"], repos.len() as u64);
+    assert!(listed["max_statements"].as_u64().unwrap() >= 1, "{listed}");
+    assert_eq!(
+        route_entry(&report, "unmatched", "GET").unwrap()["count"],
+        1
+    );
+    assert!(route_entry(&report, "/api/events", "GET").is_none());
+    assert_eq!(report["live_events"]["connections_total"], 1);
+
+    let clients = report["clients"].as_array().unwrap();
+    let from_app = clients
+        .iter()
+        .find(|c| c["route"] == "/api/workflows/runs/{id}")
+        .unwrap();
+    assert_eq!(from_app["client"], "ConductorMac/1.4");
+    assert_eq!(from_app["page"], "history");
+    assert_eq!(from_app["count"], 2);
+    assert!(from_app["per_minute"].is_number());
+    let from_web = clients.iter().find(|c| c["route"] == "/api/repos").unwrap();
+    assert_eq!(from_web["client"], "unknown");
+    assert!(from_web["page"].is_null());
+    drop(events);
+}
+
+/// The same path asked for again within 5 seconds is a repeat, named in the report.
+#[tokio::test]
+async fn timings_name_repeats() {
+    let server = TestServer::spawn(|_| {}).await;
+    let base = &server.base;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        client
+            .get(format!("{base}/api/needs-you"))
+            .header("user-agent", "conductor-replay/1")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    let report = timings_when(&client, base, |r| {
+        !r["repeats"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let repeats = report["repeats"].as_array().unwrap();
+    let repeat = repeats
+        .iter()
+        .find(|r| r["client"] == "conductor-replay/1" && r["route"] == "/api/needs-you")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(repeat["count"], 2);
+    assert_eq!(repeat["paths"][0]["path"], "/api/needs-you");
+    assert_eq!(repeat["paths"][0]["count"], 2);
+}
 
 /// The OpenAPI document, as JSON.
 fn api_document() -> Value {
@@ -2981,7 +3146,6 @@ async fn documented_errors_match_the_server() {
     let answered = asked[0]["id"].as_str().unwrap();
 
     const WORKTREES: &str = "/api/repos/{id}/worktrees";
-    const SESSIONS: &str = "/api/repos/{id}/sessions";
     const RESPOND: &str = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond";
     const TIMELINE: &str = "/api/agent/runs/{id}/timeline";
     const RUNS: &str = "/api/workflows/runs";
@@ -3007,7 +3171,6 @@ async fn documented_errors_match_the_server() {
         (TIMELINE, "", &["nope"], 404, JSON),
         // Not a ULID, so it has no valid log path.
         (TIMELINE, "", &["ar1"], 400, JSON),
-        ("/api/sessions/{handle}", "", &["nope"], 400, JSON),
         (RUNS, "?status=bogus", &[], 400, JSON),
         (RUNS, "?limit=many", &[], 400, TEXT),
         (RUNS, "?repo=nope", &[], 404, JSON),
@@ -3026,10 +3189,6 @@ async fn documented_errors_match_the_server() {
         (RESPOND, &["w1", answered], JSON, "{", 400, TEXT),
         (RESPOND, &["w1", answered], JSON, "{}", 422, TEXT),
         (RESPOND, &["w1", answered], TEXT, "{}", 415, TEXT),
-        (SESSIONS, &["nope"], JSON, "{}", 404, JSON),
-        (SESSIONS, &["nope"], JSON, "{", 400, TEXT),
-        (SESSIONS, &["nope"], JSON, r#"{"typo":1}"#, 422, TEXT),
-        (SESSIONS, &["nope"], TEXT, "{}", 415, TEXT),
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
@@ -3388,6 +3547,8 @@ async fn removed_routes_answer_the_json_404() {
         ("POST", "/api/config/hooks/test"),
         ("GET", "/api/config/hooks/events"),
         ("PATCH", "/api/config/hooks/0/on"),
+        ("POST", "/api/repos/r1/sessions"),
+        ("GET", "/api/sessions/1-0"),
     ] {
         let resp = client
             .request(method.parse().unwrap(), format!("{}{path}", server.base))

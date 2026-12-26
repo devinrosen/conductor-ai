@@ -1310,6 +1310,42 @@
         ],
         "type": "string"
       },
+      "ClientRequests": {
+        "description": "The requests of one client from one page to one route.",
+        "properties": {
+          "client": {
+            "description": "The first product of the `User-Agent`, `unknown` without one, `other` past 50 clients.",
+            "type": "string"
+          },
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page": {
+            "description": "The page of a `Referer` of `conductor://<page>`; `null` when no page asked, `other` past\n100 pages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "per_minute": {
+            "description": "`count` over the minutes since the server started, at least one.",
+            "format": "double",
+            "type": "number"
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "route",
+          "count",
+          "per_minute"
+        ],
+        "type": "object"
+      },
       "ConductorWorkflowRun": {
         "allOf": [
           {
@@ -2465,6 +2501,42 @@
         ],
         "type": "object"
       },
+      "LiveEvents": {
+        "description": "The live-event stream, `/api/events`.",
+        "properties": {
+          "bytes": {
+            "description": "Bytes sent on all streams, keep-alives included.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "connections_total": {
+            "description": "Streams opened since the server started.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events_sent": {
+            "description": "Events sent on all streams, keep-alives left out.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open": {
+            "description": "Streams open now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "open",
+          "connections_total",
+          "events_sent",
+          "bytes"
+        ],
+        "type": "object"
+      },
       "LivePoolSize": {
         "description": "A pool whose size was set live, for `queue status`.",
         "properties": {
@@ -2843,84 +2915,6 @@
           "tickets"
         ],
         "type": "object"
-      },
-      "OpenRepoSessionRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "new_session": {
-            "description": "Start fresh instead of resuming the newest past session. A live session is still returned.",
-            "type": "boolean"
-          },
-          "prompt": {
-            "description": "Start prompt. Ignored when a session is already live.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "window": {
-            "description": "tmux window name, for when the default one is taken. Only ASCII letters, digits, `_`\nand `-`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worktree_id": {
-            "description": "Worktree to open the session in; leave out for the repo's main checkout.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "OpenRepoSessionResponse": {
-        "properties": {
-          "attach_command": {
-            "description": "Command that attaches to the session's tmux window. Null for a session outside tmux.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
-            "description": "Identifies the session in `GET /api/sessions/{handle}`. Null when its process is unknown.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "remote_control_url": {
-            "description": "Opens the session in the Claude app. Null until Remote Control connects.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "run_id": {
-            "description": "The session's agent run. Null until the session hook has recorded it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "$ref": "#/components/schemas/OpenedSessionState"
-          }
-        },
-        "required": [
-          "state"
-        ],
-        "type": "object"
-      },
-      "OpenedSessionState": {
-        "enum": [
-          "started",
-          "resumed",
-          "live"
-        ],
-        "type": "string"
       },
       "OutsideRunner": {
         "description": "The process that serves the runs started outside the queue while no queue runner is live.",
@@ -5601,6 +5595,54 @@
         ],
         "type": "object"
       },
+      "RepeatedPath": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "count"
+        ],
+        "type": "object"
+      },
+      "Repeats": {
+        "description": "The repeats of one client on one route.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "count": {
+            "description": "Requests that repeated one of the client's within 5 seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "description": "Up to 5 of the paths asked for again, with their queries.",
+            "items": {
+              "$ref": "#/components/schemas/RepeatedPath"
+            },
+            "type": "array"
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "route",
+          "count",
+          "paths"
+        ],
+        "type": "object"
+      },
       "Repo": {
         "properties": {
           "allow_agent_issue_creation": {
@@ -6300,6 +6342,81 @@
         },
         "required": [
           "options"
+        ],
+        "type": "object"
+      },
+      "RouteTimings": {
+        "description": "The numbers of one route template and method. Times, sizes and statements are read from\nhistograms, at most 10% off; `count` and the largest values are exact.",
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "max_statements": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "median_bytes": {
+            "format": "double",
+            "type": "number"
+          },
+          "median_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "median_statements": {
+            "description": "SQLite statements per request. What runkon-http runs on threads of its own isn't counted,\nso for the routes it answers this is a lower bound.",
+            "format": "double",
+            "type": "number"
+          },
+          "method": {
+            "type": "string"
+          },
+          "p95_ms": {
+            "description": "The time the slowest 5% take or more.",
+            "format": "double",
+            "type": "number"
+          },
+          "route": {
+            "description": "The route template, such as `/api/workflows/runs/{id}`, or `unmatched`.",
+            "type": "string"
+          },
+          "statuses": {
+            "additionalProperties": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Requests per status code.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "route",
+          "method",
+          "count",
+          "statuses",
+          "median_ms",
+          "p95_ms",
+          "max_ms",
+          "median_bytes",
+          "max_bytes",
+          "median_statements",
+          "max_statements"
         ],
         "type": "object"
       },
@@ -7249,29 +7366,6 @@
         ],
         "type": "string"
       },
-      "SessionLinkResponse": {
-        "properties": {
-          "handle": {
-            "type": "string"
-          },
-          "live": {
-            "description": "False once the session has ended; stop polling then.",
-            "type": "boolean"
-          },
-          "remote_control_url": {
-            "description": "Opens the session in the Claude app. Null until Remote Control connects.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "handle",
-          "live"
-        ],
-        "type": "object"
-      },
       "SetAfter": {
         "additionalProperties": false,
         "description": "The body of an `after` hold.",
@@ -7630,6 +7724,68 @@
           "missing"
         ],
         "type": "string"
+      },
+      "TimingsReport": {
+        "description": "The report since the server started.",
+        "properties": {
+          "clients": {
+            "description": "Requests per client, page and route, sorted by client, page, route.",
+            "items": {
+              "$ref": "#/components/schemas/ClientRequests"
+            },
+            "type": "array"
+          },
+          "live_events": {
+            "$ref": "#/components/schemas/LiveEvents"
+          },
+          "load_average_1m": {
+            "description": "This machine's load average over the last minute, `null` where it can't be read.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "repeats": {
+            "description": "The same client asking for the same path again within 5 seconds, per client and route.",
+            "items": {
+              "$ref": "#/components/schemas/Repeats"
+            },
+            "type": "array"
+          },
+          "routes": {
+            "description": "Per route template and method, sorted by route then method. The live-event stream isn't\nhere: see `live_events`.",
+            "items": {
+              "$ref": "#/components/schemas/RouteTimings"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "When the server started (ISO 8601).",
+            "type": "string"
+          },
+          "slow_request_ms": {
+            "description": "`[server] slow_request_ms`: a request this slow or slower is logged at `warn`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uptime_seconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "since",
+          "uptime_seconds",
+          "slow_request_ms",
+          "routes",
+          "live_events",
+          "clients",
+          "repeats"
+        ],
+        "type": "object"
       },
       "Unassigned": {
         "description": "What [`unassign`] did.",
@@ -8856,6 +9012,39 @@
         "tags": [
           "agents"
         ]
+      }
+    },
+    "/api/debug/timings": {
+      "get": {
+        "description": "Per route template and method: the count, the median, slowest 5% and largest time, the median\nand largest answer size and the SQLite statements per request. The live-event stream is\nreported apart: how many are open, events and bytes sent. Then the requests per minute per\nclient (the first product of `User-Agent`), page (a `Referer` of `conductor://<page>`) and route,\nand the repeats: the same client asking for the same path again within 5 seconds. Only\nrequests from localhost are accepted.",
+        "operationId": "get_timings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimingsReport"
+                }
+              }
+            },
+            "description": "The timings since the server started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost"
+          }
+        },
+        "summary": "What the requests since the server started cost, per route, and who asked.",
+        "tags": [
+          "debug"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/events": {
@@ -12809,106 +12998,6 @@
         ]
       }
     },
-    "/api/repos/{id}/sessions": {
-      "post": {
-        "description": "It doesn't switch tmux focus. Only requests from localhost are accepted.",
-        "operationId": "open_repo_session",
-        "parameters": [
-          {
-            "description": "Repo ID",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OpenRepoSessionRequest"
-              }
-            }
-          },
-          "description": "Where and how to open the session",
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OpenRepoSessionResponse"
-                }
-              }
-            },
-            "description": "Session started, resumed or already live"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
-            "description": "Not called from localhost, missing checkout, inactive worktree or tmux failure (JSON), or the body is not valid JSON (plain text)"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Repo not found, or worktree not found in it"
-          },
-          "415": {
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
-            "description": "The request has no JSON `Content-Type`"
-          },
-          "422": {
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            },
-            "description": "The JSON body has an unknown field, or one of the wrong type"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Internal error"
-          }
-        },
-        "summary": "Open, resume or find the Claude session of a repo's main checkout or one of its worktrees.",
-        "tags": [
-          "sessions"
-        ],
-        "x-localhost-only": true
-      }
-    },
     "/api/repos/{id}/worktrees": {
       "get": {
         "operationId": "list_worktrees",
@@ -12981,60 +13070,6 @@
         "tags": [
           "worktrees"
         ]
-      }
-    },
-    "/api/sessions/{handle}": {
-      "get": {
-        "description": "Poll it after opening a session with `POST /api/repos/{id}/sessions`. Only requests from\nlocalhost are accepted.",
-        "operationId": "get_session_link",
-        "parameters": [
-          {
-            "description": "Handle returned by POST /api/repos/{id}/sessions",
-            "in": "path",
-            "name": "handle",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionLinkResponse"
-                }
-              }
-            },
-            "description": "Whether the session is running, and its link when known"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not called from localhost, or malformed handle"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Internal error"
-          }
-        },
-        "summary": "Get a session's Remote Control link, and whether the session is still running.",
-        "tags": [
-          "sessions"
-        ],
-        "x-localhost-only": true
       }
     },
     "/api/tickets/sync": {

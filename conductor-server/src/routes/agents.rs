@@ -272,7 +272,7 @@ pub async fn get_agent_run_timeline(
     Path(run_id): Path<String>,
 ) -> Result<Json<AgentRunTimeline>, ApiError> {
     let timeline =
-        tokio::task::spawn_blocking(move || agent_run_timeline_at(&state, &run_id, Utc::now()))
+        crate::timings::spawn_blocking(move || agent_run_timeline_at(&state, &run_id, Utc::now()))
             .await??;
     Ok(Json(timeline))
 }
