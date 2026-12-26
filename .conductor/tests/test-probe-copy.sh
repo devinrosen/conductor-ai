@@ -125,6 +125,8 @@ probe_copy = ["target"]'
 cold=$(compiling "$REPO")
 assert_eq 6 "$cold" "cold Compiling lines"
 tree_snapshot "$REPO/target" > "$TEST_TMP/target-before"
+grep -q "^$REPO/target/[^ ]* [0-9]* [0-9.]*$" "$TEST_TMP/target-before" \
+  || die "the snapshot of the repo's own target is empty or not stat output: $(head -n 3 "$TEST_TMP/target-before")"
 probe
 echo "cold=$cold probe=$PROBE_COUNT"
 assert_eq "target " "$PROBE_COPIED" "copied paths"
