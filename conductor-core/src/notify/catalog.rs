@@ -27,6 +27,7 @@ pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
 pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
 pub const QUEUE_DISK_HOLD: &str = "queue.disk_hold";
+pub const QUEUE_BRANCH_SUITES_FAILED: &str = "queue.branch_suites_failed";
 pub const QUEUE_RELEASE_READY: &str = "queue.release_ready";
 pub const QUEUE_RELEASE_STARTED: &str = "queue.release_started";
 pub const QUEUE_NEEDS_CONDUCTOR: &str = "queue.needs_conductor";
@@ -413,6 +414,21 @@ const QUEUE_DISK_HOLD_FIELDS: &[EventField] = &[
     f("since", "RFC 3339 time the hold began"),
     TIMESTAMP,
 ];
+const QUEUE_BRANCH_SUITES_FAILED_FIELDS: &[EventField] = &[
+    f("repo_slug", "Repository slug"),
+    f("base_branch", "The base branch whose merges the queue holds"),
+    f("sha", "The commit the device suites failed on, twice"),
+    f(
+        "failing_tests",
+        "The failing checks and tests, comma-separated; empty when the run named none",
+    ),
+    f(
+        "merged_prs",
+        "The PRs the queue merged into the base since the last good commit, comma-separated (`#12,#13`)",
+    ),
+    f("run_id", "The run that failed the second time"),
+    TIMESTAMP,
+];
 const QUEUE_RELEASE_READY_FIELDS: &[EventField] = &[
     f("repo_slug", "Repository slug"),
     f("version", "The release, such as `0.30.0`"),
@@ -635,6 +651,12 @@ pub const EVENTS: &[EventSpec] = &[
         description: "The queue runner holds new work: the file system of the worktrees or of the temp folder has less free space than `[queue] min_free_disk_gb`, so no new ticket run and no new `compute` step starts until there is room; runs in flight go on; fires once per hold",
         is_workflow: false,
         fields: QUEUE_DISK_HOLD_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_BRANCH_SUITES_FAILED,
+        description: "The device suites that `[queue.branch_suites]` runs on a base branch failed twice on the same commit: the queue starts no more merges into that branch until a person runs them again (`conductor queue branch-suites --run`) or accepts the failure (`--accept`); fires once per hold",
+        is_workflow: false,
+        fields: QUEUE_BRANCH_SUITES_FAILED_FIELDS,
     },
     EventSpec {
         name: QUEUE_RELEASE_READY,

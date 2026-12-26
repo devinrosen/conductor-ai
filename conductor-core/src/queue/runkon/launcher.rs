@@ -32,6 +32,32 @@ pub struct RunRequest<'a> {
     pub admitted: Option<&'a AdmissionDecision>,
 }
 
+/// The run of the device suites on a base branch that
+/// [`QueueLauncher::start_branch_suites`] starts (#4491).
+#[derive(Debug, Clone, Copy)]
+pub struct BranchSuitesRequest<'a> {
+    pub repo: &'a Repo,
+    pub base: &'a str,
+    /// The last good commit: the run's `FEATURE_BASE_BRANCH`. `None` when none is on record.
+    pub since: Option<&'a str>,
+    /// The PR of the first merge counted, whose merge commit's parent is `since` when none is on
+    /// record.
+    pub first_pr: Option<i64>,
+    /// The commit to run on: the failed one, for the rerun. `None` for the base's newest.
+    pub at: Option<&'a str>,
+}
+
+/// A run of the suites that started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSuitesStart {
+    pub run_id: String,
+    /// The commit it runs on.
+    pub sha: String,
+    /// Its `FEATURE_BASE_BRANCH`: empty when no good commit was known, and verify then runs every
+    /// device check.
+    pub since: String,
+}
+
 /// The side effects of [`ConductorQueueHost`](super::host::ConductorQueueHost) and
 /// [`QueueDriver`](super::passes::QueueDriver).
 pub trait QueueLauncher: Send + Sync {
@@ -168,5 +194,21 @@ pub trait QueueLauncher: Send + Sync {
     /// none or names no `min_conductor`. May download the base.
     fn pipeline_min_conductor(&self, _repo: &Repo, _base: &str) -> Result<Option<BaseNeeds>> {
         Ok(None)
+    }
+
+    /// Start the `branch-suites` workflow on `request.base` (#4491), in the base's worktree
+    /// brought to its newest commit (or to `request.at`), as a run outside the queue, and return
+    /// it without waiting for it. `conductor-cli`'s launcher does the git work with
+    /// [`crate::queue::branch_suites::prepare_worktree`] and starts the run in its own process.
+    fn start_branch_suites(
+        &self,
+        _conn: &Connection,
+        _config: &Config,
+        request: &BranchSuitesRequest<'_>,
+    ) -> Result<BranchSuitesStart> {
+        Err(crate::error::ConductorError::InvalidInput(format!(
+            "this runner can't run the device suites of {}",
+            request.base
+        )))
     }
 }

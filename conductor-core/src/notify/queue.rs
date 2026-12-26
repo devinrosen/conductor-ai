@@ -14,9 +14,9 @@ use crate::config::NotificationConfig;
 use crate::waits::PersonRequestKind;
 
 use super::catalog::{
-    POOL_GRANTED, POOL_WAITING, QUEUE_DISK_HOLD, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY,
-    QUEUE_ITEM_PARKED, QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY, QUEUE_RELEASE_STARTED,
-    RUN_RESUMED, RUN_SUSPENDED,
+    POOL_GRANTED, POOL_WAITING, QUEUE_BRANCH_SUITES_FAILED, QUEUE_DISK_HOLD, QUEUE_EMPTY,
+    QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED, QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY,
+    QUEUE_RELEASE_STARTED, RUN_RESUMED, RUN_SUSPENDED,
 };
 use super::{notification_sink_configured, NotifyHooks};
 
@@ -272,6 +272,57 @@ pub(crate) fn queue_disk_hold_event(args: &QueueDiskHoldArgs<'_>) -> Event {
             ("free_gb", format!("{:.1}", args.free_gb)),
             ("min_free_gb", args.min_free_gb.to_string()),
             ("since", args.since.to_string()),
+        ],
+    )
+}
+
+/// What a `queue.branch_suites_failed` event describes (#4491): a base branch whose device suites
+/// failed twice, and whose merges the queue holds.
+#[derive(Debug, Clone, Copy)]
+pub struct BranchSuitesFailedArgs<'a> {
+    pub repo_slug: &'a str,
+    pub base_branch: &'a str,
+    pub sha: &'a str,
+    pub failing_tests: &'a [String],
+    /// `#<n>` (or the ticket, for a merge with no PR number) of each PR merged since the last
+    /// good commit.
+    pub merged_prs: &'a [String],
+    pub run_id: &'a str,
+}
+
+/// Build the `queue.branch_suites_failed` event: merges into the base wait for a person.
+pub(crate) fn branch_suites_failed_event(args: &BranchSuitesFailedArgs<'_>) -> Event {
+    let short: String = args.sha.chars().take(7).collect();
+    let tests = if args.failing_tests.is_empty() {
+        String::new()
+    } else {
+        format!(" Failing: {}.", args.failing_tests.join(", "))
+    };
+    let prs = if args.merged_prs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Merged since the last good commit: {}.",
+            args.merged_prs.join(", ")
+        )
+    };
+    queue_event(
+        QUEUE_BRANCH_SUITES_FAILED,
+        "Conductor \u{2014} Device suites failed on a base branch",
+        format!(
+            "{} {}: the device suites failed twice on {short}, so the queue merges nothing more \
+             into it.{tests}{prs} Run `conductor queue branch-suites {} --base {} --run` after a \
+             fix, or `--accept` to go on.",
+            args.repo_slug, args.base_branch, args.repo_slug, args.base_branch
+        ),
+        Severity::Warning,
+        vec![
+            ("repo_slug", args.repo_slug.to_string()),
+            ("base_branch", args.base_branch.to_string()),
+            ("sha", args.sha.to_string()),
+            ("failing_tests", args.failing_tests.join(",")),
+            ("merged_prs", args.merged_prs.join(",")),
+            ("run_id", args.run_id.to_string()),
         ],
     )
 }

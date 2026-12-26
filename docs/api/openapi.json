@@ -3573,6 +3573,21 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "The device suites failed twice on a base branch, so the queue merges nothing more into it\n(#4491). Its subject is the branch.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "branch_suites_failed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -4146,7 +4161,9 @@
           "retry",
           "fixing",
           "fixing_clear",
-          "recheck"
+          "recheck",
+          "branch_suites_run",
+          "branch_suites_accept"
         ],
         "type": "string"
       },
@@ -7667,6 +7684,29 @@
             },
             "required": [
               "id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A base branch of a repo: the device suites that `[queue.branch_suites]` runs on it\n(#4491).",
+            "properties": {
+              "base": {
+                "type": "string"
+              },
+              "repo_id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "branch"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "base",
+              "repo_id",
               "type"
             ],
             "type": "object"

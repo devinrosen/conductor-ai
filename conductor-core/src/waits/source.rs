@@ -123,6 +123,7 @@ mod tests {
                 Subject::Run { id } | Subject::QueueItem { id } | Subject::AgentRun { id } => {
                     id.clone()
                 }
+                Subject::Branch { base, .. } => base.clone(),
             })
             .collect()
     }

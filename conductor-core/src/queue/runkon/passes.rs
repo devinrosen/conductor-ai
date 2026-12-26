@@ -467,12 +467,16 @@ impl QueueDriver {
 
         report.poll = self.runner.poll_once(now)?;
 
-        let after: [(&str, Pass); 7] = [
+        let after: [(&str, Pass); 8] = [
             (
                 "putting the approved items in their phase",
                 Self::align_plans,
             ),
             ("queueing base checks", Self::queue_base_checks),
+            (
+                "running the device suites on the base branches",
+                Self::run_branch_suites,
+            ),
             ("storing which items are ready", Self::store_unblocked),
             ("storing which blockers are done", Self::store_done_blockers),
             (
@@ -1141,6 +1145,101 @@ impl QueueDriver {
             }
         }
         Ok(())
+    }
+
+    /// `[queue.branch_suites]` (#4491): for each base branch on record, settle its run of the
+    /// device suites, and start one once the queue's merges into it reach `merges_between_runs`.
+    /// The setting is read from the repo's registered checkout at each poll, so a change applies
+    /// without a restart. A base that becomes held is announced once. After the poll, so the
+    /// merge that reaches the count starts its run in the same poll.
+    fn run_branch_suites(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        use crate::queue::branch_suites;
+        let host = self.host.clone();
+        let states = branch_suites::all_states(conn).map_err(host_error)?;
+        if states.is_empty() {
+            return Ok(());
+        }
+        let paused = crate::queue::read_pause_at(conn, now)
+            .map_err(host_error)?
+            .is_some();
+        for state in states {
+            let base = state.base_branch.clone();
+            let repo = match host.repo(conn, &state.repo_id) {
+                Ok(repo) => repo,
+                Err(e) => {
+                    report.note(format!("the device suites of {base}: {e}"));
+                    continue;
+                }
+            };
+            let checkout = std::path::Path::new(&repo.local_path);
+            let setting = match crate::pipeline::read_branch_suites(checkout) {
+                Ok(setting) => setting,
+                Err(e) => {
+                    report.note(format!(
+                        "reading `[queue.branch_suites]` of {}: {e}",
+                        repo.slug
+                    ));
+                    None
+                }
+            };
+            let advanced = branch_suites::advance(
+                conn,
+                &host.config,
+                host.launcher.as_ref(),
+                &repo,
+                &base,
+                setting.as_ref(),
+                paused,
+                now,
+            );
+            match advanced {
+                Ok(done) => {
+                    if done.newly_held {
+                        self.announce_branch_hold(conn, &repo, &base);
+                    }
+                }
+                Err(e) => report.note(branch_suites_error(&repo.slug, &base, &e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Fire `queue.branch_suites_failed` for `repo`'s held `base`, once per hold: deduped on the
+    /// commit and the run that failed.
+    fn announce_branch_hold(&self, conn: &Connection, repo: &crate::repo::Repo, base: &str) {
+        use crate::queue::branch_suites;
+        let state = match branch_suites::read_state(conn, &repo.id, base) {
+            Ok(Some(state)) if state.is_held() => state,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!("queue: announcing the hold of {base}: {e}");
+                return;
+            }
+        };
+        let merged: Vec<String> = branch_suites::merges_since_good(conn, &repo.id, base)
+            .unwrap_or_default()
+            .iter()
+            .map(branch_suites::MergedPr::label)
+            .collect();
+        let sha = state.held_sha.clone().unwrap_or_default();
+        let run_id = state.last_run_id.clone().unwrap_or_default();
+        let event = crate::notify::queue::branch_suites_failed_event(
+            &crate::notify::BranchSuitesFailedArgs {
+                repo_slug: &repo.slug,
+                base_branch: base,
+                sha: &sha,
+                failing_tests: &state.held_failures,
+                merged_prs: &merged,
+                run_id: &run_id,
+            },
+        );
+        let key = format!("branch_suites:{}:{base}:{sha}:{run_id}", repo.id);
+        self.host.announce_event(conn, &key, &event);
     }
 
     /// Read the head of `origin/<base>` for each repo and base that has `prepared` items, at most
@@ -2003,6 +2102,19 @@ impl QueueDriver {
 }
 
 /// The release (repo id, version) whose `release/<version>` branch an item targets.
+/// A failed step of the device suites of `slug`'s `base`, as the runner's note says it. A base
+/// whose pipeline base has no `branch-suites` workflow is told how to get it.
+fn branch_suites_error(slug: &str, base: &str, e: &crate::error::ConductorError) -> String {
+    let text = e.to_string();
+    if text.contains(crate::queue::branch_suites::WORKFLOW) && text.contains("not found") {
+        return format!(
+            "the device suites of {slug} {base}: the pipeline base has no branch-suites \
+             workflow; upgrade the base to use [queue.branch_suites]"
+        );
+    }
+    format!("the device suites of {slug} {base}: {text}")
+}
+
 fn target_release(view: &QueueItem) -> Option<(String, String)> {
     release_version(&view.base_branch).map(|v| (view.repo_id.clone(), v.to_string()))
 }

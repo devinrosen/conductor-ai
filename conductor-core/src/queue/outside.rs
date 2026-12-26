@@ -40,6 +40,36 @@ use crate::workflow::{get_run_place, get_workflow_run, WaitingOn, WorkflowRunSta
 /// person waits for it. Several go by when each started to wait.
 pub const OUTSIDE_PRIORITY: i64 = i64::MIN;
 
+/// Where the run tree rooted at `root` stands in line when it was started outside the queue:
+/// [`OUTSIDE_PRIORITY`], or for a run of the device suites on a base branch (#4491)
+/// [`BRANCH_SUITES_PRIORITY`](super::branch_suites::BRANCH_SUITES_PRIORITY), behind the steps
+/// already in line. A lookup that fails counts as the first.
+pub(crate) fn priority_of_root(conn: &Connection, root: &str) -> i64 {
+    let workflow: Option<String> = conn
+        .query_row(
+            "SELECT workflow_name FROM workflow_runs WHERE id = :id",
+            named_params! { ":id": root },
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if workflow.as_deref() == Some(super::branch_suites::WORKFLOW) {
+        super::branch_suites::BRANCH_SUITES_PRIORITY
+    } else {
+        OUTSIDE_PRIORITY
+    }
+}
+
+/// [`priority_of_root`] for the run tree that `holder` is in. [`OUTSIDE_PRIORITY`] for any
+/// other holder.
+pub(crate) fn priority_of(conn: &Connection, holder: &Holder) -> i64 {
+    match outside_root(conn, holder) {
+        Ok(Some(root)) => priority_of_root(conn, &root),
+        _ => OUTSIDE_PRIORITY,
+    }
+}
+
 /// The `_conductor_meta` key of [`ServerRecord`].
 const SERVER_KEY: &str = "outside_runner";
 
@@ -606,7 +636,8 @@ impl<'a> OutsideServer<'a> {
                     || s.waiters.iter().any(|w| w.holder.same_as(&run.holder))
             });
             if !known {
-                pools.join(&run.pool, &run.holder, OUTSIDE_PRIORITY, None, now)?;
+                let priority = priority_of_root(conn, &run.root);
+                pools.join(&run.pool, &run.holder, priority, None, now)?;
             }
         }
         Ok(())
@@ -639,14 +670,14 @@ impl<'a> OutsideServer<'a> {
             if queue_runner_stays(conn, now)? {
                 return Ok(false);
             }
-            let Some(place) =
-                pools.acquire(pool, &holder, OUTSIDE_PRIORITY, self.place_lease(), now)?
+            let priority = priority_of_root(conn, &root);
+            let Some(place) = pools.acquire(pool, &holder, priority, self.place_lease(), now)?
             else {
                 break;
             };
             let resume = RunResume {
                 reason: ResumeReason::Granted { pool: pool.clone() },
-                pool_priority: OUTSIDE_PRIORITY,
+                pool_priority: priority,
                 agent_pool: Some(pool.clone()),
                 start_place: None,
                 gate_place: None,
@@ -686,7 +717,7 @@ impl<'a> OutsideServer<'a> {
             crate::workflow::fail_workflow_run(conn, root, &why)?;
             return Ok(());
         }
-        pools.join(pool, holder, OUTSIDE_PRIORITY, None, now)?;
+        pools.join(pool, holder, priority_of_root(conn, root), None, now)?;
         Ok(())
     }
 

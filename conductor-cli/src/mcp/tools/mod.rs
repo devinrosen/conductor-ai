@@ -104,6 +104,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_recheck",
     // Writes the being-fixed mark.
     "conductor_queue_fixing",
+    // `run` does git work in the base's worktree and starts a run; `accept` asks origin.
+    "conductor_queue_branch_suites",
     // Writes the merge hold.
     "conductor_queue_hold",
     // Starts the detached queue runner (waits up to 10 s for an old one to exit and 10 s for the
@@ -905,10 +907,15 @@ fn all_tools() -> Vec<Tool> {
              returned once, whoever waits), disk_hold (the runner starts nothing new because \
              `disk_hold.path` has `disk_hold.free_gb` GB free, below `disk_hold.min_free_gb` \
              ([queue] min_free_disk_gb); runs in flight go on, nothing to do if space frees \
-             itself, and each hold is returned once, whoever waits), runner_gone (items are left \
+             itself, and each hold is returned once, whoever waits), branch_suites_failed (the \
+             device suites of [queue.branch_suites] failed twice on a base branch, listed in \
+             `branch_suites` with the commit, the failing tests and the PRs merged since the last \
+             good commit; the queue merges nothing more into it, and every wait returns it until \
+             a person runs conductor_queue_branch_suites with action run or accept), runner_gone \
+             (items are left \
              but no runner is running: conductor_queue_run) or timeout (call again). A gate goes \
              first, then a failed item, then over_cost, then a stalled or slow step, then \
-             usage_hold, then disk_hold. `items` names every item \
+             usage_hold, then branch_suites_failed, then disk_hold. `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
@@ -964,7 +971,8 @@ fn all_tools() -> Vec<Tool> {
                     "exit_on",
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
-                     runner-gone, over-cost, usage-hold, disk-hold, as an array of strings or \
+                     runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed, as an \
+                     array of strings or \
                      comma-separated (default: all of them). A timeout always ends the wait. \
                      Leaving out done can wait until the timeout once the queue is empty",
                     false,
@@ -1290,6 +1298,34 @@ fn all_tools() -> Vec<Tool> {
                     "Wait for this queued ticket (`<repo>#<n>`, a bare number, a ticket ULID or a \
                      queue item id) to merge first, then do the retry. Refused when it already \
                      merged: leave it out",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_branch_suites",
+            "The device suites on a base branch (#4491), which `[queue.branch_suites]` in a \
+             repo's .conductor/pipeline.toml runs after every `merges_between_runs` of the \
+             queue's merges into it. `action` show (the default) returns the state: the setting, \
+             `merges_counted` and `merged_prs` since the last good commit, the run going on, the \
+             last run and its result, and `hold` once the suites failed twice (the commit, the \
+             failing tests and the PRs merged since the last good commit), while which the queue \
+             merges nothing more into the base. `run` runs the suites again on the base's newest \
+             commit (refused while one goes on), as `retry` of the watch mode allows; a pass lifts \
+             the hold. `accept` lifts the hold without a pass: it is a person's decision, refused \
+             for an agent in every watch mode. Same as `conductor queue branch-suites`.",
+            schema_typed(&[
+                ("repo", "string", "The repo's slug", true),
+                (
+                    "base",
+                    "string",
+                    "The base branch, such as `release/2.9`",
+                    true,
+                ),
+                (
+                    "action",
+                    "string",
+                    "show (default), run or accept",
                     false,
                 ),
             ]),
@@ -2150,6 +2186,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_recheck" => queue::tool_queue_recheck(conductor, args),
+        "conductor_queue_branch_suites" => queue::tool_queue_branch_suites(conductor, args),
         "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),
         "conductor_queue_hold" => queue::tool_queue_hold(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),

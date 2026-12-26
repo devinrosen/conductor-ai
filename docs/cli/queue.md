@@ -19,6 +19,7 @@ Commands:
   approve           Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
   retry             Retry a failed item: a failed ticket run resumes from the step `queue status` recommends, keeping its finished steps, or from --from-step; --start-over starts it over with a new run instead. A run that can't be resumed is refused with the reason, and nothing changes: start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note
   recheck           Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
+  branch-suites     The device suites on a base branch (`[queue.branch_suites]` in the repo's `.conductor/pipeline.toml`): the setting, the merges counted since the last good commit, the run going on, the last run and its result, and the hold of the queue's merges after two failures. With --run, run the suites again on the base's newest commit: a pass lifts the hold. With --accept, lift the hold without a pass, for example to let the fix's PR merge; the suites run again after the next merge. --accept is a person's decision: an agent is refused in every watch mode
   fixing            Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
   watch-mode        Show or set the watch mode: what an agent may do with queue items on this machine (#3999). Without a mode it shows the one in force, until when, what it allows and the modes there are. With one it sets it, for --for when given, else until it is changed; when the time is up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it answer holds (`queue recheck`) and retry, and `night` also lets it answer plan, review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour; `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the most any mode allows there; without it an agent may do nothing in that repo. Only a person sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with --actor person
   hold              Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
@@ -129,7 +130,7 @@ Options:
           Give up after this many seconds [default: no limit]
 
       --exit-on <EVENTS>
-          End the wait only on these events, comma-separated: gate, parked, stalled, slow, done, runner-gone, over-cost, usage-hold, disk-hold [default: all of them]. A timeout always ends the wait. Leaving out slow, stalled, usage-hold or disk-hold doesn't use up that report; leaving out done with no --timeout can wait forever once the queue is empty
+          End the wait only on these events, comma-separated: gate, parked, stalled, slow, done, runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed [default: all of them]. A timeout always ends the wait. Leaving out slow, stalled, usage-hold or disk-hold doesn't use up that report; leaving out done with no --timeout can wait forever once the queue is empty
 
       --cost-cap <USD>
           Return over_cost (8) when a running, gated, preparing or merging item's runs, with their child runs, have recorded more than this many US dollars: the sum `workflow run-stats` reports. It only reports [default: no cap]
@@ -154,8 +155,9 @@ Exit codes:
   8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap
   9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing
   10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself
+  11 branch_suites_failed: the device suites of `[queue.branch_suites]` failed twice on a base branch, so the queue merges nothing more into it; `conductor queue branch-suites <repo> --base <branch>` runs them again (`--run`) or accepts the failure (`--accept`)
 
-A gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a disk space hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.
+A gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json
@@ -359,6 +361,37 @@ Arguments:
           The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
 
 Options:
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
+  -h, --help
+          Print help
+```
+
+## conductor queue branch-suites
+
+```text
+The device suites on a base branch (`[queue.branch_suites]` in the repo's `.conductor/pipeline.toml`): the setting, the merges counted since the last good commit, the run going on, the last run and its result, and the hold of the queue's merges after two failures. With --run, run the suites again on the base's newest commit: a pass lifts the hold. With --accept, lift the hold without a pass, for example to let the fix's PR merge; the suites run again after the next merge. --accept is a person's decision: an agent is refused in every watch mode
+
+Usage: conductor queue branch-suites [OPTIONS] --base <BRANCH> <REPO>
+
+Arguments:
+  <REPO>
+          The repo's slug
+
+Options:
+      --base <BRANCH>
+          The base branch, such as `release/2.9`
+
+      --run
+          Run the suites again on the base's newest commit; refused while a run goes on
+
+      --accept
+          Lift the hold without a pass: the newest commit becomes the last good one
+
+      --json
+          Print the state as JSON
+
       --actor <ACTOR>
           Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
 

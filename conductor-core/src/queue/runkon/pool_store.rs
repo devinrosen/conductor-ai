@@ -329,9 +329,14 @@ impl PoolStore for RunPoolStore {
         lease: Option<Duration>,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        let outside = self.as_runner(|conn| outside::is_outside_holder(conn, holder));
+        let outside = self.as_runner(|conn| {
+            Ok(outside::is_outside_holder(conn, holder)?
+                .then(|| outside::priority_of(conn, holder)))
+        });
+        // A run outside the queue stands ahead of it, but the device suites of a base branch
+        // (#4491) stand behind the steps already in line.
         let priority = match outside {
-            Some(true) => outside::OUTSIDE_PRIORITY,
+            Some(Some(outside)) => outside,
             _ => priority,
         };
         self.sized(pool, || self.inner.join(pool, holder, priority, lease, now))

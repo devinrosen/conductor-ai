@@ -141,7 +141,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             let (entries, runner) = (read.entries, read.runner?);
             let mode = config.current_watch_mode(conn, Utc::now())?;
             if json {
-                let status = queue::status_json_with(&entries, &runner, &mode);
+                let mut status = queue::status_json_with(&entries, &runner, &mode);
+                queue::branch_suites::add_to_status_json(conn, &mut status)?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("{}", render_runner(&runner, Utc::now()));
@@ -150,6 +151,13 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     "{}",
                     render_status_text(&entries, all, Painter::stdout(color))
                 );
+                let suites = queue::branch_suites::status_rows(conn)?;
+                if !suites.is_empty() {
+                    println!("\nDevice suites on base branches:");
+                    for row in &suites {
+                        print!("{}", queue::branch_suites::format_status(row));
+                    }
+                }
             }
         }
         QueueCommands::Wait {
@@ -275,6 +283,28 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 "{}",
                 crate::queue_host::recheck(conn, config, &ticket, actor)?
             )
+        }
+        QueueCommands::BranchSuites {
+            repo,
+            base,
+            run,
+            accept,
+            json,
+            actor,
+        } => {
+            let caller = actor.caller(config);
+            let message =
+                crate::queue_host::branch_suites(conn, config, &repo, &base, run, accept, &caller)?;
+            let repo = queue::find_repo(conn, config, &repo)?;
+            let status = queue::branch_suites::show(conn, &repo, &base)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                if let Some(message) = message {
+                    println!("{message}");
+                }
+                print!("{}", queue::branch_suites::format_status(&status));
+            }
         }
         QueueCommands::Fixing {
             ticket,

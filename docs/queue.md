@@ -51,6 +51,9 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
 - `conductor queue pool run <pool> [--max-wait <duration>] [--label <text>] -- <command…>` runs a
   command with a place in a pool, from a step, an agent's tool call, a merge or a terminal (see
   [A pool place around a command](#a-pool-place-around-a-command)).
+- `conductor queue branch-suites <repo> --base <branch> [--run | --accept] [--json]` shows the
+  device suites of a base branch, runs them again or accepts their failure (see
+  [Device suites on the base branch](#device-suites-on-the-base-branch)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
   admission hold, the last error) above the items. A refused merge's hold shows on the
@@ -711,6 +714,7 @@ return.
 | 8 | `over_cost` | with `--cost-cap`, a `running`, `gated`, `preparing` or `merging` item has cost more than the cap (#3998) |
 | 9 | `usage_hold` | the runner holds new starts until the usage window resets; nothing needs doing (#3998) |
 | 10 | `disk_hold` | the runner starts nothing new until there is free disk space ([Disk space holds](#disk-space-holds), #4449); runs in flight go on, and nothing needs doing if space frees itself |
+| 11 | `branch_suites_failed` | the device suites failed twice on a base branch, so the queue merges nothing more into it ([Device suites on the base branch](#device-suites-on-the-base-branch), #4491) |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
@@ -718,13 +722,14 @@ such as an unknown repo.
 
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
   run, then an item over the cost cap, then a stalled step, then a slow one, then a usage hold,
-  then a disk space hold, then the runner, then the timeout. `items` lists all of
+  then a held base branch, then a disk space hold, then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, `items`, `nothing_to_ignore` (see `--ignore`),
   `cost_cap` (the `--cost-cap` given, else `null`), `usage_hold` (`resets_at` and the runner's
   `message` for `usage_hold`, else `null`) and `disk_hold` (`path`, `free_gb`, `free_bytes`,
-  `min_free_gb` and `since` for `disk_hold`, else `null`).
+  `min_free_gb` and `since` for `disk_hold`, else `null`) and `branch_suites` (the held bases, as
+  in `queue status --json`, else empty).
   Each item has `ignored`, `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow` or
   `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
@@ -737,8 +742,8 @@ such as an unknown repo.
   `step_name` and `prompt`, so a watcher can act without calling `queue status` too.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
-  `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9) and
-  `disk-hold` (10). The
+  `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9),
+  `disk-hold` (10) and `branch-suites-failed` (11). The
   default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
@@ -789,6 +794,10 @@ such as an unknown repo.
   go on, and nothing needs doing if space frees itself; otherwise a person makes room. Each hold
   is reported once, whoever waits, by the time it began (`disk_hold.since`), which the wait stores
   as it does a usage hold's reset time. A later hold is reported again.
+- **A held base branch** (#4491): while the device suites of `[queue.branch_suites]` have failed
+  twice on a base, the wait returns `branch_suites_failed` (11), with the commit, the failing
+  tests and the PRs merged since the last good commit. Like a failed item, it makes every wait
+  return at once until a person lifts the hold with `queue branch-suites --run` or `--accept`.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -1371,7 +1380,11 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
 7. **Merged worktrees.** Starts the cleanup of a merged item's worktree and takes the result of the
    last one, without waiting for either
    ([Cleaning up after a merge](#cleaning-up-after-a-merge)).
-8. **Releases.** At most once a minute, before runkon's poll, checks each release that items wait
+8. **Device suites.** For each base branch with `[queue.branch_suites]`, settles the run of its
+   device suites that ended and starts the next one when the merges counted reach the setting
+   ([Device suites on the base branch](#device-suites-on-the-base-branch)). It runs after runkon's
+   poll, so the merge that reaches the count starts its run in the same poll.
+9. **Releases.** At most once a minute, before runkon's poll, checks each release that items wait
    for or go into: creates the next branch of one that shipped, announces one ready to ship, flags
    tickets that left their milestone, and holds the items whose pipeline base needs a newer
    conductor ([Waiting for a release to ship](#waiting-for-a-release-to-ship)).
@@ -1632,6 +1645,8 @@ that is starting. Each waiter has the rank of its item's stage, lower first:
 - **Two kinds of waiter go first.** A run started outside the queue, because a person waits for it
   ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)), and a run answered at a
   gate that waits for the place it gave back there. The ranks order everything after them.
+- **The device suites of a base branch go last** (#4491): their run waits in its pool behind every
+  other waiter, also those that join later. `queue pool list` shows its key as `branch-suites`.
 - **Within a rank, the queue's order.** A waiter's priority is `rank << 32 | position`, so the rank
   decides and then the item's position (a position past 2³² − 1 counts as that). Waiters of the same
   priority go in the order in which they started to wait.
@@ -2032,6 +2047,57 @@ before its merge launches.
 - `queue retry` and `queue approve` refuse it; `queue remove` takes it out.
 - A rule that can't be read parks the item as a failed merge instead; fix `pipeline.toml`, then
   `queue retry` it.
+
+### Device suites on the base branch
+
+A repo whose device suites (verify's `device` stage: simulators, emulators, hardware) take too long
+to run for every ticket can run them on the base branch instead, after every N merges the queue
+makes into it (#4491). `[queue.branch_suites]` in its `.conductor/pipeline.toml`, read from the
+registered checkout at each decision, turns it on
+([pipeline README](../pipeline/README.md#device-suites-on-the-base-branch-queuebranch_suites)):
+
+```toml
+[queue.branch_suites]
+merges_between_runs = 5      # a whole number, 1 or more
+base_branch = "release/*"    # a glob over the base branch
+```
+
+- **Counting.** Each merge the queue makes into a base the glob matches is counted, once per item,
+  in the database, so a restart keeps the count. Merges into two bases are counted separately. A
+  merge made outside the queue isn't counted. Changing `merges_between_runs` takes effect at the next
+  decision, without a restart: with two merges counted, lowering it from 5 to 2 starts a run at the
+  next poll. Without the table, or for a base it doesn't match, nothing is counted and nothing runs.
+- **The run.** When the count reaches the setting, the runner starts the base workflow
+  `branch-suites` outside the queue, in a worktree of its own (`test-branch-suites-<base>`) reset to
+  the base's newest commit. Its one step, `verify-device`, runs verify's device stage with the last
+  good commit as `FEATURE_BASE_BRANCH`, so only the device checks whose `[[test_when]] paths` match
+  the changes since that commit run, and `[commands] device` always runs. With no good commit yet,
+  the base is the commit before the first counted PR's merge, else every device check runs. The run
+  takes the place of `[resources] verify-device` in its pool, behind every other waiter (see
+  [Who gets the next place](#who-gets-the-next-place)). The queue's other work goes on while it runs.
+- **A pass** makes its commit the last good one and forgets the merges it contains.
+- **A failure** runs the suites once more on the same commit, to rule out a flaky test. A pass then
+  holds nothing. A second failure **holds the queue's merges into that base**: an item reaching its
+  merge waits, and WAITS ON says `merges into <base> wait: the device suites failed twice on
+  <sha>`. Tickets of other bases, and the ticket runs of this one, go on. One
+  `queue.branch_suites_failed` notification is sent, with the failing tests and the PRs merged since
+  the last good commit; the base shows in `needs-you` for a person, `queue status` lists it under
+  `Device suites on base branches:` and in the `branch_suites` key of its JSON, and `queue wait`
+  returns `branch_suites_failed` (11).
+- **A run that never got to its checks** (cancelled, its place in the pool lost, or ended before
+  its step had a result) holds nothing and starts again after 10 minutes.
+- **Lifting the hold.** After a fix lands, `conductor queue branch-suites <repo> --base <branch>
+  --run` runs the suites again on the base's newest commit; a pass lifts the hold, and a failure
+  keeps it. `--accept` lifts it without a pass, for example to let the fix's own PR merge: the
+  newest commit becomes the last good one (`accepted`), the count starts over and the suites run
+  again after the next merge. `--accept` is a person's decision: an agent is refused in every watch
+  mode. `--run` is a retry, which a watch mode may let an agent do. Without `--run` or `--accept`,
+  the command shows the base: the setting, the merges counted, the run going on, the last run and
+  its result, and the hold (`--json` for the same as JSON). `conductor_queue_branch_suites` does the
+  same over MCP.
+- A paused queue starts no run of the suites. A run going on when the queue is paused goes on.
+
+Tests: `conductor-core/src/queue/runkon/host_tests/branch_suites.rs`.
 
 ### Finishing without merging
 

@@ -98,6 +98,7 @@ pub mod after;
 pub mod already_fixed;
 pub mod assignments;
 pub mod base_check;
+pub mod branch_suites;
 mod change;
 pub mod check;
 mod commands;

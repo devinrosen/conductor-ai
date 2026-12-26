@@ -8,6 +8,7 @@
 //! poll later. [`Fixture::settle`] polls until nothing moves.
 
 mod acceptance;
+mod branch_suites;
 mod checks;
 mod commands;
 mod cost_cap;
@@ -43,6 +44,7 @@ use runkon_queue::{
 use rusqlite::{named_params, Connection};
 
 use super::item::{AGENT_POOL, MAX_ATTEMPTS};
+use super::launcher::{BranchSuitesRequest, BranchSuitesStart};
 use super::mapping::RunkonItem;
 use super::*;
 use crate::config::{Config, HookConfig};
@@ -534,6 +536,69 @@ impl QueueLauncher for FakeLauncher {
             )));
         }
         Ok(fake.remote_heads.get(base).cloned())
+    }
+
+    /// A `branch-suites` run on the base's worktree, `running`, on the commit `request.at`, else
+    /// `remote_heads` of the base, else `<base>-head-<n>` for the n-th launch (#4491).
+    fn start_branch_suites(
+        &self,
+        conn: &Connection,
+        _: &Config,
+        request: &BranchSuitesRequest<'_>,
+    ) -> Result<BranchSuitesStart> {
+        use crate::queue::branch_suites::{worktree_name, NO_GOOD_COMMIT, WORKFLOW};
+        if self.fake().missing_workflows.contains(WORKFLOW) {
+            return Err(ConductorError::Workflow(format!(
+                "Workflow '{WORKFLOW}' not found in any of the configured workflow directories"
+            )));
+        }
+        let worktree = format!("w-{}", worktree_name(request.base));
+        let known: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ?1)",
+            [&worktree],
+            |r| r.get(0),
+        )?;
+        if !known {
+            insert_test_worktree(
+                conn,
+                &worktree,
+                &request.repo.id,
+                &worktree_name(request.base),
+                &format!("/tmp/queue-host-test/{worktree}"),
+            );
+        }
+        let run = seed_workflow_run_on_worktree(
+            conn,
+            &worktree,
+            WORKFLOW,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+        );
+        let mut fake = self.fake();
+        let n = fake.launches.len();
+        let sha = request
+            .at
+            .map(str::to_string)
+            .or_else(|| fake.remote_heads.get(request.base).cloned())
+            .unwrap_or_else(|| format!("{}-head-{n}", request.base));
+        let since = request.since.unwrap_or(NO_GOOD_COMMIT).to_string();
+        fake.launches.push(Launch {
+            item: String::new(),
+            workflow: WORKFLOW.into(),
+            run: run.clone(),
+            inputs: HashMap::from([
+                ("since".to_string(), since.clone()),
+                ("base".to_string(), request.base.to_string()),
+                ("at".to_string(), request.at.unwrap_or_default().to_string()),
+                ("sha".to_string(), sha.clone()),
+            ]),
+        });
+        Ok(BranchSuitesStart {
+            run_id: run,
+            sha,
+            since,
+        })
     }
 
     fn clean_merged(

@@ -257,6 +257,16 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 since: "2026-01-01T00:00:00Z",
             })
         }
+        catalog::QUEUE_BRANCH_SUITES_FAILED => super::queue::branch_suites_failed_event(
+            &super::queue::BranchSuitesFailedArgs {
+                repo_slug: "test-repo",
+                base_branch: "release/0.47.0",
+                sha: "0123456789abcdef0123456789abcdef01234567",
+                failing_tests: &["device: LoginTests.testSignIn".to_string()],
+                merged_prs: &["#43".to_string(), "#44".to_string()],
+                run_id: &run_id,
+            },
+        ),
         catalog::QUEUE_RELEASE_READY => {
             super::queue::release_ready_event(&super::queue::ReleaseReadyArgs {
                 repo_slug: "test-repo",

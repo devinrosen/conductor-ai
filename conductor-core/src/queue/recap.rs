@@ -804,6 +804,8 @@ fn action_word(kind: QueueActionKind) -> &'static str {
         QueueActionKind::Fixing => "marked as being fixed",
         QueueActionKind::FixingClear => "cleared the fixing mark of",
         QueueActionKind::Recheck => "rechecked",
+        QueueActionKind::BranchSuitesRun => "ran the device suites on the base branch of",
+        QueueActionKind::BranchSuitesAccept => "accepted the failed device suites of",
     }
 }
 

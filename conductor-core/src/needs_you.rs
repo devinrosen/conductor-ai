@@ -55,6 +55,10 @@ impl NeedsYouEntry {
             Subject::QueueItem { id } | Subject::Run { id } | Subject::AgentRun { id } => {
                 id.clone()
             }
+            Subject::Branch { base, .. } => match &self.about.repo {
+                Some(repo) => format!("{repo} {base}"),
+                None => base.clone(),
+            },
         }
     }
 }
@@ -116,6 +120,9 @@ pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<Answe
         Subject::QueueItem { id } => Ok(AnswerTarget::Queue {
             command: queue::recommended_command(conn, id, &request.kind)?,
         }),
+        Subject::Branch { repo_id, base } => Ok(AnswerTarget::Queue {
+            command: branch_command(conn, repo_id, base),
+        }),
         _ => Ok(AnswerTarget::Gone),
     }
 }
@@ -170,7 +177,15 @@ type Collect = fn(&Connection, &[&dyn WaitSource]) -> Result<Vec<(Subject, Wait)
 fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(Subject, Wait)>> {
     let item_source = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
-    collect(conn, &[&GateSource, &item_source, &AgentQuestionSource])
+    collect(
+        conn,
+        &[
+            &GateSource,
+            &item_source,
+            &AgentQuestionSource,
+            &queue::branch_suites::HoldSource,
+        ],
+    )
 }
 
 /// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
@@ -204,7 +219,34 @@ fn about(conn: &Connection, config: &Config, request: &PersonRequest) -> Request
         Subject::QueueItem { id } => queue_item_about(conn, id, request.asker.as_ref()),
         Subject::Run { id } => run_about(conn, config, id),
         Subject::AgentRun { id } => agent_run_about(conn, config, id),
+        Subject::Branch { repo_id, .. } => branch_about(conn, config, repo_id),
     }
+}
+
+/// A base branch's request is about its repo, and the run that failed last (#4491).
+fn branch_about(conn: &Connection, config: &Config, repo_id: &str) -> RequestAbout {
+    let repo = found(
+        "repo",
+        repo_id,
+        RepoManager::new(conn, config).get_by_id(repo_id).map(Some),
+    );
+    RequestAbout {
+        repo: repo.map(|r| r.slug),
+        workflow: Some(queue::branch_suites::WORKFLOW.to_string()),
+        ..RequestAbout::default()
+    }
+}
+
+/// The command that answers a held base branch: run its suites again after a fix.
+fn branch_command(conn: &Connection, repo_id: &str, base: &str) -> Option<String> {
+    let slug: Option<String> = conn
+        .query_row(
+            "SELECT slug FROM repos WHERE id = ?1",
+            [repo_id],
+            |r| r.get(0),
+        )
+        .ok();
+    slug.map(|slug| format!("conductor queue branch-suites {slug} --base {base} --run"))
 }
 
 /// Whether `e` says only that the row isn't there.

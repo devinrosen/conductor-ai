@@ -479,7 +479,7 @@ pub enum QueueCommands {
     /// runner is gone, or the wait times out. Reads the database, and writes only which slow and
     /// stalled steps and which usage hold it has reported
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n  8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap\n  9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing\n  10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a disk space hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n  8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap\n  9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing\n  10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself\n  11 branch_suites_failed: the device suites of `[queue.branch_suites]` failed twice on a base branch, so the queue merges nothing more into it; `conductor queue branch-suites <repo> --base <branch>` runs them again (`--run`) or accepts the failure (`--accept`)\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -489,10 +489,10 @@ pub enum QueueCommands {
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
         /// End the wait only on these events, comma-separated: gate, parked, stalled, slow,
-        /// done, runner-gone, over-cost, usage-hold, disk-hold [default: all of them]. A timeout
-        /// always ends the wait. Leaving out slow, stalled, usage-hold or disk-hold doesn't use up
-        /// that report; leaving out done with no --timeout can wait forever once the queue is
-        /// empty
+        /// done, runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed [default: all
+        /// of them]. A timeout always ends the wait. Leaving out slow, stalled, usage-hold or
+        /// disk-hold doesn't use up that report; leaving out done with no --timeout can wait
+        /// forever once the queue is empty
         #[arg(long, value_name = "EVENTS", value_delimiter = ',')]
         exit_on: Vec<conductor_core::queue::QueueWaitEvent>,
         /// Return over_cost (8) when a running, gated, preparing or merging item's runs, with
@@ -654,6 +654,31 @@ pub enum QueueCommands {
     Recheck {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
+        #[command(flatten)]
+        actor: ActorArg,
+    },
+    /// The device suites on a base branch (`[queue.branch_suites]` in the repo's
+    /// `.conductor/pipeline.toml`): the setting, the merges counted since the last good commit,
+    /// the run going on, the last run and its result, and the hold of the queue's merges after
+    /// two failures. With --run, run the suites again on the base's newest commit: a pass lifts
+    /// the hold. With --accept, lift the hold without a pass, for example to let the fix's PR
+    /// merge; the suites run again after the next merge. --accept is a person's decision: an agent
+    /// is refused in every watch mode
+    BranchSuites {
+        /// The repo's slug
+        repo: String,
+        /// The base branch, such as `release/2.9`
+        #[arg(long, value_name = "BRANCH")]
+        base: String,
+        /// Run the suites again on the base's newest commit; refused while a run goes on
+        #[arg(long, conflicts_with = "accept")]
+        run: bool,
+        /// Lift the hold without a pass: the newest commit becomes the last good one
+        #[arg(long)]
+        accept: bool,
+        /// Print the state as JSON
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         actor: ActorArg,
     },

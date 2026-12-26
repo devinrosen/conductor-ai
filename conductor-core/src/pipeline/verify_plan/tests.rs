@@ -1000,3 +1000,68 @@ fn the_cross_stage_checks_and_unknown_names_have_no_stage() {
     // A test_when name with no matching entry in the plan is not guessed at.
     assert_eq!(stage_of("test_when: bun test", &p), None);
 }
+
+// --- branch suites (#4491): a commit as the base ----------------------------------------
+
+/// The branch-suites workflow passes the last good commit as `FEATURE_BASE_BRANCH`: the diff
+/// is taken from that commit, and only the device-stage entries whose paths changed since it
+/// match.
+#[test]
+fn a_commit_as_the_base_matches_only_the_device_entries_changed_since_it() {
+    use crate::pipeline::verify_config::Stage;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::create_dir_all(root.join("ios")).unwrap();
+    std::fs::create_dir_all(root.join("android")).unwrap();
+    std::fs::write(root.join("ios/App.swift"), "a").unwrap();
+    std::fs::write(root.join("android/App.kt"), "a").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    // A change to android before the good commit: not in the diff.
+    std::fs::write(root.join("android/App.kt"), "b").unwrap();
+    git(&["commit", "-q", "-am", "android"]);
+    let good = git(&["rev-parse", "HEAD"]);
+    // Merged since the good commit: an iOS change only.
+    std::fs::write(root.join("ios/App.swift"), "b").unwrap();
+    git(&["commit", "-q", "-am", "ios"]);
+
+    let (mb, changed) = changed_paths(root, &good).unwrap();
+    assert_eq!(mb, good);
+    assert_eq!(changed, paths(&["ios/App.swift"]));
+
+    let device = |p: &[&str], run: &str| {
+        let mut t = tw(p, run, 1);
+        t.stage = Stage::Device;
+        t
+    };
+    let c = with_tw(
+        cfg(),
+        vec![
+            device(&["ios/**"], "xcodebuild test"),
+            device(&["android/**"], "gradle connectedCheck"),
+            tw(&["ios/**"], "swift test", 1),
+        ],
+    );
+    let p = decide(Some(&changed), &c, &crates(), &index());
+    let device_matched: Vec<&str> = p
+        .test_when
+        .iter()
+        .filter(|t| t.stage == Stage::Device && t.matched)
+        .map(|t| t.run.as_str())
+        .collect();
+    assert_eq!(device_matched, vec!["xcodebuild test"]);
+}

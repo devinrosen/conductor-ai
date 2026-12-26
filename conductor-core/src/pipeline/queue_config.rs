@@ -11,6 +11,9 @@
 //!
 //! `give_back_slot_after = "2m"` (#4152) lets an agent step give its place in the agent pool
 //! back while its agent only waits on tool calls that have run longer than that.
+//!
+//! `[queue.branch_suites]` (#4491) runs the device suites on a base branch after every
+//! `merges_between_runs` merges the queue makes into it, instead of for each ticket.
 
 use std::path::Path;
 use std::time::Duration;
@@ -42,6 +45,102 @@ pub struct QueueConfig {
     /// agent may do nothing here.
     #[serde(default)]
     pub agent: Option<crate::queue::watch::ModeOverride>,
+    /// `[queue.branch_suites]`: run the device suites on the base branch after every so many of
+    /// the queue's merges into it (#4491). Off when absent. Read from the registered checkout at
+    /// each decision ([`read_branch_suites`]).
+    #[serde(default)]
+    pub branch_suites: Option<BranchSuitesConfig>,
+}
+
+/// `[queue.branch_suites]` (#4491). Validated by [`QueueConfig::validate`], so every value read
+/// through [`read_branch_suites`] is good.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchSuitesConfig {
+    /// After how many of the queue's merges into the same base the suites run: a whole number,
+    /// at least 1. Kept as written until validated, so the error names the key and the value.
+    #[serde(default)]
+    pub merges_between_runs: Option<WholeNumber>,
+    /// A glob over base branches, as `base` in `[[queue.hold_merge]]`.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
+/// A TOML value meant to be a whole number of at least 1: `Ok` with the number, or `Err` with
+/// the value as written, refused by validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeNumber(pub std::result::Result<u32, String>);
+
+impl<'de> Deserialize<'de> for WholeNumber {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        Ok(WholeNumber(match value {
+            toml::Value::Integer(n) if n >= 1 => u32::try_from(n).map_err(|_| n.to_string()),
+            other => Err(other.to_string()),
+        }))
+    }
+}
+
+impl BranchSuitesConfig {
+    /// A good table: `merges_between_runs` and `base_branch` given.
+    pub fn new(merges_between_runs: u32, base_branch: &str) -> Self {
+        BranchSuitesConfig {
+            merges_between_runs: Some(WholeNumber(Ok(merges_between_runs))),
+            base_branch: Some(base_branch.to_string()),
+        }
+    }
+
+    /// Refuse a missing or bad `merges_between_runs` and a missing or empty `base_branch`,
+    /// naming the key.
+    fn validate(&self) -> std::result::Result<(), String> {
+        match &self.merges_between_runs {
+            Some(WholeNumber(Ok(_))) => {}
+            Some(WholeNumber(Err(got))) => {
+                return Err(format!(
+                    "`[queue.branch_suites] merges_between_runs` must be a whole number, at \
+                     least 1, got {got}"
+                ))
+            }
+            None => {
+                return Err(
+                    "`[queue.branch_suites] merges_between_runs` is required: a whole number, \
+                     at least 1"
+                        .to_string(),
+                )
+            }
+        }
+        if self
+            .base_branch
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(
+                "`[queue.branch_suites] base_branch` is required: a glob over base branches, \
+                 as `base` in [[queue.hold_merge]]"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `merges_between_runs`; 1 for a table that wasn't validated.
+    pub fn merges_between_runs(&self) -> u32 {
+        match &self.merges_between_runs {
+            Some(WholeNumber(Ok(n))) => *n,
+            _ => 1,
+        }
+    }
+
+    /// `base_branch`, trimmed.
+    pub fn base_branch(&self) -> &str {
+        self.base_branch.as_deref().unwrap_or_default().trim()
+    }
+
+    /// Whether `base` is one of the base branches this table covers.
+    pub fn matches(&self, base: &str) -> bool {
+        let pattern = self.base_branch();
+        !pattern.is_empty() && glob_matches(pattern, base)
+    }
 }
 
 /// The shortest `give_back_slot_after`: a shorter one would give places back between the quick
@@ -157,6 +256,9 @@ impl QueueConfig {
                 }
             }
         }
+        if let Some(branch_suites) = &self.branch_suites {
+            branch_suites.validate()?;
+        }
         if let Some(agent) = &self.agent {
             agent
                 .validate()
@@ -259,6 +361,15 @@ pub fn read_queue_rules(repo_root: &Path) -> Result<QueueRules> {
             finish_on_approve: q.finish_on_approve,
         })
         .unwrap_or_default())
+}
+
+/// `[queue.branch_suites]` of `<repo_root>/.conductor/pipeline.toml` (#4491): `None` when the
+/// file or the table is absent; an error naming the file and the key when it is invalid. Read
+/// from the registered checkout at each decision, so a change applies without a restart.
+pub fn read_branch_suites(repo_root: &Path) -> Result<Option<BranchSuitesConfig>> {
+    Ok(super::pin::read_pipeline_toml(repo_root)?
+        .and_then(|p| p.queue)
+        .and_then(|q| q.branch_suites))
 }
 
 /// What a repo's policy says, for an agent's action: its `[queue.agent]`, that it has none, or
@@ -536,6 +647,43 @@ mod tests {
                 }
                 other => panic!("{body}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn branch_suites_is_read_and_matches_its_base_glob() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(read_branch_suites(root.path()).unwrap(), None);
+        write_pipeline_toml(root.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
+        assert_eq!(read_branch_suites(root.path()).unwrap(), None);
+        write_pipeline_toml(
+            root.path(),
+            "[queue.branch_suites]\nmerges_between_runs = 5\nbase_branch = \"release/*\"\n",
+        );
+        let table = read_branch_suites(root.path()).unwrap().unwrap();
+        assert_eq!(table, BranchSuitesConfig::new(5, "release/*"));
+        assert_eq!(table.merges_between_runs(), 5);
+        assert!(table.matches("release/2.9"));
+        assert!(!table.matches("main"));
+    }
+
+    #[test]
+    fn each_invalid_branch_suites_value_is_refused_naming_the_key() {
+        let root = tempfile::tempdir().unwrap();
+        for (body, key) in [
+            ("merges_between_runs = 0\nbase_branch = \"release/*\"\n", "merges_between_runs"),
+            ("merges_between_runs = -2\nbase_branch = \"release/*\"\n", "merges_between_runs"),
+            ("merges_between_runs = 2.5\nbase_branch = \"release/*\"\n", "merges_between_runs"),
+            ("merges_between_runs = \"5\"\nbase_branch = \"release/*\"\n", "merges_between_runs"),
+            ("base_branch = \"release/*\"\n", "merges_between_runs"),
+            ("merges_between_runs = 5\n", "base_branch"),
+            ("merges_between_runs = 5\nbase_branch = \" \"\n", "base_branch"),
+            ("merges_between_runs = 5\nbase_branch = \"main\"\nbase = \"x\"\n", "base"),
+        ] {
+            write_pipeline_toml(root.path(), &format!("[queue.branch_suites]\n{body}"));
+            let err = read_branch_suites(root.path()).unwrap_err().to_string();
+            assert!(err.contains(key), "{body}: {err}");
+            assert!(err.contains("pipeline.toml"), "{body}: {err}");
         }
     }
 
