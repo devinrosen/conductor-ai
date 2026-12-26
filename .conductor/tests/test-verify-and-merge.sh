@@ -6867,7 +6867,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.12.0 merge-prepared:1.3.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.13.0 merge-prepared:1.4.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
