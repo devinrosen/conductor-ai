@@ -333,6 +333,28 @@ pub const NIGHT_POLICY: &str = "[queue.agent]\nanswer_holds = true\n\
     answer_gates = [\"plan\", \"review_stop\", \"pipeline\", \"removed_tests\"]\nretry = true\n\
     fix_attempts = 1\nfix_hours = 1\ncost_cap_usd = 20\n";
 
+/// The `blocked_on` JSON of a run paused by `by` in the run `run_id`, before `step` (#4501).
+pub fn paused_by(run_id: &str, by: &str, step: &str, since: &str) -> String {
+    serde_json::to_string(&crate::workflow::WaitingOn::Paused {
+        run_id: run_id.into(),
+        by: by.into(),
+        reason: None,
+        step: step.into(),
+        since: since.into(),
+    })
+    .unwrap()
+}
+
+/// `(status, blocked_on)` of the workflow run `id` (#4501).
+pub fn status_and_wait(conn: &Connection, id: &str) -> (String, Option<String>) {
+    conn.query_row(
+        "SELECT status, blocked_on FROM workflow_runs WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
 /// Write `body` as `<checkout>/.conductor/pipeline.toml`.
 pub fn write_pipeline_toml(checkout: &Path, body: &str) {
     std::fs::create_dir_all(checkout.join(".conductor")).unwrap();

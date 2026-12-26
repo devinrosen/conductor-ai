@@ -2874,6 +2874,15 @@ fn resume_workflow_with(
         // later, and until then the old gate must neither be shown nor answered (#3855).
         if input.restart || input.from_step.is_some() {
             crate::workflow::supersede_waiting_gates(conn, &wf_run.id)?;
+            // The child runs that fresh ones replace end here, so that one left waiting, as on a
+            // pause, doesn't show its wait on this run again while the fresh one runs (#4501).
+            // Before `mark_run_resuming`, which keeps this run's own pause for the engine.
+            crate::workflow::end_replaced_children(
+                conn,
+                &wf_run.id,
+                &|name| fresh_children.contains(name),
+                &crate::workflow::replaced_on_resume_msg(input.from_step),
+            )?;
         }
 
         // Reset run status to Running, under a grace lease so the dead-parent

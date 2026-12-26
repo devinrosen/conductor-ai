@@ -264,11 +264,14 @@ pub struct WaitProgress {
     pub paused: Option<crate::waits::ResourceWait>,
 }
 
-/// Recursive CTE yielding `tree(id)` for `:root` and all its descendant runs.
-pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
-           SELECT :root
+/// Recursive CTE yielding `tree(id, depth)` for `:root` and all its descendant runs (depth 0 is
+/// `:root` itself). Depth-guarded against a cyclic parent chain. The one run-tree walk.
+pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id, depth) AS (
+           SELECT :root, 0
            UNION ALL
-           SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           SELECT r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
          )";
 
 /// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs

@@ -8,6 +8,10 @@
 //! the step it paused before. The cap it was parked at is kept on the item, which isn't stopped
 //! again at that cap (or a lower one), only at a higher one.
 //!
+//! A pause counts as in effect only once no engine holds the run's tree (#4501). While a retried
+//! run goes on, its root may still show the pause it was resumed from; that pause doesn't park the
+//! item, and a pause in effect parks it only when [`should_cap`] says so.
+//!
 //! Only the ticket run is capped. A `prepare-merge` or merge run that parks reruns from its
 //! start, so its retry couldn't resume where the cap stopped it, and costs little.
 

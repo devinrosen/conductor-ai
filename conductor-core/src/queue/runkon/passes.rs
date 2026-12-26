@@ -80,7 +80,7 @@ use crate::queue::release_wait::{
     NeedsConductor, QueueRelease, ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, unavailable};
-use crate::queue::run_ops::{clear_pause_of, pause_run_at};
+use crate::queue::run_ops::{clear_pause_of, pause_run_at, tree_is_held};
 use crate::queue::runner::{
     approved_ending, closed_unmerged, empty_summary, outside_end, read_notes,
     unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, RunnerNotes,
@@ -971,6 +971,12 @@ impl QueueDriver {
     /// as [`crate::queue::watch::cost_cap`] says: pause its run, which finishes the step that runs,
     /// then park the item once the pause took effect. A pause of the cap that no cap asks for any
     /// more (the mode ended or changed) is taken back, and the runner resumes the run.
+    ///
+    /// A pause has taken effect only once no engine holds the run's tree (#4501): while one does,
+    /// the pause the root shows is one the run has gone on from, as after a retry. And a pause in
+    /// effect parks the item only when [`cost_cap::should_cap`] says the cap stops it: one at the
+    /// cap the item was parked at already is the pause it was retried from, which isn't a second
+    /// stop. A higher cap still stops it.
     fn enforce_cost_caps(
         &mut self,
         conn: &Connection,
@@ -991,9 +997,18 @@ impl QueueDriver {
             let Some(run) = get_workflow_run(conn, root).map_err(host_error)? else {
                 continue;
             };
-            let pause = cost_cap::cap_pause(&run);
+            let mut pause = cost_cap::cap_pause(&run);
             if pause == CapPause::Other {
                 continue;
+            }
+            if matches!(pause, CapPause::Paused { .. })
+                && tree_is_held(conn, root, now).map_err(host_error)?
+            {
+                // The run goes on: the pause is one it was resumed from.
+                pause = match &run.pause {
+                    Some(request) if request.by == COST_CAP_BY => CapPause::Requested,
+                    _ => CapPause::None,
+                };
             }
             let cap = match caps.get(&view.repo_id) {
                 Some(cap) => *cap,
@@ -1011,7 +1026,13 @@ impl QueueDriver {
             };
             match (pause, cap) {
                 (CapPause::Paused { step }, Some(cap)) => {
-                    let reason = cost_cap::park_reason(cost()?, cap, &mode.mode, &step);
+                    let cost = cost()?;
+                    if !cost_cap::should_cap(cost, cap, item.payload.cost_capped_cents) {
+                        // The pause the item was parked at and retried from: not a second stop.
+                        clear_pause_of(conn, root, COST_CAP_BY).map_err(host_error)?;
+                        continue;
+                    }
+                    let reason = cost_cap::park_reason(cost, cap, &mode.mode, &step);
                     tracing::info!("queue: parking {}: {reason}", view.label());
                     host.park_failed(&item.id, Some(root), &reason, |payload| {
                         payload.cost_capped_cents = Some(cost_cap::cents(cap));

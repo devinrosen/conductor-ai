@@ -30,9 +30,11 @@ use crate::error::{ConductorError, Result};
 use crate::usage::admission::{admit_run_resume_at, local_time};
 use crate::usage::limit::waiter_is_alive;
 use crate::usage::parse_time;
+use crate::workflow::RUN_TREE_CTE;
 use crate::workflow::{
-    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, refused_in_tree,
-    GateKind, UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
+    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_run_tree_unenriched,
+    get_workflow_run, refused_in_tree, GateKind, UsageAdmission, WorkflowRunStatus,
+    ALREADY_RUNNING, RESTART_WITH_STEP,
 };
 
 /// runkon's operations on the runs, on the caller's connection.
@@ -317,19 +319,13 @@ pub(crate) enum TakenBack {
 
 /// The step that runs in the tree of `root`, the one that started first. `None` when none runs.
 fn running_step(conn: &Connection, root: &str) -> Result<Option<String>> {
-    let mut statement = conn.prepare(
-        "WITH RECURSIVE tree(id, depth) AS (
-           SELECT :root, 0
-           UNION ALL
-           SELECT r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         )
+    let mut statement = conn.prepare(&format!(
+        "{RUN_TREE_CTE}
          SELECT s.step_name FROM workflow_run_steps s JOIN tree t ON s.workflow_run_id = t.id
          WHERE s.status = 'running'
          ORDER BY t.depth DESC, s.started_at, s.id
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    ))?;
     let mut rows =
         statement.query_map(named_params! { ":root": root }, |r| r.get::<_, String>(0))?;
     let first = rows.next().transpose()?;
@@ -711,6 +707,21 @@ impl Resumer {
 /// as not held, because it has no owner; conductor marks it `running` under a short lease.
 fn is_starting(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
     run.status == WorkflowRunStatus::Running && !engine_is_gone(run, now)
+}
+
+/// Whether a live engine holds the run tree of the root run `root` (#4501): the root or one of its
+/// descendants has an owner whose lease hasn't run out ([`runkon_queue::cancel::is_held`]), or is
+/// `running` under the grace lease of a start or a resume ([`is_starting`]). The whole tree is
+/// read, as a child step's engine may renew only the child's lease. A pause such a tree shows is
+/// one it has gone on from, and a resume of it would start a second engine.
+pub(crate) fn tree_is_held(conn: &Connection, root: &str, now: DateTime<Utc>) -> Result<bool> {
+    let runs = get_run_tree_unenriched(conn, root)?;
+    for run in runs {
+        if runkon_queue::cancel::is_held(&run, now) || is_starting(&run, now) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// runkon's refusal to resume `run_id`, as conductor says it.

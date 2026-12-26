@@ -11,6 +11,7 @@ use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
 use super::lease::ExpiredLeases;
+use super::wait::RUN_TREE_CTE;
 
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, FAILED_OR_STOPPED_SQL, FAILING_STEP_STATUSES_SQL, RUN_COLUMNS,
@@ -905,6 +906,94 @@ pub fn supersede_steps_from_position(
         named_params![":run_id": workflow_run_id, ":position": position, ":reason": reason],
     )?;
     Ok(count as u64)
+}
+
+/// `error` of a child run that a resume from `from_step` replaced with a fresh one (#4501).
+pub fn replaced_on_resume_msg(from_step: Option<&str>) -> String {
+    match from_step {
+        Some(step) => format!("replaced: the parent run was resumed from step '{step}'"),
+        None => "replaced: the parent run was restarted".to_string(),
+    }
+}
+
+/// The direct children of `:run`, with their workflow names.
+const CHILDREN_SQL: &str = "SELECT id, workflow_name FROM workflow_runs \
+     WHERE parent_workflow_run_id = :run";
+
+/// The runs of the tree of `:root`, the child included, that are `waiting`. The status is read by
+/// a subquery on the primary key, so the planner walks the tree and never scans `workflow_runs`.
+const WAITING_TREE_SQL: &str = "SELECT t.id FROM tree t \
+     WHERE (SELECT w.status FROM workflow_runs w WHERE w.id = t.id) = 'waiting'";
+
+/// End a replaced run that still waits: `cancelled`, with no wait and no pause request.
+const END_REPLACED_RUN_SQL: &str = "UPDATE workflow_runs \
+     SET status = 'cancelled', blocked_on = NULL, ended_at = :now, error = :reason, \
+         pause_requested_by = NULL, pause_reason = NULL, pause_requested_at = NULL \
+     WHERE id = :id AND status = 'waiting'";
+
+/// Fail the waiting steps of a replaced run. `+status` as in [`SUPERSEDE_STEPS_SQL`].
+const END_REPLACED_STEPS_SQL: &str = "UPDATE workflow_run_steps \
+     SET status = 'failed', step_error = :reason, ended_at = :now \
+     WHERE workflow_run_id = :id AND +status = 'waiting'";
+
+/// End the child runs of `workflow_run_id` that a resume from a step, or a restart, replaces with
+/// fresh ones (#4501): the direct children whose workflow `replaced` names, and their descendants,
+/// those of them still `waiting`. Each becomes `cancelled` with `reason`, its wait (`blocked_on`)
+/// and pause request cleared, its waiting steps failed and its pool and usage waits closed.
+/// Returns how many runs it ended.
+///
+/// Left waiting, such a child keeps the old wait, such as a pause, and runkon's ancestor-wait
+/// recompute copies it back onto the parent at the fresh child's next status write: the parent
+/// shows a pause it has gone on from. A child that failed or stopped feeds no such wait, and is
+/// left as history.
+///
+/// A direct write, with no ancestor recompute: the parent keeps its own `blocked_on` for the
+/// engine's resume to read.
+pub fn end_replaced_children(
+    conn: &Connection,
+    workflow_run_id: &str,
+    replaced: &dyn Fn(&str) -> bool,
+    reason: &str,
+) -> Result<usize> {
+    let children: Vec<(String, String)> = query_collect(
+        conn,
+        CHILDREN_SQL,
+        named_params![":run": workflow_run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let now = Utc::now().to_rfc3339();
+    let mut ended = 0;
+    for (child, name) in children {
+        if !replaced(&name) {
+            continue;
+        }
+        let waiting: Vec<String> = query_collect(
+            conn,
+            &format!("{RUN_TREE_CTE} {WAITING_TREE_SQL}"),
+            named_params![":root": child],
+            |row| row.get(0),
+        )?;
+        for id in waiting {
+            let ended_run = conn.execute(
+                END_REPLACED_RUN_SQL,
+                named_params![":id": id, ":reason": reason, ":now": now],
+            )?;
+            if ended_run == 0 {
+                continue;
+            }
+            conn.execute(
+                END_REPLACED_STEPS_SQL,
+                named_params![":id": id, ":reason": reason, ":now": now],
+            )?;
+            crate::workflow::run_figures::close_pool_waits(conn, &id, &now)?;
+            crate::workflow::run_figures::close_usage_waits(conn, &id, &now)?;
+            ended += 1;
+        }
+    }
+    if ended > 0 {
+        tracing::info!("run {workflow_run_id}: ended {ended} replaced child run(s): {reason}");
+    }
+    Ok(ended)
 }
 
 pub fn get_completed_step_keys(
