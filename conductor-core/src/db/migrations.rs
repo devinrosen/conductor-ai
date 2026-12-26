@@ -38,6 +38,99 @@ where
     }
 }
 
+/// Run `f`, a table rebuild, with foreign keys off and `legacy_alter_table` on, so the RENAME
+/// doesn't re-parse triggers and views elsewhere that name the table while it is briefly absent,
+/// and other tables' foreign keys keep pointing at it by name. Both pragmas are restored after.
+fn with_rebuild_pragmas<F>(conn: &Connection, f: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let legacy_was_on: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
+    with_foreign_keys_off(conn, || {
+        conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
+        let result = f();
+        let restore = conn.execute_batch(&format!(
+            "PRAGMA legacy_alter_table = {};",
+            if legacy_was_on { "ON" } else { "OFF" }
+        ));
+        match (result, restore) {
+            (Err(e), _) => Err(e),
+            (Ok(()), r) => r.map_err(Into::into),
+        }
+    })
+}
+
+/// The foreign key violations in the database.
+fn foreign_key_violations(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Fail, so the caller's transaction rolls back, when a rebuild left more foreign key violations
+/// than the `before` it counted. `what` names the rebuild in the error.
+fn reject_new_fk_violations(conn: &Connection, before: i64, what: &str) -> Result<()> {
+    let after = foreign_key_violations(conn)?;
+    if after > before {
+        return Err(ConductorError::Schema(format!(
+            "{what} added {} foreign key violation(s); rolled back",
+            after - before
+        )));
+    }
+    Ok(())
+}
+
+/// Rebuild `table` in the transaction `tx`: create the new table with `create_new_sql` (a
+/// `CREATE TABLE <table>_new`), copy every row, drop the old table, rename the new one, and
+/// replay the table's indexes and triggers from `sqlite_master`, but the indexes named in
+/// `skip_indexes`. Run it inside [`with_rebuild_pragmas`].
+///
+/// `copy_columns` runs once the new table exists and returns the column list to copy, or `None`
+/// to copy `SELECT *`.
+fn rebuild_table_in<F>(
+    tx: &Connection,
+    table: &str,
+    create_new_sql: &str,
+    skip_indexes: &[&str],
+    copy_columns: F,
+) -> Result<()>
+where
+    F: FnOnce(&Connection) -> Result<Option<String>>,
+{
+    let new_table = format!("{table}_new");
+    let dependents: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE tbl_name = ?1 \
+             AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name",
+        )?;
+        let rows = stmt.query_map([table], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(name, _)| !skip_indexes.contains(&name.as_str()))
+            .map(|(_, sql)| sql)
+            .collect()
+    };
+    tx.execute_batch(create_new_sql)?;
+    let insert = match copy_columns(tx)? {
+        Some(cols) => format!("INSERT INTO {new_table} ({cols}) SELECT {cols} FROM {table};"),
+        None => format!("INSERT INTO {new_table} SELECT * FROM {table};"),
+    };
+    // Table names are fixed by the callers, never user input.
+    tx.execute_batch(&format!(
+        "{insert}
+         DROP TABLE {table};
+         ALTER TABLE {new_table} RENAME TO {table};"
+    ))?;
+    for sql in &dependents {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
 fn bump_version(conn: &Connection, v: u32) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES ('schema_version', ?1)",
@@ -481,6 +574,7 @@ fn add_indexes_if_columns_exist(
 const REBUILT_WORKFLOW_TABLES: [&str; 2] = ["workflow_runs", "workflow_run_steps"];
 
 /// The five workflow tables runkon-flow's schema has.
+#[cfg(test)]
 const WORKFLOW_TABLES: [&str; 5] = [
     "workflow_runs",
     "workflow_run_steps",
@@ -534,11 +628,9 @@ fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     let (tables_sql, after_sql) = sql
         .split_once(AFTER_REBUILD)
         .expect("migration 117 has an `-- <after rebuild>` line");
-    let legacy_was_on: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
-    with_foreign_keys_off(conn, || {
-        conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
-        let result = apply_migration(conn, 117, |tx| {
-            let before = workflow_fk_violations(tx)?;
+    with_rebuild_pragmas(conn, || {
+        apply_migration(conn, 117, |tx| {
+            let before = foreign_key_violations(tx)?;
             for table in REBUILT_WORKFLOW_TABLES {
                 // A stub of the table (a partial schema, in a test) is skipped like a missing one.
                 if is_full_workflow_table(tx, table)? {
@@ -550,13 +642,7 @@ fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
                     tx.execute_batch(statement)?;
                 }
             }
-            let after = workflow_fk_violations(tx)?;
-            if after > before {
-                return Err(ConductorError::Schema(format!(
-                    "migration 117 added {} foreign key violation(s); rolled back",
-                    after - before
-                )));
-            }
+            reject_new_fk_violations(tx, before, "migration 117")?;
             #[cfg(test)]
             if let Some(path) = crate::db::connection_db_path(tx) {
                 *WORKFLOW_TABLE_REBUILDS
@@ -566,31 +652,8 @@ fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
                     .or_default() += 1;
             }
             Ok(())
-        });
-        let restore = conn.execute_batch(&format!(
-            "PRAGMA legacy_alter_table = {};",
-            if legacy_was_on { "ON" } else { "OFF" }
-        ));
-        match (result, restore) {
-            (Err(e), _) => Err(e),
-            (Ok(()), r) => r.map_err(Into::into),
-        }
+        })
     })
-}
-
-/// The foreign key violations in the [`WORKFLOW_TABLES`] that exist.
-fn workflow_fk_violations(conn: &Connection) -> Result<i64> {
-    let mut violations = 0;
-    for table in WORKFLOW_TABLES {
-        if table_exists(conn, table)? {
-            violations += conn.query_row(
-                "SELECT COUNT(*) FROM pragma_foreign_key_check(?1)",
-                [table],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-    }
-    Ok(violations)
 }
 
 /// Whether the statement `statement` of migration 117's [`AFTER_REBUILD`] part can run: it isn't
@@ -633,64 +696,42 @@ fn rebuild_table(tx: &Connection, table: &str, tables_sql: &str) -> Result<()> {
         .find(|st| st.contains(&header))
         .expect("migration 117 creates each rebuilt table")
         .replace(&header, &format!("CREATE TABLE {new_table} ("));
-    // The table's indexes and triggers, but for the duplicates of runkon-flow's indexes.
-    let dependents: Vec<String> = {
+    rebuild_table_in(tx, table, &create, &DUPLICATE_INDEXES, |tx| {
+        // A column the new table lacks, which a newer build may have added, is kept.
+        let new_columns = column_names(tx, &new_table)?;
         let mut stmt = tx.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE tbl_name = ?1 \
-             AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name",
+            "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_xinfo(?1) \
+             WHERE hidden = 0 ORDER BY cid",
         )?;
-        let rows = stmt.query_map([table], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(name, _)| !DUPLICATE_INDEXES.contains(&name.as_str()))
-            .map(|(_, sql)| sql)
-            .collect()
-    };
-    tx.execute_batch(&create)?;
-    // A column the new table lacks, which a newer build may have added, is kept.
-    let new_columns = column_names(tx, &new_table)?;
-    let mut stmt = tx.prepare(
-        "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_xinfo(?1) \
-         WHERE hidden = 0 ORDER BY cid",
-    )?;
-    let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
-        .query_map([table], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    for (name, ty, not_null, default) in &old_columns {
-        if new_columns.contains(name) {
-            continue;
+        let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
+            .query_map([table], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        for (name, ty, not_null, default) in &old_columns {
+            if new_columns.contains(name) {
+                continue;
+            }
+            // SQLite adds a NOT NULL column only with a default.
+            let constraint = match default {
+                Some(d) if *not_null => format!(" NOT NULL DEFAULT {d}"),
+                Some(d) => format!(" DEFAULT {d}"),
+                None => String::new(),
+            };
+            tx.execute_batch(&format!(
+                "ALTER TABLE {new_table} ADD COLUMN \"{name}\" {ty}{constraint};"
+            ))?;
         }
-        // SQLite adds a NOT NULL column only with a default.
-        let constraint = match default {
-            Some(d) if *not_null => format!(" NOT NULL DEFAULT {d}"),
-            Some(d) => format!(" DEFAULT {d}"),
-            None => String::new(),
-        };
-        tx.execute_batch(&format!(
-            "ALTER TABLE {new_table} ADD COLUMN \"{name}\" {ty}{constraint};"
-        ))?;
-    }
-    // A partial schema (in a test) lacks some of the new table's columns, which get their
-    // defaults.
-    let copied = old_columns
-        .iter()
-        .map(|(name, ..)| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    // Table names are fixed above, never user input.
-    tx.execute_batch(&format!(
-        "INSERT INTO {new_table} ({copied}) SELECT {copied} FROM {table};
-         DROP TABLE {table};
-         ALTER TABLE {new_table} RENAME TO {table};"
-    ))?;
-    for sql in &dependents {
-        tx.execute_batch(sql)?;
-    }
-    Ok(())
+        // A partial schema (in a test) lacks some of the new table's columns, which get their
+        // defaults.
+        Ok(Some(
+            old_columns
+                .iter()
+                .map(|(name, ..)| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ))
+    })
 }
 
 /// The names of the columns of `table`.
@@ -2584,56 +2625,14 @@ fn widen_check_in(
         &new_sql[header + table.len()..]
     );
 
-    let legacy_was_on: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
-    with_foreign_keys_off(conn, || {
-        conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
-        let result = (|| -> Result<()> {
-            let tx = conn.unchecked_transaction()?;
-            let fk_violations = |c: &Connection| -> Result<i64> {
-                Ok(
-                    c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                        r.get(0)
-                    })?,
-                )
-            };
-            // Violations that predate the rebuild are left alone; only new ones fail it.
-            let before = fk_violations(&tx)?;
-            let dependents: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT sql FROM sqlite_master WHERE tbl_name = ?1 \
-                     AND type IN ('index','trigger') AND sql IS NOT NULL",
-                )?;
-                let rows = stmt.query_map([table], |r| r.get::<_, String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            tx.execute_batch(&new_sql)?;
-            // Table names are fixed above, never user input.
-            tx.execute_batch(&format!(
-                "INSERT INTO {new_table} SELECT * FROM {table};
-                 DROP TABLE {table};
-                 ALTER TABLE {new_table} RENAME TO {table};"
-            ))?;
-            for sql in &dependents {
-                tx.execute_batch(sql)?;
-            }
-            let after = fk_violations(&tx)?;
-            if after > before {
-                return Err(ConductorError::Schema(format!(
-                    "widening {what} added {} foreign key violation(s); rolled back",
-                    after - before
-                )));
-            }
-            tx.commit()?;
-            Ok(())
-        })();
-        let restore = conn.execute_batch(&format!(
-            "PRAGMA legacy_alter_table = {};",
-            if legacy_was_on { "ON" } else { "OFF" }
-        ));
-        match (result, restore) {
-            (Err(e), _) => Err(e),
-            (Ok(()), r) => r.map_err(Into::into),
-        }
+    with_rebuild_pragmas(conn, || {
+        let tx = conn.unchecked_transaction()?;
+        // Violations that predate the rebuild are left alone; only new ones fail it.
+        let before = foreign_key_violations(&tx)?;
+        rebuild_table_in(&tx, table, &new_sql, &[], |_| Ok(None))?;
+        reject_new_fk_violations(&tx, before, &format!("widening {what}"))?;
+        tx.commit()?;
+        Ok(())
     })
 }
 
