@@ -77,7 +77,7 @@ use crate::queue::readiness::{
 use crate::queue::release_wait::{
     is_ready, lacks_reason, needs_newer, read_shipped_releases, ready_key, release_version,
     ticket_milestone, write_shipped_releases, BaseNeeds, BranchOutcome, MilestoneIssue,
-    NeedsConductor, QueueRelease, RELEASE_PREFIX,
+    NeedsConductor, QueueRelease, ReleaseState, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::run_ops::{clear_pause_of, pause_run_at};
@@ -1411,20 +1411,10 @@ impl QueueDriver {
             not_queued,
             waiting: waiting.iter().map(|(_, view)| view.label()).collect(),
         };
-        if let (true, Some(sha)) = (state.shipped(), state.tag_sha.as_deref()) {
+        if state.shipped() && state.tag_sha.is_some() {
             self.shipped_releases.insert(key);
             self.store_shipped(conn, snapshot, report);
-            let tag = state.tag.as_str();
-            self.start_after_release(
-                conn,
-                repo,
-                version,
-                tag,
-                sha,
-                &waiting,
-                &open_issues,
-                report,
-            );
+            self.start_after_release(conn, repo, version, &state, &waiting, &open_issues, report);
             return Ok(watch);
         }
         let base = format!("{RELEASE_PREFIX}{version}");
@@ -1487,7 +1477,7 @@ impl QueueDriver {
         Ok(watch)
     }
 
-    /// Release `version` of `repo` shipped, with its tag `tag` at `sha`: give the `waiting` items
+    /// Release `version` of `repo` shipped, with its tag at `state.tag_sha`: give the `waiting` items
     /// their branch, and warn when it shipped with `open_issues`. The branch is created once per
     /// base, or taken as it is when it contains the release; one that lacks it parks its items.
     #[allow(clippy::too_many_arguments)]
@@ -1496,12 +1486,14 @@ impl QueueDriver {
         conn: &Connection,
         repo: &Repo,
         version: &str,
-        tag: &str,
-        sha: &str,
+        state: &ReleaseState,
         waiting: &[(&RunkonItem, &QueueItem)],
         open_issues: &[String],
         report: &mut DriverReport,
     ) {
+        let (tag, Some(sha)) = (state.tag.as_str(), state.tag_sha.as_deref()) else {
+            return;
+        };
         let host = self.host.clone();
         let mut branches: Vec<&str> = Vec::new();
         for (_, view) in waiting {
