@@ -559,6 +559,22 @@ repeat = 0' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
 assert_eq "rc=1
 .conductor/verify.toml:4: \`repeat\` must be a whole number from 1 to 100 (unquoted)" "$STDOUT" "error"
 
+case_begin "test_when: run_early loads with stage = device (#4470)"
+lc '[[test_when]]
+paths = ["ui/**"]
+stage = "device"
+run = "make ui"
+run_early = "make ui-smoke"' 'vc_load; echo "rc=$?"'
+assert_eq "rc=0" "$STDOUT" "run_early"
+
+case_begin "test_when: run_early without stage = device is a config error at its line (#4470)"
+lc '[[test_when]]
+paths = ["ui/**"]
+run = "make ui"
+run_early = "make ui-smoke"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq "rc=1
+.conductor/verify.toml:4: [[test_when]] \`run_early\` needs \`stage = \"device\"\`: only the device stage runs an early check" "$STDOUT" "error"
+
 # --- the pre-build ---------------------------------------------------------------------
 
 PRE='[prebuild]

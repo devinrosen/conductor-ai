@@ -29,6 +29,7 @@ fn run(sc: &Scratch, since: &str) -> QuickOutcome {
         stage: None,
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: None,
         run_id: None,

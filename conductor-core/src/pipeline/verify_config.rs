@@ -40,6 +40,10 @@
 //! and `stage`, `reader` and `timeout` on a `[[test_when]]` entry. An unknown stage or reader
 //! name is an error at its line.
 //!
+//! `run_early` on a `[[test_when]]` entry (#4470), mode-neutral: the smaller command
+//! `ticket-to-pr`'s first verify runs in place of `run`. Only with `stage = "device"`; blank, on
+//! another stage or in a `[commands]` command it is an error at its line.
+//!
 //! `after_review` (#4367), mode-neutral: `"full"` (the default) or `"quick"`, what verifies a
 //! review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI can stand
 //! in for the full tests needs other files, so [`super::after_review`] checks that.
@@ -353,6 +357,9 @@ pub struct TestWhen {
     pub reader: Option<ReaderKind>,
     /// Its time limit in seconds; `None`: `[stages] timeout`.
     pub timeout: Option<u64>,
+    /// The early device check (#4470): the command `ticket-to-pr`'s first verify runs in place
+    /// of `run`. Only with `stage = "device"`; `None` when absent.
+    pub run_early: Option<String>,
 }
 
 /// The largest `repeat` accepted, to catch typos such as `1000`.
@@ -1131,6 +1138,12 @@ impl Builder<'_> {
                         }
                         "reader" => reader = Some(self.reader_value(v, kat)?),
                         "timeout" => timeout = Some(self.seconds("timeout", v, kat)?),
+                        "run_early" => {
+                            return Err(self.src.err_at(
+                                kat,
+                                "`run_early` is a [[test_when]] key (with `stage = \"device\"`); a [commands] command takes run, reader and timeout",
+                            ))
+                        }
                         _ => {
                             return Err(self.src.err_at(
                                 kat,
@@ -1337,11 +1350,15 @@ impl Builder<'_> {
             let mut stage = Stage::Test;
             let mut reader = None;
             let mut timeout = None;
+            let mut run_early: Option<(String, usize)> = None;
             for (key, value) in entries {
                 let at = key.span().start;
                 let name = key.into_inner();
                 match name.as_str() {
                     "paths" => paths = Some(self.list("test_when", &name, value, at)?),
+                    "run_early" => {
+                        run_early = Some((self.scalar("test_when", &name, value, at)?, at))
+                    }
                     "run" => run = Some(self.scalar("test_when", &name, value, at)?),
                     "repeat" => match value {
                         Raw::Int(n) if (1..=TEST_WHEN_MAX_REPEAT).contains(&n) => {
@@ -1387,6 +1404,15 @@ impl Builder<'_> {
                     .src
                     .err_at(entry_at, "[[test_when]] needs `run`, the command to run"));
             };
+            // Checked after the loop: `stage` may come after `run_early` in the table.
+            if let Some((_, early_at)) = &run_early {
+                if stage != Stage::Device {
+                    return Err(self.src.err_at(
+                        *early_at,
+                        "[[test_when]] `run_early` needs `stage = \"device\"`: only the device stage runs an early check",
+                    ));
+                }
+            }
             self.cfg.test_when.push(TestWhen {
                 paths,
                 run,
@@ -1394,6 +1420,7 @@ impl Builder<'_> {
                 stage,
                 reader,
                 timeout,
+                run_early: run_early.map(|(s, _)| s),
             });
         }
         Ok(())
@@ -1771,6 +1798,9 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
         ),
         ("test_when", "run") if v.trim().is_empty() => {
             "[[test_when]] `run` must not hold an empty command".to_string()
+        }
+        ("test_when", "run_early") if v.trim().is_empty() => {
+            "[[test_when]] `run_early` must not hold an empty command".to_string()
         }
         ("test_pattern", "paths") if v.is_empty() || v.starts_with('/') => format!(
             "test_pattern paths are globs on the repo-relative path, not empty or absolute, got `{v}`"
