@@ -49,7 +49,7 @@ fn pause_takes_effect(f: &Fixture, step: &str) {
 /// Who asked the run of alpha#1 to pause, if anyone.
 fn pause_by(f: &Fixture) -> Option<String> {
     let run = get_workflow_run(&f.conn, &f.run_of(1)).unwrap().unwrap();
-    run.pause.map(|request| request.by)
+    run.pause.as_ref().map(|request| request.by.clone())
 }
 
 /// A default `queue retry alpha#1`, a person's.
