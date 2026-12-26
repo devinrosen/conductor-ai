@@ -295,7 +295,8 @@ fn resume_api_error(run_id: &str, e: ResumeError) -> ApiError {
         | ResumeRefusal::Queued
         | ResumeRefusal::StepNotFound
         | ResumeRefusal::NoTarget
-        | ResumeRefusal::NoSnapshot => "run_not_resumable",
+        | ResumeRefusal::NoSnapshot
+        | ResumeRefusal::Refused => "run_not_resumable",
     };
     ApiError::Conflict(Box::new(ErrorResponse {
         code: Some(code),
@@ -1124,7 +1125,7 @@ pub async fn dismiss_workflow_run(
         (status = 202, description = "Workflow resume started, by the queue runner when the run is a queue item's", body = RunActionResponse),
         (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
-        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
         (status = 500, description = "A process still runs the run, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
@@ -1135,7 +1136,8 @@ pub async fn dismiss_workflow_run(
 ///
 /// It answers as soon as the run is accepted; the run then continues in the background.
 /// A completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or
-/// without `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal
+/// without `restart`. So is a run refused on purpose (its `refused` field is set), which would
+/// only refuse again. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal
 /// is undone. A child run is resumed through the root run of its tree, and `from_step` is then a
 /// step of the root.
 pub async fn resume_workflow_endpoint(
@@ -3606,6 +3608,37 @@ mod tests {
         });
         assert_eq!(body["code"], "run_dismissed", "{body}");
         assert_error_contains(&body, &format!("conductor workflow dismiss {id} --undo"));
+    }
+
+    #[test]
+    fn resume_refused_run_is_409_naming_the_reason() {
+        let (_db, state) = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Stopped, 1, 0).remove(0);
+        {
+            let db = state.db.blocking_lock();
+            db.execute(
+                "UPDATE workflow_runs SET error = 'refused: QA merges release PRs' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workflows/runs/{id}/resume"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let body: serde_json::Value = rt.block_on(async {
+            let response = api_router().with_state(state).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        });
+        assert_eq!(body["code"], "run_not_resumable", "{body}");
+        assert_error_contains(&body, "refused on purpose: QA merges release PRs");
     }
 
     // --- gate loopback guard tests ---

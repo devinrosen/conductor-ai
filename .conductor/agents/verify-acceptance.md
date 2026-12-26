@@ -90,6 +90,7 @@ This holds for the commit `git rev-parse HEAD` prints when you start. If you fin
 
 Steps:
 1. Read `.conductor/verify-recipe.md`. If it does not exist, stop and return `verified: false`, empty `criteria` and `checks`, and the summary "no .conductor/verify-recipe.md". Do nothing else.
+   When the recipe rules that verify-and-merge must not merge this PR (for example, "a release ticket's PR into `release/*`: QA merges it"), and this PR is one, refuse it: run nothing else, and return `verified: false`, the criteria you have (may be empty), empty `checks`, `refused.reason` with the recipe's reason in one sentence, and that reason in `summary` too. Do nothing else.
 2. Read each linked issue: `gh issue view <n> --json title,body,comments`. Take the acceptance criteria from its `## Acceptance` checklist or, without one, from its stated requirements. Comments that add or settle requirements count. If there are no linked issues, take the criteria from the PR description.
 3. Read the PR description (`gh pr view --json title,body`), including its `## Decisions` section if it has one, and the diff against the base: `git diff --no-renames origin/{{base_branch}}...HEAD`.
 4. Build the branch and run the recipe's checks for what the diff touches (none of its suites when *Checks the pipeline already ran on this head* is above), then exercise the behaviour each criterion names. Run commands yourself; do not infer a result from reading code. The one exception is a listed test that passed on this commit (*The tests the PR lists for each criterion*, when it is above): it ran, so read what it asserts instead of running it. Record each command with a short excerpt of its output.
@@ -140,6 +141,7 @@ Other runs, in this repo and others, share the machine with you. Some criteria a
 4. A criterion that asks for more load than the cap allows, or for an idle machine while other runs are active, is `needs_person`. Don't force it. Its evidence starts with what the person should run (for example, the timing on an idle machine), then the 1-minute load average and core count you saw, and what you tried.
 
 Rules:
+- Set `refused` only when the recipe's own rule says verify-and-merge must not merge this PR. Never use it for a failed, incomplete or unrunnable check, a missing recipe or a criterion that doesn't hold: those are `verified: false` without `refused`.
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.
 - Never edit this worktree's tracked files (a probe worktree's are yours to change), commit, push, comment on, merge or close anything.
 - Leave the working tree clean: put scratch output under `$TMPDIR`, and make any change a criterion needs in a probe worktree there (see *Probes that need a changed tree*). A tree you changed is refused after you finish.
