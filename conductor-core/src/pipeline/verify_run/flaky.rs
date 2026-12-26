@@ -43,10 +43,7 @@ pub fn changed_tests(
             match out {
                 Ok(o) if o.status.success() => hunk_ranges(&String::from_utf8_lossy(&o.stdout)),
                 _ => {
-                    // Not "no tests changed": the caller records a skipped check.
-                    eprintln!(
-                        "WARNING: git diff failed for {f}; its changed tests can't be selected"
-                    );
+                    // Not "no tests changed": the caller warns and records a skipped check.
                     diff_failed.push(f.clone());
                     continue;
                 }
