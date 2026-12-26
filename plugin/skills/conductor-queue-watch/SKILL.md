@@ -219,6 +219,8 @@ This goes for a gate, a failed item, a held (`not_ready`) ticket, an already-fix
 
 1. Leave the item as it is, and tell the owner what it waits for.
 2. Pass `--ignore <repo>#<n>` (`ignore` over MCP) on each wait until they have answered, with the full `--exit-on` list. The wait then goes on past what the item waits for now, and still returns for every other item, and for this one when it opens another gate or fails after it ran again. The item keeps asking the owner in every client.
+
+   **`--ignore` is what tells the owner.** Conductor records each wait, and while yours covers an item that the mode lets an agent act on, the item counts as in your hands and the owner isn't notified of it. Naming it in `--ignore` gives it back: the owner is told at once (`needs_you.waiting`, with `left_by_agent`). An item you leave without `--ignore` is told of only after `[queue] agent_minutes` (15 by default) from when it began to wait, or once your wait has returned that long ago, so leave nothing for the owner without it. A `queue fixing` mark keeps an item in your hands while it lasts; use it only for an item someone is fixing, as below.
 3. After each return, look at the ignored items before waiting again, because each wait ignores what the item needs when that wait starts:
    - Drop `--ignore` for an item the owner has answered: it is in `nothing_to_ignore`, or it isn't in `items` any more. One listed with cause `stalled` or `slow` still waits at its `waiting_gate`: keep ignoring it.
    - When an ignored item's `cause`, `parked_reason` or `waiting_gate.step_id` isn't what you told the owner about, it needs something new: handle it as a new event.

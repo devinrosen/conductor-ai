@@ -285,6 +285,8 @@ struct TickState {
     /// Advances the idle spell and fires `conductor.idle` / `conductor.busy` (#4044); the server
     /// shares the spell and its claims.
     conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier,
+    /// Fires `needs_you.waiting` and `needs_you.done` (#4473); the server shares its notices.
+    needs_you_notifier: conductor_core::notify::NeedsYouNotifier,
     /// Reads interactive session transcripts for cost/token metrics and denied
     /// permissions (RFC 021 §9, §11). Keeps a denial-scan cursor between ticks.
     transcript_ingester: conductor_core::session::TranscriptIngester,
@@ -308,6 +310,7 @@ impl TickState {
             pending_notifier: conductor_core::notify::PendingNotifier::new(),
             session_idle_notifier: conductor_core::notify::SessionIdleNotifier::new(),
             conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier::new(),
+            needs_you_notifier: conductor_core::notify::NeedsYouNotifier::new(),
             transcript_ingester: conductor_core::session::TranscriptIngester::new(),
             seen_agent_statuses: HashMap::new(),
             agent_initialized: false,
@@ -477,6 +480,15 @@ impl TickState {
 
         // Advance the idle spell; fire conductor.idle when it opens, conductor.busy when it ends.
         self.conductor_idle_notifier.poll(
+            conn,
+            config,
+            config.notify_hooks(),
+            dedup_store.clone(),
+            chrono::Utc::now(),
+        );
+
+        // Tell a person of what no agent is handling, once per request (#4473).
+        self.needs_you_notifier.poll(
             conn,
             config,
             config.notify_hooks(),

@@ -1214,6 +1214,56 @@ environment, and `queue run` and the MCP server start them without it. So a runn
 agent's shell works as one started from any other. An agent step's own shell has `CLAUDECODE=1`
 again, as Claude Code sets it.
 
+### What a person is told of
+
+A mode says what an agent **may** do, not that one is watching. So a person is told of a request
+(what `needs-you` lists: a gate, a question, a failed or stopped run, an item that failed, is held
+or needs a sign-off) unless it is **in an agent's hands** (#4473). It is while all of these hold:
+
+1. **Allowed:** the mode in force and the repo's `[queue.agent]` let an agent act on it, by the
+   check in [What is checked](#what-is-checked): a gate needs its kinds in `answer_gates`, a
+   sign-off `pipeline`, a failed or already-fixed item `retry`, a ticket held as not ready
+   `answer_holds`. Anything only a person does stays the person's.
+2. **Watched:** an agent's `queue wait` that covers the item's repo is running in a live process,
+   or returned less than `[queue] agent_minutes` (default 15) ago, while the session works on what
+   it reported. A wait whose process is gone without having returned doesn't count, and **a wait a
+   person started never does**.
+3. **Not left:** the latest such wait didn't name the ticket in `--ignore`. `--ignore` gives it to
+   its owner, who is told at once.
+4. **Not too long:** it began to wait less than `agent_minutes` ago, or a `queue fixing` mark on it
+   lasts.
+
+When one of them stops holding, the request is the person's and they are told then. A request
+outside the queue has no watcher, so it is always the person's. In `off` an agent may do nothing,
+so everything is told of.
+
+**Recorded waits.** Every `queue wait`, from the CLI or the MCP tool, is recorded in the database
+(`queue_watches`): who started it (an agent for the MCP tool and the CLI under `CLAUDECODE=1`, else
+a person), its process, the repos it covers, the items its `--ignore` named, and when it returned
+and with what. A returned wait is kept for a day.
+
+**`notify`** in `[queue.watch_modes.<name>]` says what a person is told of while the mode is in
+force. It is a key of the machine's modes only: in a repo's `[queue.agent]` it is refused with its
+own message.
+
+| Value | The person is told of |
+|---|---|
+| `unhandled` (the default, in all three built-in modes) | what is not in an agent's hands |
+| `all` | every request, at once |
+| `none` | nothing; when the mode ends, one notice says how many requests wait, and none when nothing waits |
+
+An unknown value is an error in the config that names the table and the key.
+
+The notices are the hook events `needs_you.waiting` and `needs_you.done`
+([Notification hooks](notification-hooks.md#moving-a-hook-to-needs_youwaiting)), fired by the TUI
+and the API server. `needs_you.waiting` fires once per request, also with several conductor
+processes running and after a restart, with `left_by_agent` when an agent ignored it or ran out of
+time; `needs_you.done` fires once when a request told of is answered or gone. `GET /api/needs-you`
+gives each request a `handling` (`in_agent_hands`, `until`, `left_by_agent`, `reason`), and
+`queue status --json` gives an item with a request `agent_handling` with the same fields; a request
+in an agent's hands stays in both lists. `conductor.idle` names `needs_you` as its reason only for
+a request that is the person's.
+
 ### The cost cap
 
 While a mode with a `cost_cap_usd` is in force, the runner enforces the cap on every item of each
@@ -1245,6 +1295,8 @@ stall_max_samples = 50      # nor do any but the latest this many
 stall_min_samples = 20      # with fewer in the repo use all repos, and with fewer there the default
 stall_default_minutes = 45  # the limit of a step with too little history
 stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays stalled
+agent_minutes = 15          # how long a request may wait in an agent's hands; 0 counts as 1.
+                            # See "What a person is told of"
 
 [queue.pools]        # places in the pools that repos name for their own steps
 compute = 2          # builds and test suites; 2 places when it isn't listed
@@ -1259,6 +1311,7 @@ max_wait = "30m"     # a waiter older than this moves up one rank; "0" turns it 
 
 [queue.watch_modes.night]  # change a built-in watch mode, or add one: see "Watch modes"
 fix_attempts = 2
+notify = "unhandled"       # what a person is told of in it: unhandled (default), all or none
 
 [[queue.pool_assignments]]  # the pool that a workflow's runs use
 workflow = "review-pr"      # or "*" for every workflow without an entry of its own

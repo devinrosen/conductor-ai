@@ -638,6 +638,8 @@ mod tests {
             ("[queue.agent]\nretries = true\n", "retries"),
             ("[queue.agent]\nanswer_gates = [\"merge\"]\n", "merge"),
             ("[queue.agent]\ncost_cap_usd = 0\n", "cost_cap_usd"),
+            // A machine's mode key, refused in a repo's policy (#4473).
+            ("[queue.agent]\nretry = true\nnotify = \"all\"\n", "notify"),
         ] {
             write_pipeline_toml(root.path(), body);
             match read_agent_policy(root.path()) {
@@ -703,6 +705,27 @@ mod tests {
             assert!(err.contains(key), "{body}: {err}");
             assert!(err.contains("pipeline.toml"), "{body}: {err}");
         }
+    }
+
+    #[test]
+    fn notify_is_refused_in_a_repos_policy_with_its_own_message() {
+        let root = tempfile::tempdir().unwrap();
+        write_pipeline_toml(
+            root.path(),
+            "[queue.agent]\nretry = true\nnotify = \"none\"\n",
+        );
+        match read_agent_policy(root.path()) {
+            AgentPolicy::Unreadable(e) => {
+                assert!(e.contains("`notify`"), "{e}");
+                assert!(e.contains("[queue.watch_modes]"), "{e}");
+                assert!(e.contains("[queue.agent]"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = crate::pipeline::pin::read_pipeline_toml(root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not of a repo's `[queue.agent]`"), "{err}");
     }
 
     fn write_pipeline_toml(root: &Path, body: &str) {

@@ -330,6 +330,23 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:05:00Z",
         ),
+        catalog::NEEDS_YOU_WAITING | catalog::NEEDS_YOU_DONE => {
+            let entry = super::needs_you::sample_entry(&ticket_url, &run_id);
+            let key = super::needs_you::request_key(&entry);
+            let at = chrono::Utc::now();
+            let waiting = super::needs_you::needs_you_waiting_event(&entry, &key, &url, at);
+            if name == catalog::NEEDS_YOU_WAITING {
+                waiting
+            } else {
+                let fields = waiting
+                    .fields
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "timestamp")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                super::needs_you::needs_you_done_event(&fields, "2026-01-01T00:00:00Z", at)
+            }
+        }
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

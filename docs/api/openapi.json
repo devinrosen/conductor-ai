@@ -386,6 +386,36 @@
         ],
         "type": "string"
       },
+      "AgentHandling": {
+        "description": "Whether a request is in an agent's hands, and until when. A request that isn't is the\nperson's, and they are told of it as the watch mode's `notify` says.",
+        "properties": {
+          "in_agent_hands": {
+            "description": "True while an agent may act on it and is watching it.",
+            "type": "boolean"
+          },
+          "left_by_agent": {
+            "description": "True when an agent watched it and gave it back (`--ignore`) or ran out of time.",
+            "type": "boolean"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/HandlingReason",
+            "description": "Why."
+          },
+          "until": {
+            "description": "When it is the person's at the latest, unless the agent goes on watching (RFC 3339): the\ntime limit, the end of the minutes after the wait returned, or the end of the watch mode.\n`null` when it isn't in an agent's hands.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "in_agent_hands",
+          "left_by_agent",
+          "reason"
+        ],
+        "type": "object"
+      },
       "AgentRun": {
         "description": "A single agent run as conductor persists it.\n\nDefined natively here (not re-exported from runkon-runtimes) so that\nconductor-domain fields (`worktree_id`, `repo_id`,\n`parent_run_id`, `bot_name`, `plan`) and the conductor-only\n`WaitingForFeedback` status stay out of the portable crate. The runtime\nlayer sees a [`runkon_runtimes::RunHandle`] subset; conversion happens at\nthe boundary in [`SqliteHostAdapter`](crate::runtime::adapter::SqliteHostAdapter).",
         "properties": {
@@ -1927,6 +1957,20 @@
         ],
         "type": "object"
       },
+      "HandlingReason": {
+        "description": "Why a request is, or isn't, in an agent's hands.",
+        "enum": [
+          "outside_queue",
+          "not_allowed_by_mode",
+          "not_allowed_by_policy",
+          "person_only",
+          "not_watched",
+          "ignored",
+          "timed_out",
+          "in_hands"
+        ],
+        "type": "string"
+      },
       "HealthResponse": {
         "properties": {
           "api": {
@@ -3046,6 +3090,10 @@
             "$ref": "#/components/schemas/RequestAbout",
             "description": "What the request is about, to show it without more lookups."
           },
+          "handling": {
+            "$ref": "#/components/schemas/AgentHandling",
+            "description": "Whether an agent is handling it, and until when (#4473). A request in an agent's hands\nstays in the list; a person is told of it only once it is theirs."
+          },
           "request": {
             "$ref": "#/components/schemas/PersonRequest",
             "description": "The request, as the wait model gives it."
@@ -3056,6 +3104,15 @@
           "about"
         ],
         "type": "object"
+      },
+      "NotifyMode": {
+        "description": "What a person is told of while a mode is in force (#4473): `notify` in\n`[queue.watch_modes.<name>]`, a key of the machine's modes only.",
+        "enum": [
+          "unhandled",
+          "all",
+          "none"
+        ],
+        "type": "string"
       },
       "OpenGate": {
         "description": "A gate that can be answered now.",
@@ -4961,6 +5018,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "agent_handling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AgentHandling",
+                "description": "Whether an agent is handling the item's request (`person_request`), and until when\n(#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. Only `queue status\n--json` and `conductor_queue_status` set it, for an item with a request; absent otherwise."
+              }
             ]
           },
           "already_fixed": {
@@ -8427,6 +8495,10 @@
             "description": "Its name: `off` when none was set, or when the set one has ended.",
             "type": "string"
           },
+          "notify": {
+            "$ref": "#/components/schemas/NotifyMode",
+            "description": "What a person is told of while it is in force (#4473): `unhandled`, `all` or `none`."
+          },
           "until": {
             "description": "When it ends and `off` is in force again (RFC 3339); none while it lasts until it is\nchanged.",
             "type": [
@@ -8437,7 +8509,8 @@
         },
         "required": [
           "mode",
-          "limits"
+          "limits",
+          "notify"
         ],
         "type": "object"
       },
@@ -9640,7 +9713,7 @@
     },
     "/api/needs-you": {
       "get": {
-        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed) and agent questions. Requests with the same `since` keep that order.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
+        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed) and agent questions. Requests with the same `since` keep that order.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. `handling` says whether an agent is handling the request, and\nuntil when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an\nagent's hands stays in the list. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
         "operationId": "get_needs_you",
         "responses": {
           "200": {

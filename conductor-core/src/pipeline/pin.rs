@@ -343,6 +343,20 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
 /// unless the file has a settings table (see `PipelineConfig::has_settings`).
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
+    // `notify` is a machine's mode key (#4473): refused here with its own words, not as an
+    // unknown key.
+    if let Ok(raw) = toml::from_str::<toml::Value>(text) {
+        let notify = raw
+            .get("queue")
+            .and_then(|q| q.get("agent"))
+            .and_then(|a| a.get("notify"));
+        if notify.is_some() {
+            return Err(ConductorError::InvalidInput(format!(
+                "invalid {origin}: {}",
+                crate::queue::watch::modes::NOTIFY_IN_POLICY
+            )));
+        }
+    }
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
     for (agent, model) in &config.models {

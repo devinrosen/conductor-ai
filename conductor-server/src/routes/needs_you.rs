@@ -24,7 +24,9 @@ use crate::state::AppState;
 /// person, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or
 /// already fixed) and agent questions. Requests with the same `since` keep that order.
 /// Claimed requests are included, with `request.claim` set. Each `about` field is `null` when
-/// the server doesn't know it. The route reads the database only. The `queue_changed`,
+/// the server doesn't know it. `handling` says whether an agent is handling the request, and
+/// until when (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. A request in an
+/// agent's hands stays in the list. The route reads the database only. The `queue_changed`,
 /// `workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch
 /// it again.
 pub async fn get_needs_you(State(state): State<AppState>) -> Result<Json<NeedsYou>, ApiError> {

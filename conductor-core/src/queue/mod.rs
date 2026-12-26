@@ -2023,6 +2023,11 @@ pub struct QueueStatusItem {
     /// still targets its base: remove and add it again if the move was meant. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_mismatch: Option<String>,
+    /// Whether an agent is handling the item's request (`person_request`), and until when
+    /// (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. Only `queue status
+    /// --json` and `conductor_queue_status` set it, for an item with a request; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_handling: Option<watch::AgentHandling>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -2195,6 +2200,20 @@ impl QueueStatus {
         self.watch_mode = watch_mode;
         self
     }
+
+    /// With the handling of each item's request, by item ID (#4473). An item that has a request
+    /// and isn't in `handling` is left without one.
+    pub fn with_agent_handling(
+        mut self,
+        handling: &std::collections::HashMap<String, watch::AgentHandling>,
+    ) -> Self {
+        for item in &mut self.items {
+            if item.person_request.is_some() {
+                item.agent_handling = handling.get(&item.id).cloned();
+            }
+        }
+        self
+    }
 }
 
 // Each conversion destructures its source with no `..`, so a field added to a core struct
@@ -2323,6 +2342,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_release: waiting_for_release.clone(),
             needs_conductor: needs_conductor.clone(),
             milestone_mismatch,
+            agent_handling: None,
         }
     }
 }
@@ -2481,16 +2501,26 @@ impl From<&StepDelay> for QueueStatusDelay {
 /// [`QueueStatus`] as JSON, for `conductor queue status --json` and `conductor_queue_status`.
 /// `GET /api/queue` serializes the same type.
 pub fn status_json(entries: &[StatusEntry], runner: &RunnerStatus) -> Value {
-    status_json_with(entries, runner, &watch::WatchModeStatus::off())
+    status_json_with(
+        entries,
+        runner,
+        &watch::WatchModeStatus::off(),
+        &std::collections::HashMap::new(),
+    )
 }
 
-/// [`status_json`] with `watch_mode` as the mode in force (#3999): what `queue status --json` and
-/// `conductor_queue_status` print.
+/// [`status_json`] with `watch_mode` as the mode in force (#3999) and the handling of each item's
+/// request by item ID (#4473): what `queue status --json` and `conductor_queue_status` print.
 pub fn status_json_with(
     entries: &[StatusEntry],
     runner: &RunnerStatus,
     watch_mode: &watch::WatchModeStatus,
+    handling: &std::collections::HashMap<String, watch::AgentHandling>,
 ) -> Value {
-    serde_json::to_value(QueueStatus::new(entries, runner).with_watch_mode(watch_mode.clone()))
-        .expect("QueueStatus has only string keys")
+    serde_json::to_value(
+        QueueStatus::new(entries, runner)
+            .with_watch_mode(watch_mode.clone())
+            .with_agent_handling(handling),
+    )
+    .expect("QueueStatus has only string keys")
 }

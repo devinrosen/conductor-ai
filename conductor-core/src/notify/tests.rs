@@ -1497,6 +1497,29 @@ fn every_produced_event_matches_registry() {
         "conductor_busy_event",
     );
 
+    // `needs_you.waiting`, for a request and as the summary of a mode's end, and `needs_you.done`
+    // (#4473).
+    let entry = crate::notify::needs_you::sample_entry("https://example.com/1", "r");
+    let key = crate::notify::needs_you::request_key(&entry);
+    let now = chrono::Utc::now();
+    check(
+        crate::notify::needs_you_waiting_event(&entry, &key, "", now),
+        "needs_you_waiting_event",
+    );
+    check(
+        crate::notify::needs_you_summary_event("night", 3, "", now),
+        "needs_you_summary_event",
+    );
+    let fields = crate::notify::needs_you_waiting_event(&entry, &key, "", now)
+        .fields
+        .into_iter()
+        .filter(|(k, _)| k != "timestamp")
+        .collect();
+    check(
+        crate::notify::needs_you_done_event(&fields, "2026-01-01T00:00:00Z", now),
+        "needs_you_done_event",
+    );
+
     for spec in EVENTS {
         assert!(
             produced.iter().any(|k| k == spec.name),

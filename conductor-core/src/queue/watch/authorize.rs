@@ -327,10 +327,41 @@ pub(crate) fn repo_policy(
     Ok(match repo {
         Some((slug, local_path)) => (
             Some(slug),
-            crate::pipeline::read_agent_policy(std::path::Path::new(&local_path)),
+            cached_agent_policy(std::path::Path::new(&local_path)),
         ),
         None => (None, AgentPolicy::Missing),
     })
+}
+
+/// What a read of a repo's `pipeline.toml` was made from: when it was changed, and its size.
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+/// [`crate::pipeline::read_agent_policy`], read again only when the file changed (its time or
+/// size), so a notifier's poll and every API request don't parse each repo's file each time.
+fn cached_agent_policy(repo_root: &std::path::Path) -> AgentPolicy {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, AgentPolicy)>>> = OnceLock::new();
+    let stamp: FileStamp = std::fs::metadata(crate::pipeline::pin_path(repo_root))
+        .and_then(|meta| meta.modified().map(|at| (at, meta.len())))
+        .ok();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((cached, policy)) = cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(repo_root).cloned())
+    {
+        if cached == stamp {
+            return policy;
+        }
+    }
+    let policy = crate::pipeline::read_agent_policy(repo_root);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(repo_root.to_path_buf(), (stamp, policy.clone()));
+    }
+    policy
 }
 
 /// The `queue_actions` detail of a `queue fixing` mark set by a limited caller, so that it counts
@@ -594,5 +625,23 @@ mod tests {
             assert!(r.message.contains("a person"), "{}", r.message);
             assert!(r.message.contains("night"), "{}", r.message);
         }
+    }
+
+    #[test]
+    fn a_repos_policy_is_read_again_only_when_its_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::pipeline::pin_path(dir.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert_eq!(cached_agent_policy(dir.path()), AgentPolicy::Missing);
+        std::fs::write(&file, "[queue.agent]\nretry = true\n").unwrap();
+        let allowing = cached_agent_policy(dir.path());
+        assert!(matches!(allowing, AgentPolicy::Table(_)), "{allowing:?}");
+        // The same file: the same policy.
+        assert_eq!(cached_agent_policy(dir.path()), allowing);
+        // A changed file (here, a longer one) is read again.
+        std::fs::write(&file, "[queue.agent]\nretry = false\nanswer_holds = true\n").unwrap();
+        let changed = cached_agent_policy(dir.path());
+        assert_ne!(changed, allowing);
+        assert_eq!(changed, crate::pipeline::read_agent_policy(dir.path()));
     }
 }

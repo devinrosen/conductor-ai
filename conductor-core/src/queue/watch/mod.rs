@@ -7,10 +7,16 @@
 //! agents nothing. An agent may do what both allow ([`authorize`]): a person is never limited.
 //!
 //! The queue runner enforces the cap on an item's cost while the mode lasts ([`cost_cap`]).
+//!
+//! Every `queue wait` is recorded ([`watchers`]), and a request a person is asked to answer is in
+//! an agent's hands while an agent may act on it, watches it and hasn't left it (#4473,
+//! [`hands`]). A person is told of what isn't, as the mode's `notify` says.
 
 pub mod authorize;
 pub mod cost_cap;
+pub mod hands;
 pub mod modes;
+pub mod watchers;
 
 use std::time::Duration;
 
@@ -18,9 +24,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 pub use authorize::{authorize, decide, AgentAction, AgentRefusal, RefusedBy};
+pub use hands::{handling_for, handling_in_mode, AgentHandling, HandlingReason};
 pub use modes::{
-    current_mode, parse_for, GateKind, Limits, ModeOverride, WatchModeStatus, WatchModes, OFF,
+    current_mode, parse_for, GateKind, Limits, ModeOverride, NotifyMode, WatchModeStatus,
+    WatchModeTable, WatchModes, OFF,
 };
+pub use watchers::QueueWatch;
 
 pub(crate) use modes::validate_watch_modes;
 

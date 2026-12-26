@@ -1955,7 +1955,13 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     );
 
     for entry in entries {
-        assert_keys(entry, &[&["request", "about"]]);
+        assert_keys(entry, &[&["request", "about", "handling"]]);
+        // Whether an agent handles it (#4473): with no watch mode, every request is the person's.
+        assert_keys(
+            &entry["handling"],
+            &[&["in_agent_hands", "until", "left_by_agent", "reason"]],
+        );
+        assert_eq!(entry["handling"]["in_agent_hands"], false, "{entry}");
         assert_keys(
             &entry["about"],
             &[&[

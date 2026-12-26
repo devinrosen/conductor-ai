@@ -476,13 +476,23 @@ type LaterMigration = (u32, fn(&Connection) -> Result<()>);
 /// Conductor's migrations after 117, in order. **Each runs after runkon-flow's migration** of the
 /// workflow tables, so it may use what that adds. A new conductor column in those tables starts
 /// with `conductor_` (`db::workflow_table_rules`).
-const LATER_MIGRATIONS: &[LaterMigration] =
-    &[(118, add_milestone_trends), (120, add_queue_branch_suites)];
+const LATER_MIGRATIONS: &[LaterMigration] = &[
+    (118, add_milestone_trends),
+    (119, add_queue_watches),
+    (120, add_queue_branch_suites),
+];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
 /// `GET /api/queue/trends` worked out (#4383). Not a workflow table.
 fn add_milestone_trends(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/118_milestone_trends.sql"))?;
+    Ok(())
+}
+
+/// Migration 119 (#4473): the `queue wait`s that watch the queue (`queue_watches`), and the
+/// requests a person was told of (`needs_you_notices`).
+fn add_queue_watches(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/119_queue_watches.sql"))?;
     Ok(())
 }
 

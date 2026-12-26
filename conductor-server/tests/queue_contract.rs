@@ -164,11 +164,27 @@ async fn get_queue_has_the_fields_of_the_cli() {
         .json("GET", "/api/queue?items=all", LOCALHOST, "")
         .await;
     assert_eq!(status, 200, "{queue}");
+    // `queue status --json` adds `agent_handling` to the items with a request, from the same
+    // read (#4473); `GET /api/queue` doesn't, so it is added here as the CLI does.
+    let handling = conductor_core::needs_you::agent_handling_by_item(
+        &server.conn,
+        &Config::default(),
+        server.now,
+    )
+    .unwrap();
     let details: Vec<Value> = queue["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| item["detail"].clone())
+        .map(|item| {
+            let mut detail = item["detail"].clone();
+            if !detail["person_request"].is_null() {
+                if let Some(handling) = detail["id"].as_str().and_then(|id| handling.get(id)) {
+                    detail["agent_handling"] = serde_json::to_value(handling).unwrap();
+                }
+            }
+            detail
+        })
         .collect();
     let shown = json!({
         "runner": queue["runner_status"],

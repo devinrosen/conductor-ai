@@ -60,6 +60,7 @@ flowchart TD
 
     subgraph CD["conductor domain"]
         CI["conductor.idle / conductor.busy"]
+        NY["needs_you.waiting / needs_you.done"]
     end
 ```
 
@@ -740,6 +741,48 @@ Work started again after a `conductor.idle`: the idle spell ended; fires once pe
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | How long the idle spell lasted, in ms |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `needs_you.waiting`
+
+A request is the person's to handle and the watch mode's `notify` lets it through (#4473): it isn't in an agent's hands, or `notify` is `all`; fires once per request, also with several conductor processes and after a restart. At the end of a mode with `notify = none`, one fires with `kind` `summary` and the `count` of requests that wait, and none when nothing waits.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_KIND` | yes | The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none` |
+| `RUNKON_NOTIFY_FIELD_LABEL` | yes | What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests |
+| `RUNKON_NOTIFY_FIELD_REPO` | no | The repo's slug, when the request has one |
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | no | The same as `repo`; a repo's trusted hooks match on it |
+| `RUNKON_NOTIFY_FIELD_TICKET` | no | The ticket's number or key, when the request has one |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | no | The run that asks, when there is one |
+| `RUNKON_NOTIFY_FIELD_GATE_STEP_ID` | no | The gate's step, when a gate asks |
+| `RUNKON_NOTIFY_FIELD_TITLE` | yes | The notification's title, e.g. `Needs you · Failed: alpha#12` |
+| `RUNKON_NOTIFY_FIELD_BODY` | yes | The notification's text: what the person is asked to do |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | The request's ticket, else `[notifications] web_url`; empty when neither |
+| `RUNKON_NOTIFY_FIELD_LEFT_BY_AGENT` | yes | `true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false` |
+| `RUNKON_NOTIFY_FIELD_KEY` | yes | The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind |
+| `RUNKON_NOTIFY_FIELD_COUNT` | no | `summary`: how many requests wait |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `needs_you.done`
+
+A request told of with `needs_you.waiting` was answered or is gone, wherever that happened; fires once, and only after a `needs_you.waiting`, so a client can remove its notification.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_KIND` | yes | The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none` |
+| `RUNKON_NOTIFY_FIELD_LABEL` | yes | What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests |
+| `RUNKON_NOTIFY_FIELD_REPO` | no | The repo's slug, when the request has one |
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | no | The same as `repo`; a repo's trusted hooks match on it |
+| `RUNKON_NOTIFY_FIELD_TICKET` | no | The ticket's number or key, when the request has one |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | no | The run that asks, when there is one |
+| `RUNKON_NOTIFY_FIELD_GATE_STEP_ID` | no | The gate's step, when a gate asks |
+| `RUNKON_NOTIFY_FIELD_TITLE` | yes | The notification's title, e.g. `Needs you · Failed: alpha#12` |
+| `RUNKON_NOTIFY_FIELD_BODY` | yes | The notification's text: what the person is asked to do |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | The request's ticket, else `[notifications] web_url`; empty when neither |
+| `RUNKON_NOTIFY_FIELD_LEFT_BY_AGENT` | yes | `true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false` |
+| `RUNKON_NOTIFY_FIELD_KEY` | yes | The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind |
+| `RUNKON_NOTIFY_FIELD_WAITING_AT` | yes | RFC 3339 time the request was told of |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 <!-- END GENERATED: notify-events -->
 
 ### Queue events
@@ -780,6 +823,38 @@ idle_after_secs = 180   # default; 0 counts the first idle poll
 on = "conductor.idle"
 run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
 ```
+
+### `needs_you.waiting` and `needs_you.done`
+
+`needs_you.waiting` tells a person of a request that is theirs to handle, and only of that (#4473): a gate, a question, a failed or stopped run, an item that failed, is held or needs a sign-off, as `needs-you` lists them. A request **in an agent's hands** isn't told of: the watch mode and the repo's `[queue.agent]` let an agent act on it, an agent's `queue wait` covers it (running, or returned less than `[queue] agent_minutes` ago), that wait didn't name it in `--ignore`, and it has waited less than `agent_minutes` (default 15) or has a `queue fixing` mark that lasts. When one of these stops holding it fires then, with `left_by_agent = true` when an agent gave it back with `--ignore` or ran out of time. A request outside the queue is always the person's. The rule, and how waits are recorded, are in [What a person is told of](queue.md#what-a-person-is-told-of).
+
+The mode's `notify` decides what goes through: `unhandled` (the default) what isn't in an agent's hands, `all` every request at once, `none` nothing. When a mode with `none` ends, one `needs_you.waiting` with `kind = "summary"` and a `count` says how many requests wait; nothing fires when none waits, and the requests it counted aren't told of again one by one.
+
+Each request fires `needs_you.waiting` once, also with several conductor processes running and after a restart: the TUI and the API server fire it from their poll loops, and the request's row in `needs_you_notices` is claimed by one process only. `needs_you.done` fires once when a request that was told of is answered or gone, wherever that happened, so a client can remove its notification; a request never told of fires no `needs_you.done`. `key` is the same in both. Both are deduped in `notification_log` as well, and need a sink like `conductor.idle`.
+
+#### Moving a hook to `needs_you.waiting`
+
+The existing events stay as they are: `gate.waiting`, `feedback.requested`, `queue.item_parked`, `workflow_run.failed` and the others fire as before, whether or not an agent handles what they announce. A hook moves over by changing its `on`. A hook that tells a phone of every gate, question, parked item and failed run:
+
+```toml
+[[notify.hooks]]
+on = "gate.waiting, feedback.requested, queue.item_parked, workflow_run.failed"
+run = 'notify-send "$RUNKON_NOTIFY_TITLE" "$RUNKON_NOTIFY_BODY"'
+```
+
+becomes one that is told only of what no agent is handling, and can clear the notification when it is done:
+
+```toml
+[[notify.hooks]]
+on = "needs_you.waiting"
+run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
+
+[[notify.hooks]]
+on = "needs_you.done"
+run = 'my-phone-notify --remove "$RUNKON_NOTIFY_FIELD_KEY"'
+```
+
+`needs_you.waiting` has the request's `kind` and `label`, its `repo`, `ticket`, `run_id` and `gate_step_id` when it has them, `title`, `body`, `url` and `left_by_agent`. Keep a hook on `workflow_run.failed` for a failed run you want to hear of even while an agent retries it.
 
 ### Worktree events
 
