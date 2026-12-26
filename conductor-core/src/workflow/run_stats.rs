@@ -1570,10 +1570,7 @@ mod tests {
         let conn = db();
         // Two trees, each a parent run and a child run whose agents record 0.1, 0.2 and 0.3,
         // stored in opposite orders, all starting at the same time.
-        for (root, child, costs) in [
-            ("A", "A1", [0.1, 0.2, 0.3]),
-            ("B", "B1", [0.3, 0.2, 0.1]),
-        ] {
+        for (root, child, costs) in [("A", "A1", [0.1, 0.2, 0.3]), ("B", "B1", [0.3, 0.2, 0.1])] {
             let (pa, pc) = (format!("P{root}"), format!("P{child}"));
             wf_run(&conn, root, "wf", &pa, None);
             wf_run(&conn, child, "wf", &pc, Some(root));
