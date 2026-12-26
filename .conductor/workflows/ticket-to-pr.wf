@@ -142,7 +142,15 @@ workflow ticket-to-pr {
     // unfixed failures (#3216). Its build stage compiles every test target and finds
     // pending snapshots, and its lint stage fixes lint with the cheap agent (#4115). A repo
     // replaces it by shipping its own verify.wf.
-    call workflow verify
+    //
+    // early_device (#4470): a `[[test_when]]` device entry with `run_early` runs that smaller
+    // check here in place of `run`. Its pass isn't a pass of the stage: the result carries
+    // device_pending, and verify-at-approval runs `run` once the review approves.
+    call workflow verify {
+      inputs {
+        early_device = "true"
+      }
+    }
 
     script fmt-fix {
       run = ".conductor/scripts/fmt-fix"

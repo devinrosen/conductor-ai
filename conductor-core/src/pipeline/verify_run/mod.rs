@@ -67,6 +67,16 @@
 //! A device stage with nothing to run, or one [`memo::find_skip`] skips, behaves as without
 //! `defer`.
 //!
+//! Early device check (#4470): with `early` (`--early`, only with `--stage device`) a matched
+//! device `[[test_when]]` entry that has `run_early` runs it in place of `run`, under the check
+//! name `test_when (early): <run_early>`, which no full check has. A stage in which an early
+//! check ran is not a pass of the stage, and keeps no record and no memo. When it passes it is
+//! reported as a deferred stage is: `deferred`, a note starting `early:` ([`memo::early_note`]),
+//! `passed_on` from [`memo::last_pass`] and the marker `device_pending`. When it fails it is an
+//! ordinary failure. `device` commands and entries without `run_early` run `run` in that stage.
+//! Without an entry with `run_early`, or when [`memo::find_skip`] skips the stage, `early`
+//! changes nothing.
+//!
 //! Across stages: a failed build (`cargo build`, `build` or `test targets compile`) skips the
 //! checks that need it. In a run without `--stage` they are in later stages, which don't run;
 //! `--stage test` (or `device`) on its own after a failed `build` record for the same commit
@@ -145,6 +155,10 @@ pub struct VerifyOptions {
     /// Leave the device stage for the end of the review when it would run (#4117): only with
     /// `stage` = device; the CLI refuses it otherwise.
     pub defer: bool,
+    /// Run the early device check (#4470): a matched device `[[test_when]]` entry with
+    /// `run_early` runs that in place of `run`, and the stage is not a pass of the stage. Only
+    /// with `stage` = device; the CLI refuses it otherwise and with `defer` or `summary`.
+    pub early: bool,
     /// The `compute` pool's size, which the caller reads from its config; `None` when it
     /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
     pub compute_places: Option<u32>,
@@ -398,6 +412,7 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         gate: None,
         near: None,
         passed: passed.unwrap_or_default(),
+        ran_early: Vec::new(),
     };
     let store = Store::open(&opts.repo);
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
@@ -457,6 +472,7 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         };
         let mut passed_on: Option<String> = None;
         let mut deferred = false;
+        let mut early_note: Option<String> = None;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
@@ -485,6 +501,17 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             if run.cancelled {
                 return VerifyOutcome::Cancelled;
             }
+            if stage == Stage::Device && !run.ran_early.is_empty() {
+                // An early check ran (#4470): not a pass of the stage. A pass is reported as
+                // a deferred one; a failure is an ordinary failure. Nothing is kept either way.
+                early_note = Some(memo::early_note(&run.ran_early));
+                if !rec.failed() {
+                    passed_on = store
+                        .as_ref()
+                        .and_then(|st| memo::last_pass(st, Stage::Device));
+                    deferred = true;
+                }
+            }
         }
         let status = StageStatus {
             stage,
@@ -498,6 +525,7 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             .to_string(),
             seconds: t0.elapsed().as_secs(),
             note: match &passed_on {
+                _ if early_note.is_some() => early_note.clone(),
                 _ if deferred => Some(memo::defer_note(passed_on.as_deref())),
                 Some(p) => Some(memo::skip_note(p)),
                 None => rec.checks.is_empty().then(|| "nothing to run".to_string()),
@@ -511,6 +539,9 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
         if deferred {
             defer_note = status.note.clone();
+        } else if early_note.is_some() {
+            // A failed early check keeps no record either: nothing an early run did stands for
+            // `run` (#4470). The fix loop reads the round's result from PRIOR_CONTEXTS.
         } else if let Some(store) = &store {
             // Remember a pass that ran on a clean, unmoved tree with no untracked covered
             // file. A skip keeps the memo it stood on: it names the commit the checks ran on.
@@ -818,6 +849,9 @@ struct Run<'a> {
     /// The `[[test_when]]` suites an earlier step of this run passed on this commit (#4410),
     /// name → summary: recorded as passed without running. Empty in every other run.
     passed: passed::PassedNotes,
+    /// The device entries that ran their early check (#4470), `(run_early, run)`, in this
+    /// run's stage; empty without `early`.
+    ran_early: Vec<(String, String)>,
 }
 
 impl Run<'_> {
@@ -1977,23 +2011,37 @@ impl Run<'_> {
                 rec.pass(&t.name, note, 0);
                 continue;
             }
+            // The early check (#4470): `run_early` in place of `run`, under its own name.
+            let early = match (&t.run_early, &t.early_name) {
+                (Some(cmd), Some(name)) if self.opts.early && stage == Stage::Device => {
+                    Some((cmd.clone(), name.clone()))
+                }
+                _ => None,
+            };
+            let (name, command) = match &early {
+                Some((cmd, name)) => (name.clone(), cmd.clone()),
+                None => (t.name.clone(), t.run.clone()),
+            };
             if self.build_failed.is_some() {
-                rec.skip(&t.name, self.not_run());
+                rec.skip(&name, self.not_run());
                 continue;
             }
-            if self.gate(rec, &t.name) != Gated::Run {
+            if self.gate(rec, &name) != Gated::Run {
                 continue;
+            }
+            if let Some((cmd, _)) = &early {
+                self.ran_early.push((cmd.clone(), t.run.clone()));
             }
             let reader = t.reader.unwrap_or(ReaderKind::ExitCode);
             let mut env = self.env.clone();
             env.retain(|(k, _)| k != "FEATURE_BASE_BRANCH");
             env.push(("FEATURE_BASE_BRANCH".into(), self.opts.base.clone().into()));
-            self.begin(&t.name);
+            self.begin(&name);
             let t0 = Instant::now();
             let mut failure: Option<(String, PathBuf)> = None;
             for i in 1..=t.repeat {
                 let log = self.log("test-when");
-                let spec = Spec::bash(&t.run, &self.opts.repo, env.clone(), log.clone())
+                let spec = Spec::bash(&command, &self.opts.repo, env.clone(), log.clone())
                     .with_timeout(self.timeout(t.timeout));
                 let ended = self.exec(&spec);
                 if self.cancelled {
@@ -2017,19 +2065,19 @@ impl Run<'_> {
                     } else {
                         format!("passed {0} of {0} runs", t.repeat)
                     };
-                    rec.pass(&t.name, &s, secs);
+                    rec.pass(&name, &s, secs);
                 }
                 Some((summary, log)) => {
                     let reading = readers::read_failure(reader, &log);
-                    self.failing(&t.name, &reading.tests);
+                    self.failing(&name, &reading.tests);
                     let tests = if reading.tests.is_empty() {
                         "not recognised in the output".to_string()
                     } else {
                         reading.tests.join(", ")
                     };
                     let mut detail = format!(
-                        "Command: {}\nFailing tests: {tests}\n{}",
-                        t.run, reading.errors
+                        "Command: {command}\nFailing tests: {tests}\n{}",
+                        reading.errors
                     );
                     if let Some(n) = &reading.note {
                         detail.push('\n');
@@ -2040,7 +2088,7 @@ impl Run<'_> {
                     } else {
                         reading.items
                     };
-                    rec.fail(&t.name, &summary, secs, &detail, &items);
+                    rec.fail(&name, &summary, secs, &detail, &items);
                 }
             }
         }

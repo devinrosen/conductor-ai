@@ -36,6 +36,14 @@
 // A repo's own verify.wf may ignore the input; the device stage then runs every round, as
 // before.
 //
+// The early device check (#4470): ticket-to-pr's verify, before the PR opens, passes
+// early_device = "true". verify-device then runs with VERIFY_EARLY, so a matched
+// `[[test_when]]` device entry with `run_early` runs that in place of `run`. Its pass is
+// reported `deferred` with device_pending and kept nowhere, so verify-at-approval runs `run`
+// once; its failure goes to the fix loop as any other, and the next round runs `run_early`
+// again. Every other caller leaves the input out and runs `run`. A repo's own verify.wf may
+// ignore it; the device stage then runs `run` before the PR, as before.
+//
 // Every condition reads a step that ran earlier in the same round on every path that
 // reaches it, so none reads a stage this round skipped. The summary reads only the stage
 // results after the previous round's `verify`.
@@ -58,6 +66,8 @@ workflow verify {
   inputs {
     // "true" leaves verify-device for the end of the review (#4117): see above.
     defer_device boolean
+    // "true" runs the early device check (#4470): see above. Only ticket-to-pr passes it.
+    early_device boolean
   }
 
   do {
@@ -96,6 +106,7 @@ workflow verify {
             env = {
               VERIFY_STAGE        = "device"
               VERIFY_DEFER        = "{{defer_device}}"
+              VERIFY_EARLY        = "{{early_device}}"
               FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
             }
           }
