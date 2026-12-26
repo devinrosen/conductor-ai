@@ -1574,24 +1574,9 @@ mod tests {
             let (pa, pc) = (format!("P{root}"), format!("P{child}"));
             wf_run(&conn, root, "wf", &pa, None);
             wf_run(&conn, child, "wf", &pc, Some(root));
-            test_helpers::insert_test_costed_agent_run(
-                &conn,
-                &format!("{root}-0"),
-                &pa,
-                costs[0],
-            );
-            test_helpers::insert_test_costed_agent_run(
-                &conn,
-                &format!("{root}-1"),
-                &pc,
-                costs[1],
-            );
-            test_helpers::insert_test_costed_agent_run(
-                &conn,
-                &format!("{root}-2"),
-                &pa,
-                costs[2],
-            );
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-0"), &pa, costs[0]);
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-1"), &pc, costs[1]);
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-2"), &pa, costs[2]);
         }
         for _ in 0..20 {
             assert_eq!(tree_cost(&conn, "A").unwrap(), Some(0.6));
