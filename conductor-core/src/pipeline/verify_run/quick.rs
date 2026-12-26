@@ -48,6 +48,8 @@ pub enum QuickOutcome {
     Result(Box<QuickResult>),
     /// A cancel signal ended the run and its commands (exit 143).
     Cancelled,
+    /// A check failed on a full disk (#4449): the run stopped there, with no result (exit 75).
+    DiskFull { command: String },
     /// Nothing could be decided: a bad config, or no commit to test (exit 1).
     Error(String),
 }
@@ -182,6 +184,7 @@ pub(super) fn run_quick_with(
         build_failed: None,
         validate_status: None,
         cancelled: false,
+        disk_full: None,
         gate: None,
         near: Some(tests),
         passed: Default::default(),
@@ -200,6 +203,9 @@ pub(super) fn run_quick_with(
                 }
             }
         });
+        if let Some(command) = run.disk_full.take() {
+            return QuickOutcome::DiskFull { command };
+        }
         if run.cancelled {
             return QuickOutcome::Cancelled;
         }

@@ -249,6 +249,14 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 }],
             })
         }
+        catalog::QUEUE_DISK_HOLD => {
+            super::queue::queue_disk_hold_event(&super::queue::QueueDiskHoldArgs {
+                path: "/home/user/.conductor/workspaces",
+                free_gb: 12.3,
+                min_free_gb: 20,
+                since: "2026-01-01T00:00:00Z",
+            })
+        }
         catalog::QUEUE_RELEASE_READY => {
             super::queue::release_ready_event(&super::queue::ReleaseReadyArgs {
                 repo_slug: "test-repo",

@@ -1,13 +1,14 @@
 //! Block until a queue item needs a person, a step takes longer than usual, an item costs more
-//! than a cap, the runner holds starts for the usage limit or nothing is left to run (#3794).
+//! than a cap, the runner holds starts for the usage limit or for disk space, or nothing is left
+//! to run (#3794).
 //!
 //! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
 //! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
 //! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
 //! stalled or slow, the runner holds new starts for the usage limit (`usage_hold`, #3998), the
-//! runner is gone. A gate goes before a park because a live run, and the gate's own timeout, wait
-//! on it. A delayed step goes before a gone runner, which every call returns and which would hide
+//! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone. A gate goes before a park because a live run, and the gate's own
+//! timeout, wait on it. A delayed step goes before a gone runner, which every call returns and which would hide
 //! it.
 //!
 //! `over_cost` is asked for with a cap ([`QueueWaitOptions::cost_cap`]): a `running`, `gated`,
@@ -19,7 +20,8 @@
 //! The loop writes two things: which slow and stalled steps it has reported (#4003), so that the
 //! next wait, and any other watcher, doesn't return for them again
 //! ([`crate::workflow::step_delay`]), and the reset time of the last usage hold it reported
-//! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits. It
+//! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits, and the
+//! start of the last disk space hold it reported ([`claim_disk_hold`]), likewise. It
 //! records a report only when it returns it, so a wait that returns a gate uses up no report. It
 //! never calls [`refresh`](super::refresh), which asks `gh` and writes item states.
 //!
@@ -78,7 +80,7 @@ use super::parking::{park_kind, park_kind_at, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{delayed_steps, item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
-use super::runner::{runner_status_with, SILENT_RUNNER_GRACE};
+use super::runner::{runner_status_with, DiskHold, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, item_left_to_run, list_live_items, ParkedFrom, QueueItem, QueueState,
     QueueStatusAfter, QueueStatusDelay, QueueStatusGate, RunnerStatus, WaitingForSlot,
@@ -105,6 +107,9 @@ pub enum QueueWaitOutcome {
     OverCost,
     /// The runner holds new starts until the usage window resets (#3998). Nothing needs doing.
     UsageHold,
+    /// The runner starts nothing new until a nearly full disk has room again (#4449). Nothing
+    /// needs doing if space frees itself.
+    DiskHold,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -124,6 +129,7 @@ impl QueueWaitOutcome {
             Self::Delayed(DelayLevel::Slow) => 7,
             Self::OverCost => 8,
             Self::UsageHold => 9,
+            Self::DiskHold => 10,
         }
     }
 
@@ -137,6 +143,7 @@ impl QueueWaitOutcome {
             Self::Delayed(level) => level.as_str(),
             Self::OverCost => "over_cost",
             Self::UsageHold => "usage_hold",
+            Self::DiskHold => "disk_hold",
         }
     }
 }
@@ -163,10 +170,12 @@ pub enum QueueWaitEvent {
     OverCost,
     /// [`QueueWaitOutcome::UsageHold`].
     UsageHold,
+    /// [`QueueWaitOutcome::DiskHold`].
+    DiskHold,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
@@ -175,6 +184,7 @@ impl QueueWaitEvent {
         Self::RunnerGone,
         Self::OverCost,
         Self::UsageHold,
+        Self::DiskHold,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -187,6 +197,7 @@ impl QueueWaitEvent {
             Self::RunnerGone => "runner-gone",
             Self::OverCost => "over-cost",
             Self::UsageHold => "usage-hold",
+            Self::DiskHold => "disk-hold",
         }
     }
 
@@ -469,6 +480,9 @@ pub struct QueueWaitSummary {
     pub cost_cap: Option<f64>,
     /// The usage hold behind [`QueueWaitOutcome::UsageHold`]; `None` for every other outcome.
     pub usage_hold: Option<UsageHoldReport>,
+    /// The disk space hold behind [`QueueWaitOutcome::DiskHold`] (#4449): the path that is short
+    /// and its free space. `None` for every other outcome.
+    pub disk_hold: Option<DiskHold>,
 }
 
 /// The runner's usage hold, as a wait reports it (#3998).
@@ -729,26 +743,32 @@ fn claim_delays(
 /// The `_conductor_meta` key of the reset time of the last usage hold a wait reported (#3998).
 const USAGE_HOLD_REPORTED_KEY: &str = "queue_wait_usage_hold_reported";
 
-/// Record that the usage hold until `resets_at` is reported, unless it already was, by this wait
-/// or another. Returns whether this call recorded it: of two waits at once only one does. A hold
-/// already reported is only read, so a wait that polls through it takes no write lock.
-fn claim_usage_hold(conn: &Connection, resets_at: &str) -> Result<bool> {
+/// Record that the report `value` is made under the `_conductor_meta` `key`, unless it already
+/// was, by this wait or another. Returns whether this call recorded it: of two waits at once only
+/// one does. A report already made is only read, so a wait that polls through it takes no write
+/// lock.
+fn claim_meta_report(conn: &Connection, key: &str, value: &str) -> Result<bool> {
     let reported: Option<String> = conn
         .query_row(
             "SELECT value FROM _conductor_meta WHERE key = :key",
-            named_params! { ":key": USAGE_HOLD_REPORTED_KEY },
+            named_params! { ":key": key },
             |r| r.get(0),
         )
         .optional()?;
-    if reported.as_deref() == Some(resets_at) {
+    if reported.as_deref() == Some(value) {
         return Ok(false);
     }
     let changed = conn.execute(
-        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :until) \
+        "INSERT INTO _conductor_meta (key, value) VALUES (:key, :value) \
          ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
-        named_params! { ":key": USAGE_HOLD_REPORTED_KEY, ":until": resets_at },
+        named_params! { ":key": key, ":value": value },
     )?;
     Ok(changed > 0)
+}
+
+/// Record that the usage hold until `resets_at` is reported ([`claim_meta_report`]).
+fn claim_usage_hold(conn: &Connection, resets_at: &str) -> Result<bool> {
+    claim_meta_report(conn, USAGE_HOLD_REPORTED_KEY, resets_at)
 }
 
 /// The usage hold of `runner` at `now` that no wait has reported yet, recorded as reported now
@@ -777,13 +797,40 @@ fn report_usage_hold(
     })
 }
 
+/// The `_conductor_meta` key of the start of the last disk space hold a wait reported (#4449).
+const DISK_HOLD_REPORTED_KEY: &str = "queue_wait_disk_hold_reported";
+
+/// Record that the disk space hold that began at `since` is reported ([`claim_meta_report`]).
+fn claim_disk_hold(conn: &Connection, since: &str) -> Result<bool> {
+    claim_meta_report(conn, DISK_HOLD_REPORTED_KEY, since)
+}
+
+/// The disk space hold of `runner` that no wait has reported yet, recorded as reported now
+/// ([`claim_disk_hold`]). Only a running runner holds. A failed claim is logged and reports
+/// nothing.
+fn report_disk_hold(conn: &Connection, runner: &RunnerStatus) -> Option<DiskHold> {
+    if !runner.running {
+        return None;
+    }
+    let hold = runner.disk_hold.as_ref()?;
+    let claimed = claim_disk_hold(conn, &hold.since).unwrap_or_else(|e| {
+        tracing::warn!(
+            "could not record that the disk space hold since {} was reported: {e}",
+            hold.since
+        );
+        false
+    });
+    claimed.then(|| hold.clone())
+}
+
 /// Block until an item of `opts.repos` needs a person, none of them is left to run, one in flight
 /// costs more than `opts.cost_cap`, a step of one is slow or stalled and wasn't reported yet, the
-/// runner holds new starts for a usage limit that wasn't reported yet, the runner is gone while
-/// some are left, or `opts.timeout` passes. Calls `on_progress` every `opts.progress_interval`.
+/// runner holds new starts for a usage limit or for disk space that wasn't reported yet, the
+/// runner is gone while some are left, or `opts.timeout` passes. Calls `on_progress` every `opts.progress_interval`.
 ///
 /// An item over the cost cap is only reported, and is reported by every wait until it is retried,
-/// removed or the cap is raised. A usage hold is reported once per reset time, whoever waits.
+/// removed or the cap is raised. A usage hold is reported once per reset time, and a disk space
+/// hold once per hold, whoever waits.
 ///
 /// Only the events of `opts.exit_on` end the wait (#4174); the timeout always does. A wait that
 /// leaves out `slow` or `stalled` doesn't use up the report of such a step, and one that leaves
@@ -889,6 +936,13 @@ fn wait_with(
                 outcome = Some(QueueWaitOutcome::UsageHold);
             }
         }
+        let mut disk_hold = None;
+        if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::DiskHold) {
+            disk_hold = report_disk_hold(conn, &runner);
+            if disk_hold.is_some() {
+                outcome = Some(QueueWaitOutcome::DiskHold);
+            }
+        }
         if outcome.is_none() && timed_out {
             outcome = Some(QueueWaitOutcome::Timeout);
         }
@@ -907,6 +961,7 @@ fn wait_with(
                 nothing_to_ignore: ignores.nothing_to_ignore,
                 cost_cap: opts.cost_cap,
                 usage_hold,
+                disk_hold,
             });
         }
         if last_progress.elapsed() >= opts.progress_interval {
@@ -982,6 +1037,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "nothing_to_ignore": s.nothing_to_ignore,
         "cost_cap": s.cost_cap,
         "usage_hold": s.usage_hold,
+        "disk_hold": s.disk_hold,
     })
 }
 
@@ -1143,6 +1199,14 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             "the runner holds new starts for the usage limit until {}{said}\nnothing to do: it \
              starts them again then\n",
             hold.resets_at
+        ));
+    }
+    if let Some(hold) = &s.disk_hold {
+        out.push_str(&format!(
+            "the runner starts nothing new until there is disk space, since {}: {}\nnothing to \
+             do if space frees itself: it starts them again then; runs in flight go on\n",
+            hold.since,
+            hold.describe()
         ));
     }
     if s.outcome == QueueWaitOutcome::RunnerGone {
@@ -1331,6 +1395,7 @@ mod tests {
             (QueueWaitOutcome::Delayed(DelayLevel::Slow), 7),
             (QueueWaitOutcome::OverCost, 8),
             (QueueWaitOutcome::UsageHold, 9),
+            (QueueWaitOutcome::DiskHold, 10),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -3108,6 +3173,11 @@ mod tests {
         );
         assert!(QueueWaitEvent::ALL.contains(&QueueWaitEvent::OverCost));
         assert!(QueueWaitEvent::ALL.contains(&QueueWaitEvent::UsageHold));
+        assert!(QueueWaitEvent::ALL.contains(&QueueWaitEvent::DiskHold));
+        assert_eq!(
+            QueueWaitEvent::parse_list(&["disk-hold".into()]).unwrap(),
+            [QueueWaitEvent::DiskHold]
+        );
         assert_eq!(QueueWaitOptions::default().cost_cap, None);
     }
 
@@ -3367,6 +3437,80 @@ mod tests {
         // That wait reported no hold: a runner that starts again with it reports it.
         f.runner(0);
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::UsageHold);
+    }
+
+    /// The runner holds new work for disk space since `since` (#4449).
+    fn disk_hold_since(f: &Fixture, since: DateTime<Utc>) {
+        crate::queue::seed_disk_hold(
+            &f.conn,
+            Some(DiskHold {
+                path: "/var/tmp".into(),
+                free_gb: 4.2,
+                free_bytes: 4_509_715_660,
+                min_free_gb: 20,
+                since: since.to_rfc3339(),
+            }),
+        );
+    }
+
+    #[test]
+    fn a_disk_hold_ends_the_wait_once_per_hold_with_its_path_and_free_space() {
+        let f = Fixture::new();
+        f.set(QueueState::Running, &["alpha#1"]);
+        disk_hold_since(&f, t0());
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::DiskHold);
+        assert_eq!(s.outcome.exit_code(), 10);
+        assert!(s.items.is_empty());
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "disk_hold");
+        assert_eq!(json["disk_hold"]["path"], "/var/tmp");
+        assert_eq!(json["disk_hold"]["free_gb"], 4.2);
+        assert_eq!(json["disk_hold"]["min_free_gb"], 20);
+        assert_eq!(json["disk_hold"]["since"], t0().to_rfc3339());
+        assert_eq!(json["runner"]["disk_hold"]["path"], "/var/tmp");
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(&format!(
+                "the runner starts nothing new until there is disk space, since {}: /var/tmp has \
+                 4.2 GB free, below [queue] min_free_disk_gb = 20\n",
+                t0().to_rfc3339()
+            )),
+            "{text}"
+        );
+
+        // The same hold doesn't end the next wait, of this watcher or any other.
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::Timeout);
+
+        // A new hold is reported again.
+        disk_hold_since(&f, hours_ahead(1));
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::DiskHold);
+        assert_eq!(s.disk_hold.unwrap().since, hours_ahead(1).to_rfc3339());
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_gate_and_a_usage_hold_go_before_a_disk_hold_and_a_gone_runner_reports_none() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        disk_hold_since(&f, t0());
+        hold_until(&f, hours_ahead(1));
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::GateWaiting);
+        // A wait that leaves `disk-hold` out claims nothing either.
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Parked]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+        answer(&f, "run1");
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::UsageHold);
+
+        f.no_runner();
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::RunnerGone);
+        // That wait reported no hold: a runner that runs with it reports it.
+        f.runner(0);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::DiskHold);
     }
 
     #[test]

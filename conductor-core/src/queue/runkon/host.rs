@@ -42,6 +42,7 @@ use super::mapping::{
 };
 use crate::config::{Config, QueueConfig};
 use crate::db;
+use crate::disk::{gb_of, FreeSpace, GB};
 use crate::error::{ConductorError, Result};
 use crate::queue::assignments::{resolve, Runs};
 use crate::queue::base_check::{lane_key, with_base_conflict_note};
@@ -59,7 +60,7 @@ use crate::queue::release_wait::waiting_text;
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
     merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
-    unreadable_merge_holds, ApprovedEnding, HandoffEnd, MergeEnd, PrepareAgain, RunEnd,
+    unreadable_merge_holds, ApprovedEnding, DiskHold, HandoffEnd, MergeEnd, PrepareAgain, RunEnd,
     DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
@@ -194,7 +195,23 @@ pub struct ConductorQueueHost {
     phases: Phases,
     /// Which rank each stage has among a pool's waiters (#4227).
     ranking: Arc<dyn PoolRanking>,
+    /// How much space a file system has free (#4449). Tests set a fake.
+    free_space: Mutex<FreeSpace>,
     state: Mutex<HostState>,
+}
+
+/// The reading of free space a host starts with: the file system's own. In this crate's unit
+/// tests every disk has room, so that no test depends on the machine's disk, unless the test sets
+/// a reading of its own ([`ConductorQueueHost::set_free_space`]).
+fn default_free_space() -> FreeSpace {
+    #[cfg(test)]
+    {
+        Arc::new(|_: &std::path::Path| -> std::io::Result<u64> { Ok(u64::MAX) })
+    }
+    #[cfg(not(test))]
+    {
+        Arc::new(crate::disk::free_bytes)
+    }
 }
 
 /// A usage refusal that still holds.
@@ -326,6 +343,10 @@ pub(super) struct HostState {
     pause: Option<std::result::Result<Option<crate::queue::QueuePause>, String>>,
     /// The items a `--except` pause in force names, as this poll found.
     excepted: HashSet<ItemId>,
+    /// The disk space hold in force (#4449), as the last check found.
+    disk_hold: Option<DiskHold>,
+    /// The failed free-space reading logged last, per path, so that one that lasts is logged once.
+    disk_errors: HashMap<PathBuf, String>,
 }
 
 /// The shortest time between two forgets of the GitHub lookups after an item moved: the default
@@ -566,8 +587,121 @@ impl ConductorQueueHost {
             lookup: Mutex::new(lookup),
             phases: phases(),
             ranking,
+            free_space: Mutex::new(default_free_space()),
             state: Mutex::default(),
         }
+    }
+
+    /// Read free space with `free_space` from now on (#4449): a fake in tests.
+    #[cfg(test)]
+    pub(super) fn set_free_space(&self, free_space: FreeSpace) {
+        *self.free_space.lock().unwrap_or_else(|e| e.into_inner()) = free_space;
+    }
+
+    /// The disk space hold in force (#4449), as the last check found.
+    pub(super) fn disk_hold(&self) -> Option<DiskHold> {
+        self.state().disk_hold.clone()
+    }
+
+    /// Read the free space on the file systems of `[general] workspace_root` and of the temp
+    /// folder at `now`, and hold new work while one of them has less than `[queue]
+    /// min_free_disk_gb` (#4449). The worktrees' path is named when both are short. A hold keeps
+    /// the time it began; a new one takes it from `stored`, the hold the runner's notes had, when
+    /// that names the same path, so that a restart in one hold is one hold. A reading that fails
+    /// is logged, once while it fails the same way, and holds nothing. At `0` nothing is read.
+    /// Returns the hold when one began.
+    pub(super) fn check_disk(
+        &self,
+        now: DateTime<Utc>,
+        stored: impl FnOnce() -> Option<DiskHold>,
+    ) -> Option<DiskHold> {
+        let min = self.config.queue.min_free_disk_gb;
+        if min == 0 {
+            let mut state = self.state();
+            state.disk_hold = None;
+            state.disk_errors.clear();
+            return None;
+        }
+        let limit = min.saturating_mul(GB);
+        let read = self
+            .free_space
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let paths = [
+            self.config.general.workspace_root.clone(),
+            std::env::temp_dir(),
+        ];
+        let readings: Vec<(PathBuf, std::io::Result<u64>)> = paths
+            .into_iter()
+            .map(|path| {
+                let free = read(&path);
+                (path, free)
+            })
+            .collect();
+        let mut short = None;
+        {
+            let mut state = self.state();
+            for (path, free) in &readings {
+                match free {
+                    Ok(free) => {
+                        state.disk_errors.remove(path);
+                        if *free < limit && short.is_none() {
+                            short = Some((path.clone(), *free));
+                        }
+                    }
+                    Err(e) => {
+                        let text = e.to_string();
+                        if state.disk_errors.get(path) != Some(&text) {
+                            tracing::warn!(
+                                "queue: reading the free space of {}: {text}; it holds nothing",
+                                path.display()
+                            );
+                            state.disk_errors.insert(path.clone(), text);
+                        }
+                    }
+                }
+            }
+            if short.is_none() {
+                if let Some(hold) = state.disk_hold.take() {
+                    tracing::info!(
+                        "queue: there is disk space again, after {}",
+                        hold.describe()
+                    );
+                }
+                return None;
+            }
+        }
+        let (path, free) = short?;
+        let path = path.display().to_string();
+        let existing = self.disk_hold();
+        // The stored hold changes only when what it shows does, so that a few bytes written
+        // aren't a change of the queue for its watchers.
+        if existing
+            .as_ref()
+            .is_some_and(|hold| hold.path == path && hold.free_gb == gb_of(free))
+        {
+            return None;
+        }
+        let began = existing.is_none();
+        let since = match existing {
+            Some(hold) => hold.since,
+            None => stored()
+                .filter(|hold| hold.path == path)
+                .map_or_else(|| now.to_rfc3339(), |hold| hold.since),
+        };
+        let hold = DiskHold {
+            path,
+            free_gb: gb_of(free),
+            free_bytes: free,
+            min_free_gb: min,
+            since,
+        };
+        if began {
+            tracing::warn!("queue: nothing new starts: {}", hold.describe());
+        }
+        self.state().disk_hold = Some(hold.clone());
+        began.then_some(hold)
     }
 
     /// The host with another ranking of pool waiters than the config's.
@@ -2271,6 +2405,15 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             return Ok(StartGate::NotYet {
                 reason: handed_off_text(&handoff.reason),
             });
+        }
+        // Nothing new starts on a nearly full disk (#4449). Checks, preparations and merges do:
+        // their `compute` steps wait at the pool instead, and a merge frees a worktree.
+        if matches!(phase.name.as_str(), RUN_PHASE | HANDOFF_PHASE) {
+            if let Some(hold) = self.disk_hold() {
+                return Ok(StartGate::NotYet {
+                    reason: hold.reason(),
+                });
+            }
         }
         // An item added with `--after-release` waits for that release to ship, and one whose
         // pipeline base needs a newer conductor waits for it to be installed (#3819), before

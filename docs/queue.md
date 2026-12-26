@@ -665,7 +665,7 @@ account for every running ticket (#4189):
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the two things it writes are which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported, and the reset time of the last usage hold it reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -680,6 +680,7 @@ return.
 | 7 | `slow` | a step takes longer than usual for its repo |
 | 8 | `over_cost` | with `--cost-cap`, a `running`, `gated`, `preparing` or `merging` item has cost more than the cap (#3998) |
 | 9 | `usage_hold` | the runner holds new starts until the usage window resets; nothing needs doing (#3998) |
+| 10 | `disk_hold` | the runner starts nothing new until there is free disk space ([Disk space holds](#disk-space-holds), #4449); runs in flight go on, and nothing needs doing if space frees itself |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
@@ -687,12 +688,13 @@ such as an unknown repo.
 
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
   run, then an item over the cost cap, then a stalled step, then a slow one, then a usage hold,
-  then the runner, then the timeout. `items` lists all of
+  then a disk space hold, then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, `items`, `nothing_to_ignore` (see `--ignore`),
-  `cost_cap` (the `--cost-cap` given, else `null`) and `usage_hold` (`resets_at` and the runner's
-  `message` for `usage_hold`, else `null`).
+  `cost_cap` (the `--cost-cap` given, else `null`), `usage_hold` (`resets_at` and the runner's
+  `message` for `usage_hold`, else `null`) and `disk_hold` (`path`, `free_gb`, `free_bytes`,
+  `min_free_gb` and `since` for `disk_hold`, else `null`).
   Each item has `ignored`, `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow` or
   `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
@@ -705,13 +707,15 @@ such as an unknown repo.
   `step_name` and `prompt`, so a watcher can act without calling `queue status` too.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
-  `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8) and `usage-hold` (9). The
+  `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9) and
+  `disk-hold` (10). The
   default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
   gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
   counted as reported, so its report stays for the next watcher that asks for it, and the same
-  goes for a usage hold when `usage-hold` is left out. Leaving out
+  goes for a usage hold when `usage-hold` is left out, and a disk space hold when `disk-hold` is.
+  Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
 - **`--ignore <ticket>`** (#4302, repeat for more tickets) is for an item that waits for its owner
@@ -748,8 +752,13 @@ such as an unknown repo.
   quiet. Each reset time is reported once, whoever waits: the wait stores the reset time it
   reported in the database, and a hold with that reset time doesn't end the next wait. A hold
   with a new reset time is reported again. A wait that returns anything else, or leaves
-  `usage-hold` out of `--exit-on`, reports nothing of it. With no options it is the one outcome
-  a wait can return that it didn't before.
+  `usage-hold` out of `--exit-on`, reports nothing of it.
+- **A disk space hold** (#4449): while the runner starts nothing new for a nearly full disk
+  (`runner.disk_hold` is set and the runner is running), the wait returns `disk_hold` (10) with
+  `disk_hold.path`, the folder whose file system is short, and `disk_hold.free_gb`. Runs in flight
+  go on, and nothing needs doing if space frees itself; otherwise a person makes room. Each hold
+  is reported once, whoever waits, by the time it began (`disk_hold.since`), which the wait stores
+  as it does a usage hold's reset time. A later hold is reported again.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -974,6 +983,9 @@ poll_secs = 10       # the longest wait between polls; the runner polls sooner w
 recheck_after_seconds = 90  # a held ticket that changed is checked again once it has been
                             # unchanged this long; each change starts it over. 0 checks at once,
                             # and more than a year counts as a year
+min_free_disk_gb = 20       # whole GB: below this on the file system of [general] workspace_root
+                            # or of the temp folder, nothing new starts; 0 turns it off. See
+                            # "Disk space holds"
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time
@@ -1938,6 +1950,54 @@ After a switch of Claude account, or once a fresh `conductor usage --json` readi
 The refusal is the failed step's `result_text` (the `Script ... exited with code N` line
 dropped), not the run's generic "Step failed" error. An approved item with no worktree
 fails too.
+
+### Disk space holds
+
+A big milestone can fill the disk its builds run on, and then whatever runs fails, for no fault of
+its own (#4449). So each poll, before it starts anything, the runner reads the free space on the
+file system of `[general] workspace_root` (the worktrees and their build output) and on that of
+its temp folder (`std::env::temp_dir()`, `$TMPDIR`), which may be another one. With less than
+`[queue] min_free_disk_gb` (whole GB, 20 by default) free on either one:
+
+- **Nothing new starts.** No ticket run starts or is resumed with `queue retry --from-step`, and no
+  hand-off workflow ([Finishing without merging](#finishing-without-merging)) starts. Each such item
+  shows `waits for disk space: <path> has <free> GB free, below [queue] min_free_disk_gb = <limit>`
+  as the reason its start is held (`wait` `start_held`).
+- **No new step gets a `compute` place** ([The compute pool](#the-compute-pool)): a step that asks
+  for one waits in line, and the runner grants none. A run that holds a place keeps it, also for
+  its next step. Every other pool gives places as before, so agent steps, ready checks,
+  preparations and merges go on; a merge's own build and test steps wait at `compute`, and a merge
+  that finishes frees its worktree ([Cleaning up after a merge](#cleaning-up-after-a-merge)).
+- **What runs goes on**, and nothing is stopped or parked.
+- **It ends by itself** at the first poll that finds enough free space on both: the held items
+  start and the `compute` waiters get their places, with no command.
+
+The hold is the runner's `disk_hold` in `queue status` (a `nothing new starts: waiting for disk
+space since <time>: <path> has <free> GB free …` line under the runner), its `--json`,
+`conductor_queue_status` and `GET /api/queue` (`runner_status.disk_hold`: `path`, `free_gb`,
+`free_bytes`, `min_free_gb` and `since`), and `queue wait` returns `disk_hold` (10) once per hold
+([Waiting for the queue](#waiting-for-the-queue)). When both file systems are short, `path` is the
+worktrees'. One `queue.disk_hold` notification is sent when a hold begins, not one per poll, and a
+runner restarted during the hold keeps its start time and says nothing again
+([notification-hooks.md](notification-hooks.md)).
+
+`0` turns it off: nothing is read or held. A reading that fails is logged (once while it fails the
+same way) and holds nothing. Off unix there is no reading, so nothing is held there.
+
+**A step that fails on a full disk says so.** When a failed step's output has `No space left on
+device` or `os error 28`:
+
+- the item's park reason starts with `the disk is full (No space left on device)` and ends with
+  what to do: free disk space, then `conductor queue retry` resumes the run where it stopped;
+- `conductor pipeline verify`, `pipeline acceptance-checks` and `pipeline quick-check` stop at that
+  check and exit 75 with a line that says the disk is full, recording no result, so the stage step
+  fails, no `fix-verify`, `lint-fix-impl` or `fix-failed-verification` agent starts, and a plain
+  resume runs the stage again ([pipeline/README.md](../pipeline/README.md#the-verify-scripts-contract));
+- `post-verification.sh` posts the report and stops the run without a fix when the failed
+  criteria or checks show a full disk.
+
+Conductor deletes no build output to make room: that is a person's call (`cargo clean` in an old
+worktree, `conductor worktree cleanup`).
 
 ### A merge that waits at a gate
 

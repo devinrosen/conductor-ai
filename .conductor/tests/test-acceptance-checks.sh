@@ -33,6 +33,7 @@ NAMES='["test targets compile","cargo fmt","cargo clippy -p core","cargo nextest
 # The stubs, driven by files in $STUB:
 #   calls       written: one line per cargo call but `metadata`, and per tw-ui run
 #   fail-<verb> cargo <verb> fails; fail-run is `cargo nextest run`, fail-ui the device suite
+#   disk-<verb> cargo <verb> fails on a full disk (#4449)
 #   list.json   what `cargo nextest list` prints (missing: it fails)
 #   gh          written: one line per gh call
 #   body, fork  the PR's body and isCrossRepository
@@ -62,6 +63,7 @@ case "$1 $2" in
     exit 0 ;;
 esac
 [ ! -f "$STUB/fail-$1" ] || { echo "error: $1 is broken"; exit 1; }
+[ ! -f "$STUB/disk-$1" ] || { echo "error: failed to write target/debug/x.rlib: No space left on device (os error 28)"; exit 101; }
 S
   cat > "$STUB/bin/tw-ui" <<'S'
 #!/usr/bin/env bash
@@ -454,6 +456,18 @@ checks checks
 assert_exit 1
 case "$STDERR" in *FLOW_STOP*) fail "a stop marker: $STDERR" ;; esac
 assert_stderr_contains "the checks could not run"
+
+case_begin "a check that fails on a full disk fails the step with no report, so no fix starts (#4449)"
+new_repo
+touch "$STUB/disk-test"
+checks checks
+assert_exit 1
+assert_eq "" "$(flow_output)" "flow output"
+case "$STDERR" in *FLOW_STOP*) fail "a stop marker: $STDERR" ;; esac
+assert_stderr_contains "the disk is full (No space left on device) while the checks ran"
+assert_stderr_contains "then resume the run, which runs the checks again"
+assert_ran '^test --workspace --no-run'
+assert_not_ran '^nextest run'
 
 # old_conductor — a conductor with `pipeline verify` but without `pipeline acceptance-checks`.
 old_conductor() {

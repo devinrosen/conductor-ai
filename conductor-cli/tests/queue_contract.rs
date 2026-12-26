@@ -38,6 +38,10 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     "items[].cost_usd",
     // Set only for `usage_hold`, which the first wait of each test returns, outside the goldens.
     "usage_hold",
+    // Set only during a disk space hold (#4449), which no golden has;
+    // `queue_wait_exit_codes_and_json` in cli_tests covers it.
+    "disk_hold",
+    "runner.disk_hold",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {

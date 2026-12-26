@@ -43,6 +43,10 @@
 #           another commit, or naming a file that is gone) is read again once: verify's record and
 #           CI, retrying an unreadable answer but taking a pending one as it is.
 #
+# A check that fails on a full disk (#4449) makes the command exit 75 with no result: the step
+# fails with a line that says so, without a report, so no fix agent starts. Free disk space, then
+# resume the run, which runs the checks again.
+#
 # A conductor without the command (older than 0.44.0) that has `pipeline verify` (0.38.0) runs
 # that instead, in part checks: every stage, the device stage too, and nothing is skipped. It
 # doesn't widen the change by MERGED_FROM. This keeps merges going between the merge of a change
@@ -97,10 +101,16 @@ source "$(lib_path lib-dirty-tree.sh)" || exit 1
 source "$(lib_path lib-gh-retry.sh)" || exit 1
 # shellcheck source=lib-criteria-proof.sh
 source "$(lib_path lib-criteria-proof.sh)" || exit 1
+# shellcheck source=lib-disk-full.sh
+source "$(lib_path lib-disk-full.sh)" || exit 1
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# A check failed on a full disk (#4449): an error, with no report, so no fix agent starts.
+disk_full() {
+  fail "the disk is full (No space left on device) while the checks ran; nothing was recorded and no fix was tried: free disk space, then resume the run, which runs the checks again"
+}
 
 unfilled() { case "${1:-}" in "" | *"{{"*) return 0 ;; esac; return 1; }
 
@@ -197,6 +207,7 @@ run_checks() {
   [ -z "${FROM}" ] || a+=(--since "${FROM}")
   "${cmd[@]}" pipeline acceptance-checks "${a[@]}" "$@" > "${out}" || rc=$?
   [ "${rc}" -ne 143 ] || exit 143
+  [ "${rc}" -ne "${DISK_FULL_EXIT}" ] || disk_full
   [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline acceptance-checks exited ${rc}; see the step's log)"
   jq -e '(.checks | type == "array") and (.passed | type == "boolean")' "${out}" > /dev/null 2>&1 \
     || fail "conductor pipeline acceptance-checks printed no readable result"
@@ -211,6 +222,7 @@ run_verify() {
     export FEATURE_BASE_BRANCH="${BASE}"
     lib_run "${script}") > "${work}/verify.out" || rc=$?
   [ "${rc}" -ne 143 ] || exit 143
+  [ "${rc}" -ne "${DISK_FULL_EXIT}" ] || disk_full
   [ "${rc}" -eq 0 ] || fail "the checks could not run (conductor pipeline verify exited ${rc}; see the step's log)"
   sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' "${work}/verify.out" | sed '1d;$d' \
     | jq -e --arg head "${HEAD}" '

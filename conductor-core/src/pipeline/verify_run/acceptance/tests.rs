@@ -361,3 +361,32 @@ fn an_unreadable_list_of_proof_tests_doesnt_fail_the_checks() {
         other => panic!("acceptance-checks ended {other:?}"),
     }
 }
+
+/// A check that fails on a full disk stops the checks with no result (#4449), so no fix agent
+/// starts for it.
+#[test]
+fn a_check_that_fails_on_a_full_disk_is_named_as_that() {
+    let sc = Scratch::new();
+    sc.write(
+        ".conductor/verify.toml",
+        "conductor = \"true\"\n[commands]\nlint = [\"echo 'write failed: No space left on device' >&2; exit 1\"]\n\
+         test = [\"true\"]\n",
+    );
+    sc.commit("a full disk");
+    let opts = AcceptanceOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        part: Part::Checks,
+        since: None,
+        evidence: None,
+        proof_tests: None,
+        list: false,
+        compute_places: Some(2),
+    };
+    match run_acceptance_with(&opts, Reporter::silent()) {
+        AcceptanceOutcome::DiskFull { command } => assert!(command.contains("exit 1"), "{command}"),
+        other => panic!("acceptance-checks ended {other:?}"),
+    }
+}

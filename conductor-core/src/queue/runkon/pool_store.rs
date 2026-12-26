@@ -2,6 +2,11 @@
 //!
 //! The runner records the sizes in `[queue.pools]` when it starts. A repo can also name a pool
 //! that has no size there: it gets one place, recorded the first time a run asks for it.
+//!
+//! While the runner notes a disk space hold (#4449), the `compute` pool gives no new place: a
+//! fresh `acquire` joins the line and gets none, and no waiter is grantable. A holder that has a
+//! place keeps it (`acquire` and `reacquire` of a place it holds are unchanged): that is a run that
+//! goes on between two of its steps.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -14,12 +19,13 @@ use runkon_pool::{
 };
 use rusqlite::Connection;
 
-use super::item::{is_reserved_pool, pool_size};
+use super::item::{is_reserved_pool, pool_size, COMPUTE_POOL};
 use crate::config::QueueConfig;
 use crate::db;
 use crate::error::ConductorError;
 use crate::queue::assignments::own_spec;
 use crate::queue::outside;
+use crate::queue::runner::read_notes;
 
 /// The pool store of the runs and of the queue's runner: a pool nobody sized yet gets its size
 /// when a run first asks for a place in it.
@@ -31,7 +37,12 @@ pub(crate) struct RunPoolStore {
     db: PathBuf,
     config: QueueConfig,
     user: User,
+    /// Whether the runner's notes held a disk space hold, and when that was read.
+    disk_held: Mutex<Option<(Instant, bool)>>,
 }
+
+/// How long a [`RunPoolStore`] that isn't the runner's trusts its reading of the disk space hold.
+const DISK_HOLD_READ_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Who uses a [`RunPoolStore`].
 enum User {
@@ -67,6 +78,7 @@ impl RunPoolStore {
             db: db.to_path_buf(),
             config: config.clone(),
             user: User::QueueRun,
+            disk_held: Mutex::new(None),
         })
     }
 
@@ -111,6 +123,57 @@ impl RunPoolStore {
         look(&conn)
             .inspect_err(|e| tracing::warn!("queue runner: looking up a waiting run: {e}"))
             .ok()
+    }
+
+    /// Whether `pool` gives no new place for a disk space hold (#4449): only `compute`, while the
+    /// runner's notes hold one. The runner reads its notes at every ask, a run at most every
+    /// [`DISK_HOLD_READ_EVERY`]. A failed read is logged and holds nothing.
+    fn disk_holds(&self, pool: &PoolKey) -> bool {
+        if pool.as_str() != COMPUTE_POOL {
+            return false;
+        }
+        let read = |conn: &Connection| {
+            read_notes(conn)
+                .inspect_err(|e| tracing::warn!("queue: reading the disk space hold: {e}"))
+                .is_ok_and(|notes| notes.disk_hold.is_some())
+        };
+        if let User::Runner(conn) = &self.user {
+            return read(&conn.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        let mut cached = self
+            .disk_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, held)) = *cached {
+            if at.elapsed() < DISK_HOLD_READ_EVERY {
+                return held;
+            }
+        }
+        let held = match db::open_store_connection(&self.db) {
+            Ok(conn) => read(&conn.lock().unwrap_or_else(PoisonError::into_inner)),
+            Err(e) => {
+                tracing::warn!("queue: reading the disk space hold: {e}");
+                false
+            }
+        };
+        *cached = Some((Instant::now(), held));
+        held
+    }
+
+    /// Whether `holder` has a place in `pool`, whatever its step.
+    fn has_place(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        Ok(self.inner.status(now)?.iter().any(|status| {
+            &status.pool == pool
+                && status
+                    .places
+                    .iter()
+                    .any(|p| p.holder.kind() == holder.kind() && p.holder.id() == holder.id())
+        }))
     }
 
     /// Ask the store about `pool`, again with the pool's size recorded when nobody sized it yet.
@@ -202,6 +265,19 @@ impl PoolStore for RunPoolStore {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Option<Place>, PoolError> {
+        // The holder waits in line, as runkon expects of a `None`, until the hold ends.
+        if self.disk_holds(pool) && !self.has_place(pool, holder, now)? {
+            self.sized(pool, || {
+                self.inner.join(
+                    pool,
+                    holder,
+                    priority,
+                    holder.is_process().then_some(lease),
+                    now,
+                )
+            })?;
+            return Ok(self.served(None));
+        }
         self.sized(pool, || {
             self.inner.acquire(pool, holder, priority, lease, now)
         })
@@ -307,6 +383,10 @@ impl PoolStore for RunPoolStore {
     }
 
     fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>, PoolError> {
+        // The waiters stay in line, and are granted at the first poll after the hold ends.
+        if self.disk_holds(pool) {
+            return Ok(Vec::new());
+        }
         self.inner.grantable(pool, now)
     }
 
