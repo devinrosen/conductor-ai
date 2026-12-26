@@ -13,11 +13,14 @@
 #     RC_MERGE_METHOD        rebase (default), squash or merge
 #     RC_CHECK_BEFORE_MERGE  what a person checks before approving; "" when unset
 #     RC_AFTER_MERGE         the after_merge lines, newline-separated; "" when unset
+#     RC_TAG                 the tag a release ships with, with `{version}` still in it;
+#                            "v{version}" when unset (#4476). The queue reads it from the
+#                            registered checkout to tell that a release shipped
 #     RC_SOURCE              where the values came from, for a note
 #   Returns 1 with the reason in RC_ERROR when the table has an unknown key, a value that isn't
-#   a string (or, for after_merge, an array of strings) or a merge_method that isn't one of the
-#   three. conductor refuses the same file (conductor-core's pipeline::pin, ReleaseConfig). No
-#   file or no table means the defaults.
+#   a string (or, for after_merge, an array of strings), a merge_method that isn't one of the
+#   three or a tag without `{version}`. conductor refuses the same file (conductor-core's
+#   pipeline::pin, ReleaseConfig). No file or no table means the defaults.
 #
 # release_test_lines PRIOR_CONTEXTS
 #   Prints one Markdown list line per `release-test-*` step (the last entry of each name), its
@@ -101,8 +104,8 @@ line ~ /^\[/ { in_rel = (line ~ /^\[[ \t]*release[ \t]*\][ \t]*(#.*)?$/); next }
   if (!match(line, /^[A-Za-z0-9_-]+[ \t]*=/)) { print "error\tunreadable line: " line; next }
   KEY = substr(line, 1, RLENGTH); sub(/[ \t]*=$/, "", KEY)
   rest = substr(line, RLENGTH + 1)
-  if (KEY != "milestone" && KEY != "merge_method" && KEY != "check_before_merge" && KEY != "after_merge") {
-    print "error\tunknown key `" KEY "` (allowed: milestone, merge_method, check_before_merge, after_merge)"
+  if (KEY != "milestone" && KEY != "merge_method" && KEY != "check_before_merge" && KEY != "after_merge" && KEY != "tag") {
+    print "error\tunknown key `" KEY "` (allowed: milestone, merge_method, check_before_merge, after_merge, tag)"
     next
   }
   NS = 0; ARR = 0; BAD = 0; DONE = 0; PEND = 1
@@ -118,6 +121,7 @@ release_config_load() {
   RC_MERGE_METHOD="rebase"
   RC_CHECK_BEFORE_MERGE=""
   RC_AFTER_MERGE=""
+  RC_TAG="v{version}"
   RC_ERROR=""
   RC_SOURCE="the defaults (no .conductor/pipeline.toml on origin/${branch})"
   text=$(git show "origin/${branch}:.conductor/pipeline.toml" 2>/dev/null) || return 0
@@ -133,6 +137,7 @@ release_config_load() {
       milestone) RC_MILESTONE="${v}" ;;
       merge_method) RC_MERGE_METHOD="${v}" ;;
       check_before_merge) RC_CHECK_BEFORE_MERGE="${v}" ;;
+      tag) RC_TAG="${v}" ;;
       after_merge_set) RC_AFTER_MERGE="" ;;
       after_merge) [ -z "${v}" ] || RC_AFTER_MERGE="${RC_AFTER_MERGE:+${RC_AFTER_MERGE}
 }${v}" ;;
@@ -141,6 +146,10 @@ release_config_load() {
   case "${RC_MERGE_METHOD}" in
     rebase|squash|merge) ;;
     *) errors="${errors:+${errors}; }\`merge_method\` must be rebase, squash or merge, got \"${RC_MERGE_METHOD}\"" ;;
+  esac
+  case "${RC_TAG}" in
+    *"{version}"*) ;;
+    *) errors="${errors:+${errors}; }\`tag\` must contain {version}, got \"${RC_TAG}\"" ;;
   esac
   if [ -n "${errors}" ]; then
     RC_ERROR="[release] in .conductor/pipeline.toml on origin/${branch}: ${errors}"

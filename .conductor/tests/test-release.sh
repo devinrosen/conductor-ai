@@ -184,6 +184,9 @@ new_release release/1.2.3
 out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
       release_config_load release/1.2.3 && printf '%s|%s|%s|%s' "$RC_MILESTONE" "$RC_MERGE_METHOD" "$RC_CHECK_BEFORE_MERGE" "$RC_AFTER_MERGE")
 assert_eq "{version}|rebase||" "$out" "defaults"
+out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+      release_config_load release/1.2.3 && printf '%s' "$RC_TAG")
+assert_eq "v{version}" "$out" "the default tag"
 
 case_begin "lib-release-config: values from the release branch, comments and a multi-line array"
 toml=$(scratch_dir)/pipeline.toml
@@ -199,12 +202,16 @@ after_merge = [
   "one",   # first
   'two',
 ]
+tag = "runkon-flow-v{version}"
 EOF
 new_release release/1.2.3 "$toml"
 out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
       release_config_load release/1.2.3 && printf '%s|%s|%s|%s' "$RC_MILESTONE" "$RC_MERGE_METHOD" "$RC_CHECK_BEFORE_MERGE" "$RC_AFTER_MERGE")
 assert_eq 'v{version}|squash|Check the "build"|one
 two' "$out" "settings"
+out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+      release_config_load release/1.2.3 && printf '%s' "$RC_TAG")
+assert_eq "runkon-flow-v{version}" "$out" "the tag"
 
 case_begin "lib-release-config: a bad merge_method, an unknown key and a non-array after_merge are refused"
 printf '[release]\nmerge_method = "fast-forward"\nmilestones = "x"\nafter_merge = "one"\n' > "$toml"
@@ -217,6 +224,16 @@ case "$out" in
 esac
 case "$out" in *"unknown key \`milestones\`"*) ;; *) fail "unknown key not named: $out" ;; esac
 case "$out" in *"\`after_merge\` must be an array"*) ;; *) fail "after_merge not refused: $out" ;; esac
+
+case_begin "lib-release-config: a tag without {version} is refused, naming the key"
+printf '[release]\ntag = "runkon-flow"\n' > "$toml"
+new_release release/1.2.3 "$toml"
+out=$(source "$SCRIPTS/lib-path.sh"; source "$SCRIPTS/lib-release-config.sh"
+      release_config_load release/1.2.3 || printf 'refused: %s' "$RC_ERROR")
+case "$out" in
+  refused:*"\`tag\` must contain {version}"*runkon-flow*) ;;
+  *) fail "tag without {version} not refused: $out" ;;
+esac
 
 case_begin "check-release-ready: a bad [release] setting refuses the run"
 ready

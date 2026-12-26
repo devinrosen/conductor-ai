@@ -96,6 +96,49 @@ pub struct ReleaseConfig {
     /// last step, with `{version}` replaced.
     #[serde(default)]
     pub after_merge: Vec<String>,
+    /// `[release] tag`: the tag a release ships with, with `{version}` replaced. Unset means
+    /// `"v{version}"`. The queue reads it from the repo's registered checkout to tell that a
+    /// release has shipped (#4476); a repo that tags per crate names one crate's tag, such as
+    /// `"runkon-flow-v{version}"`.
+    pub tag: Option<String>,
+}
+
+impl ReleaseConfig {
+    /// Refuse a `tag` without `{version}`, or with characters a tag name can't safely hold.
+    fn validate(&self) -> std::result::Result<(), String> {
+        if let Some(tag) = &self.tag {
+            validate_release_tag(tag)?;
+        }
+        Ok(())
+    }
+}
+
+/// A `[release] tag` template must contain `{version}` and, apart from it, only ASCII
+/// alphanumerics, `.`, `-`, `_` and `/`; no `..`, no leading or trailing `/` or `.`, and no
+/// `.lock` ending. It goes into `git ls-remote refs/tags/<tag>`.
+fn validate_release_tag(tag: &str) -> std::result::Result<(), String> {
+    if !tag.contains("{version}") {
+        return Err(format!(
+            "`[release] tag` must contain `{{version}}`, got \"{tag}\""
+        ));
+    }
+    let rest = tag.replace("{version}", "0");
+    let chars_ok = rest
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
+    let shape_ok = !rest.contains("..")
+        && !rest.contains("//")
+        && !rest.starts_with(['/', '.'])
+        && !rest.ends_with(['/', '.'])
+        && !rest.ends_with(".lock");
+    if !chars_ok || !shape_ok {
+        return Err(format!(
+            "`[release] tag` must name a git tag: ASCII letters, digits, `.`, `-`, `_` and `/` \
+             around `{{version}}`, with no `..`, no leading or trailing `/` or `.` and no \
+             `.lock` ending, got \"{tag}\""
+        ));
+    }
+    Ok(())
 }
 
 /// `[release] merge_method`: rebase (the default), squash or merge.
@@ -321,6 +364,11 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     }
     if let Some(review) = &config.review {
         validate_reviewers(&review.reviewers)
+            .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
+    }
+    if let Some(release) = &config.release {
+        release
+            .validate()
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     }
     if let Some(queue) = &config.queue {
@@ -903,9 +951,11 @@ mod tests {
         let r = release_of(
             "base = \"0.32.0\"\n[release]\nmilestone = \"\"\nmerge_method = \"squash\"\n\
              check_before_merge = \"Test the build on a real iPhone\"\n\
-             after_merge = [\"Tag v{version}\", \"Close the milestone\"]\n",
+             after_merge = [\"Tag v{version}\", \"Close the milestone\"]\n\
+             tag = \"runkon-flow-v{version}\"\n",
         )
         .unwrap();
+        assert_eq!(r.tag.as_deref(), Some("runkon-flow-v{version}"));
         assert_eq!(r.milestone.as_deref(), Some(""));
         assert_eq!(r.merge_method, ReleaseMergeMethod::Squash);
         assert_eq!(
@@ -919,6 +969,7 @@ mod tests {
         assert_eq!(r.merge_method, ReleaseMergeMethod::Rebase);
         assert_eq!(r.milestone, None);
         assert!(r.after_merge.is_empty());
+        assert_eq!(r.tag, None);
         assert_eq!(release_of("base = \"0.32.0\"\n"), None);
     }
 
@@ -942,6 +993,30 @@ mod tests {
         assert!(msg.contains("unknown field `milestones`"), "{msg}");
         let msg = err_of("base = \"0.32.0\"\n[release]\nafter_merge = \"one line\"\n");
         assert!(msg.contains("after_merge"), "{msg}");
+        // A tag without `{version}` would name the same tag for every release (#4476).
+        let msg = err_of("base = \"0.32.0\"\n[release]\ntag = \"runkon-flow\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("[release] tag"), "{msg}");
+        assert!(msg.contains("{version}"), "{msg}");
+        for bad in [
+            "v {version}",
+            "../v{version}",
+            "v{version}.lock",
+            "/v{version}",
+            "v{version}^",
+        ] {
+            let msg = err_of(&format!("base = \"0.32.0\"\n[release]\ntag = \"{bad}\"\n"));
+            assert!(msg.contains("[release] tag"), "{bad}: {msg}");
+        }
+        for good in [
+            "v{version}",
+            "runkon-flow-v{version}",
+            "crates/x/{version}",
+            "{version}",
+        ] {
+            let text = format!("base = \"0.32.0\"\n[release]\ntag = \"{good}\"\n");
+            assert!(parse_pipeline_toml(&text, "t").is_ok(), "{good}");
+        }
     }
 
     #[test]

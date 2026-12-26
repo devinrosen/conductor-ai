@@ -53,7 +53,7 @@ impl Origin {
     fn ship_tagged_one_commit_later(&self, version: &str) -> String {
         self.commit(&format!("release: {version}"));
         let tagged = self.commit("fix: the commit after the release commit");
-        let tag = release_tag(version);
+        let tag = release_tag(DEFAULT_TAG_TEMPLATE, version);
         self.git(&["tag", "-a", &tag, "-m", &tag]);
         self.git(&["push", "-q", "origin", "main", &tag]);
         tagged
@@ -68,6 +68,7 @@ impl Origin {
 fn a_release_has_shipped_only_once_its_pr_merged_and_its_tag_is_on_the_default_branch() {
     let state = |pr, tag: Option<&str>| ReleaseState {
         pr,
+        tag: "v0.30.0".to_string(),
         tag_sha: tag.map(str::to_string),
     };
     let open = state(ReleasePr::Open(12), None);
@@ -96,6 +97,43 @@ fn a_release_has_shipped_only_once_its_pr_merged_and_its_tag_is_on_the_default_b
     let shipped = state(ReleasePr::Merged(12), Some("abc"));
     assert!(shipped.shipped());
     assert_eq!(shipped.describe("0.30.0", "main"), "shipped");
+}
+
+#[test]
+fn the_wait_for_a_tag_names_the_configured_tag() {
+    let untagged = ReleaseState {
+        pr: ReleasePr::Merged(12),
+        tag: release_tag("runkon-flow-v{version}", "0.26.0-alpha"),
+        tag_sha: None,
+    };
+    assert_eq!(
+        untagged.describe("0.26.0-alpha", "main"),
+        "release PR #12 merged, waiting for tag runkon-flow-v0.26.0-alpha on main"
+    );
+}
+
+#[test]
+fn the_tag_template_defaults_to_v_version_and_is_read_from_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    // No pipeline.toml: the tag is `v<version>`, as before.
+    assert_eq!(release_tag_template(dir.path()).unwrap(), "v{version}");
+    assert_eq!(
+        release_tag(&release_tag_template(dir.path()).unwrap(), "0.30.0"),
+        "v0.30.0"
+    );
+    std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
+    let toml = dir.path().join(".conductor/pipeline.toml");
+    // A `[release]` table without `tag`.
+    std::fs::write(&toml, "[release]\nmerge_method = \"merge\"\n").unwrap();
+    assert_eq!(release_tag_template(dir.path()).unwrap(), "v{version}");
+    std::fs::write(&toml, "[release]\ntag = \"runkon-flow-v{version}\"\n").unwrap();
+    assert_eq!(
+        release_tag_template(dir.path()).unwrap(),
+        "runkon-flow-v{version}"
+    );
+    std::fs::write(&toml, "[release]\ntag = \"runkon-flow\"\n").unwrap();
+    let err = release_tag_template(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("[release] tag"), "{err}");
 }
 
 #[test]
@@ -194,7 +232,7 @@ fn an_existing_branch_without_the_shipped_release_is_reported_and_never_moved() 
         }
     );
     assert_eq!(origin.origin_head("release/0.30.1"), Some(before.clone()));
-    let reason = lacks_reason("release/0.30.1", "0.30.0", &before, "main");
+    let reason = lacks_reason("release/0.30.1", "v0.30.0", &before, "main");
     assert!(
         reason.contains("release/0.30.1 exists but lacks the shipped release v0.30.0")
             && reason.contains("merge origin/main into it")
@@ -213,6 +251,25 @@ fn a_release_is_known_by_its_branch_or_its_tag() {
     origin.git(&["push", "-q", "origin", "v0.29.0"]);
     assert!(live_release_known(&origin.repo, "0.29.0").unwrap());
     assert!(!live_release_known(&origin.repo, "0.3.0").unwrap());
+}
+
+#[test]
+fn a_release_is_known_by_the_tag_that_release_tag_names() {
+    let origin = Origin::new();
+    let conductor = Path::new(&origin.repo.local_path).join(".conductor");
+    std::fs::create_dir_all(&conductor).unwrap();
+    std::fs::write(
+        conductor.join("pipeline.toml"),
+        "[release]\ntag = \"x-v{version}\"\n",
+    )
+    .unwrap();
+    // `v0.29.0` isn't this repo's tag.
+    origin.git(&["tag", "v0.29.0"]);
+    origin.git(&["push", "-q", "origin", "v0.29.0"]);
+    assert!(!live_release_known(&origin.repo, "0.29.0").unwrap());
+    origin.git(&["tag", "x-v0.29.0"]);
+    origin.git(&["push", "-q", "origin", "x-v0.29.0"]);
+    assert!(live_release_known(&origin.repo, "0.29.0").unwrap());
 }
 
 fn issue(number: &str, open: bool) -> MilestoneIssue {
