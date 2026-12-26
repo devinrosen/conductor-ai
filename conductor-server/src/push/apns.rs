@@ -250,7 +250,13 @@ impl Transport for ReqwestTransport {
                 .await
                 .map_err(|e| format!("APNs can't be reached: {}", e.without_url()))?;
             let status = response.status().as_u16();
-            let body = response.text().await.unwrap_or_default();
+            // Without the body the reason (BadDeviceToken) is lost, so this is an error.
+            let body = response.text().await.map_err(|e| {
+                format!(
+                    "APNs answered {status}, its answer can't be read: {}",
+                    e.without_url()
+                )
+            })?;
             Ok((status, body))
         }
     }

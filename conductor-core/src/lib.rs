@@ -59,6 +59,7 @@ pub mod process_registry;
 pub mod process_utils;
 pub mod prompt_config;
 pub mod push_devices;
+pub mod push_dispatch;
 pub mod queue;
 pub mod repo;
 pub(crate) mod retry;

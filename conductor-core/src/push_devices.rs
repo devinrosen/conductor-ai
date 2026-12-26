@@ -188,11 +188,24 @@ fn device_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PushDevice> {
     let token: String = r.get(0)?;
     let environment: String = r.get(1)?;
     let kinds: String = r.get(2)?;
-    let environment = PushEnvironment::parse(&environment).unwrap_or(PushEnvironment::Production);
-    let kinds = serde_json::from_str(&kinds).unwrap_or_else(|e| {
-        tracing::warn!("the kinds of a push device can't be read ({e}): it takes none");
-        Vec::new()
+    let mut unreadable = false;
+    let environment = PushEnvironment::parse(&environment).unwrap_or_else(|| {
+        tracing::warn!(
+            "the environment {environment:?} of push device {}… can't be read: it takes nothing",
+            token.chars().take(8).collect::<String>()
+        );
+        unreadable = true;
+        PushEnvironment::Production
     });
+    let kinds = if unreadable {
+        // Not sent to the wrong host, which would answer BadDeviceToken and remove it.
+        Vec::new()
+    } else {
+        serde_json::from_str(&kinds).unwrap_or_else(|e| {
+            tracing::warn!("the kinds of a push device can't be read ({e}): it takes none");
+            Vec::new()
+        })
+    };
     Ok(PushDevice {
         token,
         environment,
@@ -268,6 +281,25 @@ mod tests {
         assert_eq!(second.created_at, first.created_at);
         assert_ne!(second.updated_at, first.updated_at);
         assert_eq!(list(&conn).unwrap(), vec![second]);
+    }
+
+    #[test]
+    fn a_device_with_an_unreadable_environment_takes_nothing() {
+        let conn = create_test_conn();
+        register(
+            &conn,
+            TOKEN,
+            PushEnvironment::Development,
+            &kinds(&["idle"]),
+            None,
+            t0(),
+        )
+        .unwrap();
+        conn.execute("UPDATE push_devices SET environment = 'staging'", [])
+            .unwrap();
+        let device = list(&conn).unwrap().remove(0);
+        assert!(!device.takes(KIND_IDLE));
+        assert!(device.kinds.is_empty());
     }
 
     #[test]
