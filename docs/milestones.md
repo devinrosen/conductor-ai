@@ -4,6 +4,15 @@ How a conductor milestone is planned, started in the queue, changed along the wa
 
 Each release has a GitHub milestone and a `release/X.Y.Z` branch.
 
+## Naming a milestone
+
+**A planned milestone has a name that says what it is about, and no version:** "Keys and roles", not "0.48.0". It gets its version when it is next to start. The version depends on what ends up in the milestone, and the order of later milestones changes often. With a number from the start, each change means renumbering the ones after it, and every text that names them.
+
+- **Give it its version before anything uses it:** before cutting the release branch, queuing the tickets (also with `--after-release`) or pairing with a runkon milestone. The queue finds `release/X.Y.Z` by the milestone's title, and the release scripts, `Pairs with` and the pairing checks use the version too. Rename the milestone; its tickets, links and web address stay the same.
+- **Point to tickets, not to milestones.** In issues, milestone descriptions and notes, write "waits for #123", and add the "blocked by" link. That stays true when the ticket moves to another milestone. To name a milestone anyway, link its address (`https://github.com/<owner>/<repo>/milestone/<number>`), whose number doesn't change when it is renamed.
+- **Order planned milestones with "blocked by" links between their tickets** where one needs the other. Don't write "after X.Y.Z" in a description.
+- A milestone that is running, or queued behind the one that is, keeps its version.
+
 ## Choosing the version
 
 The rule for a minor (0.X.0) or patch (0.X.Y) release is in [CLAUDE.md](../CLAUDE.md#choosing-the-version). The migration part was already the practice: from v0.16.0 to v0.29.2 the schema version changed only in 0.X.0 releases (0.17.0, 0.18.0, 0.23.0, 0.24.0 and 0.28.0).
@@ -16,7 +25,7 @@ Before queuing, write and check each ticket against [Writing tickets the pipelin
 
 For a milestone [paired with a runkon milestone](#pairing-with-a-runkon-milestone), after step 2 the `paired-start` workflow does steps 1 and 3 and what comes before queuing: it cuts both release branches, switches conductor to runkon's branch, proves and merges it, and prints the `conductor queue add … --base release/X.Y.Z` command for step 5 ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon)). The steps below stay the fallback.
 
-1. **Cut the release branch** from `main`, unless the milestone continues an open release (then from that branch). The version comes from [Choosing the version](#choosing-the-version).
+1. **Give the milestone its version** ([Naming a milestone](#naming-a-milestone)), if it still has only a name. Then **cut the release branch** from `main`, unless the milestone continues an open release (then from that branch). The version comes from [Choosing the version](#choosing-the-version).
 
    ```bash
    git fetch origin
