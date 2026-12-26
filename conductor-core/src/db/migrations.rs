@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 116;
+pub const LATEST_SCHEMA_VERSION: u32 = 117;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -175,7 +175,7 @@ pub(crate) fn check_not_newer(version: i64) -> Result<()> {
 
 /// runkon's stores that keep tables of their own in conductor's database, each with its own
 /// schema version (#4019): the crate, its version table and the version this binary knows.
-const RUNKON_SCHEMAS: [(&str, &str, i64); 2] = [
+const RUNKON_SCHEMAS: [(&str, &str, i64); 3] = [
     (
         "runkon-queue",
         "runkon_queue_schema_versions",
@@ -185,6 +185,13 @@ const RUNKON_SCHEMAS: [(&str, &str, i64); 2] = [
         "runkon-pool",
         "runkon_pool_schema_versions",
         runkon_pool::POOL_SCHEMA_VERSION,
+    ),
+    // runkon-flow's migration runs on the workflow tables after conductor's migration 117
+    // (#4418).
+    (
+        "runkon-flow",
+        "runkon_flow_schema_versions",
+        runkon_flow::traits::schema::FLOW_SCHEMA_VERSION,
     ),
 ];
 
@@ -319,7 +326,9 @@ fn check_queue_was_moved(conn: &Connection) -> Result<()> {
 
 /// Run all schema migrations. Uses a simple version counter in a meta table.
 ///
-/// Then those of runkon's stores. A database file that still has the queue of 0.34, which 0.35
+/// The order is fixed (#4418): conductor's migrations up to and including 117, then runkon-flow's
+/// own migration of the workflow tables, then conductor's later migrations (see [`run_own`]).
+/// Then those of runkon's other stores, the queue and the pool. A database file that still has the queue of 0.34, which 0.35
 /// moves to runkon-queue's tables, is refused before anything is migrated.
 pub fn run(conn: &Connection) -> Result<()> {
     check_runkon_not_newer(conn)?;
@@ -346,9 +355,39 @@ fn record_synchronous(conn: &Connection) {
     MIGRATION_SYNCHRONOUS.with(|levels| levels.borrow_mut().push(level));
 }
 
-/// [`run`] without the runkon stores' schemas, whose newer versions [`run_compat`] only warns
-/// about.
+/// [`run`] without the runkon queue's and pool's schemas, whose newer versions [`run_compat`]
+/// only warns about.
 fn run_own(conn: &Connection) -> Result<()> {
+    run_own_with(conn, &RUNKON_FLOW, LATER_MIGRATIONS)
+}
+
+/// runkon-flow's migration of the workflow tables, as [`run_own_with`] runs it: the version it
+/// migrates to and the migration.
+struct FlowStep {
+    /// The runkon-flow schema version `migrate` records.
+    version: i64,
+    /// Migrates the workflow tables, outside a transaction.
+    migrate: fn(&Connection) -> Result<()>,
+}
+
+/// The runkon-flow this binary is built with.
+const RUNKON_FLOW: FlowStep = FlowStep {
+    version: runkon_flow::traits::schema::FLOW_SCHEMA_VERSION,
+    migrate: migrate_runkon_flow,
+};
+
+/// A conductor migration that runs after runkon-flow's: its version and its body, which runs in
+/// the transaction of [`apply_migration`].
+type LaterMigration = (u32, fn(&Connection) -> Result<()>);
+
+/// Conductor's migrations after 117, in order. **Each runs after runkon-flow's migration** of the
+/// workflow tables, so it may use what that adds. A new conductor column in those tables starts
+/// with `conductor_` (`db::workflow_table_rules`).
+const LATER_MIGRATIONS: &[LaterMigration] = &[];
+
+/// Conductor's migrations in their fixed order (#4418): up to and including 117, then `flow`,
+/// then `later`. A database already past 117 gets `flow` before the first of `later` it lacks.
+fn run_own_with(conn: &Connection, flow: &FlowStep, later: &[LaterMigration]) -> Result<()> {
     #[cfg(test)]
     record_synchronous(conn);
     run_to_106(conn)?;
@@ -361,7 +400,39 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_ticket_unresolved_blockers(conn)?;
     add_milestones(conn)?;
     add_runkon_flow_schema_10(conn)?;
-    add_queue_actions(conn)
+    add_queue_actions(conn)?;
+    rebuild_workflow_tables(conn)?;
+    run_flow_step(conn, flow)?;
+    for (version, body) in later {
+        apply_migration(conn, *version, *body)?;
+    }
+    Ok(())
+}
+
+/// Runs runkon-flow's migration of the workflow tables unless its schema is already at
+/// `flow.version` or newer, as the queue's and pool's are skipped when current: a database that
+/// is current gets no write lock. A newer one was refused at the start of [`run`], and
+/// [`run_compat`] leaves it alone. Only a partial schema (in a test) lacks `workflow_runs`, and it
+/// is skipped.
+fn run_flow_step(conn: &Connection, flow: &FlowStep) -> Result<()> {
+    if !table_exists(conn, "workflow_runs")? {
+        return Ok(());
+    }
+    if runkon_version(conn, "runkon_flow_schema_versions")?.is_some_and(|v| v >= flow.version) {
+        return Ok(());
+    }
+    (flow.migrate)(conn)
+}
+
+/// runkon-flow's own migration of the workflow tables. It runs outside a transaction, as
+/// runkon-flow needs for a rebuild, and every step of it is idempotent, so another process that
+/// runs it at the same time does no harm.
+fn migrate_runkon_flow(conn: &Connection) -> Result<()> {
+    runkon_flow::create_canonical_schema(conn).map_err(|e| {
+        ConductorError::Schema(format!(
+            "runkon-flow's migration of the workflow tables failed: {e}"
+        ))
+    })
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -404,6 +475,217 @@ fn add_indexes_if_columns_exist(
         }
         Ok(())
     })
+}
+
+/// The two workflow tables migration 117 rebuilds, in the order it rebuilds them.
+const REBUILT_WORKFLOW_TABLES: [&str; 2] = ["workflow_runs", "workflow_run_steps"];
+
+/// The five workflow tables runkon-flow's schema has.
+const WORKFLOW_TABLES: [&str; 5] = [
+    "workflow_runs",
+    "workflow_run_steps",
+    "workflow_run_step_fan_out_items",
+    "workflow_step_usage",
+    "workflow_run_waits",
+];
+
+/// Conductor's indexes that migration 117 drops, as runkon-flow's cover the same columns in the
+/// same order: `idx_steps_status_gate` and `idx_workflow_runs_parent_workflow_run_id`.
+const DUPLICATE_INDEXES: [&str; 2] = [
+    "idx_workflow_run_steps_status_gate",
+    "idx_workflow_runs_parent_wf",
+];
+
+/// The line of migration 117's SQL after which its statements run on the rebuilt tables.
+const AFTER_REBUILD: &str = "-- <after rebuild>";
+
+#[cfg(test)]
+/// How many times migration 117 rebuilt the tables of each database file, for the test of two
+/// connections that open the same old database at once.
+pub(crate) static WORKFLOW_TABLE_REBUILDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Migration 117: conductor's last migration of the workflow tables (#4418). It rebuilds
+/// `workflow_runs` and `workflow_run_steps` in runkon-flow's shape, so that runkon-flow's own
+/// migration, which runs after it, accepts them.
+fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
+    rebuild_workflow_tables_to(
+        conn,
+        include_str!("migrations/117_workflow_tables_runkon_shape.sql"),
+    )
+}
+
+/// Migration 117 with its SQL `sql`: a `CREATE TABLE IF NOT EXISTS <t>` for each of the
+/// [`REBUILT_WORKFLOW_TABLES`], which runs as `CREATE TABLE <t>_new`, then, after the
+/// [`AFTER_REBUILD`] line, statements on the rebuilt tables.
+///
+/// One transaction that checks the version again, as another process may have the database open,
+/// so the tables are rebuilt once and an error leaves the database as it was. For each table it
+/// keeps every row, every column (a column the new table lacks is added to it) and every index and
+/// trigger but the [`DUPLICATE_INDEXES`]. It runs with foreign keys off and `legacy_alter_table`
+/// on, as [`widen_check_in`] does, so the rename rewrites no other table's references, and it
+/// fails when it adds a foreign key violation; one that was there before is left alone. A table
+/// that is missing (a partial schema, in a test) is skipped.
+fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
+    if read_schema_version(conn)? >= 117 {
+        return Ok(());
+    }
+    let (tables_sql, after_sql) = sql
+        .split_once(AFTER_REBUILD)
+        .expect("migration 117 has an `-- <after rebuild>` line");
+    let legacy_was_on: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
+    with_foreign_keys_off(conn, || {
+        conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
+        let result = apply_migration(conn, 117, |tx| {
+            let before = workflow_fk_violations(tx)?;
+            for table in REBUILT_WORKFLOW_TABLES {
+                if table_exists(tx, table)? {
+                    rebuild_table(tx, table, tables_sql)?;
+                }
+            }
+            for statement in after_sql.split(';').map(str::trim) {
+                if statement_table_exists(tx, statement)? {
+                    tx.execute_batch(statement)?;
+                }
+            }
+            let after = workflow_fk_violations(tx)?;
+            if after > before {
+                return Err(ConductorError::Schema(format!(
+                    "migration 117 added {} foreign key violation(s); rolled back",
+                    after - before
+                )));
+            }
+            #[cfg(test)]
+            if let Some(path) = crate::db::connection_db_path(tx) {
+                *WORKFLOW_TABLE_REBUILDS
+                    .lock()
+                    .unwrap()
+                    .entry(path)
+                    .or_default() += 1;
+            }
+            Ok(())
+        });
+        let restore = conn.execute_batch(&format!(
+            "PRAGMA legacy_alter_table = {};",
+            if legacy_was_on { "ON" } else { "OFF" }
+        ));
+        match (result, restore) {
+            (Err(e), _) => Err(e),
+            (Ok(()), r) => r.map_err(Into::into),
+        }
+    })
+}
+
+/// The foreign key violations in the [`WORKFLOW_TABLES`] that exist.
+fn workflow_fk_violations(conn: &Connection) -> Result<i64> {
+    let mut violations = 0;
+    for table in WORKFLOW_TABLES {
+        if table_exists(conn, table)? {
+            violations += conn.query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check(?1)",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+    }
+    Ok(violations)
+}
+
+/// Whether the statement `statement` of migration 117's [`AFTER_REBUILD`] part can run: it isn't
+/// empty, and the table a `CREATE INDEX ... ON <table>(...)` is on exists.
+fn statement_table_exists(conn: &Connection, statement: &str) -> Result<bool> {
+    let code: String = statement
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if code.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some((_, on)) = code.split_once(" ON ") else {
+        return Ok(true);
+    };
+    let table = on.split('(').next().unwrap_or_default().trim();
+    table_exists(conn, table)
+}
+
+/// Rebuild `table` from its `CREATE TABLE IF NOT EXISTS <table>` statement in `tables_sql`, run
+/// as `CREATE TABLE <table>_new`, in the transaction `tx` of migration 117.
+fn rebuild_table(tx: &Connection, table: &str, tables_sql: &str) -> Result<()> {
+    let new_table = format!("{table}_new");
+    let header = format!("CREATE TABLE IF NOT EXISTS {table} (");
+    let create = tables_sql
+        .split(';')
+        .map(str::trim)
+        .find(|st| st.contains(&header))
+        .expect("migration 117 creates each rebuilt table")
+        .replace(&header, &format!("CREATE TABLE {new_table} ("));
+    // The table's indexes and triggers, but for the duplicates of runkon-flow's indexes.
+    let dependents: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE tbl_name = ?1 \
+             AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name",
+        )?;
+        let rows = stmt.query_map([table], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(name, _)| !DUPLICATE_INDEXES.contains(&name.as_str()))
+            .map(|(_, sql)| sql)
+            .collect()
+    };
+    tx.execute_batch(&create)?;
+    // A column the new table lacks, which a newer build may have added, is kept.
+    let new_columns = column_names(tx, &new_table)?;
+    let mut stmt = tx.prepare(
+        "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_xinfo(?1) \
+         WHERE hidden = 0 ORDER BY cid",
+    )?;
+    let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (name, ty, not_null, default) in &old_columns {
+        if new_columns.contains(name) {
+            continue;
+        }
+        // SQLite adds a NOT NULL column only with a default.
+        let constraint = match default {
+            Some(d) if *not_null => format!(" NOT NULL DEFAULT {d}"),
+            Some(d) => format!(" DEFAULT {d}"),
+            None => String::new(),
+        };
+        tx.execute_batch(&format!(
+            "ALTER TABLE {new_table} ADD COLUMN \"{name}\" {ty}{constraint};"
+        ))?;
+    }
+    // A partial schema (in a test) lacks some of the new table's columns, which get their
+    // defaults.
+    let copied = old_columns
+        .iter()
+        .map(|(name, ..)| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Table names are fixed above, never user input.
+    tx.execute_batch(&format!(
+        "INSERT INTO {new_table} ({copied}) SELECT {copied} FROM {table};
+         DROP TABLE {table};
+         ALTER TABLE {new_table} RENAME TO {table};"
+    ))?;
+    for sql in &dependents {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+/// The names of the columns of `table`.
+fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_xinfo(?1) ORDER BY cid")?;
+    let names = stmt
+        .query_map([table], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(names)
 }
 
 /// Migration 116: who answered a gate or changed a queue item, and when (#4004), and the index
@@ -561,7 +843,7 @@ fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
 }
 
 /// Migration 108: what runkon-flow's schema versions 4 to 7 add to the workflow tables (#4100).
-/// Conductor owns those tables and never runs runkon-flow's own `migrate` on them, so the step
+/// Conductor didn't run runkon-flow's own `migrate` on them before migration 117, so the step
 /// columns every step read names, the indexes `list_runs` reads by and the wake counter come from
 /// here. One transaction that checks the version again, as 106. Only what is missing is added,
 /// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables or
@@ -2380,7 +2662,8 @@ pub fn run_compat(conn: &Connection) -> Result<()> {
     }
 
     if let Some(message) = newer_runkon_schema(conn)? {
-        // Its queue can't be opened; everything else can.
+        // Its queue can't be opened; everything else can. A newer runkon-flow schema is left as
+        // it is: the flow step skips it.
         tracing::warn!("{message}; running in compatibility mode");
         return run_own(conn);
     }
@@ -2801,7 +3084,7 @@ mod tests {
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
-                 AND name IN ('idx_workflow_runs_ticket','idx_workflow_runs_repo','idx_workflow_runs_parent_wf')",
+                 AND name IN ('idx_workflow_runs_ticket','idx_workflow_runs_repo','idx_workflow_runs_parent_workflow_run_id')",
                 [],
                 |row| row.get(0),
             )
@@ -2896,7 +3179,7 @@ mod tests {
         let idx_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
-                 AND name IN ('idx_workflow_runs_ticket','idx_workflow_runs_repo','idx_workflow_runs_parent_wf')",
+                 AND name IN ('idx_workflow_runs_ticket','idx_workflow_runs_repo','idx_workflow_runs_parent_workflow_run_id')",
                 [],
                 |row| row.get(0),
             )
@@ -6350,3 +6633,6 @@ mod tests {
         assert!(insert("tui-user").is_err());
     }
 }
+
+#[cfg(test)]
+mod workflow_tables_tests;

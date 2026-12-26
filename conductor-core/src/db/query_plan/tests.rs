@@ -136,7 +136,7 @@ fn a_violation_names_the_statement_the_table_the_plan_and_the_fix() {
         "error: query plan: SELECT workflow_run_id, step_name FROM workflow_run_steps",
         "workflow_run_steps by a column with few different values",
         "statement: SELECT workflow_run_id",
-        "idx_workflow_run_steps_status_gate",
+        "idx_steps_status_gate",
         "`+` before the broad column",
         "conductor-core/query-plan-exceptions.toml",
         "[[exception]]\nstatement = ",

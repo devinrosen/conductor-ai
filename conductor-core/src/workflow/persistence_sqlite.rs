@@ -8,9 +8,10 @@
 //! schema (migrations + helper tables) rather than re-testing trait semantics.
 
 //!
-//! conductor owns the workflow tables and their migrations (runkon#131), so non-test code
-//! wraps its connection with the unchecked `from_shared_connection` and never calls
-//! `SchemaStore::migrate` or `open_checked`. `open` is used only by tests.
+//! `db::migrations::run` runs runkon-flow's migration of the workflow tables when the database
+//! opens, after conductor's migration 117 (#4418). So non-test code wraps its connection with the
+//! unchecked `from_shared_connection` and doesn't call `SchemaStore::migrate` or `open_checked`
+//! again. `open` is used only by tests.
 
 pub use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 

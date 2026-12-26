@@ -55,8 +55,9 @@ pub(crate) struct ConductorPersistence {
 impl ConductorPersistence {
     pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self {
-            // conductor owns the workflow tables and their migrations (runkon#131), so it uses
-            // the unchecked constructor and never calls `SchemaStore::migrate` or `open_checked`.
+            // `db::migrations::run` runs runkon-flow's migration of the workflow tables when the
+            // database opens (#4418), so the store uses the unchecked constructor and doesn't call
+            // `SchemaStore::migrate` or `open_checked` again.
             inner: SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn)),
             conn,
         }
@@ -437,8 +438,8 @@ impl LeaseStore for ConductorPersistence {
     }
 }
 
-/// For runkon's store conformance suite. conductor itself never calls `migrate`: it owns the
-/// workflow tables and their migrations (runkon#131).
+/// For runkon's store conformance suite. conductor itself doesn't call `migrate` on the store:
+/// `db::migrations::run` runs runkon-flow's migration when the database opens (#4418).
 impl SchemaStore for ConductorPersistence {
     fn schema_version(&self) -> Result<SchemaVersions> {
         self.inner.schema_version()
@@ -1026,34 +1027,17 @@ mod store_conformance {
     use crate::workflow::manager::lifecycle::mark_run_resuming_at;
     use crate::workflow::manager::lifecycle::RESUME_GRACE_LEASE_SECS;
 
-    /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
-    /// the trigger `conformance` and its fan-out items the type `t`, which conductor never
-    /// writes. Every other constraint, the status CHECKs among them, stays in force.
-    const SUITE_REFUSED_CHECKS: [(&str, &str); 2] = [
-        (
-            "workflow_runs",
-            "CHECK (trigger IN ('manual','pr','scheduled','hook'))",
-        ),
-        (
-            "workflow_run_step_fan_out_items",
-            "CHECK (item_type IN ('ticket', 'repo', 'workflow_run', 'worktree'))",
-        ),
-    ];
-
-    /// Conductor's CHECK on `workflow_run_steps.role`, and the same with `agent`. Since 0.27
-    /// runkon's `migrate` refuses a CHECK without a value of its own list (runkon#473), and
-    /// conductor's lacks `agent`, which neither the engine nor conductor writes. Conductor
-    /// doesn't call `migrate` yet: #4418 does, and widens the real table first. Remove this then.
-    const ROLE_CHECK: &str = "CHECK (role IN \
-        ('actor','reviewer','gate','workflow','script','foreach','loop'))";
-    const ROLE_CHECK_WITH_AGENT: &str = "CHECK (role IN \
-        ('actor','reviewer','gate','workflow','script','foreach','loop','agent'))";
+    /// The CHECK of conductor's schema that refuses the suite's made-up values: its fan-out
+    /// items have the type `t`, which conductor never writes. Every other constraint, the status
+    /// and role CHECKs among them, stays in force. Since migration 117 (#4418) the runs and steps
+    /// have runkon-flow's CHECKs, with no CHECK on `trigger`, so they need no edit.
+    const SUITE_REFUSED_CHECKS: [(&str, &str); 1] = [(
+        "workflow_run_step_fan_out_items",
+        "CHECK (item_type IN ('ticket', 'repo', 'workflow_run', 'worktree'))",
+    )];
 
     fn fit_checks_to_suite(conn: &Connection) {
-        let edits = SUITE_REFUSED_CHECKS
-            .map(|(table, check)| (table, check, ""))
-            .into_iter()
-            .chain([("workflow_run_steps", ROLE_CHECK, ROLE_CHECK_WITH_AGENT)]);
+        let edits = SUITE_REFUSED_CHECKS.map(|(table, check)| (table, check, ""));
         conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
         for (table, check, replacement) in edits {
             let changed = conn
