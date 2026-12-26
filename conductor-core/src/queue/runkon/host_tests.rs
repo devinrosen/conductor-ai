@@ -30,7 +30,7 @@ mod wake;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::types::GatePlace;
@@ -49,7 +49,7 @@ use crate::config::{Config, HookConfig};
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::queue::check;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
-use crate::queue::release_wait::{BaseNeeds, BranchOutcome, MilestoneIssue, ReleasePr};
+use crate::queue::release_wait::{BaseNeeds, BranchOutcome, Milestone, ReleasePr};
 use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
 use crate::queue::{
     find_repo, merge_def, park_kind, suspend_for_place_at, AfterAnswer, CheckState, GateAnswer,
@@ -131,7 +131,10 @@ struct Fake {
     /// Each branch the runner made sure of, in order.
     ensured: Vec<String>,
     /// The GitHub milestones by title; one missing here doesn't exist.
-    milestones: HashMap<String, Vec<MilestoneIssue>>,
+    milestones: HashMap<String, Milestone>,
+    /// Each call of the release watch (#4478): `release_pr <version>`, `tag_on_default <tag>`
+    /// and `milestone <title>`, in order.
+    release_calls: Vec<String>,
     /// The pipeline base that every branch pins, and the conductor it needs.
     base_needs: Option<BaseNeeds>,
     /// How many times the pipeline base was read.
@@ -157,6 +160,18 @@ struct FakeLauncher {
     base_check: Arc<Mutex<Option<CheckOutcome>>>,
     /// The worktrees of most tests have no folder, so without a hook there is nothing to clean.
     on_clean: Mutex<Option<CleanHook>>,
+    /// While closed (`true`), `release_pr` waits for it to open, without holding `fake`: a slow
+    /// GitHub (#4478).
+    release_gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl FakeLauncher {
+    /// Close or open the gate that `release_pr` waits at.
+    fn set_release_gate(&self, closed: bool) {
+        let (lock, wake) = &*self.release_gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = closed;
+        wake.notify_all();
+    }
 }
 
 struct FakeBaseCheck(Arc<Mutex<Option<CheckOutcome>>>);
@@ -459,6 +474,14 @@ impl QueueLauncher for FakeLauncher {
         Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
     }
     fn release_pr(&self, _: &Repo, version: &str) -> Result<ReleasePr> {
+        self.fake().release_calls.push(format!("release_pr {version}"));
+        {
+            let (lock, wake) = &*self.release_gate;
+            let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *closed {
+                closed = wake.wait(closed).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         Ok(self
             .fake()
             .release_prs
@@ -468,7 +491,9 @@ impl QueueLauncher for FakeLauncher {
     }
 
     fn tag_on_default(&self, _: &Repo, tag: &str) -> Result<Option<String>> {
-        Ok(self.fake().tags_on_default.get(tag).cloned())
+        let mut fake = self.fake();
+        fake.release_calls.push(format!("tag_on_default {tag}"));
+        Ok(fake.tags_on_default.get(tag).cloned())
     }
 
     fn ensure_branch(&self, _: &Repo, branch: &str, _: &str) -> Result<BranchOutcome> {
@@ -482,8 +507,10 @@ impl QueueLauncher for FakeLauncher {
         Ok(outcome.unwrap_or(BranchOutcome::Created))
     }
 
-    fn milestone_issues(&self, _: &Repo, title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
-        Ok(self.fake().milestones.get(title).cloned())
+    fn milestone_issues(&self, _: &Repo, title: &str) -> Result<Option<Milestone>> {
+        let mut fake = self.fake();
+        fake.release_calls.push(format!("milestone {title}"));
+        Ok(fake.milestones.get(title).cloned())
     }
 
     fn pipeline_min_conductor(&self, _: &Repo, _: &str) -> Result<Option<BaseNeeds>> {
@@ -737,6 +764,8 @@ impl Drop for Fixture {
     /// merged cleanup's thread that still has the database open would otherwise leave its
     /// `-wal` and `-shm` behind (#4461).
     fn drop(&mut self) {
+        // A test that failed with the release gate closed would leave its lookup waiting.
+        self.launcher.set_release_gate(false);
         self.wait_for_cleanup();
     }
 }
@@ -841,6 +870,7 @@ impl Fixture {
             on_worktree: Mutex::default(),
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
             on_clean: Mutex::default(),
+            release_gate: Arc::default(),
         });
         let github = Arc::default();
         let (host, driver) = start_driver(
@@ -866,7 +896,9 @@ impl Fixture {
     /// Wait until the thread of the merged cleanup in flight, if any, has ended, and with it its
     /// database connection. Takes no result, so it doesn't move the queue on.
     fn wait_for_cleanup(&self) {
-        self.driver.borrow().wait_for_merged_cleanup();
+        let driver = self.driver.borrow();
+        driver.wait_for_merged_cleanup();
+        driver.wait_for_release_lookups();
     }
 
     fn db(&self) -> PathBuf {
@@ -875,7 +907,8 @@ impl Fixture {
 
     /// Stop the runner and start another, which knows only what is stored.
     fn restart(&mut self) {
-        // The old driver's cleanup isn't waited for once the driver is replaced.
+        // The old driver's cleanup and release lookups aren't waited for once the driver is
+        // replaced.
         self.wait_for_cleanup();
         let now = self.now.get();
         self.driver.borrow().runner().shutdown(now).unwrap();

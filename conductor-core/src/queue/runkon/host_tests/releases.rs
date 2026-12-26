@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::queue::readiness::{snapshot, StatusEntry};
-use crate::queue::release_wait::QueueRelease;
+use crate::queue::release_wait::{Milestone, MilestoneIssue, QueueRelease};
+use crate::queue::runkon::release_watch::RELEASE_WATCH_AFTER_DONE_SECS;
 use crate::queue::runkon::item::AfterRelease;
 use crate::queue::runner::runner_status_with;
 
@@ -47,7 +48,39 @@ impl Fixture {
     }
 
     fn set_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
-        self.fake().milestones.insert(title.into(), issues);
+        self.fake().milestones.insert(
+            title.into(),
+            Milestone {
+                closed: false,
+                issues,
+            },
+        );
+    }
+
+    /// The milestone `title` is closed, with `issues`.
+    fn set_closed_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
+        self.fake()
+            .milestones
+            .insert(title.into(), Milestone { closed: true, issues });
+    }
+
+    /// Item `n` merged now, as the queue stores a merge.
+    fn merged_now(&self, n: usize) {
+        let now = self.now.get();
+        self.change(n, |item| {
+            item.park = None;
+            item.after = None;
+            item.phase = PhaseState::Done {
+                closed_by_person: false,
+                at: now,
+            };
+            Ok(Vec::new())
+        });
+    }
+
+    /// The calls of the release watch so far (#4478).
+    fn release_calls(&self) -> Vec<String> {
+        self.fake().release_calls.clone()
     }
 
     /// Let the release watch, which runs at most once a minute, run again, and settle.
@@ -441,4 +474,167 @@ fn a_failed_read_of_the_pipeline_base_is_not_retried_within_the_window() {
         "no retry within the window"
     );
     assert!(f.entry_of("alpha#1").needs_conductor.is_none());
+}
+
+// ---------------------------------------------------------------------------------------
+// Which releases are watched, and the heartbeat while GitHub is slow (#4478)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_long_history_of_finished_releases_costs_no_release_call_at_a_start() {
+    let mut f = Fixture::new(0);
+    // 60 releases, each with its items merged before the runner started.
+    for n in 1..=60 {
+        f.add("alpha", &n.to_string(), &format!("release/0.{n}.0"), None);
+        f.merged_now(n);
+        f.set_release_pr(&format!("0.{n}.0"), ReleasePr::Merged(n as i64));
+    }
+    f.advance(3600);
+    f.settle();
+    f.watch_again();
+    assert_eq!(f.release_calls(), Vec::<String>::new(), "the first start");
+    assert!(f.releases().is_empty());
+
+    f.restart();
+    f.settle();
+    f.watch_again();
+    assert_eq!(f.release_calls(), Vec::<String>::new(), "the second start");
+    assert_eq!(f.notices(RELEASE_READY), 0);
+}
+
+#[test]
+fn a_second_start_makes_no_more_release_calls_than_the_first() {
+    let mut f = Fixture::new(0);
+    for n in 1..=20 {
+        f.add("alpha", &n.to_string(), &format!("release/0.{n}.0"), None);
+        f.merged_now(n);
+    }
+    // A shipped release whose item is still unfinished: checked once, and then remembered.
+    f.add("alpha", "30", "release/0.30.0", None);
+    f.ship("0.30.0");
+    f.settle();
+    f.watch_again();
+    let first = f.release_calls();
+    assert_eq!(first, ["release_pr 0.30.0", "tag_on_default v0.30.0", "milestone 0.30.0"]);
+
+    f.restart();
+    f.fake().release_calls.clear();
+    f.settle();
+    f.watch_again();
+    let second = f.release_calls();
+    assert!(second.len() <= first.len(), "{second:?}");
+    assert!(second.is_empty(), "the shipped release is read from the store: {second:?}");
+}
+
+#[test]
+fn a_release_that_never_gets_its_tag_isnt_checked_again_once_its_items_finished_long_ago() {
+    let mut f = Fixture::new(0);
+    f.poll();
+    // Its PR merged, but tag v0.30.0 never comes; its milestone keeps an open issue.
+    f.add("alpha", "1", "release/0.30.0", None);
+    f.merged_now(1);
+    f.set_release_pr("0.30.0", ReleasePr::Merged(12));
+    f.set_milestone("0.30.0", vec![issue("9", "an umbrella", true)]);
+    f.watch_again();
+    assert!(
+        f.release_calls().contains(&"release_pr 0.30.0".to_string()),
+        "watched for a while after its last item finished"
+    );
+
+    f.advance(RELEASE_WATCH_AFTER_DONE_SECS);
+    f.watch_again();
+    let calls = f.release_calls();
+    f.watch_again();
+    f.watch_again();
+    assert_eq!(f.release_calls(), calls, "not checked again");
+    assert!(f.releases().iter().all(|r| r.version != "0.30.0"));
+
+    f.restart();
+    f.settle();
+    f.watch_again();
+    assert_eq!(f.release_calls(), calls, "nor after a restart");
+}
+
+#[test]
+fn the_heartbeat_stays_fresh_while_a_release_check_takes_longer_than_the_lease() {
+    let f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.30.0", None);
+    f.set_release_pr("0.30.0", ReleasePr::Open(12));
+    // GitHub doesn't answer.
+    f.launcher.set_release_gate(true);
+    f.poll();
+    assert_eq!(f.release_calls(), ["release_pr 0.30.0"]);
+    // Longer than the runner's 60 s lease.
+    for _ in 0..3 {
+        f.advance(40);
+        f.poll();
+        let status = runner_status_with(&f.conn, f.now.get(), &|_| true).unwrap();
+        assert!(status.running, "{status:?}");
+        let heartbeat: chrono::DateTime<chrono::Utc> =
+            status.heartbeat_at.unwrap().parse().unwrap();
+        assert!(f.now.get() - heartbeat < Duration::seconds(5), "{heartbeat}");
+    }
+    assert!(f.releases().is_empty(), "nothing found yet");
+
+    f.launcher.set_release_gate(false);
+    f.wait_for_cleanup();
+    f.poll();
+    assert_eq!(f.release("0.30.0").state, "release PR #12 is open");
+}
+
+#[test]
+fn no_ready_alert_for_a_release_that_finished_before_the_runner_started() {
+    let mut f = Fixture::new(0);
+    f.add("alpha", "1", "release/0.29.0", None);
+    f.merged_now(1);
+    f.set_milestone("0.29.0", vec![issue("1", "ticket 1", false)]);
+    f.set_release_pr("0.29.0", ReleasePr::Open(12));
+    // The next release's item waits for it, so it is watched.
+    f.add_after_release(2, "release/0.29.1", "0.29.0");
+    f.advance(60);
+    f.restart();
+    f.settle();
+    assert!(f.release("0.29.0").ready, "ready, but in the past");
+    assert_eq!(f.notices(RELEASE_READY), 0);
+
+    // Its waiting item still starts once it ships.
+    f.ship("0.29.0");
+    f.watch_again();
+    assert!(f.has_run("alpha#2"));
+    assert_eq!(f.notices(RELEASE_READY), 0);
+}
+
+#[test]
+fn the_ready_alert_is_sent_once_when_the_last_item_of_a_current_release_merges() {
+    let f = Fixture::new(0);
+    // Item 1 takes the one slot, so item 2 waits unstarted in the current release.
+    f.add("alpha", "1", "main", None);
+    f.add("alpha", "2", "release/0.30.0", None);
+    f.settle();
+    assert!(!f.has_run("alpha#2"));
+    assert_eq!(f.notices(RELEASE_READY), 0);
+
+    f.merged_now(2);
+    f.watch_again();
+    assert_eq!(f.notices(RELEASE_READY), 1);
+    let calls = f.release_calls();
+    f.watch_again();
+    f.watch_again();
+    assert_eq!(f.notices(RELEASE_READY), 1, "announced once");
+    assert_eq!(f.release_calls(), calls, "no longer checked once announced");
+}
+
+#[test]
+fn a_release_whose_milestone_is_closed_is_checked_once_after_its_items_finished() {
+    let f = Fixture::new(0);
+    f.poll();
+    f.add("alpha", "1", "release/0.30.0", None);
+    f.merged_now(1);
+    f.set_closed_milestone("0.30.0", vec![issue("9", "left open", true)]);
+    f.watch_again();
+    assert_eq!(f.release_calls(), ["release_pr 0.30.0", "milestone 0.30.0"]);
+    f.watch_again();
+    f.watch_again();
+    assert_eq!(f.release_calls(), ["release_pr 0.30.0", "milestone 0.30.0"]);
+    assert_eq!(f.notices(RELEASE_READY), 0);
 }

@@ -30,8 +30,9 @@
 //!     release whose PR merged and whose tag is on the default branch has shipped, and the next
 //!     release's branch is created or accepted for the items added `--after-release`, or they
 //!     park when it lacks the release. A release with no open issue left is announced as ready
-//!     to ship. The branches whose pipeline base needs a newer conductor are found, so that their
-//!     items wait for it.
+//!     to ship. Its GitHub lookups run on a thread of their own (#4478), and a release whose
+//!     items all finished before the runner started isn't watched. The branches whose pipeline
+//!     base needs a newer conductor are found, so that their items wait for it.
 //!
 //! After it: the approved items are put in their phase again (10), as the poll moves items on,
 //! then base checks are queued for the merges it recorded, what the poll found of each item's
@@ -56,6 +57,10 @@ use super::mapping::{
     is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
 };
 use super::merged_cleanup::MergedCleanups;
+use super::release_watch::{
+    Batch, Found, ReleaseLookups, RELEASE_LOOKUP_BUDGET, RELEASE_LOOKUP_GRACE,
+    RELEASE_WATCH_AFTER_DONE_SECS,
+};
 use crate::error::Result;
 use crate::notify::queue::{needs_conductor_event, release_ready_event, release_started_event};
 use crate::notify::{NeedsConductorArgs, ReleaseReadyArgs, ReleaseStartedArgs};
@@ -70,9 +75,9 @@ use crate::queue::readiness::{
     evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
 };
 use crate::queue::release_wait::{
-    is_ready, lacks_reason, needs_newer, ready_key, release_tag, release_version, ticket_milestone,
-    BaseNeeds, BranchOutcome, MilestoneIssue, NeedsConductor, QueueRelease, ReleasePr,
-    ReleaseState, RELEASE_PREFIX,
+    is_ready, lacks_reason, needs_newer, read_shipped_releases, ready_key, release_version,
+    ticket_milestone, write_shipped_releases, BaseNeeds, BranchOutcome, MilestoneIssue,
+    NeedsConductor, QueueRelease, RELEASE_PREFIX,
 };
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::run_ops::{clear_pause_of, pause_run_at};
@@ -302,11 +307,24 @@ pub struct QueueDriver {
     remote_bases: HashMap<String, String>,
     /// The worktrees of merged items that are still to be cleaned up (#4352).
     merged_cleanups: MergedCleanups,
+    /// The time of the first poll: a release whose items all finished before it is in the past
+    /// (#4478).
+    started_at: Option<DateTime<Utc>>,
     /// When the releases were last watched (#3819).
     last_release_watch: Option<DateTime<Utc>>,
-    /// The releases found shipped, by repo id and version: no longer watched for readiness.
+    /// The releases found shipped, by repo id and version: no longer watched for readiness. Read
+    /// from the store at the first poll, and stored when one ships (#4478).
     shipped_releases: HashSet<(String, String)>,
-    /// What the last release watch found, for the notes.
+    /// The releases announced as ready, or whose milestone was found closed: once all their items
+    /// finished they are no longer watched (#4478).
+    settled_releases: HashSet<(String, String)>,
+    /// The batch of release lookups on its own thread (#4478).
+    release_lookups: ReleaseLookups,
+    /// The releases the last batch didn't reach: they go first in the next.
+    unchecked_releases: Vec<(String, String)>,
+    /// What the release watch last found of each watched release.
+    release_found: HashMap<(String, String), QueueRelease>,
+    /// What the release watch found, in queue order, for the notes.
     releases: Vec<QueueRelease>,
     needs_conductor: Vec<NeedsConductor>,
     /// What the pipeline base of each (repo id, base branch) needs, and when it was read. Reading
@@ -331,8 +349,13 @@ impl QueueDriver {
             last_remote_watch: None,
             remote_bases: HashMap::new(),
             merged_cleanups: MergedCleanups::default(),
+            started_at: None,
             last_release_watch: None,
             shipped_releases: HashSet::new(),
+            settled_releases: HashSet::new(),
+            release_lookups: ReleaseLookups::default(),
+            unchecked_releases: Vec::new(),
+            release_found: HashMap::new(),
             releases: Vec::new(),
             needs_conductor: Vec::new(),
             min_conductor_read: HashMap::new(),
@@ -361,6 +384,12 @@ impl QueueDriver {
         self.merged_cleanups.wait_for_running();
     }
 
+    /// Wait until the thread of the release lookups in flight, if any, has ended (#4478).
+    #[cfg(test)]
+    pub(super) fn wait_for_release_lookups(&self) {
+        self.release_lookups.wait_for_running();
+    }
+
     /// Whether the thread of the merged cleanup in flight has ended, or `None` when none runs. For
     /// the tests of their teardown (#4461).
     #[cfg(test)]
@@ -375,6 +404,13 @@ impl QueueDriver {
         let host = self.host.clone();
         let conn = host.open().map_err(host_error)?;
         host.begin_poll(&conn, now)?;
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+            match read_shipped_releases(&conn) {
+                Ok(shipped) => self.shipped_releases = shipped,
+                Err(e) => tracing::warn!("queue: reading the shipped releases: {e}"),
+            }
+        }
         self.drop_cleared_hold(&conn)?;
 
         let before: [(&str, Pass); 14] = [
@@ -1158,76 +1194,186 @@ impl QueueDriver {
     /// What it finds goes to the host, whose start check holds the items by it, and to the notes
     /// for `queue status`. A release that can't be checked is reported and keeps its items
     /// waiting.
+    ///
+    /// The GitHub lookups run on a thread of their own, one batch at a time (#4478). A poll waits
+    /// [`RELEASE_LOOKUP_GRACE`] for the batch it starts, and otherwise takes its result in a later
+    /// poll, so the runner goes on polling, and heartbeating, however long GitHub takes.
     fn watch_releases(
         &mut self,
         conn: &Connection,
         now: DateTime<Utc>,
         report: &mut DriverReport,
     ) -> HostResult<()> {
+        let mut batches: Vec<Batch> = self
+            .release_lookups
+            .take(std::time::Duration::ZERO)
+            .into_iter()
+            .collect();
         let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
-        if self.last_release_watch.is_some_and(|t| now - t < every) {
-            return Ok(());
-        }
-        self.last_release_watch = Some(now);
-        let host = self.host.clone();
-        let snapshot = host.snapshot(conn)?;
-        let mut releases = Vec::new();
-        let mut states = HashMap::new();
-        for (repo_id, version) in watched_releases(&snapshot, &self.shipped_releases) {
-            let repo = match host.repo(conn, &repo_id) {
-                Ok(repo) => repo,
-                Err(e) => {
-                    report.note(format!("watching release {version}: {e}"));
-                    continue;
-                }
-            };
-            match self.watch_release(conn, &snapshot, &repo, &version, report) {
-                Ok(watch) => {
-                    states.insert((repo_id, version), watch.state.clone());
-                    releases.push(watch);
-                }
-                Err(e) => {
-                    let state = format!("couldn't check it: {e}");
-                    report.note(format!("watching release {version} of {}: {e}", repo.slug));
-                    states.insert((repo_id, version.clone()), state.clone());
-                    releases.push(QueueRelease {
-                        repo: repo.slug.clone(),
-                        version,
-                        state,
-                        ..QueueRelease::default()
-                    });
+        let due = !self.last_release_watch.is_some_and(|t| now - t < every);
+        let starts = due && !self.release_lookups.is_running();
+        if starts {
+            self.last_release_watch = Some(now);
+            let host = self.host.clone();
+            let snapshot = host.snapshot(conn)?;
+            let watched = self.watched(&snapshot, now);
+            // Those the last batch didn't reach go first.
+            let mut order: Vec<(String, String)> = std::mem::take(&mut self.unchecked_releases)
+                .into_iter()
+                .filter(|key| watched.contains(key))
+                .collect();
+            for key in &watched {
+                if !order.contains(key) {
+                    order.push(key.clone());
                 }
             }
+            let mut releases = Vec::new();
+            for (repo_id, version) in order {
+                match host.repo(conn, &repo_id) {
+                    Ok(repo) => releases.push((repo, version)),
+                    Err(e) => report.note(format!("watching release {version}: {e}")),
+                }
+            }
+            if !releases.is_empty() {
+                match self.release_lookups.start(
+                    host.launcher.clone(),
+                    releases,
+                    RELEASE_LOOKUP_BUDGET,
+                ) {
+                    Ok(()) => batches.extend(self.release_lookups.take(RELEASE_LOOKUP_GRACE)),
+                    Err(e) => report.note(format!("starting the release watch: {e}")),
+                }
+            }
+            self.publish_releases(&watched);
         }
-        host.state().release_states = states;
-        self.releases = releases;
-        self.watch_min_conductor(conn, &snapshot);
+        for batch in batches {
+            self.apply_batch(conn, now, batch, report)?;
+        }
+        if starts {
+            let snapshot = self.host.snapshot(conn)?;
+            self.watch_min_conductor(conn, &snapshot);
+        }
         Ok(())
     }
 
-    /// Watch release `version` of `repo`. Shipped: the items waiting for it get their branch, or
-    /// park when it lacks the release, and a release that shipped with open issues warns. Not
-    /// shipped: announce it once it is ready, and flag the items whose ticket left its milestone.
-    fn watch_release(
+    /// The releases to watch at `now` ([`watched_releases`]).
+    fn watched(&self, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<(String, String)> {
+        watched_releases(
+            snapshot,
+            self.started_at.unwrap_or(now),
+            now,
+            &self.shipped_releases,
+            &self.settled_releases,
+        )
+    }
+
+    /// Keep what was found of the `watched` releases only, and hand it to the host and the notes.
+    fn publish_releases(&mut self, watched: &[(String, String)]) {
+        self.release_found.retain(|key, _| watched.contains(key));
+        self.releases = watched
+            .iter()
+            .filter_map(|key| self.release_found.get(key).cloned())
+            .collect();
+        self.host.state().release_states = watched
+            .iter()
+            .filter_map(|key| {
+                self.release_found
+                    .get(key)
+                    .map(|found| (key.clone(), found.state.clone()))
+            })
+            .collect();
+    }
+
+    /// Apply what a batch of lookups found, against the queue as it is now: a release that is no
+    /// longer watched is left out.
+    fn apply_batch(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        batch: Batch,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        tracing::info!(
+            "queue: release watch checked {} of {} releases in {:.1} s",
+            batch.looked_up.len(),
+            batch.looked_up.len() + batch.unchecked.len(),
+            batch.took.as_secs_f64()
+        );
+        for lookup in batch.looked_up {
+            // The queue may have changed while the lookups ran.
+            let snapshot = host.snapshot(conn)?;
+            let key = (lookup.repo.id.clone(), lookup.version.clone());
+            if !self.watched(&snapshot, now).contains(&key) {
+                continue;
+            }
+            let (repo, version) = (&lookup.repo, lookup.version.as_str());
+            let applied = match lookup.found {
+                Ok(found) => self
+                    .apply_release(conn, &snapshot, repo, version, found, report)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            let watch = applied.unwrap_or_else(|e| {
+                report.note(format!("watching release {version} of {}: {e}", repo.slug));
+                QueueRelease {
+                    repo: repo.slug.clone(),
+                    version: version.to_string(),
+                    state: format!("couldn't check it: {e}"),
+                    ..QueueRelease::default()
+                }
+            });
+            self.release_found.insert(key, watch);
+        }
+        self.unchecked_releases = batch.unchecked;
+        let snapshot = host.snapshot(conn)?;
+        let watched = self.watched(&snapshot, now);
+        self.publish_releases(&watched);
+        Ok(())
+    }
+
+    /// Store the shipped releases, those that some item still names only.
+    fn store_shipped(&mut self, conn: &Connection, snapshot: &Snapshot, report: &mut DriverReport) {
+        let named: HashSet<(String, String)> = snapshot
+            .pairs()
+            .flat_map(|(item, view)| {
+                let target = release_version(&view.base_branch).map(str::to_string);
+                let waits = item.payload.after_release.as_ref().map(|w| w.version.clone());
+                [target, waits]
+                    .into_iter()
+                    .flatten()
+                    .map(|version| (view.repo_id.clone(), version))
+            })
+            .collect();
+        self.shipped_releases.retain(|key| named.contains(key));
+        if let Err(e) = write_shipped_releases(conn, &self.shipped_releases) {
+            report.note(format!("storing the shipped releases: {e}"));
+        }
+    }
+
+    /// Apply what was `found` of release `version` of `repo`. Shipped: the items waiting for it
+    /// get their branch, or park when it lacks the release, and a release that shipped with open
+    /// issues warns. Not shipped: announce it once it is ready, unless it is in the past, and flag
+    /// the items whose ticket left its milestone.
+    fn apply_release(
         &mut self,
         conn: &Connection,
         snapshot: &Snapshot,
         repo: &Repo,
         version: &str,
+        found: Found,
         report: &mut DriverReport,
     ) -> HostResult<QueueRelease> {
         let host = self.host.clone();
-        let launcher = &host.launcher;
-        let pr = launcher.release_pr(repo, version).map_err(host_error)?;
-        let tag_sha = match pr {
-            ReleasePr::Merged(_) => launcher
-                .tag_on_default(repo, &release_tag(version))
-                .map_err(host_error)?,
-            _ => None,
-        };
-        let state = ReleaseState { pr, tag_sha };
-        let issues = match launcher.milestone_issues(repo, version) {
-            Ok(issues) => Ok(issues),
+        let key = (repo.id.clone(), version.to_string());
+        let state = found.state;
+        let issues: std::result::Result<Option<Vec<MilestoneIssue>>, ()> = match found.milestone {
+            Ok(milestone) => {
+                if milestone.as_ref().is_some_and(|m| m.closed) {
+                    self.settled_releases.insert(key.clone());
+                }
+                Ok(milestone.map(|m| m.issues))
+            }
             Err(e) => {
                 report.note(format!("reading milestone {version} of {}: {e}", repo.slug));
                 Err(())
@@ -1271,8 +1417,8 @@ impl QueueDriver {
             waiting: waiting.iter().map(|(_, view)| view.label()).collect(),
         };
         if let (true, Some(sha)) = (state.shipped(), state.tag_sha.as_deref()) {
-            self.shipped_releases
-                .insert((repo.id.clone(), version.to_string()));
+            self.shipped_releases.insert(key);
+            self.store_shipped(conn, snapshot, report);
             self.start_after_release(conn, repo, version, sha, &waiting, &open_issues, report);
             return Ok(watch);
         }
@@ -1286,7 +1432,12 @@ impl QueueDriver {
         };
         let states: Vec<QueueState> = for_base.iter().map(|(_, view)| view.state).collect();
         watch.ready = is_ready(issues.as_deref(), &states);
-        if watch.ready {
+        // A release whose items all finished before the runner started is in the past: nothing is
+        // announced for it (#4478).
+        let fresh = Targeted::of(snapshot, &repo.id, &base)
+            .fresh(self.started_at.unwrap_or_else(|| host.now()));
+        if watch.ready && fresh {
+            self.settled_releases.insert(key.clone());
             let members: Vec<String> = match &issues {
                 Some(issues) => issues.iter().map(|i| i.number.clone()).collect(),
                 None => for_base.iter().map(|(_, view)| view.id.clone()).collect(),
@@ -1831,32 +1982,99 @@ impl QueueDriver {
     }
 }
 
-/// The releases to watch (#3819), by repo id and version, in queue order: those that unfinished
-/// items added `--after-release` wait for, and those whose `release/<version>` branch items
-/// target, unless found shipped already.
+/// What the queue holds of a release's branch: whether an item for it is unfinished, and when
+/// the last finished one finished (#4478).
+#[derive(Debug, Default, Clone, Copy)]
+struct Targeted {
+    unfinished: bool,
+    last_done: Option<DateTime<Utc>>,
+}
+
+impl Targeted {
+    /// The items of `repo_id` for `base`.
+    fn of(snapshot: &Snapshot, repo_id: &str, base: &str) -> Self {
+        let mut targeted = Self::default();
+        for (item, _) in snapshot
+            .pairs()
+            .filter(|(_, view)| view.repo_id == repo_id && view.base_branch == base)
+        {
+            targeted.add(item);
+        }
+        targeted
+    }
+
+    fn add(&mut self, item: &RunkonItem) {
+        match item.phase {
+            PhaseState::Done { at, .. } => {
+                self.last_done = Some(self.last_done.map_or(at, |last| last.max(at)));
+            }
+            _ => self.unfinished = true,
+        }
+    }
+
+    /// Not in the past: an item is unfinished, or the last finished while this runner, started at
+    /// `started_at`, was up.
+    fn fresh(&self, started_at: DateTime<Utc>) -> bool {
+        self.unfinished || self.last_done.is_some_and(|at| at >= started_at)
+    }
+}
+
+/// The releases to watch (#3819, #4478), by repo id and version, in queue order:
+///
+/// - those that unfinished items added `--after-release` wait for;
+/// - those whose `release/<version>` branch an unfinished item targets, unless found shipped;
+/// - those whose items all finished, unless shipped or `settled` (announced as ready, or its
+///   milestone closed), while the last one finished at or after `started_at` and less than
+///   [`RELEASE_WATCH_AFTER_DONE_SECS`] before `now`.
+///
+/// So a release whose items all finished before the runner started is never watched for itself.
 fn watched_releases(
     snapshot: &Snapshot,
+    started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
     shipped: &HashSet<(String, String)>,
+    settled: &HashSet<(String, String)>,
 ) -> Vec<(String, String)> {
-    let mut watched: Vec<(String, String)> = Vec::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut waited: HashSet<(String, String)> = HashSet::new();
+    let mut targets: HashMap<(String, String), Targeted> = HashMap::new();
     for (item, view) in snapshot.pairs() {
-        let waits_for = item
+        if let Some(wait) = item
             .payload
             .after_release
             .as_ref()
             .filter(|w| w.waiting(item.is_done()))
-            .map(|w| w.version.clone());
-        let targets = release_version(&view.base_branch)
-            .map(str::to_string)
-            .filter(|v| !shipped.contains(&(view.repo_id.clone(), v.clone())));
-        for version in [waits_for, targets].into_iter().flatten() {
-            let key = (view.repo_id.clone(), version);
-            if !watched.contains(&key) {
-                watched.push(key);
+        {
+            let key = (view.repo_id.clone(), wait.version.clone());
+            if !order.contains(&key) {
+                order.push(key.clone());
             }
+            waited.insert(key);
+        }
+        if let Some(version) = release_version(&view.base_branch) {
+            let key = (view.repo_id.clone(), version.to_string());
+            if shipped.contains(&key) {
+                continue;
+            }
+            if !order.contains(&key) {
+                order.push(key.clone());
+            }
+            targets.entry(key).or_default().add(item);
         }
     }
-    watched
+    let window = chrono::Duration::seconds(RELEASE_WATCH_AFTER_DONE_SECS);
+    order
+        .into_iter()
+        .filter(|key| {
+            waited.contains(key)
+                || targets.get(key).is_some_and(|t| {
+                    t.unfinished
+                        || (!settled.contains(key)
+                            && t.last_done
+                                .is_some_and(|at| at >= started_at && now - at < window))
+                })
+        })
+        .collect()
 }
 
 fn other_label(snapshot: &Snapshot, id: &ItemId) -> String {

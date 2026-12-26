@@ -8,19 +8,30 @@
 //! pushes it, or takes an existing one that contains the tag, and the items start as usual. An
 //! existing branch without the tag parks them, as nothing is ever force-pushed.
 //!
-//! The same pass of the runner ([`QueueDriver`](super::runkon::passes::QueueDriver)) watches each
-//! release the queue targets for readiness: a GitHub milestone with no open issue left is ready
-//! to ship (`queue.release_ready`), and a release that ships with issues still open warns with
-//! their names (`queue.release_started`). For a repo without a GitHub milestone the queue's own
-//! items count: ready once every item for the base merged or was closed. A shipped release is no
-//! longer watched: the tag decides what has shipped.
+//! The same pass of the runner ([`QueueDriver`](super::runkon::passes::QueueDriver)) watches
+//! releases for readiness: a GitHub milestone with no open issue left is ready to ship
+//! (`queue.release_ready`), and a release that ships with issues still open warns with their
+//! names (`queue.release_started`). For a repo without a GitHub milestone the queue's own items
+//! count: ready once every item for the base merged or was closed.
+//!
+//! Which releases are watched (#4478): one that unfinished items wait for, and one that an
+//! unfinished item targets. A release whose items are all done is watched only when its last item
+//! finished while this runner was up, for at most three days, and only until it was announced as
+//! ready, its milestone was found closed, or it shipped. So a long history of finished releases
+//! costs no GitHub call, at a start or later, and `queue.release_ready` is never announced for a
+//! release that finished before the runner started. A shipped release is remembered
+//! ([`read_shipped_releases`]), so a restart doesn't check it again. The GitHub lookups run on a
+//! thread of their own with a time budget, so that a slow GitHub never holds up the poll and the
+//! runner's heartbeat.
 //!
 //! This module has the rules and the live `git` and `gh` calls; the launcher
 //! ([`QueueLauncher`](super::runkon::launcher::QueueLauncher)) puts them behind a seam that tests
 //! fake.
 
+use std::collections::HashSet;
 use std::path::Path;
 
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
@@ -131,6 +142,15 @@ impl MilestoneIssue {
     pub fn label(&self) -> String {
         format!("#{} {}", self.number, self.title)
     }
+}
+
+/// A GitHub milestone: whether it is closed, and its issues, open or closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Milestone {
+    /// The milestone itself is closed: its release is done with, and no longer watched once all
+    /// its items finished (#4478).
+    pub closed: bool,
+    pub issues: Vec<MilestoneIssue>,
 }
 
 /// A release the runner watches, as `queue status` shows it (`runner.releases`).
@@ -427,29 +447,35 @@ pub fn live_ensure_branch(repo: &Repo, branch: &str, tag_sha: &str) -> Result<Br
     }
 }
 
-/// The issues of `repo`'s GitHub milestone titled `title`, open or closed (pull requests left
+/// `repo`'s GitHub milestone titled `title`, open or closed, with its issues (pull requests left
 /// out). `None` when the repo has no GitHub remote or no milestone of that title, open or closed.
-pub fn live_milestone_issues(repo: &Repo, title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
+pub fn live_milestone_issues(repo: &Repo, title: &str) -> Result<Option<Milestone>> {
     let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
         return Ok(None);
     };
     let endpoint = format!("/repos/{owner}/{name}/milestones?state=all&per_page=100");
     let output = crate::github::run_gh_with_token(&["api", "--paginate", &endpoint], None)?;
     let milestones = json_pages(&String::from_utf8_lossy(&output.stdout))?;
-    let want = title.trim();
-    let Some(number) = milestones
-        .iter()
-        .find(|m| m["title"].as_str().map(str::trim) == Some(want))
-        .and_then(|m| m["number"].as_u64())
-    else {
+    let Some((number, closed)) = find_milestone(&milestones, title) else {
         return Ok(None);
     };
     let endpoint =
         format!("/repos/{owner}/{name}/issues?milestone={number}&state=all&per_page=100");
     let output = crate::github::run_gh_with_token(&["api", "--paginate", &endpoint], None)?;
-    Ok(Some(parse_milestone_issues(&String::from_utf8_lossy(
-        &output.stdout,
-    ))?))
+    Ok(Some(Milestone {
+        closed,
+        issues: parse_milestone_issues(&String::from_utf8_lossy(&output.stdout))?,
+    }))
+}
+
+/// The number of the milestone titled `title` in `gh api /repos/../milestones?state=all` output,
+/// and whether it is closed.
+pub fn find_milestone(milestones: &[serde_json::Value], title: &str) -> Option<(u64, bool)> {
+    let want = title.trim();
+    let m = milestones
+        .iter()
+        .find(|m| m["title"].as_str().map(str::trim) == Some(want))?;
+    Some((m["number"].as_u64()?, m["state"].as_str() == Some("closed")))
 }
 
 /// Every JSON array page that `gh api --paginate` printed, concatenated.
@@ -517,6 +543,45 @@ pub fn ticket_milestone(conn: &rusqlite::Connection, ticket_id: &str) -> Option<
         .map(str::trim)
         .filter(|t| !t.is_empty());
     Some(title.unwrap_or("none").to_string())
+}
+
+// ---------------------------------------------------------------------------------------
+// The shipped releases, remembered across restarts (#4478)
+// ---------------------------------------------------------------------------------------
+
+/// The `_conductor_meta` key of the releases found shipped: a JSON list of `[repo_id, version]`.
+const SHIPPED_KEY: &str = "queue_shipped_releases";
+
+/// The releases found shipped, by repo id and version. A stored value that can't be read counts
+/// as none: the watch rules keep a restart cheap without it.
+pub fn read_shipped_releases(conn: &Connection) -> Result<HashSet<(String, String)>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = :key",
+            named_params! { ":key": SHIPPED_KEY },
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|json| serde_json::from_str::<Vec<(String, String)>>(&json).ok())
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default())
+}
+
+/// Store `shipped`, sorted so that the same set is always the same text.
+pub fn write_shipped_releases(
+    conn: &Connection,
+    shipped: &HashSet<(String, String)>,
+) -> Result<()> {
+    let mut list: Vec<&(String, String)> = shipped.iter().collect();
+    list.sort();
+    let json = serde_json::to_string(&list)
+        .map_err(|e| ConductorError::Workflow(format!("storing the shipped releases: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES (:key, :value)",
+        named_params! { ":key": SHIPPED_KEY, ":value": json },
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
