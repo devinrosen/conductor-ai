@@ -178,6 +178,13 @@ impl Ignores {
         Ok(ignores)
     }
 
+    /// The IDs of the items noted, sorted: what the wait leaves to a person (#4473).
+    pub(super) fn item_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.noted.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Compare what `item`, with the oldest open gate `gate`, needs a person for at `now` with
     /// what was noted for it, and drop the note when that is over.
     pub(super) fn check(

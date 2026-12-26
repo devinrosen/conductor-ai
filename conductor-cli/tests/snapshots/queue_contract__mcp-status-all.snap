@@ -306,6 +306,12 @@
         },
         {
           "active_run_id": "<run alpha#6>",
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -662,6 +668,12 @@
         },
         {
           "active_run_id": "<merge run alpha#11>",
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "person_only",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -887,6 +899,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1005,6 +1023,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1112,6 +1136,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1260,6 +1290,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": {
             "base": "main",
             "comment_url": "https://example.test/alpha/issues/13#comment-1",
@@ -1385,6 +1421,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1557,6 +1599,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": {
@@ -1748,6 +1796,12 @@
         },
         {
           "active_run_id": null,
+          "agent_handling": {
+            "in_agent_hands": false,
+            "left_by_agent": false,
+            "reason": "not_allowed_by_mode",
+            "until": null
+          },
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -2146,6 +2200,7 @@
           "retry": false
         },
         "mode": "off",
+        "notify": "unhandled",
         "until": null
       }
     }

@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (117 migrations)
+%% Entity-relationship diagram for conductor.db (119 migrations)
 erDiagram
 
     _conductor_meta {
@@ -159,6 +159,15 @@ erDiagram
         text url
     }
 
+    needs_you_notices {
+        text key PK
+        text kind
+        text fields
+        int left_by_agent
+        text waiting_at
+        text done_at
+    }
+
     notification_log {
         text entity_id PK
         text event_type PK
@@ -202,6 +211,17 @@ erDiagram
     queue_pool_sizes {
         text pool PK
         int capacity
+    }
+
+    queue_watches {
+        text id PK
+        text started_at
+        text actor
+        int pid
+        text repo_ids
+        text ignored_item_ids
+        text returned_at
+        text outcome
     }
 
     repo_issue_sources {

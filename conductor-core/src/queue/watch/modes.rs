@@ -212,6 +212,120 @@ pub struct ModeOverride {
 /// A cap is checked to be a finite number when it is read, so it is never NaN.
 impl Eq for ModeOverride {}
 
+/// What a person is told of while a mode is in force (#4473): `notify` in
+/// `[queue.watch_modes.<name>]`, a key of the machine's modes only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    /// What is not in an agent's hands. The default, in every built-in mode.
+    #[default]
+    Unhandled,
+    /// Every request, at once.
+    All,
+    /// Nothing; when the mode ends, one notice says how many requests wait.
+    None,
+}
+
+impl NotifyMode {
+    /// Every value, in order.
+    pub const ALL: [NotifyMode; 3] = [NotifyMode::Unhandled, NotifyMode::All, NotifyMode::None];
+
+    /// Its name, as the config writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            NotifyMode::Unhandled => "unhandled",
+            NotifyMode::All => "all",
+            NotifyMode::None => "none",
+        }
+    }
+
+    /// The value named `name`.
+    pub fn parse(name: &str) -> Option<NotifyMode> {
+        NotifyMode::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
+impl fmt::Display for NotifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// `[queue.watch_modes.<name>]` in config.toml: the keys of a [`ModeOverride`], and `notify`,
+/// which a repo's `[queue.agent]` doesn't have (#4473).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchModeTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_holds: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_gates: Option<Vec<GateKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_usd: Option<f64>,
+    /// What a person is told of while the mode is in force; `unhandled` when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<NotifyMode>,
+}
+
+/// A cap is checked to be a finite number when it is read, so it is never NaN.
+impl Eq for WatchModeTable {}
+
+impl WatchModeTable {
+    /// The mode's keys of what an agent may do, and its `notify`.
+    pub fn split(&self) -> (ModeOverride, Option<NotifyMode>) {
+        // Destructured without `..`, so a key added here doesn't compile until it is handled.
+        let WatchModeTable {
+            answer_holds,
+            answer_gates,
+            retry,
+            fix_attempts,
+            fix_hours,
+            cost_cap_usd,
+            notify,
+        } = self.clone();
+        (
+            ModeOverride {
+                answer_holds,
+                answer_gates,
+                retry,
+                fix_attempts,
+                fix_hours,
+                cost_cap_usd,
+            },
+            notify,
+        )
+    }
+}
+
+impl From<ModeOverride> for WatchModeTable {
+    fn from(over: ModeOverride) -> Self {
+        let ModeOverride {
+            answer_holds,
+            answer_gates,
+            retry,
+            fix_attempts,
+            fix_hours,
+            cost_cap_usd,
+        } = over;
+        WatchModeTable {
+            answer_holds,
+            answer_gates,
+            retry,
+            fix_attempts,
+            fix_hours,
+            cost_cap_usd,
+            notify: None,
+        }
+    }
+}
+
 impl ModeOverride {
     /// Refuse a cap that isn't a positive number. The error names the key; the caller adds the
     /// table.
@@ -251,13 +365,33 @@ pub const BUILT_IN: [&str; 3] = [OFF, "day", "night"];
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WatchModes {
     overrides: BTreeMap<String, ModeOverride>,
+    /// The `notify` of each table that sets one.
+    notify: BTreeMap<String, NotifyMode>,
 }
 
 impl WatchModes {
-    /// The modes `overrides` (`[queue.watch_modes]`) give, which were validated when the config
-    /// was read.
-    pub fn new(overrides: BTreeMap<String, ModeOverride>) -> Self {
-        WatchModes { overrides }
+    /// The modes `tables` (`[queue.watch_modes]`) give, which were validated when the config was
+    /// read.
+    pub fn new(tables: BTreeMap<String, WatchModeTable>) -> Self {
+        let mut overrides = BTreeMap::new();
+        let mut notify = BTreeMap::new();
+        for (name, table) in tables {
+            let (over, said) = table.split();
+            if let Some(said) = said {
+                notify.insert(name.clone(), said);
+            }
+            overrides.insert(name, over);
+        }
+        WatchModes { overrides, notify }
+    }
+
+    /// What a person is told of while the mode `name` is in force (#4473): its table's `notify`,
+    /// else `unhandled`. `off` is never changed.
+    pub fn notify(&self, name: &str) -> NotifyMode {
+        if name == OFF {
+            return NotifyMode::Unhandled;
+        }
+        self.notify.get(name).copied().unwrap_or_default()
     }
 
     /// The limits of the mode `name`: a built-in's own values, else `off`'s, with its table on
@@ -310,6 +444,29 @@ pub(crate) fn validate_watch_modes(raw: &toml::Value) -> Result<()> {
             return Err(ConductorError::Config(format!(
                 "`{table}`: a mode's name is letters, digits, `-` and `_`"
             )));
+        }
+        if let Some(keys) = value.as_table() {
+            if let Some(key) = keys.keys().find(|k| !MODE_KEYS.contains(&k.as_str())) {
+                return Err(ConductorError::Config(format!(
+                    "`{table}`: unknown key `{key}`; the keys are {}",
+                    MODE_KEYS.join(", ")
+                )));
+            }
+            if let Some(notify) = keys.get("notify") {
+                let known = notify.as_str().and_then(NotifyMode::parse).is_some();
+                if !known {
+                    let names: Vec<&str> = NotifyMode::ALL.iter().map(|m| m.name()).collect();
+                    return Err(ConductorError::Config(format!(
+                        "`{table}` notify: unknown value {notify}; the values are {}",
+                        names.join(", ")
+                    )));
+                }
+                let mut rest = keys.clone();
+                rest.remove("notify");
+                parse_override(&toml::Value::Table(rest), &table)
+                    .map_err(ConductorError::Config)?;
+                continue;
+            }
         }
         parse_override(value, &table).map_err(ConductorError::Config)?;
     }
@@ -364,6 +521,21 @@ pub const KEYS: [&str; 6] = [
     "cost_cap_usd",
 ];
 
+/// The keys of a machine's mode: those of a policy, and `notify` (#4473).
+pub const MODE_KEYS: [&str; 7] = [
+    "answer_holds",
+    "answer_gates",
+    "retry",
+    "fix_attempts",
+    "fix_hours",
+    "cost_cap_usd",
+    "notify",
+];
+
+/// The refusal of a `notify` in a repo's `[queue.agent]` (#4473).
+pub const NOTIFY_IN_POLICY: &str = "`[queue.agent]`: `notify` is a key of the machine's \
+     `[queue.watch_modes]` in config.toml, not of a repo's `[queue.agent]`";
+
 /// Whether `name` can name a mode: letters, digits, `-` and `_`.
 pub fn is_mode_name(name: &str) -> bool {
     !name.is_empty()
@@ -400,6 +572,8 @@ pub struct WatchModeStatus {
     pub until: Option<String>,
     /// What it lets an agent do, before a repo's `[queue.agent]` limits it.
     pub limits: Limits,
+    /// What a person is told of while it is in force (#4473): `unhandled`, `all` or `none`.
+    pub notify: NotifyMode,
 }
 
 impl WatchModeStatus {
@@ -409,6 +583,7 @@ impl WatchModeStatus {
             mode: OFF.to_string(),
             until: None,
             limits: Limits::off(),
+            notify: NotifyMode::Unhandled,
         }
     }
 
@@ -424,7 +599,12 @@ impl WatchModeStatus {
             },
             None => String::new(),
         };
-        format!("{}{until} ({})", self.mode, self.limits.summary())
+        format!(
+            "{}{until} ({}; notify {})",
+            self.mode,
+            self.limits.summary(),
+            self.notify
+        )
     }
 }
 
@@ -459,10 +639,25 @@ pub fn current_mode(
         return Ok(WatchModeStatus::off());
     };
     Ok(WatchModeStatus {
+        notify: modes.notify(&stored.mode),
         mode: stored.mode,
         until: stored.until,
         limits,
     })
+}
+
+/// When the mode in force at `now` was set (RFC 3339), naming this time it is in force; `None`
+/// for `off` (#4473).
+pub(crate) fn current_set_at(
+    conn: &Connection,
+    modes: &WatchModes,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let status = current_mode(conn, modes, now)?;
+    if status.mode == OFF {
+        return Ok(None);
+    }
+    Ok(read_stored(conn)?.map(|stored| stored.set_at))
 }
 
 fn read_stored(conn: &Connection) -> Result<Option<StoredMode>> {
@@ -689,6 +884,102 @@ mod tests {
         assert!(err.contains("cost_cap_usd"), "{err}");
     }
 
+    /// Every key of `WatchModeTable` is in `MODE_KEYS`: `KEYS` and `notify` (#4473).
+    #[test]
+    fn mode_keys_cover_every_table_key() {
+        let all = WatchModeTable {
+            answer_holds: Some(true),
+            answer_gates: Some(vec![GateKind::Plan]),
+            retry: Some(true),
+            fix_attempts: Some(3),
+            fix_hours: Some(4),
+            cost_cap_usd: Some(5.0),
+            notify: Some(NotifyMode::All),
+        };
+        let json = serde_json::to_value(&all).unwrap();
+        let mut names: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        let mut keys = MODE_KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(names, keys);
+        let (over, notify) = all.split();
+        assert_eq!(notify, Some(NotifyMode::All));
+        assert_eq!(Limits::off().with(&over).fix_attempts, 3);
+    }
+
+    #[test]
+    fn notify_takes_its_three_values_and_is_read_per_mode() {
+        let modes = modes_of(
+            "[queue.watch_modes.night]\nnotify = \"none\"\n\n\
+             [queue.watch_modes.day]\nnotify = \"all\"\n\n\
+             [queue.watch_modes.weekend]\nretry = true\nnotify = \"unhandled\"\n\n\
+             [queue.watch_modes.evening]\nretry = true\n",
+        )
+        .unwrap();
+        assert_eq!(modes.notify("night"), NotifyMode::None);
+        assert_eq!(modes.notify("day"), NotifyMode::All);
+        assert_eq!(modes.notify("weekend"), NotifyMode::Unhandled);
+        assert_eq!(
+            modes.notify("evening"),
+            NotifyMode::Unhandled,
+            "the default"
+        );
+        assert_eq!(modes.notify("off"), NotifyMode::Unhandled);
+        // The other keys of a table with `notify` still apply.
+        assert_eq!(modes.get("night").unwrap(), Limits::night());
+        assert!(modes.get("weekend").unwrap().retry);
+        // The built-ins tell of what is unhandled.
+        let built_in = WatchModes::default();
+        for name in BUILT_IN {
+            assert_eq!(built_in.notify(name), NotifyMode::Unhandled, "{name}");
+        }
+
+        // The mode in force carries its own.
+        let conn = create_test_conn();
+        let now = Utc::now();
+        let set = store_mode(&conn, &modes, "night", None, now).unwrap();
+        assert_eq!(set.notify, NotifyMode::None);
+        assert!(set.line().contains("notify none"), "{}", set.line());
+        let set = store_mode(&conn, &modes, "day", None, now).unwrap();
+        assert_eq!(set.notify, NotifyMode::All);
+        assert_eq!(
+            current_mode(&conn, &modes, now).unwrap().notify,
+            NotifyMode::All
+        );
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["notify"], "all");
+    }
+
+    #[test]
+    fn an_unknown_notify_value_is_refused_with_its_name() {
+        let err = modes_of("[queue.watch_modes.night]\nnotify = \"some\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[queue.watch_modes.night]"), "{err}");
+        assert!(err.contains("notify"), "{err}");
+        assert!(err.contains("\"some\""), "{err}");
+        assert!(err.contains("unhandled, all, none"), "{err}");
+        let err = modes_of("[queue.watch_modes.night]\nnotify = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("notify"), "{err}");
+        // `off` can't be changed, `notify` included.
+        let err = modes_of("[queue.watch_modes.off]\nnotify = \"all\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("can't be changed"), "{err}");
+        // Another key of a table with `notify` is still checked.
+        let err = modes_of("[queue.watch_modes.night]\nnotify = \"all\"\nretries = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("retries"), "{err}");
+    }
+
     #[test]
     fn the_stricter_of_two_is_taken_key_by_key() {
         let mode = Limits::night();
@@ -773,7 +1064,8 @@ mod tests {
             ModeOverride {
                 retry: Some(true),
                 ..ModeOverride::default()
-            },
+            }
+            .into(),
         );
         let with_weekend = WatchModes::new(tables);
         store_mode(&conn, &with_weekend, "weekend", None, Utc::now()).unwrap();

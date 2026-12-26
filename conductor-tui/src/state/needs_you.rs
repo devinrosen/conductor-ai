@@ -283,6 +283,7 @@ mod tests {
                 claim,
             ),
             about,
+            handling: Default::default(),
         }
     }
 

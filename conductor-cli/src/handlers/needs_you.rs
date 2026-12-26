@@ -128,6 +128,7 @@ mod tests {
         NeedsYouEntry {
             request: PersonRequest::new(kind, subject, None, since.into(), vec![], claim),
             about,
+            handling: Default::default(),
         }
     }
 
