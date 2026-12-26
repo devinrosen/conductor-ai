@@ -269,7 +269,7 @@ async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
         Ok(value) if value.is_object() => value,
         _ => return Response::from_parts(parts, Body::from(bytes)),
     };
-    let read = tokio::task::spawn_blocking(move || read_from_db(&db, value)).await;
+    let read = crate::timings::spawn_blocking(move || read_from_db(&db, value)).await;
     let (mut value, unpooled) = match read {
         Ok(Ok(read)) => read,
         Ok(Err(e)) => return list_failed("reading the unpooled steps and queue items failed", e),

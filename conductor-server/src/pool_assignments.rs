@@ -89,7 +89,7 @@ async fn on_db<T: Send + 'static>(
 ) -> Result<Json<T>, ApiError> {
     let config = state.config.read().await.clone();
     let db_path = state.db_path.clone();
-    let done = tokio::task::spawn_blocking(move || {
+    let done = crate::timings::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
         work(&conn, &config)
     })

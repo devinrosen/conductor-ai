@@ -315,7 +315,7 @@ async fn allowed_resume(
     let db_path = state.db_path.clone();
     let config = config.clone();
     let run_id = run_id.to_string();
-    tokio::task::spawn_blocking(move || {
+    crate::timings::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
         let resumed = resume_run(&conn, &config, &run_id, &options)
             .map_err(|e| resume_api_error(&run_id, e))?;
@@ -877,7 +877,7 @@ pub async fn get_workflow_step_log(
     // File reads are blocking; keep them off the tokio worker thread. `blocking_lock` panics on
     // one too, so the second read of the step also belongs in here.
     let db = state.db.clone();
-    let log = tokio::task::spawn_blocking(move || {
+    let log = crate::timings::spawn_blocking(move || {
         render_step_log(&target, mode, |id| get_step_by_id(&db.blocking_lock(), id))
     })
     .await
@@ -919,7 +919,7 @@ pub async fn get_gate_plan(
         let db = state.db.lock().await;
         resolve_gate_plan_target(&db, &run_id)?
     };
-    let plan = tokio::task::spawn_blocking(move || read_gate_plan(&target))
+    let plan = crate::timings::spawn_blocking(move || read_gate_plan(&target))
         .await
         .map_err(|e| {
             ApiError::Core(ConductorError::Workflow(format!(
@@ -949,7 +949,7 @@ pub async fn cancel_workflow(
 ) -> Result<Json<RunActionResponse>, ApiError> {
     // Its own connection: cancelling waits up to 5 seconds for each agent to exit.
     let run_id = id.clone();
-    tokio::task::spawn_blocking(move || -> conductor_core::error::Result<()> {
+    crate::timings::spawn_blocking(move || -> conductor_core::error::Result<()> {
         let conn = conductor_core::db::open_database(&state.db_path)?;
         let run = conductor_core::workflow::get_workflow_run(&conn, &run_id)?
             .ok_or_else(|| ConductorError::WorkflowRunNotFound { id: run_id.clone() })?;
@@ -1017,7 +1017,7 @@ pub async fn pause_workflow_run(
             .and_then(|b| b.reason)
     };
     let run_id = id.clone();
-    let paused = tokio::task::spawn_blocking(move || {
+    let paused = crate::timings::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&state.db_path)
             .map_err(conductor_core::queue::PauseError::Failed)?;
         let by = conductor_core::queue::local_person("user");
@@ -1165,7 +1165,7 @@ pub async fn resume_workflow_endpoint(
 
     // Spawn blocking task with its own DB connection
     let state_clone = state.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::timings::spawn_blocking(move || {
         let params = WorkflowResumeStandalone {
             usage_admission: start.usage_admission,
             config,
@@ -2336,7 +2336,7 @@ mod tests {
         let db_path = file_db.path().to_path_buf();
         let notifications = conductor_core::config::NotificationConfig::default(); // enabled=false
 
-        tokio::task::spawn_blocking(move || {
+        crate::timings::spawn_blocking(move || {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications,
@@ -2399,7 +2399,7 @@ mod tests {
         let notifications1 = notifications.clone();
         let key1 = key.clone();
         let db_path1 = db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::timings::spawn_blocking(move || {
             let conn = db1.blocking_lock();
             let ctx = NotificationCtx {
                 conn: &conn,
@@ -2432,7 +2432,7 @@ mod tests {
         let db2 = Arc::clone(&db);
         let key2 = key.clone();
         let db_path2 = db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::timings::spawn_blocking(move || {
             let conn = db2.blocking_lock();
             let ctx = NotificationCtx {
                 conn: &conn,
@@ -2482,7 +2482,7 @@ mod tests {
         let db_path = file_db.path().to_path_buf();
         let notifications = test_notification_config();
 
-        tokio::task::spawn_blocking(move || {
+        crate::timings::spawn_blocking(move || {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications,
@@ -2534,7 +2534,7 @@ mod tests {
         let shared = state.db.lock().await;
 
         let notifier = state.clone();
-        let fired = tokio::task::spawn_blocking(move || {
+        let fired = crate::timings::spawn_blocking(move || {
             fire_notification_via_state(
                 &notifier,
                 &WorkflowNotificationArgs {

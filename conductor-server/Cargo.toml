@@ -33,6 +33,12 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 subtle = "2"
+# The middleware's counting bodies (`timings`).
+http-body = "1"
+
+[target.'cfg(unix)'.dependencies]
+# The load average in `GET /api/debug/timings`.
+libc = "0.2"
 
 [dev-dependencies]
 conductor-core = { path = "../conductor-core", features = ["test-helpers"] }

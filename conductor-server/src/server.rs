@@ -19,6 +19,7 @@ use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
 use crate::state::AppState;
+use crate::timings::Timings;
 use crate::{
     milestone_sync, pool_assignments, pools, queue_routes, reaper, step_progress, tailscale,
     ticket_sync,
@@ -87,6 +88,8 @@ async fn serve(options: Options) -> Result<()> {
     let bind_check = check_bind(host, token.is_some(), options.allow_plain_http)
         .map_err(|e| anyhow::anyhow!(e))?;
     bind_check.log(host);
+    // `[server]` values it can't start with, also before the database opens.
+    conductor_core::config::load_config()?.server.validate()?;
 
     let conductor = Conductor::open()?;
     let server_hosts =
@@ -171,7 +174,8 @@ async fn serve(options: Options) -> Result<()> {
 
     // Install the conductor's connection and config in Axum router state.
     let Conductor { conn, config } = conductor;
-    let state = AppState::new(conn, config, db_path(), 64);
+    let timings = Arc::new(Timings::new(config.server.slow_request_ms));
+    let state = AppState::new(conn, config, db_path(), 64).with_timings(Arc::clone(&timings));
 
     // Every 30 seconds: reap orphaned runs and stale worktrees, and notify about ended runs.
     reaper::spawn(state.clone());
@@ -391,8 +395,14 @@ async fn serve(options: Options) -> Result<()> {
     // Host and Origin checks run inside it and ahead of the token check, so a foreign host or a
     // cross-site browser write gets a 403 whether or not a token is configured. The order is
     // `with_checks`'s.
-    let app =
-        with_checks(app_router().merge(pool_routes), &http_config, token, port).with_state(state);
+    let app = with_checks(
+        app_router().merge(pool_routes),
+        &http_config,
+        token,
+        port,
+        timings,
+    )
+    .with_state(state);
     let addr = std::net::SocketAddr::from((host, port));
     tracing::info!("Listening on http://{}", addr);
 
