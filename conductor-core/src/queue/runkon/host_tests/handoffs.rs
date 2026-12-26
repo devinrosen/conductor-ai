@@ -1,10 +1,11 @@
 //! Approved items handed off to a person to merge their PR (`[[queue.finish_on_approve]]`,
 //! #4076): with or without a workflow first, what still merges, what their dependents wait for,
-//! and the rules that are refused.
+//! and the rules that are refused. Also items whose `prepare-merge` run a verify recipe refused
+//! (#4077), which are handed off the same way.
 
 use super::*;
 use crate::queue::display::display;
-use crate::queue::runner::PREPARE_WORKFLOW;
+use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 use crate::queue::{
     approve_item, get_item, remove_item, retry_item, snapshot, status_json, IssueCloser,
     QueueStage, RetryRequest, RunnerStatus,
@@ -410,4 +411,136 @@ fn a_handed_off_item_is_neither_retried_nor_approved_but_can_be_removed() {
     assert_handed_off(&f, 1, "QA merges it");
     remove_item(&f.conn, &f.item(1).id).unwrap();
     assert!(f.find("alpha#1").is_none());
+}
+
+/// The reason a verify recipe gives in the refusal tests (#4077).
+const REFUSED: &str = "QA merges release PRs after TestFlight testing";
+
+/// Item `n`'s `prepare-merge` run stops with `reason`, as post-verification.sh stops it, and the
+/// runner sees it.
+fn stop_prepare(f: &Fixture, n: usize, reason: &str) {
+    let run = f.prepare_run_of(n);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET error = ?2 WHERE id = ?1",
+            rusqlite::params![run, reason],
+        )
+        .unwrap();
+    f.set_run_status(&run, "stopped");
+    f.settle();
+}
+
+/// Item `n` was handed off by a refusal with [`REFUSED`]: not parked, nobody asked or notified,
+/// and its merge never started.
+fn assert_refused_hand_off(f: &Fixture, n: usize) {
+    let item = f.item(n);
+    assert_eq!(item.state, QueueState::HandedOff, "{item:?}");
+    assert_eq!(item.handed_off.as_deref(), Some(REFUSED));
+    assert_eq!(park_kind(&item), None);
+    assert_eq!(item.parked_from, None);
+    assert!(
+        f.launches_of(MERGE_PREPARED_WORKFLOW).is_empty(),
+        "merge-prepared started"
+    );
+    assert!(f.merges().is_empty(), "verify-and-merge started");
+    assert!(!f.has_merge_place(n));
+    assert_eq!(f.park_notices(n), 0);
+    assert_eq!(f.notices(PARKED), 0);
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    let label = item.label();
+    let entry = entries.iter().find(|e| e.item.label() == label).unwrap();
+    assert!(!entry.needs_person());
+}
+
+#[test]
+fn a_prepare_merge_run_a_recipe_refused_hands_the_item_off_without_parking_it() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    stop_prepare(&f, 1, &format!("refused: {REFUSED}"));
+    assert_refused_hand_off(&f, 1);
+    assert_eq!(f.item(1).pr_number, Some(42), "the PR stays open");
+    // It stays so.
+    f.wait(70);
+    assert_refused_hand_off(&f, 1);
+}
+
+#[test]
+fn the_dependent_of_a_refused_item_waits_for_its_pr_to_merge() {
+    let f = Fixture::split(2, 2);
+    f.block("alpha#1", "alpha#2");
+    f.to_preparing(1);
+    stop_prepare(&f, 1, &format!("refused: {REFUSED}"));
+    assert_refused_hand_off(&f, 1);
+    f.wait(70);
+    let two = get_item(&f.conn, &f.item(2).id).unwrap();
+    assert_eq!(two.state, QueueState::Pending);
+    assert_eq!(two.parked_from, None, "it waits, but not behind a failure");
+
+    f.github().merged_prs.insert(42);
+    f.advance(61);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merged);
+    assert_eq!(f.item(1).handed_off, None);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn a_refused_item_is_neither_retried_nor_approved() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    stop_prepare(&f, 1, &format!("refused: {REFUSED}"));
+    let err = retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Default,
+        &NoClose,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("handed off"), "{err}");
+    let lookup = FakeLookup(f.github.clone());
+    let err = approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &lookup,
+        crate::queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("handed off"), "{err}");
+    assert_refused_hand_off(&f, 1);
+}
+
+#[test]
+fn a_prepare_merge_run_stopped_for_another_reason_still_parks() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    stop_prepare(&f, 1, "not merged: verification failed: tests failed");
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked, "{item:?}");
+    assert_eq!(item.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(item.handed_off, None);
+    assert_eq!(f.park_notices(1), 1);
+}
+
+#[test]
+fn a_one_run_verify_and_merge_a_recipe_refused_still_parks() {
+    // A repo without merge-prepared merges in one run in the merge phase, whose end finishes the
+    // phase: the item can't wait there handed off, so it parks as before.
+    let f = Fixture::new(1);
+    let merge = f.to_merging(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET error = ?2 WHERE id = ?1",
+            rusqlite::params![merge, format!("refused: {REFUSED}")],
+        )
+        .unwrap();
+    f.set_run_status(&merge, "stopped");
+    f.settle();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked, "{item:?}");
+    assert_eq!(item.handed_off, None);
 }

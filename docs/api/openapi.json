@@ -1365,6 +1365,17 @@
                   "null"
                 ]
               },
+              "refused": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RunRefusal",
+                    "description": "Set on a `stopped` run that a recipe or script refused on purpose (#4077): its stop\nreason begins with the reserved `refused: `. Such a run is not a failure and can't be\nresumed, since it would refuse again. No other run has the field."
+                  }
+                ]
+              },
               "repo_id": {
                 "type": [
                   "string",
@@ -1550,7 +1561,7 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on\nthose refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled). A\npause: `run_not_pausable` (the run has ended or is being cancelled).",
+            "description": "Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on\nthose refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or\nrefused). A pause: `run_not_pausable` (the run has ended or is being cancelled).",
             "type": [
               "string",
               "null"
@@ -6524,6 +6535,19 @@
           "by",
           "since",
           "message"
+        ],
+        "type": "object"
+      },
+      "RunRefusal": {
+        "description": "Why a run was refused on purpose (#4077), such as a verify recipe's rule that\nverify-and-merge must not merge the PR.",
+        "properties": {
+          "reason": {
+            "description": "The refusal's reason: the run's stop reason without its `refused: ` prefix.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -13885,7 +13909,7 @@
     },
     "/api/workflows/runs/{id}/resume": {
       "post": {
-        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal\nis undone. A child run is resumed through the root run of its tree, and `from_step` is then a\nstep of the root.",
+        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`. So is a run refused on purpose (its `refused` field is set), which would\nonly refuse again. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal\nis undone. A child run is resumed through the root run of its tree, and `from_step` is then a\nstep of the root.",
         "operationId": "resume_workflow_endpoint",
         "parameters": [
           {
@@ -13948,7 +13972,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
+            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
           },
           "415": {
             "content": {

@@ -637,6 +637,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_run_started_by_hand_needs_nobody() {
+        // A verify recipe's refusal (#4077) stops the run; only a queue item asks a person.
+        let conn = setup_db();
+        crate::test_helpers::insert_test_wf_run(
+            &conn,
+            "r1",
+            "verify-and-merge",
+            "stopped",
+            Some("refused: QA merges release PRs"),
+        );
+        let run = crate::workflow::get_workflow_run(&conn, "r1")
+            .unwrap()
+            .unwrap();
+        assert!(run.refused.is_some());
+        let got = needs_you(&conn, &Config::default()).unwrap();
+        assert!(got.requests.is_empty(), "{got:?}");
+    }
+
+    #[test]
     fn an_empty_database_needs_nobody() {
         let conn = setup_db();
         let got = needs_you(&conn, &Config::default()).unwrap();

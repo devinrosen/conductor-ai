@@ -1410,6 +1410,7 @@ mod tests {
             default_bot_name: None,
             usage_limit: None,
             stop_reason: None,
+            refused: None,
             figures: Default::default(),
             waits_so_far: Default::default(),
         }

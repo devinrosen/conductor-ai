@@ -17,7 +17,7 @@
 //! | parked behind another item | not parked: where it was, with `waits_behind` |
 //! | held for a person to merge | not parked: waiting in `prepare` (in `merge` without it), with `hold_merge` |
 //! | `approved`, `running` or `gated` in a hand-off's workflow (#4076) | waiting, running or gated in `handoff`, with `handed_off`; the view's `workflow_run_id` is that workflow's run once it has one |
-//! | `handed_off` | not parked and not done: waiting in `merge` (no `prepare` in its plan), with `handed_off` finished, which the host never starts |
+//! | `handed_off` | not parked and not done: waiting in `merge` (no `prepare` in its plan), with `handed_off` finished, which the host never starts; for a `prepare-merge` run a verify recipe refused (#4077), `prepare` stays in its plan |
 //! | sent back by `merge-prepared`, or while `prepared` by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare`, and a record in runkon's `send_backs` (#4351) |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | runkon's `after` on the `merge` phase, with no retry; one stored by 0.43 or 0.44 is `hold` in the payload until the runner's next poll |

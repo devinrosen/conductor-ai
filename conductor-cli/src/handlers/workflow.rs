@@ -1622,7 +1622,9 @@ pub fn handle_workflow(
                     println!("Workflow Run: {}", run.id);
                     println!("  Name:    {}", run.workflow_name);
                     println!("  Status:  {}", run.status);
-                    if let Some(ref reason) = run.stop_reason {
+                    if let Some(ref refusal) = run.refused {
+                        println!("  Stopped: refused: {}", refusal.reason);
+                    } else if let Some(ref reason) = run.stop_reason {
                         println!("  Stopped: {reason}");
                     }
                     println!("  Trigger: {}", run.trigger);
@@ -2640,6 +2642,35 @@ mod active_tests {
 
         let error = run_show_json(&conn, "nope").unwrap_err().to_string();
         assert_eq!(error, "Workflow run not found: nope");
+    }
+
+    /// `run-show --json` has the `refused` field of a run a recipe refused, and no other stopped
+    /// run has it (#4077).
+    #[test]
+    fn a_shown_refused_run_has_its_refusal_and_another_stopped_run_none() {
+        let conn = setup_db();
+        insert_test_wf_run(
+            &conn,
+            "run1",
+            "verify-and-merge",
+            "stopped",
+            Some("refused: QA merges release PRs"),
+        );
+        insert_test_wf_run(
+            &conn,
+            "run2",
+            "verify-and-merge",
+            "stopped",
+            Some("not merged: verification failed: x"),
+        );
+        let json = run_show_json(&conn, "run1").unwrap();
+        assert_eq!(
+            json["refused"],
+            serde_json::json!({"reason": "QA merges release PRs"})
+        );
+        assert_eq!(json["stop_reason"], "refused: QA merges release PRs");
+        let json = run_show_json(&conn, "run2").unwrap();
+        assert!(json.get("refused").is_none(), "{json}");
     }
 }
 

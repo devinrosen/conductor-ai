@@ -31,8 +31,8 @@ use crate::usage::admission::{admit_run_resume_at, local_time};
 use crate::usage::limit::waiter_is_alive;
 use crate::usage::parse_time;
 use crate::workflow::{
-    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, GateKind,
-    UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
+    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, refused_in_tree,
+    GateKind, UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
 };
 
 /// runkon's operations on the runs, on the caller's connection.
@@ -511,6 +511,9 @@ pub enum ResumeRefusal {
     NoTarget,
     NoSnapshot,
     RestartWithStep,
+    /// The run, or the root of its tree, was refused on purpose (#4077): a resume would refuse
+    /// again.
+    Refused,
 }
 
 /// A resume that didn't start. The run is as it was.
@@ -579,6 +582,13 @@ pub fn resume_run_at(
 ) -> std::result::Result<ResumedRun, ResumeError> {
     if options.restart && options.step.is_some() {
         return Err(refuse(ResumeRefusal::RestartWithStep, RESTART_WITH_STEP));
+    }
+    // A queue item's run and any other alike, and a restart too: each would refuse again (#4077).
+    // A run that doesn't exist is reported by the resume itself.
+    if let Some(run) = get_workflow_run(conn, run_id)? {
+        if let Some(refusal) = refused_in_tree(conn, &run)? {
+            return Err(refuse(ResumeRefusal::Refused, refusal));
+        }
     }
     let PersonOps {
         ops,
