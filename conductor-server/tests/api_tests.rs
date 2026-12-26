@@ -61,24 +61,30 @@ impl TestServer {
     /// live file — routes that open their own connection inside `spawn_blocking` will
     /// see the same data as the shared `db` handle.
     async fn spawn(setup: impl Fn(&Connection)) -> Self {
-        Self::spawn_inner(setup, None, &[]).await
+        Self::spawn_inner(setup, None, &[], Config::default()).await
     }
 
     /// A test server that requires `token` as a bearer token, as `main.rs` builds it when one
     /// is configured.
     async fn spawn_with_token(token: &str) -> Self {
-        Self::spawn_inner(|_| {}, Some(token.to_string()), &[]).await
+        Self::spawn_inner(|_| {}, Some(token.to_string()), &[], Config::default()).await
     }
 
     /// A test server that also answers for `hosts`, as for `[server] hosts`.
     async fn spawn_with_hosts(hosts: &[&str]) -> Self {
-        Self::spawn_inner(|_| {}, None, hosts).await
+        Self::spawn_inner(|_| {}, None, hosts, Config::default()).await
+    }
+
+    /// A test server with `config` in place of the default one.
+    async fn spawn_with_config(config: Config) -> Self {
+        Self::spawn_inner(|_| {}, None, &[], config).await
     }
 
     async fn spawn_inner(
         setup: impl Fn(&Connection),
         token: Option<String>,
         hosts: &[&str],
+        config: Config,
     ) -> Self {
         let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
@@ -86,7 +92,7 @@ impl TestServer {
         setup(&conn);
 
         // A ticket sync never runs `gh` here.
-        let state = AppState::new(conn, Config::default(), db_path.clone(), 64).with_ticket_fetch(
+        let state = AppState::new(conn, config, db_path.clone(), 64).with_ticket_fetch(
             std::sync::Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
         );
 
@@ -2954,6 +2960,8 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
     ("get", "/api/idle"),
+    ("post", "/api/push/devices"),
+    ("delete", "/api/push/devices/{token}"),
     ("get", "/api/debug/timings"),
     ("post", "/api/tickets/sync"),
     ("get", "/api/workflows/runs"),
@@ -4067,3 +4075,143 @@ async fn a_cors_preflight_from_localhost_needs_no_token() {
 }
 
 conductor_core::isolate_test_home!();
+
+// ---------------------------------------------------------------------------------------
+// Apple push devices (#4045)
+// ---------------------------------------------------------------------------------------
+
+const PUSH_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+/// A server with `[notifications.apns]` set. The key isn't read by the device routes.
+async fn push_server() -> TestServer {
+    let mut config = Config::default();
+    config.notifications.apns = Some(conductor_core::config::ApnsConfig {
+        key_path: "/nonexistent/AuthKey_KEYID12345.p8".into(),
+        key_id: "KEYID12345".into(),
+        team_id: "TEAMID1234".into(),
+        bundle_id: "com.example.conductor".into(),
+    });
+    TestServer::spawn_with_config(config).await
+}
+
+async fn delete_status(url: String) -> u16 {
+    reqwest::Client::new()
+        .delete(url)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn push_device_routes_answer_501_without_apple_push_configured() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, body) = post_json(
+        format!("{}/api/push/devices", server.base),
+        json!({"token": PUSH_TOKEN, "environment": "production"}),
+    )
+    .await;
+    assert_eq!(status, 501, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("[notifications.apns]"),
+        "{body}"
+    );
+    let url = format!("{}/api/push/devices/{PUSH_TOKEN}", server.base);
+    assert_eq!(delete_status(url).await, 501);
+    assert!(conductor_core::push_devices::list(&server.conn())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn push_device_is_registered_with_both_kinds_by_default_and_replaced_when_registered_again() {
+    let server = push_server().await;
+    let url = format!("{}/api/push/devices", server.base);
+    let (status, body) = post_json(
+        url.clone(),
+        json!({"token": PUSH_TOKEN, "environment": "development", "server_ref": "home"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["token"], PUSH_TOKEN);
+    assert_eq!(body["environment"], "development");
+    assert_eq!(body["kinds"], json!(["needs_you", "idle"]));
+    assert_eq!(body["server_ref"], "home");
+    let created_at = body["created_at"].clone();
+
+    let (status, body) = post_json(
+        url,
+        json!({"token": PUSH_TOKEN, "environment": "production", "kinds": ["idle"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["environment"], "production");
+    assert_eq!(body["kinds"], json!(["idle"]));
+    assert!(body.get("server_ref").is_none(), "{body}");
+    assert_eq!(body["created_at"], created_at);
+
+    let devices = conductor_core::push_devices::list(&server.conn()).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].kinds, ["idle"]);
+}
+
+#[tokio::test]
+async fn push_device_with_empty_kinds_is_stored() {
+    let server = push_server().await;
+    let (status, body) = post_json(
+        format!("{}/api/push/devices", server.base),
+        json!({"token": PUSH_TOKEN, "environment": "production", "kinds": []}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kinds"], json!([]));
+}
+
+#[tokio::test]
+async fn push_device_with_an_unknown_kind_or_a_long_server_ref_is_refused_with_422() {
+    let server = push_server().await;
+    let url = format!("{}/api/push/devices", server.base);
+    let (status, body) = post_json(
+        url.clone(),
+        json!({"token": PUSH_TOKEN, "environment": "production", "kinds": ["idle", "queue_done"]}),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("queue_done"),
+        "{body}"
+    );
+    let (status, body) = post_json(
+        url.clone(),
+        json!({"token": PUSH_TOKEN, "environment": "production", "server_ref": "x".repeat(65)}),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    let (status, body) =
+        post_json(url, json!({"token": PUSH_TOKEN, "environment": "staging"})).await;
+    assert_eq!(status, 422, "{body}");
+    assert!(conductor_core::push_devices::list(&server.conn())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn push_device_is_removed_and_removing_an_unknown_token_is_no_error() {
+    let server = push_server().await;
+    let (status, _) = post_json(
+        format!("{}/api/push/devices", server.base),
+        json!({"token": PUSH_TOKEN, "environment": "production"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let url = format!("{}/api/push/devices/{PUSH_TOKEN}", server.base);
+    assert_eq!(delete_status(url.clone()).await, 204);
+    assert!(conductor_core::push_devices::list(&server.conn())
+        .unwrap()
+        .is_empty());
+    assert_eq!(delete_status(url).await, 204);
+}

@@ -105,6 +105,9 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::needs_you::get_needs_you,
         // Whether conductor is idle
         crate::routes::idle::get_idle,
+        // The devices that take Apple push
+        crate::routes::push::register_device,
+        crate::routes::push::remove_device,
         // A ticket sync now
         crate::routes::tickets::sync_tickets,
         // Workflows

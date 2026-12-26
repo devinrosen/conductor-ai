@@ -151,7 +151,8 @@ pub struct IdleStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The reason's own details, by the names of the `conductor.idle` hook fields: for
-    /// `needs_you` `request_kind`, `subject`, `ticket_url`, `asks`, `waiting` and `run_id`; for
+    /// `needs_you` `request_kind`, `subject`, `ticket_url`, `asks`, `waiting`, `run_id` and
+    /// `request` (the key of the request's `needs_you.waiting`); for
     /// `queue_done` `milestone`, `merged` and `failed`; for `usage_limit` `resets_at`; for
     /// `runner_stopped` `stop_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +372,9 @@ fn needs_you_state((entry, waiting): (&NeedsYouEntry, usize), live: &[QueueItem]
         ("asks", request.kind.asks()),
         ("waiting", waiting.to_string()),
         ("run_id", entry.about.run_id.clone().unwrap_or_default()),
+        // The key of the request's own `needs_you.waiting`, so a client told of both can tell
+        // it is the same request (#4045).
+        ("request", crate::notify::needs_you::request_key(entry)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -1059,6 +1063,17 @@ mod tests {
         assert_eq!(got.details["subject"], "test-repo#8");
         assert_eq!(got.details["waiting"], "0");
         assert_eq!(got.details["ticket_url"], "https://github.com/o/r/issues/8");
+    }
+
+    /// The key of the request's own `needs_you.waiting`, so Apple push can tell the idle alert
+    /// and the request's alert are about one request (#4045).
+    #[test]
+    fn needs_you_names_the_key_of_its_request() {
+        let conn = setup_db();
+        let failed = item(&conn, "8");
+        park(&conn, &failed, "failed at verify");
+        let got = state(&conn, None);
+        assert_eq!(got.details["request"], format!("item|{failed}|failed"));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 120;
+pub const LATEST_SCHEMA_VERSION: u32 = 121;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -480,6 +480,7 @@ const LATER_MIGRATIONS: &[LaterMigration] = &[
     (118, add_milestone_trends),
     (119, add_queue_watches),
     (120, add_queue_branch_suites),
+    (121, add_push_devices),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -500,6 +501,13 @@ fn add_queue_watches(tx: &Connection) -> Result<()> {
 /// `queue_branch_suite_merges`.
 fn add_queue_branch_suites(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/120_queue_branch_suites.sql"))?;
+    Ok(())
+}
+
+/// Migration 121 (#4045): the devices that take Apple push from the API server
+/// (`push_devices`).
+fn add_push_devices(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/121_push_devices.sql"))?;
     Ok(())
 }
 
@@ -6693,7 +6701,7 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 120);
+        assert_eq!(read_schema_version(&conn).unwrap(), 121);
     }
 }
 
