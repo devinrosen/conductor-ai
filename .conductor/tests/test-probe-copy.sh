@@ -5,7 +5,9 @@
 # network). After a cold build, a probe worktree is added with `git worktree add --detach`,
 # the [acceptance] probe_copy folders are copied in with the brief's platform command, `app`
 # is edited and the probe is built. Prints the cold and probe `Compiling` counts. Skipped
-# without cargo; CI has it. Builds a cargo fixture, so the pipeline base leaves it out.
+# without cargo; CI has it. Builds a cargo fixture, so the pipeline base leaves it out. The
+# fixture's files are dated years back before the cold build, so a clock that steps back
+# can't make cargo think they changed after it (#4468).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -25,6 +27,11 @@ export CARGO_TERM_COLOR=never CARGO_TERM_PROGRESS_WHEN=never
 
 LIBS="lib1 lib2 lib3 lib4 lib5"
 
+# touch -t stamp, years old. Cargo rebuilds a path crate whose sources are newer than its last
+# build; a clock that steps back between writing a file and building it makes a fresh file look
+# newer, and the probe would rebuild the outside crates (#4468).
+OLD=202001010000
+
 # The crates outside the checkout, at one absolute path both trees name.
 EXTERNAL=$(scratch_dir)
 for l in $LIBS; do
@@ -32,6 +39,7 @@ for l in $LIBS; do
   printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$l" > "$EXTERNAL/$l/Cargo.toml"
   printf 'pub fn value() -> u32 {\n    %s\n}\n' "${l#lib}" > "$EXTERNAL/$l/src/lib.rs"
 done
+find "$EXTERNAL" -type f -exec touch -t "$OLD" {} + || die "touch -t failed"
 
 # new_fixture CONFIG — a committed cargo workspace with .conductor/verify.toml holding CONFIG
 # (no file for NONE); sets REPO.
@@ -53,6 +61,17 @@ new_fixture() {
   (cd "$REPO" && cargo generate-lockfile --offline -q) || die "cargo generate-lockfile failed"
   git -C "$REPO" add -A
   git -C "$REPO" commit -q -m fixture
+  find "$REPO" -path "$REPO/.git" -prune -o -type f -exec touch -t "$OLD" {} + \
+    || die "touch -t failed"
+}
+
+# tree_snapshot DIR — one sorted `<path> <size> <mtime>` line per file under DIR, to compare a
+# tree before and after without comparing against the clock.
+tree_snapshot() {
+  {
+    find "$1" -type f -exec stat -c '%n %s %.9Y' {} + 2>/dev/null \
+      || find "$1" -type f -exec stat -f '%N %z %Fm' {} +
+  } | LC_ALL=C sort
 }
 
 # compiling DIR — build DIR offline; print the number of crates cargo compiled.
@@ -105,15 +124,14 @@ new_fixture '[acceptance]
 probe_copy = ["target"]'
 cold=$(compiling "$REPO")
 assert_eq 6 "$cold" "cold Compiling lines"
-mark="$TEST_TMP/after-cold-build"
-touch "$mark"
+tree_snapshot "$REPO/target" > "$TEST_TMP/target-before"
 probe
 echo "cold=$cold probe=$PROBE_COUNT"
 assert_eq "target " "$PROBE_COPIED" "copied paths"
 [ "$PROBE_COUNT" -lt "$cold" ] || fail "the probe compiled $PROBE_COUNT crates, not fewer than the cold $cold"
 grep -q '^ *Compiling app ' <<< "$PROBE_LOG" || fail "app was not recompiled after the edit: $PROBE_LOG"
 grep -q '^ *Compiling lib' <<< "$PROBE_LOG" && fail "an outside crate was recompiled: $PROBE_LOG"
-changed=$(find "$REPO/target" -newer "$mark" | head -n 5)
+changed=$(tree_snapshot "$REPO/target" | LC_ALL=C comm -13 "$TEST_TMP/target-before" - | head -n 5)
 assert_eq "" "$changed" "files the probe changed in the repo's own target"
 assert_eq 1 "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" "worktrees after cleanup"
 assert_eq "" "$(git -C "$REPO" status --porcelain)" "the repo's working tree"
