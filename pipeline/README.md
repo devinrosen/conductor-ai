@@ -3622,6 +3622,7 @@ milestone = "{version}"        # the GitHub milestone that must have no open iss
 merge_method = "rebase"        # rebase (default), squash or merge: how the base release-merge merges
 check_before_merge = "Test the {version} build on a real iPhone."   # shown at the gate under "Check first"
 after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed by release-done
+tag = "v{version}"             # the tag a release ships with, which the queue waits for
 ```
 
 - `{version}` is replaced in every value. Every key is optional; the defaults are the comments'.
@@ -3633,6 +3634,19 @@ after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed b
 - It needs base 0.32.0 or later and the binary from the same release: older binaries refuse a
   `pipeline.toml` with a `[release]` table, so upgrade every installed binary before committing one.
   The base's scripts call no new `conductor` subcommand, so `min_conductor` stays.
+- **`tag`** (#4476) names the tag a release ships with. The queue counts a release as shipped once
+  its release PR merged and this tag is on the default branch, and `queue add --after-release`
+  knows a release by it once its branch is gone ([Waiting for a release to
+  ship](../docs/queue.md#waiting-for-a-release-to-ship)). Unlike the other keys, the queue reads it
+  from the repo's **registered checkout**, as it reads `[queue]`, because the release branch may be
+  gone once the release has shipped. It must contain `{version}`, and apart from it only ASCII
+  letters, digits, `.`, `-`, `_` and `/`; any other value is refused with an error naming
+  `[release] tag`. A repo that tags each crate, as runkon does (`<crate>-v<version>`), names one
+  crate's tag: `tag = "runkon-flow-v{version}"`. `lib-release-config.sh` accepts the key (as
+  `RC_TAG`) from base 0.46.1; an older base's `release` workflow refuses it. Only binaries
+  from the same release on accept it too: older ones refuse a
+  `pipeline.toml` with `[release] tag`, so upgrade every installed binary before committing one.
+  No new subcommand, so `min_conductor` stays.
 
 How the other repos fit, as `test-release.sh`'s fixtures show (their hook files are their own
 follow-up issues):

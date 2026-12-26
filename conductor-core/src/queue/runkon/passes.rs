@@ -1414,7 +1414,8 @@ impl QueueDriver {
         if let (true, Some(sha)) = (state.shipped(), state.tag_sha.as_deref()) {
             self.shipped_releases.insert(key);
             self.store_shipped(conn, snapshot, report);
-            self.start_after_release(conn, repo, version, sha, &waiting, &open_issues, report);
+            let tag = state.tag.as_str();
+            self.start_after_release(conn, repo, version, tag, sha, &waiting, &open_issues, report);
             return Ok(watch);
         }
         let base = format!("{RELEASE_PREFIX}{version}");
@@ -1477,15 +1478,16 @@ impl QueueDriver {
         Ok(watch)
     }
 
-    /// Release `version` of `repo` shipped, with its tag at `sha`: give the `waiting` items their
-    /// branch, and warn when it shipped with `open_issues`. The branch is created once per base,
-    /// or taken as it is when it contains the release; one that lacks it parks its items.
+    /// Release `version` of `repo` shipped, with its tag `tag` at `sha`: give the `waiting` items
+    /// their branch, and warn when it shipped with `open_issues`. The branch is created once per
+    /// base, or taken as it is when it contains the release; one that lacks it parks its items.
     #[allow(clippy::too_many_arguments)]
     fn start_after_release(
         &self,
         conn: &Connection,
         repo: &Repo,
         version: &str,
+        tag: &str,
         sha: &str,
         waiting: &[(&RunkonItem, &QueueItem)],
         open_issues: &[String],
@@ -1540,7 +1542,7 @@ impl QueueDriver {
                     }
                 }
                 Ok(BranchOutcome::Lacks { head }) => {
-                    let reason = lacks_reason(branch, version, &head, &repo.default_branch);
+                    let reason = lacks_reason(branch, tag, &head, &repo.default_branch);
                     for item in &items {
                         if let Err(e) = host.park_failed(&item.id, None, &reason, |_| {}) {
                             report.note(format!("parking {}: {e}", item.id));
