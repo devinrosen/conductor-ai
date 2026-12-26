@@ -920,10 +920,10 @@ pub fn replaced_on_resume_msg(from_step: Option<&str>) -> String {
 const CHILDREN_SQL: &str = "SELECT id, workflow_name FROM workflow_runs \
      WHERE parent_workflow_run_id = :run";
 
-/// The runs of the tree of `:root`, the child included, that are `waiting`. `+status`: look the
-/// runs up by id, not by status.
-const WAITING_TREE_SQL: &str =
-    "SELECT w.id FROM workflow_runs w JOIN tree t ON w.id = t.id WHERE +w.status = 'waiting'";
+/// The runs of the tree of `:root`, the child included, that are `waiting`. The status is read by
+/// a subquery on the primary key, so the planner walks the tree and never scans `workflow_runs`.
+const WAITING_TREE_SQL: &str = "SELECT t.id FROM tree t \
+     WHERE (SELECT w.status FROM workflow_runs w WHERE w.id = t.id) = 'waiting'";
 
 /// End a replaced run that still waits: `cancelled`, with no wait and no pause request.
 const END_REPLACED_RUN_SQL: &str = "UPDATE workflow_runs \
