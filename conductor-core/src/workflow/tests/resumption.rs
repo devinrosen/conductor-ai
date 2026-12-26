@@ -1329,25 +1329,10 @@ fn test_resume_runs_second_occurrence_of_repeated_step_name() {
 /// A child run's pause by `by`, as its `blocked_on` holds it and runkon's recompute copies it onto
 /// the parent.
 fn paused_in(run_id: &str, by: &str) -> String {
-    serde_json::to_string(&crate::workflow::WaitingOn::Paused {
-        run_id: run_id.into(),
-        by: by.into(),
-        reason: None,
-        step: "fix".into(),
-        since: "2026-12-26T12:31:26+00:00".into(),
-    })
-    .unwrap()
+    crate::test_helpers::paused_by(run_id, by, "fix", "2026-12-26T12:31:26+00:00")
 }
 
-/// `(status, blocked_on)` of the run `id`.
-fn status_and_wait(conn: &Connection, id: &str) -> (String, Option<String>) {
-    conn.query_row(
-        "SELECT status, blocked_on FROM workflow_runs WHERE id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .unwrap()
-}
+use crate::test_helpers::status_and_wait;
 
 /// #4501: a parent resumed from the step that calls a child paused by the queue's cost cap. The
 /// old child stays `waiting` on the pause, and at the fresh child's first status write runkon's
@@ -1757,14 +1742,8 @@ mod child_resume {
         let conn = crate::db::open_database(&f.db_path).unwrap();
         let root = parent_run_id(&conn);
         let child = child_runs(&conn)[0].0.clone();
-        let paused = serde_json::to_string(&crate::workflow::WaitingOn::Paused {
-            run_id: child.clone(),
-            by: by.into(),
-            reason: None,
-            step: "check".into(),
-            since: chrono::Utc::now().to_rfc3339(),
-        })
-        .unwrap();
+        let paused =
+            crate::test_helpers::paused_by(&child, by, "check", &chrono::Utc::now().to_rfc3339());
         conn.execute(
             "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?1, ended_at = NULL, \
              error = NULL, result_summary = NULL, owner_token = NULL, lease_until = NULL \
@@ -1782,15 +1761,7 @@ mod child_resume {
         (conn, root, child)
     }
 
-    /// `(status, blocked_on)` of the run `id`.
-    fn state_of(conn: &Connection, id: &str) -> (String, Option<String>) {
-        conn.query_row(
-            "SELECT status, blocked_on FROM workflow_runs WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-    }
+    use crate::test_helpers::status_and_wait as state_of;
 
     fn resume(f: &Fixture, root: &str, from_step: Option<&str>) -> crate::workflow::WorkflowResult {
         let input = make_resume_input(make_resume_config(), root, &f.db_path, from_step, false);

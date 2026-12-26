@@ -11,6 +11,7 @@ use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
 use super::lease::ExpiredLeases;
+use super::wait::RUN_TREE_CTE;
 
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, FAILED_OR_STOPPED_SQL, FAILING_STEP_STATUSES_SQL, RUN_COLUMNS,
@@ -919,16 +920,10 @@ pub fn replaced_on_resume_msg(from_step: Option<&str>) -> String {
 const CHILDREN_SQL: &str = "SELECT id, workflow_name FROM workflow_runs \
      WHERE parent_workflow_run_id = :run";
 
-/// The runs of the tree of `:child`, the child included, that are `waiting`. `+status`: look the
+/// The runs of the tree of `:root`, the child included, that are `waiting`. `+status`: look the
 /// runs up by id, not by status.
-const WAITING_TREE_SQL: &str = "WITH RECURSIVE tree(id, depth) AS (
-       SELECT :child, 0
-       UNION ALL
-       SELECT r.id, t.depth + 1
-       FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-       WHERE t.depth < 64
-     )
-     SELECT w.id FROM workflow_runs w JOIN tree t ON w.id = t.id WHERE +w.status = 'waiting'";
+const WAITING_TREE_SQL: &str =
+    "SELECT w.id FROM workflow_runs w JOIN tree t ON w.id = t.id WHERE +w.status = 'waiting'";
 
 /// End a replaced run that still waits: `cancelled`, with no wait and no pause request.
 const END_REPLACED_RUN_SQL: &str = "UPDATE workflow_runs \
@@ -974,8 +969,8 @@ pub fn end_replaced_children(
         }
         let waiting: Vec<String> = query_collect(
             conn,
-            WAITING_TREE_SQL,
-            named_params![":child": child],
+            &format!("{RUN_TREE_CTE} {WAITING_TREE_SQL}"),
+            named_params![":root": child],
             |row| row.get(0),
         )?;
         for id in waiting {

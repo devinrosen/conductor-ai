@@ -30,9 +30,11 @@ use crate::error::{ConductorError, Result};
 use crate::usage::admission::{admit_run_resume_at, local_time};
 use crate::usage::limit::waiter_is_alive;
 use crate::usage::parse_time;
+use crate::workflow::RUN_TREE_CTE;
 use crate::workflow::{
-    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, GateKind,
-    UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
+    dismissed_run_refusal, engine_is_gone, final_run_refusal, get_run_tree_unenriched,
+    get_workflow_run, GateKind, UsageAdmission, WorkflowRunStatus, ALREADY_RUNNING,
+    RESTART_WITH_STEP,
 };
 
 /// runkon's operations on the runs, on the caller's connection.
@@ -317,19 +319,13 @@ pub(crate) enum TakenBack {
 
 /// The step that runs in the tree of `root`, the one that started first. `None` when none runs.
 fn running_step(conn: &Connection, root: &str) -> Result<Option<String>> {
-    let mut statement = conn.prepare(
-        "WITH RECURSIVE tree(id, depth) AS (
-           SELECT :root, 0
-           UNION ALL
-           SELECT r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         )
+    let mut statement = conn.prepare(&format!(
+        "{RUN_TREE_CTE}
          SELECT s.step_name FROM workflow_run_steps s JOIN tree t ON s.workflow_run_id = t.id
          WHERE s.status = 'running'
          ORDER BY t.depth DESC, s.started_at, s.id
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    ))?;
     let mut rows =
         statement.query_map(named_params! { ":root": root }, |r| r.get::<_, String>(0))?;
     let first = rows.next().transpose()?;
@@ -709,23 +705,8 @@ fn is_starting(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
 /// read, as a child step's engine may renew only the child's lease. A pause such a tree shows is
 /// one it has gone on from, and a resume of it would start a second engine.
 pub(crate) fn tree_is_held(conn: &Connection, root: &str, now: DateTime<Utc>) -> Result<bool> {
-    let ids: Vec<String> = crate::db::query_collect(
-        conn,
-        "WITH RECURSIVE tree(id, depth) AS (
-           SELECT :root, 0
-           UNION ALL
-           SELECT r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         )
-         SELECT id FROM tree",
-        named_params! { ":root": root },
-        |row| row.get(0),
-    )?;
-    for id in ids {
-        let Some(run) = get_workflow_run(conn, &id)? else {
-            continue;
-        };
+    let runs = get_run_tree_unenriched(conn, root)?;
+    for run in runs {
         if runkon_queue::cancel::is_held(&run, now) || is_starting(&run, now) {
             return Ok(true);
         }

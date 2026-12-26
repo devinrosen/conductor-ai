@@ -140,14 +140,7 @@ fn an_item_under_the_cap_runs_on_and_a_start_over_forgets_the_cap_that_parked_it
 /// The cap's pause in the child run `child`, before `step`, as runkon's ancestor recompute shows
 /// it on the root too (#4501).
 fn cap_pause_in(f: &Fixture, child: &str, step: &str) -> String {
-    let waiting = WaitingOn::Paused {
-        run_id: child.into(),
-        by: COST_CAP_BY.into(),
-        reason: None,
-        step: step.into(),
-        since: f.now.get().to_rfc3339(),
-    };
-    serde_json::to_string(&waiting).unwrap()
+    crate::test_helpers::paused_by(child, COST_CAP_BY, step, &f.now.get().to_rfc3339())
 }
 
 /// Add a child run of alpha#1's run, `iterate-pr`, with `status`, called by the root's step

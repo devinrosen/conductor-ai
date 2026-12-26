@@ -11,6 +11,7 @@ use crate::error::{ConductorError, Result};
 use super::helpers::{
     row_to_conductor_run, row_to_workflow_run, row_to_workflow_step, waiting_gate_step_row_mapper,
 };
+use super::wait::RUN_TREE_CTE;
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, FAILED_OR_STOPPED_SQL, RUN_COLUMNS,
     STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL,
@@ -221,6 +222,24 @@ pub(super) fn get_workflow_run_unenriched(
             row_to_conductor_run,
         )
         .optional()?)
+}
+
+/// Every run of the tree of `root` (the root and its descendants) in one query, unenriched
+/// (#4501). For a check that reads only a run's own columns, such as its owner and lease.
+pub(crate) fn get_run_tree_unenriched(
+    conn: &Connection,
+    root: &str,
+) -> Result<Vec<ConductorWorkflowRun>> {
+    query_collect(
+        conn,
+        &format!(
+            "{RUN_TREE_CTE}
+             SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE id IN (SELECT id FROM tree)"
+        ),
+        named_params! { ":root": root },
+        row_to_conductor_run,
+    )
 }
 
 /// Failed runs that are waiting for a usage window to reset (`resume_after` set),
