@@ -71,7 +71,7 @@
       "enum": ["lint", "build", "test", "device", "all"]
     },
     "stages": {
-      "description": "Each stage's outcome. `deferred` (a pass) is a device stage left for the end of the review (#4117); its `passed_on` is the commit it last passed on.",
+      "description": "Each stage's outcome. `deferred` (a pass) is a device stage left for the end of the review (#4117); its `passed_on` is the commit it last passed on. It may also be a device stage that ran only its early check, `run_early` (#4470), with a note starting `early:`.",
       "type": "array",
       "items": {
         "type": "object",

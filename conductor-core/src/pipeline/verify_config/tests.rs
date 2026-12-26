@@ -1143,6 +1143,7 @@ fn test_when_entries_parse_in_order_with_repeat_defaulting_to_1() {
                 stage: Stage::Test,
                 reader: None,
                 timeout: None,
+                run_early: None,
             },
             TestWhen {
                 paths: v(&["docs/"]),
@@ -1151,6 +1152,7 @@ fn test_when_entries_parse_in_order_with_repeat_defaulting_to_1() {
                 stage: Stage::Test,
                 reader: None,
                 timeout: None,
+                run_early: None,
             },
         ]
     );
@@ -1982,6 +1984,102 @@ fn test_when_stage_must_be_test_or_device() {
         Some(4),
         "got `simulator`",
     );
+}
+
+// --- run_early (#4470) ------------------------------------------------------------------
+
+#[test]
+fn test_when_run_early_is_accepted_with_the_device_stage_in_either_order() {
+    let c = ok(r#"[[test_when]]
+paths = ["App/**"]
+stage = "device"
+run = "ui-test.sh"
+run_early = "ui-test.sh --only-touched"
+
+[[test_when]]
+paths = ["Kit/**"]
+run_early = "kit-test.sh --smoke"
+run = "kit-test.sh"
+stage = "device"
+
+[[test_when]]
+paths = ["web/**"]
+run = "bun test"
+"#);
+    assert_eq!(
+        c.test_when[0].run_early.as_deref(),
+        Some("ui-test.sh --only-touched")
+    );
+    assert_eq!(c.test_when[0].run, "ui-test.sh");
+    assert_eq!(
+        c.test_when[1].run_early.as_deref(),
+        Some("kit-test.sh --smoke")
+    );
+    assert_eq!(c.test_when[1].stage, Stage::Device);
+    assert_eq!(c.test_when[2].run_early, None);
+}
+
+#[test]
+fn test_when_run_early_is_refused_without_the_device_stage() {
+    // No stage: the default, test.
+    rejects(
+        "[[test_when]]
+paths = ["a/**"]
+run = "x"
+run_early = "y"
+",
+        Some(4),
+        "[[test_when]] `run_early` needs `stage = \"device\"`",
+    );
+    rejects(
+        "[[test_when]]
+paths = ["a/**"]
+run_early = "y"
+run = "x"
+stage = "test"
+",
+        Some(3),
+        "`run_early` needs `stage = \"device\"`",
+    );
+}
+
+#[test]
+fn test_when_run_early_is_refused_blank() {
+    rejects(
+        "[[test_when]]
+paths = ["a/**"]
+run = "x"
+stage = "device"
+run_early = "  "
+",
+        Some(5),
+        "[[test_when]] `run_early` must not hold an empty command",
+    );
+    rejects(
+        "[[test_when]]
+paths = ["a/**"]
+run = "x"
+stage = "device"
+run_early = 3
+",
+        Some(5),
+        "`run_early` must be a string",
+    );
+}
+
+#[test]
+fn run_early_is_refused_on_a_commands_command() {
+    for key in ["device", "test"] {
+        rejects(
+            &format!("[commands]
+{key} = [
+  {{ run = "x", run_early = "y" }},
+]
+"),
+            Some(3),
+            "`run_early` is a [[test_when]] key (with `stage = \"device\"`); a [commands] command takes run, reader and timeout",
+        );
+    }
 }
 
 #[test]

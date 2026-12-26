@@ -259,6 +259,33 @@ fn verification_names_the_commit_a_deferred_device_stage_last_passed_at() {
 }
 
 #[test]
+fn verification_names_the_early_device_check_and_that_the_full_one_is_still_to_run() {
+    let note = "early: ran the early check `./ui-test.sh --only-touched`; the full one \
+                (`./ui-test.sh`) runs at approval";
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"},
+            {"name": "test_when (early): ./ui-test.sh --only-touched", "status": "pass", "summary": "ok"}
+        ], "stages": [
+            {"stage": "build", "status": "pass", "seconds": 3},
+            {"stage": "device", "status": "deferred", "seconds": 40, "note": note,
+             "passed_on": "0123456789abcdef0123456789abcdef01234567"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - build: ok\n- test_when (early): ./ui-test.sh --only-touched: ok\n\
+         `verify-device` ran only its early check, which isn't a pass of the stage: ran the \
+         early check `./ui-test.sh --only-touched`; the full one (`./ui-test.sh`) runs at \
+         approval."
+    );
+}
+
+#[test]
 fn verification_says_a_deferred_device_stage_has_not_passed_yet() {
     let v = entry(
         "verify",

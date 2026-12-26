@@ -71,6 +71,9 @@
 #                                  # first failure; else record it as skipped. Repeatable;
 #                                  # top-level, not under [commands]. verify.sh reads the
 #                                  # entries, matched, from vc_plan; vc_load sets no variable
+#   run_early = "./ui-test.sh -q"  # conductor 0.47.0+ (#4470), only with stage = "device":
+#                                  # what ticket-to-pr's first verify runs in place of `run`;
+#                                  # not a pass of the stage, so `run` still runs at approval
 #   [review]                       # detect-file-types.sh only (#3628)
 #   code_extensions = ["swift"]    # extensions without the dot that count as code; replaces
 #                                  # the default rs ts tsx js css. An empty array: none
