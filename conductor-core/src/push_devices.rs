@@ -295,8 +295,13 @@ mod tests {
             t0(),
         )
         .unwrap();
-        conn.execute("UPDATE push_devices SET environment = 'staging'", [])
-            .unwrap();
+        // The table's CHECK refuses 'staging'; a row from a newer schema would get past it.
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON; \
+             UPDATE push_devices SET environment = 'staging'; \
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
         let device = list(&conn).unwrap().remove(0);
         assert!(!device.takes(KIND_IDLE));
         assert!(device.kinds.is_empty());
