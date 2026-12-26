@@ -12,8 +12,8 @@ use super::AgentManager;
 /// workflow's rollup row under its parent workflow's rollup row. A child workflow's rollup
 /// row has no `parent_run_id`, so without the second step its steps would form a separate
 /// tree. Each step probes an index per node (`idx_agent_runs_parent`,
-/// `idx_workflow_runs_parent`, `idx_workflow_runs_parent_wf`), so a walk costs the size of
-/// the tree, not of the run history.
+/// `idx_workflow_runs_parent`, `idx_workflow_runs_parent_workflow_run_id`), so a walk costs the
+/// size of the tree, not of the run history.
 fn run_tree_steps(cte: &str, node_col: &str, carry: &str) -> String {
     format!(
         "SELECT {carry}a.id FROM agent_runs a JOIN {cte} t ON a.parent_run_id = t.{node_col} \
