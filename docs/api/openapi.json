@@ -11828,10 +11828,7 @@
             "schema": {
               "maximum": 50,
               "minimum": 1,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           }
         ],
