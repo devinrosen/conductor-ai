@@ -1,5 +1,5 @@
 //! The counts `conductor statusline` shows (#4012): what needs a person, what runs, and the
-//! queue's size and state, across all repos.
+//! queue's size and state, across all repos; and, when conductor is idle, why (#4044).
 //!
 //! Everything is read from the database, each part at one moment, so a count can be one poll ahead
 //! of another. Unlike the lists they come from, a read that fails is an error: a status line shows
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::Result;
+use crate::idle::{read_idle_with, IdleReason};
 use crate::needs_you::open_request_kinds;
 use crate::queue::runner::runner_status_with;
 use crate::queue::{list_live_items, QueueState, RunnerStatus};
@@ -30,6 +31,20 @@ pub struct StatuslineCounts {
     pub running: u32,
     /// The queue, `None` when no item is unfinished.
     pub queue: Option<QueueCounts>,
+    /// Why conductor is idle, in its idle spell; `None` while busy, and when there is nothing to
+    /// do with an empty queue (the line has nothing to say then). Missing in a cache file written
+    /// before it was added.
+    #[serde(default)]
+    pub idle: Option<IdleWord>,
+}
+
+/// Conductor's idle spell in short.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleWord {
+    pub reason: IdleReason,
+    /// For `usage_limit`: when the usage window resets (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
 }
 
 /// The milestone queue in short.
@@ -99,9 +114,11 @@ fn read_counts_at(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<StatuslineCounts> {
+    let queue = queue_counts(conn, now, alive)?;
     let mut counts = StatuslineCounts {
         running: count_running_root_runs(conn)?,
-        queue: queue_counts(conn, now, alive)?,
+        idle: idle_word(conn, config, now, alive, queue.is_none())?,
+        queue,
         ..StatuslineCounts::default()
     };
     for kind in open_request_kinds(conn, config)? {
@@ -112,6 +129,28 @@ fn read_counts_at(
         }
     }
     Ok(counts)
+}
+
+/// The idle reason, from the spell the pollers keep, else, with none polling, from the live state
+/// ([`read_idle_with`]'s fallback). `None` while busy, and for nothing to do with an empty queue.
+fn idle_word(
+    conn: &Connection,
+    config: &Config,
+    now: DateTime<Utc>,
+    alive: &dyn Fn(u32) -> bool,
+    queue_empty: bool,
+) -> Result<Option<IdleWord>> {
+    let status = read_idle_with(conn, config, now, true, alive)?;
+    let Some(reason) = status.reason.filter(|_| status.idle) else {
+        return Ok(None);
+    };
+    if reason == IdleReason::NothingToDo && queue_empty {
+        return Ok(None);
+    }
+    let resets_at = status
+        .details
+        .and_then(|mut details| details.remove("resets_at"));
+    Ok(Some(IdleWord { reason, resets_at }))
 }
 
 fn queue_counts(
@@ -275,6 +314,58 @@ mod tests {
 
         runner(&conn, 1);
         assert_eq!(word(&conn), RunnerWord::Stopped, "stopped before paused");
+    }
+
+    fn idle(conn: &Connection) -> Option<IdleWord> {
+        counts(conn).idle
+    }
+
+    #[test]
+    fn the_idle_reason_is_counted_when_idle() {
+        let conn = setup_db();
+        assert_eq!(
+            idle(&conn),
+            None,
+            "nothing to do with an empty queue says nothing"
+        );
+
+        let failed = item(&conn, "8", QueueState::Pending);
+        queue::park_item(&conn, &failed, "boom", ParkedFrom::Run, None, None, None).unwrap();
+        assert_eq!(
+            idle(&conn),
+            Some(IdleWord {
+                reason: IdleReason::NeedsYou,
+                resets_at: None
+            })
+        );
+
+        // A run that runs: busy.
+        run(&conn, "root", "ticket-to-pr", "running", None);
+        assert_eq!(idle(&conn), None);
+    }
+
+    #[test]
+    fn a_usage_limit_gives_its_reset() {
+        let conn = setup_db();
+        item(&conn, "1", QueueState::Pending);
+        runner(&conn, RUNNER_PID);
+        let until = t0() + chrono::Duration::hours(1);
+        hold(&conn, until);
+        assert_eq!(
+            idle(&conn),
+            Some(IdleWord {
+                reason: IdleReason::UsageLimit,
+                resets_at: Some(until.to_rfc3339())
+            })
+        );
+    }
+
+    #[test]
+    fn a_cache_written_before_idle_still_reads() {
+        let old = r#"{"decide":1,"answer":0,"fix":0,"running":2,"queue":null}"#;
+        let got: StatuslineCounts = serde_json::from_str(old).unwrap();
+        assert_eq!(got.idle, None);
+        assert_eq!(got.running, 2);
     }
 
     #[test]

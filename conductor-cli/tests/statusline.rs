@@ -208,3 +208,28 @@ fn nothing_to_show_is_an_empty_line() {
     let _conn = open_test_db_file(&db_file(home.path()));
     assert_eq!(stdout(command(home.path(), &[])), "\n");
 }
+
+/// With nothing running and a failed queue item, the idle reason takes the queue's place, though
+/// no server or TUI keeps the idle spell (#4044).
+#[test]
+fn idle_shows_its_reason_in_place_of_the_queue() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&db_file(home.path()));
+    insert_test_repo(&conn, "r1", "test-repo", "/tmp/repo");
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets("r1", &[make_ticket("1", "one")])
+        .unwrap();
+    let ticket = syncer.get_by_source_id("r1", "1").unwrap();
+    let repo = queue::find_repo(&conn, &Config::default(), "test-repo").unwrap();
+    let added = queue::add_items(&conn, &repo, &[ticket], "main", "ticket-to-pr")
+        .unwrap()
+        .added;
+    let from = queue::ParkedFrom::Run;
+    queue::park_item(&conn, &added[0].id, "boom", from, None, None, None).unwrap();
+
+    assert_eq!(
+        stdout(command(home.path(), &["--no-color"])),
+        "● 1 fix  │  idle · needs you\n"
+    );
+}

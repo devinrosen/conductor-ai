@@ -86,6 +86,7 @@ conductor-core/src/db/migrations/workflow_tables_tests.rs
 conductor-core/src/db/mod.rs
 conductor-core/src/db/query_plan/tests.rs
 conductor-core/src/db/seed.rs
+conductor-core/src/idle.rs
 conductor-core/src/needs_you.rs
 conductor-core/src/notify/anomalies.rs
 conductor-core/src/queue/already_fixed.rs
