@@ -317,6 +317,20 @@ The routes of 0.42 are gone:
 - **The queue's own state** is in `/api/queue`: join it by `ticket_id`, which is `null` for an issue that the ticket sync hasn't seen. What the queue waits for comes from the [ticket sync](../queue.md#when-a-blocker-counts-as-done), not from here.
 - **Servers with these routes** have an `api` of 5 or more in `GET /health`.
 
+### Idle
+
+`GET /api/idle` says whether conductor is idle, and why, so that a client that stays connected (a desktop app) can tell a person when no work is being done, without a notification for each event. It reads the database only.
+
+```json
+{"idle":true,"since":"2026-12-26T18:02:11.204+00:00","reason":"needs_you","title":"Idle · needs you","body":"example-repo#42 failed: failed at verify: 2 tests fail. 3 more tickets wait on it.","url":"https://github.com/example-org/example-repo/issues/42","details":{"request_kind":"failed","subject":"example-repo#42","ticket_url":"https://github.com/example-org/example-repo/issues/42","asks":"The work failed: retry it, or decide what to do.","waiting":"3","run_id":"01KKFYDVE7F0X5KPR9Q7CX6SJ3"}}
+```
+
+- **Idle** means no workflow run does work, root or child, from the queue or started by hand, and no queue item starts one. A run that waits at a gate or for a usage reset does no work.
+- **A spell.** Idle counts once it has lasted `[notifications] idle_after_secs` in `config.toml` (default 180). Before that, and while anything runs, the answer is `{"idle":false}`.
+- **`since`** is when the spell began. It stays the same for as long as the spell lasts, also after the server restarts: a client that has told about that `since` already doesn't tell again.
+- **`reason`** is the first that applies: `needs_you`, `queue_done`, `usage_limit`, `runner_stopped` or `nothing_to_do`. It can change inside a spell. `title`, `body`, `url` and `details` are those of the `conductor.idle` hook event ([Notification hooks](../notification-hooks.md#conductoridle-and-conductorbusy)); each value in `details` is a string.
+- **`/api/events` sends `idle_changed`** within a few seconds when a spell begins and when it ends, whichever process saw it (the server or the TUI). Like `queue_changed` it has no details: fetch `/api/idle` again. A change of reason inside a spell sends none. Events aren't replayed, so also fetch after connecting and after a `lagged` event, and compare `since` with the spell you know.
+
 ### Request timings
 
 The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost, reports them since the server started:

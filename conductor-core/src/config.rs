@@ -112,7 +112,7 @@ impl AutoStartAgent {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -128,6 +128,28 @@ pub struct NotificationConfig {
     /// `session.idle` notification settings for interactive sessions.
     #[serde(default)]
     pub session_idle: SessionIdleNotificationConfig,
+    /// Seconds conductor must stay idle (no run and no queue item doing work) before the idle
+    /// spell counts: `conductor.idle` fires, `GET /api/idle` reports it and the status line
+    /// shows it (#4044). The gap between one item ending and the next starting stays under it.
+    /// `0` counts the spell at the first idle poll.
+    #[serde(default = "default_idle_after_secs")]
+    pub idle_after_secs: u64,
+}
+
+fn default_idle_after_secs() -> u64 {
+    180
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workflows: None,
+            web_url: None,
+            session_idle: SessionIdleNotificationConfig::default(),
+            idle_after_secs: default_idle_after_secs(),
+        }
+    }
 }
 
 /// `[notifications.session_idle]`: when an interactive session that finished a turn

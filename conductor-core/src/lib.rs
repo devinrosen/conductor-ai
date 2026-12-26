@@ -43,6 +43,7 @@ pub mod github_app;
 pub mod github_deps;
 pub(crate) mod graph;
 pub mod hooks;
+pub mod idle;
 pub mod infer;
 pub mod issue_source;
 pub mod jira_acli;
