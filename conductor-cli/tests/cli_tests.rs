@@ -6585,7 +6585,7 @@ fn an_agents_queue_commands_need_the_mode_and_the_policy() {
         .is_none());
 
     // And the retry.
-    agent(&["queue", "retry", "r#8"]).success();
+    agent(&["queue", "retry", "r#8", "--start-over"]).success();
     assert!(!parked());
 }
 
@@ -6799,7 +6799,7 @@ fn a_persons_queue_commands_are_never_refused() {
         "a person's hours stand"
     );
     person(&["queue", "fixing", "r#8", "--clear"]).success();
-    person(&["queue", "retry", "r#8"]).success();
+    person(&["queue", "retry", "r#8", "--start-over"]).success();
     assert_ne!(
         queue::resolve_item(&conn, "r#8").unwrap().state,
         QueueState::Parked

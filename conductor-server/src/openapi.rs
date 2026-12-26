@@ -645,13 +645,14 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 6] = [
+    const OWN_QUEUE_PATHS: [&str; 7] = [
         "/api/queue/milestone-report",
         "/api/queue/report",
         "/api/queue/recap",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
         "/api/queue/{item_id}/recheck",
+        "/api/queue/watch-mode",
     ];
 
     /// The queue's routes that are runkon's.
@@ -918,7 +919,7 @@ mod tests {
             );
             changes += usize::from(op.method != "get");
         }
-        assert_eq!(changes, 16);
+        assert_eq!(changes, 17);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).

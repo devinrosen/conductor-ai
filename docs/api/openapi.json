@@ -11348,6 +11348,13 @@
             "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "description": "The body isn't a mode, or has an unknown field"
           },
           "500": {

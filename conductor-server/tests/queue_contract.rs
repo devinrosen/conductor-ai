@@ -174,6 +174,7 @@ async fn get_queue_has_the_fields_of_the_cli() {
         "runner": queue["runner_status"],
         "items": details,
         "in_flight": queue["in_flight"],
+        "watch_mode": queue["watch_mode"],
     });
     let cli = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-cli");
     let mut goldens = Goldens::compare_only(cli, "queue_contract");

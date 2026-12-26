@@ -82,6 +82,13 @@ pub(crate) mod tests {
     /// agents aren't those of another test run.
     pub(crate) fn spend(conn: &Connection, run: &str, cost: f64) {
         let parent = format!("{run}-agent");
+        // The parent and the cost row have no worktree, so that foreign keys can be on.
+        conn.execute(
+            "INSERT OR IGNORE INTO agent_runs (id, worktree_id, prompt, status, started_at) \
+             VALUES (?1, NULL, 'p', 'completed', '2026-01-01T00:00:00Z')",
+            [&parent],
+        )
+        .unwrap();
         conn.execute(
             "UPDATE workflow_runs SET parent_run_id = ?1 WHERE id = ?2",
             [&parent, run],
@@ -89,7 +96,7 @@ pub(crate) mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, \
-             cost_usd, parent_run_id) VALUES (?1, 'w', 'p', 'completed', \
+             cost_usd, parent_run_id) VALUES (?1, NULL, 'p', 'completed', \
              '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', ?2, ?3)",
             rusqlite::params![crate::new_id(), cost, parent],
         )

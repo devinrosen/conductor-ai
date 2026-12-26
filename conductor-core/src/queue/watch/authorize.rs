@@ -417,13 +417,14 @@ mod tests {
                 decide(&action, "night", &Limits::night(), Some("r"), &policy(over)).unwrap_err();
             (r.by, r.key)
         };
+        // A policy as wide as `night`, except for the keys the case sets.
         let all = |over: ModeOverride| ModeOverride {
-            answer_holds: Some(true),
-            answer_gates: Some(GateKind::ALL.to_vec()),
-            retry: Some(true),
-            fix_attempts: Some(1),
-            fix_hours: Some(1),
-            ..over
+            answer_holds: over.answer_holds.or(Some(true)),
+            answer_gates: over.answer_gates.or(Some(GateKind::ALL.to_vec())),
+            retry: over.retry.or(Some(true)),
+            fix_attempts: over.fix_attempts.or(Some(1)),
+            fix_hours: over.fix_hours.or(Some(1)),
+            cost_cap_usd: over.cost_cap_usd,
         };
         let policy_key = |key: &str| (RefusedBy::Policy, key.to_string());
         assert_eq!(

@@ -445,9 +445,10 @@ mod tests {
         for (tool, _) in TOOLS {
             let (_f, c, run_id) = item_at_gate(GateIn::MergeRun);
             // Ticket 1's child run waits at a gate too, and its ticket run had one answered.
+            // Pushback gates, like the one `seed_item_at_gate` makes: an agent may answer those.
             let gate = |id: &str, run: &str| {
                 let at = "2026-01-01T00:01:00Z";
-                th::insert_test_approval_gate(&c.conn, id, run, 2, at, "waiting", None, None, None);
+                th::insert_test_pushback_gate(&c.conn, id, run, 2, at, "waiting", None, None, None);
             };
             gate("second", "child-1");
             gate("answered", "run-1");

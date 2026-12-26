@@ -368,7 +368,7 @@ pub struct WatchModeRequest {
         (status = 200, description = "The mode is set and in force at once", body = queue::watch::WatchModeStatus),
         (status = 400, description = "An unknown mode, which `error` names with the modes there are, or a `for` that isn't a duration", body = ErrorResponse),
         (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
-        (status = 422, description = "The body isn't a mode, or has an unknown field"),
+        (status = 422, description = "The body isn't a mode, or has an unknown field", body = String, content_type = "text/plain"),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
