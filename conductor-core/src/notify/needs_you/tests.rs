@@ -89,16 +89,7 @@ fn agent_wait(conn: &Connection, at: DateTime<Utc>, ignored: &[String]) -> Strin
 }
 
 fn answer_gate(conn: &Connection) {
-    conn.execute(
-        "UPDATE workflow_run_steps SET status = 'completed' WHERE id = 'g1-gate'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE workflow_runs SET status = 'running' WHERE id = 'g1'",
-        [],
-    )
-    .unwrap();
+    crate::waits::test_support::answer_gate(conn, "g1-gate", "g1");
 }
 
 fn poll(
