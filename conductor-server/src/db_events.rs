@@ -833,6 +833,72 @@ mod tests {
     }
 
     #[test]
+    fn queue_watcher_ignores_the_order_of_cost_rows_and_reports_a_new_cost() {
+        use conductor_core::test_helpers::insert_test_wf_run;
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        // A running ticket run with a child run, each with its own synthetic agent parent.
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        insert_test_wf_run(&conn, "child1", "iterate-pr", "running", None);
+        conn.execute_batch(
+            "INSERT INTO agent_runs (id, prompt, status, started_at) VALUES \
+               ('run1-agent', 'p', 'running', '2026-01-01T00:00:00Z'), \
+               ('child1-agent', 'p', 'running', '2026-01-01T00:00:00Z'); \
+             UPDATE workflow_runs SET parent_run_id = 'run1-agent' WHERE id = 'run1'; \
+             UPDATE workflow_runs SET parent_run_id = 'child1-agent', \
+               parent_workflow_run_id = 'run1' WHERE id = 'child1';",
+        )
+        .unwrap();
+        queue::set_run(&conn, &item, "run1").unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Running, None).unwrap();
+        // Costs whose f64 sum depends on their order, all starting at the same time.
+        let record = |costs: &[(&str, f64)]| {
+            for (parent, cost) in costs {
+                conductor_core::test_helpers::insert_test_costed_agent_run(
+                    &conn,
+                    &conductor_core::new_id(),
+                    parent,
+                    *cost,
+                );
+            }
+        };
+        let costs = [
+            ("run1-agent", 0.1),
+            ("child1-agent", 0.2),
+            ("run1-agent", 0.3),
+        ];
+        record(&costs);
+
+        let cfg = Config::default();
+        let now = t0();
+        let mut watcher = QueueWatcher::default();
+        let mut changed = || match watcher.poll_at(&conn, &cfg, now).unwrap() {
+            Some(ConductorEvent::QueueChanged {}) => true,
+            None => false,
+            Some(other) => panic!("unexpected event {other:?}"),
+        };
+        assert!(!changed(), "the first poll is the baseline");
+
+        // The same costs again, stored in the other order, so they come back in another one.
+        conn.execute(
+            "DELETE FROM agent_runs WHERE cost_usd IS NOT NULL AND parent_run_id IN \
+             ('run1-agent', 'child1-agent')",
+            [],
+        )
+        .unwrap();
+        let mut reversed = costs;
+        reversed.reverse();
+        record(&reversed);
+        for i in 0..20 {
+            assert!(!changed(), "poll {i}: only the order of the rows differs");
+        }
+
+        record(&[("child1-agent", 0.05)]);
+        assert!(changed(), "an agent run added a cost");
+        assert!(!changed());
+    }
+
+    #[test]
     fn a_failed_queue_poll_keeps_the_baseline() {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);

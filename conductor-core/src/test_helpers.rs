@@ -447,6 +447,19 @@ pub fn insert_test_agent_run_with(conn: &Connection, run: &TestAgentRun<'_>) {
     .unwrap();
 }
 
+/// Insert a completed `agent_runs` row that cost `cost` USD, under the run `parent_run_id`.
+/// It has no worktree, so tests can use it with foreign keys on. All rows start and end at
+/// the same times, so only `cost` tells them apart.
+pub fn insert_test_costed_agent_run(conn: &Connection, id: &str, parent_run_id: &str, cost: f64) {
+    conn.execute(
+        "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, \
+         cost_usd, parent_run_id) VALUES (?1, NULL, 'p', 'completed', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', ?2, ?3)",
+        rusqlite::params![id, cost, parent_run_id],
+    )
+    .unwrap();
+}
+
 /// Insert a plan step for `run_id`, as conductor did before 0.30.0. Nothing writes plans any
 /// more, so this is how tests build an old run that has one.
 pub fn insert_test_plan_step(
