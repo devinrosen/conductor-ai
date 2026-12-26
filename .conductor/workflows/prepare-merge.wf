@@ -202,8 +202,12 @@ workflow prepare-merge {
   // device_on_base_note goes to post-verification and the merge gate: the suites run on the base
   // branch every N merges and last passed for this PR at a named commit. Any doubt, a dry run or a
   // conductor older than 0.47.0 emits nothing, and the stage runs as before. It runs here, after
-  // every step that can push (iterate-pr, review-pr, resolve-base-conflict, note-fix), so it
-  // decides for the head the rest of the run checks.
+  // the steps that push before the checks (iterate-pr, review-pr, resolve-base-conflict,
+  // note-fix), so it decides for the head at this point. It does not run again after the
+  // auto_fix path (fix-failed-verification, reverify-acceptance-fix): a fix pushed there is
+  // checked by fix-failed-verification's own verify, which doesn't pass VERIFY_DEVICE_ON_BASE and
+  // so runs the device stage on the fix. The device_on_base_note stays as computed here, and names
+  // the commit the device suites last passed for the head at this point, not for that fix.
   script device-on-base {
     run = ".conductor/scripts/device-on-base"
     env = { BASE_BRANCH = "{{base_branch}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }

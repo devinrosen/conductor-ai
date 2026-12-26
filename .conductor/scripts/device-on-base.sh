@@ -4,7 +4,7 @@
 #
 # With `[queue.branch_suites]` (#4491) the milestone queue runs verify's device stage on a base
 # branch after every N of its merges into it. prepare-merge runs this step before device-pending,
-# after every step that can push, and merge-prepared after a base merge. When it emits the
+# after the steps that push before the checks, and merge-prepared after a base merge. When it emits the
 # device_on_base marker they don't run the device stage around this merge: prepare-merge skips
 # device-pending (and the verify-at-approval-review it would call) and merged-suites (PART=device);
 # merge-prepared skips the device-stage [[test_when]] entries of merged-base-suites
