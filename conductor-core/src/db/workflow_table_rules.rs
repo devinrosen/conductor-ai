@@ -168,8 +168,7 @@ fn a_new_conductor_column_without_the_prefix_breaks_the_names_rule() {
         "workflow_runs",
         &["id", "status", "model", "conductor_note", "foo"],
     )]);
-    let violations =
-        column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
+    let violations = column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
     assert_eq!(
         violations,
         ["workflow_runs.foo is a new conductor column without the `conductor_` prefix"]
@@ -181,8 +180,7 @@ fn a_conductor_column_with_a_runkon_name_breaks_the_names_rule() {
     // runkon-flow adds `model`, which conductor has had for long.
     let runkon = made_up(&[("workflow_runs", &["id", "model", "conductor_x"])]);
     let actual = made_up(&[("workflow_runs", &["id", "model", "conductor_x"])]);
-    let violations =
-        column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
+    let violations = column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
     assert_eq!(
         violations,
         [
@@ -196,8 +194,7 @@ fn a_conductor_column_with_a_runkon_name_breaks_the_names_rule() {
 fn a_grandfathered_column_that_is_gone_breaks_the_names_rule() {
     let runkon = made_up(&[("workflow_runs", &["id"])]);
     let actual = made_up(&[("workflow_runs", &["id"])]);
-    let violations =
-        column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
+    let violations = column_name_violations(&runkon, &actual, &[("workflow_runs", &["model"])]);
     assert_eq!(violations.len(), 1, "{violations:?}");
     assert!(violations[0].starts_with("workflow_runs.model is grandfathered"));
 }
@@ -238,10 +235,7 @@ fn source_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
             if path.file_name().is_some_and(|n| n != "target") {
                 source_files(root, &path, files);
             }
-        } else if path
-            .extension()
-            .is_some_and(|e| e == "rs" || e == "sql")
-        {
+        } else if path.extension().is_some_and(|e| e == "rs" || e == "sql") {
             files.push(path.strip_prefix(root).unwrap().to_path_buf());
         }
     }
@@ -310,7 +304,10 @@ fn an_unlisted_file_with_sql_and_a_listed_file_without_break_the_list() {
     let list = "# header\n\na.rs\nold.sql\n";
     let violations = sql_list_violations(&found, &listed(list));
     assert_eq!(violations.len(), 2, "{violations:?}");
-    assert!(violations[0].starts_with("new.rs has new SQL"), "{violations:?}");
+    assert!(
+        violations[0].starts_with("new.rs has new SQL"),
+        "{violations:?}"
+    );
     assert!(
         violations[1].starts_with("old.sql has no SQL on the workflow tables any more"),
         "{violations:?}"

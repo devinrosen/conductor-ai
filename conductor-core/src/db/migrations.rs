@@ -644,7 +644,9 @@ fn rebuild_table(tx: &Connection, table: &str, tables_sql: &str) -> Result<()> {
          WHERE hidden = 0 ORDER BY cid",
     )?;
     let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
-        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([table], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     for (name, ty, not_null, default) in &old_columns {
         if new_columns.contains(name) {

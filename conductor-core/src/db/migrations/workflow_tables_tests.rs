@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use runkon_flow::traits::schema::FLOW_SCHEMA_VERSION;
 use rusqlite::types::Value;
 use rusqlite::Connection;
-use runkon_flow::traits::schema::FLOW_SCHEMA_VERSION;
 
 use super::*;
 use crate::test_helpers::{database_of_0_46_1, TestDb};
@@ -116,7 +116,10 @@ fn a_database_of_0_46_1_keeps_its_rows_columns_triggers_and_indexes() {
             .collect();
         (workflow_rows(&conn), columns, indexes, triggers)
     };
-    assert!(rows_before.iter().all(|r| !r.is_empty()), "the fixture has rows in every table");
+    assert!(
+        rows_before.iter().all(|r| !r.is_empty()),
+        "the fixture has rows in every table"
+    );
     assert_eq!(triggers_before.len(), 2);
 
     let conn = crate::db::open_database(db.path()).unwrap();
@@ -143,9 +146,15 @@ fn a_database_of_0_46_1_keeps_its_rows_columns_triggers_and_indexes() {
         .collect();
     for (name, sql) in &indexes_before {
         if DUPLICATE_INDEXES.contains(&name.as_str()) {
-            assert!(!indexes_after.iter().any(|(n, _)| n == name), "{name} stays");
+            assert!(
+                !indexes_after.iter().any(|(n, _)| n == name),
+                "{name} stays"
+            );
         } else {
-            assert!(indexes_after.contains(&(name.clone(), sql.clone())), "{name} is gone");
+            assert!(
+                indexes_after.contains(&(name.clone(), sql.clone())),
+                "{name} is gone"
+            );
         }
     }
     for name in RUNKON_INDEXES {
@@ -153,8 +162,11 @@ fn a_database_of_0_46_1_keeps_its_rows_columns_triggers_and_indexes() {
     }
     assert_eq!(fk_violations(&conn), 0);
     // The CASCADE stays: deleting a run deletes its steps.
-    conn.execute("DELETE FROM workflow_runs WHERE id = '01MAPFIXTURECHILDRUN000001'", [])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM workflow_runs WHERE id = '01MAPFIXTURECHILDRUN000001'",
+        [],
+    )
+    .unwrap();
     let steps: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM workflow_run_steps \
