@@ -74,8 +74,8 @@ pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
     dismissed_run_refusal, drive_pending_run, execute_workflow_standalone, fill_ticket_id_input,
     final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
-    refused_run_refusal, resolve_ticket_input, resume_run_in_pools, resume_workflow,
-    resume_workflow_standalone, validate_resume_preconditions,
+    refused_in_tree, refused_run_refusal, resolve_ticket_input, resume_run_in_pools,
+    resume_workflow, resume_workflow_standalone, validate_resume_preconditions,
 };
 pub(crate) use coordinator::{engine_is_gone, ALREADY_RUNNING, RESTART_WITH_STEP};
 pub use diagram::{

@@ -2480,6 +2480,25 @@ pub fn refused_run_refusal(run: &crate::workflow::ConductorWorkflowRun) -> Optio
     })
 }
 
+/// The refusal of the run `run` or of the root of its tree, when one was refused on purpose
+/// (#4077). runkon gives every ancestor of a refused child the child's stop reason, so the root
+/// carries it too. The one gate of every resume entry point; `None` when neither was refused.
+pub fn refused_in_tree(
+    conn: &Connection,
+    run: &crate::workflow::ConductorWorkflowRun,
+) -> Result<Option<String>> {
+    if let Some(refusal) = refused_run_refusal(run) {
+        return Ok(Some(refusal));
+    }
+    if run.parent_workflow_run_id.is_none() {
+        return Ok(None);
+    }
+    let root = crate::waits::root_run_id(conn, &run.id)?;
+    Ok(super::get_workflow_run(conn, &root)?
+        .as_ref()
+        .and_then(refused_run_refusal))
+}
+
 /// Why a run that an engine runs, or is about to, can't be resumed.
 pub(crate) const ALREADY_RUNNING: &str =
     "Cannot resume a workflow run that is already running. If its process died, start the \
@@ -2628,7 +2647,7 @@ fn resume_workflow_with(
                 return Err(ConductorError::Workflow(refusal));
             }
             // A refused run would only refuse again (#4077).
-            if let Some(refusal) = refused_run_refusal(&wf_run) {
+            if let Some(refusal) = refused_in_tree(conn, &wf_run)? {
                 return Err(ConductorError::Workflow(refusal));
             }
         }
