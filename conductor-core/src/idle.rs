@@ -1094,10 +1094,13 @@ mod tests {
         assert_eq!(got.details["merged"], "3");
         assert_eq!(got.details["failed"], "0");
 
-        // A cancelled item counts as failed.
-        let cancelled = item_on(&conn, "5", "release/1.4.0");
-        set_state_at(&conn, &cancelled, QueueState::Cancelled, secs(-30));
-        assert_eq!(state(&conn, Some(&from)).body, "1.4.0: 3 merged, 1 failed.");
+        // A parked item counts as failed. (It is a person request too, which comes first in
+        // the reason, so count it through `queue_done` itself.)
+        let parked = item_on(&conn, "5", "release/1.4.0");
+        park(&conn, &parked, "boom");
+        let live = list_live_items(&conn).unwrap();
+        let done = queue_done(&conn, &live, Some(&from)).unwrap().unwrap();
+        assert_eq!((done.merged, done.failed), (3, 1));
 
         // Nothing finished since the busy stretch began: not done.
         let later = secs(-10).to_rfc3339();
