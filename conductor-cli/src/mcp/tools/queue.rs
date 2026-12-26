@@ -1984,7 +1984,12 @@ mod tests {
     #[test]
     fn an_agents_retry_needs_retry_in_the_mode_and_the_policy() {
         let (f, c) = with_a_failed_item();
-        let retry = || tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "action": "start_over"})));
+        let retry = || {
+            tool_queue_retry(
+                &c,
+                &args(json!({"ticket": "alpha#1", "action": "start_over"})),
+            )
+        };
         let state = || queue::resolve_item(&c.conn, "alpha#1").unwrap().state;
 
         conductor_core::test_helpers::set_watch_mode(&c.conn, "off");
