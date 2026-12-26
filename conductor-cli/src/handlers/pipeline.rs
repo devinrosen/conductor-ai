@@ -86,7 +86,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             proof_files,
             repo,
             config,
-        } => handle_device_on_base(&base, proof_files.as_deref(), repo.as_deref(), config.as_deref()),
+        } => handle_device_on_base(
+            &base,
+            proof_files.as_deref(),
+            repo.as_deref(),
+            config.as_deref(),
+        ),
         PipelineCommands::AcceptanceChecks {
             part,
             base,
@@ -1861,8 +1866,11 @@ mod tests {
             );
         }
         let device = Some(VerifyStageArg::Device);
-        for (summary, defer, early) in [(false, true, false), (false, false, true), (true, false, false)]
-        {
+        for (summary, defer, early) in [
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
             let stage = if summary { None } else { device };
             assert_eq!(
                 handle_verify(stage, summary, defer, early, true, None, None, None, None).unwrap(),

@@ -16,7 +16,8 @@ run = "true"
 stage = "device"
 "#;
 
-const SETTING: &str = "[queue.branch_suites]\nmerges_between_runs = 3\nbase_branch = \"release/*\"\n";
+const SETTING: &str =
+    "[queue.branch_suites]\nmerges_between_runs = 3\nbase_branch = \"release/*\"\n";
 
 const BASE: &str = "release/x";
 
@@ -97,7 +98,15 @@ impl Repos {
         );
         git(
             &main,
-            &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap(), BASE],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                wt.to_str().unwrap(),
+                BASE,
+            ],
         );
         let r = Repos {
             _dir: dir,
@@ -167,7 +176,10 @@ impl Repos {
         assert!(r.passed, "{}", r.context);
         let p = self.head();
         let store = Store::open(&self.wt).unwrap();
-        assert_eq!(memo::last_pass(&store, Stage::Device).as_deref(), Some(p.as_str()));
+        assert_eq!(
+            memo::last_pass(&store, Stage::Device).as_deref(),
+            Some(p.as_str())
+        );
         p
     }
 
@@ -210,7 +222,11 @@ fn without_the_setting_the_suites_run() {
     r.merge_base();
     let d = r.decide(&[]);
     assert!(!d.on_base);
-    assert!(d.reason.contains("no [queue.branch_suites]"), "{}", d.reason);
+    assert!(
+        d.reason.contains("no [queue.branch_suites]"),
+        "{}",
+        d.reason
+    );
     assert!(d.note.is_empty());
 }
 
@@ -242,7 +258,11 @@ fn the_setting_is_read_from_the_registered_checkout_not_the_prs_tree() {
     );
     let d = r.decide(&[]);
     assert!(!d.on_base);
-    assert!(d.reason.contains("no [queue.branch_suites]"), "{}", d.reason);
+    assert!(
+        d.reason.contains("no [queue.branch_suites]"),
+        "{}",
+        d.reason
+    );
 }
 
 #[test]
@@ -322,7 +342,11 @@ fn an_early_check_alone_is_no_device_pass() {
     r.merge_base();
     let d = r.decide(&[]);
     assert!(!d.on_base);
-    assert!(d.reason.contains("early check doesn't count"), "{}", d.reason);
+    assert!(
+        d.reason.contains("early check doesn't count"),
+        "{}",
+        d.reason
+    );
 }
 
 #[test]
@@ -440,13 +464,25 @@ fn verify_on_base_runs_build_lint_and_test_but_not_the_device_suites_and_keeps_n
     assert_eq!(device.status, "on_base");
     assert_eq!(device.passed_on.as_deref(), Some(p.as_str()));
     let note = device.note.clone().unwrap_or_default();
-    assert!(note.contains("every 3 merges") && note.contains(&p[..12]), "{note}");
+    assert!(
+        note.contains("every 3 merges") && note.contains(&p[..12]),
+        "{note}"
+    );
     assert!(out.context.contains(ON_BASE_LINE), "{}", out.context);
     let store = Store::open(&r.wt).unwrap();
-    assert!(store.read(&head, Stage::Device).is_none(), "no device record");
-    assert!(store.read(&head, Stage::Build).is_some(), "the build stage is kept");
+    assert!(
+        store.read(&head, Stage::Device).is_none(),
+        "no device record"
+    );
+    assert!(
+        store.read(&head, Stage::Build).is_some(),
+        "the build stage is kept"
+    );
     // The last device pass is still P's: on_base is no pass of the stage.
-    assert_eq!(memo::last_pass(&store, Stage::Device).as_deref(), Some(p.as_str()));
+    assert_eq!(
+        memo::last_pass(&store, Stage::Device).as_deref(),
+        Some(p.as_str())
+    );
     let v = serde_json::to_value(&out).unwrap();
     let source = ScriptSource {
         shown: ".conductor/scripts/verify".to_string(),

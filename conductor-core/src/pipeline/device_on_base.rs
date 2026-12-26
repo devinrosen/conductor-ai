@@ -133,8 +133,17 @@ fn first_covered<'a>(paths: &'a str, cfg: &VerifyConfig) -> Option<&'a str> {
 
 /// The paths that differ between `from` and `to`; `Err` names the failure.
 fn diff_names(repo: &Path, from: &str, to: &str) -> Result<String, String> {
-    git_out(repo, &["diff", "--name-only", "--no-renames", from, to, "--"])
-        .ok_or_else(|| format!("git could not diff {} and {}", memo::short(from), memo::short(to)))
+    git_out(
+        repo,
+        &["diff", "--name-only", "--no-renames", from, to, "--"],
+    )
+    .ok_or_else(|| {
+        format!(
+            "git could not diff {} and {}",
+            memo::short(from),
+            memo::short(to)
+        )
+    })
 }
 
 /// The tree git's automatic merge makes of `p1` and `p2`, conflict markers and all: `Err`

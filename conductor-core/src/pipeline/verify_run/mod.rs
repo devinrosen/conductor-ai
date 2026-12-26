@@ -498,12 +498,8 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             && found.is_none()
             && run.device_has_work()
         {
-            let d = crate::pipeline::device_on_base::decide(
-                &opts.repo,
-                &opts.config,
-                &opts.base,
-                &[],
-            );
+            let d =
+                crate::pipeline::device_on_base::decide(&opts.repo, &opts.config, &opts.base, &[]);
             if !d.on_base {
                 run.progress.warn(&format!(
                     "the device stage runs here, not on the base branch: {}",
