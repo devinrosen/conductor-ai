@@ -306,6 +306,17 @@ pub fn database_of_0_42_0(path: &Path) -> Connection {
     conn
 }
 
+/// Make the new file at `path` a database of conductor 0.46.1 and return the connection that made
+/// it. Nothing has migrated it yet. On top of the rows of 0.42.0 it has a waiting run with trigger
+/// `hook` and its child run, a foreach step with a fan-out item, an actor step, a waiting gate
+/// step, a usage row and a wait row, with conductor's own columns filled in.
+pub fn database_of_0_46_1(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("db/migrations/fixtures/v0_46_1.sql"))
+        .unwrap();
+    conn
+}
+
 /// Insert a single repo row. `id`, `slug`, and `local_path` are the only values
 /// that differ across call sites; other fields use test defaults.
 pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &str) {
@@ -516,10 +527,7 @@ pub fn assert_steps_looked_up_by_run(conn: &Connection, sql: &str) {
         .unwrap();
     let uses = |index: &str| plan.iter().any(|l| l.contains(index));
     assert!(uses("idx_workflow_run_steps_run "), "{sql}: {plan:?}");
-    assert!(
-        !uses("idx_workflow_run_steps_status_gate"),
-        "{sql}: {plan:?}"
-    );
+    assert!(!uses("idx_steps_status_gate"), "{sql}: {plan:?}");
 }
 
 /// runkon's wake counter (`runkon_wake`), which a write raises when it can let queue work start.

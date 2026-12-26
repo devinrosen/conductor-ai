@@ -3903,6 +3903,13 @@ fn pipeline_schema_versions_prints_every_schema_and_opens_no_database() {
         .iter()
         .map(|s| format!("{}\t{}\t{}\n", s.name, s.table, s.version))
         .collect();
+    // runkon-flow's schema, which conductor migrates and checks from migration 117 on (#4418).
+    assert!(
+        expected
+            .lines()
+            .any(|l| l.starts_with("runkon-flow\trunkon_flow_schema_versions\t")),
+        "{expected}"
+    );
 
     conductor_cmd(home.path())
         .args(["pipeline", "schema-versions"])

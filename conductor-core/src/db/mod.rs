@@ -5,6 +5,8 @@ pub(crate) mod record;
 pub mod seed;
 pub mod statements;
 pub(crate) mod trace;
+#[cfg(test)]
+mod workflow_table_rules;
 
 pub use statements::{current_statement_sink, with_statement_sink};
 
@@ -173,7 +175,8 @@ pub fn open_current_database_read_only(path: &Path, busy_timeout: Duration) -> R
     }
     if !migrations::runkon_schemas_are_current(&conn)? {
         return Err(ConductorError::Schema(
-            "The queue's tables aren't at the version this binary needs yet".to_string(),
+            "runkon's tables (queue, pool, workflow) aren't at the version this binary needs yet"
+                .to_string(),
         ));
     }
     Ok(conn)
@@ -699,9 +702,11 @@ mod runkon_schema_tests {
 
     use super::*;
 
-    const TABLES: [&str; 2] = [
-        "runkon_queue_schema_versions",
-        "runkon_pool_schema_versions",
+    /// Each runkon store's crate and version table.
+    const STORES: [(&str, &str); 3] = [
+        ("runkon-queue", "runkon_queue_schema_versions"),
+        ("runkon-pool", "runkon_pool_schema_versions"),
+        ("runkon-flow", "runkon_flow_schema_versions"),
     ];
 
     /// A database with both runkon stores' tables, at the versions this build knows.
@@ -743,7 +748,7 @@ mod runkon_schema_tests {
 
     #[test]
     fn a_newer_runkon_schema_is_refused() {
-        for table in TABLES {
+        for (name, table) in STORES {
             let dir = tempfile::tempdir().unwrap();
             let path = database(&dir);
             make_newer(&path, table);
@@ -756,8 +761,11 @@ mod runkon_schema_tests {
                 ),
             ] {
                 let err = opened.expect_err(&format!("{how} open with a newer {table}"));
+                // The message a newer queue schema gets, naming the store.
+                let start = format!("Database {name} schema version (");
                 assert!(
-                    matches!(&err, ConductorError::Schema(m) if m.contains("is newer than")),
+                    matches!(&err, ConductorError::Schema(m)
+                        if m.starts_with(&start) && m.contains("is newer than this binary")),
                     "{how}, {table}: {err}"
                 );
             }
@@ -766,7 +774,7 @@ mod runkon_schema_tests {
 
     #[test]
     fn a_newer_runkon_schema_still_opens_in_compat_mode() {
-        for table in TABLES {
+        for (_, table) in STORES {
             let dir = tempfile::tempdir().unwrap();
             let path = database(&dir);
             make_newer(&path, table);
