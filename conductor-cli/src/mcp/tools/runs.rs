@@ -1296,6 +1296,27 @@ mod tests {
     }
 
     #[test]
+    fn test_resume_run_refuses_a_refused_run_naming_the_reason() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (_f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Stopped);
+        conductor
+            .conn
+            .execute(
+                "UPDATE workflow_runs SET error = 'refused: QA merges release PRs' WHERE id = ?1",
+                [&run_id],
+            )
+            .unwrap();
+        let result = tool_resume_run(&conductor, &args_with("run_id", &run_id));
+        assert_eq!(result.is_error, Some(true));
+        let text = err_text(&result);
+        assert!(
+            text.contains("refused on purpose: QA merges release PRs"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn test_list_runs_exclude_dismissed() {
         let (_f, conductor) = make_test_conductor();
         let (kept, gone) = {

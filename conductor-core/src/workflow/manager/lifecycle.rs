@@ -174,6 +174,7 @@ pub fn create_workflow_run_with_targets_at(
         default_bot_name: None,
         usage_limit: None,
         stop_reason: None,
+        refused: None,
         figures: Default::default(),
         waits_so_far: Default::default(),
     })

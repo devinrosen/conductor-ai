@@ -895,6 +895,10 @@ pub(super) enum MergeEnd {
     /// It refused a review posted as a COMMENT: the item parks with this reason and waits for a
     /// person's sign-off.
     NeedsSignOff(String),
+    /// A `prepare-merge` run that a verify recipe refused on purpose (#4077), with the recipe's
+    /// reason: the item is handed off, as a `[[queue.finish_on_approve]]` rule without a workflow
+    /// does, and isn't parked.
+    Refused(String),
     /// The item parks with this reason.
     Failed(String),
 }
@@ -929,6 +933,15 @@ pub(super) fn merge_end(
             }
         }
         RunClass::Completed => MergeEnd::Merged,
+        // A verify recipe's refusal (#4077) is a decision, not a failure. Only from
+        // `prepare-merge`: a one-run `verify-and-merge` in the merge phase (an item stored before
+        // the prepare phase, #4217) can't wait there handed off, since its run's end finishes
+        // the phase, so it parks below as before.
+        RunClass::Stopped { reason }
+            if workflow == PREPARE_WORKFLOW && crate::workflow::refusal_in(&reason).is_some() =>
+        {
+            MergeEnd::Refused(crate::workflow::refusal_in(&reason).unwrap_or(reason))
+        }
         // A refusal stops the run (`FLOW_STOP:`, #3747); a legacy `conductor-stop:` refusal
         // or an error fails it. Both park the item, and the sign-off refusal asks for one.
         RunClass::Failed {

@@ -382,6 +382,7 @@ fn snap_workflow_run_detail_with_steps() {
         default_bot_name: None,
         usage_limit: None,
         stop_reason: None,
+        refused: None,
         figures: Default::default(),
         waits_so_far: Default::default(),
     };
@@ -575,6 +576,7 @@ fn snap_workflow_run_detail_ticket_targeted() {
         default_bot_name: None,
         usage_limit: None,
         stop_reason: None,
+        refused: None,
         figures: Default::default(),
         waits_so_far: Default::default(),
     };

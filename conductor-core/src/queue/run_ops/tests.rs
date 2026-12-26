@@ -289,6 +289,56 @@ fn a_child_run_resumes_the_root_of_its_tree() {
     assert_eq!(reason, ResumeRefusal::Final);
 }
 
+/// Mark the run `id` as refused on purpose (#4077), as post-verification.sh's stop leaves it.
+fn refuse_run(conn: &Connection, id: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'stopped', error = 'refused: QA merges release PRs' \
+         WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_refused_run_is_refused_with_its_reason_even_on_restart() {
+    let conn = with_run("stopped");
+    refuse_run(&conn, "run1");
+    let restart = ResumeOptions {
+        restart: true,
+        ..plain()
+    };
+    for options in [plain(), from_step("verify"), restart] {
+        let (reason, message) = refused(&conn, "run1", &options);
+        assert_eq!(reason, ResumeRefusal::Refused);
+        assert!(
+            message.contains("refused on purpose: QA merges release PRs"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_root_is_refused_when_resumed_by_its_childs_id() {
+    let conn = with_run("stopped");
+    add_run(&conn, "child", "stopped");
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child'",
+        [],
+    )
+    .unwrap();
+    refuse_run(&conn, "run1");
+    let (reason, message) = refused(&conn, "child", &plain());
+    assert_eq!(reason, ResumeRefusal::Refused);
+    assert!(message.contains("QA merges release PRs"), "{message}");
+}
+
+#[test]
+fn another_stopped_run_still_resumes() {
+    let conn = with_run("stopped");
+    set(&conn, "error = 'not merged: verification failed: x'");
+    assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
+}
+
 /// [`with_run`], as the failed run of a queue item that failed too. Returns the item.
 fn queued() -> (Connection, String) {
     let conn = with_run("failed");
@@ -325,6 +375,16 @@ fn the_queue_runner_resumes_the_run_of_a_failed_item() {
     let message = resumed_by_runner("alpha#1", false);
     assert!(message.contains("conductor queue run"), "{message}");
     assert!(!resumed_by_runner("alpha#1", true).contains("conductor queue run"));
+}
+
+#[test]
+fn a_queue_items_refused_run_is_refused_with_its_reason() {
+    let (conn, id) = queued();
+    refuse_run(&conn, "run1");
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::Refused);
+    assert!(message.contains("QA merges release PRs"), "{message}");
+    assert_eq!(get_item(&conn, &id).unwrap().state, QueueState::Parked);
 }
 
 #[test]
