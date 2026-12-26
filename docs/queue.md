@@ -957,6 +957,94 @@ runs are the ticket, prepare and merge runs, with all the runs below them:
 write its usage holds there: it keeps only the current one. Such a stretch gets one of the other
 labels until it does.
 
+### Trends over finished milestones
+
+`GET /api/queue/trends?repo=<slug>&limit=<n>` compares a repo's finished milestones (#4383): what
+their tickets cost, where each ticket's time went, how long each step took, and which steps fail.
+It is read-only, answered from the database, and the report's fields don't change. There is no CLI
+command or MCP tool for it, and it judges nothing: the client compares.
+
+- **`repo`** is a slug. Without it, every registered repo that has a finished milestone is listed,
+  by slug. A repo that isn't registered is a 404, as in `/api/queue/milestone-report`. A repo asked
+  for is listed even without a finished milestone.
+- **`limit`** is the most milestones for each repo, 6 by default, from 1 to 50. Another value is a
+  400.
+
+**A finished milestone** is a `release/X.Y.Z` base with at least one ticket the queue merged, and no
+item that is queued, running, merging or parked (`pending`, `ready`, `running`, `gated`, `approved`,
+`preparing`, `prepared`, `merging`, `parked`). A `failed`, `cancelled`, `closed` or `handed_off`
+item doesn't hold it back. The milestones are listed by their last merge, newest first.
+
+**For each milestone:**
+
+| Field | What it is |
+|---|---|
+| `milestone` | The milestone |
+| `first_queued_at`, `last_merged_at` | When its first ticket was queued (or started, when that is earlier) and when its last merge ended |
+| `wall_ms`, `pool_waits_recorded`, `chain` | As in the report |
+| `merged_tickets` | How many of its tickets the queue merged |
+| `totals` | Over its merged tickets: `cost_usd`, `parts_ms` and `steps_ms`. Totals, not averages: divide by `merged_tickets` |
+| `tickets` | Each merged ticket, in queue order: `ticket` (its number), `title`, `url`, `cost_usd`, `run_ids` (its top-level runs) and `parts_ms` |
+
+A ticket's runs are those the report counts for it, so a run that stopped or was replaced counts too,
+with its child runs. Its cost is the run-tree cost of each of them. `steps_ms` has, for each step,
+the time any of its rows worked, less its own pool waits, summed over the tickets. Gates aren't
+steps there: a person's wait is `person`.
+
+**The parts of a ticket's time** (`parts_ms`). Each moment of a ticket counts once, for the first of
+these that applies:
+
+1. `agent`: an agent step works.
+2. `tests`: a build, test or lint script of the pipeline works.
+3. `ci`: a step waits for GitHub's checks, a gate that no person answers (such as `pr_checks`)
+   waits, or a recorded `external` wait.
+4. `pool`: a recorded wait for a place in a pool. A step's time in its own pool wait, or in its
+   run's wait for a place, is `pool`, not the step's part. The part of a pool wait while the pool was
+   held for a usage limit isn't.
+5. `person`: a gate waits for a person.
+6. `other`: any other script step works.
+
+Time with none of these isn't counted, so a ticket's parts can add up to less than the time from its
+start to its merge. Usage-limit waits and the time a failed run lay stopped aren't parts: the report
+has them (`waits_ms.usage`, `waits_ms.stopped`). A `call workflow`, `foreach` or loop step only holds
+other steps, which count instead.
+
+**How the parts differ from the report's waits.** The report counts a wait only while nothing else of
+the milestone works, which says what held the milestone up. The parts are worked out for each ticket
+on its own, over its own runs. So two tickets that wait for a pool at the same time each count their
+wait in full, and the milestone's `totals.parts_ms.pool` is their sum. With several tickets going
+side by side, the report can show a few minutes of pool waits where the tickets waited for hours
+each.
+
+**Which script steps are `tests` and `ci`** is one table, by step name
+(`conductor-core/src/queue/trends/steps.rs`). The role decides first: only a script step is classed
+by its name, so `verify-acceptance`, an agent step, is `agent`.
+
+| Name | Part | Group in `steps_ms` |
+|---|---|---|
+| `verify`, `verify-build`, `verify-test`, `verify-lint` | `tests` | `verify` |
+| Any other `verify-*` | `tests` | its own name |
+| `precheck-tests` (no longer called, but older runs have it), `analyze-lint` | `tests` | its own name |
+| `merged-suites`, `merged-base-suites`, `fixed-suites`, `resolved-suites` | `tests` | `merged-suites` |
+| `wait-for-*-checks` | `ci` | its own name |
+| Any other script | `other` | its own name |
+
+**Failures** (`failures`, for each repo listed). The steps that failed on their own in the last 30
+days, most failures first: for each failed top-level run that ended in that time, the step at the
+end of its failure chain, not the `call workflow` steps and runs above it that failed because of it.
+Dry runs don't count, and neither does a step that a cancel or a shutdown ended. For each step:
+`step`, `count`, `last_at` (when its run ended), `last_error` (the first line of its last error,
+without the `Script '…' exited with code N` line) and `occurrences` (`run_id`, `ticket` and `at`,
+newest first). At most 500 failed runs are read. Failures are worked out on each request.
+
+**Speed.** A finished milestone's figures don't change, so they are worked out once and kept in
+`conductor_milestone_trends` (migration 118). A row is used only while its fingerprint is that of the
+milestone now: a hash of its items (state, last change, runs) and of its tickets' top-level runs
+(status, end). A new item or run makes it be worked out again. The figures are written during the
+request; a failed write is logged, and the answer is the same.
+
+**Refresh.** There is no event of its own: a client asks again on `queue_changed`.
+
 ## What happened since
 
 ```bash
