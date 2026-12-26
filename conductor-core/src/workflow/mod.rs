@@ -141,7 +141,6 @@ pub use manager::queries::{
 };
 pub(crate) use manager::queries::{
     failed_root_runs_since, get_last_failed_step, get_run_tree_unenriched, queue_root_runs,
-    FailedRootRun,
 };
 pub use manager::recovery::{
     delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs, end_replaced_children,
