@@ -195,6 +195,29 @@ fn many_short_lines_are_written_in_batches() {
 }
 
 #[test]
+fn an_own_line_after_dropped_output_wakes_the_printer_before_finish() {
+    let sink = SizedSink::default();
+    let mut echo = Echo::new(Box::new(sink.clone()));
+    // Output was dropped while the queue was empty: `own` queues the notice and then its line.
+    lock(&echo.shared.queue).dropped_lines = 3;
+    echo.line("verify: a warning");
+    let t0 = Instant::now();
+    let written = loop {
+        let text: String = lock(&sink.0)
+            .iter()
+            .map(|w| String::from_utf8_lossy(w).into_owned())
+            .collect();
+        if text.contains("verify: a warning") || t0.elapsed() > Duration::from_secs(1) {
+            break text;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(written.contains("verify: a warning"), "not written: {written:?}");
+    assert!(written.contains("3 lines"), "{written:?}");
+    echo.finish();
+}
+
+#[test]
 fn a_stuck_stderr_drops_copies_bounds_the_queue_and_doesnt_hold_finish() {
     let sink = StuckSink::default();
     let mut echo = Echo::new(Box::new(sink.clone()));

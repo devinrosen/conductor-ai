@@ -86,8 +86,9 @@ impl Shared {
     /// Queue one of verify's own lines, never dropped.
     fn own(&self, line: Vec<u8>) {
         let mut q = lock(&self.queue);
-        q.notice();
+        // Read before `notice()`, which can fill an empty queue itself.
         let was_empty = q.lines.is_empty();
+        q.notice();
         q.lines.push_back((line, false));
         drop(q);
         if was_empty {
