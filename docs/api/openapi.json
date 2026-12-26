@@ -1394,6 +1394,43 @@
         ],
         "type": "string"
       },
+      "DiskHold": {
+        "description": "The queue holds new work because a file system it builds on is nearly full (#4449).",
+        "properties": {
+          "free_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "free_gb": {
+            "description": "Its free space in GB, rounded down to one decimal.",
+            "format": "double",
+            "type": "number"
+          },
+          "min_free_gb": {
+            "description": "The limit, `[queue] min_free_disk_gb`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "The folder whose file system is short: `[general] workspace_root` or the runner's temp\nfolder.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the hold began (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "free_gb",
+          "free_bytes",
+          "min_free_gb",
+          "since"
+        ],
+        "type": "object"
+      },
       "DisplayIcon": {
         "description": "An icon token, which each client maps to its own symbol. A client shows its default symbol\nfor a token it doesn't know.",
         "enum": [
@@ -6872,6 +6909,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "disk_hold": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiskHold",
+                "description": "The disk space hold in force (#4449), `null` when there is none: a file system the queue\nbuilds on has less free space than `[queue] min_free_disk_gb`. While it is set the runner\nstarts no new ticket run and gives no new `compute` place; runs in flight go on. It ends by\nitself at the first poll with enough room."
+              }
             ]
           },
           "heartbeat_at": {

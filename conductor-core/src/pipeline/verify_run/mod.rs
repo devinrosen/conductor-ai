@@ -158,6 +158,10 @@ pub enum VerifyOutcome {
     Result(Box<VerifyResult>),
     /// A cancel signal ended the run and its commands (exit 143); no stage was recorded.
     Cancelled,
+    /// A command failed on a full disk (#4449): its output says `No space left on device` or
+    /// `os error 28`. The run stopped there, no stage was recorded, and nothing is for a fix
+    /// agent to fix (exit 75). `command` names it.
+    DiskFull { command: String },
     /// `--summary` read a stage result that doesn't fit the schema (exit 1).
     Misfit(String),
 }
@@ -385,6 +389,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         build_failed: None,
         validate_status: None,
         cancelled: false,
+        disk_full: None,
         gate: None,
         near: None,
         passed: passed.unwrap_or_default(),
@@ -469,6 +474,9 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
             deferred = true;
         } else {
             run.guarded_stage(stage, &mut rec);
+            if let Some(command) = run.disk_full.take() {
+                return VerifyOutcome::DiskFull { command };
+            }
             if run.cancelled {
                 return VerifyOutcome::Cancelled;
             }
@@ -748,6 +756,38 @@ const TEST_TARGETS: &str = "test targets compile";
 /// command mode's `build` and `test targets compile`.
 const BUILD_GATES: &[&str] = &[CARGO_BUILD, "build", TEST_TARGETS];
 
+/// Whether a command's captured output says the disk was full (#4449).
+fn full_disk_in(capture: &Capture) -> bool {
+    match capture {
+        Capture::Merged(p) => crate::disk::FullDiskScan::file(p),
+        Capture::Split { out, err } => {
+            crate::disk::FullDiskScan::file(err) || crate::disk::FullDiskScan::file(out)
+        }
+    }
+}
+
+/// `program args…`, cut to a line's length.
+fn command_line(spec: &Spec) -> String {
+    let line = std::iter::once(spec.program.as_str())
+        .chain(spec.args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match line.char_indices().nth(120) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line,
+    }
+}
+
+/// The line `pipeline verify` and `pipeline acceptance-checks` print for
+/// [`VerifyOutcome::DiskFull`] (#4449).
+pub fn disk_full_message(command: &str) -> String {
+    format!(
+        "the disk is full: `{command}` failed, and its output has \"No space left on device\"; \
+         nothing was recorded and no fix agent starts for it. Free disk space, then resume the \
+         run: a plain resume runs this stage again"
+    )
+}
+
 struct Run<'a> {
     opts: &'a VerifyOptions,
     cfg: &'a VerifyConfig,
@@ -762,6 +802,8 @@ struct Run<'a> {
     /// The status of `conductor workflow validate`, when known.
     validate_status: Option<String>,
     cancelled: bool,
+    /// The command that failed on a full disk (#4449), which stops the run as a cancel does.
+    disk_full: Option<String>,
     /// The acceptance checks' evidence (#4364); `None` in verify, where every check runs.
     gate: Option<Gate>,
     /// The quick check's tests (#4367), which the plan of its test calls has as filters; `None`
@@ -817,6 +859,10 @@ impl Run<'_> {
             Ended::NotStarted
         });
         if ended == Ended::Cancelled || exec::cancelled() {
+            self.cancelled = true;
+        } else if !ended.success() && self.disk_full.is_none() && full_disk_in(&spec.capture) {
+            // Nothing for a fix agent: the rest would fail the same way (#4449).
+            self.disk_full = Some(command_line(spec));
             self.cancelled = true;
         }
         ended

@@ -37,8 +37,10 @@
 # is found here with lib_path, so a repo's override of it applies, and passed as
 # VERIFY_SMOKE_SCRIPT (or the lookup's error as VERIFY_SMOKE_LOOKUP_ERROR).
 #
-# A conductor without `pipeline verify` (older than 0.38.0) is the one case that exits non-zero
-# with no result: one stderr line asks for conductor 0.38.0. A failed check exits 0, and so does
+# A conductor without `pipeline verify` (older than 0.38.0) exits non-zero with no result: one
+# stderr line asks for conductor 0.38.0. So does a check that failed on a full disk (#4449): the
+# command exits 75 with a stderr line that says so, records nothing, and the stage step fails, so
+# no fix agent starts; a resume runs the stage again. Any other failed check exits 0, and so does
 # a missing or broken binary, as one failing `verify runner` check.
 #
 # Call sites: verify.wf runs it once per stage (verify-build, verify-lint, verify-test and

@@ -7,7 +7,7 @@
 //! | `queue.item_sent_back` | none, only a line in the log: the PR is prepared again and nobody is asked (#4351) |
 //! | any other | none |
 //!
-//! `queue.items_not_ready` and `queue.empty` are the driver's
+//! `queue.items_not_ready`, `queue.empty` and `queue.disk_hold` (#4449) are the driver's
 //! ([`QueueDriver`](super::passes::QueueDriver)): runkon's own count parks only, so they would be
 //! silent while an item waits behind a parked one and early while one is being fixed.
 
@@ -21,13 +21,13 @@ use super::host::{host_error, ConductorQueueHost};
 use super::mapping::{park_text, AfterLabel, KIND_NOT_READY};
 use crate::notify::queue::fire_queue_event;
 use crate::notify::{
-    fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready,
-    NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs,
-    SqliteDedupStore,
+    fire_pool_or_run_event, fire_queue_disk_hold, fire_queue_empty, fire_queue_item_parked,
+    fire_queue_items_not_ready, NotReadyTicket, PoolOrRunEvent, QueueDiskHoldArgs, QueueEmptyArgs,
+    QueueNotReadyArgs, QueueParkedArgs, SqliteDedupStore,
 };
 use crate::queue::check::held_questions;
 use crate::queue::person::park_notice_kind;
-use crate::queue::runner::QueueEmptySummary;
+use crate::queue::runner::{DiskHold, QueueEmptySummary};
 use crate::queue::store::after_label;
 use crate::queue::{item_pr_url, QueueItem};
 use runkon_notify::Event;
@@ -172,6 +172,24 @@ impl ConductorQueueHost {
                 needs_sign_off: &summary.buckets.needs_sign_off,
                 waiting: &summary.buckets.waiting,
                 already_fixed: &summary.buckets.already_fixed,
+            },
+        );
+    }
+
+    /// Fire `queue.disk_hold` for the `hold` that began (#4449), once per hold: deduped on the
+    /// time it began, which a restart in the same hold keeps.
+    pub(super) fn announce_disk_hold(&self, conn: &Connection, hold: &DiskHold) {
+        fire_queue_disk_hold(
+            conn,
+            &self.config.notifications,
+            self.config.notify_hooks(),
+            self.dedup_store(),
+            &format!("disk_hold:{}", hold.since),
+            &QueueDiskHoldArgs {
+                path: &hold.path,
+                free_gb: hold.free_gb,
+                min_free_gb: hold.min_free_gb,
+                since: &hold.since,
             },
         );
     }

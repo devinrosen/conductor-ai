@@ -21,7 +21,8 @@ use crate::process_utils::awake_for;
 use crate::queue::outside::ensure_server_beside;
 use crate::queue::readiness::{GhMergeLookup, MergeLookup};
 use crate::queue::runner::{
-    clear_stopped, runner_info, runner_lease_secs, runner_of_label, write_notes, RunnerNotes,
+    clear_stopped, read_notes, runner_info, runner_lease_secs, runner_of_label, write_notes,
+    RunnerNotes,
 };
 use crate::queue::store::forget_deleted_tickets;
 use crate::workflow::engine_store::ConductorPersistence;
@@ -217,12 +218,28 @@ pub(super) fn start_driver(
         }
         Err(e) => return Err(e.into()),
     };
-    // A new runner holds nothing: it asks the usage check again.
-    write_notes(conn, &RunnerNotes::default())?;
+    let driver = start_notes(conn, QueueDriver::new(host, runner))?;
     clear_stopped(conn)?;
     // An item that was in flight when its ticket was deleted is still there.
     forget_deleted_tickets(conn, "the runner's start");
-    Ok(Started::Runner(Box::new(QueueDriver::new(host, runner))))
+    Ok(Started::Runner(Box::new(driver)))
+}
+
+/// Begin the notes of `driver`, a runner that just started. It holds nothing for usage: it asks
+/// the usage check again. A stored disk space hold stays for its first poll to read the disk
+/// again, so that one hold keeps the time it began and is announced once (#4449).
+pub(super) fn start_notes(conn: &Connection, driver: QueueDriver) -> Result<QueueDriver> {
+    let disk_hold = read_notes(conn)
+        .map(|notes| notes.disk_hold)
+        .unwrap_or_default();
+    write_notes(
+        conn,
+        &RunnerNotes {
+            disk_hold: disk_hold.clone(),
+            ..RunnerNotes::default()
+        },
+    )?;
+    Ok(driver.with_stored_disk_hold(disk_hold))
 }
 
 /// The runner's queue store, which renews its leases, on a connection of its own that conductor

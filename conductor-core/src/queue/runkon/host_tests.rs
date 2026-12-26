@@ -10,6 +10,7 @@
 mod acceptance;
 mod checks;
 mod commands;
+mod disk_hold;
 mod failures;
 mod handoffs;
 mod holds;
@@ -775,7 +776,10 @@ fn start_driver(
     .unwrap()
     // As `run_loop` does: only `drive` waits on it (#4130).
     .watch(Arc::new(SqliteWakeSignal::open(db).unwrap()));
-    let driver = QueueDriver::new(host.clone(), runner);
+    // As `run_loop` does, so a restart keeps only what a real one does.
+    let conn = crate::db::open_database(db).unwrap();
+    let driver =
+        super::run_loop::start_notes(&conn, QueueDriver::new(host.clone(), runner)).unwrap();
     (host, driver)
 }
 

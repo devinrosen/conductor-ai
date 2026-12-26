@@ -97,6 +97,9 @@ const AHEAD_HOURS: i64 = 4;
 /// (#4220; [`mark_settling`] seeds one for the tests of that hold). Its running step reports no
 /// progress (#4123), which would make it a stalled one. [`UNSET_IN_DELAY`] is the rest.
 pub const UNSET_IN_STATUS: &[&str] = &[
+    // Set only while the runner holds new starts for disk space (#4449): no golden has a hold, the
+    // host tests of the runner and `queue_wait_exit_codes_and_json` cover it.
+    "runner.disk_hold",
     "items[].blocker_warnings",
     "items[].check.settling_until",
     "items[].person_request.claim.by.name",
@@ -135,6 +138,8 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     // Conductor keeps its usage hold in its own notes: `runner_status.admission_hold_until`.
     "runner.holds",
     "runner.stopped_at",
+    // As in [`UNSET_IN_STATUS`]: set only during a disk space hold (#4449).
+    "runner_status.disk_hold",
 ];
 
 /// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows

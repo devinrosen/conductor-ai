@@ -35,6 +35,7 @@ pub mod agent_runtime;
 pub mod build_info;
 pub mod config;
 pub mod db;
+pub mod disk;
 pub mod error;
 pub(crate) mod git;
 pub mod github;

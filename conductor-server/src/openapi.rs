@@ -140,6 +140,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         UnpooledStep,
         // `runner_status` and an item's `detail`, which conductor adds to runkon's queue.
         RunnerStatus,
+        conductor_core::queue::DiskHold,
         QueueStatusItem,
         crate::routes::workflows::ActiveStep,
     ))
@@ -1024,7 +1025,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 19] = [
+        let expected: [(&str, &[&str]); 20] = [
             (
                 "QueueView",
                 &[
@@ -1054,7 +1055,12 @@ mod tests {
                     "pause",
                     "pools_set_live",
                     "pool_processes",
+                    "disk_hold",
                 ],
+            ),
+            (
+                "DiskHold",
+                &["path", "free_gb", "free_bytes", "min_free_gb", "since"],
             ),
             (
                 "QueuePause",

@@ -887,9 +887,9 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_wait",
             "Block until the milestone queue needs a person, an item costs more than `cost_cap`, \
-             a step takes longer than usual, the runner holds new starts for the usage limit, or \
-             nothing is left to run. Reads the database, and writes only which slow and stalled \
-             steps and which usage hold it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
+             a step takes longer than usual, the runner holds new starts for the usage limit or \
+             for disk space, or nothing is left to run. Reads the database, and writes only which \
+             slow and stalled steps and which usage and disk space holds it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
              waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
              ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
              another doesn't count), nothing_to_run, stalled (a step is past its usual time \
@@ -900,9 +900,13 @@ fn all_tools() -> Vec<Tool> {
              `cost_cap` are in the JSON; nothing was stopped, and the next wait returns it again \
              until the item is retried, removed or the cap is raised), usage_hold (the runner \
              holds new starts until `usage_hold.resets_at`; nothing to do, and each reset time is \
-             returned once, whoever waits), runner_gone (items are left but no runner is \
-             running: conductor_queue_run) or timeout (call again). A gate goes first, then a \
-             failed item, then over_cost, then a stalled or slow step, then usage_hold. `items` names every item \
+             returned once, whoever waits), disk_hold (the runner starts nothing new because \
+             `disk_hold.path` has `disk_hold.free_gb` GB free, below `disk_hold.min_free_gb` \
+             ([queue] min_free_disk_gb); runs in flight go on, nothing to do if space frees \
+             itself, and each hold is returned once, whoever waits), runner_gone (items are left \
+             but no runner is running: conductor_queue_run) or timeout (call again). A gate goes \
+             first, then a failed item, then over_cost, then a stalled or slow step, then \
+             usage_hold, then disk_hold. `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
@@ -958,7 +962,7 @@ fn all_tools() -> Vec<Tool> {
                     "exit_on",
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
-                     runner-gone, over-cost, usage-hold, as an array of strings or \
+                     runner-gone, over-cost, usage-hold, disk-hold, as an array of strings or \
                      comma-separated (default: all of them). A timeout always ends the wait. \
                      Leaving out done can wait until the timeout once the queue is empty",
                     false,

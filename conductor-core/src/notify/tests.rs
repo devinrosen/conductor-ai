@@ -1413,6 +1413,15 @@ fn every_produced_event_matches_registry() {
         "queue_not_ready_event",
     );
     check(
+        crate::notify::queue::queue_disk_hold_event(&crate::notify::QueueDiskHoldArgs {
+            path: "/tmp",
+            free_gb: 1.5,
+            min_free_gb: 20,
+            since: "2026-01-01T00:00:00Z",
+        }),
+        "queue_disk_hold_event",
+    );
+    check(
         crate::notify::queue::release_ready_event(&crate::notify::ReleaseReadyArgs {
             repo_slug: "repo",
             version: "0.30.0",

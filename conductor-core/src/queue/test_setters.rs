@@ -391,6 +391,13 @@ pub fn seed_usage_hold(conn: &Connection, until: DateTime<Utc>, message: &str) {
     write_notes(conn, &notes).unwrap();
 }
 
+/// The runner holds new work for disk space (#4449), as `hold` says.
+pub fn seed_disk_hold(conn: &Connection, hold: Option<super::DiskHold>) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.disk_hold = hold;
+    write_notes(conn, &notes).unwrap();
+}
+
 /// Note `releases` as the ones the runner last found (#3819).
 pub fn seed_releases(conn: &Connection, releases: Vec<super::release_wait::QueueRelease>) {
     let mut notes = read_notes(conn).unwrap();

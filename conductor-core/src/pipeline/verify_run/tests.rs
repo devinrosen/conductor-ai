@@ -2172,3 +2172,81 @@ fn a_device_suite_passed_in_the_same_run_is_reported_without_running() {
     // The scratch's own device suite isn't listed and runs.
     assert_eq!(sc.ran("device"), 1);
 }
+
+// --- a check that fails on a full disk (#4449) -----------------------------------------------
+
+/// A [`Scratch`] whose lint command runs `lint`, and whose test command logs that it ran.
+fn disk_scratch(lint: &str) -> Scratch {
+    let sc = Scratch::new();
+    let test = format!("echo test >> {}", sc.log.display());
+    sc.write(
+        ".conductor/verify.toml",
+        &format!(
+            "conductor = \"true\"\n[commands]\nlint = [{}]\ntest = [{}]\n",
+            json!(lint),
+            json!(test)
+        ),
+    );
+    sc.commit("disk config");
+    sc
+}
+
+fn verify_all(sc: &Scratch) -> VerifyOutcome {
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: None,
+        summary: false,
+        defer: false,
+        compute_places: Some(2),
+        passed_suites: None,
+        run_id: None,
+    };
+    run_verify_with(&opts, Reporter::silent())
+}
+
+#[test]
+fn a_check_that_fails_on_a_full_disk_stops_verify_with_no_result_and_no_record() {
+    for said in [
+        "ld: write failed: No space left on device",
+        "error: could not write the build output (os error 28)",
+    ] {
+        let sc = disk_scratch(&format!("echo '{said}' >&2; exit 1"));
+        let command = match verify_all(&sc) {
+            VerifyOutcome::DiskFull { command } => command,
+            other => panic!("verify ended {other:?}, not on a full disk ({said})"),
+        };
+        assert!(command.contains("exit 1"), "{command}");
+        assert!(
+            disk_full_message(&command).starts_with("the disk is full: `"),
+            "{}",
+            disk_full_message(&command)
+        );
+        // It stopped there: nothing after it ran, and the stage that hit the full disk and the
+        // ones after it were kept for no resume to skip (the build before it passed).
+        assert_eq!(sc.ran("test"), 0, "{said}");
+        let st = Store::open(&sc.repo).unwrap();
+        for stage in [Stage::Lint, Stage::Test] {
+            assert!(st.read(&sc.head(), stage).is_none(), "{stage:?}: {said}");
+        }
+    }
+}
+
+#[test]
+fn only_a_failed_check_is_taken_for_a_full_disk() {
+    // An ordinary failure is a result for the fix agent.
+    let sc = disk_scratch("echo 'lint: unused variable' >&2; exit 1");
+    match verify_all(&sc) {
+        VerifyOutcome::Result(r) => assert!(!r.passed),
+        other => panic!("verify ended {other:?}"),
+    }
+    // A check that passes and only mentions the text is a pass.
+    let sc = disk_scratch("echo 'checked: No space left on device is handled'");
+    match verify_all(&sc) {
+        VerifyOutcome::Result(r) => assert!(r.passed, "{}", r.context),
+        other => panic!("verify ended {other:?}"),
+    }
+    assert_eq!(sc.ran("test"), 1);
+}

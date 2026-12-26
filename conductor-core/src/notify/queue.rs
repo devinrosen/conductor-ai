@@ -1,6 +1,7 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
 //! person (#3496, #3497, #3891), or has nothing left to run (#3497). `queue.items_not_ready`:
 //! the queue's check held new tickets as not ready, all announced together (#3872).
+//! `queue.disk_hold`: the runner starts nothing new while the build disk is nearly full (#4449).
 //! `queue.release_ready`, `queue.release_started` and `queue.needs_conductor`: a release is ready
 //! to ship, one shipped with issues still open, and items wait for a newer conductor (#3819). `pool.*` and
 //! `run.*`: places in the queue's pools, for the queue on runkon-queue (#4020).
@@ -13,10 +14,41 @@ use crate::config::NotificationConfig;
 use crate::waits::PersonRequestKind;
 
 use super::catalog::{
-    POOL_GRANTED, POOL_WAITING, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED,
-    QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY, QUEUE_RELEASE_STARTED, RUN_RESUMED, RUN_SUSPENDED,
+    POOL_GRANTED, POOL_WAITING, QUEUE_DISK_HOLD, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY,
+    QUEUE_ITEM_PARKED, QUEUE_NEEDS_CONDUCTOR, QUEUE_RELEASE_READY, QUEUE_RELEASE_STARTED,
+    RUN_RESUMED, RUN_SUSPENDED,
 };
 use super::{notification_sink_configured, NotifyHooks};
+
+/// `""` for one, `"s"` otherwise: the plural ending of a counted noun.
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// Build a queue event: the shape every builder in this file shares, stamped with the time.
+fn queue_event(
+    kind: &str,
+    title: &str,
+    body: String,
+    severity: Severity,
+    fields: Vec<(&str, String)>,
+) -> Event {
+    Event {
+        kind: kind.into(),
+        title: title.into(),
+        body,
+        severity,
+        fields: fields
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .chain([("timestamp".to_string(), chrono::Utc::now().to_rfc3339())])
+            .collect(),
+    }
+}
 
 /// What a `queue.item_parked` event describes.
 #[derive(Debug, Clone, Copy)]
@@ -59,10 +91,10 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
     } else {
         "Conductor \u{2014} Queue ticket failed"
     };
-    Event {
-        kind: QUEUE_ITEM_PARKED.into(),
-        title: title.into(),
-        body: format!(
+    queue_event(
+        QUEUE_ITEM_PARKED,
+        title,
+        format!(
             "{}#{}{pr}: {}{}",
             args.repo_slug,
             args.ticket,
@@ -73,35 +105,26 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
                 format!("; waiting on it: {}", args.dependents.join(", "))
             }
         ),
-        severity: Severity::Warning,
-        fields: [
-            ("repo_slug".to_string(), args.repo_slug.to_string()),
-            ("ticket".into(), args.ticket.to_string()),
-            ("ticket_url".into(), args.ticket_url.to_string()),
+        Severity::Warning,
+        vec![
+            ("repo_slug", args.repo_slug.to_string()),
+            ("ticket", args.ticket.to_string()),
+            ("ticket_url", args.ticket_url.to_string()),
             (
-                "pr_number".into(),
+                "pr_number",
                 args.pr_number.map(|n| n.to_string()).unwrap_or_default(),
             ),
-            ("pr_url".into(), args.pr_url.unwrap_or("").to_string()),
-            ("reason".into(), args.reason.to_string()),
-            ("kind".into(), args.kind.as_str().to_string()),
-            ("sign_off_needed".into(), sign_off_needed.to_string()),
-            ("already_fixed".into(), already_fixed.to_string()),
-            (
-                "merge_run_id".into(),
-                args.merge_run_id.unwrap_or("").to_string(),
-            ),
-            ("run_id".into(), args.run_id.unwrap_or("").to_string()),
-            (
-                "failed_step".into(),
-                args.failed_step.unwrap_or("").to_string(),
-            ),
-            ("dependents".into(), args.dependents.join(",")),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+            ("pr_url", args.pr_url.unwrap_or("").to_string()),
+            ("reason", args.reason.to_string()),
+            ("kind", args.kind.as_str().to_string()),
+            ("sign_off_needed", sign_off_needed.to_string()),
+            ("already_fixed", already_fixed.to_string()),
+            ("merge_run_id", args.merge_run_id.unwrap_or("").to_string()),
+            ("run_id", args.run_id.unwrap_or("").to_string()),
+            ("failed_step", args.failed_step.unwrap_or("").to_string()),
+            ("dependents", args.dependents.join(",")),
+        ],
+    )
 }
 
 /// What a `queue.empty` event describes: where the queue ended up.
@@ -140,10 +163,10 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
             ));
         }
     }
-    Event {
-        kind: QUEUE_EMPTY.into(),
-        title: "Conductor \u{2014} Queue empty".into(),
-        body: format!(
+    queue_event(
+        QUEUE_EMPTY,
+        "Conductor \u{2014} Queue empty",
+        format!(
             "Milestone queue is empty: {} merged{}{parked}",
             args.merged,
             if args.closed > 0 {
@@ -152,18 +175,15 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
                 String::new()
             }
         ),
-        severity: Severity::Info,
-        fields: [
-            ("merged".to_string(), args.merged.to_string()),
-            ("closed".into(), args.closed.to_string()),
-            ("parked".into(), args.parked.to_string()),
-            ("cancelled".into(), args.cancelled.to_string()),
-            ("parked_tickets".into(), args.parked_tickets.join(",")),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+        Severity::Info,
+        vec![
+            ("merged", args.merged.to_string()),
+            ("closed", args.closed.to_string()),
+            ("parked", args.parked.to_string()),
+            ("cancelled", args.cancelled.to_string()),
+            ("parked_tickets", args.parked_tickets.join(",")),
+        ],
+    )
 }
 
 /// One ticket a `queue.items_not_ready` event lists.
@@ -193,20 +213,21 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
         })
         .collect();
     let n = args.tickets.len();
-    Event {
-        kind: QUEUE_ITEMS_NOT_READY.into(),
-        title: "Conductor \u{2014} Queue tickets not ready".into(),
-        body: format!(
-            "{n} queued ticket{} not ready; answer on the ticket, or run `conductor queue approve` \
+    queue_event(
+        QUEUE_ITEMS_NOT_READY,
+        "Conductor \u{2014} Queue tickets not ready",
+        format!(
+            "{n} queued ticket{} {} not ready; answer on the ticket, or run `conductor queue approve` \
              to start one anyway. {}",
-            if n == 1 { " is" } else { "s are" },
+            plural(n),
+            if n == 1 { "is" } else { "are" },
             lines.join("; ")
         ),
-        severity: Severity::Warning,
-        fields: [
-            ("count".to_string(), n.to_string()),
+        Severity::Warning,
+        vec![
+            ("count", n.to_string()),
             (
-                "tickets".into(),
+                "tickets",
                 args.tickets
                     .iter()
                     .map(|t| t.label.as_str())
@@ -214,18 +235,45 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
                     .join(","),
             ),
             (
-                "ticket_urls".into(),
+                "ticket_urls",
                 args.tickets
                     .iter()
                     .map(|t| t.url.as_str())
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+        ],
+    )
+}
+
+/// What a `queue.disk_hold` event describes (#4449): the file system that is short of space.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueDiskHoldArgs<'a> {
+    pub path: &'a str,
+    pub free_gb: f64,
+    pub min_free_gb: u64,
+    /// When the hold began (RFC 3339).
+    pub since: &'a str,
+}
+
+/// Build the `queue.disk_hold` event: the queue starts nothing new until there is room.
+pub(crate) fn queue_disk_hold_event(args: &QueueDiskHoldArgs<'_>) -> Event {
+    queue_event(
+        QUEUE_DISK_HOLD,
+        "Conductor \u{2014} Queue holds new work",
+        format!(
+            "Queue holds new work: {} has {:.1} GB free (limit {} GB). Runs in flight go on; it \
+             starts again by itself once there is room.",
+            args.path, args.free_gb, args.min_free_gb
+        ),
+        Severity::Warning,
+        vec![
+            ("path", args.path.to_string()),
+            ("free_gb", format!("{:.1}", args.free_gb)),
+            ("min_free_gb", args.min_free_gb.to_string()),
+            ("since", args.since.to_string()),
+        ],
+    )
 }
 
 /// What a `queue.release_ready` event describes (#3819).
@@ -240,28 +288,25 @@ pub struct ReleaseReadyArgs<'a> {
 
 /// Build the `queue.release_ready` event: the release has no open issue left.
 pub(crate) fn release_ready_event(args: &ReleaseReadyArgs<'_>) -> Event {
-    Event {
-        kind: QUEUE_RELEASE_READY.into(),
-        title: "Conductor \u{2014} Release ready to ship".into(),
-        body: format!(
+    queue_event(
+        QUEUE_RELEASE_READY,
+        "Conductor \u{2014} Release ready to ship",
+        format!(
             "{} {} is ready to ship: its milestone has no open issue left ({} queue item{} \
              merged). Run the release steps; the items queued after it wait until it ships.",
             args.repo_slug,
             args.version,
             args.merged,
-            if args.merged == 1 { "" } else { "s" }
+            plural(args.merged)
         ),
-        severity: Severity::Info,
-        fields: [
-            ("repo_slug".to_string(), args.repo_slug.to_string()),
-            ("version".into(), args.version.to_string()),
-            ("milestone_url".into(), args.milestone_url.to_string()),
-            ("merged".into(), args.merged.to_string()),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+        Severity::Info,
+        vec![
+            ("repo_slug", args.repo_slug.to_string()),
+            ("version", args.version.to_string()),
+            ("milestone_url", args.milestone_url.to_string()),
+            ("merged", args.merged.to_string()),
+        ],
+    )
 }
 
 /// What a `queue.release_started` event describes (#3819).
@@ -279,30 +324,27 @@ pub struct ReleaseStartedArgs<'a> {
 /// Build the `queue.release_started` event: a release shipped with open issues, and the next one
 /// starts anyway.
 pub(crate) fn release_started_event(args: &ReleaseStartedArgs<'_>) -> Event {
-    Event {
-        kind: QUEUE_RELEASE_STARTED.into(),
-        title: "Conductor \u{2014} Release shipped with open issues".into(),
-        body: format!(
+    queue_event(
+        QUEUE_RELEASE_STARTED,
+        "Conductor \u{2014} Release shipped with open issues",
+        format!(
             "{} {} shipped with {} open issue{} in its milestone: {}. The items queued after it \
              start on {} anyway; move those issues to a later milestone.",
             args.repo_slug,
             args.version,
             args.open_issues.len(),
-            if args.open_issues.len() == 1 { "" } else { "s" },
+            plural(args.open_issues.len()),
             args.open_issues.join("; "),
             args.branch
         ),
-        severity: Severity::Warning,
-        fields: [
-            ("repo_slug".to_string(), args.repo_slug.to_string()),
-            ("version".into(), args.version.to_string()),
-            ("branch".into(), args.branch.to_string()),
-            ("open_issues".into(), args.open_issues.join("; ")),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+        Severity::Warning,
+        vec![
+            ("repo_slug", args.repo_slug.to_string()),
+            ("version", args.version.to_string()),
+            ("branch", args.branch.to_string()),
+            ("open_issues", args.open_issues.join("; ")),
+        ],
+    )
 }
 
 /// What a `queue.needs_conductor` event describes (#3819).
@@ -320,10 +362,10 @@ pub struct NeedsConductorArgs<'a> {
 
 /// Build the `queue.needs_conductor` event: items wait for a newer conductor to be installed.
 pub(crate) fn needs_conductor_event(args: &NeedsConductorArgs<'_>) -> Event {
-    Event {
-        kind: QUEUE_NEEDS_CONDUCTOR.into(),
-        title: "Conductor \u{2014} Queue needs a newer conductor".into(),
-        body: format!(
+    queue_event(
+        QUEUE_NEEDS_CONDUCTOR,
+        "Conductor \u{2014} Queue needs a newer conductor",
+        format!(
             "Install conductor {}, then `conductor queue run`: pipeline base {} on {} {} needs \
              it, and the queue runner is {}. Waiting: {}.",
             args.min_conductor,
@@ -333,19 +375,16 @@ pub(crate) fn needs_conductor_event(args: &NeedsConductorArgs<'_>) -> Event {
             args.build,
             args.items.join(", ")
         ),
-        severity: Severity::Warning,
-        fields: [
-            ("repo_slug".to_string(), args.repo_slug.to_string()),
-            ("base_branch".into(), args.base_branch.to_string()),
-            ("base_version".into(), args.base_version.to_string()),
-            ("min_conductor".into(), args.min_conductor.to_string()),
-            ("build".into(), args.build.to_string()),
-            ("items".into(), args.items.join(",")),
-            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
-        ]
-        .into_iter()
-        .collect(),
-    }
+        Severity::Warning,
+        vec![
+            ("repo_slug", args.repo_slug.to_string()),
+            ("base_branch", args.base_branch.to_string()),
+            ("base_version", args.base_version.to_string()),
+            ("min_conductor", args.min_conductor.to_string()),
+            ("build", args.build.to_string()),
+            ("items", args.items.join(",")),
+        ],
+    )
 }
 
 /// What a `pool.*` or `run.*` event describes (#4020): where a run or a queue item stands with
@@ -388,27 +427,17 @@ pub(crate) fn pool_or_run_event(args: &PoolOrRunEvent<'_>) -> Event {
             format!("{who}'s run was resumed ({})", args.reason),
         ),
     };
-    let mut fields: std::collections::HashMap<String, String> = [
-        ("repo_slug", args.repo_slug),
-        ("ticket", args.ticket),
-        ("pool", args.pool),
-        ("run_id", args.run_id),
-        ("step", args.step),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_string(), value.to_string()))
-    .collect();
+    let mut fields = vec![
+        ("repo_slug", args.repo_slug.to_string()),
+        ("ticket", args.ticket.to_string()),
+        ("pool", args.pool.to_string()),
+        ("run_id", args.run_id.to_string()),
+        ("step", args.step.to_string()),
+    ];
     if args.name == RUN_RESUMED {
-        fields.insert("reason".into(), args.reason.to_string());
+        fields.push(("reason", args.reason.to_string()));
     }
-    fields.insert("timestamp".into(), chrono::Utc::now().to_rfc3339());
-    Event {
-        kind: args.name.into(),
-        title: title.into(),
-        body,
-        severity: Severity::Info,
-        fields,
-    }
+    queue_event(args.name, title, body, Severity::Info, fields)
 }
 
 /// Fire the event `args` describes, to the hooks that ask for it by name or prefix
@@ -513,5 +542,28 @@ pub fn fire_queue_items_not_ready(
         dedup_key,
         &event,
         QUEUE_ITEMS_NOT_READY,
+    );
+}
+
+/// Fire `queue.disk_hold` for `args`, deduped on `(dedup_key, "queue.disk_hold")` so one hold is
+/// announced once, whatever the runner's polls or restarts. Does nothing when no notification
+/// sink is configured.
+pub fn fire_queue_disk_hold(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &QueueDiskHoldArgs<'_>,
+) {
+    let event = queue_disk_hold_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_DISK_HOLD,
     );
 }

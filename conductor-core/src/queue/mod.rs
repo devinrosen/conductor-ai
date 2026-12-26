@@ -193,7 +193,7 @@ pub use run_ops::{
     ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
 };
 pub use run_wait::{paused_wait, run_wait_for, RunWaits};
-pub use runner::RunnerStatus;
+pub use runner::{DiskHold, RunnerStatus};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_live_items, live_item_for_ticket, live_run_ids,
 };

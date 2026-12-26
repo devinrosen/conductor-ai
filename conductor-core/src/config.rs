@@ -665,6 +665,7 @@ impl Config {
 /// max_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs
 /// poll_secs = 10  # the longest wait between polls; it polls sooner when something happens
 /// recheck_after_seconds = 90  # a held ticket that changed is checked again once unchanged this long
+/// min_free_disk_gb = 20  # below this, on the worktrees' or the temp folder's disk, nothing new starts (#4449)
 /// stall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)
 ///
 /// [queue.pools]
@@ -703,6 +704,12 @@ pub struct QueueConfig {
     /// A person's check-again isn't delayed.
     #[serde(default = "default_queue_recheck_after_seconds")]
     pub recheck_after_seconds: u64,
+    /// The least free space, in whole GB, on the file system of `[general] workspace_root` and on
+    /// that of the runner's temp folder (#4449). Below it on either one the runner starts no new
+    /// ticket run and gives no new `compute` place; what runs goes on, and it starts again by
+    /// itself once there is room. `0` turns it off. A failed reading is logged and holds nothing.
+    #[serde(default = "default_queue_min_free_disk_gb")]
+    pub min_free_disk_gb: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in
     /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, except
     /// `compute`, which always exists and has 2 (#4189), and `0` is treated as `1`. The runner
@@ -820,6 +827,10 @@ fn default_queue_recheck_after_seconds() -> u64 {
     90
 }
 
+fn default_queue_min_free_disk_gb() -> u64 {
+    20
+}
+
 fn default_stall_margin() -> f64 {
     2.0
 }
@@ -854,6 +865,7 @@ impl Default for QueueConfig {
             max_concurrent: default_queue_max_concurrent(),
             poll_secs: default_queue_poll_secs(),
             recheck_after_seconds: default_queue_recheck_after_seconds(),
+            min_free_disk_gb: default_queue_min_free_disk_gb(),
             pools: BTreeMap::new(),
             stall_margin: default_stall_margin(),
             stall_floor_minutes: default_stall_floor_minutes(),
@@ -2450,6 +2462,17 @@ mod tests {
         assert_eq!(set.queue.recheck_after_seconds, 0);
         let set = load_text("[queue]\nrecheck_after_seconds = 30\n").unwrap();
         assert_eq!(set.queue.recheck_after_seconds, 30);
+    }
+
+    #[test]
+    fn queue_min_free_disk_gb_defaults_to_20_and_0_turns_it_off() {
+        assert_eq!(QueueConfig::default().min_free_disk_gb, 20);
+        let unset = load_text("[queue]\n").unwrap();
+        assert_eq!(unset.queue.min_free_disk_gb, 20);
+        let off = load_text("[queue]\nmin_free_disk_gb = 0\n").unwrap();
+        assert_eq!(off.queue.min_free_disk_gb, 0);
+        let set = load_text("[queue]\nmin_free_disk_gb = 50\n").unwrap();
+        assert_eq!(set.queue.min_free_disk_gb, 50);
     }
 
     #[test]
