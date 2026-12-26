@@ -111,7 +111,7 @@ Each release has a GitHub milestone and a `release/X.Y.Z` branch cut from `main`
 
 ### Choosing the version
 
-Decide when the milestone is created, and again if its contents change.
+Decide when the milestone is next to start, and again if its contents change. Until then it has a name and no version ([Naming a milestone](docs/milestones.md#naming-a-milestone)).
 
 - **Minor (0.X.0)** when any of these is true: it has a database migration; it removes or breaks something people, scripts or the iPhone app use (a command, route, config key, workflow input, or pipeline base file or hook); or it adds a feature worth its own headline in the release notes.
 - **Patch (0.X.Y)** for everything else: fixes, docs, refactors, and small improvements to existing features, including a small new command or option that supports one.
