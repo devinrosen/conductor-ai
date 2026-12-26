@@ -601,7 +601,7 @@ mod tests {
             ..running(0)
         };
         assert_eq!(
-            retry(&[ignoring.clone()], 5),
+            retry(std::slice::from_ref(&ignoring), 5),
             AgentHandling {
                 left_by_agent: true,
                 ..AgentHandling::persons(HandlingReason::Ignored)
@@ -672,7 +672,7 @@ mod tests {
             ..running(0)
         };
         assert_eq!(
-            retry(&[persons.clone()], 5),
+            retry(std::slice::from_ref(&persons), 5),
             AgentHandling::persons(HandlingReason::NotWatched)
         );
         // Nor once it returned, nor for `left_by_agent`.
@@ -681,7 +681,7 @@ mod tests {
             ..persons
         };
         assert_eq!(
-            retry(&[returned.clone()], 5).reason,
+            retry(std::slice::from_ref(&returned), 5).reason,
             HandlingReason::NotWatched
         );
         assert!(!retry(&[returned], 20).left_by_agent);
