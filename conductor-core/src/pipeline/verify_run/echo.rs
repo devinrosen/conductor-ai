@@ -37,6 +37,9 @@ pub(super) const ECHO_LINE_MAX: usize = ECHO_WRITE_MAX - ECHO_PREFIX.len() - CUT
 pub(super) const ECHO_QUEUE_MAX: usize = 1024 * 1024;
 /// How long [`Echo::finish`] waits for the printer to write what is left.
 pub(super) const ECHO_FLUSH_GRACE: Duration = Duration::from_secs(2);
+/// How long the printer lets a small queue fill after it wakes, so a command that prints many
+/// short lines costs a write per batch and not one per line.
+pub(super) const ECHO_COALESCE: Duration = Duration::from_millis(2);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -84,9 +87,12 @@ impl Shared {
     fn own(&self, line: Vec<u8>) {
         let mut q = lock(&self.queue);
         q.notice();
+        let was_empty = q.lines.is_empty();
         q.lines.push_back((line, false));
         drop(q);
-        self.ready.notify_one();
+        if was_empty {
+            self.ready.notify_one();
+        }
     }
 
     /// Queue a copied line, or drop and count it when the queue is full.
@@ -100,12 +106,16 @@ impl Shared {
             q.dropped_bytes += line.len() as u64;
             return;
         }
+        // The printer only waits on an empty queue, so only the first line needs to wake it.
+        let was_empty = q.lines.is_empty();
         q.notice();
         q.copied_bytes += line.len();
         q.copied_any = true;
         q.lines.push_back((line, true));
         drop(q);
-        self.ready.notify_one();
+        if was_empty {
+            self.ready.notify_one();
+        }
     }
 }
 
@@ -120,6 +130,12 @@ fn print(shared: &Shared, mut sink: Box<dyn Write + Send>) {
             }
             if q.lines.is_empty() {
                 return;
+            }
+            // Let a small queue fill, so the write is a batch.
+            if !q.closed && q.copied_bytes < ECHO_WRITE_MAX {
+                drop(q);
+                thread::sleep(ECHO_COALESCE);
+                q = lock(&shared.queue);
             }
             batch.clear();
             while let Some((line, _)) = q.lines.front() {

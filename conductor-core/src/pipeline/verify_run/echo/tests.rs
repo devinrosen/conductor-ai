@@ -181,6 +181,20 @@ fn writes_are_whole_lines_of_at_most_a_pipe_buffer() {
 }
 
 #[test]
+fn many_short_lines_are_written_in_batches() {
+    let sink = SizedSink::default();
+    let mut echo = Echo::new(Box::new(sink.clone()));
+    let mut feed = echo.feed();
+    for i in 0..5000 {
+        feed.push(format!("{i}\n").as_bytes());
+    }
+    echo.finish();
+    let writes = lock(&sink.0).len();
+    // About 40 KiB of lines: a few writes of a pipe buffer, not one per line.
+    assert!(writes < 100, "{writes} writes for 5000 lines");
+}
+
+#[test]
 fn a_stuck_stderr_drops_copies_bounds_the_queue_and_doesnt_hold_finish() {
     let sink = StuckSink::default();
     let mut echo = Echo::new(Box::new(sink.clone()));
