@@ -972,6 +972,131 @@ Retries, sign-offs, fixing marks and rechecks from before it left nothing to rea
 shown, and neither are an item removed from the queue, a runner start before the last one, or
 holds and failures the database no longer keeps.
 
+## Watch modes and the agent policy
+
+When a session watches the queue for you, conductor decides what it may do with queue items, not the
+session's own notes (#3999). The **watch mode** you pick on a machine says what an agent may do
+there; each repo's **`[queue.agent]`** policy sets the most any mode may allow in that repo. An agent
+may do what both allow. A person is never limited.
+
+### The modes
+
+Three are built in:
+
+| Key | `off` | `day` | `night` |
+|---|---|---|---|
+| `answer_holds` | false | true | true |
+| `answer_gates` | `[]` | `[]` | `["plan", "review_stop", "pipeline", "removed_tests"]` |
+| `retry` | false | true | true |
+| `fix_attempts` (per item) | 0 | 0 | 1 |
+| `fix_hours` (per attempt) | 0 | 0 | 1 |
+| `cost_cap_usd` | none | 20 | 20 |
+
+`~/.conductor/config.toml` changes them or adds others, so each machine has its own:
+
+```toml
+[queue.watch_modes.night]
+fix_attempts = 2       # the other keys keep night's built-in values
+
+[queue.watch_modes.weekend]   # a new mode: keys left out have off's values
+retry = true
+```
+
+`off` can't be changed. An unknown key or gate kind, a mode name that isn't letters, digits, `-` and
+`_`, or a cap that isn't above 0 is an error in the config that names it.
+
+### Picking one
+
+```bash
+conductor queue watch-mode                  # the mode in force, until when, what it allows, the modes
+conductor queue watch-mode night --for 10h  # night for ten hours, then off
+conductor queue watch-mode day              # day until it is changed
+conductor queue watch-mode off
+```
+
+The mode is stored in the database (in `_conductor_meta`), not in the config, and applies at once.
+`--for` takes `30m`, `10h` or `2d`; when the time is up the mode is `off` again. The default is
+`off`, and so is a mode set earlier that the config no longer has. `--json` prints `mode`, `until`
+(RFC 3339, or `null`) and `limits` (the six keys).
+
+`queue status` prints a `Watch mode:` line, and `queue status --json`, MCP `conductor_queue_status`
+and `GET /api/queue` have `watch_mode` with the same fields. `PUT /api/queue/watch-mode` with
+`{"mode": "night", "for": "10h"}` sets it, for the apps.
+
+**Only a person changes the mode.** `queue watch-mode <mode>` in an agent's shell (`CLAUDECODE=1`,
+also with `--actor person`, or with `--actor agent`) is refused, and no MCP tool sets it.
+
+### The repo's policy
+
+`[queue.agent]` in `.conductor/pipeline.toml` has the same keys:
+
+```toml
+[queue.agent]
+answer_holds = true
+answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
+retry = true
+fix_attempts = 1
+fix_hours = 1
+cost_cap_usd = 20
+```
+
+It is read from the repo's registered checkout each time it is needed, as `[[queue.hold_merge]]`
+is, so a PR can't widen its own item's policy. A key it leaves out has `off`'s value. For each key
+the stricter of mode and policy applies: false over true, the gate kinds both list, the lower
+number. A policy without `cost_cap_usd` leaves the mode's cap.
+
+**A repo without `[queue.agent]` allows agents nothing**, in every mode, and so does one whose
+`pipeline.toml` can't be read. conductor-ai's own policy has `night`'s values.
+
+### What is checked
+
+The caller is a person or an agent, as [What happened since](#what-happened-since) records it, with
+one difference: `CLAUDECODE=1` limits the CLI even with `--actor person`, which changes only what is
+recorded. `--actor agent` limits it too. An MCP tool is always an agent's. The CLI outside an
+agent's shell, the TUI and the web routes are a person's and are never limited.
+
+| Action (CLI, MCP) | Needs |
+|---|---|
+| `queue recheck` | `answer_holds` |
+| Approve or reject a gate, `queue approve` for a sign-off | the gate's kind in `answer_gates` |
+| `queue retry` (any option, also `--after` and `--close-as-fixed`) | `retry` |
+| `queue fixing` (setting a mark) | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
+| `queue approve` of a ticket held as not ready, or held only by blockers that aren't synced tickets (start it anyway) | a person |
+| A gate of a kind not listed below, a release's gate, a criterion only a person can check | a person |
+
+- **Gate kinds:** `plan` (a plan's approval), `review_stop` (an iterate-pr stop or pushback),
+  `pipeline` (a review withheld because the PR changes the pipeline: a merge gate's sign-off, and
+  `queue approve` of a `sign-off` item), `removed_tests` (a merge gate for removed or changed tests,
+  and an iterate-pr stop whose `review_stop_reason` has `sign_off`). A gate that asks for several
+  reasons needs all of them allowed. A gate whose kind can't be told, and one that only asks for a
+  confirmation, is a person's.
+- Every gate an agent answers is checked, in a queue item's run or not, against the policy of the
+  run's repo.
+- **`fix_attempts`** counts the item's `queue fixing` marks set by an agent since it was queued,
+  also those set under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the detail
+  `limited`). A longer `--for` is cut to `fix_hours`. Clearing a mark isn't limited.
+- **A refusal** changes nothing. The CLI exits 74 (`QueueAgentRefused`), and an MCP tool's error
+  starts with `agent_not_allowed:`. The message names the mode, the key, and whether the mode, the
+  repo's policy or the rule that only a person takes the action refused it.
+- `queue add`, `remove`, `pause`, `move` and `pool` aren't checked. Merging outside the queue,
+  starting or approving releases and force-pushing are never an agent's; no key allows them.
+
+The queue runner and the run engines are neither a person nor an agent: `queue run --foreground`,
+`workflow run --background`'s engine and `workflow launch-detached` remove `CLAUDECODE` from their
+environment, and `queue run` and the MCP server start them without it. So a runner started from an
+agent's shell works as one started from any other. An agent step's own shell has `CLAUDECODE=1`
+again, as Claude Code sets it.
+
+### The cost cap
+
+While a mode with a `cost_cap_usd` is in force, the runner enforces the cap on every item of each
+repo, made stricter by the repo's `[queue.agent]` (a repo without one gets the mode's cap). When the
+recorded cost of the item's run and its child runs (as `queue status` shows it) goes over the cap,
+the running step finishes, the run stops before the next one, and the item is parked as failed with
+a reason that names the cost, the cap and the mode. A person's `queue retry` resumes it from that
+step, and it isn't stopped again at the same cap: only a higher cap, set later, applies to it
+again. `queue retry --start-over` forgets the cap it stopped at.
+
 ## Config
 
 ```toml
@@ -1005,6 +1130,9 @@ review = 2
 implement = 3
 max_wait = "30m"     # a waiter older than this moves up one rank; "0" turns it off
 
+[queue.watch_modes.night]  # change a built-in watch mode, or add one: see "Watch modes"
+fix_attempts = 2
+
 [[queue.pool_assignments]]  # the pool that a workflow's runs use
 workflow = "review-pr"      # or "*" for every workflow without an entry of its own
 pool = "agent"              # one of the queue's own pools, one of [queue.pools], or "none"
@@ -1021,6 +1149,10 @@ start_during_merges = true  # start ready items while a merge into their base is
 [repos.my-repo.queue.priority]  # this repo's ranks, key by key over [queue.priority]
 review = 1
 ```
+
+`[queue.watch_modes]` is read by each command, MCP call and runner poll, so a change applies at
+once; the API server reads it when it starts. See
+[Watch modes and the agent policy](#watch-modes-and-the-agent-policy).
 
 The `stall_*` keys are for [slow and stalled steps](#slow-and-stalled-steps). `queue wait` and `queue
 status` read them, not the runner, so a change applies from the next command or MCP call; the API server

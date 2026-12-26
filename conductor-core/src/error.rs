@@ -155,6 +155,11 @@ pub enum ConductorError {
     #[error("{}", .0.message)]
     QueueRecheckRefused(Box<crate::queue::RecheckRefusal>),
 
+    /// An agent's queue action that the watch mode, the repo's `[queue.agent]` or the rule that
+    /// only a person takes it refused (#3999). Nothing was changed.
+    #[error("{}", .0.message)]
+    QueueAgentRefused(Box<crate::queue::watch::AgentRefusal>),
+
     /// The server's service couldn't be installed, restarted or read (#4325).
     #[error("{0}")]
     Service(String),
@@ -271,6 +276,7 @@ impl ConductorError {
             Self::UsageAdmissionRefused(_) => 71,
             Self::RunNotDismissable(_) => 72,
             Self::ScriptLogGone(_) => 73,
+            Self::QueueAgentRefused(_) => 74,
         }
     }
 }
@@ -333,6 +339,14 @@ mod tests {
             })),
             ConductorError::UnknownSourceType("jira".into()),
             ConductorError::Notification("notif".into()),
+            ConductorError::QueueAgentRefused(Box::new(crate::queue::watch::AgentRefusal {
+                action: "queue retry".into(),
+                key: "retry".into(),
+                mode: "off".into(),
+                by: crate::queue::watch::RefusedBy::Mode,
+                repo: None,
+                message: "refused".into(),
+            })),
             ConductorError::PrivateNamesInText(Box::new(
                 crate::private_names::PrivateNamesRefusal {
                     target: "o/r".into(),

@@ -1,6 +1,6 @@
 {
   "content": [
-    "Starting alpha#19 anyway: its check found it not ready, and it won't be checked again. The queue runner starts it once its blockers are done."
+    "agent_not_allowed: refused for an agent: `queue approve (starting a held ticket anyway)` is a person's, in every watch mode (now `night`); a person has to do it"
   ],
-  "isError": false
+  "isError": true
 }

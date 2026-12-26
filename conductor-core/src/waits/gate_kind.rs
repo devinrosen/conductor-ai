@@ -4,6 +4,8 @@
 //! before it, and for `verify-and-merge` and `prepare-merge` the `merge-gate` step's structured
 //! output. It never reads the prompt text.
 
+use std::collections::BTreeSet;
+
 use rusqlite::Connection;
 
 use crate::error::Result;
@@ -12,6 +14,7 @@ use crate::workflow::manager::wait::{preceding_step_output, PrecedingOutput};
 use crate::workflow::{GateType, WorkflowRunStep};
 
 use super::types::{PersonRequestKind, ResourceWait};
+use crate::queue::watch::GateKind;
 
 /// `.conductor/workflows/ticket-to-pr.wf`: its plan gate follows `show-plan-decisions`.
 const TICKET_TO_PR: &str = "ticket-to-pr";
@@ -153,10 +156,118 @@ pub(crate) fn classify_with_preceding(
     })
 }
 
+/// The reasons the waiting gate `step` of a run of `workflow_name` asks for, as a watch mode
+/// names them (#3999). `None` for a gate only a person answers: a release's, one with a criterion
+/// only a person can check, one that only asks for a confirmation, one of a kind not listed, and
+/// one whose kind can't be told.
+pub fn gate_reasons(
+    conn: &Connection,
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+) -> Result<Option<BTreeSet<GateKind>>> {
+    let preceding = preceding_step_output(conn, step)?;
+    let facts = GateFacts {
+        workflow_name,
+        gate_type: gate_type_or_name(step),
+        step_name: &step.step_name,
+        preceding_step: preceding.step_name.as_deref(),
+        asked_sign_off: preceding.asked_sign_off,
+        shown_criteria: preceding.shown_criteria,
+        asked_findings: preceding.asked_findings,
+    };
+    Ok(reasons_of(&facts, preceding.review_stop_reason.as_deref()))
+}
+
+/// [`gate_reasons`] from the facts and review-stop's `review_stop_reason`.
+pub fn reasons_of(f: &GateFacts, review_stop_reason: Option<&str>) -> Option<BTreeSet<GateKind>> {
+    let kind = match classify_gate(f) {
+        GateWait::Resource(_) => return None,
+        GateWait::Person(kind) => kind,
+    };
+    let mut reasons = BTreeSet::new();
+    match kind {
+        PersonRequestKind::PlanDecisions => {
+            reasons.insert(GateKind::Plan);
+        }
+        PersonRequestKind::ReviewStopped => {
+            reasons.insert(GateKind::ReviewStop);
+            let sign_off = review_stop_reason
+                .is_some_and(|reason| reason.split('+').any(|r| r.trim() == "sign_off"));
+            if sign_off {
+                reasons.insert(GateKind::RemovedTests);
+            }
+        }
+        PersonRequestKind::ReviewPushback => {
+            reasons.insert(GateKind::ReviewStop);
+        }
+        _ if matches!(f.workflow_name, VERIFY_AND_MERGE | PREPARE_MERGE)
+            && f.preceding_step == Some(MERGE_GATE_STEP) =>
+        {
+            if f.shown_criteria.unwrap_or(0) > 0 {
+                return None;
+            }
+            if f.asked_sign_off? {
+                reasons.insert(GateKind::Pipeline);
+            }
+            if f.asked_findings.unwrap_or(0) > 0 {
+                reasons.insert(GateKind::RemovedTests);
+            }
+        }
+        _ => return None,
+    }
+    (!reasons.is_empty()).then_some(reasons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::named_params;
+
+    fn reasons(f: &GateFacts, stop: Option<&str>) -> Option<Vec<GateKind>> {
+        reasons_of(f, stop).map(|r| r.into_iter().collect())
+    }
+
+    #[test]
+    fn each_gate_kind_is_told_from_its_gate() {
+        use GateKind::*;
+        assert_eq!(reasons(&facts(TICKET_TO_PR, "human_review"), None), Some(vec![Plan]));
+        let stop = facts(ITERATE_PR, "human_approval");
+        assert_eq!(reasons(&stop, Some("repeat")), Some(vec![ReviewStop]));
+        assert_eq!(reasons(&stop, None), Some(vec![ReviewStop]));
+        assert_eq!(
+            reasons(&stop, Some("sign_off+cap")),
+            Some(vec![ReviewStop, RemovedTests]),
+            "a stop that asks for a sign-off asks about removed tests too"
+        );
+        assert_eq!(reasons(&facts(ITERATE_PR, "human_review"), None), Some(vec![ReviewStop]));
+        assert_eq!(reasons(&merge(Some(true), Some(0)), None), Some(vec![Pipeline]));
+        let findings = GateFacts {
+            asked_findings: Some(2),
+            ..merge(Some(false), Some(0))
+        };
+        assert_eq!(reasons(&findings, None), Some(vec![RemovedTests]));
+        let both = GateFacts {
+            asked_findings: Some(1),
+            ..merge(Some(true), Some(0))
+        };
+        assert_eq!(reasons(&both, None), Some(vec![Pipeline, RemovedTests]));
+    }
+
+    #[test]
+    fn a_gate_only_a_person_answers_has_no_reasons() {
+        // A criterion only a person can check, also beside a sign-off.
+        assert_eq!(reasons(&merge(Some(false), Some(2)), None), None);
+        assert_eq!(reasons(&merge(Some(true), Some(1)), None), None);
+        // A gate that only asks for a confirmation.
+        assert_eq!(reasons(&merge(Some(false), Some(0)), None), None);
+        // A merge gate whose facts can't be read.
+        assert_eq!(reasons(&merge(None, None), None), None);
+        assert_eq!(reasons(&facts(VERIFY_AND_MERGE, "human_review"), None), None);
+        // A release's gate, an unknown workflow's, and a gate that waits on GitHub.
+        assert_eq!(reasons(&facts(RELEASE, "human_approval"), None), None);
+        assert_eq!(reasons(&facts("label-ticket", "human_review"), None), None);
+        assert_eq!(reasons(&facts(TICKET_TO_PR, "pr_checks"), None), None);
+    }
 
     fn facts<'a>(workflow_name: &'a str, gate_type: &'a str) -> GateFacts<'a> {
         GateFacts {

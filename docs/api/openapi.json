@@ -1735,6 +1735,13 @@
         "type": "object"
       },
       "GateKind": {
+        "description": "The kinds of gate a mode may let an agent answer.",
+        "enum": [
+          "plan",
+          "review_stop",
+          "pipeline",
+          "removed_tests"
+        ],
         "type": "string"
       },
       "GatePlan": {
@@ -1811,7 +1818,7 @@
             "type": "string"
           },
           "kind": {
-            "$ref": "#/components/schemas/GateKind"
+            "$ref": "#/components/schemas/RunkonGateKind"
           },
           "options": {
             "items": {
@@ -2409,6 +2416,54 @@
           "default"
         ],
         "type": "string"
+      },
+      "Limits": {
+        "description": "What a mode, or a repo's policy, lets an agent do.",
+        "properties": {
+          "answer_gates": {
+            "description": "The kinds of gate an agent may approve or reject.",
+            "items": {
+              "$ref": "#/components/schemas/GateKind"
+            },
+            "type": "array"
+          },
+          "answer_holds": {
+            "description": "`queue recheck`.",
+            "type": "boolean"
+          },
+          "cost_cap_usd": {
+            "description": "The most an item's runs may cost while the mode lasts; none when unset.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fix_attempts": {
+            "description": "How many `queue fixing` marks an agent may set on an item since it was queued.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fix_hours": {
+            "description": "The longest a mark an agent sets lasts, in hours.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retry": {
+            "description": "`queue retry`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "answer_holds",
+          "answer_gates",
+          "retry",
+          "fix_attempts",
+          "fix_hours"
+        ],
+        "type": "object"
       },
       "LivePoolSize": {
         "description": "A pool whose size was set live, for `queue status`.",
@@ -5211,13 +5266,17 @@
           },
           "runner_status": {
             "$ref": "#/components/schemas/RunnerStatus"
+          },
+          "watch_mode": {
+            "$ref": "#/components/schemas/WatchModeStatus"
           }
         },
         "required": [
           "busy",
           "items",
           "runner_status",
-          "in_flight"
+          "in_flight",
+          "watch_mode"
         ],
         "type": "object"
       },
@@ -6455,6 +6514,9 @@
           "id"
         ],
         "type": "object"
+      },
+      "RunkonGateKind": {
+        "type": "string"
       },
       "RunkonPersonRequest": {
         "description": "What a person is asked to do.",
@@ -7745,6 +7807,52 @@
           "not_ready"
         ],
         "type": "string"
+      },
+      "WatchModeRequest": {
+        "additionalProperties": false,
+        "description": "The watch mode to set.",
+        "properties": {
+          "for": {
+            "description": "How long it lasts: `10h`, `90m`, `2d`. Until it is changed when left out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "The mode: `off`, `day`, `night` or one of `[queue.watch_modes]` in config.toml. `off` ends\nany other.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
+      "WatchModeStatus": {
+        "description": "The mode in force, with what it allows.",
+        "properties": {
+          "limits": {
+            "$ref": "#/components/schemas/Limits",
+            "description": "What it lets an agent do, before a repo's `[queue.agent]` limits it."
+          },
+          "mode": {
+            "description": "Its name: `off` when none was set, or when the set one has ended.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When it ends and `off` is in force again (RFC 3339); none while it lasts until it is\nchanged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "limits"
+        ],
+        "type": "object"
       },
       "WindowCheck": {
         "properties": {
@@ -11188,6 +11296,72 @@
           }
         },
         "summary": "Ask the live runner to stop at its next poll; runs go on",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/watch-mode": {
+      "put": {
+        "description": "A person's: the apps set it here. For `for` when given, else until it is changed; when the time\nis up the mode is `off` again. Same as `conductor queue watch-mode <mode> --for <duration>`.",
+        "operationId": "put_watch_mode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchModeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchModeStatus"
+                }
+              }
+            },
+            "description": "The mode is set and in force at once"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An unknown mode, which `error` names with the modes there are, or a `for` that isn't a duration"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+          },
+          "422": {
+            "description": "The body isn't a mode, or has an unknown field"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Set the watch mode.",
         "tags": [
           "queue"
         ],

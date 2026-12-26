@@ -80,13 +80,16 @@ use crate::queue::runner::{
     unreadable_merge_holds, write_notes, ApprovedEnding, Outside, PrepareAgain, RunnerNotes,
     SendBackKind, READINESS_EVERY,
 };
+use crate::queue::run_ops::{clear_pause_of, pause_run_at};
 use crate::queue::transient_retry;
+use crate::queue::watch::cost_cap::{self, CapPause, COST_CAP_BY};
+use crate::queue::watch::current_mode;
 use crate::queue::{
     item_left_to_run, item_worktree, park_kind_at, IssueCloser, ParkKind, ParkedFrom, QueueItem,
     QueueState,
 };
 use crate::repo::Repo;
-use crate::workflow::{classify_run, RunClass};
+use crate::workflow::{classify_run, get_workflow_run, RunClass};
 
 type HostResult<T> = std::result::Result<T, QueueError>;
 
@@ -375,7 +378,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 13] = [
+        let before: [(&str, Pass); 14] = [
             ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
@@ -398,6 +401,10 @@ impl QueueDriver {
                 Self::convert_legacy_holds,
             ),
             ("ending being-fixed marks", Self::expire_fixing_marks),
+            (
+                "stopping the items over the watch mode's cost cap",
+                Self::enforce_cost_caps,
+            ),
             ("deciding how the approved items end", Self::hold_merges),
             (
                 "looking for base changes made outside the queue",
@@ -921,6 +928,84 @@ impl QueueDriver {
                 None,
                 &behind,
             );
+        }
+        Ok(())
+    }
+
+    /// Stop each item whose ticket run costs more than the cap of the watch mode in force (#3999),
+    /// as [`crate::queue::watch::cost_cap`] says: pause its run, which finishes the step that runs,
+    /// then park the item once the pause took effect. A pause of the cap that no cap asks for any
+    /// more (the mode ended or changed) is taken back, and the runner resumes the run.
+    fn enforce_cost_caps(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let modes = host.config.watch_modes();
+        let mode = current_mode(conn, &modes, now).map_err(host_error)?;
+        let snapshot = host.snapshot(conn)?;
+        let mut caps: HashMap<String, Option<f64>> = HashMap::new();
+        for (item, view) in snapshot.pairs() {
+            let Some(root) = cost_cap::capped_run(view) else {
+                continue;
+            };
+            let Some(run) = get_workflow_run(conn, root).map_err(host_error)? else {
+                continue;
+            };
+            let pause = cost_cap::cap_pause(&run);
+            if pause == CapPause::Other {
+                continue;
+            }
+            let cap = match caps.get(&view.repo_id) {
+                Some(cap) => *cap,
+                None => {
+                    let cap = cost_cap::repo_cap(conn, &mode.limits, &view.repo_id)
+                        .map_err(host_error)?;
+                    caps.insert(view.repo_id.clone(), cap);
+                    cap
+                }
+            };
+            let cost = || {
+                crate::queue::cost::item_cost(conn, view)
+                    .map(Option::unwrap_or_default)
+                    .map_err(host_error)
+            };
+            match (pause, cap) {
+                (CapPause::Paused { step }, Some(cap)) => {
+                    let reason = cost_cap::park_reason(cost()?, cap, &mode.mode, &step);
+                    tracing::info!("queue: parking {}: {reason}", view.label());
+                    host.park_failed(&item.id, Some(root), &reason, |payload| {
+                        payload.cost_capped_cents = Some(cost_cap::cents(cap));
+                    })?;
+                    // Parked: the run stays where it paused, for a person's retry to resume.
+                    clear_pause_of(conn, root, COST_CAP_BY).map_err(host_error)?;
+                }
+                (CapPause::Paused { .. } | CapPause::Requested, None) => {
+                    tracing::info!(
+                        "queue: {}: no cost cap is in force any more; taking its pause back",
+                        view.label()
+                    );
+                    clear_pause_of(conn, root, COST_CAP_BY).map_err(host_error)?;
+                }
+                (CapPause::None, Some(cap)) => {
+                    let cost = cost()?;
+                    if !cost_cap::should_cap(cost, cap, item.payload.cost_capped_cents) {
+                        continue;
+                    }
+                    let reason = cost_cap::pause_reason(cost, cap, &mode.mode);
+                    tracing::info!("queue: pausing the run of {}: {reason}", view.label());
+                    if let Err(e) = pause_run_at(conn, root, COST_CAP_BY, Some(&reason), now) {
+                        report.note(format!(
+                            "pausing the run of {}, over its cost cap: {e}",
+                            view.label()
+                        ));
+                    }
+                }
+                // Asked for, and the step still runs; or nothing to cap.
+                _ => {}
+            }
         }
         Ok(())
     }

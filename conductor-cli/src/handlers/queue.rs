@@ -139,13 +139,13 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Status { json, all, color } => {
             let read = queue::refresh_queue(conn, config, &GhMergeLookup::new())?;
             let (entries, runner) = (read.entries, read.runner?);
+            let mode = queue::watch::current_mode(conn, &config.watch_modes(), Utc::now())?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&queue::status_json(&entries, &runner))?
-                );
+                let status = queue::status_json_with(&entries, &runner, &mode);
+                println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("{}", render_runner(&runner, Utc::now()));
+                println!("Watch mode: {}", mode.line());
                 println!(
                     "{}",
                     render_status_text(&entries, all, Painter::stdout(color))
@@ -232,7 +232,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             )?
         ),
         QueueCommands::Approve { ticket, actor } => {
-            let actor = actor.resolve();
+            let actor = actor.caller(config);
             println!(
                 "{}",
                 crate::queue_host::approve(conn, config, &ticket, actor)?
@@ -265,12 +265,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     &ticket,
                     &request,
                     after.as_deref(),
-                    actor.resolve()
+                    actor.caller(config)
                 )?
             )
         }
         QueueCommands::Recheck { ticket, actor } => {
-            let actor = actor.resolve();
+            let actor = actor.caller(config);
             println!(
                 "{}",
                 crate::queue_host::recheck(conn, config, &ticket, actor)?
@@ -283,10 +283,29 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             clear,
             actor,
         } => {
-            let actor = actor.resolve();
+            let actor = actor.caller(config);
             println!(
                 "{}",
                 crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear, actor)?
+            )
+        }
+        QueueCommands::WatchMode {
+            mode,
+            duration,
+            json,
+            actor,
+        } => {
+            let caller = actor.caller(config);
+            println!(
+                "{}",
+                crate::queue_host::watch_mode(
+                    conn,
+                    config,
+                    mode.as_deref(),
+                    duration.as_deref(),
+                    json,
+                    &caller
+                )?
             )
         }
         QueueCommands::Hold {

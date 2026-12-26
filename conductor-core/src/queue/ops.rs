@@ -1001,6 +1001,8 @@ fn paused_item_wait(conn: &Connection, pause: &runkon_queue::RunPause) -> Resour
 pub struct QueueSummary {
     pub runner_status: RunnerStatus,
     pub in_flight: bool,
+    /// The watch mode in force (#3999).
+    pub watch_mode: super::watch::WatchModeStatus,
 }
 
 struct SettledRead {
@@ -1155,11 +1157,13 @@ fn settle(
 ) -> Result<SettledRead> {
     let QueueRead { entries, runner } =
         read_queue_at(conn, config, filter, &mut StepLimits::default(), now)?;
+    let watch_mode = super::watch::current_mode(conn, &config.watch_modes(), now)?;
     let QueueStatus {
         runner: runner_status,
         items: _,
         in_flight,
-    } = QueueStatus::new(&entries, &runner?);
+        watch_mode,
+    } = QueueStatus::new(&entries, &runner?).with_watch_mode(watch_mode);
     Ok(SettledRead {
         entries: entries
             .into_iter()
@@ -1168,6 +1172,7 @@ fn settle(
         summary: QueueSummary {
             runner_status,
             in_flight,
+            watch_mode,
         },
     })
 }

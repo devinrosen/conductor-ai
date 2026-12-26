@@ -1,0 +1,705 @@
+//! The watch modes (#3999): what each one lets an agent do, the built-in `off`, `day` and
+//! `night`, the owner's `[queue.watch_modes.<name>]` tables, and the current mode in the
+//! database.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{named_params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConductorError, Result};
+
+/// The kinds of gate a mode may let an agent answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GateKind {
+    /// A plan's approval.
+    Plan,
+    /// An iterate-pr review stop or pushback.
+    ReviewStop,
+    /// A review withheld because the PR changes the pipeline: a merge's sign-off.
+    Pipeline,
+    /// A merge gate, or a review stop, for removed or changed tests.
+    RemovedTests,
+}
+
+impl GateKind {
+    /// Every kind, in order.
+    pub const ALL: [GateKind; 4] = [
+        GateKind::Plan,
+        GateKind::ReviewStop,
+        GateKind::Pipeline,
+        GateKind::RemovedTests,
+    ];
+
+    /// Its name, as the config writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            GateKind::Plan => "plan",
+            GateKind::ReviewStop => "review_stop",
+            GateKind::Pipeline => "pipeline",
+            GateKind::RemovedTests => "removed_tests",
+        }
+    }
+}
+
+impl fmt::Display for GateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What a mode, or a repo's policy, lets an agent do.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Limits {
+    /// `queue recheck`.
+    pub answer_holds: bool,
+    /// The kinds of gate an agent may approve or reject.
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<GateKind>))]
+    pub answer_gates: BTreeSet<GateKind>,
+    /// `queue retry`.
+    pub retry: bool,
+    /// How many `queue fixing` marks an agent may set on an item since it was queued.
+    pub fix_attempts: u32,
+    /// The longest a mark an agent sets lasts, in hours.
+    pub fix_hours: u32,
+    /// The most an item's runs may cost while the mode lasts; none when unset.
+    pub cost_cap_usd: Option<f64>,
+}
+
+impl Limits {
+    /// `off`: nothing.
+    pub fn off() -> Limits {
+        Limits::default()
+    }
+
+    /// `day`: holds and retries, no gates, no fixing, a cap of $20.
+    pub fn day() -> Limits {
+        Limits {
+            answer_holds: true,
+            answer_gates: BTreeSet::new(),
+            retry: true,
+            fix_attempts: 0,
+            fix_hours: 0,
+            cost_cap_usd: Some(20.0),
+        }
+    }
+
+    /// `night`: `day`, with every kind of gate and one fix of an hour.
+    pub fn night() -> Limits {
+        Limits {
+            answer_gates: GateKind::ALL.into_iter().collect(),
+            fix_attempts: 1,
+            fix_hours: 1,
+            ..Limits::day()
+        }
+    }
+
+    /// These limits with `over`'s keys on top.
+    pub fn with(mut self, over: &ModeOverride) -> Limits {
+        if let Some(v) = over.answer_holds {
+            self.answer_holds = v;
+        }
+        if let Some(v) = &over.answer_gates {
+            self.answer_gates = v.iter().copied().collect();
+        }
+        if let Some(v) = over.retry {
+            self.retry = v;
+        }
+        if let Some(v) = over.fix_attempts {
+            self.fix_attempts = v;
+        }
+        if let Some(v) = over.fix_hours {
+            self.fix_hours = v;
+        }
+        if let Some(v) = over.cost_cap_usd {
+            self.cost_cap_usd = Some(v);
+        }
+        self
+    }
+
+    /// The stricter of these and `other`, key by key: false over true, the kinds both allow, the
+    /// lower number. A cap that only one of them has is kept.
+    pub fn stricter(&self, other: &Limits) -> Limits {
+        Limits {
+            answer_holds: self.answer_holds && other.answer_holds,
+            answer_gates: self
+                .answer_gates
+                .intersection(&other.answer_gates)
+                .copied()
+                .collect(),
+            retry: self.retry && other.retry,
+            fix_attempts: self.fix_attempts.min(other.fix_attempts),
+            fix_hours: self.fix_hours.min(other.fix_hours),
+            cost_cap_usd: match (self.cost_cap_usd, other.cost_cap_usd) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    /// What they allow, in a few words: "holds; gates plan, review_stop; retry; 1 fix of 1h; cap
+    /// $20.00", or "nothing".
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.answer_holds {
+            parts.push("holds".to_string());
+        }
+        if !self.answer_gates.is_empty() {
+            let kinds: Vec<&str> = self.answer_gates.iter().map(|k| k.name()).collect();
+            parts.push(format!("gates {}", kinds.join(", ")));
+        }
+        if self.retry {
+            parts.push("retry".to_string());
+        }
+        if self.fix_attempts > 0 && self.fix_hours > 0 {
+            let fixes = if self.fix_attempts == 1 { "fix" } else { "fixes" };
+            parts.push(format!(
+                "{} {fixes} of {}h",
+                self.fix_attempts, self.fix_hours
+            ));
+        }
+        let allowed = if parts.is_empty() {
+            "nothing".to_string()
+        } else {
+            parts.join("; ")
+        };
+        match self.cost_cap_usd {
+            Some(cap) => format!("{allowed}; cap ${cap:.2}"),
+            None => allowed,
+        }
+    }
+}
+
+/// A table of keys, each optional: `[queue.watch_modes.<name>]` in config.toml, or `[queue.agent]`
+/// in a repo's pipeline.toml. A key left out keeps the value it is laid over.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_holds: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_gates: Option<Vec<GateKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_usd: Option<f64>,
+}
+
+/// A cap is checked to be a finite number when it is read, so it is never NaN.
+impl Eq for ModeOverride {}
+
+impl ModeOverride {
+    /// Refuse a cap that isn't a positive number. The error names the key; the caller adds the
+    /// table.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if let Some(cap) = self.cost_cap_usd {
+            if !cap.is_finite() || cap <= 0.0 {
+                return Err(format!(
+                    "`cost_cap_usd` must be a number above 0, not {cap}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The limits these keys give laid over `off`: a policy's, or a new mode's.
+    pub fn over_off(&self) -> Limits {
+        Limits::off().with(self)
+    }
+}
+
+/// The mode that allows nothing, and the one in force when no other is.
+pub const OFF: &str = "off";
+/// The built-in modes, with their values.
+pub fn built_in(name: &str) -> Option<Limits> {
+    match name {
+        OFF => Some(Limits::off()),
+        "day" => Some(Limits::day()),
+        "night" => Some(Limits::night()),
+        _ => None,
+    }
+}
+
+/// The names of the built-in modes.
+pub const BUILT_IN: [&str; 3] = [OFF, "day", "night"];
+
+/// The modes of a machine: the built-ins, with the owner's tables of config.toml.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchModes {
+    overrides: BTreeMap<String, ModeOverride>,
+}
+
+impl WatchModes {
+    /// The modes `overrides` (`[queue.watch_modes]`) give, which were validated when the config
+    /// was read.
+    pub fn new(overrides: BTreeMap<String, ModeOverride>) -> Self {
+        WatchModes { overrides }
+    }
+
+    /// The limits of the mode `name`: a built-in's own values, else `off`'s, with its table on
+    /// top. `None` for a mode that doesn't exist. `off` is never changed.
+    pub fn get(&self, name: &str) -> Option<Limits> {
+        if name == OFF {
+            return Some(Limits::off());
+        }
+        let over = self.overrides.get(name);
+        match (built_in(name), over) {
+            (Some(base), Some(over)) => Some(base.with(over)),
+            (Some(base), None) => Some(base),
+            (None, Some(over)) => Some(over.over_off()),
+            (None, None) => None,
+        }
+    }
+
+    /// The names of every mode: the built-ins first, then the owner's.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = BUILT_IN.iter().map(|n| n.to_string()).collect();
+        for name in self.overrides.keys() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+}
+
+/// Refuse a `[queue.watch_modes]` table that changes `off`, has a name that isn't a plain word, or
+/// a key or gate kind that doesn't exist. Reads the raw TOML, so the error names the table and the
+/// key or kind.
+pub(crate) fn validate_watch_modes(raw: &toml::Value) -> Result<()> {
+    let Some(modes) = raw.get("queue").and_then(|q| q.get("watch_modes")) else {
+        return Ok(());
+    };
+    let Some(modes) = modes.as_table() else {
+        return Err(ConductorError::Config(
+            "`[queue.watch_modes]` must be a table of modes".to_string(),
+        ));
+    };
+    for (name, value) in modes {
+        let table = format!("[queue.watch_modes.{name}]");
+        if name == OFF {
+            return Err(ConductorError::Config(format!(
+                "`{table}`: `off` can't be changed; it always allows nothing"
+            )));
+        }
+        if !is_mode_name(name) {
+            return Err(ConductorError::Config(format!(
+                "`{table}`: a mode's name is letters, digits, `-` and `_`"
+            )));
+        }
+        parse_override(value, &table).map_err(ConductorError::Config)?;
+    }
+    Ok(())
+}
+
+/// Read one table of keys (`table` names it in the error): an unknown key or gate kind is refused
+/// with its name.
+pub(crate) fn parse_override(
+    value: &toml::Value,
+    table: &str,
+) -> std::result::Result<ModeOverride, String> {
+    if let Some(keys) = value.as_table() {
+        for key in keys.keys() {
+            if !KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "`{table}`: unknown key `{key}`; the keys are {}",
+                    KEYS.join(", ")
+                ));
+            }
+        }
+        if let Some(gates) = keys.get("answer_gates").and_then(toml::Value::as_array) {
+            for gate in gates {
+                let known = gate
+                    .as_str()
+                    .is_some_and(|g| GateKind::ALL.iter().any(|k| k.name() == g));
+                if !known {
+                    let names: Vec<&str> = GateKind::ALL.iter().map(|k| k.name()).collect();
+                    return Err(format!(
+                        "`{table}` answer_gates: unknown gate kind {gate}; the kinds are {}",
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    let over: ModeOverride = value
+        .clone()
+        .try_into()
+        .map_err(|e| format!("`{table}`: {e}"))?;
+    over.validate().map_err(|e| format!("`{table}`: {e}"))?;
+    Ok(over)
+}
+
+/// The keys of a mode and of a policy.
+pub const KEYS: [&str; 6] = [
+    "answer_holds",
+    "answer_gates",
+    "retry",
+    "fix_attempts",
+    "fix_hours",
+    "cost_cap_usd",
+];
+
+/// Whether `name` can name a mode: letters, digits, `-` and `_`.
+pub fn is_mode_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+// ---------------------------------------------------------------------------------------
+// The current mode
+// ---------------------------------------------------------------------------------------
+
+/// The `_conductor_meta` key of the current mode.
+const CURRENT_KEY: &str = "queue_watch_mode";
+
+/// The current mode as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredMode {
+    mode: String,
+    /// RFC 3339; none while it lasts until it is changed.
+    #[serde(default)]
+    until: Option<String>,
+    set_at: String,
+}
+
+/// The mode in force, with what it allows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WatchModeStatus {
+    /// Its name: `off` when none was set, or when the set one has ended.
+    pub mode: String,
+    /// When it ends and `off` is in force again (RFC 3339); none while it lasts until it is
+    /// changed.
+    pub until: Option<String>,
+    /// What it lets an agent do, before a repo's `[queue.agent]` limits it.
+    pub limits: Limits,
+}
+
+impl WatchModeStatus {
+    /// `off`, as when nothing was set.
+    pub fn off() -> Self {
+        WatchModeStatus {
+            mode: OFF.to_string(),
+            until: None,
+            limits: Limits::off(),
+        }
+    }
+
+    /// One line: "night until 2026-12-26 08:00 (holds; …)".
+    pub fn line(&self) -> String {
+        let until = match &self.until {
+            Some(until) => match DateTime::parse_from_rfc3339(until) {
+                Ok(at) => format!(
+                    " until {}",
+                    at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                ),
+                Err(_) => format!(" until {until}"),
+            },
+            None => String::new(),
+        };
+        format!("{}{until} ({})", self.mode, self.limits.summary())
+    }
+}
+
+/// The mode in force at `now`: the stored one, or `off` when none is, when its time is up, or when
+/// the config no longer has it.
+pub fn current_mode(
+    conn: &Connection,
+    modes: &WatchModes,
+    now: DateTime<Utc>,
+) -> Result<WatchModeStatus> {
+    let Some(stored) = read_stored(conn)? else {
+        return Ok(WatchModeStatus::off());
+    };
+    if let Some(until) = &stored.until {
+        match DateTime::parse_from_rfc3339(until) {
+            Ok(until) if until.with_timezone(&Utc) <= now => return Ok(WatchModeStatus::off()),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(until, "queue: the watch mode's end can't be read ({e}): off");
+                return Ok(WatchModeStatus::off());
+            }
+        }
+    }
+    let Some(limits) = modes.get(&stored.mode) else {
+        tracing::warn!(
+            mode = stored.mode,
+            "queue: the watch mode set is no longer in config.toml: off"
+        );
+        return Ok(WatchModeStatus::off());
+    };
+    Ok(WatchModeStatus {
+        mode: stored.mode,
+        until: stored.until,
+        limits,
+    })
+}
+
+fn read_stored(conn: &Connection) -> Result<Option<StoredMode>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = :key",
+            named_params! { ":key": CURRENT_KEY },
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|value| match serde_json::from_str(&value) {
+        Ok(stored) => Some(stored),
+        Err(e) => {
+            tracing::warn!(value, "queue: the stored watch mode can't be read ({e}): off");
+            None
+        }
+    }))
+}
+
+/// Set the mode `name` at `now`, for `duration` when given, else until it is changed. `off`
+/// clears it. Whether the caller may is the caller's to check first
+/// ([`super::authorize::authorize_set_mode`]).
+pub(crate) fn store_mode(
+    conn: &Connection,
+    modes: &WatchModes,
+    name: &str,
+    duration: Option<Duration>,
+    now: DateTime<Utc>,
+) -> Result<WatchModeStatus> {
+    let name = name.trim();
+    if modes.get(name).is_none() {
+        return Err(ConductorError::InvalidInput(format!(
+            "unknown watch mode `{name}`: the modes are {}",
+            modes.names().join(", ")
+        )));
+    }
+    if name == OFF {
+        conn.execute(
+            "DELETE FROM _conductor_meta WHERE key = :key",
+            named_params! { ":key": CURRENT_KEY },
+        )?;
+        return current_mode(conn, modes, now);
+    }
+    let until = duration
+        .map(|d| {
+            chrono::Duration::from_std(d)
+                .ok()
+                .and_then(|d| now.checked_add_signed(d))
+                .ok_or_else(|| {
+                    ConductorError::InvalidInput("the watch mode's `--for` is too long".into())
+                })
+        })
+        .transpose()?;
+    let stored = StoredMode {
+        mode: name.to_string(),
+        until: until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        set_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    let value = serde_json::to_string(&stored)
+        .map_err(|e| ConductorError::InvalidInput(format!("the watch mode: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES (:key, :value)",
+        named_params! { ":key": CURRENT_KEY, ":value": value },
+    )?;
+    current_mode(conn, modes, now)
+}
+
+/// A `--for` duration: a whole number and `s`, `m`, `h` or `d` (`10h`, `90m`, `2d`).
+pub fn parse_for(value: &str) -> Result<Duration> {
+    let value = value.trim();
+    let parsed = match value.strip_suffix('d') {
+        Some(days) if !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()) => days
+            .parse::<u64>()
+            .ok()
+            .and_then(|d| d.checked_mul(86_400))
+            .map(Duration::from_secs),
+        _ => crate::pipeline::queue_config::parse_duration(value),
+    };
+    match parsed {
+        Some(d) if !d.is_zero() => Ok(d),
+        _ => Err(ConductorError::InvalidInput(format!(
+            "`{value}` is not a duration such as 10h, 90m or 2d"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::create_test_conn;
+
+    fn kinds(names: &[GateKind]) -> BTreeSet<GateKind> {
+        names.iter().copied().collect()
+    }
+
+    #[test]
+    fn the_built_in_modes_have_the_ticket_values() {
+        let modes = WatchModes::default();
+        let off = modes.get("off").unwrap();
+        assert!(!off.answer_holds && !off.retry);
+        assert!(off.answer_gates.is_empty());
+        assert_eq!((off.fix_attempts, off.fix_hours, off.cost_cap_usd), (0, 0, None));
+
+        let day = modes.get("day").unwrap();
+        assert!(day.answer_holds && day.retry);
+        assert!(day.answer_gates.is_empty());
+        assert_eq!((day.fix_attempts, day.fix_hours, day.cost_cap_usd), (0, 0, Some(20.0)));
+
+        let night = modes.get("night").unwrap();
+        assert!(night.answer_holds && night.retry);
+        assert_eq!(
+            night.answer_gates,
+            kinds(&[
+                GateKind::Plan,
+                GateKind::ReviewStop,
+                GateKind::Pipeline,
+                GateKind::RemovedTests
+            ])
+        );
+        assert_eq!(
+            (night.fix_attempts, night.fix_hours, night.cost_cap_usd),
+            (1, 1, Some(20.0))
+        );
+        assert_eq!(modes.get("weekend"), None);
+        assert_eq!(modes.names(), vec!["off", "day", "night"]);
+    }
+
+    fn modes_of(text: &str) -> Result<WatchModes> {
+        let raw: toml::Value = toml::from_str(text).unwrap();
+        validate_watch_modes(&raw)?;
+        let config: crate::config::Config = toml::from_str(text).unwrap();
+        Ok(config.watch_modes())
+    }
+
+    #[test]
+    fn a_changed_built_in_keeps_its_other_keys_and_a_new_mode_starts_from_off() {
+        let modes = modes_of(
+            "[queue.watch_modes.night]\nfix_attempts = 2\n\n\
+             [queue.watch_modes.weekend]\nretry = true\n",
+        )
+        .unwrap();
+        let night = modes.get("night").unwrap();
+        assert_eq!(night.fix_attempts, 2);
+        assert_eq!(night, Limits { fix_attempts: 2, ..Limits::night() });
+        let weekend = modes.get("weekend").unwrap();
+        assert_eq!(weekend, Limits { retry: true, ..Limits::off() });
+        assert_eq!(modes.names(), vec!["off", "day", "night", "weekend"]);
+    }
+
+    #[test]
+    fn off_cant_be_changed() {
+        let err = modes_of("[queue.watch_modes.off]\nretry = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[queue.watch_modes.off]"), "{err}");
+        assert!(err.contains("can't be changed"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_or_gate_kind_is_refused_with_its_name() {
+        let err = modes_of("[queue.watch_modes.night]\nfix_attemps = 2\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fix_attemps"), "{err}");
+        assert!(err.contains("[queue.watch_modes.night]"), "{err}");
+        let err = modes_of("[queue.watch_modes.weekend]\nanswer_gates = [\"plan\", \"merge\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"merge\""), "{err}");
+        assert!(err.contains("[queue.watch_modes.weekend]"), "{err}");
+        let err = modes_of("[queue.watch_modes.weekend]\ncost_cap_usd = -1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cost_cap_usd"), "{err}");
+    }
+
+    #[test]
+    fn the_stricter_of_two_is_taken_key_by_key() {
+        let mode = Limits::night();
+        let policy = Limits {
+            answer_holds: false,
+            answer_gates: kinds(&[GateKind::Plan, GateKind::Pipeline]),
+            retry: true,
+            fix_attempts: 3,
+            fix_hours: 0,
+            cost_cap_usd: Some(5.0),
+        };
+        let both = mode.stricter(&policy);
+        assert!(!both.answer_holds, "false over true");
+        assert!(both.retry);
+        assert_eq!(both.answer_gates, kinds(&[GateKind::Plan, GateKind::Pipeline]));
+        assert_eq!(both.fix_attempts, 1, "the lower number");
+        assert_eq!(both.fix_hours, 0);
+        assert_eq!(both.cost_cap_usd, Some(5.0));
+        // A policy without a cap leaves the mode's.
+        let no_cap = Limits { cost_cap_usd: None, ..policy };
+        assert_eq!(mode.stricter(&no_cap).cost_cap_usd, Some(20.0));
+        assert_eq!(Limits::off().stricter(&Limits::night()).cost_cap_usd, Some(20.0));
+    }
+
+    #[test]
+    fn the_default_mode_is_off_and_a_mode_for_a_time_ends_in_off() {
+        let conn = create_test_conn();
+        let modes = WatchModes::default();
+        let now = Utc::now();
+        assert_eq!(current_mode(&conn, &modes, now).unwrap(), WatchModeStatus::off());
+
+        let set = store_mode(&conn, &modes, "night", Some(Duration::from_secs(3600)), now).unwrap();
+        assert_eq!(set.mode, "night");
+        assert!(set.until.is_some());
+        assert_eq!(set.limits, Limits::night());
+        let later = now + chrono::Duration::minutes(59);
+        assert_eq!(current_mode(&conn, &modes, later).unwrap().mode, "night");
+        let after = now + chrono::Duration::minutes(61);
+        assert_eq!(current_mode(&conn, &modes, after).unwrap(), WatchModeStatus::off());
+
+        let set = store_mode(&conn, &modes, "day", None, now).unwrap();
+        assert_eq!((set.mode.as_str(), set.until), ("day", None));
+        let years = now + chrono::Duration::days(800);
+        assert_eq!(current_mode(&conn, &modes, years).unwrap().mode, "day");
+
+        store_mode(&conn, &modes, "off", None, now).unwrap();
+        assert_eq!(current_mode(&conn, &modes, now).unwrap(), WatchModeStatus::off());
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused_and_a_removed_one_reads_as_off() {
+        let conn = create_test_conn();
+        let err = store_mode(&conn, &WatchModes::default(), "weekend", None, Utc::now())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("weekend") && err.contains("off, day, night"), "{err}");
+
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            "weekend".to_string(),
+            ModeOverride { retry: Some(true), ..ModeOverride::default() },
+        );
+        let with_weekend = WatchModes::new(tables);
+        store_mode(&conn, &with_weekend, "weekend", None, Utc::now()).unwrap();
+        assert_eq!(current_mode(&conn, &with_weekend, Utc::now()).unwrap().mode, "weekend");
+        assert_eq!(
+            current_mode(&conn, &WatchModes::default(), Utc::now()).unwrap(),
+            WatchModeStatus::off()
+        );
+    }
+
+    #[test]
+    fn for_takes_hours_minutes_and_days() {
+        assert_eq!(parse_for("10h").unwrap(), Duration::from_secs(36_000));
+        assert_eq!(parse_for("90m").unwrap(), Duration::from_secs(5_400));
+        assert_eq!(parse_for("2d").unwrap(), Duration::from_secs(172_800));
+        for bad in ["", "0h", "10", "ten hours", "1.5h"] {
+            assert!(parse_for(bad).is_err(), "{bad:?}");
+        }
+    }
+}

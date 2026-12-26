@@ -17,7 +17,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_on_item, Actor, QueueActionKind};
+use super::actor::{record_on_item, Caller, QueueActionKind};
+use super::watch::{authorize, AgentAction};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
 use super::retry::{picked_up, refusal_reasons};
@@ -113,15 +114,16 @@ impl RecheckOutcome {
 }
 
 /// Check the ticket of the item `spec` names (see [`resolve_item`]) again (`conductor queue
-/// recheck`, `conductor_queue_recheck`). A recheck that isn't refused is recorded as `actor`'s
-/// action (#4004), with what came of it as the detail.
+/// recheck`, `conductor_queue_recheck`). A recheck that isn't refused is recorded as the caller's
+/// action (#4004), with what came of it as the detail. An agent's needs `answer_holds` in the watch
+/// mode and the repo's policy (#3999).
 pub fn recheck_item(
     conn: &Connection,
     config: &Config,
     spec: &str,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RecheckOutcome> {
-    recheck_item_at(conn, config, spec, Utc::now(), actor)
+    recheck_item_at(conn, config, spec, Utc::now(), caller)
 }
 
 /// [`recheck_item`], as a change made at `now`.
@@ -130,9 +132,9 @@ pub fn recheck_item_at(
     config: &Config,
     spec: &str,
     now: DateTime<Utc>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RecheckOutcome> {
-    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now, actor)
+    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now, caller)
 }
 
 /// [`recheck_item`] for the item whose ID is exactly `item_id`.
@@ -140,7 +142,7 @@ pub fn recheck_item_by_id(
     conn: &Connection,
     config: &Config,
     item_id: &str,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RecheckOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
@@ -148,7 +150,7 @@ pub fn recheck_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    recheck_loaded(conn, config, &item, Utc::now(), actor)
+    recheck_loaded(conn, config, &item, Utc::now(), caller)
 }
 
 fn recheck_loaded(
@@ -156,13 +158,16 @@ fn recheck_loaded(
     config: &Config,
     item: &QueueItem,
     now: DateTime<Utc>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RecheckOutcome> {
+    let caller = caller.into();
+    // Before the check is made due, so a refusal changes nothing (#3999).
+    authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Recheck, now)?;
     let outcome = recheck_unrecorded(conn, config, item, now)?;
     let detail = Some(outcome.status.name());
     record_on_item(
         conn,
-        actor,
+        caller.actor,
         QueueActionKind::Recheck,
         item,
         detail,

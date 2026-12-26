@@ -54,13 +54,47 @@ pub fn retry(
     spec: &str,
     request: &queue::RetryRequest,
     after: Option<&str>,
-    actor: queue::Actor,
+    actor: impl Into<queue::Caller>,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn)?;
     let closer = &queue::GhIssueCloser;
     let outcome = queue::retry_item_after(conn, spec, request, closer, after, actor)?;
     Ok(outcome.message(runner.running))
+}
+
+/// `queue watch-mode`: show the watch mode in force, or set `mode` for `duration` (#3999). Only
+/// a person may set it; an agent's call is refused. Returns what to print: the mode, until when,
+/// what it allows and the modes there are, or with `json` the mode as JSON.
+pub fn watch_mode(
+    conn: &Connection,
+    config: &Config,
+    mode: Option<&str>,
+    duration: Option<&str>,
+    json: bool,
+    caller: &queue::Caller,
+) -> anyhow::Result<String> {
+    use queue::watch;
+    let modes = config.watch_modes();
+    let now = Utc::now();
+    let status = match mode {
+        Some(mode) => {
+            let duration = duration.map(watch::parse_for).transpose()?;
+            watch::set_watch_mode(conn, &modes, mode, duration, caller, now)?
+        }
+        None => watch::current_mode(conn, &modes, now)?,
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(&status)?);
+    }
+    let verb = if mode.is_some() { "Set" } else { "Now" };
+    Ok(format!(
+        "{verb}: watch mode {}\nAn agent may: {}.\nA repo's [queue.agent] can allow less, and a \
+         repo without one allows agents nothing.\nThe modes: {}.",
+        status.line(),
+        status.limits.summary(),
+        modes.names().join(", ")
+    ))
 }
 
 /// `queue recheck`: check a ticket that hasn't started again (the checks live in
@@ -70,7 +104,7 @@ pub fn recheck(
     conn: &Connection,
     config: &Config,
     spec: &str,
-    actor: queue::Actor,
+    actor: impl Into<queue::Caller>,
 ) -> anyhow::Result<String> {
     // Read first: once the recheck is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn)?;
@@ -87,17 +121,18 @@ pub fn fixing(
     note: Option<&str>,
     hours: Option<u32>,
     clear: bool,
-    actor: queue::Actor,
+    actor: impl Into<queue::Caller>,
 ) -> anyhow::Result<String> {
+    let caller = actor.into();
     if clear {
-        let item = queue::clear_fixing(conn, spec, actor)?;
+        let item = queue::clear_fixing(conn, spec, caller.actor)?;
         return Ok(format!(
             "Removed the being-fixed mark of {}: it is failed again and needs a person.",
             item.label()
         ));
     }
     let note = note.ok_or_else(|| anyhow::anyhow!("give a note, or clear the mark"))?;
-    let item = queue::mark_fixing(conn, spec, note, hours, Utc::now(), actor)?;
+    let item = queue::mark_fixing(conn, spec, note, hours, Utc::now(), caller)?;
     let label = item.label();
     let until = item
         .being_fixed
@@ -205,7 +240,7 @@ pub fn approve(
     conn: &Connection,
     config: &Config,
     spec: &str,
-    actor: queue::Actor,
+    actor: impl Into<queue::Caller>,
 ) -> anyhow::Result<String> {
     let lookup = queue::GhMergeLookup::new();
     let queue::Approval {
@@ -888,6 +923,18 @@ fn dead_runner(status: &RunnerStatus, config: &Config, now: DateTime<Utc>) -> Op
     Some((status.pid?, left)).filter(|(_, left)| *left > 0)
 }
 
+/// `exe queue run --foreground` on the database `db_path`, without `CLAUDECODE`: the runner isn't
+/// an agent, also when the MCP server or an agent's shell starts it (#3999).
+fn runner_command(exe: &Path, db_path: Option<&Path>) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.args(["queue", "run", "--foreground"])
+        .env_remove(queue::actor::AGENT_ENV);
+    if let Some(db) = db_path {
+        cmd.env("CONDUCTOR_DB_PATH", db);
+    }
+    cmd
+}
+
 /// Exec `exe queue run --foreground` in a new session, with its output appended to `log`,
 /// and return its PID. `db_path` is the database the caller has open, so the runner works on
 /// the same one.
@@ -902,14 +949,8 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
         .open(log)
         .with_context(|| format!("failed to open {}", log.display()))?;
     let err = out.try_clone()?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["queue", "run", "--foreground"])
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    if let Some(db) = db_path {
-        cmd.env("CONDUCTOR_DB_PATH", db);
-    }
+    let mut cmd = runner_command(exe, db_path);
+    cmd.stdin(Stdio::null()).stdout(out).stderr(err);
     // SAFETY: setsid() is async-signal-safe, which is all pre_exec allows.
     unsafe {
         cmd.pre_exec(|| {
@@ -935,6 +976,22 @@ mod tests {
     use super::*;
     use conductor_core::test_helpers::queue_fixture as fx;
     use conductor_core::test_helpers::t0;
+
+    #[test]
+    fn the_runner_is_started_without_claudecode() {
+        let cmd = runner_command(Path::new("/bin/conductor"), Some(Path::new("/tmp/c.db")));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new(queue::actor::AGENT_ENV), None)),
+            "{envs:?}"
+        );
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("CONDUCTOR_DB_PATH"),
+            Some(std::ffi::OsStr::new("/tmp/c.db"))
+        )));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["queue", "run", "--foreground"]);
+    }
 
     #[test]
     fn queue_resume_names_the_runs_it_could_not_resume_and_says_to_retry() {

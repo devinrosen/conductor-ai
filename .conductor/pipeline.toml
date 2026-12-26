@@ -6,3 +6,16 @@
 [[review.reviewers]]
 agent = "review-db-migrations"
 paths = ["conductor-core/src/db/migrations/**"]
+
+# What an agent may do with this repo's queue items, at most, in any watch mode (#3999). Read from
+# the registered checkout, so a PR can't widen its own item's policy. The values are those of the
+# built-in `night` mode; `conductor queue watch-mode` picks the mode in force.
+# Commented out until every machine that runs this repo's queue has conductor 0.46.0: an older one
+# refuses the unknown key, and then no run of this repo starts.
+# [queue.agent]
+# answer_holds = true
+# answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
+# retry = true
+# fix_attempts = 1
+# fix_hours = 1
+# cost_cap_usd = 20

@@ -24,12 +24,36 @@ use commands::{
     SessionCommands, UsageCommands, WorkflowCommands,
 };
 
+/// Whether `command` is the queue runner (`queue run --foreground`) or a run's detached engine
+/// (the child of `workflow run --background`, or `workflow launch-detached`), which drop
+/// `CLAUDECODE` so that a runner started from an agent's shell works as one started from any other
+/// (#3999).
+fn drops_agent_env(command: &Commands) -> bool {
+    #[cfg(unix)]
+    let detached_engine = background::notify_fd(command).is_some();
+    #[cfg(not(unix))]
+    let detached_engine = false;
+    detached_engine
+        || matches!(
+            command,
+            Commands::Queue {
+                command: QueueCommands::Run { foreground: true }
+            }
+        )
+}
+
 fn main() -> Result<()> {
     // First, while this is the only thread: it can change the environment.
     conductor_core::config::drop_redundant_db_path_env();
     conductor_core::build_info::init(conductor_core::git_build_info!());
 
     let cli = Cli::parse();
+
+    // Still the only thread. The queue runner and a run's detached engine aren't an agent, also
+    // when an agent's shell started them (#3999): what they run must not be limited as one.
+    if drops_agent_env(&cli.command) {
+        std::env::remove_var(conductor_core::queue::actor::AGENT_ENV);
+    }
 
     // `workflow validate --base-dir` exports CONDUCTOR_PIPELINE_BASE_DIR before any thread
     // starts, so every resolution in this process and its children uses that base (#3594).
@@ -155,7 +179,21 @@ fn main() -> Result<()> {
     if let (Err(e), Some(fd)) = (&result, notify_fd) {
         background::report_startup_error(fd, e);
     }
+    // An agent's call that a watch mode refused has its own exit code (#3999).
+    if let Some(code) = result.as_ref().err().and_then(refusal_exit_code) {
+        eprintln!("Error: {:#}", result.unwrap_err());
+        std::process::exit(code);
+    }
     result
+}
+
+/// The exit code of an error that has one of its own: an agent's refused queue action (74).
+fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
+    use conductor_core::error::ConductorError;
+    match error.downcast_ref::<ConductorError>()? {
+        e @ ConductorError::QueueAgentRefused(_) => Some(e.exit_code()),
+        _ => None,
+    }
 }
 
 /// Whether this process wraps a command (`queue pool run`), whose output is its own.
@@ -328,3 +366,40 @@ fn run(cli: Cli) -> Result<()> {
 
 #[cfg(test)]
 conductor_core::isolate_test_home!();
+
+#[cfg(test)]
+mod agent_env_tests {
+    use super::*;
+
+    fn drops(args: &[&str]) -> bool {
+        drops_agent_env(&Cli::try_parse_from(args).unwrap().command)
+    }
+
+    #[test]
+    fn an_agents_refusal_exits_74_and_other_errors_dont_have_a_code_of_their_own() {
+        use conductor_core::error::ConductorError;
+        use conductor_core::queue::watch::{AgentRefusal, RefusedBy};
+        let refusal = ConductorError::QueueAgentRefused(Box::new(AgentRefusal {
+            action: "queue retry".into(),
+            key: "retry".into(),
+            mode: "off".into(),
+            by: RefusedBy::Mode,
+            repo: None,
+            message: "refused".into(),
+        }));
+        assert_eq!(refusal_exit_code(&anyhow::Error::from(refusal)), Some(74));
+        let other = ConductorError::InvalidInput("bad".into());
+        assert_eq!(refusal_exit_code(&anyhow::Error::from(other)), None);
+        assert_eq!(refusal_exit_code(&anyhow::anyhow!("plain")), None);
+    }
+
+    #[test]
+    fn the_runner_and_the_detached_engines_drop_claudecode_and_nothing_else_does() {
+        assert!(drops(&["conductor", "queue", "run", "--foreground"]));
+        assert!(drops(&["conductor", "workflow", "launch-detached", "--notify-fd", "3"]));
+        assert!(!drops(&["conductor", "queue", "run"]), "it only starts the runner");
+        assert!(!drops(&["conductor", "queue", "status"]));
+        assert!(!drops(&["conductor", "queue", "retry", "alpha#1"]));
+        assert!(!drops(&["conductor", "workflow", "gate-approve", "r", "--step-id", "s"]));
+    }
+}

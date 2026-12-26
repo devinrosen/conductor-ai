@@ -109,6 +109,11 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     UNSET_IN_DELAY[0],
     UNSET_IN_DELAY[1],
     UNSET_IN_DELAY[2],
+    // The seeded home has no watch mode set: `off`, which ends never and has no gates or cap
+    // (#3999). The watch tests cover a set mode.
+    "watch_mode.until",
+    "watch_mode.limits.answer_gates",
+    "watch_mode.limits.cost_cap_usd",
 ];
 
 /// [`UNSET_IN_STATUS`] for `GET /api/queue`, whose items have those fields in their `detail`
@@ -140,6 +145,11 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "runner.stopped_at",
     // As in [`UNSET_IN_STATUS`]: set only during a disk space hold (#4449).
     "runner_status.disk_hold",
+    // The seeded home has no watch mode set: `off`, which ends never and has no gates or cap
+    // (#3999). The watch tests cover a set mode.
+    "watch_mode.until",
+    "watch_mode.limits.answer_gates",
+    "watch_mode.limits.cost_cap_usd",
 ];
 
 /// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows

@@ -2813,8 +2813,23 @@ fn status_json_has_exactly_these_keys() {
         &RunnerStatus::default(),
     );
 
-    assert_eq!(keys(&json), ["in_flight", "items", "runner"]);
+    assert_eq!(keys(&json), ["in_flight", "items", "runner", "watch_mode"]);
     assert_eq!(json["in_flight"], false);
+    assert_eq!(
+        json["watch_mode"],
+        json!({
+            "mode": "off",
+            "until": null,
+            "limits": {
+                "answer_holds": false,
+                "answer_gates": [],
+                "retry": false,
+                "fix_attempts": 0,
+                "fix_hours": 0,
+                "cost_cap_usd": null,
+            },
+        })
+    );
     assert_eq!(
         json["runner"],
         json!({

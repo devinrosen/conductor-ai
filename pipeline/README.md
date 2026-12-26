@@ -671,6 +671,36 @@ workflow = "qa-handoff"   # optional: run this workflow on the item's worktree f
   steps call) refuses a `pipeline.toml` that has `finish_on_approve`. Upgrade them all before
   committing a rule. No base script reads it.
 
+## What an agent may do: `[queue] agent`
+
+`[queue.agent]` sets the most that any watch mode may let an agent do with the repo's queue items
+(#3999). It needs conductor 0.46.0 or later: an older one refuses the unknown key.
+
+```toml
+[queue.agent]
+answer_holds = true          # queue recheck
+answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]  # the gates it may answer
+retry = true                 # queue retry
+fix_attempts = 1             # queue fixing marks per item
+fix_hours = 1                # the longest mark
+cost_cap_usd = 20            # the most an item's runs may cost while a mode lasts
+```
+
+- **The watch mode** is picked on each machine with `conductor queue watch-mode`, from the built-in
+  `off`, `day` and `night` or the machine's own (`[queue.watch_modes]` in `config.toml`). For each
+  key the stricter of mode and policy applies: false over true, the gate kinds both list, the lower
+  number. A key left out has `off`'s value, except that a policy without `cost_cap_usd` leaves the
+  mode's cap.
+- **A repo without `[queue.agent]` allows agents nothing**, in every mode, and so does one whose
+  `pipeline.toml` can't be read. A person is never limited.
+- **It is read from the repo's registered checkout** each time it is needed, never from an item's
+  worktree, as `hold_merge` is, so a PR can't widen its own item's policy.
+- An unknown key or gate kind, and a cap that isn't above 0, is an error that names it.
+
+[Watch modes and the agent policy](../docs/queue.md#watch-modes-and-the-agent-policy) has the modes'
+values, what each action needs, the gate kinds, the refusals (exit 74, `agent_not_allowed:` on MCP)
+and the cost cap.
+
 ## Giving the agent slot back during long tool calls: `[queue] give_back_slot_after`
 
 An agent step that runs a long test suite holds its slot in the agent pool while no model works. A

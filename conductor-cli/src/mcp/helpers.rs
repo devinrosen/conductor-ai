@@ -8,6 +8,28 @@ pub(crate) fn tool_err(msg: impl std::fmt::Display) -> CallToolResult {
     CallToolResult::error(vec![Content::text(msg.to_string())])
 }
 
+/// The error code an MCP reply starts with when a watch mode, a repo's `[queue.agent]` or the rule
+/// that only a person takes the action refused an agent's call (#3999).
+pub(crate) const AGENT_NOT_ALLOWED: &str = "agent_not_allowed";
+
+/// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] code.
+pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolResult {
+    match e {
+        conductor_core::error::ConductorError::QueueAgentRefused(_) => {
+            tool_err(format!("{AGENT_NOT_ALLOWED}: {e}"))
+        }
+        _ => tool_err(e),
+    }
+}
+
+/// [`core_err`] for an error of the CLI's queue paths.
+pub(crate) fn anyhow_err(e: &anyhow::Error) -> CallToolResult {
+    match e.downcast_ref::<conductor_core::error::ConductorError>() {
+        Some(core @ conductor_core::error::ConductorError::QueueAgentRefused(_)) => core_err(core),
+        _ => tool_err(format!("{e:#}")),
+    }
+}
+
 /// Helper: turn a string into a successful tool result.
 pub(crate) fn tool_ok(text: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![Content::text(text)])
