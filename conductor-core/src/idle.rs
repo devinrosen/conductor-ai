@@ -622,7 +622,7 @@ pub fn observe_with(
         _ => None,
     };
     // Read-only first: the write lock is taken only when the record changes or its refresh is due.
-    if matches!(advance(&seen, busy, now, idle_after).1, None) {
+    if advance(&seen, busy, now, idle_after).1.is_none() {
         return Ok(SpellChange::None);
     }
     let change = immediate(conn, || {
