@@ -66,6 +66,7 @@ pub fn api_router() -> Router<AppState> {
             get(queue::get_queue_milestone_report),
         )
         .route("/api/queue/report", get(queue::get_queue_report))
+        .route("/api/queue/trends", get(queue::get_queue_trends))
         .route("/api/queue/recap", get(queue::get_queue_recap))
         // Open milestones, from the database
         .route("/api/milestones", get(milestones::list_milestones))

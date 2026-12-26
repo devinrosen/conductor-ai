@@ -369,6 +369,56 @@ pub(crate) fn queue_root_runs(
     )
 }
 
+/// The most runs [`failed_root_runs_since`] returns.
+pub(crate) const MAX_FAILED_ROOT_RUNS: usize = 500;
+
+/// A failed top-level run, as [`failed_root_runs_since`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedRootRun {
+    pub id: String,
+    /// The source ID of the run's ticket; `None` when it has none, or the ticket was deleted.
+    pub ticket: Option<String>,
+    pub ended_at: String,
+}
+
+/// The failed top-level runs of the repo `repo_id` that ended at or after `since` (RFC 3339),
+/// newest first, at most [`MAX_FAILED_ROOT_RUNS`]. Dry runs are left out. For the failures of
+/// `GET /api/queue/trends` (#4383).
+pub(crate) fn failed_root_runs_since(
+    conn: &Connection,
+    repo_id: &str,
+    since: &str,
+) -> Result<Vec<FailedRootRun>> {
+    query_collect(
+        conn,
+        &format!(
+            "SELECT workflow_runs.id, t.source_id, workflow_runs.ended_at \
+             FROM workflow_runs \
+             LEFT JOIN tickets t ON t.id = workflow_runs.ticket_id \
+             WHERE workflow_runs.repo_id = :repo_id \
+               AND {root} AND {NOT_DRY_RUN} \
+               AND +workflow_runs.status = 'failed' \
+               AND workflow_runs.ended_at IS NOT NULL \
+               AND julianday(workflow_runs.ended_at) >= julianday(:since) \
+             ORDER BY julianday(workflow_runs.ended_at) DESC, workflow_runs.id DESC \
+             LIMIT :limit",
+            root = top_level_predicate!(),
+        ),
+        named_params! {
+            ":repo_id": repo_id,
+            ":since": since,
+            ":limit": MAX_FAILED_ROOT_RUNS as i64,
+        },
+        |row| {
+            Ok(FailedRootRun {
+                id: row.get(0)?,
+                ticket: row.get(1)?,
+                ended_at: row.get(2)?,
+            })
+        },
+    )
+}
+
 /// List child workflow runs for a given parent run, ordered by start time.
 pub fn list_child_workflow_runs(
     conn: &Connection,
@@ -457,19 +507,42 @@ pub fn get_last_failed_step(
     conn: &Connection,
     workflow_run_id: &str,
 ) -> Result<Option<WorkflowRunStep>> {
-    let mut rows = query_collect(
+    Ok(get_last_failed_steps(conn, &[workflow_run_id.to_string()])?.remove(workflow_run_id))
+}
+
+/// [`get_last_failed_step`] for many runs in one query: run ID → its last failed or stopped step.
+/// A run with none is absent.
+pub(super) fn get_last_failed_steps(
+    conn: &Connection,
+    run_ids: &[String],
+) -> Result<HashMap<String, WorkflowRunStep>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(run_ids)
+        .map_err(|e| crate::error::ConductorError::InvalidInput(e.to_string()))?;
+    let steps = query_collect(
         conn,
         &format!(
             "{} \
-                 WHERE s.workflow_run_id = :workflow_run_id AND s.status IN ({FAILED_OR_STOPPED_SQL}) \
-                 ORDER BY s.started_at DESC, s.position DESC \
-                 LIMIT 1",
+                 WHERE s.id IN ( \
+                     SELECT id FROM ( \
+                         SELECT f.id, ROW_NUMBER() OVER ( \
+                             PARTITION BY f.workflow_run_id \
+                             ORDER BY f.started_at DESC, f.position DESC) AS rn \
+                         FROM workflow_run_steps f \
+                         WHERE f.workflow_run_id IN (SELECT value FROM json_each(:ids)) \
+                           AND +f.status IN ({FAILED_OR_STOPPED_SQL})) \
+                     WHERE rn = 1)",
             *STEP_SELECT_EXPANDED
         ),
-        named_params! { ":workflow_run_id": workflow_run_id },
+        named_params! { ":ids": ids },
         row_to_workflow_step,
     )?;
-    Ok(rows.pop())
+    Ok(steps
+        .into_iter()
+        .map(|s| (s.workflow_run_id.clone(), s))
+        .collect())
 }
 
 /// Batch-fetch steps for multiple runs in a single query.

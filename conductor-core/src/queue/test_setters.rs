@@ -659,3 +659,139 @@ pub fn insert_merged_ticket(
     })
     .unwrap();
 }
+
+/// A step row `id` of the run `run`, named `name`, with `role` and `status`, from `from` until
+/// `to` (open when `None`). Its position is the number of rows the run had.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_timed_step(
+    conn: &Connection,
+    id: &str,
+    run: &str,
+    name: &str,
+    role: &str,
+    status: &str,
+    from: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
+) {
+    let position: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_run_steps WHERE workflow_run_id = ?1",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    crate::test_helpers::insert_test_wf_step(
+        conn,
+        id,
+        run,
+        name,
+        role,
+        status,
+        position,
+        &from.to_rfc3339(),
+        None,
+        None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET ended_at = ?2 WHERE id = ?1",
+        params![id, to.map(|to| to.to_rfc3339())],
+    )
+    .unwrap();
+}
+
+/// The step row `step_id` is a gate of the type `gate_type`.
+pub fn set_step_gate_type(conn: &Connection, step_id: &str, gate_type: &str) {
+    let changed = conn
+        .execute(
+            "UPDATE workflow_run_steps SET gate_type = ?2 WHERE id = ?1",
+            [step_id, gate_type],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no step {step_id}");
+}
+
+/// The step row `step_id` ended with `step_error` and `result_text`.
+pub fn set_step_error(
+    conn: &Connection,
+    step_id: &str,
+    step_error: Option<&str>,
+    result_text: Option<&str>,
+) {
+    let changed = conn
+        .execute(
+            "UPDATE workflow_run_steps SET step_error = ?2, result_text = ?3 WHERE id = ?1",
+            params![step_id, step_error, result_text],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no step {step_id}");
+}
+
+/// The step row `step_id` started the run `child`, which is a child run of the step's run.
+pub fn set_step_child_run(conn: &Connection, step_id: &str, child: &str) {
+    let changed = conn
+        .execute(
+            "UPDATE workflow_run_steps SET child_run_id = ?2 WHERE id = ?1",
+            [step_id, child],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no step {step_id}");
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = \
+         (SELECT workflow_run_id FROM workflow_run_steps WHERE id = ?1) WHERE id = ?2",
+        [step_id, child],
+    )
+    .unwrap();
+}
+
+/// A recorded wait of the run `run` of the kind `kind` (`pool`, `external`, `person_gate`,
+/// `stopped`), for the step row `step_id` or for the run itself, from `from` until `to`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_run_wait(
+    conn: &Connection,
+    run: &str,
+    step_id: Option<&str>,
+    kind: &str,
+    detail: &str,
+    from: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
+) {
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, step_id, kind, detail, started_at, ended_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            crate::new_id(),
+            run,
+            step_id,
+            kind,
+            detail,
+            from.to_rfc3339(),
+            to.map(|to| to.to_rfc3339())
+        ],
+    )
+    .unwrap();
+}
+
+/// The run `run` targets the repo `repo_id`, and ended `status` at `ended`.
+pub fn set_run_end(
+    conn: &Connection,
+    run: &str,
+    repo_id: &str,
+    status: &str,
+    ended: DateTime<Utc>,
+) {
+    let changed = conn
+        .execute(
+            "UPDATE workflow_runs SET repo_id = ?2, status = ?3, ended_at = ?4 WHERE id = ?1",
+            params![run, repo_id, status, ended.to_rfc3339()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no run {run}");
+}
+
+/// The run `run` is a dry run.
+pub fn set_run_dry_run(conn: &Connection, run: &str) {
+    let changed = conn
+        .execute("UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1", [run])
+        .unwrap();
+    assert_eq!(changed, 1, "no run {run}");
+}
