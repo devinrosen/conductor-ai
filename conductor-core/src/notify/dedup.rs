@@ -41,6 +41,19 @@ pub fn try_claim_notification(
     Ok(rows == 1)
 }
 
+/// Whether `(entity_id, event_type)` was claimed in `notification_log` already.
+pub fn notification_claimed(
+    conn: &rusqlite::Connection,
+    entity_id: &str,
+    event_type: &str,
+) -> crate::error::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notification_log WHERE entity_id = ?1 AND event_type = ?2)",
+        rusqlite::params![entity_id, event_type],
+        |r| r.get(0),
+    )?)
+}
+
 impl DedupStore for SqliteDedupStore {
     fn try_claim(&self, entity_id: &str, event_type: &str) -> runkon_notify::Result<bool> {
         let conn = crate::db::open_writer(&self.path)

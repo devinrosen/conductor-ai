@@ -322,7 +322,7 @@ The routes of 0.42 are gone:
 `GET /api/idle` says whether conductor is idle, and why, so that a client that stays connected (a desktop app) can tell a person when no work is being done, without a notification for each event. It reads the database only.
 
 ```json
-{"idle":true,"since":"2026-12-26T18:02:11.204+00:00","reason":"needs_you","title":"Idle · needs you","body":"example-repo#42 failed: failed at verify: 2 tests fail. 3 more tickets wait on it.","url":"https://github.com/example-org/example-repo/issues/42","details":{"request_kind":"failed","subject":"example-repo#42","ticket_url":"https://github.com/example-org/example-repo/issues/42","asks":"The work failed: retry it, or decide what to do.","waiting":"3","run_id":"01KKFYDVE7F0X5KPR9Q7CX6SJ3"}}
+{"idle":true,"since":"2026-12-26T18:02:11.204+00:00","reason":"needs_you","title":"Idle · needs you","body":"example-repo#42 failed: failed at verify: 2 tests fail. 3 more tickets wait on it.","url":"https://github.com/example-org/example-repo/issues/42","details":{"request_kind":"failed","subject":"example-repo#42","ticket_url":"https://github.com/example-org/example-repo/issues/42","asks":"The work failed: retry it, or decide what to do.","waiting":"3","run_id":"01KKFYDVE7F0X5KPR9Q7CX6SJ3","request":"item|01KKFYCQ2M8E5ZK0TQW3R7N1BV|failed"}}
 ```
 
 - **Idle** means no workflow run does work, root or child, from the queue or started by hand, and no queue item starts one. A run that waits at a gate or for a usage reset does no work.
@@ -330,6 +330,42 @@ The routes of 0.42 are gone:
 - **`since`** is when the spell began. It stays the same for as long as the spell lasts, also after the server restarts: a client that has told about that `since` already doesn't tell again.
 - **`reason`** is the first that applies: `needs_you`, `queue_done`, `usage_limit`, `runner_stopped` or `nothing_to_do`. It can change inside a spell. `title`, `body`, `url` and `details` are those of the `conductor.idle` hook event ([Notification hooks](../notification-hooks.md#conductoridle-and-conductorbusy)); each value in `details` is a string.
 - **`/api/events` sends `idle_changed`** within a few seconds when a spell begins and when it ends, whichever process saw it (the server or the TUI). Like `queue_changed` it has no details: fetch `/api/idle` again. A change of reason inside a spell sends none. Events aren't replayed, so also fetch after connecting and after a `lagged` event, and compare `since` with the spell you know.
+
+### Apple push
+
+The server can send Apple push to the iPhone app itself, over APNs, so a locked phone hears of an idle spell and of what needs you without a hook such as ntfy (#4045). It connects out to Apple only; nothing is sent while the Mac sleeps. Without `[notifications.apns]` nothing is sent, and the device routes answer `501`, so the app keeps its local notifications.
+
+```toml
+[notifications.apns]
+key_path = "/Users/me/.conductor/AuthKey_ABC123DEFG.p8"   # the token key from the Apple developer account; never in a repo
+key_id = "ABC123DEFG"
+team_id = "TEAM123456"
+bundle_id = "com.example.conductor"                       # the app's bundle ID, the topic of every push
+```
+
+The key is read from `key_path` to sign a token, and is never logged; an error names the path only.
+
+- **`POST /api/push/devices`** registers a device: `{"token": "<hex>", "environment": "production", "kinds": ["needs_you", "idle"], "server_ref": "home"}`. `environment` is `development` for a development build, whose pushes go to the APNs sandbox. `kinds` defaults to both; an empty list takes none, and an unknown kind is a `422` that names it. `server_ref`, at most 64 characters, is the app's own name for this server: every push to the device repeats it, so an app with several servers can say which one a push is from. Registering the same token again replaces its whole entry, which is how the app changes its kinds. It answers `200` with the device.
+- **`DELETE /api/push/devices/{token}`** removes it, with `204`, also for a token that isn't registered. A token APNs answers `410` or `BadDeviceToken` for is removed by the server.
+
+What is sent, each once, whichever process (the server or the TUI) saw it first. A push says what is, with no actions: deciding means reading the plan or the PR first.
+
+| Kind | When | Push | Custom data |
+|---|---|---|---|
+| `idle` | An idle spell begins | Alert with the `conductor.idle` title and body; `thread-id` and `apns-collapse-id` `conductor-idle`, so a new spell replaces the old notification; the normal interruption level | `{"kind": "idle", "reason", "url"}` |
+| `idle` | The spell ends | Background (`content-available`) | `{"kind": "busy"}` |
+| `needs_you` | A `needs_you.waiting` | Alert with its title and body; `thread-id` `<repo>#<ticket>`; a collapse ID made from the request's key | `{"kind": "needs_you", "request", "request_kind", "url"}` |
+| `needs_you` | Its `needs_you.done` | Background | `{"kind": "needs_you_done", "request"}` |
+
+Every push also has `server_ref` when the device registered one. `request` is the request's `key`, the same in both of its pushes and in `details.request` of an idle spell with the reason `needs_you`. A device that takes `needs_you` and got that request's alert gets no idle alert for it; one that takes only `idle` still does. As the request's notice can be written a few seconds after the spell begins, that idle alert waits up to 30 seconds for it.
+
+`url` is the app's own target:
+
+- `conductor://queue/items/<id>`: a queue item;
+- `conductor://runs/<run_id>/gates/<step_id>`: a gate;
+- `conductor://runs/<run_id>`: another request of a run;
+- `conductor://agent-runs/<id>`: an agent's question;
+- `conductor://queue`: anything else, and an idle spell for any reason but `needs_you`.
 
 ### Request timings
 

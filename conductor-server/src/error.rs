@@ -111,6 +111,8 @@ pub enum ApiError {
     NotFound(String),
     /// 422 Unprocessable Entity (malformed or incomplete request body).
     UnprocessableEntity(String),
+    /// 501 Not Implemented: what the route needs isn't configured on this server.
+    NotImplemented(String),
 }
 
 impl IntoResponse for ApiError {
@@ -127,6 +129,7 @@ impl IntoResponse for ApiError {
             }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
+            ApiError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
             ApiError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal request error");
                 (StatusCode::INTERNAL_SERVER_ERROR, msg)
@@ -213,6 +216,13 @@ mod tests {
         let (status, body) = body_json(ApiError::NotFound("no such thing".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, json!({"error": "no such thing"}));
+    }
+
+    #[tokio::test]
+    async fn not_implemented_is_a_501_with_the_message() {
+        let (status, body) = body_json(ApiError::NotImplemented("not set up".into())).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body, json!({"error": "not set up"}));
     }
 
     #[tokio::test]

@@ -134,6 +134,24 @@ pub struct NotificationConfig {
     /// `0` counts the spell at the first idle poll.
     #[serde(default = "default_idle_after_secs")]
     pub idle_after_secs: u64,
+    /// `[notifications.apns]`: Apple push from the API server to the iPhone app (#4045). Without
+    /// it nothing is pushed and `POST`/`DELETE /api/push/devices` answer `501`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns: Option<ApnsConfig>,
+}
+
+/// `[notifications.apns]`: the APNs token key the API server signs its pushes with, and the app
+/// they go to. Keep the key file outside any repo; only its path is in the config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsConfig {
+    /// The `.p8` token key downloaded from the Apple developer account.
+    pub key_path: PathBuf,
+    /// The key's ID, 10 characters, as Apple shows it.
+    pub key_id: String,
+    /// The Apple developer team ID, 10 characters.
+    pub team_id: String,
+    /// The iPhone app's bundle ID, the topic of every push.
+    pub bundle_id: String,
 }
 
 fn default_idle_after_secs() -> u64 {
@@ -148,6 +166,7 @@ impl Default for NotificationConfig {
             web_url: None,
             session_idle: SessionIdleNotificationConfig::default(),
             idle_after_secs: default_idle_after_secs(),
+            apns: None,
         }
     }
 }

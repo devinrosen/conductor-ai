@@ -532,3 +532,87 @@ fn a_held_base_branch_is_told_of_once_and_done_when_the_hold_ends() {
         [done("branch|r1|main|branch_suites_failed", false)]
     );
 }
+
+fn apns_only(config: &mut Config) {
+    config.notifications.enabled = false;
+    config.notifications.apns = Some(crate::config::ApnsConfig {
+        key_path: "/nonexistent/AuthKey.p8".into(),
+        key_id: "KEYID12345".into(),
+        team_id: "TEAMID1234".into(),
+        bundle_id: "com.example.conductor".into(),
+    });
+}
+
+/// Apple push follows the notices, so with `[notifications.apns]` as the only sink the requests
+/// are still told of (#4045).
+#[test]
+fn with_apple_push_as_the_only_sink_the_notices_are_written() {
+    let conn = setup_db();
+    let mut config = config(None);
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    apns_only(&mut config);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 1)),
+        [waiting("gate|g1-gate", false)]
+    );
+    let open = open_notices_for_push(&conn).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].key, "gate|g1-gate");
+    assert_eq!(open[0].fields["kind"], open[0].kind);
+    assert_eq!(open[0].fields["run_id"], "g1");
+    assert!(open[0].fields.contains_key("title"));
+    assert_eq!(open[0].done_at, None);
+    assert!(has_notice(&conn, "gate|g1-gate").unwrap());
+    assert!(!has_notice(&conn, "gate|other").unwrap());
+}
+
+#[test]
+fn a_done_notice_is_read_for_push_once_it_is_done() {
+    let conn = setup_db();
+    let mut config = config(None);
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    apns_only(&mut config);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    poll(&mut n, &conn, &config, &store, minutes(since, 1));
+    assert!(done_notices_since(&conn, since).unwrap().is_empty());
+    answer_gate(&conn);
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 2)),
+        [done("gate|g1-gate", false)]
+    );
+    assert!(open_notices_for_push(&conn).unwrap().is_empty());
+    let finished = done_notices_since(&conn, since).unwrap();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].key, "gate|g1-gate");
+    assert!(finished[0].done_at.is_some());
+    assert!(done_notices_since(&conn, minutes(since, 3))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn app_targets_name_the_request() {
+    assert_eq!(
+        app_target("item|Q1|failed", None),
+        "conductor://queue/items/Q1"
+    );
+    assert_eq!(
+        app_target("gate|S1", Some("R1")),
+        "conductor://runs/R1/gates/S1"
+    );
+    assert_eq!(app_target("gate|S1", Some("")), APP_QUEUE_TARGET);
+    assert_eq!(app_target("run|R1|failed", None), "conductor://runs/R1");
+    assert_eq!(
+        app_target("question|A1", None),
+        "conductor://agent-runs/A1"
+    );
+    assert_eq!(
+        app_target("agent_run|A1|failed", None),
+        "conductor://agent-runs/A1"
+    );
+    assert_eq!(app_target("summary|night", None), APP_QUEUE_TARGET);
+    assert_eq!(app_target("", None), APP_QUEUE_TARGET);
+}

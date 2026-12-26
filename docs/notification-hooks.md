@@ -724,6 +724,7 @@ Nothing has run for `[notifications] idle_after_secs` (default 3 minutes): no wo
 | `RUNKON_NOTIFY_FIELD_ASKS` | no | `needs_you`: what the person is asked to do, one line |
 | `RUNKON_NOTIFY_FIELD_WAITING` | no | `needs_you`: how many other queue items wait on the request's item |
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | no | `needs_you`: the run that asks; empty when none |
+| `RUNKON_NOTIFY_FIELD_REQUEST` | no | `needs_you`: the request's key, the `key` of its `needs_you.waiting` |
 | `RUNKON_NOTIFY_FIELD_MILESTONE` | no | `queue_done`: the release the items were for, e.g. `1.4.0`; not set when they had none or several |
 | `RUNKON_NOTIFY_FIELD_MERGED` | no | `queue_done`: how many items merged or were closed as already fixed |
 | `RUNKON_NOTIFY_FIELD_FAILED` | no | `queue_done`: how many items failed, are parked or were cancelled |
@@ -830,7 +831,7 @@ run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
 
 The mode's `notify` decides what goes through: `unhandled` (the default) what isn't in an agent's hands, `all` every request at once, `none` nothing. When a mode with `none` ends, one `needs_you.waiting` with `kind = "summary"` and a `count` says how many requests wait; nothing fires when none waits, and the requests it counted aren't told of again one by one.
 
-Each request fires `needs_you.waiting` once, also with several conductor processes running and after a restart: the TUI and the API server fire it from their poll loops, and the request's row in `needs_you_notices` is claimed by one process only. `needs_you.done` fires once when a request that was told of is answered or gone, wherever that happened, so a client can remove its notification; a request never told of fires no `needs_you.done`. `key` is the same in both. Both are deduped in `notification_log` as well, and need a sink like `conductor.idle`.
+Each request fires `needs_you.waiting` once, also with several conductor processes running and after a restart: the TUI and the API server fire it from their poll loops, and the request's row in `needs_you_notices` is claimed by one process only. `needs_you.done` fires once when a request that was told of is answered or gone, wherever that happened, so a client can remove its notification; a request never told of fires no `needs_you.done`. `key` is the same in both. Both are deduped in `notification_log` as well, and need a sink like `conductor.idle`, or `[notifications.apns]`: Apple push to the iPhone app follows the same notices, so it can replace a hook such as ntfy ([Apple push](user-guides/getting-started-web.md#apple-push)).
 
 #### Moving a hook to `needs_you.waiting`
 

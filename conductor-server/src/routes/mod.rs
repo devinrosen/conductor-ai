@@ -4,6 +4,7 @@ pub mod health;
 pub mod idle;
 pub mod milestones;
 pub mod needs_you;
+pub mod push;
 pub mod queue;
 pub mod repos;
 pub mod tickets;
@@ -12,7 +13,7 @@ pub mod worktrees;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use conductor_core::error::ConductorError;
 use std::net::SocketAddr;
@@ -78,6 +79,9 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/needs-you", get(needs_you::get_needs_you))
         // Whether conductor is idle, and why
         .route("/api/idle", get(idle::get_idle))
+        // The devices that take Apple push (#4045)
+        .route("/api/push/devices", post(push::register_device))
+        .route("/api/push/devices/{token}", delete(push::remove_device))
         // What the requests since the server started cost (loopback only)
         .route(
             "/api/debug/timings",

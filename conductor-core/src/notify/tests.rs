@@ -23,6 +23,7 @@ fn config(enabled: bool, on_success: bool, on_failure: bool) -> NotificationConf
         web_url: None,
         session_idle: Default::default(),
         idle_after_secs: 180,
+        apns: None,
     }
 }
 
