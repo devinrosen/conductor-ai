@@ -253,7 +253,9 @@ pub fn decide(
                     command,
                     &needs,
                     mode,
-                    &format!("allows, but {why} (the repo's policy refuses it). A person can do it."),
+                    &format!(
+                        "allows, but {why} (the repo's policy refuses it). A person can do it."
+                    ),
                 ),
             ))
         }

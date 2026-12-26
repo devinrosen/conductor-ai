@@ -573,7 +573,12 @@ mod tests {
             cost_cap_usd: Some(5.0),
         };
         let json = serde_json::to_value(&all).unwrap();
-        let mut names: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut names: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         names.sort_unstable();
         let mut keys = KEYS.to_vec();
         keys.sort_unstable();
