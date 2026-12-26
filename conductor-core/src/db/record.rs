@@ -18,11 +18,11 @@ pub(crate) const DIR_VAR: &str = "CONDUCTOR_SQL_RECORD_DIR";
 /// Record what `conn` runs from now on, when `CONDUCTOR_SQL_RECORD_DIR` is set. Call it after the
 /// migrations, so that their SQL isn't recorded.
 ///
-/// rusqlite has one profile callback per connection, so this one also calls the trace's, which
-/// does nothing when it is off.
+/// rusqlite has one profile callback per connection, so this one also calls the statement count's,
+/// which calls the trace's (a no-op when it is off).
 #[cfg(feature = "test-helpers")]
 pub(crate) fn install(conn: &mut Connection) {
-    runkon_sql_check::record_beside(conn, DIR_VAR, super::trace::on_profile);
+    runkon_sql_check::record_beside(conn, DIR_VAR, super::statements::on_profile);
 }
 
 /// Without `test-helpers` nothing is recorded.

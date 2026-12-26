@@ -14,6 +14,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/agent/runs/{id}` | Get one agent run. | reads | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}/feedback` | List the questions an agent run has asked, with their answers. | reads | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | anyone who can reach the server |
+| GET | `/api/debug/timings` | What the requests since the server started cost, per route, and who asked. | reads | **localhost only** |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
 | GET | `/api/milestones` | List the open milestones of every repo, with their tickets and what blocks those. | reads | anyone who can reach the server |
 | GET | `/api/milestones/ticket` | Show one ticket of an open milestone, with its body. | reads | anyone who can reach the server |

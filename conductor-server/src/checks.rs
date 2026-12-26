@@ -18,21 +18,25 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
 use runkon_http::{ErrorBody, HttpConfig, RequestChecks};
+use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::with_auth;
 use crate::origin::localhost_origins;
+use crate::timings::Timings;
 
 /// `router` with the layers the server serves it with, innermost first: the token check, then
 /// runkon-http's Host and Origin checks (`RequestChecks` from `config`), with conductor's
-/// `[server] hosts` message on a `foreign_host` refusal, then CORS for the localhost origins on
-/// `port`, outermost so a preflight is answered without the token.
+/// `[server] hosts` message on a `foreign_host` refusal, then the measuring of each request into
+/// `timings` (outside the checks, so a refusal is measured too), then CORS for the localhost
+/// origins on `port`, outermost so a preflight is answered without the token.
 pub fn with_checks<S>(
     router: Router<S>,
     config: &HttpConfig,
     token: Option<String>,
     port: u16,
+    timings: Arc<Timings>,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -40,6 +44,10 @@ where
     with_auth(router, token)
         .layer(RequestChecks::new(config))
         .layer(middleware::from_fn(explain_foreign_host))
+        .layer(middleware::from_fn_with_state(
+            timings,
+            crate::timings::middleware::measure,
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(cors(port))
 }

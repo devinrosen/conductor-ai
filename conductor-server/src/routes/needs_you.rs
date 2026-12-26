@@ -32,7 +32,7 @@ pub async fn get_needs_you(State(state): State<AppState>) -> Result<Json<NeedsYo
     // Its own connection, as `GET /api/queue` does: the shared one can be locked by a
     // background job that runs git or gh.
     let db_path = state.db_path.clone();
-    let report = tokio::task::spawn_blocking(move || -> CoreResult<NeedsYou> {
+    let report = crate::timings::spawn_blocking(move || -> CoreResult<NeedsYou> {
         let conn = conductor_core::db::open_database(&db_path)?;
         needs_you(&conn, &config)
     })
