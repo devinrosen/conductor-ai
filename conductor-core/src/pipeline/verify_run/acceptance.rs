@@ -134,8 +134,13 @@ pub fn run_acceptance(opts: &AcceptanceOptions) -> AcceptanceOutcome {
     run_acceptance_with(opts, Reporter::stderr())
 }
 
-/// The plan of the PR's own diff, and the plan with the files changed since `opts.since`.
-fn plans(opts: &AcceptanceOptions, cfg: &VerifyConfig) -> Result<(VerifyPlan, VerifyPlan), String> {
+/// The plan of the PR's own diff, and the plan with the files changed since `opts.since`. Their
+/// warnings go through `progress`.
+fn plans(
+    opts: &AcceptanceOptions,
+    cfg: &VerifyConfig,
+    progress: &mut Reporter,
+) -> Result<(VerifyPlan, VerifyPlan), String> {
     let repo = opts.repo.as_path();
     let (wf, mut warnings) = workflow_index(repo);
     let (changed, merge_base) = match changed_paths(repo, &opts.base) {
@@ -174,7 +179,7 @@ fn plans(opts: &AcceptanceOptions, cfg: &VerifyConfig) -> Result<(VerifyPlan, Ve
         _ => changed.clone(),
     };
     for w in &warnings {
-        eprintln!("WARNING: {w}");
+        progress.warn(w);
     }
     let plan = |changed: Option<&[String]>| {
         let mut p = decide(changed, cfg, &crates, &wf);
@@ -257,7 +262,7 @@ fn collect(
 /// [`run_acceptance`], with its progress lines going to `progress`.
 pub(super) fn run_acceptance_with(
     opts: &AcceptanceOptions,
-    progress: Reporter,
+    mut progress: Reporter,
 ) -> AcceptanceOutcome {
     let head = head_sha(&opts.repo);
     if head.is_empty() {
@@ -267,7 +272,7 @@ pub(super) fn run_acceptance_with(
         Ok(c) => c,
         Err(e) => return AcceptanceOutcome::Error(e.to_string()),
     };
-    let (narrow, wide) = match plans(opts, &cfg) {
+    let (narrow, wide) = match plans(opts, &cfg, &mut progress) {
         Ok(p) => p,
         Err(e) => return AcceptanceOutcome::Error(e),
     };
@@ -376,7 +381,7 @@ pub(super) fn run_acceptance_with(
         Some(p) => match proof_tests::load(p) {
             Ok(tests) => proof_tests::evaluate(&mut run, &checks, &tests),
             Err(e) => {
-                eprintln!("WARNING: the list of proof tests can't be read: {e}");
+                run.progress.warn(&format!("the list of proof tests can't be read: {e}"));
                 Vec::new()
             }
         },

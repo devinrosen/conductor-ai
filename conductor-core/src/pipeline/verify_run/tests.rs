@@ -4,13 +4,15 @@
 //! against scratch repos. The rest of the whole runner against scratch repos is in the shell
 //! suites (`test-verify-stages.sh`, `test-verify-recorded.sh`, `test-verify-override.sh`).
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use runkon_flow::dsl::ScriptExtensions;
 use serde_json::{json, Value};
 
+use super::echo::{ECHO_FLUSH_GRACE, ECHO_PREFIX, ECHO_WRITE_MAX, HEADER_PREFIX};
 use super::exec::{self, Ended, Spec};
-use super::progress::SharedSink;
+use super::progress::{SharedSink, WARNINGS_AGAIN};
 use super::result::{compact_json, flow_output_json, Common, Recorder, StageStatus};
 use super::schema::{self, Misfit, ScriptSource};
 use super::store::{self, Got, Store};
@@ -2249,4 +2251,450 @@ fn only_a_failed_check_is_taken_for_a_full_disk() {
         other => panic!("verify ended {other:?}"),
     }
     assert_eq!(sc.ran("test"), 1);
+}
+
+// --- the live copy of the commands' output (#4472) -------------------------------------------
+
+/// A [`Scratch`] whose `[commands] test` is `cmds`, with a change for the test stage.
+fn commands_scratch(cmds: &[&str]) -> Scratch {
+    let sc = Scratch::new();
+    let list: Vec<String> = cmds.iter().map(|c| json!(c).to_string()).collect();
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("[commands]\ntest = [{}]\n", list.join(", ")),
+    );
+    sc.write("src/x.c", "int x = 1;\n");
+    sc.commit("commands");
+    sc
+}
+
+/// `--stage test` of `sc` with `progress`, and `--passed-suites` set to `passed_suites`.
+fn verify_test(sc: &Scratch, progress: Reporter, passed_suites: Option<&str>) -> VerifyResult {
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: Some(Stage::Test),
+        summary: false,
+        defer: false,
+        compute_places: Some(2),
+        passed_suites: passed_suites.map(str::to_string),
+        run_id: None,
+    };
+    match run_verify_with(&opts, progress) {
+        VerifyOutcome::Result(r) => *r,
+        other => panic!("verify ended {other:?}"),
+    }
+}
+
+/// A reporter that prints every progress change into its first sink and copies the commands'
+/// output into its second.
+fn echoing() -> (Reporter, SharedSink, SharedSink) {
+    let (lines, copy) = (SharedSink::default(), SharedSink::default());
+    let mut progress = Reporter::with_echo(Box::new(lines.clone()), Box::new(copy.clone()));
+    progress.min_gap = Duration::ZERO;
+    (progress, lines, copy)
+}
+
+/// `r` without what differs between two runs of the same commit: the seconds and the load.
+fn comparable(r: &VerifyResult) -> Value {
+    let mut v = serde_json::to_value(r).unwrap();
+    v["load_at_start"] = Value::Null;
+    for list in ["checks", "stages"] {
+        for item in v[list].as_array_mut().unwrap() {
+            item["seconds"] = json!(0);
+        }
+    }
+    v
+}
+
+/// Wait until `sink` has printed something that `done` accepts; all of it so far.
+fn wait_for_copy(sink: &SharedSink, seen: &mut String, done: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(seen) {
+        assert!(Instant::now() < deadline, "not copied in time: {seen}");
+        std::thread::sleep(Duration::from_millis(20));
+        seen.push_str(&sink.take());
+    }
+}
+
+/// A sink whose writes wait until it is released.
+#[derive(Clone, Default)]
+struct StuckSink(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl StuckSink {
+    fn release(&self) {
+        *self.0 .0.lock().unwrap() = true;
+        self.0 .1.notify_all();
+    }
+}
+
+impl Write for StuckSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut go = self.0 .0.lock().unwrap();
+        while !*go {
+            go = self.0 .1.wait(go).unwrap();
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A sink that takes a millisecond for each write, and keeps what it got.
+#[derive(Clone, Default)]
+struct SlowSink(SharedSink);
+
+impl Write for SlowSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::thread::sleep(Duration::from_millis(1));
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_commands_first_line_is_copied_while_it_still_sleeps() {
+    let d = tempfile::tempdir().unwrap();
+    let go = d.path().join("go");
+    let log = d.path().join("out.log");
+    // It waits for `go` (20 s at most, so a failing test doesn't hang).
+    let cmd = format!(
+        "echo one; n=0; while [ ! -e '{}' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; echo two",
+        go.display()
+    );
+    let (mut progress, _lines, copy) = echoing();
+    progress.start("check", Instant::now());
+    let spec = Spec::bash(&cmd, d.path(), exec::clean_env(), log.clone());
+    let runner = std::thread::spawn(move || {
+        let ended = exec::run_watched(&spec, &mut progress).unwrap();
+        progress.finish();
+        ended
+    });
+    let mut seen = String::new();
+    wait_for_copy(&copy, &mut seen, |s| s.contains("| one\n"));
+    assert!(!seen.contains("| two"), "{seen}");
+    assert!(!runner.is_finished(), "the command already ended: {seen}");
+    assert!(
+        seen.starts_with(&format!("{HEADER_PREFIX}check: bash -c echo one;")),
+        "{seen}"
+    );
+    std::fs::write(&go, "").unwrap();
+    assert!(runner.join().unwrap().success());
+    seen.push_str(&copy.take());
+    assert!(seen.ends_with("| one\n| two\n"), "{seen}");
+    // The spool is as it always was.
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+}
+
+#[test]
+fn the_spool_keeps_every_byte_while_the_copy_is_cleaned_and_cut() {
+    let cmd = r"printf 'dos\r\nbad\377x\n'; head -c 1048576 /dev/zero | tr '\0' x; echo";
+    let mut expected = b"dos\r\nbad\xffx\n".to_vec();
+    expected.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+    expected.push(b'\n');
+    let d = tempfile::tempdir().unwrap();
+    let (silent_log, echo_log) = (d.path().join("silent.log"), d.path().join("echo.log"));
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), silent_log.clone());
+    assert!(exec::run(&spec).unwrap().success());
+    let (mut progress, _lines, copy) = echoing();
+    progress.start("check", Instant::now());
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), echo_log.clone());
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.finish();
+    assert_eq!(std::fs::read(&silent_log).unwrap(), expected);
+    assert_eq!(std::fs::read(&echo_log).unwrap(), expected);
+
+    let text = copy.take();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[0].starts_with(HEADER_PREFIX), "{}", lines[0]);
+    assert_eq!(lines[1], "| dos");
+    assert_eq!(lines[2], "| bad\u{FFFD}x");
+    assert!(lines[3].starts_with("| xxxx"));
+    assert!(lines[3].ends_with(" bytes cut]"), "{}", &lines[3][lines[3].len() - 40..]);
+    assert!(lines[3].len() < ECHO_WRITE_MAX);
+}
+
+#[test]
+fn markers_in_a_commands_output_change_nothing_and_its_progress_line_still_counts() {
+    let own = r#"<<<PROGRESS>>> {"doing":"fake tests","done":1,"total":2}"#;
+    let cmd = format!(
+        "printf '%s\\n' '<<<FLOW_OUTPUT>>>' '{{\"markers\":[\"x\"],\"context\":\"fake\",\"passed\":true}}' '<<<END_FLOW_OUTPUT>>>' '{} fake'; echo '{own}'; sleep 0.2; exit 1",
+        runkon_flow::constants::STOP_MARKER
+    );
+    // A failing check, so that both runs of the same commit run it.
+    let sc = commands_scratch(&[&cmd]);
+    let quiet = verify_test(&sc, Reporter::silent(), None);
+    let (progress, lines, copy) = echoing();
+    let copied = verify_test(&sc, progress, None);
+    assert!(!copied.passed);
+    assert_eq!(comparable(&copied), comparable(&quiet));
+
+    let text = copy.take();
+    assert!(text.contains("| <<<FLOW_OUTPUT>>>\n"), "{text}");
+    assert!(text.contains("| FLOW_STOP: fake\n"), "{text}");
+    assert!(text.contains(&format!("| {own}\n")), "{text}");
+    for line in text.lines() {
+        assert!(
+            line.starts_with(ECHO_PREFIX) || line.starts_with(HEADER_PREFIX),
+            "{line}"
+        );
+        // As the engine reads them: no marker at the start of a line, not even after white space.
+        let t = line.trim();
+        for marker in [
+            "<<<FLOW_OUTPUT>>>",
+            "<<<PROGRESS>>>",
+            runkon_flow::constants::STOP_MARKER,
+        ] {
+            assert!(!t.starts_with(marker), "{line}");
+        }
+    }
+    // Progress still comes from verify's reporter, which passes the valid line on.
+    let progress = lines.take();
+    assert!(progress.lines().any(|l| l == own), "{progress}");
+}
+
+#[test]
+fn the_warnings_are_printed_again_after_more_than_64_kib_of_output() {
+    let sc = commands_scratch(&["head -c 204800 /dev/zero | tr '\\0' w | fold -w 100"]);
+    let (progress, _lines, copy) = echoing();
+    let r = verify_test(&sc, progress, Some("not json"));
+    assert!(r.passed, "{}", r.context);
+    let text = copy.take();
+    assert!(text.len() > 200 * 1024, "{}", text.len());
+    let warning = "WARNING: --passed-suites not used";
+    // The newest 48 KiB, the least the engine keeps of a script's stderr.
+    let mut from = text.len() - 48 * 1024;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let tail = &text[from..];
+    let again = tail.find(WARNINGS_AGAIN).expect("the warnings again");
+    let last_copy = tail.rfind("\n| ").unwrap();
+    assert!(again > last_copy, "{}", &tail[last_copy..]);
+    assert!(tail[again..].contains(warning), "{}", &tail[again..]);
+    // It was printed before the output too.
+    assert!(text.find(warning).unwrap() < text.find("| www").unwrap());
+}
+
+#[test]
+fn a_stuck_stderr_doesnt_slow_a_command_that_prints_much() {
+    let cmd = "head -c 50000000 /dev/zero | tr '\\0' a | fold -w 99";
+    let d = tempfile::tempdir().unwrap();
+    let (plain_log, stuck_log) = (d.path().join("plain.log"), d.path().join("stuck.log"));
+    let t0 = Instant::now();
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), plain_log.clone());
+    assert!(exec::run(&spec).unwrap().success());
+    let plain = t0.elapsed();
+
+    let stuck = StuckSink::default();
+    let mut progress =
+        Reporter::with_echo(Box::new(SharedSink::default()), Box::new(stuck.clone()));
+    progress.start("check", Instant::now());
+    let t1 = Instant::now();
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), stuck_log.clone());
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    let copied = t1.elapsed();
+    let t2 = Instant::now();
+    progress.finish();
+    let finish = t2.elapsed();
+    stuck.release();
+
+    assert!(
+        copied < plain * 3 + Duration::from_secs(2),
+        "{copied:?} with the copy, {plain:?} without"
+    );
+    assert!(finish < ECHO_FLUSH_GRACE + Duration::from_secs(2), "{finish:?}");
+    let size = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+    assert!(size(&plain_log) > 50_000_000);
+    assert_eq!(size(&stuck_log), size(&plain_log));
+}
+
+#[test]
+fn output_a_slow_stderr_cant_take_is_dropped_with_a_line_that_says_so() {
+    let cmd = "head -c 20000000 /dev/zero | tr '\\0' s | fold -w 99";
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("out.log");
+    let slow = SlowSink::default();
+    let mut progress =
+        Reporter::with_echo(Box::new(SharedSink::default()), Box::new(slow.clone()));
+    progress.start("check", Instant::now());
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), log.clone());
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.finish();
+    let text = slow.0.take();
+    assert!(
+        text.contains("of output not shown here]"),
+        "{}",
+        &text[text.len().saturating_sub(300)..]
+    );
+    assert!(text.len() < 20_000_000, "{}", text.len());
+    assert!(std::fs::metadata(&log).unwrap().len() > 20_000_000);
+}
+
+#[test]
+fn a_silent_command_prints_only_its_header_and_a_printing_one_keeps_printing() {
+    let d = tempfile::tempdir().unwrap();
+    // Silent: after the header and the check's first progress line, nothing, so the step's last
+    // output stays where it was and the stalled rule (#4123) can see it.
+    let (mut progress, lines, copy) = echoing();
+    progress.start("check", Instant::now());
+    let spec = Spec::bash("sleep 1.5", d.path(), exec::clean_env(), d.path().join("a.log"));
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.finish();
+    assert_eq!(copy.take(), format!("{HEADER_PREFIX}check: bash -c sleep 1.5\n"));
+    assert_eq!(lines.take().lines().count(), 1);
+
+    // Printing: its lines arrive all through the run.
+    let (mut progress, _lines, copy) = echoing();
+    progress.start("check", Instant::now());
+    let spec = Spec::bash(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do echo tick $i; sleep 0.15; done",
+        d.path(),
+        exec::clean_env(),
+        d.path().join("b.log"),
+    );
+    let runner = std::thread::spawn(move || {
+        let ended = exec::run_watched(&spec, &mut progress).unwrap();
+        progress.finish();
+        ended
+    });
+    let mut seen = String::new();
+    let mut grew = 0;
+    let mut ticks = 0;
+    while !runner.is_finished() {
+        std::thread::sleep(Duration::from_millis(50));
+        seen.push_str(&copy.take());
+        let now = seen.matches("| tick").count();
+        if now > ticks {
+            grew += 1;
+            ticks = now;
+        }
+    }
+    assert!(runner.join().unwrap().success());
+    seen.push_str(&copy.take());
+    assert_eq!(seen.matches("| tick").count(), 10, "{seen}");
+    assert!(grew >= 3, "the copy came in {grew} bursts: {seen}");
+}
+
+#[test]
+fn a_background_processs_late_output_is_in_its_spool_but_not_in_the_next_commands_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let (first_log, second_log) = (d.path().join("1.log"), d.path().join("2.log"));
+    let (mut progress, _lines, copy) = echoing();
+    progress.start("first", Instant::now());
+    // It prints `late` after the drain grace, while the next command runs.
+    let spec = Spec::bash(
+        "(sleep 3; echo late) & echo first",
+        d.path(),
+        exec::clean_env(),
+        first_log.clone(),
+    );
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.start("second", Instant::now());
+    let spec = Spec::bash(
+        "sleep 2.5; echo second",
+        d.path(),
+        exec::clean_env(),
+        second_log.clone(),
+    );
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    progress.finish();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&first_log).unwrap().contains("late") {
+        assert!(Instant::now() < deadline, "late never came");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&first_log).unwrap(), "first\nlate\n");
+    let text = copy.take();
+    assert!(text.contains("| first\n"), "{text}");
+    assert!(text.contains("| second\n"), "{text}");
+    assert!(!text.contains("| late"), "{text}");
+}
+
+#[test]
+fn a_failing_checks_result_for_the_fix_agents_is_the_same_with_the_copy() {
+    let sc = commands_scratch(&[
+        "echo 'error[E0425]: cannot find value `x` in this scope'; echo '  --> src/x.rs:1:1' >&2; exit 1",
+        "echo fine",
+    ]);
+    let quiet = verify_test(&sc, Reporter::silent(), None);
+    let (progress, _lines, copy) = echoing();
+    let copied = verify_test(&sc, progress, None);
+    assert!(!copied.passed);
+    assert_eq!(comparable(&copied), comparable(&quiet));
+    assert!(copy.take().contains("| error[E0425]"));
+}
+
+#[test]
+fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
+    let said = "ld: write failed: No space left on device";
+    let quiet = match verify_all(&disk_scratch(&format!("echo '{said}' >&2; exit 1"))) {
+        VerifyOutcome::DiskFull { command } => command,
+        other => panic!("verify ended {other:?}"),
+    };
+    let sc = disk_scratch(&format!("echo '{said}' >&2; exit 1"));
+    let (progress, _lines, copy) = echoing();
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: None,
+        summary: false,
+        defer: false,
+        compute_places: Some(2),
+        passed_suites: None,
+        run_id: None,
+    };
+    let command = match run_verify_with(&opts, progress) {
+        VerifyOutcome::DiskFull { command } => command,
+        other => panic!("verify ended {other:?}"),
+    };
+    // The step's error text is made from it.
+    assert_eq!(disk_full_message(&command), disk_full_message(&quiet));
+    // The copy ended before verify returned, so the CLI's own line comes after it.
+    let text = copy.take();
+    assert!(text.contains(&format!("| {said}\n")), "{text}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(copy.take(), "");
+}
+
+/// The numbers for the PR (#4472): 100 MB through the runner with and without the copy, the
+/// copy going to a sink that takes everything. `cargo test -p conductor-core --lib --
+/// --ignored --nocapture the_copy_of_100_mb`.
+#[test]
+#[ignore]
+fn the_copy_of_100_mb_costs_little() {
+    let cmd = "head -c 100000000 /dev/urandom | base64";
+    let d = tempfile::tempdir().unwrap();
+    let mut plain = Vec::new();
+    let mut copied = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let spec = Spec::bash(cmd, d.path(), exec::clean_env(), d.path().join("p.log"));
+        assert!(exec::run(&spec).unwrap().success());
+        plain.push(t0.elapsed());
+        let mut progress =
+            Reporter::with_echo(Box::new(std::io::sink()), Box::new(std::io::sink()));
+        progress.start("check", Instant::now());
+        let t1 = Instant::now();
+        let spec = Spec::bash(cmd, d.path(), exec::clean_env(), d.path().join("c.log"));
+        assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+        progress.finish();
+        copied.push(t1.elapsed());
+    }
+    plain.sort();
+    copied.sort();
+    eprintln!(
+        "100 MB: median {:?} without the copy, {:?} with it; load {}",
+        plain[2],
+        copied[2],
+        load_avg_1m()
+    );
 }

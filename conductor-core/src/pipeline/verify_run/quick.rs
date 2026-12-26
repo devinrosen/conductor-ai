@@ -113,7 +113,7 @@ fn near_plan(
 pub(super) fn run_quick_with(
     opts: &VerifyOptions,
     since: &str,
-    progress: Reporter,
+    mut progress: Reporter,
 ) -> QuickOutcome {
     let tested = Tested::read(&opts.repo);
     if tested.sha.is_empty() {
@@ -161,7 +161,7 @@ pub(super) fn run_quick_with(
         Err(e) => return QuickOutcome::Error(e),
     };
     for w in &plan.warnings {
-        eprintln!("WARNING: {w}");
+        progress.warn(w);
     }
     if plan.unknown_diff {
         return full("the files the PR changes can't be listed".to_string());

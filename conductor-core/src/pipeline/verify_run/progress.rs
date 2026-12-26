@@ -11,6 +11,9 @@
 //! A line is printed when a check starts, then at most every [`MIN_GAP`] when the progress
 //! changed. When it hasn't changed for [`REPEAT`] the last line is printed again, but only if the
 //! command printed something since: a silent command can then be reported as stalled (#4123).
+//!
+//! The reporter also owns the copy of the commands' output on stderr ([`super::echo`], #4472)
+//! and verify's warnings, which it prints again at the end, after the copied output.
 
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 use regex_lite::Regex;
 use runkon_flow::constants::{PROGRESS_DOING_MAX_CHARS, PROGRESS_LINE_MAX_BYTES, PROGRESS_MARKER};
 
+use super::echo::{Echo, EchoFeed, HEADER_PREFIX};
 use super::readers::clean_line;
 
 /// The least time between two lines, except before a check's first.
@@ -27,6 +31,8 @@ const MIN_GAP: Duration = Duration::from_secs(2);
 const REPEAT: Duration = Duration::from_secs(30);
 /// The most bytes of one line a [`Scanner`] keeps; the rest of the line is dropped.
 const SCAN_LINE_MAX: usize = 4096;
+/// The line before the warnings printed again at the end (#4472).
+pub(super) const WARNINGS_AGAIN: &str = "verify: its warnings again, after the commands' output:";
 
 /// nextest's status line of a finished test: `PASS [   0.208s] (1181/3378) crate test`, with any
 /// status (`LEAK`, `FAIL + LEAK`, `TRY 1 FAIL`, `FLAKY 2/3`, `SIGABRT`, …).
@@ -161,30 +167,95 @@ pub(super) struct Reporter {
     feed: Arc<Mutex<Feed>>,
     /// The last printed line, without its `\n`, and when; `None` before the first check.
     last: Option<(Vec<u8>, Instant)>,
+    /// The copy of the commands' output (#4472); `None` copies nothing.
+    echo: Option<Echo>,
+    /// Verify's warnings so far, printed again after the commands' output.
+    warnings: Vec<String>,
 }
 
 impl Reporter {
-    pub(super) fn new(sink: Box<dyn Write + Send>) -> Reporter {
+    fn with(sink: Option<Box<dyn Write + Send>>, echo: Option<Echo>) -> Reporter {
         Reporter {
-            sink: Some(sink),
-            ..Reporter::silent()
-        }
-    }
-
-    pub(super) fn stderr() -> Reporter {
-        Reporter::new(Box::new(std::io::stderr()))
-    }
-
-    /// A reporter that prints nothing.
-    pub(super) fn silent() -> Reporter {
-        Reporter {
-            sink: None,
+            sink,
             min_gap: MIN_GAP,
             repeat: REPEAT,
             name: String::new(),
             feed: Arc::default(),
             last: None,
+            echo,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Progress lines into `sink`; the commands' output isn't copied.
+    pub(super) fn new(sink: Box<dyn Write + Send>) -> Reporter {
+        Reporter::with(Some(sink), None)
+    }
+
+    /// Progress lines and the copy of the commands' output on stderr.
+    pub(super) fn stderr() -> Reporter {
+        Reporter::with(
+            Some(Box::new(std::io::stderr())),
+            Some(Echo::new(Box::new(std::io::stderr()))),
+        )
+    }
+
+    /// Progress lines into `sink` and the copy of the commands' output into `echo`.
+    #[cfg(test)]
+    pub(super) fn with_echo(sink: Box<dyn Write + Send>, echo: Box<dyn Write + Send>) -> Reporter {
+        Reporter::with(Some(sink), Some(Echo::new(echo)))
+    }
+
+    /// A reporter that prints nothing.
+    pub(super) fn silent() -> Reporter {
+        Reporter::with(None, None)
+    }
+
+    /// The copy of the next command's output, opened by its header line `==> <check>:
+    /// <command>`. The feed is closed when the command has ended.
+    pub(super) fn echo_command(&mut self, command: &str) -> EchoFeed {
+        let Some(echo) = &self.echo else {
+            return EchoFeed::none();
+        };
+        let command: String = command.chars().filter(|c| !c.is_control()).collect();
+        let header = if self.name.is_empty() {
+            format!("{HEADER_PREFIX}{command}")
+        } else {
+            format!("{HEADER_PREFIX}{}: {command}", self.name)
+        };
+        echo.line(&header);
+        echo.feed()
+    }
+
+    /// Print the warning `msg` as `WARNING: <msg>`, and keep it to print again after the
+    /// commands' output ([`Reporter::finish`]): the engine keeps only the newest part of a
+    /// script's log.
+    pub(super) fn warn(&mut self, msg: &str) {
+        let line = format!("WARNING: {msg}");
+        match &self.echo {
+            Some(echo) => echo.line(&line),
+            // A failed write is ignored, as `eprintln!` would panic on a closed stderr.
+            None => {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        }
+        self.warnings.push(line);
+    }
+
+    /// The run is over: print the warnings again when a command's output was copied after
+    /// them, then let the copy end ([`Echo::finish`]). Idempotent; dropping the reporter does
+    /// it too.
+    pub(super) fn finish(&mut self) {
+        let Some(mut echo) = self.echo.take() else {
+            return;
+        };
+        if echo.copied_any() && !self.warnings.is_empty() {
+            echo.line(WARNINGS_AGAIN);
+            for w in &self.warnings {
+                echo.line(w);
+            }
+        }
+        echo.finish();
     }
 
     /// The check `name` starts: its first line is always printed.
@@ -248,6 +319,12 @@ impl Reporter {
         bytes.push(b'\n');
         let _ = sink.write_all(&bytes).and_then(|()| sink.flush());
         self.last = Some((line, now));
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
