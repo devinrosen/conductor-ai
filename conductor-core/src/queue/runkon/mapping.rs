@@ -173,6 +173,8 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         }),
         after_release: item.after_release.clone(),
         milestone_mismatch: item.milestone_mismatch.clone(),
+        // The view doesn't show it; a command keeps it ([`super::super::store::remap`]).
+        cost_capped_cents: None,
     };
     let mut mapped = RunkonItem {
         id,

@@ -1,13 +1,14 @@
 //! The milestone queue's routes that aren't runkon's ([`crate::queue_routes`]): a milestone's report
 //! (#4250), the recap of what happened since a time (#4004), and the changes that runkon has no option for: two retries of a failed item (#3848) and
-//! the recheck of a ticket that hasn't started (#4303).
+//! the recheck of a ticket that hasn't started (#4303). And the watch mode (#3999): what an agent may
+//! do with queue items on this machine, which only a person sets.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{post, put};
 use axum::{Json, Router};
 use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{
@@ -19,7 +20,7 @@ use crate::error::{ApiError, ErrorResponse};
 use crate::pools::WebAccess;
 use crate::state::AppState;
 
-/// The two retries and the recheck, which need `token` when there is one, by the rule of the queue's other changes.
+/// The two retries, the recheck and the setting of the watch mode, which need `token` when there is one, by the rule of the queue's other changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
     let access = Arc::new(WebAccess::to_queue(token));
     retries().route_layer(middleware::from_fn_with_state(access, check))
@@ -36,6 +37,7 @@ fn retries() -> Router<AppState> {
             post(fix_queue_item_from_note),
         )
         .route("/api/queue/{item_id}/recheck", post(recheck_queue_item))
+        .route("/api/queue/watch-mode", put(put_watch_mode))
 }
 
 /// Middleware: refuse a request that may not change the queue. `POST /api/tickets/sync` has the
@@ -344,4 +346,54 @@ pub async fn recheck_queue_item(
     .await?;
     // No event: the queue watcher sends `queue_changed`.
     Ok(Json(response))
+}
+
+/// The watch mode to set.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatchModeRequest {
+    /// The mode: `off`, `day`, `night` or one of `[queue.watch_modes]` in config.toml. `off` ends
+    /// any other.
+    pub mode: String,
+    /// How long it lasts: `10h`, `90m`, `2d`. Until it is changed when left out.
+    #[serde(default, rename = "for")]
+    pub duration: Option<String>,
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/queue/watch-mode",
+    request_body = WatchModeRequest,
+    responses(
+        (status = 200, description = "The mode is set and in force at once", body = queue::watch::WatchModeStatus),
+        (status = 400, description = "An unknown mode, which `error` names with the modes there are, or a `for` that isn't a duration", body = ErrorResponse),
+        (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 422, description = "The body isn't a mode, or has an unknown field", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Set the watch mode.
+///
+/// A person's: the apps set it here. For `for` when given, else until it is changed; when the time
+/// is up the mode is `off` again. Same as `conductor queue watch-mode <mode> --for <duration>`.
+pub async fn put_watch_mode(
+    State(state): State<AppState>,
+    Json(request): Json<WatchModeRequest>,
+) -> Result<Json<queue::watch::WatchModeStatus>, ApiError> {
+    let modes = state.config.read().await.watch_modes();
+    let mode = with_queue_conn(&state, move |conn, _| {
+        let duration = request
+            .duration
+            .as_deref()
+            .map(queue::watch::parse_for)
+            .transpose()?;
+        let person = queue::Caller::person();
+        let now = chrono::Utc::now();
+        queue::watch::set_watch_mode(conn, &modes, &request.mode, duration, &person, now)
+    })
+    .await?;
+    // No event: the queue watcher sends `queue_changed` when the list it shows changes.
+    Ok(Json(mode))
 }

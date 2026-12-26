@@ -17,21 +17,24 @@ use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::actor::{record_action, ActionRecord, Actor, QueueActionKind};
+use super::actor::{record_action, ActionRecord, Actor, Caller, QueueActionKind};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
+use super::watch::{authorize, AgentAction};
 use super::{list_live_items, resolve_item, QueueItem, QueueState};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
+use crate::waits::gate_kind::gate_reasons;
 use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::manager::steps::validate_gate_selections;
 use crate::workflow::{
-    get_run_place, get_workflow_run_status, waiting_gates_in_tree, GateRefusal, GateRefusalReason,
-    OpenGate, WaitGateSummary, WorkflowRunStatus,
+    get_run_place, get_step_by_id, get_workflow_run, get_workflow_run_status,
+    waiting_gates_in_tree, GateRefusal, GateRefusalReason, OpenGate, WaitGateSummary,
+    WorkflowRunStatus,
 };
 
 /// A person's answer to a gate.
@@ -128,10 +131,14 @@ pub fn answer_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<AnsweredGate> {
+    let caller = caller.into();
+    if caller.is_limited() {
+        authorize_gate(conn, &caller, run_id, step_id)?;
+    }
     let (step_id, step_name) = record(conn, run_id, step_id, by, answer)?;
-    record_gate_action(conn, run_id, &step_id, &step_name, answer, actor);
+    record_gate_action(conn, run_id, &step_id, &step_name, answer, caller.actor);
     // The answer stands, whatever this lookup does.
     let after = after_answer(conn, run_id).unwrap_or_else(|e| {
         tracing::warn!(run_id, "what the answered run waits for: {e}");
@@ -143,6 +150,37 @@ pub fn answer_gate(
         step_name,
         after,
     })
+}
+
+/// Check a limited caller's answer to the gate `step_id` of run `run_id` (#3999): every reason
+/// the gate asks for must be in `answer_gates` of the watch mode and of the policy of the run's
+/// repo, and a gate without one is a person's. Every gate is checked, in the queue or not. A step
+/// that isn't a gate of this run is left to the answer's own refusal, which writes nothing.
+fn authorize_gate(
+    conn: &Connection,
+    caller: &Caller,
+    run_id: &str,
+    step_id: Option<&str>,
+) -> Result<()> {
+    let step = match step_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(step_id) => get_step_by_id(conn, step_id)?,
+        None => None,
+    };
+    let Some(step) = step.filter(|step| step.workflow_run_id == run_id) else {
+        return Ok(());
+    };
+    let Some(run) = get_workflow_run(conn, run_id)? else {
+        return Ok(());
+    };
+    let (workflow_name, repo_id) = (run.run.workflow_name, run.repo_id);
+    let repo_id = match repo_id {
+        Some(repo_id) => Some(repo_id),
+        None => gate_item(conn, run_id)?.map(|item| item.repo_id),
+    };
+    let reasons = gate_reasons(conn, &step, &workflow_name)?;
+    let action = AgentAction::Gate { reasons };
+    authorize(conn, caller, repo_id.as_deref(), &action, Utc::now())?;
+    Ok(())
 }
 
 /// Where the gate to answer is (#4002): the run that owns it, or a queued ticket whose runs
@@ -179,11 +217,11 @@ pub fn answer_held_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<AnsweredGate> {
     match holder {
-        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer, actor),
-        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer, actor),
+        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer, caller),
+        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer, caller),
     }
 }
 
@@ -199,8 +237,9 @@ pub fn answer_item_gate(
     step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<AnsweredGate> {
+    let caller = caller.into();
     let item = resolve_item(conn, ticket)?;
     let step_id = step_id.map(str::trim).filter(|id| !id.is_empty());
     // `answer_gate` checks the step again when it writes, so an answer that comes after another
@@ -209,7 +248,7 @@ pub fn answer_item_gate(
         None => GateRefusalReason::StepIdMissing,
         Some(step_id) => match gate_run(conn, &item, step_id)? {
             Err(reason) => reason,
-            Ok(run_id) => match answer_gate(conn, &run_id, Some(step_id), by, answer, actor) {
+            Ok(run_id) => match answer_gate(conn, &run_id, Some(step_id), by, answer, caller) {
                 Err(ConductorError::GateAnswerRefused(refusal)) => refusal.reason,
                 other => return other,
             },

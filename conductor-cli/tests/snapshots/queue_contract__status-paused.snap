@@ -2166,5 +2166,17 @@
     "running": true,
     "started_at": "<time>",
     "stop_requested_at": "<time>"
+  },
+  "watch_mode": {
+    "limits": {
+      "answer_gates": [],
+      "answer_holds": false,
+      "cost_cap_usd": null,
+      "fix_attempts": 0,
+      "fix_hours": 0,
+      "retry": false
+    },
+    "mode": "off",
+    "until": null
   }
 }

@@ -16,7 +16,7 @@ use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_on_item, Actor, QueueActionKind};
+use super::actor::{record_on_item, Actor, Caller, QueueActionKind};
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};
@@ -28,6 +28,7 @@ use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
+use super::watch::authorize::{agent_fix_marks, authorize, AgentAction};
 use super::{
     find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
     CheckState, PauseRequest, Placement, QueueItem, QueuePause, QueuePlace, Skipped,
@@ -450,9 +451,9 @@ pub fn retry_item(
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_after(conn, spec, request, closer, None, actor)
+    retry_item_after(conn, spec, request, closer, None, caller)
 }
 
 /// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
@@ -464,9 +465,9 @@ pub fn retry_item_after(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
     after: Option<&str>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_after_at(conn, spec, request, closer, after, Utc::now(), actor)
+    retry_item_after_at(conn, spec, request, closer, after, Utc::now(), caller)
 }
 
 /// [`retry_item_after`], made at `now`.
@@ -477,7 +478,7 @@ pub fn retry_item_after_at(
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
     retry_loaded_at(
         conn,
@@ -486,7 +487,7 @@ pub fn retry_item_after_at(
         closer,
         after,
         now,
-        actor,
+        caller.into(),
     )
 }
 
@@ -497,7 +498,7 @@ pub fn retry_item_by_id(
     item_id: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
@@ -505,7 +506,7 @@ pub fn retry_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request, closer, None, actor)
+    retry_loaded(conn, &item, request, closer, None, caller.into())
 }
 
 /// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
@@ -519,9 +520,9 @@ pub(super) fn retry_loaded(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
     after: Option<&str>,
-    actor: Actor,
+    caller: Caller,
 ) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, item, request, closer, after, Utc::now(), actor)
+    retry_loaded_at(conn, item, request, closer, after, Utc::now(), caller)
 }
 
 /// [`retry_loaded`], made at `now`.
@@ -532,8 +533,10 @@ pub(super) fn retry_loaded_at(
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
-    actor: Actor,
+    caller: Caller,
 ) -> Result<RetryOutcome> {
+    // Before anything is read or written for the retry, so a refusal changes nothing (#3999).
+    authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Retry, now)?;
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
     let option = runkon_option(action, step.as_deref(), item.workflow_run_id.as_deref());
@@ -556,7 +559,7 @@ pub(super) fn retry_loaded_at(
         None => ops.retry(&item.id, Some(option), now),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
-    record_retry(conn, item, action, target.as_ref(), actor, now);
+    record_retry(conn, item, action, target.as_ref(), caller.actor, now);
     if let Some(made) = ops.made() {
         after_retried(conn, &made)?;
     }
@@ -713,16 +716,27 @@ pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
 
 /// Mark the failed item `spec` names as being fixed, with `note`, for `hours` from `now` (`queue
 /// fixing`, `conductor_queue_fixing`). Marking a marked item again replaces the note and restarts
-/// the clock. What it refuses is in [`super::after`]. A mark is recorded as `actor`'s action
-/// (#4004), with the note.
+/// the clock. What it refuses is in [`super::after`]. A mark is recorded as the caller's action
+/// (#4004), with the note. An agent's mark needs a `fix_attempts` left for the item, and lasts at
+/// most `fix_hours` (#3999).
 pub fn mark_fixing(
     conn: &Connection,
     spec: &str,
     note: &str,
     hours: Option<u32>,
     now: DateTime<Utc>,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<QueueItem> {
+    let caller = caller.into();
+    let hours = if caller.is_limited() {
+        let item = resolve_item(conn, spec)?;
+        let marks = agent_fix_marks(conn, &item)?;
+        let action = AgentAction::Fixing { marks };
+        let limits = authorize(conn, &caller, Some(&item.repo_id), &action, now)?;
+        clamp_fix_hours(hours, limits.as_ref())
+    } else {
+        hours
+    };
     let (item, mark) = mark_for(conn, spec, note, hours, now)?;
     let marked =
         command_at(conn, Some(&item), None, now)?.mark_being_fixed(&item.id, &mark, None, now);
@@ -736,16 +750,41 @@ pub fn mark_fixing(
             in_words(e)
         }
     })?;
+    // A limited caller's mark counts against `fix_attempts`, also one recorded as a person's.
+    let detail = caller
+        .is_limited()
+        .then(|| super::watch::authorize::LIMITED_DETAIL.to_string());
     record_on_item(
         conn,
-        actor,
+        caller.actor,
         QueueActionKind::Fixing,
         &item,
-        None,
+        detail,
         Some(note),
         now,
     );
     get_item(conn, &item.id)
+}
+
+/// The hours of an agent's mark: what it asked for (the default when it didn't), at most the
+/// `fix_hours` in force.
+fn clamp_fix_hours(hours: Option<u32>, limits: Option<&super::watch::Limits>) -> Option<u32> {
+    let Some(limits) = limits else {
+        return hours;
+    };
+    let asked = hours.unwrap_or(super::FIXING_DEFAULT_HOURS);
+    // A length the mark refuses anyway is left for that refusal.
+    if asked == 0 || asked > super::FIXING_MAX_HOURS {
+        return hours;
+    }
+    if asked > limits.fix_hours {
+        tracing::info!(
+            asked,
+            allowed = limits.fix_hours,
+            "queue: an agent's being-fixed mark is cut to the watch mode's fix_hours"
+        );
+    }
+    Some(asked.min(limits.fix_hours))
 }
 
 /// Remove the being-fixed mark of the item `spec` names (`queue fixing --clear`). The item is

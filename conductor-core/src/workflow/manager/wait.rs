@@ -476,6 +476,9 @@ pub(crate) struct PrecedingOutput {
     /// How many sign-off findings merge-gate's `asked_findings` lists, read as
     /// `shown_criteria` is. `None` before #4301.
     pub asked_findings: Option<usize>,
+    /// iterate-pr's `review-stop` `review_stop_reason`: why the review stopped, which names
+    /// `sign_off` when removed or changed tests stopped it (#3999).
+    pub review_stop_reason: Option<String>,
 }
 
 /// What the step just before `step` (same run) emitted: its name, the `plan_path`,
@@ -493,6 +496,7 @@ pub(crate) fn preceding_step_output(
         Value,
         Value,
         Value,
+        Option<String>,
     );
     let row: Option<Row> = conn
         .query_row(
@@ -509,6 +513,9 @@ pub(crate) fn preceding_step_output(
                     END,
                     CASE WHEN json_valid(structured_output)
                          THEN json_extract(structured_output, '$.asked_findings')
+                    END,
+                    CASE WHEN json_valid(structured_output)
+                         THEN NULLIF(json_extract(structured_output, '$.review_stop_reason'), '')
                     END
              FROM workflow_run_steps
              WHERE workflow_run_id = :run AND position < :pos
@@ -523,11 +530,23 @@ pub(crate) fn preceding_step_output(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get::<_, Value>(6).map(|v| match v {
+                        Value::Text(t) => Some(t),
+                        _ => None,
+                    })?,
                 ))
             },
         )
         .optional()?;
-    let Some((plan_path, context, step_name, asked_sign_off, shown_criteria, asked_findings)) = row
+    let Some((
+        plan_path,
+        context,
+        step_name,
+        asked_sign_off,
+        shown_criteria,
+        asked_findings,
+        review_stop_reason,
+    )) = row
     else {
         return Ok(PrecedingOutput::default());
     };
@@ -542,6 +561,7 @@ pub(crate) fn preceding_step_output(
         asked_sign_off: parse_asked_sign_off(asked_sign_off),
         shown_criteria: count(shown_criteria),
         asked_findings: count(asked_findings),
+        review_stop_reason,
     })
 }
 

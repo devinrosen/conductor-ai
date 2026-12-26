@@ -236,6 +236,8 @@ pub fn spawn_detached(
     }
 
     let mut cmd = Command::new(exe);
+    // The engine isn't an agent, also when an agent's shell started it (#3999).
+    cmd.env_remove(conductor_core::queue::actor::AGENT_ENV);
     cmd.args(make_args(write_fd))
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()

@@ -317,6 +317,35 @@ pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &st
     .unwrap();
 }
 
+/// `[queue.agent]` with the values of the built-in `night` watch mode (#3999).
+pub const NIGHT_POLICY: &str = "[queue.agent]\nanswer_holds = true\n\
+    answer_gates = [\"plan\", \"review_stop\", \"pipeline\", \"removed_tests\"]\nretry = true\n\
+    fix_attempts = 1\nfix_hours = 1\ncost_cap_usd = 20\n";
+
+/// Write `body` as `<checkout>/.conductor/pipeline.toml`.
+pub fn write_pipeline_toml(checkout: &Path, body: &str) {
+    std::fs::create_dir_all(checkout.join(".conductor")).unwrap();
+    std::fs::write(checkout.join(".conductor/pipeline.toml"), body).unwrap();
+}
+
+/// Set the watch mode `name` of the built-in modes, until it is changed (#3999).
+pub fn set_watch_mode(conn: &Connection, name: &str) {
+    let modes = crate::queue::watch::WatchModes::default();
+    crate::queue::watch::modes::store_mode(conn, &modes, name, None, chrono::Utc::now()).unwrap();
+}
+
+/// Let an agent do what `night` allows in the repo `repo_id` (#3999): its registered checkout
+/// becomes `checkout`, whose `pipeline.toml` gets [`NIGHT_POLICY`], and the mode is `night`.
+pub fn let_agents_act(conn: &Connection, repo_id: &str, checkout: &Path) {
+    write_pipeline_toml(checkout, NIGHT_POLICY);
+    conn.execute(
+        "UPDATE repos SET local_path = ?2 WHERE id = ?1",
+        rusqlite::params![repo_id, checkout.to_str().unwrap()],
+    )
+    .unwrap();
+    set_watch_mode(conn, "night");
+}
+
 /// Insert a single worktree row. `id`, `repo_id`, `slug`, and `path` are parameterised;
 /// other fields use test defaults (`branch = 'feat/test'`, `status = 'active'`).
 /// Record that ticket `from` blocks ticket `to` (a `blocks` row in `ticket_dependencies`).

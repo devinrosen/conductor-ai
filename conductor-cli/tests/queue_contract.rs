@@ -13,7 +13,7 @@ use assert_cmd::prelude::*;
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
-use conductor_core::test_helpers::{open_test_db_file, write_merge_def};
+use conductor_core::test_helpers::{self as th, open_test_db_file, write_merge_def};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -92,6 +92,33 @@ impl Home {
         let mut cmd = Command::cargo_bin("conductor").unwrap();
         common::apply_fixed_env(&mut cmd, self.dir.path(), &[&self.dir.path().join("bin")]);
         cmd
+    }
+
+    /// Let an agent do what `night` allows in every repo (#3999), with more fix attempts and hours
+    /// than the built-in, so that the goldens of the MCP tools show what the tool does, not a
+    /// refusal: each repo's registered checkout gets a `[queue.agent]`, and the mode is `night`.
+    fn let_agents_act(&self) {
+        std::fs::write(
+            self.dir.path().join("config.toml"),
+            "[queue.watch_modes.night]\nfix_attempts = 5\nfix_hours = 4\n",
+        )
+        .unwrap();
+        let repos: Vec<String> = self
+            .conn
+            .prepare("SELECT id FROM repos")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (n, repo_id) in repos.iter().enumerate() {
+            let checkout = self.dir.path().join(format!("checkout-{n}"));
+            th::let_agents_act(&self.conn, repo_id, &checkout);
+            let policy = th::NIGHT_POLICY
+                .replace("fix_attempts = 1", "fix_attempts = 5")
+                .replace("fix_hours = 1", "fix_hours = 4");
+            th::write_pipeline_toml(&checkout, &policy);
+        }
     }
 
     /// The JSON `conductor queue <args>` prints, which has to exit with `code`.
@@ -285,6 +312,14 @@ fn mcp_queue_status_and_wait() {
     assert_every_field_seen(WAIT, &waits, &unset_in_wait());
 }
 
+/// The MCP tools whose calls a watch mode and a repo's `[queue.agent]` limit (#3999).
+const AGENT_LIMITED: [&str; 4] = [
+    "conductor_queue_approve",
+    "conductor_queue_retry",
+    "conductor_queue_recheck",
+    "conductor_queue_fixing",
+];
+
 /// Call `tool` on a fresh fixture database and compare the reply with the golden `name`.
 fn check_write(
     goldens: &mut Goldens,
@@ -295,6 +330,10 @@ fn check_write(
 ) -> Value {
     let home = Home::new();
     goldens.know(&home.fixture.names);
+    // The tools a watch mode limits (#3999) are allowed, so the golden is the tool's own reply.
+    if AGENT_LIMITED.contains(&tool) {
+        home.let_agents_act();
+    }
     let reply = Mcp::start(home.command()).call(tool, args);
     assert_eq!(reply["isError"], is_error, "{name}: {reply}");
     goldens.check(name, &surface(tool, name), &reply);
@@ -363,6 +402,7 @@ fn mcp_queue_approve_and_retry() {
     // A sign-off needs the merge workflow in the item's worktree.
     let home = Home::new();
     goldens.know(&home.fixture.names);
+    home.let_agents_act();
     let worktree: PathBuf = home.dir.path().join("worktree");
     write_merge_def(&worktree, true);
     let item = queue::get_item(&home.conn, home.fixture.item(fx::SIGN_OFF)).unwrap();
@@ -377,11 +417,12 @@ fn mcp_queue_approve_and_retry() {
     goldens.check("mcp-approve", &surface(APPROVE, "mcp-approve"), &reply);
 
     for (name, tool, args, is_error) in [
+        // Starting a ticket held as not ready is a person's, in every watch mode (#3999).
         (
             "mcp-approve-not-ready",
             APPROVE,
             json!({"ticket": fx::NOT_READY}),
-            false,
+            true,
         ),
         (
             "mcp-approve-refused",

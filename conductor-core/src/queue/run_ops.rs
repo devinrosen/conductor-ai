@@ -293,6 +293,18 @@ pub(crate) fn take_back_queue_pause(conn: &Connection, root: &str) -> Result<Tak
     }
 }
 
+/// Clear the pause request of the root run `root` when `by` asked for it, and return whether it
+/// did. The cost cap (#3999) clears its own once it parked the item: the run stays where it paused,
+/// for a person's retry to resume from there, and no request is left to pause it again.
+pub(crate) fn clear_pause_of(conn: &Connection, root: &str, by: &str) -> Result<bool> {
+    let cleared = conn.execute(
+        "UPDATE workflow_runs SET pause_requested_by = NULL, pause_reason = NULL, \
+         pause_requested_at = NULL WHERE id = :root AND pause_requested_by = :by",
+        named_params! { ":root": root, ":by": by },
+    )?;
+    Ok(cleared > 0)
+}
+
 /// What [`take_back_queue_pause`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TakenBack {

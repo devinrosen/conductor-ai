@@ -6222,11 +6222,35 @@ fn home_with_a_failed_item() -> (tempfile::TempDir, tempfile::TempDir, rusqlite:
     (home, checkout, conn)
 }
 
+/// Let an agent do in `r` what `night` allows, with `fix_attempts` marks (#3999): config.toml
+/// changes `night`, the registered checkout `checkout` gets the same `[queue.agent]`, and `night`
+/// is the mode in force.
+fn let_agents_mark(
+    home: &std::path::Path,
+    checkout: &std::path::Path,
+    conn: &rusqlite::Connection,
+    fix_attempts: u32,
+) {
+    use conductor_core::test_helpers as th;
+    let night = format!("fix_attempts = {fix_attempts}\nfix_hours = 4\n");
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[queue.watch_modes.night]\n{night}"),
+    )
+    .unwrap();
+    let policy = th::NIGHT_POLICY
+        .replace("fix_attempts = 1\n", "")
+        .replace("fix_hours = 1\n", &night);
+    th::write_pipeline_toml(checkout, &policy);
+    th::set_watch_mode(conn, "night");
+}
+
 /// The CLI records a person, an agent under `CLAUDECODE=1`, and what `--actor` says over the
-/// variable (#4004).
+/// variable (#4004). The agent's marks are allowed (#3999).
 #[test]
 fn queue_fixing_records_who_did_it() {
-    let (home, _checkout, conn) = home_with_a_failed_item();
+    let (home, checkout, conn) = home_with_a_failed_item();
+    let_agents_mark(home.path(), checkout.path(), &conn, 10);
     let cases: [(Option<&str>, &[&str], &str); 4] = [
         (None, &[], "person"),
         (Some("1"), &[], "agent"),
@@ -6268,7 +6292,8 @@ fn queue_fixing_records_who_did_it() {
 #[test]
 fn queue_recap_prints_cores_recap() {
     use conductor_core::queue;
-    let (home, _checkout, conn) = home_with_a_failed_item();
+    let (home, checkout, conn) = home_with_a_failed_item();
+    let_agents_mark(home.path(), checkout.path(), &conn, 1);
     // An agent marked it, so the recap lists an agent action with its note.
     conductor_cmd(home.path())
         .env("CLAUDECODE", "1")
@@ -6314,6 +6339,472 @@ fn queue_recap_prints_cores_recap() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("soon"));
+}
+
+/// `conductor <args>` in `home`, from an agent's shell (`CLAUDECODE=1`) when `agent` (#3999).
+fn conductor_as(home: &std::path::Path, agent: bool, args: &[&str]) -> assert_cmd::assert::Assert {
+    let mut cmd = conductor_cmd(home);
+    if agent {
+        cmd.env("CLAUDECODE", "1");
+    }
+    cmd.args(args).assert()
+}
+
+/// `assert` is an agent's refusal (#3999): exit 74, and a message that names each of `parts`.
+fn assert_agent_refused(assert: assert_cmd::assert::Assert, parts: &[&str]) {
+    let out = assert.code(74).get_output().stderr.clone();
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("refused for an agent"), "{text}");
+    for part in parts {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// `assert` isn't an agent's refusal: a watch mode or a policy didn't stop it.
+fn assert_not_refused(assert: assert_cmd::assert::Assert) {
+    let out = assert.get_output();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(74), "{text}");
+    assert!(!text.contains("refused for an agent"), "{text}");
+}
+
+/// The step status of the gate `step_id`.
+fn gate_status(conn: &rusqlite::Connection, step_id: &str) -> String {
+    conn.query_row(
+        "SELECT status FROM workflow_run_steps WHERE id = ?1",
+        [step_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// `queue watch-mode` shows the mode in force (`off` by default) and sets one, `--for` gives it
+/// an end after which it is `off` again, `queue status` shows it, and an agent can't set it, also
+/// with `--actor person` (#3999).
+#[test]
+fn queue_watch_mode_shows_and_sets_the_mode_and_only_a_person_sets_it() {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    let shown = |agent: bool, args: &[&str]| -> serde_json::Value {
+        let mut all = vec!["queue", "watch-mode"];
+        all.extend_from_slice(args);
+        all.push("--json");
+        let out = conductor_as(home.path(), agent, &all).success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+
+    let off = shown(false, &[]);
+    assert_eq!(off["mode"], "off");
+    assert!(off["until"].is_null(), "{off}");
+    assert_eq!(off["limits"]["retry"], false);
+    assert_eq!(off["limits"]["answer_holds"], false);
+    conductor_as(home.path(), false, &["queue", "watch-mode"])
+        .success()
+        .stdout(predicate::str::contains("watch mode off"))
+        .stdout(predicate::str::contains("off, day, night"));
+
+    // An agent's call is refused, with `--actor person` too, and changes nothing.
+    for args in [
+        &["queue", "watch-mode", "night"][..],
+        &["queue", "watch-mode", "night", "--actor", "person"][..],
+        &["queue", "watch-mode", "off"][..],
+    ] {
+        assert_agent_refused(conductor_as(home.path(), true, args), &["person"]);
+    }
+    assert_agent_refused(
+        conductor_as(
+            home.path(),
+            false,
+            &["queue", "watch-mode", "night", "--actor", "agent"],
+        ),
+        &["person"],
+    );
+    assert_eq!(
+        shown(true, &[])["mode"],
+        "off",
+        "an agent may still read it"
+    );
+
+    // A person sets it, until it is changed.
+    conductor_as(home.path(), false, &["queue", "watch-mode", "night"])
+        .success()
+        .stdout(predicate::str::contains("Set: watch mode night"));
+    let night = shown(false, &[]);
+    assert_eq!(night["mode"], "night");
+    assert!(night["until"].is_null(), "{night}");
+    assert_eq!(night["limits"]["fix_attempts"], 1);
+    assert_eq!(night["limits"]["cost_cap_usd"], 20.0);
+
+    // `--for` ends it.
+    let before = chrono::Utc::now();
+    let day = shown(false, &["day", "--for", "10h"]);
+    assert_eq!(day["mode"], "day");
+    let until = chrono::DateTime::parse_from_rfc3339(day["until"].as_str().unwrap()).unwrap();
+    let left = until.to_utc() - before;
+    assert!(
+        left > chrono::Duration::hours(9)
+            && left <= chrono::Duration::hours(10) + chrono::Duration::minutes(1),
+        "{left}"
+    );
+    conductor_as(
+        home.path(),
+        false,
+        &["queue", "watch-mode", "night", "--for", "soon"],
+    )
+    .failure()
+    .stderr(predicate::str::contains("soon"));
+    conductor_as(home.path(), false, &["queue", "watch-mode", "nap"])
+        .failure()
+        .stderr(predicate::str::contains("unknown watch mode `nap`"));
+
+    // `queue status` shows it, as text and JSON.
+    conductor_cmd(home.path())
+        .args(["queue", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Watch mode: day until "));
+    let out = conductor_cmd(home.path())
+        .args(["queue", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(status["watch_mode"]["mode"], "day");
+    assert_eq!(status["watch_mode"]["until"], day["until"]);
+
+    // Once its time is up, the mode is `off`.
+    conn.execute(
+        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES ('queue_watch_mode', ?1)",
+        [r#"{"mode":"night","until":"2001-01-01T00:00:00Z","set_at":"2001-01-01T00:00:00Z"}"#],
+    )
+    .unwrap();
+    assert_eq!(shown(false, &[])["mode"], "off");
+
+    // `off` ends a mode at once.
+    conductor_as(home.path(), false, &["queue", "watch-mode", "night"]).success();
+    conductor_as(home.path(), false, &["queue", "watch-mode", "off"]).success();
+    assert_eq!(shown(false, &[])["mode"], "off");
+}
+
+/// Through the CLI in an agent's shell, `queue retry`, `queue recheck` and `queue fixing` need
+/// their keys in the watch mode and in the repo's `[queue.agent]`; each refusal names the mode or
+/// the policy and the key, and changes nothing (#3999).
+#[test]
+fn an_agents_queue_commands_need_the_mode_and_the_policy() {
+    use conductor_core::queue::{self, CheckState, QueueState};
+    use conductor_core::test_helpers::{self as th, queue_fixture as fx};
+    let (home, checkout, conn) = home_with_a_failed_item();
+    let repo_id: String = conn
+        .query_row("SELECT id FROM repos WHERE slug = 'r'", [], |r| r.get(0))
+        .unwrap();
+    let recheckable = queue::insert_item(&conn, &repo_id, "9");
+    queue::edit_item(&conn, &recheckable, |item| {
+        item.check = Some(fx::check(CheckState::Passed));
+    })
+    .unwrap();
+    let agent = |args: &[&str]| conductor_as(home.path(), true, args);
+    let parked = || queue::resolve_item(&conn, "r#8").unwrap().state == QueueState::Parked;
+    let mark = ["queue", "fixing", "r#8", "--note", "on it", "--for", "3"];
+
+    // Without `[queue.agent]` nothing is allowed, in any mode.
+    th::set_watch_mode(&conn, "night");
+    let no_policy = "has no `[queue.agent]`";
+    assert_agent_refused(agent(&["queue", "retry", "r#8"]), &[no_policy, "`retry`"]);
+    assert_agent_refused(
+        agent(&["queue", "recheck", "r#9"]),
+        &[no_policy, "`answer_holds`"],
+    );
+    assert_agent_refused(agent(&mark), &[no_policy, "fix_attempts"]);
+    assert!(parked());
+
+    // The mode refuses: `off` allows nothing, also with `--actor person`.
+    th::write_pipeline_toml(checkout.path(), th::NIGHT_POLICY);
+    th::set_watch_mode(&conn, "off");
+    let by_mode = "the mode refuses it";
+    for retry in [
+        &["queue", "retry", "r#8"][..],
+        &["queue", "retry", "r#8", "--actor", "person"][..],
+    ] {
+        assert_agent_refused(agent(retry), &["watch mode `off`", "`retry`", by_mode]);
+    }
+    assert_agent_refused(
+        agent(&["queue", "recheck", "r#9"]),
+        &["watch mode `off`", "`answer_holds`", by_mode],
+    );
+    // `day` sets no marks.
+    th::set_watch_mode(&conn, "day");
+    assert_agent_refused(agent(&mark), &["watch mode `day`", "fix_attempts", by_mode]);
+    assert!(parked());
+    assert!(queue::resolve_item(&conn, "r#8")
+        .unwrap()
+        .being_fixed
+        .is_none());
+    let check = || queue::get_item(&conn, &recheckable).unwrap().check_state();
+    assert_eq!(check(), Some(CheckState::Passed));
+
+    // The policy refuses what the mode allows.
+    th::write_pipeline_toml(checkout.path(), "[queue.agent]\nfix_attempts = 1\n");
+    let by_policy = "the repo's policy refuses it";
+    assert_agent_refused(
+        agent(&["queue", "retry", "r#8"]),
+        &["`[queue.agent]` of r", "`retry`", by_policy],
+    );
+    assert_agent_refused(
+        agent(&["queue", "recheck", "r#9"]),
+        &["`answer_holds`", by_policy],
+    );
+    assert!(parked());
+
+    // Allowed by both: the recheck in `day`, the mark in `night` (one, of at most an hour).
+    th::write_pipeline_toml(checkout.path(), th::NIGHT_POLICY);
+    agent(&["queue", "recheck", "r#9"]).success();
+    assert_eq!(check(), Some(CheckState::Due));
+    th::set_watch_mode(&conn, "night");
+    agent(&mark).success();
+    let fixed = queue::resolve_item(&conn, "r#8")
+        .unwrap()
+        .being_fixed
+        .unwrap();
+    let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
+    assert_eq!(
+        (at(&fixed.until) - at(&fixed.since)).num_minutes(),
+        60,
+        "cut to fix_hours"
+    );
+    agent(&["queue", "fixing", "r#8", "--clear"]).success();
+    let again = [
+        "queue", "fixing", "r#8", "--note", "again", "--actor", "person",
+    ];
+    assert_agent_refused(agent(&again), &["fix_attempts", "watch mode `night`"]);
+    assert!(queue::resolve_item(&conn, "r#8")
+        .unwrap()
+        .being_fixed
+        .is_none());
+
+    // And the retry.
+    agent(&["queue", "retry", "r#8", "--start-over"]).success();
+    assert!(!parked());
+}
+
+/// Through the CLI in an agent's shell, `queue approve` of a sign-off needs the `pipeline` gate
+/// kind, and starting a ticket held as not ready is a person's in every mode (#3999).
+#[test]
+fn an_agents_queue_approve_needs_the_pipeline_kind_and_starting_anyway_is_a_persons() {
+    use conductor_core::queue::{self, ParkedFrom, SignOff};
+    use conductor_core::test_helpers::{self as th, queue_fixture as fx};
+    let (home, checkout, conn) = home_with_a_failed_item();
+    let repo_id: String = conn
+        .query_row("SELECT id FROM repos WHERE slug = 'r'", [], |r| r.get(0))
+        .unwrap();
+    let id = queue::resolve_item(&conn, "r#8").unwrap().id;
+    queue::edit_item(&conn, &id, |item| {
+        item.parked_from = Some(ParkedFrom::Merge);
+        item.sign_off = Some(SignOff::Needed);
+    })
+    .unwrap();
+    let settling = queue::insert_item(&conn, &repo_id, "9");
+    fx::mark_settling(&conn, &settling, "2999-01-01T00:00:00Z");
+    th::write_pipeline_toml(checkout.path(), th::NIGHT_POLICY);
+    let agent = |args: &[&str]| conductor_as(home.path(), true, args);
+
+    th::set_watch_mode(&conn, "day");
+    assert_agent_refused(
+        agent(&["queue", "approve", "r#8"]),
+        &[
+            "watch mode `day`",
+            "`answer_gates` to have pipeline",
+            "the mode refuses it",
+        ],
+    );
+    let item = queue::resolve_item(&conn, "r#8").unwrap();
+    assert_eq!(item.sign_off, Some(SignOff::Needed));
+
+    th::write_pipeline_toml(
+        checkout.path(),
+        "[queue.agent]\nanswer_gates = [\"plan\"]\n",
+    );
+    th::set_watch_mode(&conn, "night");
+    assert_agent_refused(
+        agent(&["queue", "approve", "r#8"]),
+        &[
+            "`answer_gates` to have pipeline",
+            "the repo's policy refuses it",
+        ],
+    );
+    th::write_pipeline_toml(checkout.path(), th::NIGHT_POLICY);
+    // Allowed: what follows is the sign-off's own work.
+    assert_not_refused(agent(&["queue", "approve", "r#8"]));
+
+    for args in [
+        &["queue", "approve", "r#9"][..],
+        &["queue", "approve", "r#9", "--actor", "person"][..],
+    ] {
+        assert_agent_refused(agent(args), &["a person", "`night`"]);
+    }
+    assert_eq!(
+        queue::get_item(&conn, &settling).unwrap().state,
+        queue::QueueState::Parked
+    );
+    // A person starts it anyway.
+    assert_not_refused(conductor_as(
+        home.path(),
+        false,
+        &["queue", "approve", "r#9"],
+    ));
+}
+
+/// Through the CLI in an agent's shell, a gate's approval and rejection need every kind it asks
+/// for in the mode and the policy; a release's gate is a person's; and a person answers in `off`
+/// without a policy (#3999).
+#[test]
+fn an_agents_gate_answer_needs_its_kind_and_a_persons_is_never_refused() {
+    use conductor_core::test_helpers::{self as th, GateIn};
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", checkout.path().to_str().unwrap());
+    th::seed_item_at_gate(&conn, "r1", "1", GateIn::MergeRun);
+    th::seed_item_at_gate(&conn, "r1", "2", GateIn::MergeRun);
+    // The merge gate of alpha#1 follows a merge-gate that asked for a sign-off: a `pipeline` gate.
+    let asked = r#"{"asked_sign_off": "true", "shown_criteria": "[]"}"#;
+    let at = "2026-01-01T00:00:00Z";
+    th::insert_test_step_output(
+        &conn,
+        "mg-1",
+        "merge-1",
+        "merge-gate",
+        "script",
+        0,
+        at,
+        "[]",
+        asked,
+    );
+    th::let_agents_act(&conn, "r1", checkout.path());
+    let approve = [
+        "workflow",
+        "gate-approve",
+        "--ticket",
+        "alpha#1",
+        "--step-id",
+        "gate-1",
+    ];
+    let reject = [
+        "workflow",
+        "gate-reject",
+        "--ticket",
+        "alpha#1",
+        "--step-id",
+        "gate-1",
+    ];
+    let agent = |args: &[&str]| conductor_as(home.path(), true, args);
+
+    th::set_watch_mode(&conn, "day");
+    for answer in [&approve[..], &reject[..]] {
+        assert_agent_refused(
+            agent(answer),
+            &[
+                "watch mode `day`",
+                "`answer_gates` to have pipeline",
+                "the mode refuses it",
+            ],
+        );
+    }
+    th::set_watch_mode(&conn, "night");
+    th::write_pipeline_toml(
+        checkout.path(),
+        "[queue.agent]\nanswer_gates = [\"plan\"]\n",
+    );
+    for answer in [&approve[..], &reject[..]] {
+        assert_agent_refused(agent(answer), &["pipeline", "the repo's policy refuses it"]);
+    }
+    th::write_pipeline_toml(checkout.path(), "[queue]\n");
+    assert_agent_refused(agent(&approve), &["has no `[queue.agent]`"]);
+    th::write_pipeline_toml(checkout.path(), th::NIGHT_POLICY);
+
+    // A release's gate is a person's, in every mode.
+    conn.execute(
+        "UPDATE workflow_runs SET workflow_name = 'release' WHERE id = 'merge-1'",
+        [],
+    )
+    .unwrap();
+    assert_agent_refused(agent(&approve), &["this gate is a person's", "`night`"]);
+    conn.execute(
+        "UPDATE workflow_runs SET workflow_name = 'verify-and-merge' WHERE id = 'merge-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        gate_status(&conn, "gate-1"),
+        "waiting",
+        "a refusal changes nothing"
+    );
+
+    agent(&approve).success();
+    assert_ne!(gate_status(&conn, "gate-1"), "waiting");
+
+    // A person, in `off` and without a policy, answers alpha#2's gate, which has no kind.
+    th::set_watch_mode(&conn, "off");
+    std::fs::remove_file(checkout.path().join(".conductor/pipeline.toml")).unwrap();
+    let person = [
+        "workflow",
+        "gate-approve",
+        "--ticket",
+        "alpha#2",
+        "--step-id",
+        "gate-2",
+    ];
+    conductor_as(home.path(), false, &person).success();
+    assert_ne!(gate_status(&conn, "gate-2"), "waiting");
+}
+
+/// A person's CLI call, outside an agent's shell, is never refused by the mode or the policy: in
+/// `off`, and in a repo without `[queue.agent]` (#3999).
+#[test]
+fn a_persons_queue_commands_are_never_refused() {
+    use conductor_core::queue::{self, CheckState, QueueState};
+    use conductor_core::test_helpers::queue_fixture as fx;
+    let (home, _checkout, conn) = home_with_a_failed_item();
+    let repo_id: String = conn
+        .query_row("SELECT id FROM repos WHERE slug = 'r'", [], |r| r.get(0))
+        .unwrap();
+    let recheckable = queue::insert_item(&conn, &repo_id, "9");
+    queue::edit_item(&conn, &recheckable, |item| {
+        item.check = Some(fx::check(CheckState::Passed));
+    })
+    .unwrap();
+    let person = |args: &[&str]| conductor_as(home.path(), false, args);
+
+    person(&["queue", "recheck", "r#9"]).success();
+    assert_eq!(
+        queue::get_item(&conn, &recheckable).unwrap().check_state(),
+        Some(CheckState::Due)
+    );
+    let mark = ["queue", "fixing", "r#8", "--note", "on it", "--for", "3"];
+    for _ in 0..3 {
+        person(&mark).success();
+        person(&["queue", "fixing", "r#8", "--clear"]).success();
+    }
+    person(&mark).success();
+    let fixed = queue::resolve_item(&conn, "r#8")
+        .unwrap()
+        .being_fixed
+        .unwrap();
+    let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
+    assert_eq!(
+        (at(&fixed.until) - at(&fixed.since)).num_hours(),
+        3,
+        "a person's hours stand"
+    );
+    person(&["queue", "fixing", "r#8", "--clear"]).success();
+    person(&["queue", "retry", "r#8", "--start-over"]).success();
+    assert_ne!(
+        queue::resolve_item(&conn, "r#8").unwrap().state,
+        QueueState::Parked
+    );
+    person(&["queue", "watch-mode", "night", "--for", "1h"]).success();
 }
 
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
