@@ -118,7 +118,9 @@ impl ReleaseConfig {
 /// `.lock` ending. It goes into `git ls-remote refs/tags/<tag>`.
 fn validate_release_tag(tag: &str) -> std::result::Result<(), String> {
     if !tag.contains("{version}") {
-        return Err(format!("`[release] tag` must contain `{{version}}`, got \"{tag}\""));
+        return Err(format!(
+            "`[release] tag` must contain `{{version}}`, got \"{tag}\""
+        ));
     }
     let rest = tag.replace("{version}", "0");
     let chars_ok = rest

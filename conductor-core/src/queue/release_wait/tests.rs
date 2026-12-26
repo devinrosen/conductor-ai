@@ -127,7 +127,10 @@ fn the_tag_template_defaults_to_v_version_and_is_read_from_the_checkout() {
     std::fs::write(&toml, "[release]\nmerge_method = \"merge\"\n").unwrap();
     assert_eq!(release_tag_template(dir.path()).unwrap(), "v{version}");
     std::fs::write(&toml, "[release]\ntag = \"runkon-flow-v{version}\"\n").unwrap();
-    assert_eq!(release_tag_template(dir.path()).unwrap(), "runkon-flow-v{version}");
+    assert_eq!(
+        release_tag_template(dir.path()).unwrap(),
+        "runkon-flow-v{version}"
+    );
     std::fs::write(&toml, "[release]\ntag = \"runkon-flow\"\n").unwrap();
     let err = release_tag_template(dir.path()).unwrap_err().to_string();
     assert!(err.contains("[release] tag"), "{err}");
@@ -255,7 +258,11 @@ fn a_release_is_known_by_the_tag_that_release_tag_names() {
     let origin = Origin::new();
     let conductor = Path::new(&origin.repo.local_path).join(".conductor");
     std::fs::create_dir_all(&conductor).unwrap();
-    std::fs::write(conductor.join("pipeline.toml"), "[release]\ntag = \"x-v{version}\"\n").unwrap();
+    std::fs::write(
+        conductor.join("pipeline.toml"),
+        "[release]\ntag = \"x-v{version}\"\n",
+    )
+    .unwrap();
     // `v0.29.0` isn't this repo's tag.
     origin.git(&["tag", "v0.29.0"]);
     origin.git(&["push", "-q", "origin", "v0.29.0"]);

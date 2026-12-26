@@ -1415,7 +1415,16 @@ impl QueueDriver {
             self.shipped_releases.insert(key);
             self.store_shipped(conn, snapshot, report);
             let tag = state.tag.as_str();
-            self.start_after_release(conn, repo, version, tag, sha, &waiting, &open_issues, report);
+            self.start_after_release(
+                conn,
+                repo,
+                version,
+                tag,
+                sha,
+                &waiting,
+                &open_issues,
+                report,
+            );
             return Ok(watch);
         }
         let base = format!("{RELEASE_PREFIX}{version}");
