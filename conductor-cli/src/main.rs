@@ -396,10 +396,26 @@ mod agent_env_tests {
     #[test]
     fn the_runner_and_the_detached_engines_drop_claudecode_and_nothing_else_does() {
         assert!(drops(&["conductor", "queue", "run", "--foreground"]));
-        assert!(drops(&["conductor", "workflow", "launch-detached", "--notify-fd", "3"]));
-        assert!(!drops(&["conductor", "queue", "run"]), "it only starts the runner");
+        assert!(drops(&[
+            "conductor",
+            "workflow",
+            "launch-detached",
+            "--notify-fd",
+            "3"
+        ]));
+        assert!(
+            !drops(&["conductor", "queue", "run"]),
+            "it only starts the runner"
+        );
         assert!(!drops(&["conductor", "queue", "status"]));
         assert!(!drops(&["conductor", "queue", "retry", "alpha#1"]));
-        assert!(!drops(&["conductor", "workflow", "gate-approve", "r", "--step-id", "s"]));
+        assert!(!drops(&[
+            "conductor",
+            "workflow",
+            "gate-approve",
+            "r",
+            "--step-id",
+            "s"
+        ]));
     }
 }

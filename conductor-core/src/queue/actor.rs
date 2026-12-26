@@ -496,7 +496,11 @@ mod tests {
         assert!(caller(None, Some("1")).is_limited());
         let as_person = caller(Some(Actor::Person), Some("1"));
         assert!(as_person.is_limited());
-        assert_eq!(as_person.actor, Actor::Person, "the flag changes what is recorded");
+        assert_eq!(
+            as_person.actor,
+            Actor::Person,
+            "the flag changes what is recorded"
+        );
         assert!(caller(Some(Actor::Agent), None).is_limited());
         assert!(Caller::agent(&config).is_limited());
         assert!(!Caller::person().is_limited());

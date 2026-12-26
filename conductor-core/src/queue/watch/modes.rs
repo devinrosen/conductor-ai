@@ -158,7 +158,11 @@ impl Limits {
             parts.push("retry".to_string());
         }
         if self.fix_attempts > 0 && self.fix_hours > 0 {
-            let fixes = if self.fix_attempts == 1 { "fix" } else { "fixes" };
+            let fixes = if self.fix_attempts == 1 {
+                "fix"
+            } else {
+                "fixes"
+            };
             parts.push(format!(
                 "{} {fixes} of {}h",
                 self.fix_attempts, self.fix_hours
@@ -429,7 +433,10 @@ pub fn current_mode(
             Ok(until) if until.with_timezone(&Utc) <= now => return Ok(WatchModeStatus::off()),
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!(until, "queue: the watch mode's end can't be read ({e}): off");
+                tracing::warn!(
+                    until,
+                    "queue: the watch mode's end can't be read ({e}): off"
+                );
                 return Ok(WatchModeStatus::off());
             }
         }
@@ -459,7 +466,10 @@ fn read_stored(conn: &Connection) -> Result<Option<StoredMode>> {
     Ok(value.and_then(|value| match serde_json::from_str(&value) {
         Ok(stored) => Some(stored),
         Err(e) => {
-            tracing::warn!(value, "queue: the stored watch mode can't be read ({e}): off");
+            tracing::warn!(
+                value,
+                "queue: the stored watch mode can't be read ({e}): off"
+            );
             None
         }
     }))
@@ -547,12 +557,18 @@ mod tests {
         let off = modes.get("off").unwrap();
         assert!(!off.answer_holds && !off.retry);
         assert!(off.answer_gates.is_empty());
-        assert_eq!((off.fix_attempts, off.fix_hours, off.cost_cap_usd), (0, 0, None));
+        assert_eq!(
+            (off.fix_attempts, off.fix_hours, off.cost_cap_usd),
+            (0, 0, None)
+        );
 
         let day = modes.get("day").unwrap();
         assert!(day.answer_holds && day.retry);
         assert!(day.answer_gates.is_empty());
-        assert_eq!((day.fix_attempts, day.fix_hours, day.cost_cap_usd), (0, 0, Some(20.0)));
+        assert_eq!(
+            (day.fix_attempts, day.fix_hours, day.cost_cap_usd),
+            (0, 0, Some(20.0))
+        );
 
         let night = modes.get("night").unwrap();
         assert!(night.answer_holds && night.retry);
@@ -589,9 +605,21 @@ mod tests {
         .unwrap();
         let night = modes.get("night").unwrap();
         assert_eq!(night.fix_attempts, 2);
-        assert_eq!(night, Limits { fix_attempts: 2, ..Limits::night() });
+        assert_eq!(
+            night,
+            Limits {
+                fix_attempts: 2,
+                ..Limits::night()
+            }
+        );
         let weekend = modes.get("weekend").unwrap();
-        assert_eq!(weekend, Limits { retry: true, ..Limits::off() });
+        assert_eq!(
+            weekend,
+            Limits {
+                retry: true,
+                ..Limits::off()
+            }
+        );
         assert_eq!(modes.names(), vec!["off", "day", "night", "weekend"]);
     }
 
@@ -636,14 +664,23 @@ mod tests {
         let both = mode.stricter(&policy);
         assert!(!both.answer_holds, "false over true");
         assert!(both.retry);
-        assert_eq!(both.answer_gates, kinds(&[GateKind::Plan, GateKind::Pipeline]));
+        assert_eq!(
+            both.answer_gates,
+            kinds(&[GateKind::Plan, GateKind::Pipeline])
+        );
         assert_eq!(both.fix_attempts, 1, "the lower number");
         assert_eq!(both.fix_hours, 0);
         assert_eq!(both.cost_cap_usd, Some(5.0));
         // A policy without a cap leaves the mode's.
-        let no_cap = Limits { cost_cap_usd: None, ..policy };
+        let no_cap = Limits {
+            cost_cap_usd: None,
+            ..policy
+        };
         assert_eq!(mode.stricter(&no_cap).cost_cap_usd, Some(20.0));
-        assert_eq!(Limits::off().stricter(&Limits::night()).cost_cap_usd, Some(20.0));
+        assert_eq!(
+            Limits::off().stricter(&Limits::night()).cost_cap_usd,
+            Some(20.0)
+        );
     }
 
     #[test]
@@ -651,7 +688,10 @@ mod tests {
         let conn = create_test_conn();
         let modes = WatchModes::default();
         let now = Utc::now();
-        assert_eq!(current_mode(&conn, &modes, now).unwrap(), WatchModeStatus::off());
+        assert_eq!(
+            current_mode(&conn, &modes, now).unwrap(),
+            WatchModeStatus::off()
+        );
 
         let set = store_mode(&conn, &modes, "night", Some(Duration::from_secs(3600)), now).unwrap();
         assert_eq!(set.mode, "night");
@@ -660,7 +700,10 @@ mod tests {
         let later = now + chrono::Duration::minutes(59);
         assert_eq!(current_mode(&conn, &modes, later).unwrap().mode, "night");
         let after = now + chrono::Duration::minutes(61);
-        assert_eq!(current_mode(&conn, &modes, after).unwrap(), WatchModeStatus::off());
+        assert_eq!(
+            current_mode(&conn, &modes, after).unwrap(),
+            WatchModeStatus::off()
+        );
 
         let set = store_mode(&conn, &modes, "day", None, now).unwrap();
         assert_eq!((set.mode.as_str(), set.until), ("day", None));
@@ -668,7 +711,10 @@ mod tests {
         assert_eq!(current_mode(&conn, &modes, years).unwrap().mode, "day");
 
         store_mode(&conn, &modes, "off", None, now).unwrap();
-        assert_eq!(current_mode(&conn, &modes, now).unwrap(), WatchModeStatus::off());
+        assert_eq!(
+            current_mode(&conn, &modes, now).unwrap(),
+            WatchModeStatus::off()
+        );
     }
 
     #[test]
@@ -677,16 +723,25 @@ mod tests {
         let err = store_mode(&conn, &WatchModes::default(), "weekend", None, Utc::now())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("weekend") && err.contains("off, day, night"), "{err}");
+        assert!(
+            err.contains("weekend") && err.contains("off, day, night"),
+            "{err}"
+        );
 
         let mut tables = BTreeMap::new();
         tables.insert(
             "weekend".to_string(),
-            ModeOverride { retry: Some(true), ..ModeOverride::default() },
+            ModeOverride {
+                retry: Some(true),
+                ..ModeOverride::default()
+            },
         );
         let with_weekend = WatchModes::new(tables);
         store_mode(&conn, &with_weekend, "weekend", None, Utc::now()).unwrap();
-        assert_eq!(current_mode(&conn, &with_weekend, Utc::now()).unwrap().mode, "weekend");
+        assert_eq!(
+            current_mode(&conn, &with_weekend, Utc::now()).unwrap().mode,
+            "weekend"
+        );
         assert_eq!(
             current_mode(&conn, &WatchModes::default(), Utc::now()).unwrap(),
             WatchModeStatus::off()

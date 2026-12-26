@@ -32,8 +32,8 @@ use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::manager::steps::validate_gate_selections;
 use crate::workflow::{
-    get_run_place, get_step_by_id, get_workflow_run_status, waiting_gates_in_tree, GateRefusal, GateRefusalReason,
-    OpenGate, WaitGateSummary, WorkflowRunStatus,
+    get_run_place, get_step_by_id, get_workflow_run_status, waiting_gates_in_tree, GateRefusal,
+    GateRefusalReason, OpenGate, WaitGateSummary, WorkflowRunStatus,
 };
 
 /// A person's answer to a gate.

@@ -6,10 +6,10 @@ use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::actor::{record_on_item, Caller, QueueActionKind};
-use super::watch::{authorize, AgentAction};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};
+use super::watch::{authorize, AgentAction};
 use super::{
     clear_park, get_item, item_workflow_def, readiness, runner, MergeLookup, QueueItem, QueueState,
     SignOff, WaitingOn,

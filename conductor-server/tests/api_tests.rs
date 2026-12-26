@@ -2713,9 +2713,8 @@ async fn contract_queue_watch_mode_is_set_and_shown() {
     let (_, body) = get_json(queue_url.clone()).await;
     assert_eq!(body["watch_mode"]["mode"], "off", "{body}");
     assert!(body["watch_mode"]["until"].is_null(), "{body}");
-    let put = |body: &'static str| {
-        send_to_queue(&server.base, reqwest::Method::PUT, "watch-mode", body)
-    };
+    let put =
+        |body: &'static str| send_to_queue(&server.base, reqwest::Method::PUT, "watch-mode", body);
 
     let (status, set) = put(r#"{"mode": "night", "for": "10h"}"#).await;
     assert_eq!(status, 200, "{set}");
@@ -2728,11 +2727,17 @@ async fn contract_queue_watch_mode_is_set_and_shown() {
 
     let (status, refused) = put(r#"{"mode": "nap"}"#).await;
     assert_eq!(status, 400, "{refused}");
-    assert!(refused["error"].as_str().unwrap().contains("`nap`"), "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("`nap`"),
+        "{refused}"
+    );
     let (status, refused) = put(r#"{"mode": "day", "for": "soon"}"#).await;
     assert_eq!(status, 400, "{refused}");
     let (_, body) = get_json(queue_url.clone()).await;
-    assert_eq!(body["watch_mode"]["mode"], "night", "a refusal changes nothing");
+    assert_eq!(
+        body["watch_mode"]["mode"], "night",
+        "a refusal changes nothing"
+    );
 
     let (status, off) = put(r#"{"mode": "off"}"#).await;
     assert_eq!(status, 200, "{off}");

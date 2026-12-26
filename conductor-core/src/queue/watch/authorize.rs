@@ -32,9 +32,7 @@ pub enum AgentAction {
     StartAnyway,
     /// A gate's approval or rejection, with the reasons it asks for: `None` for a gate only a
     /// person answers.
-    Gate {
-        reasons: Option<BTreeSet<GateKind>>,
-    },
+    Gate { reasons: Option<BTreeSet<GateKind>> },
     /// `queue watch-mode <mode>`.
     SetMode,
 }
@@ -367,8 +365,14 @@ mod tests {
     #[test]
     fn night_with_nights_policy_allows_every_agent_action() {
         for action in every_agent_action() {
-            let limits = decide(&action, "night", &Limits::night(), Some("r"), &night_policy())
-                .unwrap_or_else(|r| panic!("{action:?}: {}", r.message));
+            let limits = decide(
+                &action,
+                "night",
+                &Limits::night(),
+                Some("r"),
+                &night_policy(),
+            )
+            .unwrap_or_else(|r| panic!("{action:?}: {}", r.message));
             assert_eq!(limits, Limits::night());
         }
     }
@@ -377,8 +381,7 @@ mod tests {
     fn without_a_policy_every_agent_action_is_refused_by_the_policy() {
         for policy in [AgentPolicy::Missing, AgentPolicy::Unreadable("bad".into())] {
             for action in every_agent_action() {
-                let r = decide(&action, "night", &Limits::night(), Some("r"), &policy)
-                    .unwrap_err();
+                let r = decide(&action, "night", &Limits::night(), Some("r"), &policy).unwrap_err();
                 assert_eq!(r.by, RefusedBy::Policy, "{action:?}");
                 assert!(r.message.contains("`[queue.agent]`"), "{}", r.message);
                 assert!(r.message.contains(&format!("`{}`", r.key)) || r.key == "answer_gates");
@@ -408,8 +411,8 @@ mod tests {
     fn the_stricter_of_mode_and_policy_applies_for_each_key() {
         let policy = |over: ModeOverride| AgentPolicy::Table(over);
         let refused = |action: AgentAction, over: ModeOverride| {
-            let r = decide(&action, "night", &Limits::night(), Some("r"), &policy(over))
-                .unwrap_err();
+            let r =
+                decide(&action, "night", &Limits::night(), Some("r"), &policy(over)).unwrap_err();
             (r.by, r.key)
         };
         let all = |over: ModeOverride| ModeOverride {
@@ -422,24 +425,42 @@ mod tests {
         };
         let policy_key = |key: &str| (RefusedBy::Policy, key.to_string());
         assert_eq!(
-            refused(AgentAction::Recheck, all(ModeOverride { answer_holds: Some(false), ..Default::default() })),
+            refused(
+                AgentAction::Recheck,
+                all(ModeOverride {
+                    answer_holds: Some(false),
+                    ..Default::default()
+                })
+            ),
             policy_key("answer_holds")
         );
         assert_eq!(
-            refused(AgentAction::Retry, all(ModeOverride { retry: Some(false), ..Default::default() })),
+            refused(
+                AgentAction::Retry,
+                all(ModeOverride {
+                    retry: Some(false),
+                    ..Default::default()
+                })
+            ),
             policy_key("retry")
         );
         assert_eq!(
             refused(
                 AgentAction::Fixing { marks: 0 },
-                all(ModeOverride { fix_attempts: Some(0), ..Default::default() })
+                all(ModeOverride {
+                    fix_attempts: Some(0),
+                    ..Default::default()
+                })
             ),
             policy_key("fix_attempts")
         );
         assert_eq!(
             refused(
                 AgentAction::Fixing { marks: 0 },
-                all(ModeOverride { fix_hours: Some(0), ..Default::default() })
+                all(ModeOverride {
+                    fix_hours: Some(0),
+                    ..Default::default()
+                })
             ),
             policy_key("fix_hours")
         );
@@ -447,13 +468,26 @@ mod tests {
             answer_gates: Some(vec![GateKind::Plan]),
             ..Default::default()
         });
-        assert_eq!(refused(AgentAction::SignOff, only_plan.clone()), policy_key("answer_gates"));
-        // A gate that asks for several reasons needs all of them.
         assert_eq!(
-            refused(gate(&[GateKind::Plan, GateKind::RemovedTests]), only_plan.clone()),
+            refused(AgentAction::SignOff, only_plan.clone()),
             policy_key("answer_gates")
         );
-        assert!(decide(&gate(&[GateKind::Plan]), "night", &Limits::night(), None, &policy(only_plan)).is_ok());
+        // A gate that asks for several reasons needs all of them.
+        assert_eq!(
+            refused(
+                gate(&[GateKind::Plan, GateKind::RemovedTests]),
+                only_plan.clone()
+            ),
+            policy_key("answer_gates")
+        );
+        assert!(decide(
+            &gate(&[GateKind::Plan]),
+            "night",
+            &Limits::night(),
+            None,
+            &policy(only_plan)
+        )
+        .is_ok());
         // The lower numbers and the lower cap are the ones in force.
         let lower = all(ModeOverride {
             fix_attempts: Some(5),
@@ -461,11 +495,27 @@ mod tests {
             cost_cap_usd: Some(4.0),
             ..Default::default()
         });
-        let limits = decide(&AgentAction::Retry, "night", &Limits::night(), None, &policy(lower)).unwrap();
-        assert_eq!((limits.fix_attempts, limits.fix_hours, limits.cost_cap_usd), (1, 1, Some(4.0)));
+        let limits = decide(
+            &AgentAction::Retry,
+            "night",
+            &Limits::night(),
+            None,
+            &policy(lower),
+        )
+        .unwrap();
+        assert_eq!(
+            (limits.fix_attempts, limits.fix_hours, limits.cost_cap_usd),
+            (1, 1, Some(4.0))
+        );
         // An agent's marks count against `fix_attempts`.
-        let r = decide(&AgentAction::Fixing { marks: 1 }, "night", &Limits::night(), None, &night_policy())
-            .unwrap_err();
+        let r = decide(
+            &AgentAction::Fixing { marks: 1 },
+            "night",
+            &Limits::night(),
+            None,
+            &night_policy(),
+        )
+        .unwrap_err();
         assert_eq!((r.by, r.key.as_str()), (RefusedBy::Mode, "fix_attempts"));
     }
 
@@ -476,9 +526,19 @@ mod tests {
             AgentAction::SetMode,
             AgentAction::Gate { reasons: None },
         ] {
-            let r = decide(&action, "night", &Limits::night(), Some("r"), &night_policy())
-                .unwrap_err();
-            assert_eq!((r.by, r.key.as_str()), (RefusedBy::Person, "person"), "{action:?}");
+            let r = decide(
+                &action,
+                "night",
+                &Limits::night(),
+                Some("r"),
+                &night_policy(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (r.by, r.key.as_str()),
+                (RefusedBy::Person, "person"),
+                "{action:?}"
+            );
             assert!(r.message.contains("a person"), "{}", r.message);
             assert!(r.message.contains("night"), "{}", r.message);
         }

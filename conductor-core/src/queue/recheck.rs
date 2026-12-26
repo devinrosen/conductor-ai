@@ -18,11 +18,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::actor::{record_on_item, Caller, QueueActionKind};
-use super::watch::{authorize, AgentAction};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
 use super::retry::{picked_up, refusal_reasons};
 use super::store::{remap, Stores};
+use super::watch::{authorize, AgentAction};
 use super::{find_item, get_item, resolve_item, QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -162,7 +162,13 @@ fn recheck_loaded(
 ) -> Result<RecheckOutcome> {
     let caller = caller.into();
     // Before the check is made due, so a refusal changes nothing (#3999).
-    authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Recheck, now)?;
+    authorize(
+        conn,
+        &caller,
+        Some(&item.repo_id),
+        &AgentAction::Recheck,
+        now,
+    )?;
     let outcome = recheck_unrecorded(conn, config, item, now)?;
     let detail = Some(outcome.status.name());
     record_on_item(

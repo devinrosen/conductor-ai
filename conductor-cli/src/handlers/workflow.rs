@@ -1912,7 +1912,15 @@ pub fn handle_workflow(
                 selections: None,
             };
             let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
-            answer_named_gate(conn, config, holder, step_id.as_deref(), answer, "approved", actor)?;
+            answer_named_gate(
+                conn,
+                config,
+                holder,
+                step_id.as_deref(),
+                answer,
+                "approved",
+                actor,
+            )?;
         }
         WorkflowCommands::GateReject {
             run_id,
@@ -1928,7 +1936,15 @@ pub fn handle_workflow(
                 feedback: feedback.as_deref(),
             };
             let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
-            answer_named_gate(conn, config, holder, step_id.as_deref(), answer, "rejected", actor)?;
+            answer_named_gate(
+                conn,
+                config,
+                holder,
+                step_id.as_deref(),
+                answer,
+                "rejected",
+                actor,
+            )?;
         }
         WorkflowCommands::GateFeedback {
             run_id,
@@ -1942,7 +1958,15 @@ pub fn handle_workflow(
             };
             let holder = GateHolder::Run(&run_id);
             let done = "approved with feedback";
-            answer_named_gate(conn, config, holder, step_id.as_deref(), answer, done, actor)?;
+            answer_named_gate(
+                conn,
+                config,
+                holder,
+                step_id.as_deref(),
+                answer,
+                done,
+                actor,
+            )?;
         }
         WorkflowCommands::Purge { run, dry_run, .. } if !run.is_empty() => {
             let ids: Vec<&str> = run.iter().map(String::as_str).collect();

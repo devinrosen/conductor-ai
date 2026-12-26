@@ -145,9 +145,15 @@ mod tests {
         assert!(!should_cap(19.99, 20.0, None));
         assert!(!should_cap(20.0, 20.0, None), "at the cap isn't over it");
         assert!(should_cap(20.01, 20.0, None));
-        assert!(!should_cap(25.0, 20.0, Some(2000)), "parked at this cap already");
+        assert!(
+            !should_cap(25.0, 20.0, Some(2000)),
+            "parked at this cap already"
+        );
         assert!(!should_cap(25.0, 10.0, Some(2000)), "nor at a lower one");
-        assert!(should_cap(45.0, 40.0, Some(2000)), "a higher cap stops it again");
+        assert!(
+            should_cap(45.0, 40.0, Some(2000)),
+            "a higher cap stops it again"
+        );
         assert_eq!(cents(20.0), 2000);
         assert_eq!(cents(19.999), 2000);
         assert_eq!(cents(f64::NAN), 0);

@@ -230,7 +230,10 @@ mod tests {
     #[test]
     fn each_gate_kind_is_told_from_its_gate() {
         use GateKind::*;
-        assert_eq!(reasons(&facts(TICKET_TO_PR, "human_review"), None), Some(vec![Plan]));
+        assert_eq!(
+            reasons(&facts(TICKET_TO_PR, "human_review"), None),
+            Some(vec![Plan])
+        );
         let stop = facts(ITERATE_PR, "human_approval");
         assert_eq!(reasons(&stop, Some("repeat")), Some(vec![ReviewStop]));
         assert_eq!(reasons(&stop, None), Some(vec![ReviewStop]));
@@ -239,8 +242,14 @@ mod tests {
             Some(vec![ReviewStop, RemovedTests]),
             "a stop that asks for a sign-off asks about removed tests too"
         );
-        assert_eq!(reasons(&facts(ITERATE_PR, "human_review"), None), Some(vec![ReviewStop]));
-        assert_eq!(reasons(&merge(Some(true), Some(0)), None), Some(vec![Pipeline]));
+        assert_eq!(
+            reasons(&facts(ITERATE_PR, "human_review"), None),
+            Some(vec![ReviewStop])
+        );
+        assert_eq!(
+            reasons(&merge(Some(true), Some(0)), None),
+            Some(vec![Pipeline])
+        );
         let findings = GateFacts {
             asked_findings: Some(2),
             ..merge(Some(false), Some(0))
@@ -262,7 +271,10 @@ mod tests {
         assert_eq!(reasons(&merge(Some(false), Some(0)), None), None);
         // A merge gate whose facts can't be read.
         assert_eq!(reasons(&merge(None, None), None), None);
-        assert_eq!(reasons(&facts(VERIFY_AND_MERGE, "human_review"), None), None);
+        assert_eq!(
+            reasons(&facts(VERIFY_AND_MERGE, "human_review"), None),
+            None
+        );
         // A release's gate, an unknown workflow's, and a gate that waits on GitHub.
         assert_eq!(reasons(&facts(RELEASE, "human_approval"), None), None);
         assert_eq!(reasons(&facts("label-ticket", "human_review"), None), None);

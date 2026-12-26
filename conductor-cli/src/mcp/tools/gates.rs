@@ -18,8 +18,8 @@ fn answer_named_gate(
     let conn = &conductor.conn;
     // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
     let step_id = get_arg(args, "step_id");
-    let answered = GateHolder::new(get_arg(args, "run_id"), get_arg(args, "ticket"))
-        .and_then(|holder| {
+    let answered =
+        GateHolder::new(get_arg(args, "run_id"), get_arg(args, "ticket")).and_then(|holder| {
             let caller = Caller::agent(&conductor.config);
             answer_held_gate(conn, holder, step_id, "mcp", answer, caller)
         });

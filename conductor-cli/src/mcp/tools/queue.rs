@@ -1970,7 +1970,11 @@ mod tests {
         let refused = agent_refusal(&recheck());
         assert!(refused.contains("watch mode `off`"), "{refused}");
         assert!(refused.contains("`answer_holds`"), "{refused}");
-        assert_eq!(check(), Some(CheckState::Passed), "a refusal changes nothing");
+        assert_eq!(
+            check(),
+            Some(CheckState::Passed),
+            "a refusal changes nothing"
+        );
 
         conductor_core::test_helpers::set_watch_mode(&c.conn, "night");
         assert!(text(&recheck()).contains("Checking alpha#1 again"));
@@ -1996,7 +2000,10 @@ mod tests {
         let refused = agent_refusal(&retry());
         assert!(refused.contains("`[queue.agent]` of alpha"), "{refused}");
         assert!(refused.contains("`retry`"), "{refused}");
-        assert!(refused.contains("the repo's policy refuses it"), "{refused}");
+        assert!(
+            refused.contains("the repo's policy refuses it"),
+            "{refused}"
+        );
         assert_eq!(state(), queue::QueueState::Parked);
 
         let night = conductor_core::test_helpers::NIGHT_POLICY;
@@ -2015,16 +2022,25 @@ mod tests {
             )
         };
         text(&mark());
-        let fixed = queue::resolve_item(&c.conn, "alpha#1").unwrap().being_fixed.unwrap();
+        let fixed = queue::resolve_item(&c.conn, "alpha#1")
+            .unwrap()
+            .being_fixed
+            .unwrap();
         let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
         let hours = (at(&fixed.until) - at(&fixed.since)).num_minutes();
-        assert_eq!(hours, 60, "night's fix_hours cuts the 4 hours asked for to 1");
+        assert_eq!(
+            hours, 60,
+            "night's fix_hours cuts the 4 hours asked for to 1"
+        );
 
         // Night allows one: the next mark is refused, and the first stays.
         let refused = agent_refusal(&mark());
         assert!(refused.contains("`fix_attempts`"), "{refused}");
         assert!(refused.contains("watch mode `night`"), "{refused}");
-        let still = queue::resolve_item(&c.conn, "alpha#1").unwrap().being_fixed.unwrap();
+        let still = queue::resolve_item(&c.conn, "alpha#1")
+            .unwrap()
+            .being_fixed
+            .unwrap();
         assert_eq!(still, fixed);
 
         // Clearing the mark isn't limited.
@@ -2050,7 +2066,10 @@ mod tests {
         conductor_core::test_helpers::set_watch_mode(&c.conn, "day");
         let refused = agent_refusal(&approve());
         assert!(refused.contains("watch mode `day`"), "{refused}");
-        assert!(refused.contains("`answer_gates` to have pipeline"), "{refused}");
+        assert!(
+            refused.contains("`answer_gates` to have pipeline"),
+            "{refused}"
+        );
         let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
         assert_eq!(item.sign_off, Some(queue::SignOff::Needed));
 
@@ -2070,7 +2089,10 @@ mod tests {
         let refused = agent_refusal(&tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"}))));
         assert!(refused.contains("a person"), "{refused}");
         assert!(refused.contains("night"), "{refused}");
-        assert_eq!(queue::get_item(&c.conn, &item).unwrap().state, queue::QueueState::Parked);
+        assert_eq!(
+            queue::get_item(&c.conn, &item).unwrap().state,
+            queue::QueueState::Parked
+        );
     }
 
     #[test]
@@ -2092,7 +2114,10 @@ mod tests {
         let no_retry = "[queue.agent]\nanswer_holds = true\n";
         conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), no_retry);
         let refused = agent_refusal(&tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"}))));
-        assert!(refused.contains("the repo's policy refuses it"), "{refused}");
+        assert!(
+            refused.contains("the repo's policy refuses it"),
+            "{refused}"
+        );
     }
 
     #[test]

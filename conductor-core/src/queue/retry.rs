@@ -668,7 +668,9 @@ fn paused_before(conn: &Connection, run_id: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     let paused = match &run.waiting_on {
-        Some(WaitingOn::Paused { run_id: at, step, .. }) => (at == run_id).then(|| step.clone()),
+        Some(WaitingOn::Paused {
+            run_id: at, step, ..
+        }) => (at == run_id).then(|| step.clone()),
         _ => None,
     };
     Ok(paused.filter(|step| run.status == WorkflowRunStatus::Waiting && !step.is_empty()))
