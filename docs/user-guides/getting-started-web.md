@@ -317,6 +317,25 @@ The routes of 0.42 are gone:
 - **The queue's own state** is in `/api/queue`: join it by `ticket_id`, which is `null` for an issue that the ticket sync hasn't seen. What the queue waits for comes from the [ticket sync](../queue.md#when-a-blocker-counts-as-done), not from here.
 - **Servers with these routes** have an `api` of 5 or more in `GET /health`.
 
+### Request timings
+
+The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost, reports them since the server started:
+
+- **Per route and method:** `count`, `statuses`, `median_ms`, `p95_ms` (the slowest 5% take this long or longer), `max_ms`, `median_bytes`, `max_bytes`, `median_statements` and `max_statements`. A request no route matched counts under `unmatched`. Medians and `p95_ms` are read from bounded histograms, at most 10% off; counts and largest values are exact. Statements that runkon-http runs on threads of its own aren't seen, so for the pool and queue routes it answers alone, the statements are a lower bound.
+- **`live_events`:** the `/api/events` streams `open` now, `connections_total`, `events_sent` (keep-alives left out) and `bytes`. The streams aren't in `routes`.
+- **`clients`:** requests and requests per minute per client, page and route. The client is the first product of `User-Agent` (`ConductorMac/1.4`, `curl/8.5.0`), `unknown` without one. The page is the first part of a `Referer` of `conductor://<page>/…`, such as `now` for `conductor://now/run/01…`; any other `Referer`, or none, is no page (`null`). A value is cut to 64 characters, and any character other than an ASCII letter, digit, `-`, `.`, `_` or `/` becomes `_`. Past 50 clients or 100 pages, a new one counts as `other`.
+- **`repeats`:** per client and route, the requests that asked for the same path (with its query) as an earlier one of the client within 5 seconds, with up to 5 of those paths.
+- **`load_average_1m`:** this machine's load over the last minute, to read the times against; `null` where the system has none.
+
+A request that takes 500 ms or more is logged at `warn` with those fields. Set another threshold in `~/.conductor/config.toml`; the server reads it when it starts, and refuses 0:
+
+```toml
+[server]
+slow_request_ms = 1000
+```
+
+`scripts/replay-api.sh` replays the apps' requests against a copy of a database and prints the report; the baseline it measured is in [docs/perf/api-baseline.md](../perf/api-baseline.md).
+
 ## Ticket sync
 
 The server syncs the tickets of every registered repo from its issue sources, as `conductor tickets sync` does: new tickets, edits, "blocked by" links and closed tickets. Nobody has to open the TUI for it.

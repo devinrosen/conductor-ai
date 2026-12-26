@@ -1310,6 +1310,42 @@
         ],
         "type": "string"
       },
+      "ClientRequests": {
+        "description": "The requests of one client from one page to one route.",
+        "properties": {
+          "client": {
+            "description": "The first product of the `User-Agent`, `unknown` without one, `other` past 50 clients.",
+            "type": "string"
+          },
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page": {
+            "description": "The page of a `Referer` of `conductor://<page>`; `null` when no page asked, `other` past\n100 pages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "per_minute": {
+            "description": "`count` over the minutes since the server started, at least one.",
+            "format": "double",
+            "type": "number"
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "route",
+          "count",
+          "per_minute"
+        ],
+        "type": "object"
+      },
       "ConductorWorkflowRun": {
         "allOf": [
           {
@@ -2473,6 +2509,42 @@
           "retry",
           "fix_attempts",
           "fix_hours"
+        ],
+        "type": "object"
+      },
+      "LiveEvents": {
+        "description": "The live-event stream, `/api/events`.",
+        "properties": {
+          "bytes": {
+            "description": "Bytes sent on all streams, keep-alives included.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "connections_total": {
+            "description": "Streams opened since the server started.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events_sent": {
+            "description": "Events sent on all streams, keep-alives left out.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open": {
+            "description": "Streams open now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "open",
+          "connections_total",
+          "events_sent",
+          "bytes"
         ],
         "type": "object"
       },
@@ -5534,6 +5606,54 @@
         ],
         "type": "object"
       },
+      "RepeatedPath": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "count"
+        ],
+        "type": "object"
+      },
+      "Repeats": {
+        "description": "The repeats of one client on one route.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "count": {
+            "description": "Requests that repeated one of the client's within 5 seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "description": "Up to 5 of the paths asked for again, with their queries.",
+            "items": {
+              "$ref": "#/components/schemas/RepeatedPath"
+            },
+            "type": "array"
+          },
+          "route": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "route",
+          "count",
+          "paths"
+        ],
+        "type": "object"
+      },
       "Repo": {
         "properties": {
           "allow_agent_issue_creation": {
@@ -6233,6 +6353,81 @@
         },
         "required": [
           "options"
+        ],
+        "type": "object"
+      },
+      "RouteTimings": {
+        "description": "The numbers of one route template and method. Times, sizes and statements are read from\nhistograms, at most 10% off; `count` and the largest values are exact.",
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "max_statements": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "median_bytes": {
+            "format": "double",
+            "type": "number"
+          },
+          "median_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "median_statements": {
+            "description": "SQLite statements per request. What runkon-http runs on threads of its own isn't counted,\nso for the routes it answers this is a lower bound.",
+            "format": "double",
+            "type": "number"
+          },
+          "method": {
+            "type": "string"
+          },
+          "p95_ms": {
+            "description": "The time the slowest 5% take or more.",
+            "format": "double",
+            "type": "number"
+          },
+          "route": {
+            "description": "The route template, such as `/api/workflows/runs/{id}`, or `unmatched`.",
+            "type": "string"
+          },
+          "statuses": {
+            "additionalProperties": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Requests per status code.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "route",
+          "method",
+          "count",
+          "statuses",
+          "median_ms",
+          "p95_ms",
+          "max_ms",
+          "median_bytes",
+          "max_bytes",
+          "median_statements",
+          "max_statements"
         ],
         "type": "object"
       },
@@ -7554,6 +7749,68 @@
         ],
         "type": "string"
       },
+      "TimingsReport": {
+        "description": "The report since the server started.",
+        "properties": {
+          "clients": {
+            "description": "Requests per client, page and route, sorted by client, page, route.",
+            "items": {
+              "$ref": "#/components/schemas/ClientRequests"
+            },
+            "type": "array"
+          },
+          "live_events": {
+            "$ref": "#/components/schemas/LiveEvents"
+          },
+          "load_average_1m": {
+            "description": "This machine's load average over the last minute, `null` where it can't be read.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "repeats": {
+            "description": "The same client asking for the same path again within 5 seconds, per client and route.",
+            "items": {
+              "$ref": "#/components/schemas/Repeats"
+            },
+            "type": "array"
+          },
+          "routes": {
+            "description": "Per route template and method, sorted by route then method. The live-event stream isn't\nhere: see `live_events`.",
+            "items": {
+              "$ref": "#/components/schemas/RouteTimings"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "When the server started (ISO 8601).",
+            "type": "string"
+          },
+          "slow_request_ms": {
+            "description": "`[server] slow_request_ms`: a request this slow or slower is logged at `warn`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uptime_seconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "since",
+          "uptime_seconds",
+          "slow_request_ms",
+          "routes",
+          "live_events",
+          "clients",
+          "repeats"
+        ],
+        "type": "object"
+      },
       "Unassigned": {
         "description": "What [`unassign`] did.",
         "properties": {
@@ -8779,6 +9036,39 @@
         "tags": [
           "agents"
         ]
+      }
+    },
+    "/api/debug/timings": {
+      "get": {
+        "description": "Per route template and method: the count, the median, slowest 5% and largest time, the median\nand largest answer size and the SQLite statements per request. The live-event stream is\nreported apart: how many are open, events and bytes sent. Then the requests per minute per\nclient (the first product of `User-Agent`), page (a `Referer` of `conductor://<page>`) and route,\nand the repeats: the same client asking for the same path again within 5 seconds. Only\nrequests from localhost are accepted.",
+        "operationId": "get_timings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimingsReport"
+                }
+              }
+            },
+            "description": "The timings since the server started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost"
+          }
+        },
+        "summary": "What the requests since the server started cost, per route, and who asked.",
+        "tags": [
+          "debug"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/events": {

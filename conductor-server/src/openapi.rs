@@ -116,6 +116,8 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::workflows::get_gate_plan,
         crate::routes::workflows::approve_gate,
         crate::routes::workflows::reject_gate,
+        // What the requests cost (#4072)
+        crate::timings::report::get_timings,
     ),
     components(schemas(
         ConductorWorkflowRun,

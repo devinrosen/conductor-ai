@@ -224,6 +224,7 @@ mod tests {
             ServerConfig {
                 hosts: hosts.iter().map(|host| host.to_string()).collect(),
                 tailscale_hosts,
+                ..ServerConfig::default()
             }
         }
 
