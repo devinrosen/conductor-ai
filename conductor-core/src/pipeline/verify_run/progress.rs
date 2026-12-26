@@ -188,6 +188,7 @@ impl Reporter {
     }
 
     /// Progress lines into `sink`; the commands' output isn't copied.
+    #[cfg(test)]
     pub(super) fn new(sink: Box<dyn Write + Send>) -> Reporter {
         Reporter::with(Some(sink), None)
     }

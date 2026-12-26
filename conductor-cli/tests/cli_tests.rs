@@ -3647,7 +3647,7 @@ fn verify_cmd_repo(repo: &std::path::Path, test: &str) {
     write_fixture(
         repo,
         ".conductor/verify.toml",
-        &format!("[commands]\ntest = [{}]\n", serde_json::json!(test)),
+        format!("[commands]\ntest = [{}]\n", serde_json::json!(test)),
     );
     write_fixture(repo, "src/x.c", "int x;\n");
     git_fixture(repo, &["add", "-A"]);
