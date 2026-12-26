@@ -6,7 +6,7 @@
 use super::*;
 use crate::queue::cost::tests::spend;
 use crate::queue::watch::cost_cap::COST_CAP_BY;
-use crate::queue::{retry_item, Actor, IssueCloser, RetryRequest};
+use crate::queue::{retry_item, retry_item_after_at, Actor, IssueCloser, RetryRequest};
 use crate::workflow::{get_workflow_run, WaitingOn};
 
 /// An [`IssueCloser`] for retries that never close an issue.
@@ -60,7 +60,17 @@ fn retry(f: &Fixture, request: &RetryRequest) {
 /// A default `queue retry alpha#1`, a person's, and what it did.
 fn retry_outcome(f: &Fixture) -> crate::queue::RetryOutcome {
     let request = RetryRequest::new(None, None).unwrap();
-    retry_item(&f.conn, "alpha#1", &request, &NoClose, Actor::Person).unwrap()
+    // At the fixture's clock, which the engine's leases run by.
+    retry_item_after_at(
+        &f.conn,
+        "alpha#1",
+        &request,
+        &NoClose,
+        None,
+        f.now.get(),
+        Actor::Person,
+    )
+    .unwrap()
 }
 
 #[test]
