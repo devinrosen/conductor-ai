@@ -40,6 +40,8 @@ pub const SKIP_COMMANDS: &str = "no code or pipeline changes; checks skipped.";
 /// The name prefix of verify's `[[test_when]]` checks (#3785). `pr_body` finds their skips
 /// by it.
 pub(crate) const TEST_WHEN_CHECK_PREFIX: &str = "test_when: ";
+/// The name prefix of an early device check (#4470), `run_early` in place of `run`.
+pub(crate) const TEST_WHEN_EARLY_CHECK_PREFIX: &str = "test_when (early): ";
 
 /// A cargo workspace member verify can check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -113,6 +115,11 @@ pub struct TestWhenPlan {
     pub reader: Option<ReaderKind>,
     /// Its own time limit in seconds, if set.
     pub timeout: Option<u64>,
+    /// The early device check (#4470), run in place of `run` by `pipeline verify --early`.
+    pub run_early: Option<String>,
+    /// The early check's name: `test_when (early): <run_early>`, cut and numbered like `name`.
+    /// No full check has it, so an early pass never stands for `run` as evidence.
+    pub early_name: Option<String>,
 }
 
 impl TestWhenPlan {
@@ -363,14 +370,30 @@ fn segment_matches(p: &[char], s: &[char]) -> bool {
 /// `test_when: <run>` with `run` cut to 60 characters (59 and `…`), as `vc_cmd_label`
 /// in lib-verify-config.sh cuts a command check's name.
 fn test_when_label(run: &str) -> String {
-    let cut = if run.chars().count() <= 60 {
+    format!("{TEST_WHEN_CHECK_PREFIX}{}", cut_command(run))
+}
+
+/// `run` cut to 60 characters (59 and `…`).
+fn cut_command(run: &str) -> String {
+    if run.chars().count() <= 60 {
         run.to_string()
     } else {
         let mut c: String = run.chars().take(59).collect();
         c.push('…');
         c
-    };
-    format!("{TEST_WHEN_CHECK_PREFIX}{cut}")
+    }
+}
+
+/// A name from `base` no earlier check has: `base`, else `base (2)`, `base (3)`…
+fn unique_name(base: String, used: &mut HashSet<String>) -> String {
+    let mut name = base.clone();
+    let mut n = 2;
+    while used.contains(&name) {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    used.insert(name.clone());
+    name
 }
 
 /// The config's `[[test_when]]` entries with unique check names, each matched when
@@ -380,14 +403,13 @@ fn test_when_plans(cfg: &VerifyConfig, changed: Option<&[String]>) -> Vec<TestWh
     cfg.test_when
         .iter()
         .map(|t| {
-            let base = test_when_label(&t.run);
-            let mut name = base.clone();
-            let mut n = 2;
-            while used.contains(&name) {
-                name = format!("{base} ({n})");
-                n += 1;
-            }
-            used.insert(name.clone());
+            let name = unique_name(test_when_label(&t.run), &mut used);
+            let early_name = t.run_early.as_deref().map(|e| {
+                unique_name(
+                    format!("{TEST_WHEN_EARLY_CHECK_PREFIX}{}", cut_command(e)),
+                    &mut used,
+                )
+            });
             let matched = changed.is_none_or(|changed| {
                 changed
                     .iter()
@@ -402,6 +424,8 @@ fn test_when_plans(cfg: &VerifyConfig, changed: Option<&[String]>) -> Vec<TestWh
                 stage: t.stage,
                 reader: t.reader,
                 timeout: t.timeout,
+                run_early: t.run_early.clone(),
+                early_name,
             }
         })
         .collect()

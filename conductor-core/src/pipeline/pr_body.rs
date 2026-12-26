@@ -25,7 +25,9 @@
 //!   early). Without `tested_sha` the section is what it was before #4022. A stage skipped
 //!   because its files hadn't changed (#4116) gets a line naming the commit it passed at, and
 //!   a device stage left for the end of the review (`deferred`, #4117) one naming the commit it
-//!   last passed at.
+//!   last passed at. A device stage that ran only its early check (#4470, a `deferred` stage
+//!   whose note starts `early:`) gets one naming the early command and saying the full one runs
+//!   at approval.
 //!   In a repo with `after_review = "quick"` (#4367) the section comes from the latest of verify,
 //!   a passed `quick-check` and passed `approval-checks`: what the quick check ran and that CI runs
 //!   the rest, or the table of what ran where on the approved commit. It carries
@@ -76,6 +78,7 @@ use super::text_scrub::{
     input_lines, is_word_char, names_local_path, scrub_lines, split_sentences,
 };
 use super::verify_plan::TEST_WHEN_CHECK_PREFIX;
+use super::verify_run::memo::EARLY_NOTE_PREFIX;
 
 /// Which text to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -619,7 +622,18 @@ impl<'a> Ctx<'a> {
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|p| !p.is_empty());
+                        let note = s.get("note").and_then(Value::as_str).unwrap_or("");
+                        let early = note.strip_prefix(EARLY_NOTE_PREFIX);
                         if s.get("status").and_then(Value::as_str) == Some("deferred") {
+                            // The early device check (#4470): only it ran, the full one is
+                            // still to run.
+                            if let Some(ran) = early {
+                                return Some(format!(
+                                    "`verify-{stage}` ran only its early check, which isn't a \
+                                     pass of the stage: {}.",
+                                    scrub_paths(ran.trim())
+                                ));
+                            }
                             return Some(match on {
                                 Some(on) => format!(
                                     "`verify-{stage}` was left for the end of the review: it \

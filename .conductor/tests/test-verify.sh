@@ -378,13 +378,15 @@ assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
 # A shim that logs the arguments verify.sh passes and answers with a passing device result;
 # NO_DEFER_HELP drops `--defer` from its help, as a conductor older than 0.39.0 (#4117), and
-# NO_PASSED_HELP drops `--passed-suites`, as a conductor older than 0.45.0 (#4410).
+# NO_PASSED_HELP drops `--passed-suites`, as a conductor older than 0.45.0 (#4410), and
+# NO_EARLY_HELP drops `--early`, as a conductor older than 0.47.0 (#4470).
 ARGS_CONDUCTOR=$(scratch_dir)
 cat > "$ARGS_CONDUCTOR/conductor" <<'SHIM'
 #!/usr/bin/env bash
 if [ "$3" = "--help" ]; then
   if [ -n "${NO_DEFER_HELP:-}" ]; then echo "Usage: conductor pipeline verify [--stage <STAGE>]"; else echo "Usage: conductor pipeline verify [--stage <STAGE>] [--defer]"; fi
   [ -n "${NO_PASSED_HELP:-}" ] || echo "      --passed-suites <JSON>"
+  [ -n "${NO_EARLY_HELP:-}" ] || echo "      --early"
   exit 0
 fi
 echo "$*" > "$ARGS_LOG"
@@ -410,6 +412,32 @@ run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LO
 assert_exit 0
 assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments"
 assert_stderr_contains "older than 0.39.0"
+assert_jq '.passed'
+
+case_begin "VERIFY_EARLY passes --early to the command for the device stage only (#4470)"
+new_repo "$PASSING"
+for v in true 1; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_EARLY=$v
+  assert_exit 0
+  assert_eq "pipeline verify --stage device --early" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_EARLY=$v)"
+done
+for v in false "" "{{early_device}}"; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device "VERIFY_EARLY=$v"
+  assert_exit 0
+  assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_EARLY=$v)"
+done
+# Another stage ignores it: the command refuses --early without --stage device.
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=test VERIFY_EARLY=true
+assert_exit 0
+assert_eq "pipeline verify --stage test" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_STAGE=test)"
+
+case_begin "VERIFY_EARLY with a conductor older than 0.47.0 runs the full device stage, with a warning (#4470)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" NO_EARLY_HELP=1 VERIFY_STAGE=device VERIFY_EARLY=true
+assert_exit 0
+assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments"
+assert_stderr_contains "older than 0.47.0"
+assert_stderr_contains "running the full device stage"
 assert_jq '.passed'
 
 case_begin "VERIFY_PASSED_SUITES passes --passed-suites to the command (#4410)"

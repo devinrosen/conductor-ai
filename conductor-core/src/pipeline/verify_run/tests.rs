@@ -1220,6 +1220,7 @@ fn tw(paths: &[&str], stage: Stage) -> TestWhen {
         stage,
         reader: None,
         timeout: None,
+        run_early: None,
     }
 }
 
@@ -1489,6 +1490,15 @@ impl Scratch {
     }
 
     fn run_with(&self, stage: Stage, defer: bool) -> VerifyResult {
+        self.run_opts(stage, defer, false)
+    }
+
+    /// `--stage device --early` (#4470).
+    fn early(&self) -> VerifyResult {
+        self.run_opts(Stage::Device, false, true)
+    }
+
+    fn run_opts(&self, stage: Stage, defer: bool, early: bool) -> VerifyResult {
         let opts = VerifyOptions {
             repo: self.repo.clone(),
             config: self.repo.join(".conductor/verify.toml"),
@@ -1497,6 +1507,7 @@ impl Scratch {
             stage: Some(stage),
             summary: false,
             defer,
+            early,
             compute_places: Some(2),
             passed_suites: None,
             run_id: None,
@@ -1838,6 +1849,169 @@ fn defer_with_an_unmatched_device_entry_runs_nothing_and_defers_nothing() {
     assert_eq!(sc.ran("device"), 0);
 }
 
+// --- the early device check (#4470) -------------------------------------------------------
+
+/// The scratch config with `run_early` on its device entry: it logs `device-early`, prints a
+/// libtest failure line and fails while the fail flag exists.
+fn early_scratch() -> Scratch {
+    let sc = Scratch::new();
+    let early = format!(
+        "run_early = '''echo device-early >> {log}; if test -e {flag}; then echo 'test app::ui::login ... FAILED'; exit 1; fi'''\n",
+        log = sc.log.display(),
+        flag = sc.fail_flag.display()
+    );
+    sc.write(".conductor/verify.toml", &sc.config_text(&early));
+    sc.commit("run_early");
+    sc
+}
+
+#[test]
+fn early_runs_run_early_in_place_of_run_and_keeps_nothing() {
+    let sc = early_scratch();
+    let r = sc.early();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!((sc.ran("device-early"), sc.ran("device")), (1, 0));
+    assert_eq!(stage_status(&r), "deferred");
+    assert_eq!(r.markers, s(&["device_pending"]));
+    let note = r.stages[0].note.as_deref().unwrap();
+    assert!(
+        note.starts_with("early: ran the early check `echo device-early"),
+        "{note}"
+    );
+    assert!(note.ends_with("runs at approval"), "{note}");
+    // Its own name, never the full check's.
+    let names: Vec<&str> = r.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(
+        names[0].starts_with("test_when (early): echo device-early"),
+        "{names:?}"
+    );
+    assert_eq!(r.checks[0].status, "pass");
+    assert!(
+        r.context.starts_with("PASS: verify-device early: "),
+        "{}",
+        r.context
+    );
+    let st = Store::open(&sc.repo).unwrap();
+    assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
+    assert_eq!(memo::last_pass(&st, Stage::Device), None, "no memo");
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(
+        schema::check_result(&v, &source(), "verify-device", Some(Stage::Device)),
+        Ok(())
+    );
+}
+
+#[test]
+fn after_an_early_pass_the_same_commit_is_pending_and_after_a_full_pass_it_isnt() {
+    let sc = early_scratch();
+    sc.early();
+    // device-pending's question on the same commit: still pending.
+    let r = sc.defer();
+    assert_eq!(stage_status(&r), "deferred");
+    assert_eq!(r.markers, s(&["device_pending"]));
+    assert_eq!(sc.ran("device"), 0);
+    // The approval-time run (no early) runs `run` once and remembers it.
+    let a = sc.head();
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(stage_status(&r), "pass");
+    assert_eq!(sc.ran("device"), 1);
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+    // Now nothing is pending on that commit.
+    let r = sc.defer();
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+    assert_eq!(sc.ran("device"), 1);
+    // And a later early run on it skips on the full pass, which wins over early.
+    let r = sc.early();
+    assert_eq!(stage_status(&r), "pass");
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    assert_eq!(sc.ran("device-early"), 1);
+}
+
+#[test]
+fn an_early_pass_names_the_last_full_pass() {
+    let sc = early_scratch();
+    let a = sc.head();
+    sc.run(Stage::Device);
+    sc.write("ios/a.swift", "let a = 7\n");
+    sc.commit("ios fix");
+    let r = sc.early();
+    assert_eq!(stage_status(&r), "deferred");
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    assert_eq!((sc.ran("device-early"), sc.ran("device")), (1, 1));
+}
+
+#[test]
+fn a_failing_early_check_is_an_ordinary_failure_with_its_command_and_tests() {
+    let sc = early_scratch();
+    std::fs::write(&sc.fail_flag, "").unwrap();
+    let r = sc.early();
+    assert!(!r.passed, "{}", r.context);
+    assert_eq!(stage_status(&r), "fail");
+    assert!(
+        r.markers.contains(&"has_failures".to_string()),
+        "{:?}",
+        r.markers
+    );
+    assert!(!r.markers.contains(&"device_pending".to_string()));
+    assert!(
+        r.context.contains("Command: echo device-early"),
+        "{}",
+        r.context
+    );
+    assert!(
+        r.context.contains("Failing tests: app::ui::login"),
+        "{}",
+        r.context
+    );
+    assert!(
+        r.failures
+            .iter()
+            .all(|f| f.starts_with("test_when (early): ")),
+        "{:?}",
+        r.failures
+    );
+    assert_eq!(sc.ran("device"), 0);
+    let st = Store::open(&sc.repo).unwrap();
+    assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
+    // The round after the fix runs the early check again.
+    std::fs::remove_file(&sc.fail_flag).unwrap();
+    sc.write("ios/a.swift", "let a = 8\n");
+    sc.commit("fix");
+    let r = sc.early();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!((sc.ran("device-early"), sc.ran("device")), (2, 0));
+    assert_eq!(stage_status(&r), "deferred");
+}
+
+#[test]
+fn early_with_an_entry_without_run_early_runs_run_and_remembers_it() {
+    let sc = Scratch::new();
+    let a = sc.head();
+    let r = sc.early();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 1);
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+    // Nothing is pending afterwards.
+    let r = sc.defer();
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+}
+
+#[test]
+fn without_early_an_entry_with_run_early_runs_run() {
+    let sc = early_scratch();
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!((sc.ran("device-early"), sc.ran("device")), (0, 1));
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.checks[0].name.starts_with("test_when: echo device"));
+}
+
 #[test]
 fn the_merge_keeps_a_deferred_stage_as_a_pass() {
     let sha = "abc123";
@@ -1922,6 +2096,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         stage: Some(Stage::Test),
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: None,
         run_id: None,
@@ -2047,6 +2222,7 @@ fn run_passed(sc: &Scratch, stage: Stage, record: &str, run_id: Option<&str>) ->
         stage: Some(stage),
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: Some(record.to_string()),
         run_id: run_id.map(str::to_string),
@@ -2202,6 +2378,7 @@ fn verify_all(sc: &Scratch) -> VerifyOutcome {
         stage: None,
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: None,
         run_id: None,
@@ -2278,6 +2455,7 @@ fn verify_test(sc: &Scratch, progress: Reporter, passed_suites: Option<&str>) ->
         stage: Some(Stage::Test),
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: passed_suites.map(str::to_string),
         run_id: None,
@@ -2668,6 +2846,7 @@ fn a_full_disk_stops_verify_with_the_same_command_with_the_copy() {
         stage: None,
         summary: false,
         defer: false,
+        early: false,
         compute_places: Some(2),
         passed_suites: None,
         run_id: None,
