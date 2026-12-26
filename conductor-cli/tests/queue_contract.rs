@@ -42,6 +42,9 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     // `queue_wait_exit_codes_and_json` in cli_tests covers it.
     "disk_hold",
     "runner.disk_hold",
+    // Empty unless a repo sets `[queue.branch_suites]` and a base branch has a run or a hold
+    // (#4491), which the seeded queue has not; the host tests of branch suites cover it.
+    "branch_suites",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {
