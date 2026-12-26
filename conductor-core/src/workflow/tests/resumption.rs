@@ -1399,7 +1399,7 @@ fn a_replaced_child_no_longer_shows_its_pause_on_the_parent() {
     let now = chrono::Utc::now();
     // As the engine does on the resume: the parent runs, then starts a fresh child.
     let resume_with = |fresh: &str| {
-        store
+        let _ = store
             .update_run_status("root", WorkflowRunStatus::Running, None, None, now)
             .unwrap();
         shared
@@ -1410,7 +1410,7 @@ fn a_replaced_child_no_longer_shows_its_pause_on_the_parent() {
                 [fresh],
             )
             .unwrap();
-        store
+        let _ = store
             .update_run_status(fresh, WorkflowRunStatus::Running, None, None, now)
             .unwrap();
     };
