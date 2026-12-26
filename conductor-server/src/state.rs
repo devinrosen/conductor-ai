@@ -8,7 +8,6 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::events::EventBus;
 use crate::milestone_sync::MilestoneSyncs;
-use crate::routes::sessions::OpenedSessions;
 use crate::ticket_sync::TicketSyncs;
 
 #[derive(Clone)]
@@ -19,9 +18,6 @@ pub struct AppState {
     /// Path to the SQLite database file. Used by `spawn_blocking` closures that
     /// need their own `rusqlite::Connection` (which is not `Send`).
     pub db_path: PathBuf,
-    /// Sessions `POST /api/repos/{id}/sessions` launched. A POST holds the lock for its whole
-    /// open, so two can't race to launch; no other route takes it.
-    pub opened_sessions: Arc<Mutex<OpenedSessions>>,
     /// Lets a repeated `GET /api/agent/runs/{id}/timeline` read only the end of the log.
     pub timelines: Arc<TimelineCache>,
     /// The repos whose milestones are being synced: one sync per repo at a time.
@@ -39,7 +35,6 @@ impl AppState {
             config: Arc::new(RwLock::new(config)),
             events: EventBus::new(event_capacity),
             db_path,
-            opened_sessions: Default::default(),
             timelines: Default::default(),
             milestone_syncs: Default::default(),
             ticket_syncs: Default::default(),

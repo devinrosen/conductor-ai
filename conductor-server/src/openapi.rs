@@ -76,9 +76,6 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::events::event_stream,
         // Repos
         crate::routes::repos::list_repos,
-        // Interactive Claude sessions
-        crate::routes::sessions::open_repo_session,
-        crate::routes::sessions::get_session_link,
         // Worktrees
         crate::routes::worktrees::list_worktrees,
         crate::routes::worktrees::get_worktree,
