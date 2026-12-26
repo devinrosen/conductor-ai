@@ -144,11 +144,7 @@ impl ReleaseLookups {
 }
 
 /// Look up each of `releases` in turn, starting none once `budget` has passed.
-fn look_up(
-    launcher: &dyn QueueLauncher,
-    releases: Vec<(Repo, String)>,
-    budget: Duration,
-) -> Batch {
+fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: Duration) -> Batch {
     let began = Instant::now();
     let mut batch = Batch::default();
     for (repo, version) in releases {
@@ -168,11 +164,7 @@ fn look_up(
 }
 
 /// The release PR of `version`, its tag once the PR merged, and its milestone.
-fn look_up_one(
-    launcher: &dyn QueueLauncher,
-    repo: &Repo,
-    version: &str,
-) -> Result<Found, String> {
+fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Result<Found, String> {
     let pr = launcher
         .release_pr(repo, version)
         .map_err(|e| e.to_string())?;

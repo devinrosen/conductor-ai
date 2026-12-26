@@ -5,8 +5,8 @@
 use super::*;
 use crate::queue::readiness::{snapshot, StatusEntry};
 use crate::queue::release_wait::{Milestone, MilestoneIssue, QueueRelease};
-use crate::queue::runkon::release_watch::RELEASE_WATCH_AFTER_DONE_SECS;
 use crate::queue::runkon::item::AfterRelease;
+use crate::queue::runkon::release_watch::RELEASE_WATCH_AFTER_DONE_SECS;
 use crate::queue::runner::runner_status_with;
 
 const RELEASE_READY: &str = "queue.release_ready";
@@ -59,9 +59,13 @@ impl Fixture {
 
     /// The milestone `title` is closed, with `issues`.
     fn set_closed_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
-        self.fake()
-            .milestones
-            .insert(title.into(), Milestone { closed: true, issues });
+        self.fake().milestones.insert(
+            title.into(),
+            Milestone {
+                closed: true,
+                issues,
+            },
+        );
     }
 
     /// Item `n` merged now, as the queue stores a merge.
@@ -515,7 +519,14 @@ fn a_second_start_makes_no_more_release_calls_than_the_first() {
     f.settle();
     f.watch_again();
     let first = f.release_calls();
-    assert_eq!(first, ["release_pr 0.30.0", "tag_on_default v0.30.0", "milestone 0.30.0"]);
+    assert_eq!(
+        first,
+        [
+            "release_pr 0.30.0",
+            "tag_on_default v0.30.0",
+            "milestone 0.30.0"
+        ]
+    );
 
     f.restart();
     f.fake().release_calls.clear();
@@ -523,7 +534,10 @@ fn a_second_start_makes_no_more_release_calls_than_the_first() {
     f.watch_again();
     let second = f.release_calls();
     assert!(second.len() <= first.len(), "{second:?}");
-    assert!(second.is_empty(), "the shipped release is read from the store: {second:?}");
+    assert!(
+        second.is_empty(),
+        "the shipped release is read from the store: {second:?}"
+    );
 }
 
 #[test]
@@ -572,7 +586,10 @@ fn the_heartbeat_stays_fresh_while_a_release_check_takes_longer_than_the_lease()
         assert!(status.running, "{status:?}");
         let heartbeat: chrono::DateTime<chrono::Utc> =
             status.heartbeat_at.unwrap().parse().unwrap();
-        assert!(f.now.get() - heartbeat < Duration::seconds(5), "{heartbeat}");
+        assert!(
+            f.now.get() - heartbeat < Duration::seconds(5),
+            "{heartbeat}"
+        );
     }
     assert!(f.releases().is_empty(), "nothing found yet");
 

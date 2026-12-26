@@ -474,7 +474,9 @@ impl QueueLauncher for FakeLauncher {
         Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
     }
     fn release_pr(&self, _: &Repo, version: &str) -> Result<ReleasePr> {
-        self.fake().release_calls.push(format!("release_pr {version}"));
+        self.fake()
+            .release_calls
+            .push(format!("release_pr {version}"));
         {
             let (lock, wake) = &*self.release_gate;
             let mut closed = lock.lock().unwrap_or_else(|e| e.into_inner());

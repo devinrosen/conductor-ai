@@ -1338,7 +1338,11 @@ impl QueueDriver {
             .pairs()
             .flat_map(|(item, view)| {
                 let target = release_version(&view.base_branch).map(str::to_string);
-                let waits = item.payload.after_release.as_ref().map(|w| w.version.clone());
+                let waits = item
+                    .payload
+                    .after_release
+                    .as_ref()
+                    .map(|w| w.version.clone());
                 [target, waits]
                     .into_iter()
                     .flatten()
