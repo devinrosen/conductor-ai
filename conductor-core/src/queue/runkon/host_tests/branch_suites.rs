@@ -233,7 +233,7 @@ fn a_run_that_never_got_to_its_checks_holds_nothing_and_starts_again() {
     assert!(!state.is_held());
     assert_eq!(f.suite_runs().len(), 1, "not again at once");
 
-    f.wait(i64::try_from(branch_suites::NOT_RUN_RETRY_MINUTES * 60).unwrap() + 5);
+    f.wait(branch_suites::NOT_RUN_RETRY_MINUTES * 60 + 5);
     let again = f.last_suite_run();
     assert_ne!(again.run, lost.run);
 
