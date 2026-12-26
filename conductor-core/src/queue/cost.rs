@@ -47,7 +47,7 @@ pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f6
     for run_id in item.run_ids() {
         total += run_cost(conn, &run_id)?;
     }
-    Ok(Some(total))
+    Ok(Some(run_stats::round_cost(total)))
 }
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
@@ -140,6 +140,29 @@ pub(crate) mod tests {
         assert_eq!(item_cost(&conn, &item).unwrap(), Some(21.5));
         let stats = run_stats::collect_run_stats(&conn, &["run1".to_string()]).unwrap();
         assert_eq!(stats.usage.cost_usd, 21.5);
+    }
+
+    #[test]
+    fn the_same_costs_stored_in_another_order_give_the_same_cost() {
+        let conn = create_test_conn();
+        let item = queued_item(&conn);
+        let mut costs = Vec::new();
+        for (run, child, order) in [
+            ("run1", "child1", [0.1, 0.2, 0.3]),
+            ("run2", "child2", [0.3, 0.2, 0.1]),
+        ] {
+            insert_test_wf_run(&conn, run, "ticket-to-pr", "running", None);
+            insert_test_wf_run(&conn, child, "iterate-pr", "running", None);
+            link_child(&conn, run, child);
+            spend(&conn, run, order[0]);
+            spend(&conn, child, order[1]);
+            spend(&conn, run, order[2]);
+            let mut item = item.clone();
+            item.workflow_run_id = Some(run.into());
+            item.state = QueueState::Running;
+            costs.push(item_cost(&conn, &item).unwrap());
+        }
+        assert_eq!(costs, vec![Some(0.6), Some(0.6)]);
     }
 
     #[test]
