@@ -1190,7 +1190,8 @@ fn tree_pools(
             }
             (None, _) => None,
         };
-        exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
+        // The device suites of a base branch (#4491) stand behind the steps already in line.
+        exec_config.pool_priority = crate::queue::outside::priority_of_root(&conn, run_id);
     }
     let store = run_pool_store(db, exec_config, &config.queue)?;
     if store.is_some() && exec_config.long_tool_calls.is_none() {

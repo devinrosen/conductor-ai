@@ -671,6 +671,41 @@ workflow = "qa-handoff"   # optional: run this workflow on the item's worktree f
   steps call) refuses a `pipeline.toml` that has `finish_on_approve`. Upgrade them all before
   committing a rule. No base script reads it.
 
+## Device suites on the base branch: `[queue.branch_suites]`
+
+A repo whose device suites (simulators, emulators, hardware) are too slow to run for every ticket
+can have the queue run them on the base branch after every N merges it makes there (#4491):
+
+```toml
+# .conductor/pipeline.toml
+[queue.branch_suites]
+merges_between_runs = 5      # a whole number, 1 or more
+base_branch = "release/*"    # a glob over the base branch, where `*` also matches `/`
+```
+
+- **What runs.** The base workflow `branch-suites`, in a worktree of the base's newest commit. Its
+  one step, `verify-device`, runs `.conductor/scripts/verify` with `VERIFY_STAGE=device` and the
+  last good commit as `FEATURE_BASE_BRANCH`: the checks of `.conductor/verify.toml`'s device stage
+  (`[commands] device`, and the `[[test_when]]` entries with `stage = "device"` whose `paths` match
+  the changes since that commit). `[resources] verify-device` gives it its pool, as it does verify's
+  own device step.
+- **Failures.** A failure runs once more on the same commit. A second one holds the queue's merges
+  into that base until `conductor queue branch-suites <repo> --base <branch> --run` passes or a
+  person runs `--accept`. Tickets of other bases go on merging.
+- **Read each time.** The table is read from the registered checkout at each decision, so a change
+  to `merges_between_runs` takes effect without restarting the runner. Without the table, nothing
+  is counted and nothing runs.
+- **An invalid value** is refused with a message that names the key: a `merges_between_runs` that is
+  missing, 0, negative, fractional or a string, a missing or empty `base_branch`, or an unknown key.
+  `[queue]` refuses it as it refuses any invalid key, so the ready check and every queue decision
+  that reads `[queue]` report it.
+- **It needs conductor 0.47.0 or later on every installed binary,** and a pipeline base with the
+  `branch-suites` workflow (0.47.0 or later): an older binary refuses a `pipeline.toml` with the
+  table, and with an older base the runner notes that the workflow isn't found and starts nothing.
+
+How the queue counts, runs and holds is in
+[docs/queue.md](../docs/queue.md#device-suites-on-the-base-branch).
+
 ## What an agent may do: `[queue] agent`
 
 `[queue.agent]` sets the most that any watch mode may let an agent do with the repo's queue items

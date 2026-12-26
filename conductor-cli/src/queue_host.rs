@@ -112,6 +112,49 @@ pub fn recheck(
     Ok(outcome.message(runner.running))
 }
 
+/// `queue branch-suites <repo> --base <base>` (#4491) with `--run` or `--accept`: run the device
+/// suites of the base again, or lift its hold without a pass. The one path the CLI and
+/// `conductor_queue_branch_suites` share. Returns the message to print; `None` without an action,
+/// which only shows the state.
+pub fn branch_suites(
+    conn: &Connection,
+    config: &Config,
+    repo: &str,
+    base: &str,
+    run: bool,
+    accept: bool,
+    caller: &queue::Caller,
+) -> anyhow::Result<Option<String>> {
+    if run && accept {
+        anyhow::bail!("give --run or --accept, not both");
+    }
+    let repo = queue::find_repo(conn, config, repo)?;
+    let now = Utc::now();
+    if run {
+        let launcher = crate::queue_launcher::CliQueueLauncher;
+        let run_id =
+            queue::branch_suites::request_run(conn, config, &launcher, &repo, base, caller, now)?;
+        return Ok(Some(format!(
+            "The device suites of {} {base} run again on its newest commit: run {run_id}. A \
+             pass lifts the hold.",
+            repo.slug
+        )));
+    }
+    if accept {
+        queue::branch_suites::check_base_name(base)?;
+        let head = queue::base_check::remote_head(Path::new(&repo.local_path), base)?
+            .ok_or_else(|| anyhow::anyhow!("origin of {} has no branch {base}", repo.slug))?;
+        queue::branch_suites::accept(conn, &repo, base, &head, caller, now)?;
+        return Ok(Some(format!(
+            "Accepted the device suites of {} {base} at {}: merges into it go on, and the \
+             suites run again after the next merge.",
+            repo.slug,
+            queue::branch_suites::short_sha(&head)
+        )));
+    }
+    Ok(None)
+}
+
 /// `queue fixing`: mark a failed item as being fixed with `note` for `hours`, or with `clear`
 /// remove the mark (the checks live in [`queue::mark_fixing`] and [`queue::clear_fixing`]). The
 /// one path the CLI and `conductor_queue_fixing` share. Returns the message to print.
@@ -649,7 +692,9 @@ fn render_pool(pool: &PoolView, ranks: &[WaiterRank]) -> String {
 /// `, rank 0 (merge)`, `, outside` or `, gate`: where a waiter stands in line (#4227).
 fn describe_rank(rank: &WaiterRank) -> String {
     match (rank.key, rank.rank) {
-        (Some(key @ (WaiterKey::Outside | WaiterKey::Gate)), _) => format!(", {key}"),
+        (Some(key @ (WaiterKey::Outside | WaiterKey::Gate | WaiterKey::BranchSuites)), _) => {
+            format!(", {key}")
+        }
         (Some(key), Some(n)) => format!(", rank {n} ({key})"),
         (None, Some(n)) => format!(", rank {n}"),
         (Some(key), None) => format!(", {key}"),

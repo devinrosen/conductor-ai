@@ -7,7 +7,10 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::runkon::launcher::{ResumeReason, RunResume, RunStart};
+use conductor_core::queue::branch_suites;
+use conductor_core::queue::runkon::launcher::{
+    BranchSuitesRequest, BranchSuitesStart, ResumeReason, RunResume, RunStart,
+};
 use conductor_core::queue::runkon::{QueueLauncher, RunRequest};
 use conductor_core::queue::{self, release_wait, QueueItem};
 use conductor_core::repo::Repo;
@@ -130,6 +133,50 @@ impl QueueLauncher for CliQueueLauncher {
         base: &str,
     ) -> CoreResult<Option<release_wait::BaseNeeds>> {
         release_wait::live_min_conductor(repo, base)
+    }
+
+    /// The device suites of a base branch (#4491): the base's worktree brought to its newest
+    /// commit (or the failed one), then `branch-suites` started in its own process as a run
+    /// outside the queue, as `conductor_run_workflow` starts one.
+    fn start_branch_suites(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        request: &BranchSuitesRequest<'_>,
+    ) -> CoreResult<BranchSuitesStart> {
+        let repo = request.repo;
+        let (worktree, sha) =
+            branch_suites::prepare_worktree(conn, config, repo, request.base, request.at)?;
+        let since = request
+            .since
+            .map(str::to_string)
+            .or_else(|| {
+                request
+                    .first_pr
+                    .and_then(|pr| branch_suites::commit_before_pr(repo, pr))
+            })
+            .unwrap_or_else(|| branch_suites::NO_GOOD_COMMIT.to_string());
+        let inputs = [("since".to_string(), since.clone())].into_iter().collect();
+        let spec = LaunchSpec::Run {
+            workflow_name: branch_suites::WORKFLOW.to_string(),
+            worktree_id: Some(worktree.id.clone()),
+            working_dir: worktree.path.clone(),
+            repo_path: repo.local_path.clone(),
+            ticket_id: None,
+            repo_id: Some(repo.id.clone()),
+            inputs,
+            dry_run: false,
+            target_label: Some(format!("{} {}", repo.slug, request.base)),
+            db_path: conductor_core::db::connection_db_path(conn),
+            usage_admission: None,
+        };
+        let launched = crate::background::launch::launch(&spec)
+            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))?;
+        Ok(BranchSuitesStart {
+            run_id: launched.run_id,
+            sha,
+            since,
+        })
     }
 }
 

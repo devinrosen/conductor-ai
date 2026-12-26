@@ -217,8 +217,9 @@ pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorW
 }
 
 /// Run lookup that leaves `stop_reason` unset. The stop classifier walks runs through this,
-/// so reading a run to classify it never classifies again.
-pub(super) fn get_workflow_run_unenriched(
+/// so reading a run to classify it never classifies again. Also for a caller that reads only the
+/// run's own columns.
+pub(crate) fn get_workflow_run_unenriched(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ConductorWorkflowRun>> {

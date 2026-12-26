@@ -1423,6 +1423,17 @@ fn every_produced_event_matches_registry() {
         "queue_disk_hold_event",
     );
     check(
+        crate::notify::queue::branch_suites_failed_event(&crate::notify::BranchSuitesFailedArgs {
+            repo_slug: "repo",
+            base_branch: "release/1.0",
+            sha: "abc",
+            failing_tests: &[],
+            merged_prs: &[],
+            run_id: "r",
+        }),
+        "branch_suites_failed_event",
+    );
+    check(
         crate::notify::queue::release_ready_event(&crate::notify::ReleaseReadyArgs {
             repo_slug: "repo",
             version: "0.30.0",

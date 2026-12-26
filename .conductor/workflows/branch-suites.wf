@@ -1,0 +1,38 @@
+// The device suites on a base branch (#4491). The milestone queue runs this in a worktree of the
+// base branch, at its newest commit, after every `merges_between_runs` of its merges into a base
+// that `[queue.branch_suites]` in .conductor/pipeline.toml covers (docs/queue.md, "Device suites
+// on the base branch"). It runs verify's device stage once: the `device` commands of verify.toml,
+// and the `[[test_when]]` commands with `stage = "device"` whose paths changed since `since`.
+//
+// `since` is the last good commit: the commit of the last run that passed or that a person
+// accepted. FEATURE_BASE_BRANCH is that commit, so a command that narrows its tests by the diff
+// covers every merge since then. When none is known the queue passes a ref that doesn't exist
+// (the default of `since`): verify finds no merge base, warns and plans every device check.
+//
+// The step has verify's device step name on purpose: `[resources] verify-device` gives it the
+// repo's pool for device suites, as it does verify's own device step. The queue reads its result
+// (`passed`, `failures`) to decide whether the base is held; a run that ends before the step has a
+// result holds nothing and is started again later.
+workflow branch-suites {
+  meta {
+    title       = "Device Suites on the Base Branch"
+    description = "Run verify's device stage on a base branch's newest commit, for the queue's merges since the last good commit"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // The last good commit, the diff's base. The default is a ref that doesn't exist, so verify
+    // plans every device check (an empty value would fall back to `main`, not to every check).
+    since default = "branch-suites-no-good-commit"
+  }
+
+  script verify-device {
+    run = ".conductor/scripts/verify"
+    env = {
+      VERIFY_STAGE        = "device"
+      FEATURE_BASE_BRANCH = "{{since}}"
+    }
+  }
+}

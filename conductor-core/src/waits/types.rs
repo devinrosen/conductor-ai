@@ -53,6 +53,9 @@ pub enum PersonRequestKind {
     AlreadyFixed,
     /// An agent asked a question.
     Question,
+    /// The device suites failed twice on a base branch, so the queue merges nothing more into it
+    /// (#4491). Its subject is the branch.
+    BranchSuitesFailed,
 }
 
 /// What a person request asks for, in three broad groups. A short summary such as
@@ -73,7 +76,7 @@ impl PersonRequestGroup {
     pub fn of_kind(kind: &str) -> Self {
         match kind {
             "question" | "not_ready" => Self::Answer,
-            "failed" => Self::Fix,
+            "failed" | "branch_suites_failed" => Self::Fix,
             _ => Self::Decide,
         }
     }
@@ -103,6 +106,7 @@ impl PersonRequestKind {
             Self::Failed => "failed",
             Self::AlreadyFixed => "already_fixed",
             Self::Question => "question",
+            Self::BranchSuitesFailed => "branch_suites_failed",
         }
     }
 
@@ -126,6 +130,7 @@ impl PersonRequestKind {
             Self::Failed => "Failed",
             Self::AlreadyFixed => "Already fixed",
             Self::Question => "Question",
+            Self::BranchSuitesFailed => "Device suites failed",
         }
     }
 
@@ -163,6 +168,11 @@ impl PersonRequestKind {
                 "The ticket looks already fixed: close it as fixed, or start it anyway.".into()
             }
             Self::Question => "An agent asked a question: reply to it.".into(),
+            Self::BranchSuitesFailed => {
+                "The device suites failed twice on a base branch, so the queue merges nothing \
+                 more into it: fix it and run them again, or accept the failure."
+                    .into()
+            }
         }
     }
 }
@@ -487,6 +497,9 @@ pub enum Subject {
     QueueItem { id: String },
     /// An agent run outside a workflow.
     AgentRun { id: String },
+    /// A base branch of a repo: the device suites that `[queue.branch_suites]` runs on it
+    /// (#4491).
+    Branch { repo_id: String, base: String },
 }
 
 /// One answer a person can give, and what it does.
@@ -928,6 +941,7 @@ mod tests {
             ("failed", Fix),
             ("already_fixed", Decide),
             ("question", Answer),
+            ("branch_suites_failed", Fix),
         ];
         for kind in crate::waits::test_support::every_kind() {
             let (_, want) = groups
