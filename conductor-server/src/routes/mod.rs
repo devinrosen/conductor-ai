@@ -74,6 +74,11 @@ pub fn api_router() -> Router<AppState> {
         )
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
+        // What the requests since the server started cost (loopback only)
+        .route(
+            "/api/debug/timings",
+            get(crate::timings::report::get_timings),
+        )
         // Workflows
         .route(
             "/api/workflows/runs",
