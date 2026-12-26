@@ -7705,8 +7705,8 @@
               }
             },
             "required": [
-              "base",
               "repo_id",
+              "base",
               "type"
             ],
             "type": "object"
