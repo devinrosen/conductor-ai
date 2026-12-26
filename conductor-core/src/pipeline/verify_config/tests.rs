@@ -2023,21 +2023,21 @@ run = "bun test"
 fn test_when_run_early_is_refused_without_the_device_stage() {
     // No stage: the default, test.
     rejects(
-        "[[test_when]]
+        r#"[[test_when]]
 paths = ["a/**"]
 run = "x"
 run_early = "y"
-",
+"#,
         Some(4),
         "[[test_when]] `run_early` needs `stage = \"device\"`",
     );
     rejects(
-        "[[test_when]]
+        r#"[[test_when]]
 paths = ["a/**"]
 run_early = "y"
 run = "x"
 stage = "test"
-",
+"#,
         Some(3),
         "`run_early` needs `stage = \"device\"`",
     );
@@ -2046,22 +2046,22 @@ stage = "test"
 #[test]
 fn test_when_run_early_is_refused_blank() {
     rejects(
-        "[[test_when]]
+        r#"[[test_when]]
 paths = ["a/**"]
 run = "x"
 stage = "device"
 run_early = "  "
-",
+"#,
         Some(5),
         "[[test_when]] `run_early` must not hold an empty command",
     );
     rejects(
-        "[[test_when]]
+        r#"[[test_when]]
 paths = ["a/**"]
 run = "x"
 stage = "device"
 run_early = 3
-",
+"#,
         Some(5),
         "`run_early` must be a string",
     );
@@ -2071,11 +2071,13 @@ run_early = 3
 fn run_early_is_refused_on_a_commands_command() {
     for key in ["device", "test"] {
         rejects(
-            &format!("[commands]
+            &format!(
+                r#"[commands]
 {key} = [
   {{ run = "x", run_early = "y" }},
 ]
-"),
+"#
+            ),
             Some(3),
             "`run_early` is a [[test_when]] key (with `stage = \"device\"`); a [commands] command takes run, reader and timeout",
         );
