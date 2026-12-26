@@ -94,13 +94,7 @@ pub(crate) mod tests {
             [&parent, run],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, \
-             cost_usd, parent_run_id) VALUES (?1, NULL, 'p', 'completed', \
-             '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', ?2, ?3)",
-            rusqlite::params![crate::new_id(), cost, parent],
-        )
-        .unwrap();
+        crate::test_helpers::insert_test_costed_agent_run(conn, &crate::new_id(), &parent, cost);
     }
 
     /// Make `child` a child run of `parent`.

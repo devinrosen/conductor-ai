@@ -854,13 +854,12 @@ mod tests {
         // Costs whose f64 sum depends on their order, all starting at the same time.
         let record = |costs: &[(&str, f64)]| {
             for (parent, cost) in costs {
-                conn.execute(
-                    "INSERT INTO agent_runs (id, prompt, status, started_at, ended_at, cost_usd, \
-                     parent_run_id) VALUES (?1, 'p', 'completed', '2026-01-01T00:00:00Z', \
-                     '2026-01-01T00:01:00Z', ?2, ?3)",
-                    rusqlite::params![conductor_core::new_id(), cost, parent],
-                )
-                .unwrap();
+                conductor_core::test_helpers::insert_test_costed_agent_run(
+                    &conn,
+                    &conductor_core::new_id(),
+                    parent,
+                    *cost,
+                );
             }
         };
         let costs = [
