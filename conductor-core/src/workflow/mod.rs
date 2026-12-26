@@ -140,7 +140,7 @@ pub use manager::queries::{
     resolve_run_context, ticket_search_text, RunListFlags, WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{
-    failed_root_runs_since, get_run_tree_unenriched, queue_root_runs,
+    failed_root_runs_since, get_run_tree_unenriched, get_workflow_run_unenriched, queue_root_runs,
 };
 pub use manager::recovery::{
     delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs, end_replaced_children,

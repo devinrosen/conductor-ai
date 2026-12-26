@@ -34,7 +34,9 @@ use crate::error::{ConductorError, Result};
 use crate::process_utils::{awake_for, pid_is_alive};
 use crate::usage::parse_time;
 use crate::waits::root_run_id;
-use crate::workflow::{get_run_place, get_workflow_run, WaitingOn, WorkflowRunStatus};
+use crate::workflow::{
+    get_run_place, get_workflow_run, get_workflow_run_unenriched, WaitingOn, WorkflowRunStatus,
+};
 
 /// Where a run started outside the queue stands in line: ahead of every queued item, because a
 /// person waits for it. Several go by when each started to wait.
@@ -45,7 +47,7 @@ pub const OUTSIDE_PRIORITY: i64 = i64::MIN;
 /// [`BRANCH_SUITES_PRIORITY`](super::branch_suites::BRANCH_SUITES_PRIORITY), behind the steps
 /// already in line. A lookup that fails counts as the first.
 pub(crate) fn priority_of_root(conn: &Connection, root: &str) -> i64 {
-    match get_workflow_run(conn, root) {
+    match get_workflow_run_unenriched(conn, root) {
         Ok(Some(run)) if run.workflow_name == super::branch_suites::WORKFLOW => {
             super::branch_suites::BRANCH_SUITES_PRIORITY
         }
