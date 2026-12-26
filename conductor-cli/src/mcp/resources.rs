@@ -404,10 +404,7 @@ pub(crate) fn format_run_summary_line_with_repo(
 /// rejected gate (#3611), whose stored `status:` stays `failed`.
 fn push_stop_lines(out: &mut String, run: &conductor_core::workflow::ConductorWorkflowRun) {
     if let Some(refusal) = run.refused.as_ref() {
-        out.push_str(&format!(
-            "outcome: stopped\nrefused: {}\n",
-            refusal.reason
-        ));
+        out.push_str(&format!("outcome: stopped\nrefused: {}\n", refusal.reason));
     } else if let Some(reason) = run.stop_reason.as_deref() {
         out.push_str(&format!("outcome: stopped\nstop_reason: {reason}\n"));
     }

@@ -74,8 +74,8 @@ pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
     dismissed_run_refusal, drive_pending_run, execute_workflow_standalone, fill_ticket_id_input,
     final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
-    refused_run_refusal, resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
-    validate_resume_preconditions,
+    refused_run_refusal, resolve_ticket_input, resume_run_in_pools, resume_workflow,
+    resume_workflow_standalone, validate_resume_preconditions,
 };
 pub(crate) use coordinator::{engine_is_gone, ALREADY_RUNNING, RESTART_WITH_STEP};
 pub use diagram::{
@@ -92,8 +92,8 @@ pub use manager::definitions::{
 };
 pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,
-    is_workflow_call_step, render_failure_tree, render_step_failure_tree, run_chain_if_failed,
-    refusal_in, run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in,
+    is_workflow_call_step, refusal_in, render_failure_tree, render_step_failure_tree,
+    run_chain_if_failed, run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in,
     FailureLink, LEGACY_STOP_MARKER, REFUSED_PREFIX,
 };
 pub use manager::fan_out::{
@@ -208,8 +208,7 @@ pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
     ConductorWorkflowRun, PendingRunStart, RunFigures, RunIdSlot, RunRefusal, RunWaitsSoFar,
-    SpikeBaseline,
-    UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowResumeInput,
+    SpikeBaseline, UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowResumeInput,
     WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
 };
 

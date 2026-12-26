@@ -1123,7 +1123,13 @@ mod tests {
         // A legacy `conductor-stop:` line that reads like a refusal still leaves the run
         // `failed`, and only a `stopped` run can be refused.
         let conn = setup();
-        insert_run(&conn, "r1", "verify-and-merge", "failed", Some("refused: x"));
+        insert_run(
+            &conn,
+            "r1",
+            "verify-and-merge",
+            "failed",
+            Some("refused: x"),
+        );
         insert_step(
             &conn,
             "s1",
