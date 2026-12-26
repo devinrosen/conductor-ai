@@ -321,6 +321,22 @@ pub fn defer_note(passed_on: Option<&str>) -> String {
     }
 }
 
+/// The note of a device stage that ran its early check (#4470): `early: ran the early check
+/// `<run_early>`; the full one (`<run>`) runs at approval`, one clause per entry in `ran`
+/// (`(run_early, run)`). `pr_body` finds it by the `early:` prefix.
+pub fn early_note(ran: &[(String, String)]) -> String {
+    let clauses: Vec<String> = ran
+        .iter()
+        .map(|(early, full)| {
+            format!("ran the early check `{early}`; the full one (`{full}`) runs at approval")
+        })
+        .collect();
+    format!("{EARLY_NOTE_PREFIX}{}", clauses.join("; "))
+}
+
+/// The prefix of [`early_note`].
+pub const EARLY_NOTE_PREFIX: &str = "early: ";
+
 /// The remembered checks of `skip`, reported again: each with 0 seconds and its summary
 /// prefixed `passed at <short sha>, files unchanged; `.
 pub fn replay(skip: &Skip) -> Recorder {

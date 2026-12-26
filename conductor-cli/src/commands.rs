@@ -2014,6 +2014,12 @@ pub enum PipelineCommands {
     /// `deferred`, a pass, with the `device_pending` marker. iterate-pr and quick-fix-pr defer it
     /// after review fixes; it runs once when the review approves (#4117).
     ///
+    /// `--early` (with `--stage device`) runs the early device check: a matched `[[test_when]]`
+    /// entry with `run_early` runs that in place of `run`, as `test_when (early): <command>`.
+    /// The stage is then not a pass of the stage: it keeps no record, and when it passes it is
+    /// reported as `deferred` with the `device_pending` marker, so the full `run` still runs at
+    /// approval. ticket-to-pr's first verify asks for it (#4470).
+    ///
     /// `--passed-suites` names the `[[test_when]]` suites an earlier step of the same workflow
     /// run passed: merge-prepared's merged-base-suites passes its `suites_passed_record`
     /// (#4410). A matched suite named there is reported as passed, "passed in <step> on
@@ -2023,7 +2029,7 @@ pub enum PipelineCommands {
     ///
     /// Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads
     /// a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer`
-    /// without `--stage device`; 143 when cancelled.
+    /// or `--early` without `--stage device`, or `--early` with `--defer`; 143 when cancelled.
     Verify {
         /// Run only this stage's checks
         #[arg(long, value_enum)]
@@ -2036,6 +2042,11 @@ pub enum PipelineCommands {
         /// passed on and the `device_pending` marker, and keep no record (#4117)
         #[arg(long)]
         defer: bool,
+        /// With `--stage device` only, not with `--defer`: a matched `[[test_when]]` entry with
+        /// `run_early` runs that in place of `run`; the stage then keeps no record and, when it
+        /// passes, is reported as `deferred` with the `device_pending` marker (#4470)
+        #[arg(long)]
+        early: bool,
         /// The `[[test_when]]` suites an earlier step of this run passed, as JSON `{"run",
         /// "step", "head", "suites"}` (merged-suites.sh's suites_passed_record): each matched one
         /// is reported as passed without running, when `head` is HEAD, the tree is clean and

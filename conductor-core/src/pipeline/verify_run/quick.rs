@@ -188,6 +188,7 @@ pub(super) fn run_quick_with(
         gate: None,
         near: Some(tests),
         passed: Default::default(),
+        ran_early: Vec::new(),
     };
     let mut all = Recorder::default();
     for stage in [Stage::Build, Stage::Lint, Stage::Test] {
