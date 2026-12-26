@@ -224,7 +224,10 @@ mod tests {
             (idle(IdleReason::NeedsYou, None), "idle · needs you"),
             (idle(IdleReason::UsageLimit, Some(at)), usage.as_str()),
             (idle(IdleReason::QueueDone, None), "idle · queue done"),
-            (idle(IdleReason::RunnerStopped, None), "idle · queue stopped"),
+            (
+                idle(IdleReason::RunnerStopped, None),
+                "idle · queue stopped",
+            ),
             (idle(IdleReason::NothingToDo, None), "idle · nothing to do"),
         ] {
             let counts = StatuslineCounts {

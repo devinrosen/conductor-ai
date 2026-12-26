@@ -1773,7 +1773,13 @@ async fn idle_gives_the_spell_with_its_since_and_text() {
     assert_eq!(again["since"], json!(since));
 
     // Work starts: not idle.
-    conductor_core::test_helpers::insert_test_wf_run(&server.conn(), "r", "my-flow", "running", None);
+    conductor_core::test_helpers::insert_test_wf_run(
+        &server.conn(),
+        "r",
+        "my-flow",
+        "running",
+        None,
+    );
     let (_, busy) = get_json(format!("{}/api/idle", server.base)).await;
     assert_eq!(busy, json!({"idle": false}));
 }

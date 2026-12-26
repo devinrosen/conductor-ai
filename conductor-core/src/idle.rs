@@ -448,9 +448,7 @@ fn queue_done(
             )
         })
         .count();
-    let mut versions = ended
-        .iter()
-        .map(|i| i.base_branch.strip_prefix("release/"));
+    let mut versions = ended.iter().map(|i| i.base_branch.strip_prefix("release/"));
     let first = versions.next().flatten();
     let milestone = first
         .filter(|v| versions.all(|o| o == Some(*v)))
@@ -510,7 +508,10 @@ fn runner_stop(runner: &RunnerStatus) -> Option<(String, String)> {
                 let body = format!("The runner exited: {}", sentence(&error));
                 (error, body)
             }
-            None => ("the runner exited".to_string(), "The runner exited.".to_string()),
+            None => (
+                "the runner exited".to_string(),
+                "The runner exited.".to_string(),
+            ),
         });
     }
     if let Some(pause) = &runner.pause {
@@ -858,7 +859,16 @@ mod tests {
 
     fn park_on(conn: &Connection, id: &str, on: &str) {
         let reason = "waits on a failed item";
-        queue::park_item(conn, id, reason, ParkedFrom::Dependency, Some(on), None, None).unwrap();
+        queue::park_item(
+            conn,
+            id,
+            reason,
+            ParkedFrom::Dependency,
+            Some(on),
+            None,
+            None,
+        )
+        .unwrap();
     }
 
     /// A live runner that heartbeated at [`t0`].
@@ -999,7 +1009,11 @@ mod tests {
     fn needs_you_names_the_request_with_its_text() {
         let conn = setup_db();
         let failed = item(&conn, "8");
-        park(&conn, &failed, "failed at verify: clippy found 2 warnings\nmore");
+        park(
+            &conn,
+            &failed,
+            "failed at verify: clippy found 2 warnings\nmore",
+        );
         let got = state(&conn, None);
         assert_eq!(got.reason, IdleReason::NeedsYou);
         assert_eq!(got.title, "Idle \u{b7} needs you");
@@ -1366,7 +1380,10 @@ mod tests {
         let id = item(&conn, "1");
         set_state_at(&conn, &id, QueueState::Running, secs(0));
         observe_at(&conn, &config, secs(0));
-        assert_eq!(read_spell(&conn).unwrap().busy_from, Some(secs(0).to_rfc3339()));
+        assert_eq!(
+            read_spell(&conn).unwrap().busy_from,
+            Some(secs(0).to_rfc3339())
+        );
         set_state_at(&conn, &id, QueueState::Merged, secs(50));
         let SpellChange::Opened { state, .. } = observe_at(&conn, &config, secs(60)) else {
             panic!("opens");

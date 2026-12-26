@@ -1481,9 +1481,7 @@ mod tests {
         assert_eq!(body["$ref"], "#/components/schemas/IdleStatus");
         let schemas = &doc["components"]["schemas"];
         let properties = &schemas["IdleStatus"]["properties"];
-        for field in [
-            "idle", "since", "reason", "title", "body", "url", "details",
-        ] {
+        for field in ["idle", "since", "reason", "title", "body", "url", "details"] {
             assert!(properties.get(field).is_some(), "IdleStatus.{field}");
         }
         assert_eq!(

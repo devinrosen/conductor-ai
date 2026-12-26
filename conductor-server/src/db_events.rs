@@ -1074,7 +1074,10 @@ mod tests {
         config.notifications.idle_after_secs = 0;
         let mut watcher = IdleWatcher::default();
         let none = conductor_core::idle::SpellChange::None;
-        assert!(watcher.poll(&conn, &none).unwrap().is_none(), "records only");
+        assert!(
+            watcher.poll(&conn, &none).unwrap().is_none(),
+            "records only"
+        );
         // The TUI opens the spell.
         let tui = conductor_core::db::open_database(tmp.path()).unwrap();
         let change = conductor_core::idle::observe_with(&tui, &config, t0(), &|_| false).unwrap();

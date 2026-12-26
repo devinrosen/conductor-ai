@@ -322,7 +322,9 @@ async fn serve(options: Options) -> Result<()> {
                         conn,
                         &cfg.notifications,
                         cfg.notify_hooks(),
-                        Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path.clone())),
+                        Arc::new(conductor_core::notify::SqliteDedupStore::new(
+                            db_path.clone(),
+                        )),
                         now,
                     );
                     // Advances the idle spell even with no hook, for `/api/idle` (#4044).

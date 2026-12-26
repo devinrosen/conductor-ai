@@ -36,12 +36,7 @@ pub fn conductor_idle_event(since: &str, state: &IdleState) -> Event {
         ("since".into(), since.to_string()),
         ("timestamp".into(), Utc::now().to_rfc3339()),
     ];
-    fields.extend(
-        state
-            .details
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-    );
+    fields.extend(state.details.iter().map(|(k, v)| (k.clone(), v.clone())));
     Event {
         kind: catalog::CONDUCTOR_IDLE.into(),
         title: state.title.clone(),
@@ -128,7 +123,14 @@ impl ConductorIdleNotifier {
                 return SpellChange::None;
             }
         };
-        fire_change(conn, &config.notifications, hooks, dedup_store, now, &change);
+        fire_change(
+            conn,
+            &config.notifications,
+            hooks,
+            dedup_store,
+            now,
+            &change,
+        );
         change
     }
 }
@@ -201,7 +203,12 @@ mod tests {
 
     impl RecordingStore {
         fn types(&self) -> Vec<String> {
-            self.0.lock().unwrap().iter().map(|(_, t)| t.clone()).collect()
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect()
         }
     }
 
@@ -241,7 +248,10 @@ mod tests {
         let mut n = ConductorIdleNotifier::new();
         // The window, then the spell.
         for at in [0, 30] {
-            assert_eq!(poll(&mut n, &conn, &config, &store, secs(at)), SpellChange::None);
+            assert_eq!(
+                poll(&mut n, &conn, &config, &store, secs(at)),
+                SpellChange::None
+            );
         }
         assert!(matches!(
             poll(&mut n, &conn, &config, &store, secs(60)),
@@ -250,7 +260,10 @@ mod tests {
         // The reason changes inside the spell: nothing more.
         crate::queue::insert_item(&conn, "r1", "1");
         for at in [62, 120, 600] {
-            assert_eq!(poll(&mut n, &conn, &config, &store, secs(at)), SpellChange::None);
+            assert_eq!(
+                poll(&mut n, &conn, &config, &store, secs(at)),
+                SpellChange::None
+            );
         }
         assert_eq!(store.types(), [CONDUCTOR_IDLE_EVENT_TYPE]);
         // Work starts: the spell ends, once.
@@ -259,7 +272,10 @@ mod tests {
             poll(&mut n, &conn, &config, &store, secs(610)),
             SpellChange::Closed { .. }
         ));
-        assert_eq!(poll(&mut n, &conn, &config, &store, secs(612)), SpellChange::None);
+        assert_eq!(
+            poll(&mut n, &conn, &config, &store, secs(612)),
+            SpellChange::None
+        );
         assert_eq!(
             store.types(),
             [CONDUCTOR_IDLE_EVENT_TYPE, CONDUCTOR_BUSY_EVENT_TYPE]
@@ -384,7 +400,14 @@ mod tests {
         let config = enabled(0);
         let mut n = ConductorIdleNotifier::new();
         let store = Arc::new(RecordingStore::default());
-        n.poll_with(&conn, &config, notify_hooks, store.clone(), secs(0), &|_| false);
+        n.poll_with(
+            &conn,
+            &config,
+            notify_hooks,
+            store.clone(),
+            secs(0),
+            &|_| false,
+        );
         run(&conn, "r", "my-flow", "running", None);
         n.poll_with(&conn, &config, notify_hooks, store, secs(10), &|_| false);
 

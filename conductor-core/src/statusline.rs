@@ -323,7 +323,11 @@ mod tests {
     #[test]
     fn the_idle_reason_is_counted_when_idle() {
         let conn = setup_db();
-        assert_eq!(idle(&conn), None, "nothing to do with an empty queue says nothing");
+        assert_eq!(
+            idle(&conn),
+            None,
+            "nothing to do with an empty queue says nothing"
+        );
 
         let failed = item(&conn, "8", QueueState::Pending);
         queue::park_item(&conn, &failed, "boom", ParkedFrom::Run, None, None, None).unwrap();
