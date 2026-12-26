@@ -308,3 +308,36 @@ fn only_a_release_branch_names_a_release() {
         "release/0.30.0 to ship: release PR #12 is open"
     );
 }
+
+#[test]
+fn a_milestone_is_found_by_its_title_with_whether_it_is_closed() {
+    let milestones: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{"number": 4, "title": "0.29.0", "state": "closed"},
+            {"number": 5, "title": " 0.30.0 ", "state": "open"}]"#,
+    )
+    .unwrap();
+    assert_eq!(find_milestone(&milestones, "0.29.0"), Some((4, true)));
+    assert_eq!(find_milestone(&milestones, "0.30.0"), Some((5, false)));
+    assert_eq!(find_milestone(&milestones, "0.31.0"), None);
+}
+
+#[test]
+fn the_shipped_releases_are_stored_and_read_back_and_a_corrupt_value_reads_as_none() {
+    let conn = crate::test_helpers::create_test_conn();
+    assert!(read_shipped_releases(&conn).unwrap().is_empty(), "none yet");
+    let shipped: HashSet<(String, String)> = [
+        ("r1".to_string(), "0.30.0".to_string()),
+        ("r2".to_string(), "0.29.0".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    write_shipped_releases(&conn, &shipped).unwrap();
+    assert_eq!(read_shipped_releases(&conn).unwrap(), shipped);
+
+    conn.execute(
+        "UPDATE _conductor_meta SET value = 'not json' WHERE key = 'queue_shipped_releases'",
+        [],
+    )
+    .unwrap();
+    assert!(read_shipped_releases(&conn).unwrap().is_empty());
+}

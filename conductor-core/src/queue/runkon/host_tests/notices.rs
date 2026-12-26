@@ -30,6 +30,7 @@ fn the_notices_match_the_golden_payloads() {
             base_check: Arc::default(),
             on_worktree: Mutex::default(),
             on_clean: Mutex::default(),
+            release_gate: Arc::default(),
         }),
         Box::new(FakeLookup(Arc::default())),
     );

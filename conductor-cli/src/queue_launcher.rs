@@ -120,7 +120,7 @@ impl QueueLauncher for CliQueueLauncher {
         &self,
         repo: &Repo,
         title: &str,
-    ) -> CoreResult<Option<Vec<release_wait::MilestoneIssue>>> {
+    ) -> CoreResult<Option<release_wait::Milestone>> {
         release_wait::live_milestone_issues(repo, title)
     }
 

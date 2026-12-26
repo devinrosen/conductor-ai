@@ -334,6 +334,20 @@ but not queued`, and its close announces the release again.
 **Shipping with open issues** is a person's decision, and doesn't hold the next release: its items
 start, and `queue.release_started` warns, naming the open issues.
 
+**Which releases are watched** (#4478). A release that unfinished items wait for
+(`--after-release`), or that an unfinished item targets, is watched as above. A release whose
+items have all merged or been closed is watched only if its last item finished while this runner
+was up, and for at most 3 days after that. It stops being watched once it was announced as ready,
+its milestone is closed, or it shipped. So a runner that starts on a long history of finished
+releases asks GitHub nothing about them, and `queue.release_ready` is never sent for a release
+that finished before the runner started. The releases found shipped are remembered across restarts
+(in `_conductor_meta`, key `queue_shipped_releases`), so a restart doesn't check them again.
+
+The lookups (the release PR, the tag and the milestone) run on a thread of their own, one batch at
+a time, so a slow GitHub never holds up the poll: the runner goes on heartbeating, and `queue
+status` shows it running. A batch starts no new release after 30 s, and the ones it didn't reach go
+first in the next. Each batch logs `queue: release watch checked N of M releases in X s`.
+
 **A ticket moved to another milestone** while queued is flagged in `queue status` (`now in
 milestone <title>`; JSON `milestone_mismatch`), not moved: remove it and add it again to move it.
 
