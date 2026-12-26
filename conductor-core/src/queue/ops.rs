@@ -506,6 +506,7 @@ fn retried(
                 issue_closed: false,
                 after: None,
                 after_done: false,
+                run_was_live: false,
             })
         }
     };

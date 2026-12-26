@@ -6,7 +6,7 @@
 use super::*;
 use crate::queue::cost::tests::spend;
 use crate::queue::watch::cost_cap::COST_CAP_BY;
-use crate::queue::{retry_item, Actor, IssueCloser, RetryRequest};
+use crate::queue::{retry_item, retry_item_after_at, Actor, IssueCloser, RetryRequest};
 use crate::workflow::{get_workflow_run, WaitingOn};
 
 /// An [`IssueCloser`] for retries that never close an issue.
@@ -55,6 +55,22 @@ fn pause_by(f: &Fixture) -> Option<String> {
 /// A default `queue retry alpha#1`, a person's.
 fn retry(f: &Fixture, request: &RetryRequest) {
     retry_item(&f.conn, "alpha#1", request, &NoClose, Actor::Person).unwrap();
+}
+
+/// A default `queue retry alpha#1`, a person's, and what it did.
+fn retry_outcome(f: &Fixture) -> crate::queue::RetryOutcome {
+    let request = RetryRequest::new(None, None).unwrap();
+    // At the fixture's clock, which the engine's leases run by.
+    retry_item_after_at(
+        &f.conn,
+        "alpha#1",
+        &request,
+        &NoClose,
+        None,
+        f.now.get(),
+        Actor::Person,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -119,4 +135,238 @@ fn an_item_under_the_cap_runs_on_and_a_start_over_forgets_the_cap_that_parked_it
     f.settle();
     assert_ne!(f.run_of(1), run, "a new run");
     assert_eq!(f.raw(1).payload.cost_capped_cents, None);
+}
+
+/// The cap's pause in the child run `child`, before `step`, as runkon's ancestor recompute shows
+/// it on the root too (#4501).
+fn cap_pause_in(f: &Fixture, child: &str, step: &str) -> String {
+    crate::test_helpers::paused_by(child, COST_CAP_BY, step, &f.now.get().to_rfc3339())
+}
+
+/// Add a child run of alpha#1's run, `iterate-pr`, with `status`, called by the root's step
+/// `workflow:iterate-pr`. Returns its id.
+fn add_child(f: &Fixture, status: &str) -> String {
+    let child = crate::new_id();
+    let root = f.run_of(1);
+    f.conn
+        .execute(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, \
+             trigger, started_at, parent_workflow_run_id) \
+             SELECT ?1, 'iterate-pr', parent_run_id, ?2, 0, 'manual', ?3, id \
+             FROM workflow_runs WHERE id = ?4",
+            rusqlite::params![child, status, f.now.get().to_rfc3339(), root],
+        )
+        .unwrap();
+    child
+}
+
+/// The cap's pause takes effect inside the child run `iterate-pr` of alpha#1's run: the child
+/// waits, paused before `fix`, and the root shows that wait, as runkon's recompute does. The root's
+/// step `workflow:iterate-pr` waits on the child. Returns the child.
+fn pause_takes_effect_in_child(f: &Fixture) -> String {
+    let root = f.run_of(1);
+    let child = add_child(f, "waiting");
+    let paused = cap_pause_in(f, &child, "fix");
+    insert_test_wf_step(
+        &f.conn,
+        &crate::new_id(),
+        &root,
+        "workflow:iterate-pr",
+        "workflow",
+        "waiting",
+        3,
+        &f.now.get().to_rfc3339(),
+        Some(&child),
+        None,
+    );
+    for run in [&child, &root] {
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+                [run.as_str(), paused.as_str()],
+            )
+            .unwrap();
+    }
+    child
+}
+
+/// The root of alpha#1 shows the old pause of `old_child` again, as it did after the retry in
+/// #4501, while the run goes on.
+fn root_shows_old_pause(f: &Fixture, old_child: &str) {
+    let blocked_on: String = f
+        .conn
+        .query_row(
+            "SELECT blocked_on FROM workflow_runs WHERE id = ?1",
+            [old_child],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+            [f.run_of(1), blocked_on],
+        )
+        .unwrap();
+}
+
+/// A new child run of alpha#1's run runs under a live engine, which holds the root as well: their
+/// leases run for an hour.
+fn child_runs_live(f: &Fixture) -> String {
+    let child = add_child(f, "running");
+    hold(f, &child);
+    hold(f, &f.run_of(1));
+    child
+}
+
+/// The engine of alpha#1's run tree is gone: no run of it has an owner or a lease any more.
+fn engine_lets_go(f: &Fixture) {
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET owner_token = NULL, lease_until = NULL \
+             WHERE id = ?1 OR parent_workflow_run_id = ?1",
+            [f.run_of(1)],
+        )
+        .unwrap();
+}
+
+/// A live engine holds `run`: it has an owner whose lease runs for an hour.
+fn hold(f: &Fixture, run: &str) {
+    let until = (f.now.get() + Duration::hours(1)).to_rfc3339();
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET owner_token = 'live', lease_until = ?2 WHERE id = ?1",
+            [run, until.as_str()],
+        )
+        .unwrap();
+}
+
+/// alpha#1 over the cap of `night`, parked once the cap's pause took effect inside its child run.
+/// Returns the paused child.
+fn parked_in_child() -> (Fixture, String) {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    assert_eq!(pause_by(&f).as_deref(), Some(COST_CAP_BY));
+    let child = pause_takes_effect_in_child(&f);
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.raw(1).payload.cost_capped_cents, Some(2000));
+    (f, child)
+}
+
+/// Poll `times` times, and check each time that alpha#1 runs on, with no pause asked for, at the
+/// cap it was parked at.
+fn stays_running(f: &Fixture, times: usize) {
+    let parks = f.park_notices(1);
+    for _ in 0..times {
+        f.poll();
+        assert_eq!(f.state(1), QueueState::Running, "{}", f.reason(1));
+        assert_eq!(pause_by(f), None);
+        assert_eq!(f.raw(1).payload.cost_capped_cents, Some(2000));
+    }
+    assert_eq!(f.park_notices(1), parks, "not parked again");
+}
+
+#[test]
+fn a_retried_item_stays_running_while_its_root_shows_the_old_pause_of_a_child() {
+    let (f, old_child) = parked_in_child();
+    let run = f.run_of(1);
+
+    retry(&f, &RetryRequest::new(None, None).unwrap());
+    f.settle();
+    assert_eq!(f.fake().resumes.len(), 1);
+    assert_eq!(f.run_of(1), run, "the same run goes on");
+    assert_eq!(f.state(1), QueueState::Running);
+
+    // The run goes on in a new child, while the root still shows the old child's pause.
+    child_runs_live(&f);
+    root_shows_old_pause(&f, &old_child);
+    stays_running(&f, 5);
+}
+
+#[test]
+fn a_retried_item_isnt_parked_again_for_the_pause_it_was_retried_from() {
+    let (f, old_child) = parked_in_child();
+    retry(&f, &RetryRequest::new(None, None).unwrap());
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+
+    // No engine holds the tree, and the root shows the old pause: it is at the cap the item was
+    // parked at already, which doesn't stop it again.
+    root_shows_old_pause(&f, &old_child);
+    stays_running(&f, 5);
+}
+
+#[test]
+fn a_higher_cap_still_stops_a_retried_item_again() {
+    let (f, old_child) = parked_in_child();
+    retry(&f, &RetryRequest::new(None, None).unwrap());
+    f.settle();
+    let live = child_runs_live(&f);
+    root_shows_old_pause(&f, &old_child);
+    stays_running(&f, 2);
+
+    // Parked at a lower cap before, so `night`'s $20 is a higher one: the run is asked to pause,
+    // and the old pause it shows doesn't park it while it runs.
+    f.edit(1, |p| p.cost_capped_cents = Some(1000));
+    f.poll();
+    assert_eq!(pause_by(&f).as_deref(), Some(COST_CAP_BY));
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Running, "the running step finishes");
+
+    // Once the pause takes effect in the new child, the engine lets go and the item is parked at
+    // the new cap.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+            [live.clone(), cap_pause_in(&f, &live, "review")],
+        )
+        .unwrap();
+    root_shows_old_pause(&f, &live);
+    engine_lets_go(&f);
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.raw(1).payload.cost_capped_cents, Some(2000));
+    assert!(f.reason(1).contains("$20.00"), "{}", f.reason(1));
+}
+
+#[test]
+fn a_retry_of_a_parked_item_whose_run_is_alive_starts_no_second_run() {
+    let (f, _) = parked_in_child();
+    let run = f.run_of(1);
+    // Its run goes on in a child that a live engine holds.
+    let live = child_runs_live(&f);
+
+    let outcome = retry_outcome(&f);
+    assert!(outcome.run_was_live);
+    let message = outcome.message(true);
+    assert!(message.contains("was still going"), "{message}");
+    assert!(message.contains("nothing new is started"), "{message}");
+
+    f.settle();
+    assert!(f.fake().resumes.is_empty(), "no second process");
+    assert_eq!(f.run_of(1), run, "the same run");
+    assert_eq!(f.state(1), QueueState::Running);
+
+    // The live child ends and the root runs on, until a higher cap stops it again.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = CASE WHEN id = ?1 THEN 'completed' \
+             ELSE 'running' END, blocked_on = NULL WHERE id IN (?1, ?2)",
+            [&live, &run],
+        )
+        .unwrap();
+    f.edit(1, |p| p.cost_capped_cents = Some(1000));
+    f.poll();
+    assert_eq!(pause_by(&f).as_deref(), Some(COST_CAP_BY));
+
+    // Once that pause takes effect and the engine is gone, a retry resumes the run as before.
+    pause_takes_effect_in_child(&f);
+    engine_lets_go(&f);
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    let outcome = retry_outcome(&f);
+    assert!(!outcome.run_was_live);
+    f.settle();
+    assert_eq!(f.fake().resumes.len(), 1, "resumed this time");
 }
