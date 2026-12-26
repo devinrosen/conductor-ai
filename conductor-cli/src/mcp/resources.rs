@@ -403,7 +403,12 @@ pub(crate) fn format_run_summary_line_with_repo(
 /// `stopped` run (#3747), or a failed run with a legacy `conductor-stop:` refusal or a
 /// rejected gate (#3611), whose stored `status:` stays `failed`.
 fn push_stop_lines(out: &mut String, run: &conductor_core::workflow::ConductorWorkflowRun) {
-    if let Some(reason) = run.stop_reason.as_deref() {
+    if let Some(refusal) = run.refused.as_ref() {
+        out.push_str(&format!(
+            "outcome: stopped\nrefused: {}\n",
+            refusal.reason
+        ));
+    } else if let Some(reason) = run.stop_reason.as_deref() {
         out.push_str(&format!("outcome: stopped\nstop_reason: {reason}\n"));
     }
 }
@@ -869,6 +874,19 @@ mod tests {
         assert_eq!(
             format_run_extra_lines(&run, None),
             "outcome: stopped\nstop_reason: not merged: review is stale\n"
+        );
+    }
+
+    #[test]
+    fn run_extra_lines_report_a_refused_run() {
+        let mut run = bare_run();
+        run.stop_reason = Some("refused: QA merges release PRs".into());
+        run.refused = Some(conductor_core::workflow::RunRefusal {
+            reason: "QA merges release PRs".into(),
+        });
+        assert_eq!(
+            format_run_extra_lines(&run, None),
+            "outcome: stopped\nrefused: QA merges release PRs\n"
         );
     }
 

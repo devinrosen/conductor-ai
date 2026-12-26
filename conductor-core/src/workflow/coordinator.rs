@@ -2469,6 +2469,17 @@ pub fn dismissed_run_refusal(run: &runkon_flow::types::WorkflowRun) -> Option<St
     })
 }
 
+/// The refusal for resuming a run that was refused on purpose (#4077), naming the reason: a
+/// resume would only refuse again. `None` for a run without the `refused` field.
+pub fn refused_run_refusal(run: &crate::workflow::ConductorWorkflowRun) -> Option<String> {
+    run.refused.as_ref().map(|refusal| {
+        format!(
+            "this run was refused on purpose: {}; resuming it would refuse again",
+            refusal.reason
+        )
+    })
+}
+
 /// Why a run that an engine runs, or is about to, can't be resumed.
 pub(crate) const ALREADY_RUNNING: &str =
     "Cannot resume a workflow run that is already running. If its process died, start the \
@@ -2614,6 +2625,10 @@ fn resume_workflow_with(
         // parent's resume of a child that was dismissed on its own still goes ahead.
         if parent.is_none() {
             if let Some(refusal) = dismissed_run_refusal(&wf_run) {
+                return Err(ConductorError::Workflow(refusal));
+            }
+            // A refused run would only refuse again (#4077).
+            if let Some(refusal) = refused_run_refusal(&wf_run) {
                 return Err(ConductorError::Workflow(refusal));
             }
         }
@@ -4907,6 +4922,37 @@ mod tests {
         crate::workflow::dismiss_run(&conn, &run_id, false).unwrap();
         drop(conn);
         resume_workflow_standalone(&params).expect("an undismissed run resumes");
+    }
+
+    #[test]
+    fn resume_workflow_standalone_refuses_a_refused_run() {
+        let db_file = TestDb::new();
+        let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
+        let run_id = {
+            let conn = crate::test_helpers::open_test_db_file(db_file.path());
+            let id = insert_failed_run_with_repo(&conn, Some(&snapshot));
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'stopped', \
+                 error = 'refused: QA merges release PRs' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+            id
+        };
+
+        let params = make_resume_standalone(&run_id, None, false, db_file.path().to_path_buf());
+        let err = resume_workflow_standalone(&params).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refused on purpose: QA merges release PRs"),
+            "the refusal must name the reason, got: {err}"
+        );
+
+        let conn = crate::db::open_database(db_file.path()).unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, WorkflowRunStatus::Stopped, "nothing was reset");
     }
 
     #[test]

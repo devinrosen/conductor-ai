@@ -3934,6 +3934,79 @@ for shown in '' '{{shown_criteria}}' '"first"'; do
   assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 done
 
+# --- post-verification.sh: a recipe that refuses the PR (#4077) ---
+
+REFUSED_REPORT='{"verified":false,"issues":[1],"criteria":[],"checks":[],"refused":{"reason":"QA merges release PRs\nafter TestFlight"},"summary":"release PR: verify-and-merge does not merge these"}'
+# assert_refused_stop: the last stderr line stops the run as refused, with the reason on one line.
+assert_refused_stop() {
+  local last
+  last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
+  assert_eq "FLOW_STOP: refused: QA merges release PRs after TestFlight" "$last" "last stderr line"
+}
+
+case_begin "post-verification: a refused report posts a Refused report and stops as refused, with no fix even with AUTO_FIX (#4077)"
+new_case
+run_post "$REFUSED_REPORT" AUTO_FIX=true
+assert_exit 1
+assert_refused_stop
+assert_eq "" "$(flow_output)" "flow output"
+assert_comment_has '## verify-and-merge — Refused'
+assert_comment_has 'Verdict: `refused`'
+assert_comment_has 'Refused: QA merges release PRs after TestFlight'
+assert_comment_has 'release PR: verify-and-merge does not merge these'
+assert_comment_lacks '### Acceptance criteria'
+assert_comment_lacks 'The run tries one fix'
+assert_comment_lacks 'Verification failed'
+
+case_begin "post-verification: a refused report after a fix stops as refused, without the second-verification line (#4077)"
+new_case
+run_post "$REFUSED_REPORT" AFTER_FIX=true
+assert_exit 1
+assert_refused_stop
+assert_eq "no" "$(grep -q 'after one fix attempt' <<< "$STDERR" && echo yes || echo no)" "says after one fix attempt"
+assert_comment_has 'Verdict: `refused`'
+assert_comment_lacks 'This is the second verification'
+
+case_begin "post-verification: a refused report in a dry run prints the report and stops as refused (#4077)"
+new_case
+run_post "$REFUSED_REPORT" DRY_RUN=true
+assert_exit 1
+assert_refused_stop
+assert_stdout_contains "## verify-and-merge — Refused"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: a refused report already posted for this head is not posted again (#4077)"
+new_case
+echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`refused\`.\"}]" > "$stub/comments.json"
+run_post "$REFUSED_REPORT"
+assert_exit 1
+assert_refused_stop
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: a refusal with verified true, a blank reason or a string fails without a marker (#4077)"
+for report in \
+  "$(echo "$REFUSED_REPORT" | jq -c '.verified = true')" \
+  "$(echo "$REFUSED_REPORT" | jq -c '.refused.reason = ""')" \
+  "$(echo "$REFUSED_REPORT" | jq -c '.refused.reason = " \n "')" \
+  "$(echo "$REFUSED_REPORT" | jq -c '.refused = {}')" \
+  "$(echo "$REFUSED_REPORT" | jq -c '.refused = "QA merges it"')"; do
+  new_case
+  run_post "$report" AUTO_FIX=true
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "verify-and-merge: "
+  assert_eq "" "$(flow_output)" "flow output"
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+done
+
+case_begin "post-verification: a report with refused null is an ordinary failure (#4077)"
+new_case
+run_post "$(echo "$BAD_REPORT" | jq -c '.refused = null')"
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed: it does not work"
+assert_comment_has 'Verdict: `fail`'
+
 # --- post-verification.sh: one fix after a failed verification (#3876) ---
 
 FIX_LINE='The run tries one fix; a second report follows.'

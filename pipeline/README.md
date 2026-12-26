@@ -2194,6 +2194,31 @@ suite instructions. To clean it up:
 3. Keep how to build the branch, how to exercise it, the data rules, and single tests that show a
    criterion.
 
+**A recipe that refuses a PR (#4077).** A recipe can rule that verify-and-merge must not merge
+some PRs. The agent then runs nothing else and returns `verified: false`, empty `checks` and
+`refused.reason`, and `post-verification` posts a short "Refused" report and stops the run with
+`refused: <reason>`. That is a decision, not a failure: no fix is tried, conductor shows the run's
+`refused` field and never resumes it, and the queue hands a refused `prepare-merge` run's item off
+(`handed_off` with the reason: not parked, nothing on needs-you, no `queue.item_parked`). For
+example:
+
+```markdown
+## PRs verify-and-merge doesn't merge
+
+A release ticket's PR into `release/*` is QA's to merge after TestFlight testing. For such a PR, run
+nothing: return `verified: false`, empty `checks` and `refused.reason` "QA merges release ticket PRs
+after TestFlight testing".
+```
+
+Use `refused` only for the recipe's own rule: a failed or unrunnable check stays `verified: false`
+without it. For PRs the queue knows in advance, a
+[`finish_on_approve`](#finishing-without-merging-queue-finish_on_approve) rule is cheaper: it hands
+the item off without starting a run, and a recipe refusal still covers a run started by hand. It
+needs this base's `post-verification.sh` and verify-acceptance brief and schema, and conductor
+0.47.0 or later: an older conductor shows the refusal as a plain stop, and the queue parks it. In a
+repo without `merge-prepared`, whose queue merges in one `verify-and-merge` run, the queue still
+parks a refused item as a failed merge.
+
 **Overrides.** An override of `merged-suites.sh` no longer affects `prepare-merge` or
 `reverify-acceptance-fix`: their steps run `acceptance-checks.sh`. It still applies to
 `merged-base-suites` and `resolved-suites`.

@@ -157,6 +157,23 @@ fn walk(
 /// than 0.28.0 still write it. It is never translated into a real `stopped` status (#3747).
 pub const LEGACY_STOP_MARKER: &str = "conductor-stop: ";
 
+/// Prefix of a stop reason that marks a run *refused* (#4077): a decision, such as a verify
+/// recipe's rule that verify-and-merge must not merge the PR, not a failure. Reserved: a
+/// `stopped` run whose stop reason begins with it gets the `refused` field, can't be resumed,
+/// and hands its queue item off instead of parking it.
+pub const REFUSED_PREFIX: &str = "refused: ";
+
+/// The reason of a refusal, when `stop_reason` begins with [`REFUSED_PREFIX`] and has a
+/// non-blank reason after it.
+pub fn refusal_in(stop_reason: &str) -> Option<String> {
+    stop_reason
+        .trim_start()
+        .strip_prefix(REFUSED_PREFIX)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
+}
+
 /// The reason on the last non-empty line of `text`, when that line starts with
 /// [`LEGACY_STOP_MARKER`].
 ///
@@ -1047,5 +1064,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run_stop_reason(&conn, "r1"), None);
+    }
+
+    #[test]
+    fn refusal_in_reads_only_the_reserved_prefix() {
+        assert_eq!(
+            refusal_in("refused: QA merges release PRs").as_deref(),
+            Some("QA merges release PRs")
+        );
+        assert_eq!(refusal_in("refused:   "), None);
+        assert_eq!(refusal_in("not merged: refused: x"), None);
+        assert_eq!(refusal_in("refusedx"), None);
+    }
+
+    #[test]
+    fn a_stopped_run_with_a_refused_reason_has_the_refused_field() {
+        let conn = setup();
+        insert_run(
+            &conn,
+            "r1",
+            "verify-and-merge",
+            "stopped",
+            Some("refused: QA merges release PRs"),
+        );
+        let run = get_run(&conn, "r1");
+        assert_eq!(
+            run.refused,
+            Some(crate::workflow::RunRefusal {
+                reason: "QA merges release PRs".into()
+            })
+        );
+        assert_eq!(
+            run.stop_reason.as_deref(),
+            Some("refused: QA merges release PRs")
+        );
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["refused"]["reason"], "QA merges release PRs");
+    }
+
+    #[test]
+    fn another_stopped_run_has_no_refused_field() {
+        let conn = setup();
+        insert_run(
+            &conn,
+            "r1",
+            "verify-and-merge",
+            "stopped",
+            Some("not merged: verification failed: x"),
+        );
+        let run = get_run(&conn, "r1");
+        assert_eq!(run.refused, None);
+        let json = serde_json::to_value(&run).unwrap();
+        assert!(json.get("refused").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_failed_run_never_has_the_refused_field() {
+        // A legacy `conductor-stop:` line that reads like a refusal still leaves the run
+        // `failed`, and only a `stopped` run can be refused.
+        let conn = setup();
+        insert_run(&conn, "r1", "verify-and-merge", "failed", Some("refused: x"));
+        insert_step(
+            &conn,
+            "s1",
+            "r1",
+            "post-verification",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("Script 'x' exited with code 1\nconductor-stop: refused: x"),
+        );
+        let run = get_run(&conn, "r1");
+        assert_eq!(run.stop_reason.as_deref(), Some("refused: x"));
+        assert_eq!(run.refused, None);
+        assert!(serde_json::to_value(&run).unwrap().get("refused").is_none());
+    }
+
+    #[test]
+    fn a_parent_stopped_by_a_refused_child_is_refused() {
+        // runkon gives every ancestor the child's stop reason unchanged.
+        let conn = setup();
+        insert_run(
+            &conn,
+            "r1",
+            "prepare-merge",
+            "stopped",
+            Some("refused: QA merges it"),
+        );
+        insert_run(
+            &conn,
+            "r2",
+            "reverify",
+            "stopped",
+            Some("refused: QA merges it"),
+        );
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "s1",
+            "r1",
+            "workflow:reverify",
+            "workflow",
+            "stopped",
+            0,
+            "2026-01-01T00:00:01Z",
+            Some("r2"),
+            Some("refused: QA merges it"),
+        );
+        for id in ["r1", "r2"] {
+            assert_eq!(
+                get_run(&conn, id).refused.map(|r| r.reason).as_deref(),
+                Some("QA merges it"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_parent_without_an_error_takes_the_refusal_of_its_stopped_step() {
+        let conn = setup();
+        insert_run(&conn, "r1", "prepare-merge", "stopped", None);
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "s1",
+            "r1",
+            "post-verification",
+            "script",
+            "stopped",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("refused: QA merges it"),
+        );
+        assert_eq!(
+            get_run(&conn, "r1").refused.map(|r| r.reason).as_deref(),
+            Some("QA merges it")
+        );
     }
 }

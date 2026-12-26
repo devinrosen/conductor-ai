@@ -502,6 +502,8 @@ fn all_tools() -> Vec<Tool> {
              latest text update, the elapsed time with the share spent in commands, and, when the \
              agent echoes `[PROGRESS]` lines, a provisional count. A running script step that reports \
              progress shows it, with the time of its last output. \
+             A stopped run shows its stop_reason, or `refused: <reason>` for a run a recipe \
+             refused on purpose, which can't be resumed. \
              For richer detail including the conversation log tail (last 20 messages from \
              the Claude Code session), read the `conductor://run/{run_id}` resource — \
              this context is not available from this tool. \

@@ -17,8 +17,8 @@ use conductor_core::queue::watch::WatchModeStatus;
 use conductor_core::queue::QueueStatusItem;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, RunWaitsSoFar, UsageLimitState,
-    WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
+    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, RunRefusal, RunWaitsSoFar,
+    UsageLimitState, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
@@ -127,6 +127,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         WorkflowRunStatus,
         BlockedOn,
         UsageLimitState,
+        RunRefusal,
         RunFigures,
         RunWaitsSoFar,
         WorkflowRunStep,
