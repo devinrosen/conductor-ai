@@ -62,6 +62,21 @@ fn notifier() -> NeedsYouNotifier {
     NeedsYouNotifier::new().with_min_interval(Duration::zero())
 }
 
+/// A second request: a failed item of repo `r1`.
+fn park_second_item(conn: &Connection) {
+    let failed = crate::queue::insert_item(conn, "r1", "2");
+    crate::queue::park_item(
+        conn,
+        &failed,
+        "boom",
+        crate::queue::ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+}
+
 /// A queue item of repo `r1` that waits at ticket-to-pr's plan gate `g1-gate`, which `night` lets
 /// an agent answer, in `night`. Returns the item's ID and when the gate began to wait.
 fn gated_item(conn: &Connection, config: &Config) -> (String, DateTime<Utc>, tempfile::TempDir) {
@@ -267,18 +282,7 @@ fn notify_none_tells_of_nothing_and_its_end_gives_one_summary_with_the_count() {
     let conn = setup_db();
     let config = config(Some(NotifyMode::None));
     let (_, since, _checkout) = gated_item(&conn, &config);
-    // A second request: a failed item.
-    let failed = crate::queue::insert_item(&conn, "r1", "2");
-    crate::queue::park_item(
-        &conn,
-        &failed,
-        "boom",
-        crate::queue::ParkedFrom::Run,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    park_second_item(&conn);
     let store = Arc::new(RecordingStore::default());
     let mut n = notifier();
     // Nobody watches, so both are the person's, but `none` tells of nothing.
@@ -418,4 +422,77 @@ fn the_last_mode_seen_is_kept_when_a_poll_fails_before_its_end_is_told_of() {
     // The next poll sees the mode end and records it.
     assert!(poll(&mut n, &conn, &config, &store, minutes(t0(), 4)).is_empty());
     assert_ne!(read_last_mode(&conn).unwrap(), before);
+}
+
+#[test]
+fn a_claim_that_fails_partway_leaves_nothing_claimed_and_the_next_poll_fires_the_summary() {
+    let conn = setup_db();
+    let config = config(Some(NotifyMode::None));
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    park_second_item(&conn);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert!(poll(&mut n, &conn, &config, &store, minutes(since, 1)).is_empty());
+    let before = read_last_mode(&conn).unwrap();
+    crate::queue::watch::modes::store_mode(
+        &conn,
+        &config.watch_modes(),
+        "off",
+        None,
+        minutes(since, 2),
+    )
+    .unwrap();
+    // The claim of the gate's request can't be written, after the end and maybe another request
+    // were claimed.
+    conn.execute_batch(
+        "CREATE TRIGGER no_gate_notice BEFORE INSERT ON needs_you_notices \
+         WHEN NEW.key = 'gate|g1-gate' BEGIN SELECT RAISE(ABORT, 'no'); END",
+    )
+    .unwrap();
+    assert!(poll(&mut n, &conn, &config, &store, minutes(since, 3)).is_empty());
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM needs_you_notices"), 0);
+    assert_eq!(
+        count(&format!(
+            "SELECT COUNT(*) FROM notification_log WHERE event_type = '{MODE_END_CLAIM_TYPE}'"
+        )),
+        0
+    );
+    assert_eq!(read_last_mode(&conn).unwrap(), before);
+    assert!(n.told.is_empty());
+    assert!(store.types().is_empty());
+    conn.execute_batch("DROP TRIGGER no_gate_notice").unwrap();
+    // The next poll tells of the end, with the full count.
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 4)),
+        [NeedsYouFired {
+            event: catalog::NEEDS_YOU_WAITING,
+            key: "summary|night".into(),
+            left_by_agent: false,
+            count: Some(2),
+        }]
+    );
+}
+
+#[test]
+fn kind_and_left_by_agent_are_kept_in_their_columns_only() {
+    let conn = setup_db();
+    let config = config(None);
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 1)),
+        [waiting("gate|g1-gate", false)]
+    );
+    let stored: String = conn
+        .query_row("SELECT fields FROM needs_you_notices", [], |r| r.get(0))
+        .unwrap();
+    let stored: BTreeMap<String, String> = serde_json::from_str(&stored).unwrap();
+    for column in ["key", "kind", "left_by_agent"] {
+        assert!(!stored.contains_key(column), "{column} is stored twice");
+    }
+    let open = open_notices(&conn).unwrap();
+    assert_eq!(open[0].fields["kind"], open_kind(&conn));
+    assert_eq!(open[0].fields["left_by_agent"], "false");
 }

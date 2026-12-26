@@ -285,7 +285,13 @@ fn claim_waiting(
         "DELETE FROM needs_you_notices WHERE done_at < :before",
         named_params! { ":before": rfc3339(now - Duration::days(KEEP_DONE_DAYS)) },
     )?;
-    let fields = serde_json::to_string(fields).map_err(|e| {
+    // `key`, `kind` and `left_by_agent` are columns, the one place they are kept: `open_notices`
+    // adds them back.
+    let stored: BTreeMap<&String, &String> = fields
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "key" | "kind" | "left_by_agent"))
+        .collect();
+    let fields = serde_json::to_string(&stored).map_err(|e| {
         ConductorError::InvalidInput(format!("the fields of the notice of {key}: {e}"))
     })?;
     let changed = conn.execute(
@@ -531,52 +537,54 @@ impl NeedsYouNotifier {
             .map(|entry| (request_key(entry), entry))
             .collect();
 
-        // The end of a mode with `notify = none`: one summary of what waits.
+        // The end of a mode with `notify = none`: one summary of what waits. The claim of the
+        // end, the claim of each request and the last mode are written in one transaction: an
+        // error partway rolls all of it back, and the next poll tries again. What is told, and
+        // the summary, follow the commit.
         let seen = seen_mode(conn, &mode)?;
         let last = read_last_mode(conn)?;
-        if let Some(last) = last
-            .as_ref()
-            .filter(|last| last.instance != seen.instance && last.notify == NotifyMode::None)
-        {
-            let claim = format!("{MODE_END_CLAIM_TYPE}|{}", last.instance);
-            let claimed =
-                try_claim_notification(conn, &claim, MODE_END_CLAIM_TYPE).inspect_err(|e| {
-                    tracing::warn!(
-                        "the end of the watch mode {} isn't told of: {e}",
-                        last.instance
-                    )
-                })?;
-            if claimed {
-                let mut count = 0;
-                for (key, entry) in &entries {
-                    if !entry.request.needs_person_at(now) || entry.handling.in_agent_hands {
-                        continue;
+        if last.as_ref() != Some(&seen) {
+            let ended = last
+                .as_ref()
+                .filter(|last| last.instance != seen.instance && last.notify == NotifyMode::None);
+            let tx = crate::db::immediate(conn)?;
+            let mut summary: Option<(&SeenMode, Vec<String>)> = None;
+            if let Some(last) = ended {
+                let claim = format!("{MODE_END_CLAIM_TYPE}|{}", last.instance);
+                if try_claim_notification(&tx, &claim, MODE_END_CLAIM_TYPE)? {
+                    let mut told = Vec::new();
+                    for (key, entry) in &entries {
+                        if !entry.request.needs_person_at(now) || entry.handling.in_agent_hands {
+                            continue;
+                        }
+                        // The summary is its notice: it isn't told of again on its own.
+                        if claim_told(&tx, key, entry, &web_url, now)?.is_some() {
+                            told.push(key.clone());
+                        }
                     }
-                    // The summary is its notice: it isn't told of again on its own.
-                    if claim_told(conn, key, entry, &web_url, now)?.is_some() {
-                        count += 1;
-                        self.told.insert(key.clone());
-                    }
-                }
-                if count > 0 {
-                    let event = needs_you_summary_event(&last.mode, count, &web_url, now);
-                    fire(
-                        &event,
-                        &format!("needs_you_summary|{}", last.instance),
-                        NEEDS_YOU_WAITING_EVENT_TYPE,
-                    );
-                    fired.push(NeedsYouFired {
-                        event: catalog::NEEDS_YOU_WAITING,
-                        key: format!("summary|{}", last.mode),
-                        left_by_agent: false,
-                        count: Some(count),
-                    });
+                    summary = Some((last, told));
                 }
             }
-        }
-        // Remembered only once the end is told of: a poll that failed before retries it.
-        if last.as_ref() != Some(&seen) {
-            write_last_mode(conn, &seen)?;
+            write_last_mode(&tx, &seen)?;
+            tx.commit().inspect_err(|e| {
+                tracing::warn!("the watch mode {} isn't remembered: {e}", seen.instance)
+            })?;
+            if let Some((last, told)) = summary.filter(|(_, told)| !told.is_empty()) {
+                let count = told.len();
+                self.told.extend(told);
+                let event = needs_you_summary_event(&last.mode, count, &web_url, now);
+                fire(
+                    &event,
+                    &format!("needs_you_summary|{}", last.instance),
+                    NEEDS_YOU_WAITING_EVENT_TYPE,
+                );
+                fired.push(NeedsYouFired {
+                    event: catalog::NEEDS_YOU_WAITING,
+                    key: format!("summary|{}", last.mode),
+                    left_by_agent: false,
+                    count: Some(count),
+                });
+            }
         }
 
         // Waiting: what the mode lets through.
