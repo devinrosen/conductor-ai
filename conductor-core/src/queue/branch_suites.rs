@@ -252,6 +252,11 @@ pub fn read_state(conn: &Connection, repo_id: &str, base: &str) -> Result<Option
         .optional()?)
 }
 
+/// [`read_state`], or the state of a base with nothing on record yet.
+fn state_or_new(conn: &Connection, repo_id: &str, base: &str) -> Result<SuitesState> {
+    Ok(read_state(conn, repo_id, base)?.unwrap_or_else(|| SuitesState::new(repo_id, base)))
+}
+
 /// Every stored state, by repo and base.
 pub fn all_states(conn: &Connection) -> Result<Vec<SuitesState>> {
     query_collect(
@@ -730,8 +735,7 @@ pub fn advance(
     paused: bool,
     now: DateTime<Utc>,
 ) -> Result<Advanced> {
-    let mut state =
-        read_state(conn, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));
+    let mut state = state_or_new(conn, &repo.id, base)?;
     let mut done = Advanced::default();
     let was_held = state.is_held();
     let settled = settle(conn, &mut state, now)?;
@@ -797,13 +801,7 @@ pub fn hold_reason(
     let Some(state) = read_state(conn, repo_id, base)?.filter(SuitesState::is_held) else {
         return Ok(None);
     };
-    let sha: String = state
-        .held_sha
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .take(7)
-        .collect();
+    let sha = short_sha(state.held_sha.as_deref().unwrap_or_default());
     Ok(Some(format!(
         "merges into {base} wait: the device suites failed twice on {sha}; \
          `{}`",
@@ -951,7 +949,8 @@ pub fn add_to_status_json(conn: &Connection, json: &mut serde_json::Value) -> Re
     Ok(())
 }
 
-fn short(sha: &str) -> String {
+/// The first 7 characters of a commit, as messages show it.
+pub fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
@@ -965,7 +964,7 @@ pub fn format_hold(row: &BranchSuitesStatus) -> String {
          merges nothing more into it\n",
         row.repo,
         row.base_branch,
-        short(&hold.sha)
+        short_sha(&hold.sha)
     );
     if !hold.failing_tests.is_empty() {
         out.push_str(&format!("  failing: {}\n", hold.failing_tests.join(", ")));
@@ -1002,10 +1001,13 @@ pub fn format_status(row: &BranchSuitesStatus) -> String {
     out.push('\n');
     if let Some(good) = &row.last_good_sha {
         let kind = row.last_good_kind.as_deref().unwrap_or("passed");
-        out.push_str(&format!("  last good commit: {} ({kind})\n", short(good)));
+        out.push_str(&format!(
+            "  last good commit: {} ({kind})\n",
+            short_sha(good)
+        ));
     }
     if let Some(run) = &row.run_id {
-        let sha = row.run_sha.as_deref().map(short).unwrap_or_default();
+        let sha = row.run_sha.as_deref().map(short_sha).unwrap_or_default();
         out.push_str(&format!(
             "  running: {run} on {sha} (attempt {})\n",
             row.attempt
@@ -1031,8 +1033,7 @@ pub fn format_status(row: &BranchSuitesStatus) -> String {
 /// `queue branch-suites <repo> --base <base>` without an action: settles the run on record, so
 /// the state is current without a live runner, and shows it.
 pub fn show(conn: &Connection, repo: &Repo, base: &str) -> Result<BranchSuitesStatus> {
-    let mut state =
-        read_state(conn, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));
+    let mut state = state_or_new(conn, &repo.id, base)?;
     settle(conn, &mut state, Utc::now())?;
     status_of(conn, &repo.slug, &state, setting_at(&repo.local_path))
 }
@@ -1051,8 +1052,7 @@ pub fn request_run(
 ) -> Result<String> {
     authorize(conn, caller, Some(&repo.id), &AgentAction::Retry, now)?;
     check_base(repo, base)?;
-    let mut state =
-        read_state(conn, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));
+    let mut state = state_or_new(conn, &repo.id, base)?;
     // A first failure that the runner hasn't run again yet: this run is the second attempt.
     if settle(conn, &mut state, now)? == Settled::FailedOnce {
         state.run_id = None;
@@ -1108,8 +1108,7 @@ pub fn accept(
     )?;
     check_base_name(base)?;
     let tx = crate::db::immediate(conn)?;
-    let mut state =
-        read_state(&tx, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));
+    let mut state = state_or_new(&tx, &repo.id, base)?;
     state.last_good_sha = Some(head.to_string());
     state.last_good_at = Some(stored(now));
     state.last_good_kind = Some("accepted".into());

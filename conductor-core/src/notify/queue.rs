@@ -292,7 +292,7 @@ pub struct BranchSuitesFailedArgs<'a> {
 
 /// Build the `queue.branch_suites_failed` event: merges into the base wait for a person.
 pub(crate) fn branch_suites_failed_event(args: &BranchSuitesFailedArgs<'_>) -> Event {
-    let short: String = args.sha.chars().take(7).collect();
+    let short = crate::queue::branch_suites::short_sha(args.sha);
     let tests = if args.failing_tests.is_empty() {
         String::new()
     } else {

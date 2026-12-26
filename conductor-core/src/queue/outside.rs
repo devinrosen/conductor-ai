@@ -45,19 +45,11 @@ pub const OUTSIDE_PRIORITY: i64 = i64::MIN;
 /// [`BRANCH_SUITES_PRIORITY`](super::branch_suites::BRANCH_SUITES_PRIORITY), behind the steps
 /// already in line. A lookup that fails counts as the first.
 pub(crate) fn priority_of_root(conn: &Connection, root: &str) -> i64 {
-    let workflow: Option<String> = conn
-        .query_row(
-            "SELECT workflow_name FROM workflow_runs WHERE id = :id",
-            named_params! { ":id": root },
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    if workflow.as_deref() == Some(super::branch_suites::WORKFLOW) {
-        super::branch_suites::BRANCH_SUITES_PRIORITY
-    } else {
-        OUTSIDE_PRIORITY
+    match get_workflow_run(conn, root) {
+        Ok(Some(run)) if run.workflow_name == super::branch_suites::WORKFLOW => {
+            super::branch_suites::BRANCH_SUITES_PRIORITY
+        }
+        _ => OUTSIDE_PRIORITY,
     }
 }
 

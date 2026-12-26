@@ -149,7 +149,7 @@ pub fn branch_suites(
             "Accepted the device suites of {} {base} at {}: merges into it go on, and the \
              suites run again after the next merge.",
             repo.slug,
-            head.chars().take(7).collect::<String>()
+            queue::branch_suites::short_sha(&head)
         )));
     }
     Ok(None)
