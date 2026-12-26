@@ -7,6 +7,17 @@
 agent = "review-db-migrations"
 paths = ["conductor-core/src/db/migrations/**"]
 
+# Setting Names (#4500): the names of new or renamed settings, against docs/setting-names.md, on
+# the files that define pipeline.toml, verify.toml and config.toml settings.
+[[review.reviewers]]
+agent = "review-setting-names"
+paths = [
+  "conductor-core/src/config.rs",
+  "conductor-core/src/pipeline/**",
+  "conductor-core/src/queue/watch/modes.rs",
+  ".conductor/scripts/lib-verify-config.sh",
+]
+
 # What an agent may do with this repo's queue items, at most, in any watch mode (#3999). Read from
 # the registered checkout, so a PR can't widen its own item's policy. The values are those of the
 # built-in `night` mode; `conductor queue watch-mode` picks the mode in force.

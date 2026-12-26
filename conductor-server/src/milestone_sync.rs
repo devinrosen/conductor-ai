@@ -66,7 +66,7 @@ pub fn start(state: &AppState, reason: SyncReason, repo_ids: Vec<String>) {
         let db_path = state.db_path.clone();
         let config = state.config.clone();
         let events = state.events.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::timings::spawn_blocking(move || {
             let changed = sync_if_due(&db_path, &config, reason, &repo_id);
             // Before the event, so that who hears it can start the next sync.
             drop(claim);
@@ -109,7 +109,7 @@ pub async fn sync_requested(state: AppState) {
         else {
             continue;
         };
-        let looked = tokio::task::spawn_blocking(move || {
+        let looked = crate::timings::spawn_blocking(move || {
             let repo_ids = repos_to_sync(&conn, SyncReason::Requested, Utc::now());
             (conn, repo_ids)
         })

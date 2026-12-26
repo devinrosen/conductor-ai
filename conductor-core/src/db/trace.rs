@@ -3,8 +3,9 @@
 //! Set `CONDUCTOR_DB_TRACE=<absolute log path>` in every process you want to
 //! observe (CLI, TUI, web, hooks). Each process appends tab-separated lines:
 //! `timestamp pid process thread kind ms sql`. `CONDUCTOR_DB_TRACE_MS` sets the
-//! threshold in milliseconds (default 20). When the variable is unset no
-//! profile callback is installed, so there is no overhead.
+//! threshold in milliseconds (default 20). When the variable is unset the
+//! callback returns at once: it is still installed, since the statement count
+//! (`db::statements`) shares the connection's one profile slot.
 //!
 //! `tx` lines report the time from `BEGIN` to `COMMIT`/`ROLLBACK`. A
 //! `BEGIN DEFERRED` transaction only takes the write lock at its first write,
@@ -203,11 +204,10 @@ pub(super) fn on_profile(sql: &str, dur: Duration) {
     }
 }
 
-/// Install the profile callback on `conn` when `CONDUCTOR_DB_TRACE` is set.
+/// Install the profile callback on `conn`: the statement count (`db::statements`), which then
+/// calls this module's trace, a no-op unless `CONDUCTOR_DB_TRACE` is set.
 pub(crate) fn install(conn: &mut Connection) {
-    if config().is_some() {
-        conn.profile(Some(on_profile));
-    }
+    conn.profile(Some(super::statements::on_profile));
 }
 
 #[cfg(test)]
