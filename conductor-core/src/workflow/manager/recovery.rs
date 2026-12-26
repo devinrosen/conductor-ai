@@ -223,8 +223,8 @@ pub(crate) fn recover_stuck_steps(
 /// `conn` to avoid mutex contention inside `SqliteWorkflowPersistence`.
 pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Result<usize> {
     let write_conn = open_database(db_path)?;
-    // conductor owns the workflow tables and their migrations (runkon#131), so it uses the
-    // unchecked constructor and never calls `SchemaStore::migrate` or `open_checked`.
+    // `open_database` has run runkon-flow's migration of the workflow tables (#4418), so the
+    // store uses the unchecked constructor and doesn't call `SchemaStore::migrate` again.
     let persistence =
         SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(write_conn)));
     recover_stuck_steps(read_conn, &persistence)
