@@ -1439,7 +1439,10 @@ fn a_replaced_child_no_longer_shows_its_pause_on_the_parent() {
         ("running".to_string(), None),
         "the parent shows what it does now"
     );
-    assert_eq!(status_and_wait(&conn, "old"), ("cancelled".to_string(), None));
+    assert_eq!(
+        status_and_wait(&conn, "old"),
+        ("cancelled".to_string(), None)
+    );
     let (error, ended_at): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT error, ended_at FROM workflow_runs WHERE id = 'old'",
@@ -1824,7 +1827,11 @@ mod child_resume {
         let result = resume(&f, &root, None);
         assert!(result.all_succeeded, "resumed parent should succeed");
         let children = child_runs(&conn);
-        assert_eq!(children.len(), 1, "the paused child is resumed, not replaced");
+        assert_eq!(
+            children.len(),
+            1,
+            "the paused child is resumed, not replaced"
+        );
         assert_eq!(state_of(&conn, &child), ("completed".to_string(), None));
         assert_eq!(state_of(&conn, &root), ("completed".to_string(), None));
     }

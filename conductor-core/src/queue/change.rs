@@ -24,9 +24,9 @@ use super::retry::{
     after_retried, check_failed, choose_action, close_issue, refusal, start_over_hint, unavailable,
     unparked_labels, IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
+use super::run_ops::tree_is_held;
 use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
-use super::run_ops::tree_is_held;
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
 use super::watch::authorize::{agent_fix_marks, authorize, AgentAction};
