@@ -532,7 +532,7 @@ pub(super) fn get_last_failed_steps(
                              ORDER BY f.started_at DESC, f.position DESC) AS rn \
                          FROM workflow_run_steps f \
                          WHERE f.workflow_run_id IN (SELECT value FROM json_each(:ids)) \
-                           AND f.status IN ({FAILED_OR_STOPPED_SQL})) \
+                           AND +f.status IN ({FAILED_OR_STOPPED_SQL})) \
                      WHERE rn = 1)",
             *STEP_SELECT_EXPANDED
         ),
