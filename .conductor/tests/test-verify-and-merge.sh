@@ -1122,8 +1122,75 @@ run_ready AUTO_REREVIEW=true
 assert_exit 1
 assert_stderr_contains "not All Clear"
 assert_stderr_contains "blocking: review-architecture src/a.rs:10"
+assert_stderr_contains "differs from it only by plain merges of release/0.22.2"
+assert_stderr_contains "push the fix in a commit of its own, or accept the findings at iterate-pr's review stop"
 refusal_names_no_message
 assert_eq "$merged" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+# hand_merge_case [FILE] — merged_head_case whose merge was amended by hand to add FILE
+# (default extra.txt), pushed; the review on $head has a blocking finding. Sets $now.
+hand_merge_case() {
+  merged_head_case
+  mkdir -p "$(dirname "${1:-extra.txt}")"
+  echo "slipped in" > "${1:-extra.txt}" && git add -A && git commit -q --amend --no-edit
+  git push -q -f origin feature
+  now=$(git rev-parse HEAD)
+  set_pr ".headRefOid = \"$now\""
+  echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+}
+
+case_begin "a review with blocking findings, then a base merge with something added by hand: re-reviewed with the rereview_after_conflict scope (#4487)"
+hand_merge_case
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker pr_ready
+assert_no_marker base_merged
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\" and .head_sha == \"$now\""
+assert_context_contains "which had blocking findings"
+assert_stderr_contains "was changed by hand"
+run_ready AUTO_REREVIEW=true REVIEW_REREVIEW_AFTER_CONFLICT=full
+assert_jq '.markers == ["needs_rereview"] and .rereview_scope == "full"'
+assert_eq "$now" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a review with blocking findings, then a conflict with the base resolved by hand: re-reviewed (#4487)"
+new_case
+commit_file "$repo" both.txt ours "our side"
+head=$(git rev-parse HEAD)
+git push -q origin feature
+git checkout -q main && commit_file "$repo" both.txt theirs "their side" && git push -q origin main:release/0.22.2 && git checkout -q feature
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+echo resolved > both.txt && git add both.txt && git commit -q --no-edit
+git push -q origin feature
+now=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$now\""
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker base_merged
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\" and .head_sha == \"$now\""
+assert_eq "$now" "$(git rev-parse HEAD)" "head unchanged"
+assert_eq "$now" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a review with blocking findings, then a pipeline file changed by hand in a base merge: the sign-off rule applies (#4487)"
+hand_merge_case .conductor/agents/review-foo.md
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "review pipeline changed in commits after the last review (.conductor/agents/review-foo.md)"
+run_ready AUTO_REREVIEW=true CONFIRM=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\""
+
+case_begin "a review with blocking findings, then a base merge changed by hand, AUTO_REREVIEW=false: refused (#4487)"
+hand_merge_case
+run_ready AUTO_REREVIEW=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "predates head"
+assert_eq "$now" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
 
 case_begin "a fix after blocking findings a re-review can't check: refused"
 new_commit_case

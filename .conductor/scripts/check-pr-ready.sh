@@ -45,9 +45,13 @@
 # With AUTO_REREVIEW=true a head that an earlier run (or a person) already moved is
 # treated the same way when every commit since the last review is a merge of the base
 # branch: the stale review and still-running required checks don't refuse, and the script
-# emits base_merged for the current head (#3452). A failing check or a review that isn't
-# All Clear still refuses, with no review: nothing answered its findings. recheck-pr-ready runs with AUTO_REREVIEW=false and refuses a
-# stale review, so there is only one automatic round.
+# emits base_merged for the current head (#3452). A failing check still refuses, and so does a
+# review that isn't All Clear when the merges are plain (their tree is git's own merge of the two
+# parents), with no review: nothing of the PR's own answered its findings. That refusal says what
+# helps: push the fix in a commit of its own, or accept the findings at iterate-pr's review stop.
+# A merge changed by hand after a review with blocking findings (not incomplete, not accepted)
+# takes the needs_rereview path below instead (#4487). recheck-pr-ready runs with
+# AUTO_REREVIEW=false and refuses a stale review, so there is only one automatic round.
 #
 # With AUTO_REREVIEW=true any other commit after the last review (a follow-up fix) emits
 # needs_rereview with rereview_since=<the last reviewed commit>, as long as that review's
@@ -58,6 +62,11 @@
 # review with blocking findings (not incomplete, not accepted): the incremental review-pr loads
 # them (fetch-previous-round.sh) and carries each one over as blocking unless it is fixed or
 # answered (#3587), so a finding still open stops the merge even when the new commits have none.
+# It also covers commits since such a review that are only merges of the base, when one of them
+# was changed by hand (a conflict resolved, or something added, by hand; #4487): needs_rereview
+# since the reviewed commit, with rereview_scope [review] rereview_after_conflict, so the base's
+# own files aren't reviewed, and the files changed by hand in the merges count for the sign-off
+# rule below, as for accepted findings (#4301). With AUTO_REREVIEW=false it refuses as before.
 # A review it couldn't check refuses as before: a blocking finding with no file (a reviewer that
 # failed), no blocking findings listed, or a payload that can't be read. A refusal for a review
 # that isn't All Clear lists up to 3 blocking findings as `reviewer file:line`. sign_off doesn't cover new commits
@@ -170,7 +179,7 @@
 # check for them), rereview_since (empty unless needs_rereview or base_conflicts, and empty for a
 # sign-off finding a person answered), rereview_scope (review-pr's scope input: "full" for a
 # sign-off finding a person answered, with base_conflicts or base merges changed by hand after an
-# acceptance "resolution" or "full" as above, otherwise "incremental"), sign_off_findings (the
+# acceptance or a review with blocking findings "resolution" or "full" as above, otherwise "incremental"), sign_off_findings (the
 # findings the gate must ask about, as a JSON array in a string of {reviewer, file, line, severity,
 # message, earlier}, earlier being null or {commit, accepted_by, accepted_at, file_changed} with
 # file_changed "true", "false" or "unknown"; "[]" unless pr_ready or checks_pending),
@@ -751,7 +760,17 @@ elif [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
     # base_merge_only refuses a missing, unknown or non-ancestor review commit; returning
     # 1 means the review is an ancestor but the commits since it are more than base merges.
     if base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}"; then
-      STALE_BASE_MERGE=1
+      if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] \
+        && ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
+        # Blocking findings, then merges of the base changed by hand: the hand changes can answer
+        # a finding, so review-pr decides; it leaves out the base's own files (#4487, header).
+        STALE_REREVIEW=1
+        REREVIEW_SCOPE=$(review_rereview_after_conflict 2>&1) || fail "${REREVIEW_SCOPE}"
+        HAND_MERGES="${BASE_MERGES}"
+        echo "Note: a merge of ${BASE_BRANCH} since the review on ${REVIEW_COMMIT:0:7} was changed by hand; review-pr reviews it." >&2
+      else
+        STALE_BASE_MERGE=1
+      fi
     else
       STALE_REREVIEW=1
     fi
@@ -790,7 +809,11 @@ if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
       find_earlier
       echo "Note: the review on ${REVIEW_COMMIT:0:7} is blocked only by sign-off findings; the human_review gate asks a person about them." >&2
     else
-      refuse "${NOT_CLEAR}${BLOCKING_LIST}"
+      # Plain merges of the base answer none of the findings: say what does (#4487).
+      HINT=""
+      [ -z "${STALE_BASE_MERGE}" ] \
+        || HINT="; head ${PR_HEAD:0:7} differs from it only by plain merges of ${BASE_BRANCH}, which answer none of its findings: push the fix in a commit of its own, or accept the findings at iterate-pr's review stop"
+      refuse "${NOT_CLEAR}${HINT}${BLOCKING_LIST}"
     fi
   fi
   # Commits of the PR's own follow a review with blocking findings: a re-review decides whether
