@@ -59,7 +59,16 @@ fn computed() -> usize {
 /// A row `<run>-<name>` of `run` that works from minute `from` to `to`.
 fn row(conn: &Connection, run: &str, name: &str, role: &str, from: i64, to: i64) -> String {
     let id = format!("{run}-{name}");
-    insert_timed_step(conn, &id, run, name, role, "completed", at(from), Some(at(to)));
+    insert_timed_step(
+        conn,
+        &id,
+        run,
+        name,
+        role,
+        "completed",
+        at(from),
+        Some(at(to)),
+    );
     id
 }
 
@@ -83,7 +92,13 @@ fn pool_wait(conn: &Connection, run: &str, step: Option<&str>, from: i64, to: i6
 /// A ticket `label` of `alpha` queued onto `release/<milestone>` at minute `queued`. Returns the
 /// item's and the ticket's ID.
 fn ticket(conn: &Connection, label: &str, milestone: &str, queued: i64) -> (String, String) {
-    insert_item_on_base(conn, "r1", label, &format!("release/{milestone}"), at(queued))
+    insert_item_on_base(
+        conn,
+        "r1",
+        label,
+        &format!("release/{milestone}"),
+        at(queued),
+    )
 }
 
 /// A run of the queue `id` of `workflow` for the ticket `label`, from minute `from` to `to`.
@@ -124,7 +139,16 @@ fn merged(conn: &Connection, item: &str, run: &str, merge: &str) {
 /// A merge run `merge-<label>` from minute `from` to `to` with one `merge` script.
 fn merge_run(conn: &Connection, label: &str, ticket: &str, from: i64, to: i64) -> String {
     let id = format!("merge-{label}");
-    run(conn, &id, label, ticket, "verify-and-merge", "completed", from, to);
+    run(
+        conn,
+        &id,
+        label,
+        ticket,
+        "verify-and-merge",
+        "completed",
+        from,
+        to,
+    );
     script(conn, &id, "merge", from, to);
     id
 }
@@ -148,7 +172,9 @@ fn step_times(entries: &[(&str, i64)]) -> BTreeMap<String, i64> {
 }
 
 fn known_ticket(conn: &Connection, label: &str) -> (Option<String>, Option<String>) {
-    let t = TicketSyncer::new(conn).get_by_source_id("r1", label).unwrap();
+    let t = TicketSyncer::new(conn)
+        .get_by_source_id("r1", label)
+        .unwrap();
     (Some(t.title), Some(t.url))
 }
 
@@ -166,13 +192,31 @@ fn two_milestones() -> Connection {
     let conn = db();
 
     let (item11, t11) = ticket(&conn, "11", "1.1.0", 0);
-    run(&conn, "run-11", "11", &t11, DEFAULT_WORKFLOW, "completed", 10, 60);
+    run(
+        &conn,
+        "run-11",
+        "11",
+        &t11,
+        DEFAULT_WORKFLOW,
+        "completed",
+        10,
+        60,
+    );
     agent(&conn, "run-11", "implement", 10, 30);
     let verify = script(&conn, "run-11", "verify", 30, 45);
     pool_wait(&conn, "run-11", Some(&verify), 30, 35);
     script(&conn, "run-11", "push", 45, 50);
     gate(&conn, "run-11", "human_approval", 50, 60);
-    run(&conn, "merge-11", "11", &t11, "verify-and-merge", "completed", 70, 90);
+    run(
+        &conn,
+        "merge-11",
+        "11",
+        &t11,
+        "verify-and-merge",
+        "completed",
+        70,
+        90,
+    );
     script(&conn, "merge-11", "wait-for-pr-checks", 70, 80);
     script(&conn, "merge-11", "merged-suites", 80, 85);
     script(&conn, "merge-11", "fixed-suites", 85, 88);
@@ -183,7 +227,16 @@ fn two_milestones() -> Connection {
 
     let (item21, t21) = ticket(&conn, "21", "1.2.0", 100);
     let (item22, t22) = ticket(&conn, "22", "1.2.0", 100);
-    run(&conn, "run-21", "21", &t21, DEFAULT_WORKFLOW, "completed", 100, 130);
+    run(
+        &conn,
+        "run-21",
+        "21",
+        &t21,
+        DEFAULT_WORKFLOW,
+        "completed",
+        100,
+        130,
+    );
     agent(&conn, "run-21", "implement", 100, 120);
     script(&conn, "run-21", "verify-build", 115, 125);
     script(&conn, "run-21", "verify-test", 125, 130);
@@ -191,7 +244,16 @@ fn two_milestones() -> Connection {
     spend(&conn, "run-21", 2.0);
     merged(&conn, &item21, "run-21", &merge21);
 
-    run(&conn, "run-22", "22", &t22, DEFAULT_WORKFLOW, "completed", 142, 162);
+    run(
+        &conn,
+        "run-22",
+        "22",
+        &t22,
+        DEFAULT_WORKFLOW,
+        "completed",
+        142,
+        162,
+    );
     agent(&conn, "run-22", "implement", 142, 152);
     script(&conn, "run-22", "frobnicate", 152, 162);
     let merge22 = merge_run(&conn, "22", &t22, 165, 170);
@@ -287,7 +349,16 @@ fn two_finished_milestones_with_a_known_answer() {
 fn overlapping() -> Connection {
     let conn = db();
     let (item31, t31) = ticket(&conn, "31", "2.0.0", 0);
-    run(&conn, "run-31", "31", &t31, DEFAULT_WORKFLOW, "completed", 0, 60);
+    run(
+        &conn,
+        "run-31",
+        "31",
+        &t31,
+        DEFAULT_WORKFLOW,
+        "completed",
+        0,
+        60,
+    );
     agent(&conn, "run-31", "implement", 0, 20);
     let verify = script(&conn, "run-31", "verify", 10, 40);
     pool_wait(&conn, "run-31", Some(&verify), 20, 30);
@@ -296,7 +367,16 @@ fn overlapping() -> Connection {
     merged(&conn, &item31, "run-31", &merge31);
 
     let (item32, t32) = ticket(&conn, "32", "2.0.0", 0);
-    run(&conn, "run-32", "32", &t32, DEFAULT_WORKFLOW, "completed", 0, 40);
+    run(
+        &conn,
+        "run-32",
+        "32",
+        &t32,
+        DEFAULT_WORKFLOW,
+        "completed",
+        0,
+        40,
+    );
     agent(&conn, "run-32", "implement", 0, 40);
     pool_wait(&conn, "run-32", None, 20, 30);
     let merge32 = merge_run(&conn, "32", &t32, 62, 64);
@@ -343,9 +423,27 @@ fn a_ticket_whose_run_stopped_and_was_replaced_has_the_cost_and_time_of_both() {
     let conn = db();
     let (item, t) = ticket(&conn, "41", "3.0.0", 0);
     // The first run stopped; the new one called a child run.
-    run(&conn, "run-41a", "41", &t, DEFAULT_WORKFLOW, "stopped", 0, 20);
+    run(
+        &conn,
+        "run-41a",
+        "41",
+        &t,
+        DEFAULT_WORKFLOW,
+        "stopped",
+        0,
+        20,
+    );
     agent(&conn, "run-41a", "implement", 0, 20);
-    run(&conn, "run-41b", "41", &t, DEFAULT_WORKFLOW, "completed", 30, 50);
+    run(
+        &conn,
+        "run-41b",
+        "41",
+        &t,
+        DEFAULT_WORKFLOW,
+        "completed",
+        30,
+        50,
+    );
     agent(&conn, "run-41b", "implement", 30, 40);
     let call = row(&conn, "run-41b", "review", "workflow", 40, 50);
     insert_test_wf_run(&conn, "child-41", "review-pr", "completed", None);
@@ -376,7 +474,16 @@ fn a_ticket_whose_run_stopped_and_was_replaced_has_the_cost_and_time_of_both() {
 fn verify_acceptance_as_an_agent_is_agent_and_an_unknown_script_is_other() {
     let conn = db();
     let (item, t) = ticket(&conn, "51", "4.0.0", 0);
-    run(&conn, "run-51", "51", &t, DEFAULT_WORKFLOW, "completed", 0, 25);
+    run(
+        &conn,
+        "run-51",
+        "51",
+        &t,
+        DEFAULT_WORKFLOW,
+        "completed",
+        0,
+        25,
+    );
     agent(&conn, "run-51", "verify-acceptance", 0, 10);
     script(&conn, "run-51", "frobnicate", 10, 15);
     script(&conn, "run-51", "wait-for-pr-checks", 15, 25);
@@ -393,7 +500,16 @@ fn verify_acceptance_as_an_agent_is_agent_and_an_unknown_script_is_other() {
 fn a_milestone_is_listed_only_once_its_last_item_merged() {
     let conn = db();
     let (one, t1) = ticket(&conn, "61", "5.0.0", 0);
-    run(&conn, "run-61", "61", &t1, DEFAULT_WORKFLOW, "completed", 0, 10);
+    run(
+        &conn,
+        "run-61",
+        "61",
+        &t1,
+        DEFAULT_WORKFLOW,
+        "completed",
+        0,
+        10,
+    );
     agent(&conn, "run-61", "implement", 0, 10);
     let merge61 = merge_run(&conn, "61", &t1, 10, 12);
     merged(&conn, &one, "run-61", &merge61);
@@ -413,7 +529,16 @@ fn a_milestone_is_listed_only_once_its_last_item_merged() {
     unlisted("parked");
     set_state(&conn, &two, QueueState::Pending, None).unwrap();
 
-    run(&conn, "run-62", "62", &t2, DEFAULT_WORKFLOW, "completed", 20, 30);
+    run(
+        &conn,
+        "run-62",
+        "62",
+        &t2,
+        DEFAULT_WORKFLOW,
+        "completed",
+        20,
+        30,
+    );
     agent(&conn, "run-62", "implement", 20, 30);
     let merge62 = merge_run(&conn, "62", &t2, 30, 32);
     merged(&conn, &two, "run-62", &merge62);
@@ -438,7 +563,16 @@ fn failed_run(
     let (_, t) = insert_item_on_base(conn, "r1", label, "main", at(0));
     let worktree = format!("wt-{label}");
     let started = ended - Duration::minutes(10);
-    insert_queue_run(conn, id, &worktree, &t, DEFAULT_WORKFLOW, "failed", started, Some(ended));
+    insert_queue_run(
+        conn,
+        id,
+        &worktree,
+        &t,
+        DEFAULT_WORKFLOW,
+        "failed",
+        started,
+        Some(ended),
+    );
     set_run_end(conn, id, "r1", "failed", ended);
     failed_step(conn, id, step, role, started, error)
 }
@@ -525,7 +659,15 @@ fn a_dry_run_a_cancel_a_shutdown_and_an_old_failure_give_no_failure() {
     assert_eq!(alpha(&conn).failures, vec![]);
 
     // The same failure within the 30 days counts.
-    failed_run(&conn, "recent", "85", "old-step", "script", "it broke", at(500));
+    failed_run(
+        &conn,
+        "recent",
+        "85",
+        "old-step",
+        "script",
+        "it broke",
+        at(500),
+    );
     let got = alpha(&conn).failures;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].step, "old-step");
@@ -570,14 +712,32 @@ fn three_milestones_and_beta() -> Connection {
         let start = n * 30;
         let (item, t) = ticket(&conn, &label, milestone, start);
         let id = format!("run-{label}");
-        run(&conn, &id, &label, &t, DEFAULT_WORKFLOW, "completed", start, start + 10);
+        run(
+            &conn,
+            &id,
+            &label,
+            &t,
+            DEFAULT_WORKFLOW,
+            "completed",
+            start,
+            start + 10,
+        );
         agent(&conn, &id, "implement", start, start + 10);
         let merge = merge_run(&conn, &label, &t, start + 10, start + 12);
         merged(&conn, &item, &id, &merge);
     }
     insert_test_repo(&conn, "r2", "beta", "/nonexistent/beta");
     let (item, t) = insert_item_on_base(&conn, "r2", "b1", "release/1.0.0", at(0));
-    run(&conn, "run-b1", "b1", &t, DEFAULT_WORKFLOW, "completed", 0, 10);
+    run(
+        &conn,
+        "run-b1",
+        "b1",
+        &t,
+        DEFAULT_WORKFLOW,
+        "completed",
+        0,
+        10,
+    );
     let merge = merge_run(&conn, "b1", &t, 10, 12);
     merged(&conn, &item, "run-b1", &merge);
     conn
@@ -644,7 +804,16 @@ fn a_second_request_reads_no_steps_and_a_new_item_or_run_works_a_milestone_out_a
     let (item, t) = ticket(&conn, "12", "1.1.0", 95);
     assert_eq!(alpha(&conn).milestones.len(), 1);
     assert_eq!(computed(), 2, "1.2.0 was kept");
-    run(&conn, "run-12", "12", &t, DEFAULT_WORKFLOW, "completed", 95, 99);
+    run(
+        &conn,
+        "run-12",
+        "12",
+        &t,
+        DEFAULT_WORKFLOW,
+        "completed",
+        95,
+        99,
+    );
     agent(&conn, "run-12", "implement", 95, 99);
     let merge = merge_run(&conn, "12", &t, 99, 100);
     merged(&conn, &item, "run-12", &merge);
@@ -657,7 +826,16 @@ fn a_second_request_reads_no_steps_and_a_new_item_or_run_works_a_milestone_out_a
         .get_by_source_id("r1", "21")
         .unwrap()
         .id;
-    run(&conn, "again-21", "21", &t21, "iterate-pr", "completed", 141, 142);
+    run(
+        &conn,
+        "again-21",
+        "21",
+        &t21,
+        "iterate-pr",
+        "completed",
+        141,
+        142,
+    );
     let fourth = alpha(&conn);
     assert_eq!(computed(), 4);
     assert!(fourth.milestones[0].tickets[0]

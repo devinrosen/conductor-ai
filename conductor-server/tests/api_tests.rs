@@ -1590,7 +1590,13 @@ async fn contract_queue_trends_is_cores() {
         conductor_core::test_helpers::insert_test_repo(conn, "r2", "beta", "/tmp/queue-trends-b");
         let queued = utc("2026-01-10T10:00:00Z");
         queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
-        queue::insert_merged_ticket(conn, "r1", "8", "release/1.3.0", utc("2026-01-11T10:00:00Z"));
+        queue::insert_merged_ticket(
+            conn,
+            "r1",
+            "8",
+            "release/1.3.0",
+            utc("2026-01-11T10:00:00Z"),
+        );
         queue::insert_merged_ticket(conn, "r2", "9", "release/2.0.0", queued);
     })
     .await;

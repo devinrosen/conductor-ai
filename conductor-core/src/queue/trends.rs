@@ -15,7 +15,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_flow::constants::{STEP_ROLE_FOREACH, STEP_ROLE_GATE, STEP_ROLE_LOOP, STEP_ROLE_WORKFLOW};
+use runkon_flow::constants::{
+    STEP_ROLE_FOREACH, STEP_ROLE_GATE, STEP_ROLE_LOOP, STEP_ROLE_WORKFLOW,
+};
 use runkon_flow::dsl::GateKind;
 use runkon_flow::types::{RunSummary, WorkflowRunStep};
 use runkon_pool::PoolKey;

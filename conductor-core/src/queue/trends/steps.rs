@@ -167,7 +167,12 @@ mod tests {
         ] {
             assert_eq!(group(name), "merged-suites", "{name}");
         }
-        for name in ["verify-device", "verify-acceptance", "implement", "precheck-tests"] {
+        for name in [
+            "verify-device",
+            "verify-acceptance",
+            "implement",
+            "precheck-tests",
+        ] {
             assert_eq!(group(name), name, "{name}");
         }
     }
