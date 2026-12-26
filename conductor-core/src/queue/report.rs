@@ -199,11 +199,23 @@ pub fn milestone_report(
     let repo = super::find_repo(conn, config, repo_slug)?;
     let stores = Stores::on(conn)?;
     let found = read_milestone(conn, &stores, &repo.id, &super::release_branch(milestone))?;
+    report_of(conn, &stores, &repo, milestone, &found, now)
+}
+
+/// The report of `milestone`, whose items and runs `found` has read already.
+pub(super) fn report_of(
+    conn: &Connection,
+    stores: &Stores<'_>,
+    repo: &crate::repo::Repo,
+    milestone: &str,
+    found: &Milestone,
+    now: DateTime<Utc>,
+) -> Result<Option<QueueReport>> {
     if found.tickets.is_empty() {
         return Ok(None);
     }
 
-    let history = history(&stores)?;
+    let history = history(stores)?;
     let opts = StatsOptions::default();
     let times = |runs: &[String]| run_set_times(&history, runs, &opts, now);
     let all_runs: Vec<String> = found.tickets.iter().flat_map(|t| t.runs.clone()).collect();
@@ -214,7 +226,7 @@ pub fn milestone_report(
         Some(window) => {
             let stretches = interval::subtract(&[window], &set.running);
             let holds = usage_holds(&stores.queue, &PoolKey::new(AGENT_POOL), window)?;
-            label_stretches(conn, &stretches, &holds, &found)?
+            label_stretches(conn, &stretches, &holds, found)?
         }
         None => Vec::new(),
     };
@@ -238,7 +250,7 @@ pub fn milestone_report(
     let waited = |kind: WaitKind| set.wait_ms.get(&kind).copied().unwrap_or(0);
     Ok(Some(QueueReport {
         milestone: milestone.to_string(),
-        repo: repo.slug,
+        repo: repo.slug.clone(),
         wall_ms: window.map_or(0, |w| w.duration().num_milliseconds()),
         running_ms: set.running_ms,
         waits_ms: ReportWaits {
@@ -271,11 +283,21 @@ pub(super) fn read_milestone(
     repo_id: &str,
     base: &str,
 ) -> Result<Milestone> {
+    read_milestone_from(conn, &stores.rows(conn)?, repo_id, base)
+}
+
+/// [`read_milestone`] over `rows`, which the caller has read from the queue.
+pub(super) fn read_milestone_from(
+    conn: &Connection,
+    rows: &[super::store::Row],
+    repo_id: &str,
+    base: &str,
+) -> Result<Milestone> {
     let mut found = Milestone::default();
     let mut item_runs: HashMap<String, (String, String)> = HashMap::new();
     let mut merge_runs: HashSet<String> = HashSet::new();
-    for row in stores.rows(conn)? {
-        let item = row.view;
+    for row in rows {
+        let item = row.view.clone();
         if item.repo_id != repo_id || item.base_branch != base {
             continue;
         }
@@ -288,7 +310,7 @@ pub(super) fn read_milestone(
         if item.state == QueueState::Merged {
             merge_runs.extend(item.merge_run_id);
         }
-        for attempt in row.item.attempts {
+        for attempt in row.item.attempts.iter().cloned() {
             found.attempts.push(EndedAttempt {
                 ticket: item.ticket_source_id.clone(),
                 ended: attempt.ended,

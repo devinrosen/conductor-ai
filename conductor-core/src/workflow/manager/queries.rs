@@ -218,7 +218,7 @@ pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorW
 
 /// Run lookup that leaves `stop_reason` unset. The stop classifier walks runs through this,
 /// so reading a run to classify it never classifies again.
-pub(super) fn get_workflow_run_unenriched(
+pub(crate) fn get_workflow_run_unenriched(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ConductorWorkflowRun>> {
@@ -520,6 +520,41 @@ pub fn get_last_failed_step(
         row_to_workflow_step,
     )?;
     Ok(rows.pop())
+}
+
+/// [`get_last_failed_step`] for many runs in one query: run ID → its last failed or stopped step.
+/// A run with none is absent.
+pub(crate) fn get_last_failed_steps(
+    conn: &Connection,
+    run_ids: &[String],
+) -> Result<HashMap<String, WorkflowRunStep>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(run_ids)
+        .map_err(|e| crate::error::ConductorError::InvalidInput(e.to_string()))?;
+    let steps = query_collect(
+        conn,
+        &format!(
+            "{} \
+                 WHERE s.id IN ( \
+                     SELECT id FROM ( \
+                         SELECT f.id, ROW_NUMBER() OVER ( \
+                             PARTITION BY f.workflow_run_id \
+                             ORDER BY f.started_at DESC, f.position DESC) AS rn \
+                         FROM workflow_run_steps f \
+                         WHERE f.workflow_run_id IN (SELECT value FROM json_each(:ids)) \
+                           AND f.status IN ({FAILED_OR_STOPPED_SQL})) \
+                     WHERE rn = 1)",
+            *STEP_SELECT_EXPANDED
+        ),
+        named_params! { ":ids": ids },
+        row_to_workflow_step,
+    )?;
+    Ok(steps
+        .into_iter()
+        .map(|s| (s.workflow_run_id.clone(), s))
+        .collect())
 }
 
 /// Batch-fetch steps for multiple runs in a single query.

@@ -26,17 +26,18 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::cost::run_cost;
-use super::report::{self, milestone_report, read_milestone, window, Milestone, PoolWaitsRecorded};
-use super::store::Stores;
+use super::report::{self, read_milestone_from, report_of, window, Milestone, PoolWaitsRecorded};
+use super::store::{Row, Stores};
 use super::QueueState;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::workflow::manager::failure_chain::NO_STEP;
+use crate::workflow::manager::failure_chain::MAX_DEPTH;
+use crate::workflow::manager::queries::get_workflow_run_unenriched;
 use crate::workflow::run_stats::round_cost;
 use crate::workflow::{
-    failed_root_runs_since, get_last_failed_step, run_failure_chain, WorkflowRun,
-    WorkflowStepStatus,
+    failed_root_runs_since, get_last_failed_steps, is_workflow_call_step, WorkflowRun,
+    WorkflowRunStep as FlowStep, WorkflowStepStatus,
 };
 
 pub(crate) mod cache;
@@ -242,7 +243,8 @@ pub fn queue_trends(
         .map(|slug| super::find_repo(conn, config, slug))
         .transpose()?;
     let stores = Stores::on(conn)?;
-    let groups = finished_groups(conn, &stores)?;
+    let rows = stores.rows(conn)?;
+    let groups = finished_groups(&rows);
     let repos: Vec<Repo> = match named.clone() {
         Some(repo) => vec![repo],
         None => RepoManager::new(conn, config)
@@ -254,21 +256,23 @@ pub fn queue_trends(
 
     let mut out = Vec::new();
     for repo in repos {
+        // Order by the last merge from one query over the merge runs, so that only the milestones
+        // listed are read in full.
         let mut found = Vec::new();
-        for ((repo_id, base), group) in groups.iter().filter(|((id, _), _)| *id == repo.id) {
-            let milestone = read_milestone(conn, &stores, repo_id, base)?;
+        for ((_, base), group) in groups.iter().filter(|((id, _), _)| *id == repo.id) {
             // The item says it merged, but its merge run may be gone.
-            let Some(last) = milestone.tickets.iter().filter_map(|t| t.merged).max() else {
+            let Some(last) = merge_ends(conn, &group.merge_runs)?.into_iter().max() else {
                 continue;
             };
-            found.push((last, base.as_str(), group, milestone));
+            found.push((last, base.as_str(), group));
         }
         found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         found.truncate(limit);
         let milestones = found
             .into_iter()
-            .map(|(_, base, group, milestone)| {
-                milestone_trends(conn, config, &stores, &repo, base, group, &milestone, now)
+            .map(|(_, base, group)| {
+                let milestone = read_milestone_from(conn, &rows, &repo.id, base)?;
+                milestone_trends(conn, &stores, &repo, base, group, &milestone, now)
             })
             .collect::<Result<Vec<_>>>()?;
         if named.is_none() && milestones.is_empty() {
@@ -291,23 +295,25 @@ struct Group {
     /// What the cache's fingerprint is made of, for each item: its ID, state, last change and
     /// runs.
     items: Vec<cache::ItemKey>,
+    /// The merge runs of its merged items.
+    merge_runs: Vec<String>,
 }
 
 /// The finished milestones, by repo ID and base: a `release/<milestone>` base with at least one
 /// `merged` item, and none that is queued, running, merging or parked.
-fn finished_groups(
-    conn: &Connection,
-    stores: &Stores<'_>,
-) -> Result<BTreeMap<(String, String), Group>> {
+fn finished_groups(rows: &[Row]) -> BTreeMap<(String, String), Group> {
     let mut groups: BTreeMap<(String, String), (Group, bool, bool)> = BTreeMap::new();
-    for row in stores.rows(conn)? {
-        let item = row.view;
+    for row in rows {
+        let item = &row.view;
         if milestone_of(&item.base_branch).is_none() {
             continue;
         }
         let key = (item.repo_id.clone(), item.base_branch.clone());
         let (group, merged, unfinished) = groups.entry(key).or_default();
         *merged |= item.state == QueueState::Merged;
+        if item.state == QueueState::Merged {
+            group.merge_runs.extend(item.merge_run_id.clone());
+        }
         *unfinished |= item.state.is_left_to_run() || item.state == QueueState::Parked;
         group.tickets.insert(
             item.ticket_id.clone(),
@@ -320,11 +326,29 @@ fn finished_groups(
             runs: item.run_ids(),
         });
     }
-    Ok(groups
+    groups
         .into_iter()
         .filter(|(_, (_, merged, unfinished))| *merged && !*unfinished)
         .map(|(key, (group, _, _))| (key, group))
-        .collect())
+        .collect()
+}
+
+/// When each of the completed merge runs `ids` ended.
+fn merge_ends(conn: &Connection, ids: &[String]) -> Result<Vec<DateTime<Utc>>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json =
+        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
+    let mut stmt = conn.prepare(
+        "SELECT ended_at FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(?1)) \
+           AND status = 'completed' AND ended_at IS NOT NULL",
+    )?;
+    let ends = stmt
+        .query_map([json], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(ends.iter().filter_map(|at| parse_time(at)).collect())
 }
 
 /// The milestone of the base `base`: what follows `release/`, when anything does.
@@ -337,7 +361,6 @@ fn milestone_of(base: &str) -> Option<&str> {
 #[allow(clippy::too_many_arguments)]
 fn milestone_trends(
     conn: &Connection,
-    config: &Config,
     stores: &Stores<'_>,
     repo: &Repo,
     base: &str,
@@ -350,7 +373,7 @@ fn milestone_trends(
     if let Some(kept) = cache::read(conn, &repo.id, milestone, &fingerprint)? {
         return Ok(kept);
     }
-    let figures = compute(conn, config, stores, repo, milestone, group, found, now)?;
+    let figures = compute(conn, stores, repo, milestone, group, found, now)?;
     if let Err(e) = cache::write(conn, &repo.id, milestone, &fingerprint, &figures, now) {
         tracing::warn!(
             repo = %repo.slug,
@@ -365,7 +388,6 @@ fn milestone_trends(
 #[allow(clippy::too_many_arguments)]
 fn compute(
     conn: &Connection,
-    config: &Config,
     stores: &Stores<'_>,
     repo: &Repo,
     milestone: &str,
@@ -376,7 +398,7 @@ fn compute(
     #[cfg(test)]
     COMPUTED.with(|c| c.set(c.get() + 1));
 
-    let report = milestone_report(conn, config, &repo.slug, milestone, now)?.ok_or_else(|| {
+    let report = report_of(conn, stores, repo, milestone, found, now)?.ok_or_else(|| {
         ConductorError::InvalidInput(report::nothing_to_report(&repo.slug, milestone))
     })?;
     let history = report::history(stores)?;
@@ -640,14 +662,11 @@ fn millis(d: Duration) -> i64 {
 fn failures(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<Vec<StepFailures>> {
     let since = (now - Duration::days(FAILURE_DAYS)).to_rfc3339();
     let mut by_step: Vec<StepFailures> = Vec::new();
-    for run in failed_root_runs_since(conn, repo_id, &since)? {
-        let Some(leaf) = run_failure_chain(conn, &run.id)?.pop() else {
-            continue;
-        };
-        if leaf.step_name == NO_STEP {
-            continue;
-        }
-        let Some(row) = get_last_failed_step(conn, &leaf.run_id)? else {
+    let runs = failed_root_runs_since(conn, repo_id, &since)?;
+    let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+    let mut leaves = failure_leaves(conn, &ids)?;
+    for run in runs {
+        let Some(row) = leaves.remove(&run.id) else {
             continue;
         };
         if row.status != WorkflowStepStatus::Failed || ended_from_outside(&row) {
@@ -660,13 +679,13 @@ fn failures(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<Vec<
             at: at.clone(),
         };
         // The runs come newest first, so the first of a step is its last failure.
-        match by_step.iter_mut().find(|f| f.step == leaf.step_name) {
+        match by_step.iter_mut().find(|f| f.step == row.step_name) {
             Some(failures) => {
                 failures.count += 1;
                 failures.occurrences.push(occurrence);
             }
             None => by_step.push(StepFailures {
-                step: leaf.step_name,
+                step: row.step_name.clone(),
                 count: 1,
                 last_at: at,
                 last_error: error_line(row.step_error.as_deref(), row.result_text.as_deref()),
@@ -681,6 +700,78 @@ fn failures(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<Vec<
             .then_with(|| a.step.cmp(&b.step))
     });
     Ok(by_step)
+}
+
+/// The step at the end of the failure chain of each of the runs `roots`, by run ID: the last failed
+/// step of the run, then of the child run of a failed `call workflow` step, and so on. One query
+/// for each level of the chains, not for each run. A run whose chain ends in a run that ended
+/// without a failed step, with an error of its own, has none.
+fn failure_leaves(conn: &Connection, roots: &[String]) -> Result<HashMap<String, FlowStep>> {
+    struct Walk {
+        at: String,
+        seen: HashSet<String>,
+        leaf: Option<FlowStep>,
+    }
+    let mut walks: BTreeMap<&str, Walk> = roots
+        .iter()
+        .map(|id| {
+            let walk = Walk {
+                at: id.clone(),
+                seen: HashSet::new(),
+                leaf: None,
+            };
+            (id.as_str(), walk)
+        })
+        .collect();
+    let mut done: HashMap<String, FlowStep> = HashMap::new();
+    let mut open: Vec<&str> = walks.keys().copied().collect();
+    for _ in 0..MAX_DEPTH {
+        if open.is_empty() {
+            break;
+        }
+        let at: Vec<String> = open.iter().map(|id| walks[id].at.clone()).collect();
+        let steps = get_last_failed_steps(conn, &at)?;
+        let mut next = Vec::new();
+        for root in open {
+            let Some(walk) = walks.get_mut(root) else {
+                continue;
+            };
+            if !walk.seen.insert(walk.at.clone()) {
+                continue;
+            }
+            match steps.get(&walk.at) {
+                Some(step) => {
+                    walk.leaf = Some(step.clone());
+                    let child = Some(step).filter(|s| is_workflow_call_step(s));
+                    if let Some(child) = child.and_then(|s| s.child_run_id.clone()) {
+                        walk.at = child;
+                        next.push(root);
+                    }
+                }
+                None => {
+                    // A run that ended without a failed step has no link of its own unless it
+                    // recorded an error: the step above it is the end then.
+                    let run = get_workflow_run_unenriched(conn, &walk.at)?;
+                    let says_why = run.is_some_and(|r| {
+                        [r.error.as_deref(), r.result_summary.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|t| !t.trim().is_empty())
+                    });
+                    if says_why {
+                        walk.leaf = None;
+                    }
+                }
+            }
+        }
+        open = next;
+    }
+    for (root, walk) in walks {
+        if let Some(leaf) = walk.leaf {
+            done.insert(root.to_string(), leaf);
+        }
+    }
+    Ok(done)
 }
 
 /// Whether a cancel or a shutdown of the executor ended the row, rather than its own failure.

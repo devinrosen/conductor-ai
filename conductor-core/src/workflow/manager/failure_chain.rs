@@ -18,7 +18,7 @@ use crate::workflow::{FailedOrStopped, WorkflowRun, WorkflowRunStep, WorkflowSte
 use super::queries::{get_last_failed_step, get_workflow_run_unenriched};
 
 /// Maximum number of levels followed before the walk stops.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 /// Maximum length in bytes of an error in the one-line forms.
 const MAX_ERROR_LEN: usize = 300;
 /// Persisted `role` of `call workflow` steps.

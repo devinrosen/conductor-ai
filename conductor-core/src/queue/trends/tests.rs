@@ -1,3 +1,4 @@
+use crate::queue::milestone_report;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 
@@ -753,6 +754,15 @@ fn limit_gives_the_newest_milestones_of_each_repo() {
         .map(|m| m.milestone.as_str())
         .collect();
     assert_eq!(names, ["7.2.0", "7.1.0"]);
+}
+
+#[test]
+fn limit_works_out_only_the_milestones_it_lists() {
+    let conn = three_milestones_and_beta();
+    let before = computed();
+    let got = trends(&conn, Some("alpha"), 1);
+    assert_eq!(got.repos[0].milestones.len(), 1);
+    assert_eq!(computed() - before, 1);
 }
 
 #[test]
