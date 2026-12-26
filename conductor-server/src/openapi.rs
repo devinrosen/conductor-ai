@@ -102,6 +102,8 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::milestones::get_milestone_ticket,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
+        // Whether conductor is idle
+        crate::routes::idle::get_idle,
         // A ticket sync now
         crate::routes::tickets::sync_tickets,
         // Workflows
@@ -1469,6 +1471,33 @@ mod tests {
             request.contains("\"who\"") && request.contains("#/components/schemas/Eligible"),
             "PersonRequest has no who: {request}"
         );
+    }
+
+    #[test]
+    fn idle_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let body = &doc["paths"]["/api/idle"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/IdleStatus");
+        let schemas = &doc["components"]["schemas"];
+        let properties = &schemas["IdleStatus"]["properties"];
+        for field in [
+            "idle", "since", "reason", "title", "body", "url", "details",
+        ] {
+            assert!(properties.get(field).is_some(), "IdleStatus.{field}");
+        }
+        assert_eq!(
+            schemas["IdleReason"]["enum"],
+            serde_json::json!([
+                "needs_you",
+                "queue_done",
+                "usage_limit",
+                "runner_stopped",
+                "nothing_to_do"
+            ])
+        );
+        let events = doc["paths"]["/api/events"]["get"]["description"].to_string();
+        assert!(events.contains("idle_changed"), "{events}");
     }
 
     #[test]

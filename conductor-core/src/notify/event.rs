@@ -295,6 +295,31 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             step: "implement",
             reason: "granted",
         }),
+        catalog::CONDUCTOR_IDLE => {
+            let state = crate::idle::IdleState {
+                reason: crate::idle::IdleReason::NeedsYou,
+                title: crate::idle::IdleReason::NeedsYou.title().into(),
+                body: "test-repo#42 failed: failed at verify: 2 tests fail. 3 more tickets wait on it."
+                    .into(),
+                url: ticket_url.clone(),
+                details: [
+                    ("request_kind", "failed"),
+                    ("subject", "test-repo#42"),
+                    ("ticket_url", ticket_url.as_str()),
+                    ("asks", "The work failed: retry it, or decide what to do."),
+                    ("waiting", "3"),
+                    ("run_id", run_id.as_str()),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            };
+            super::conductor_idle::conductor_idle_event(&now, &state)
+        }
+        catalog::CONDUCTOR_BUSY => super::conductor_idle::conductor_busy_event(
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:05:00Z",
+        ),
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

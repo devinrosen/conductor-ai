@@ -303,7 +303,7 @@ async fn serve(options: Options) -> Result<()> {
             let events_bus = db_event_state.events.clone();
             let cfg = db_event_state.config.clone();
             // A failed open skips the tick and keeps what the detectors have seen.
-            let Some((res, queue_res, pool_res)) = crate::own_conn::tick(
+            let Some((res, queue_res, pool_res, idle_res)) = crate::own_conn::tick(
                 &mut own_conn,
                 &mut watchers,
                 &db_path,
@@ -322,6 +322,14 @@ async fn serve(options: Options) -> Result<()> {
                         conn,
                         &cfg.notifications,
                         cfg.notify_hooks(),
+                        Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path.clone())),
+                        now,
+                    );
+                    // Advances the idle spell even with no hook, for `/api/idle` (#4044).
+                    let spell = w.conductor_idle_notifier.poll(
+                        conn,
+                        &cfg,
+                        cfg.notify_hooks(),
                         Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
                         now,
                     );
@@ -335,7 +343,8 @@ async fn serve(options: Options) -> Result<()> {
                     );
                     let queue_res = w.queue_watcher.poll(conn, &cfg);
                     let pool_res = w.pool_keeper.poll(conn, &cfg, now);
-                    (res, queue_res, pool_res)
+                    let idle_res = w.idle_watcher.poll(conn, &spell);
+                    (res, queue_res, pool_res, idle_res)
                 },
             )
             .await
@@ -359,6 +368,11 @@ async fn serve(options: Options) -> Result<()> {
                 Ok(Some(ev)) => events_bus.emit(ev),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("pool assignment watcher failed: {e}"),
+            }
+            match idle_res {
+                Ok(Some(ev)) => events_bus.emit(ev),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("idle watcher failed: {e}"),
             }
         }
     });
@@ -425,6 +439,11 @@ struct DbEventState {
     pending_notifier: conductor_core::notify::PendingNotifier,
     // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
     idle_notifier: conductor_core::notify::SessionIdleNotifier,
+    // Advances the idle spell and fires `conductor.idle` / `conductor.busy`; shares the spell and
+    // its claims with the TUI.
+    conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier,
+    // Sends `idle_changed` when a spell began or ended, in any process.
+    idle_watcher: crate::db_events::IdleWatcher,
     // Reads interactive session transcripts (cost/token metrics, denied permissions).
     transcript_ingester: conductor_core::session::TranscriptIngester,
 }
@@ -437,6 +456,8 @@ impl DbEventState {
             pool_keeper: Default::default(),
             pending_notifier: conductor_core::notify::PendingNotifier::new(),
             idle_notifier: conductor_core::notify::SessionIdleNotifier::new(),
+            conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier::new(),
+            idle_watcher: Default::default(),
             transcript_ingester: conductor_core::session::TranscriptIngester::with_tick_budget(
                 conductor_core::session::WEB_TICK_BYTE_BUDGET,
             ),

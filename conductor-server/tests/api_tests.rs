@@ -1714,6 +1714,70 @@ async fn contract_needs_you_is_empty_with_nothing_to_answer() {
     assert_eq!((status, body), (200, json!({"requests": []})));
 }
 
+/// Advance the idle spell of the server's database at `ago` seconds before now, as the server's
+/// db-event loop (or the TUI) does.
+fn observe_idle(server: &TestServer, ago: i64) -> conductor_core::idle::SpellChange {
+    let at = chrono::Utc::now() - chrono::Duration::seconds(ago);
+    conductor_core::idle::observe_with(&server.conn(), &Config::default(), at, &|_| false).unwrap()
+}
+
+/// `GET /api/idle` says not idle while a run started by hand runs, though nothing else is queued.
+#[tokio::test]
+async fn idle_is_not_reported_while_a_run_runs() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_wf_run(conn, "r", "my-flow", "running", None);
+    })
+    .await;
+    observe_idle(&server, 600);
+    observe_idle(&server, 0);
+    let (status, body) = get_json(format!("{}/api/idle", server.base)).await;
+    assert_eq!((status, body), (200, json!({"idle": false})));
+}
+
+/// `GET /api/idle` says not idle before `idle_after_secs` (180 by default) has passed.
+#[tokio::test]
+async fn idle_is_not_reported_before_idle_after() {
+    let server = TestServer::spawn(|_| {}).await;
+    observe_idle(&server, 179);
+    observe_idle(&server, 0);
+    let (status, body) = get_json(format!("{}/api/idle", server.base)).await;
+    assert_eq!((status, body), (200, json!({"idle": false})));
+}
+
+/// In a spell, `GET /api/idle` gives its `since`, reason and text, the same over later polls and
+/// after another process (a restarted server) polls it.
+#[tokio::test]
+async fn idle_gives_the_spell_with_its_since_and_text() {
+    let server = TestServer::spawn(|_| {}).await;
+    observe_idle(&server, 200);
+    let conductor_core::idle::SpellChange::Opened { since, .. } = observe_idle(&server, 0) else {
+        panic!("the spell opens after idle_after");
+    };
+    let (status, body) = get_json(format!("{}/api/idle", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "idle": true,
+            "since": since.clone(),
+            "reason": "nothing_to_do",
+            "title": "Idle \u{b7} nothing to do",
+            "body": "The queue is empty and nothing is running.",
+            "url": "",
+            "details": {},
+        })
+    );
+    // A restarted server's first poll, on its own connection: the same spell.
+    observe_idle(&server, 0);
+    let (_, again) = get_json(format!("{}/api/idle", server.base)).await;
+    assert_eq!(again["since"], json!(since));
+
+    // Work starts: not idle.
+    conductor_core::test_helpers::insert_test_wf_run(&server.conn(), "r", "my-flow", "running", None);
+    let (_, busy) = get_json(format!("{}/api/idle", server.base)).await;
+    assert_eq!(busy, json!({"idle": false}));
+}
+
 /// A ticket found ready but edited during its check settles until the runner checks it again
 /// (#4220): it needs no person, so it has no request and isn't in `GET /api/needs-you`.
 #[tokio::test]
@@ -2814,6 +2878,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/milestones"),
     ("get", "/api/milestones/ticket"),
     ("get", "/api/needs-you"),
+    ("get", "/api/idle"),
     ("get", "/api/debug/timings"),
     ("post", "/api/tickets/sync"),
     ("get", "/api/workflows/runs"),

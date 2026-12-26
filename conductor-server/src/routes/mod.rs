@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod events;
 pub mod health;
+pub mod idle;
 pub mod milestones;
 pub mod needs_you;
 pub mod queue;
@@ -74,6 +75,8 @@ pub fn api_router() -> Router<AppState> {
         )
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
+        // Whether conductor is idle, and why
+        .route("/api/idle", get(idle::get_idle))
         // What the requests since the server started cost (loopback only)
         .route(
             "/api/debug/timings",

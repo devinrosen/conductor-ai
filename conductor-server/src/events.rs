@@ -69,6 +69,10 @@ pub enum ConductorEvent {
     /// `/api/milestones` again.
     #[serde(rename = "milestones_changed")]
     MilestonesChanged {},
+    /// An idle spell began or ended (#4044): fetch `/api/idle` again. Not sent when only the
+    /// reason changes inside a spell.
+    #[serde(rename = "idle_changed")]
+    IdleChanged {},
 }
 
 impl ConductorEvent {
@@ -85,6 +89,7 @@ impl ConductorEvent {
             Self::QueueChanged {} => "queue_changed",
             Self::PoolsChanged {} => "pools_changed",
             Self::MilestonesChanged {} => "milestones_changed",
+            Self::IdleChanged {} => "idle_changed",
         }
     }
 }
@@ -226,6 +231,7 @@ mod tests {
             (ConductorEvent::QueueChanged {}, json!({})),
             (ConductorEvent::PoolsChanged {}, json!({})),
             (ConductorEvent::MilestonesChanged {}, json!({})),
+            (ConductorEvent::IdleChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -299,6 +305,7 @@ mod tests {
             (ConductorEvent::QueueChanged {}, "queue_changed"),
             (ConductorEvent::PoolsChanged {}, "pools_changed"),
             (ConductorEvent::MilestonesChanged {}, "milestones_changed"),
+            (ConductorEvent::IdleChanged {}, "idle_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);

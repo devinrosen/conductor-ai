@@ -13,7 +13,8 @@
 //! The milestone queue is changed by its runner, the CLI and the MCP server. [`QueueWatcher`]
 //! compares it with the previous tick, in memory only: a client that connects fetches the queue
 //! anyway. [`PoolKeeper`] does the same for the pools the workflows use, and for the running
-//! steps in no pool (#4189).
+//! steps in no pool (#4189). [`IdleWatcher`] says when an idle spell began or ended (#4044),
+//! whichever process advanced it.
 
 use std::collections::HashSet;
 
@@ -271,6 +272,30 @@ impl QueueWatcher {
         let changed = self.last.as_ref().is_some_and(|last| *last != status);
         self.last = Some(status);
         Ok(changed.then_some(ConductorEvent::QueueChanged {}))
+    }
+}
+
+/// Says when an idle spell began or ended (#4044): `idle_changed`, once for each, and not when
+/// only the reason changes. It compares the stored spell's `since` with the one it saw last, so
+/// a spell the TUI opened or closed counts too.
+#[derive(Default)]
+pub struct IdleWatcher {
+    last: Option<Option<String>>,
+}
+
+impl IdleWatcher {
+    /// The event to emit after this tick's `change` of the spell, made by this process. The
+    /// first poll only records the spell, unless this process opened or closed it.
+    pub fn poll(
+        &mut self,
+        conn: &Connection,
+        change: &conductor_core::idle::SpellChange,
+    ) -> Result<Option<ConductorEvent>> {
+        let since = conductor_core::idle::read_spell(conn)?.since;
+        let changed = self.last.as_ref().is_some_and(|last| *last != since);
+        self.last = Some(since);
+        let here = !matches!(change, conductor_core::idle::SpellChange::None);
+        Ok((changed || here).then_some(ConductorEvent::IdleChanged {}))
     }
 }
 
@@ -993,5 +1018,74 @@ mod tests {
         set(WorkflowStepStatus::Completed);
         assert!(poll(6));
         assert!(!poll(8));
+    }
+
+    /// The server's notifier and watcher, polled as one tick, and whether it emitted.
+    fn idle_tick(
+        notifier: &mut conductor_core::notify::ConductorIdleNotifier,
+        watcher: &mut IdleWatcher,
+        conn: &Connection,
+        config: &Config,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let change = notifier.poll_with(
+            conn,
+            config,
+            NotifyHooks::none(),
+            std::sync::Arc::new(conductor_core::notify::SqliteDedupStore::new(
+                conductor_core::db::connection_db_path(conn).unwrap(),
+            )),
+            now,
+            &|_| false,
+        );
+        matches!(
+            watcher.poll(conn, &change).unwrap(),
+            Some(ConductorEvent::IdleChanged {})
+        )
+    }
+
+    #[test]
+    fn idle_changed_is_sent_once_when_a_spell_begins_and_once_when_it_ends() {
+        let (_tmp, conn) = open();
+        let mut config = Config::default();
+        config.notifications.idle_after_secs = 60;
+        let mut notifier = conductor_core::notify::ConductorIdleNotifier::new();
+        let mut watcher = IdleWatcher::default();
+        let at = |n: i64| t0() + Duration::seconds(n);
+        let mut tick = |n: i64| idle_tick(&mut notifier, &mut watcher, &conn, &config, at(n));
+
+        assert!(!tick(0), "the window");
+        assert!(!tick(30));
+        assert!(tick(60), "the spell begins");
+        assert!(!tick(62));
+        // Only the reason changes: a queue item now waits on a stopped runner.
+        conductor_core::queue::insert_item(&conn, "r1", "1");
+        assert!(!tick(64), "a new reason is no new spell");
+        assert!(!tick(120));
+        conductor_core::test_helpers::insert_test_wf_run(&conn, "r", "my-flow", "running", None);
+        assert!(tick(122), "the spell ends");
+        assert!(!tick(124));
+    }
+
+    #[test]
+    fn idle_changed_is_sent_for_a_spell_another_process_opened() {
+        let (tmp, conn) = open();
+        let mut config = Config::default();
+        config.notifications.idle_after_secs = 0;
+        let mut watcher = IdleWatcher::default();
+        let none = conductor_core::idle::SpellChange::None;
+        assert!(watcher.poll(&conn, &none).unwrap().is_none(), "records only");
+        // The TUI opens the spell.
+        let tui = conductor_core::db::open_database(tmp.path()).unwrap();
+        let change = conductor_core::idle::observe_with(&tui, &config, t0(), &|_| false).unwrap();
+        assert!(matches!(
+            change,
+            conductor_core::idle::SpellChange::Opened { .. }
+        ));
+        assert!(matches!(
+            watcher.poll(&conn, &none).unwrap(),
+            Some(ConductorEvent::IdleChanged {})
+        ));
+        assert!(watcher.poll(&conn, &none).unwrap().is_none());
     }
 }
