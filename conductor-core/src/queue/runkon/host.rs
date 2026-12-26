@@ -1919,8 +1919,7 @@ impl ConductorQueueHost {
     /// merge happened, and a missed count only delays the next run.
     fn count_merge(&self, conn: &Connection, view: &QueueItem) {
         let counted = self.repo(conn, &view.repo_id).and_then(|repo| {
-            let checkout = std::path::Path::new(&repo.local_path);
-            let setting = crate::pipeline::read_branch_suites(checkout)?;
+            let setting = crate::queue::branch_suites::read_setting(&repo.local_path)?;
             let label = view.label();
             crate::queue::branch_suites::record_merge(
                 conn,

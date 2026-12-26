@@ -1176,8 +1176,7 @@ impl QueueDriver {
                     continue;
                 }
             };
-            let checkout = std::path::Path::new(&repo.local_path);
-            let setting = match crate::pipeline::read_branch_suites(checkout) {
+            let setting = match branch_suites::read_setting(&repo.local_path) {
                 Ok(setting) => setting,
                 Err(e) => {
                     report.note(format!(

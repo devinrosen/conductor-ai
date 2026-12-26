@@ -163,3 +163,33 @@ fn the_step_output_lookup_goes_by_run() {
     let conn = setup_db();
     assert_steps_looked_up_by_run(&conn, STEP_OUTPUT_SQL);
 }
+
+#[test]
+fn the_retry_command_has_one_form_with_and_without_run() {
+    assert_eq!(
+        retry_command("repo", "release/1", false),
+        "conductor queue branch-suites repo --base release/1"
+    );
+    assert_eq!(
+        retry_command("repo", "release/1", true),
+        "conductor queue branch-suites repo --base release/1 --run"
+    );
+}
+
+#[test]
+fn a_base_name_that_git_would_read_as_an_option_or_that_is_no_ref_is_refused() {
+    for bad in ["", "--upload-pack=x", "-b", "a b", "a..b", "x~1"] {
+        let err = check_base_name(bad).unwrap_err().to_string();
+        assert!(err.contains("not a valid base branch name"), "{bad}: {err}");
+    }
+    check_base_name("release/0.47.0").unwrap();
+}
+
+#[test]
+fn the_workflow_defaults_since_to_the_ref_that_plans_every_device_check() {
+    let wf = include_str!("../../../../.conductor/workflows/branch-suites.wf");
+    assert!(
+        wf.contains(&format!("since default = \"{NO_GOOD_COMMIT}\"")),
+        "branch-suites.wf must default `since` to NO_GOOD_COMMIT"
+    );
+}

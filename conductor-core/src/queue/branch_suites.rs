@@ -44,6 +44,53 @@ pub const STEP: &str = "verify-device";
 /// merge base, warns, and plans every device check (the safe direction).
 pub const NO_GOOD_COMMIT: &str = "branch-suites-no-good-commit";
 
+/// The command that runs the suites of `base` again (`run`) or shows their state (#4491). One
+/// copy for the hold text, `queue status`, the notification and `needs-you`.
+pub fn retry_command(repo_slug: &str, base: &str, run: bool) -> String {
+    let flag = if run { " --run" } else { "" };
+    format!("conductor queue branch-suites {repo_slug} --base {base}{flag}")
+}
+
+/// `[queue.branch_suites]` of `repo`'s registered checkout, read now. The one read the merge
+/// counter, the runner and `queue status` share; each keeps its own error policy.
+pub fn read_setting(local_path: &str) -> Result<Option<BranchSuitesConfig>> {
+    crate::pipeline::read_branch_suites(Path::new(local_path))
+}
+
+/// A base branch name that may reach git as an argument: not an option, and a valid ref name.
+pub fn check_base_name(base: &str) -> Result<()> {
+    let valid = !base.is_empty()
+        && !base.starts_with('-')
+        && crate::git::check_output(
+            std::process::Command::new("git").args(["check-ref-format", "--branch", base]),
+        )
+        .is_ok();
+    if valid {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(format!(
+            "`{base}` is not a valid base branch name"
+        )))
+    }
+}
+
+/// `--run` and `--accept` act on a base the repo's `[queue.branch_suites]` covers, by a valid
+/// branch name.
+pub fn check_base(repo: &Repo, base: &str) -> Result<()> {
+    check_base_name(base)?;
+    match read_setting(&repo.local_path)? {
+        Some(setting) if setting.matches(base) => Ok(()),
+        Some(_) => Err(ConductorError::InvalidInput(format!(
+            "`[queue.branch_suites]` of {} doesn't cover {base}: its `base_branch` doesn't match",
+            repo.slug
+        ))),
+        None => Err(ConductorError::InvalidInput(format!(
+            "{} has no `[queue.branch_suites]` in .conductor/pipeline.toml",
+            repo.slug
+        ))),
+    }
+}
+
 /// How long after a run that never got to its checks the next one starts.
 pub const NOT_RUN_RETRY_MINUTES: i64 = 10;
 
@@ -452,7 +499,7 @@ pub fn prepare_worktree(
         let out = crate::git::check_output(crate::git::git_in(&worktree.path).args(args))?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    git(&["fetch", "origin", base])?;
+    git(&["fetch", "origin", "--", base])?;
     let target = at.map_or_else(|| format!("origin/{base}"), str::to_string);
     git(&["reset", "--hard", &target])?;
     git(&["clean", "-fd"])?;
@@ -757,7 +804,8 @@ pub fn hold_reason(
         .collect();
     Ok(Some(format!(
         "merges into {base} wait: the device suites failed twice on {sha}; \
-         `conductor queue branch-suites {repo_slug} --base {base}`"
+         `{}`",
+        retry_command(repo_slug, base, false)
     )))
 }
 
@@ -853,26 +901,27 @@ fn status_of(
     })
 }
 
-fn repo_of(conn: &Connection, repo_id: &str) -> Option<(String, String)> {
-    conn.query_row(
-        "SELECT slug, local_path FROM repos WHERE id = :id",
-        named_params! { ":id": repo_id },
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .ok()
-    .flatten()
+/// The slug and checkout path of repo `repo_id`; `None` when it isn't registered (any more).
+/// A failed lookup is an error, not a missing repo.
+pub(crate) fn repo_of(conn: &Connection, repo_id: &str) -> Result<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT slug, local_path FROM repos WHERE id = :id",
+            named_params! { ":id": repo_id },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 fn setting_at(path: &str) -> std::result::Result<Option<BranchSuitesConfig>, String> {
-    crate::pipeline::read_branch_suites(Path::new(path)).map_err(|e| e.to_string())
+    read_setting(path).map_err(|e| e.to_string())
 }
 
 /// Every base on record, as shown: `queue status`'s block and its `branch_suites` key.
 pub fn status_rows(conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
     let mut rows = Vec::new();
     for state in all_states(conn)? {
-        let Some((slug, path)) = repo_of(conn, &state.repo_id) else {
+        let Some((slug, path)) = repo_of(conn, &state.repo_id)? else {
             continue;
         };
         rows.push(status_of(conn, &slug, &state, setting_at(&path))?);
@@ -927,8 +976,8 @@ pub fn format_hold(row: &BranchSuitesStatus) -> String {
         ));
     }
     out.push_str(&format!(
-        "  next: conductor queue branch-suites {} --base {} --run (after a fix), or --accept\n",
-        row.repo, row.base_branch
+        "  next: {} (after a fix), or --accept\n",
+        retry_command(&row.repo, &row.base_branch, true)
     ));
     out
 }
@@ -999,6 +1048,7 @@ pub fn request_run(
     now: DateTime<Utc>,
 ) -> Result<String> {
     authorize(conn, caller, Some(&repo.id), &AgentAction::Retry, now)?;
+    check_base(repo, base)?;
     let mut state =
         read_state(conn, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));
     // A first failure that the runner hasn't run again yet: this run is the second attempt.
@@ -1054,6 +1104,7 @@ pub fn accept(
         &AgentAction::BranchSuitesAccept,
         now,
     )?;
+    check_base_name(base)?;
     let tx = crate::db::immediate(conn)?;
     let mut state =
         read_state(&tx, &repo.id, base)?.unwrap_or_else(|| SuitesState::new(&repo.id, base));

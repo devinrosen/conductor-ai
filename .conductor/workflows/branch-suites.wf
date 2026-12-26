@@ -6,7 +6,8 @@
 //
 // `since` is the last good commit: the commit of the last run that passed or that a person
 // accepted. FEATURE_BASE_BRANCH is that commit, so a command that narrows its tests by the diff
-// covers every merge since then. Empty when none is known: verify then plans every device check.
+// covers every merge since then. When none is known the queue passes a ref that doesn't exist
+// (the default of `since`): verify finds no merge base, warns and plans every device check.
 //
 // The step has verify's device step name on purpose: `[resources] verify-device` gives it the
 // repo's pool for device suites, as it does verify's own device step. The queue reads its result
@@ -22,8 +23,9 @@ workflow branch-suites {
   }
 
   inputs {
-    // The last good commit, the diff's base. Empty runs every device check.
-    since default = ""
+    // The last good commit, the diff's base. The default is a ref that doesn't exist, so verify
+    // plans every device check (an empty value would fall back to `main`, not to every check).
+    since default = "branch-suites-no-good-commit"
   }
 
   script verify-device {

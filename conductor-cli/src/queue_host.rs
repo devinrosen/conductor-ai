@@ -141,6 +141,7 @@ pub fn branch_suites(
         )));
     }
     if accept {
+        queue::branch_suites::check_base_name(base)?;
         let head = queue::base_check::remote_head(Path::new(&repo.local_path), base)?
             .ok_or_else(|| anyhow::anyhow!("origin of {} has no branch {base}", repo.slug))?;
         queue::branch_suites::accept(conn, &repo, base, &head, caller, now)?;

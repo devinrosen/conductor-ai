@@ -237,14 +237,16 @@ fn branch_about(conn: &Connection, config: &Config, repo_id: &str) -> RequestAbo
     }
 }
 
-/// The command that answers a held base branch: run its suites again after a fix.
+/// The command that answers a held base branch: run its suites again after a fix. `None` when
+/// the repo isn't registered any more; a failed lookup is logged.
 fn branch_command(conn: &Connection, repo_id: &str, base: &str) -> Option<String> {
-    let slug: Option<String> = conn
-        .query_row("SELECT slug FROM repos WHERE id = ?1", [repo_id], |r| {
-            r.get(0)
-        })
-        .ok();
-    slug.map(|slug| format!("conductor queue branch-suites {slug} --base {base} --run"))
+    match queue::branch_suites::repo_of(conn, repo_id) {
+        Ok(found) => found.map(|(slug, _)| queue::branch_suites::retry_command(&slug, base, true)),
+        Err(e) => {
+            tracing::warn!("looking up repo {repo_id} for its answer command failed: {e}");
+            None
+        }
+    }
 }
 
 /// Whether `e` says only that the row isn't there.

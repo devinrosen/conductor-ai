@@ -380,3 +380,25 @@ fn needs_you_lists_a_held_base_for_a_person() {
     assert_eq!(entry.about.repo.as_deref(), Some("alpha"));
     assert_eq!(entry.subject_label(), "alpha main");
 }
+
+#[test]
+fn run_is_refused_for_a_base_the_setting_does_not_cover_or_that_is_no_branch_name() {
+    let f = Fixture::with_suites(1, &suites(1, "main"));
+    for (base, said) in [
+        ("release/9", "doesn't cover"),
+        ("--upload-pack=x", "not a valid base branch name"),
+    ] {
+        let err = branch_suites::request_run(
+            &f.conn,
+            &f.config,
+            &*f.launcher,
+            &f.alpha(),
+            base,
+            &Caller::person(),
+            f.now.get(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(said), "{base}: {err}");
+    }
+}

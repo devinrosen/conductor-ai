@@ -311,9 +311,10 @@ pub(crate) fn branch_suites_failed_event(args: &BranchSuitesFailedArgs<'_>) -> E
         "Conductor \u{2014} Device suites failed on a base branch",
         format!(
             "{} {}: the device suites failed twice on {short}, so the queue merges nothing more \
-             into it.{tests}{prs} Run `conductor queue branch-suites {} --base {} --run` after a \
-             fix, or `--accept` to go on.",
-            args.repo_slug, args.base_branch, args.repo_slug, args.base_branch
+             into it.{tests}{prs} Run `{}` after a fix, or `--accept` to go on.",
+            args.repo_slug,
+            args.base_branch,
+            crate::queue::branch_suites::retry_command(args.repo_slug, args.base_branch, true)
         ),
         Severity::Warning,
         vec![
