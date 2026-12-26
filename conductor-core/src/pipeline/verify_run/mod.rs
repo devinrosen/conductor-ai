@@ -533,7 +533,8 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
                 !stage_common.tested_sha.is_empty(),
                 stage_memo.as_ref(),
             ) {
-                run.progress.warn(&format!("could not keep the {stage} result: {e}"));
+                run.progress
+                    .warn(&format!("could not keep the {stage} result: {e}"));
             }
         }
         stopped = rec.failed();

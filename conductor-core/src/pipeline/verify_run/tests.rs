@@ -2416,7 +2416,11 @@ fn the_spool_keeps_every_byte_while_the_copy_is_cleaned_and_cut() {
     assert_eq!(lines[1], "| dos");
     assert_eq!(lines[2], "| bad\u{FFFD}x");
     assert!(lines[3].starts_with("| xxxx"));
-    assert!(lines[3].ends_with(" bytes cut]"), "{}", &lines[3][lines[3].len() - 40..]);
+    assert!(
+        lines[3].ends_with(" bytes cut]"),
+        "{}",
+        &lines[3][lines[3].len() - 40..]
+    );
     assert!(lines[3].len() < ECHO_WRITE_MAX);
 }
 
@@ -2509,7 +2513,10 @@ fn a_stuck_stderr_doesnt_slow_a_command_that_prints_much() {
         copied < plain * 3 + Duration::from_secs(2),
         "{copied:?} with the copy, {plain:?} without"
     );
-    assert!(finish < ECHO_FLUSH_GRACE + Duration::from_secs(2), "{finish:?}");
+    assert!(
+        finish < ECHO_FLUSH_GRACE + Duration::from_secs(2),
+        "{finish:?}"
+    );
     let size = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
     assert!(size(&plain_log) > 50_000_000);
     assert_eq!(size(&stuck_log), size(&plain_log));
@@ -2521,8 +2528,7 @@ fn output_a_slow_stderr_cant_take_is_dropped_with_a_line_that_says_so() {
     let d = tempfile::tempdir().unwrap();
     let log = d.path().join("out.log");
     let slow = SlowSink::default();
-    let mut progress =
-        Reporter::with_echo(Box::new(SharedSink::default()), Box::new(slow.clone()));
+    let mut progress = Reporter::with_echo(Box::new(SharedSink::default()), Box::new(slow.clone()));
     progress.start("check", Instant::now());
     let spec = Spec::bash(cmd, d.path(), exec::clean_env(), log.clone());
     assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
@@ -2544,10 +2550,18 @@ fn a_silent_command_prints_only_its_header_and_a_printing_one_keeps_printing() {
     // output stays where it was and the stalled rule (#4123) can see it.
     let (mut progress, lines, copy) = echoing();
     progress.start("check", Instant::now());
-    let spec = Spec::bash("sleep 1.5", d.path(), exec::clean_env(), d.path().join("a.log"));
+    let spec = Spec::bash(
+        "sleep 1.5",
+        d.path(),
+        exec::clean_env(),
+        d.path().join("a.log"),
+    );
     assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
     progress.finish();
-    assert_eq!(copy.take(), format!("{HEADER_PREFIX}check: bash -c sleep 1.5\n"));
+    assert_eq!(
+        copy.take(),
+        format!("{HEADER_PREFIX}check: bash -c sleep 1.5\n")
+    );
     assert_eq!(lines.take().lines().count(), 1);
 
     // Printing: its lines arrive all through the run.
@@ -2606,11 +2620,17 @@ fn a_background_processs_late_output_is_in_its_spool_but_not_in_the_next_command
     assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
     progress.finish();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&first_log).unwrap().contains("late") {
+    while !std::fs::read_to_string(&first_log)
+        .unwrap()
+        .contains("late")
+    {
         assert!(Instant::now() < deadline, "late never came");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(std::fs::read_to_string(&first_log).unwrap(), "first\nlate\n");
+    assert_eq!(
+        std::fs::read_to_string(&first_log).unwrap(),
+        "first\nlate\n"
+    );
     let text = copy.take();
     assert!(text.contains("| first\n"), "{text}");
     assert!(text.contains("| second\n"), "{text}");

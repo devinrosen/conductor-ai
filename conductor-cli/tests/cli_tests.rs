@@ -3686,7 +3686,9 @@ fn pipeline_verify_copies_a_commands_output_to_stderr_as_it_comes() {
         ),
     );
     let mut child = conductor_cmd(home.path())
-        .args(["pipeline", "verify", "--stage", "test", "--base", "main", "--repo"])
+        .args([
+            "pipeline", "verify", "--stage", "test", "--base", "main", "--repo",
+        ])
         .arg(&repo)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -3714,7 +3716,10 @@ fn pipeline_verify_copies_a_commands_output_to_stderr_as_it_comes() {
     // The command still waits: its second line isn't there, and verify hasn't ended.
     assert!(!seen.iter().any(|l| l == "| second"), "{seen:?}");
     assert!(child.try_wait().unwrap().is_none(), "{seen:?}");
-    let header = seen.iter().position(|l| l.starts_with("==> test: ")).expect("a header");
+    let header = seen
+        .iter()
+        .position(|l| l.starts_with("==> test: "))
+        .expect("a header");
     assert!(
         seen[header].contains("bash -c echo first;"),
         "{}",
@@ -3784,7 +3789,11 @@ fn pipeline_verify_copied_output_cant_act_on_the_step_and_the_warnings_stay_at_t
     let warning = tail
         .rfind("WARNING: --passed-suites not used")
         .unwrap_or_else(|| panic!("no warning at the end: {}", &tail[tail.len() - 500..]));
-    assert!(warning > tail.rfind("\n| ").unwrap(), "{}", &tail[tail.len() - 500..]);
+    assert!(
+        warning > tail.rfind("\n| ").unwrap(),
+        "{}",
+        &tail[tail.len() - 500..]
+    );
 }
 
 /// `pipeline verify --summary` reads the stage results from PRIOR_CONTEXTS_FILE when it is set

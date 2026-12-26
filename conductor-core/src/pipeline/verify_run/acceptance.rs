@@ -381,7 +381,8 @@ pub(super) fn run_acceptance_with(
         Some(p) => match proof_tests::load(p) {
             Ok(tests) => proof_tests::evaluate(&mut run, &checks, &tests),
             Err(e) => {
-                run.progress.warn(&format!("the list of proof tests can't be read: {e}"));
+                run.progress
+                    .warn(&format!("the list of proof tests can't be read: {e}"));
                 Vec::new()
             }
         },
