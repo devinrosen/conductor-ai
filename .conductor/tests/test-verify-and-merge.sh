@@ -6130,6 +6130,24 @@ run_summary
 assert_exit 0
 assert_marker summary_current
 
+case_begin "check-summary: a long body after the Summary: never cut off, only the first Summary counts (#4543)"
+new_case
+{ printf '## Summary\n\nDoes a thing.\n\n## Workflow diagrams\n\n'
+  awk 'BEGIN { for (i = 0; i < 4000; i++) print "a line of a long diagram, as wide as the ones in a real body" }'
+  printf '\n## Summary\n\nA second summary.\n\n<!-- conductor-summary-head: %s -->\n' "$head"
+} > "$stub/long_body"
+jq --rawfile b "$stub/long_body" '.body = $b' "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"
+commit_file "$repo" a.txt a "fix: later change"
+good_runs=0
+for ((i = 0; i < 20; i++)); do
+  run_summary
+  [ "$EXIT" -eq 0 ] && good_runs=$((good_runs + 1))
+done
+assert_eq "20" "$good_runs" "runs of 20 that exit 0"
+assert_marker summary_stale
+assert_context_contains "Does a thing."
+assert_eq "no" "$(grep -q "A second summary" <<< "$STDOUT" && echo yes || echo no)" "second Summary"
+
 run_update() {
   run_script update-pr-summary.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
     PR_NUMBER=7 HEAD_SHA="$(git rev-parse HEAD)" "$@"
