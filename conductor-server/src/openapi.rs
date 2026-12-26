@@ -149,6 +149,10 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         QueueStatusItem,
         // `watch_mode`, which conductor adds to runkon's queue (#3999).
         WatchModeStatus,
+        // Whether an agent handles a request (#4473): `handling` in `GET /api/needs-you`.
+        conductor_core::queue::watch::AgentHandling,
+        conductor_core::queue::watch::HandlingReason,
+        conductor_core::queue::watch::NotifyMode,
         crate::routes::workflows::ActiveStep,
     ))
 )]
@@ -1490,9 +1494,13 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/NeedsYou");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 5] = [
+        let expected: [(&str, &[&str]); 6] = [
             ("NeedsYou", &["requests"]),
-            ("NeedsYouEntry", &["request", "about"]),
+            ("NeedsYouEntry", &["request", "about", "handling"]),
+            (
+                "AgentHandling",
+                &["in_agent_hands", "until", "left_by_agent", "reason"],
+            ),
             (
                 "RequestAbout",
                 &[
@@ -1520,6 +1528,7 @@ mod tests {
             "Subject",
             "ActionKind",
             "Eligible",
+            "HandlingReason",
         ] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }

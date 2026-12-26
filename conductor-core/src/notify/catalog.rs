@@ -36,6 +36,8 @@ pub const RUN_SUSPENDED: &str = "run.suspended";
 pub const RUN_RESUMED: &str = "run.resumed";
 pub const CONDUCTOR_IDLE: &str = "conductor.idle";
 pub const CONDUCTOR_BUSY: &str = "conductor.busy";
+pub const NEEDS_YOU_WAITING: &str = "needs_you.waiting";
+pub const NEEDS_YOU_DONE: &str = "needs_you.done";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +566,61 @@ const CONDUCTOR_BUSY_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+/// The fields both `needs_you.*` events have, then `$extra`, then `timestamp`.
+macro_rules! needs_you_fields {
+    ($($extra:expr),*) => {
+        &[
+        f(
+            "kind",
+            "The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none`",
+        ),
+        f(
+            "label",
+            "What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests",
+        ),
+        maybe("repo", "The repo's slug, when the request has one"),
+        maybe(
+            "repo_slug",
+            "The same as `repo`; a repo's trusted hooks match on it",
+        ),
+        maybe(
+            "ticket",
+            "The ticket's number or key, when the request has one",
+        ),
+        maybe("run_id", "The run that asks, when there is one"),
+        maybe("gate_step_id", "The gate's step, when a gate asks"),
+        f(
+            "title",
+            "The notification's title, e.g. `Needs you · Failed: alpha#12`",
+        ),
+        f(
+            "body",
+            "The notification's text: what the person is asked to do",
+        ),
+        f(
+            "url",
+            "The request's ticket, else `[notifications] web_url`; empty when neither",
+        ),
+        f(
+            "left_by_agent",
+            "`true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false`",
+        ),
+        f(
+            "key",
+            "The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind",
+        ),
+            $($extra,)*
+            TIMESTAMP,
+        ]
+    };
+}
+
+const NEEDS_YOU_WAITING_FIELDS: &[EventField] =
+    needs_you_fields!(maybe("count", "`summary`: how many requests wait"));
+
+const NEEDS_YOU_DONE_FIELDS: &[EventField] =
+    needs_you_fields!(f("waiting_at", "RFC 3339 time the request was told of"));
+
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,
     f("worktree_slug", "Worktree slug"),
@@ -756,6 +813,18 @@ pub const EVENTS: &[EventSpec] = &[
         description: "Work started again after a `conductor.idle`: the idle spell ended; fires once per spell",
         is_workflow: false,
         fields: CONDUCTOR_BUSY_FIELDS,
+    },
+    EventSpec {
+        name: NEEDS_YOU_WAITING,
+        description: "A request is the person's to handle and the watch mode's `notify` lets it through (#4473): it isn't in an agent's hands, or `notify` is `all`; fires once per request, also with several conductor processes and after a restart. At the end of a mode with `notify = none`, one fires with `kind` `summary` and the `count` of requests that wait, and none when nothing waits",
+        is_workflow: false,
+        fields: NEEDS_YOU_WAITING_FIELDS,
+    },
+    EventSpec {
+        name: NEEDS_YOU_DONE,
+        description: "A request told of with `needs_you.waiting` was answered or is gone, wherever that happened; fires once, and only after a `needs_you.waiting`, so a client can remove its notification",
+        is_workflow: false,
+        fields: NEEDS_YOU_DONE_FIELDS,
     },
 ];
 

@@ -811,11 +811,25 @@ pub struct QueueConfig {
     /// `night`) and modes of their own (#3999). A built-in keeps its values for the keys a table
     /// leaves out, and a new mode takes `off`'s. `off` can't be changed. Which mode is in force is
     /// stored in the database (`conductor queue watch-mode`).
+    ///
+    /// A table may also set `notify` (#4473): what a person is told of while the mode is in force
+    /// (`unhandled`, the default, `all` or `none`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub watch_modes: BTreeMap<String, crate::queue::watch::ModeOverride>,
+    pub watch_modes: BTreeMap<String, crate::queue::watch::WatchModeTable>,
+    /// How long a request may wait in an agent's hands (#4473): the minutes from when it began to
+    /// wait, unless a `queue fixing` mark lasts longer, and the minutes after an agent's `queue
+    /// wait` returned while the agent counts as watching still. Then the person is told. 0 is
+    /// read as 1.
+    #[serde(default = "default_agent_minutes")]
+    pub agent_minutes: u32,
 }
 
 impl QueueConfig {
+    /// [`Self::agent_minutes`], at least 1.
+    pub fn agent_minutes(&self) -> u32 {
+        self.agent_minutes.max(1)
+    }
+
     /// Refuse `stall_*` values that give no usable limit (#4003).
     fn validate_stall(&self) -> Result<()> {
         if !self.stall_margin.is_finite() || self.stall_margin < 1.0 {
@@ -920,6 +934,10 @@ fn default_stall_repeat_minutes() -> u32 {
     30
 }
 
+fn default_agent_minutes() -> u32 {
+    15
+}
+
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
@@ -938,6 +956,7 @@ impl Default for QueueConfig {
             pool_assignments: Vec::new(),
             priority: PriorityConfig::default(),
             watch_modes: BTreeMap::new(),
+            agent_minutes: default_agent_minutes(),
         }
     }
 }

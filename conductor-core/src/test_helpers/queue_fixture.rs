@@ -100,6 +100,7 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     // Set only while the runner holds new starts for disk space (#4449): no golden has a hold, the
     // host tests of the runner and `queue_wait_exit_codes_and_json` cover it.
     "runner.disk_hold",
+    "items[].agent_handling.until",
     "items[].blocker_warnings",
     "items[].check.settling_until",
     "items[].person_request.claim.by.name",
@@ -110,7 +111,8 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     UNSET_IN_DELAY[1],
     UNSET_IN_DELAY[2],
     // The seeded home has no watch mode set: `off`, which ends never and has no gates or cap
-    // (#3999). The watch tests cover a set mode.
+    // (#3999). The watch tests cover a set mode. In `off` no item is in an agent's hands, so none
+    // has a time when it stops being (#4473).
     "watch_mode.until",
     "watch_mode.limits.answer_gates",
     "watch_mode.limits.cost_cap_usd",

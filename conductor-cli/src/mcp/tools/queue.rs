@@ -39,7 +39,14 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
         Ok(mode) => mode,
         Err(e) => return tool_err(e),
     };
-    let mut json = queue::status_json_with(&entries, &runner, &mode);
+    // Whether an agent handles each item's request (#4473); without it the items are listed all
+    // the same.
+    let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
+        &conductor.conn,
+        &conductor.config,
+        chrono::Utc::now(),
+    );
+    let mut json = queue::status_json_with(&entries, &runner, &mode, &handling);
     json["finished_hidden"] = (total - entries.len()).into();
     match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
@@ -80,6 +87,8 @@ pub(super) fn tool_queue_wait(
         exit_on,
         ignore: list_arg!(args, "ignore"),
         cost_cap,
+        // An MCP tool's caller is an agent (#4473).
+        started_by: queue::Actor::Agent,
         ..Default::default()
     };
     let mut on_progress = |p: &queue::QueueWaitProgress| {
