@@ -220,7 +220,10 @@ mod tests {
         );
         assert_eq!(client_from(Some("curl/8.5.0")), "curl/8.5.0");
         assert_eq!(page_from(Some("conductor://now")), Some("now".into()));
-        assert_eq!(page_from(Some("CONDUCTOR://history")), Some("history".into()));
+        assert_eq!(
+            page_from(Some("CONDUCTOR://history")),
+            Some("history".into())
+        );
     }
 
     #[test]
@@ -249,7 +252,10 @@ mod tests {
             Some("history".into())
         );
         assert_eq!(page_from(Some("conductor://now?tab=2")), Some("now".into()));
-        assert_eq!(page_from(Some("conductor://queue#top")), Some("queue".into()));
+        assert_eq!(
+            page_from(Some("conductor://queue#top")),
+            Some("queue".into())
+        );
     }
 
     #[test]

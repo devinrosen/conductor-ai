@@ -190,7 +190,11 @@ mod tests {
         }
         assert_eq!(h.count(), 1000);
         assert_eq!(h.max(), 137_000);
-        assert!(within_ten_percent(h.median(), 500.0 * 137.0), "{}", h.median());
+        assert!(
+            within_ten_percent(h.median(), 500.0 * 137.0),
+            "{}",
+            h.median()
+        );
         assert!(within_ten_percent(h.p95(), 950.0 * 137.0), "{}", h.p95());
         assert!(h.quantile(1.0) <= 137_000.0);
     }

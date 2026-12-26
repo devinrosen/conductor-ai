@@ -2930,7 +2930,13 @@ async fn timings_report_every_request_by_route_template() {
         .unwrap_or_else(|| panic!("{report}"));
     assert_eq!(run["count"], 2, "two ids, one template: {report}");
     assert_eq!(run["statuses"]["404"], 2);
-    for key in ["median_ms", "p95_ms", "max_ms", "median_bytes", "median_statements"] {
+    for key in [
+        "median_ms",
+        "p95_ms",
+        "max_ms",
+        "median_bytes",
+        "median_statements",
+    ] {
         assert!(run[key].is_number(), "{key}: {run}");
     }
     assert!(run["max_bytes"].as_u64().unwrap() > 0);
@@ -2943,7 +2949,10 @@ async fn timings_report_every_request_by_route_template() {
     assert_eq!(listed["statuses"]["200"], 1);
     assert_eq!(listed["max_bytes"], repos.len() as u64);
     assert!(listed["max_statements"].as_u64().unwrap() >= 1, "{listed}");
-    assert_eq!(route_entry(&report, "unmatched", "GET").unwrap()["count"], 1);
+    assert_eq!(
+        route_entry(&report, "unmatched", "GET").unwrap()["count"],
+        1
+    );
     assert!(route_entry(&report, "/api/events", "GET").is_none());
     assert_eq!(report["live_events"]["connections_total"], 1);
 
@@ -2979,7 +2988,10 @@ async fn timings_name_repeats() {
             .await
             .unwrap();
     }
-    let report = timings_when(&client, base, |r| !r["repeats"].as_array().unwrap().is_empty()).await;
+    let report = timings_when(&client, base, |r| {
+        !r["repeats"].as_array().unwrap().is_empty()
+    })
+    .await;
     let repeats = report["repeats"].as_array().unwrap();
     let repeat = repeats
         .iter()

@@ -35,7 +35,11 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 /// none), its time runs until the answer's body is sent or the client goes, and its statements are
 /// those the handler ran ([`Counted`], [`super::spawn_blocking`]). A live-event stream counts
 /// apart, in [`super::stats::LiveStats`].
-pub async fn measure(State(timings): State<Arc<Timings>>, request: Request, next: Next) -> Response {
+pub async fn measure(
+    State(timings): State<Arc<Timings>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let start = Instant::now();
     let method = request.method().to_string();
     let route = request
@@ -43,7 +47,8 @@ pub async fn measure(State(timings): State<Arc<Timings>>, request: Request, next
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string())
         .unwrap_or_else(|| UNMATCHED.to_string());
-    let client = pattern::client_from(header_text(request.headers(), header::USER_AGENT).as_deref());
+    let client =
+        pattern::client_from(header_text(request.headers(), header::USER_AGENT).as_deref());
     let page = pattern::page_from(header_text(request.headers(), header::REFERER).as_deref());
     let path = request
         .uri()
@@ -418,7 +423,11 @@ mod tests {
         let counts = &inner.pattern.counts;
         let route = "/items/{id}".to_string();
         assert_eq!(
-            counts[&("ConductorMac/1.4".into(), Some("history".into()), route.clone())],
+            counts[&(
+                "ConductorMac/1.4".into(),
+                Some("history".into()),
+                route.clone()
+            )],
             1
         );
         assert_eq!(counts[&("unknown".into(), None, route.clone())], 2);
@@ -461,7 +470,10 @@ mod tests {
                     "done"
                 }),
             )
-            .layer(middleware::from_fn_with_state(Arc::clone(&timings), measure));
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&timings),
+                measure,
+            ));
         get_with(&app, "/slow", &[]).await;
         let slow = timings.route("/slow", "GET").unwrap();
         assert!(slow.time_us.max() >= 5_000, "{}", slow.time_us.max());
