@@ -1584,6 +1584,62 @@ async fn contract_queue_report_is_cores() {
 }
 
 #[tokio::test]
+async fn contract_queue_trends_is_cores() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/queue-trends");
+        conductor_core::test_helpers::insert_test_repo(conn, "r2", "beta", "/tmp/queue-trends-b");
+        let queued = utc("2026-01-10T10:00:00Z");
+        queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
+        queue::insert_merged_ticket(conn, "r1", "8", "release/1.3.0", utc("2026-01-11T10:00:00Z"));
+        queue::insert_merged_ticket(conn, "r2", "9", "release/2.0.0", queued);
+    })
+    .await;
+    let url = |query: &str| format!("{}/api/queue/trends?{query}", server.base);
+
+    let (status, body) = get_json(url("repo=alpha")).await;
+    assert_eq!(status, 200, "{body}");
+    // Its milestones are merged, so the time of the call changes nothing.
+    let (config, now) = (Config::default(), conductor_core::test_helpers::t0());
+    let core = queue::queue_trends(&server.conn(), &config, Some("alpha"), 6, now).unwrap();
+    assert_eq!(body, serde_json::to_value(core).unwrap());
+    let milestones: Vec<&str> = body["repos"][0]["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["milestone"].as_str().unwrap())
+        .collect();
+    assert_eq!(milestones, ["1.3.0", "1.2.0"], "newest last merge first");
+    assert_eq!(body["repos"][0]["milestones"][0]["chain"], json!(["8"]));
+
+    let (status, body) = get_json(url("repo=alpha&limit=1")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["repos"][0]["milestones"].as_array().unwrap().len(), 1);
+
+    let (status, body) = get_json(format!("{}/api/queue/trends", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let repos: Vec<&str> = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(repos, ["alpha", "beta"]);
+
+    let (status, body) = get_json(url("repo=nope")).await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("nope"), "{body}");
+    for query in ["limit=51", "limit=0"] {
+        let (status, body) = get_json(url(query)).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("limit"), "{body}");
+    }
+    for query in ["limit=many", "other=1"] {
+        let response = reqwest::get(url(query)).await.unwrap();
+        assert_eq!(response.status(), 400, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn contract_queue_recap_is_cores() {
     let server = TestServer::spawn(|conn| {
         conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/queue-recap");
@@ -2786,6 +2842,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/milestone-report"),
     ("get", "/api/queue/report"),
+    ("get", "/api/queue/trends"),
     ("get", "/api/queue/recap"),
     ("post", "/api/queue"),
     ("post", "/api/queue/move"),

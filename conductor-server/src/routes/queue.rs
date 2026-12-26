@@ -1,5 +1,5 @@
 //! The milestone queue's routes that aren't runkon's ([`crate::queue_routes`]): a milestone's report
-//! (#4250), the recap of what happened since a time (#4004), and the changes that runkon has no option for: two retries of a failed item (#3848) and
+//! (#4250), the trends over finished milestones (#4383), the recap of what happened since a time (#4004), and the changes that runkon has no option for: two retries of a failed item (#3848) and
 //! the recheck of a ticket that hasn't started (#4303). And the watch mode (#3999): what an agent may
 //! do with queue items on this machine, which only a person sets.
 
@@ -12,7 +12,7 @@ use axum::routing::{post, put};
 use axum::{Json, Router};
 use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{
-    self, runner, QueueRecap, QueueReport, RecheckStatus, RetryAction, RetryRequest,
+    self, runner, QueueRecap, QueueReport, QueueTrends, RecheckStatus, RetryAction, RetryRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,69 @@ pub async fn get_queue_report(
     query: Query<QueueReportQuery>,
 ) -> Result<Json<QueueReport>, ApiError> {
     get_queue_milestone_report(state, query).await
+}
+
+/// Which repo's finished milestones to compare, and how many.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct QueueTrendsQuery {
+    /// The repo's slug. Without it, every registered repo that has a finished milestone.
+    pub repo: Option<String>,
+    /// The most milestones for each repo, newest last merge first: from 1 to 50, 6 when left out.
+    #[param(minimum = 1, maximum = 50)]
+    pub limit: Option<usize>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/queue/trends",
+    params(QueueTrendsQuery),
+    responses(
+        (status = 200, description = "Each repo's finished milestones, newest last merge first, with the totals over their merged tickets, and the steps that failed on their own in the last 30 days", body = QueueTrends),
+        (status = 400, description = "`limit` isn't from 1 to 50, or there is an unknown parameter",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "No repo has this slug", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+)]
+/// Compare the finished milestones: cost, where each ticket's time went, steps and failures.
+///
+/// A finished milestone is a `release/<milestone>` base with a ticket the queue merged and no item
+/// that is queued, running, merging or parked. For each one: `wall_ms`, `pool_waits_recorded` and
+/// the chain as in `/api/queue/milestone-report`, and totals (not averages) over its merged
+/// tickets of the cost, of each part of their time and of each step. For each merged ticket, its
+/// cost, its top-level runs and its time by part.
+///
+/// The parts differ from the report's waits. The report counts a wait only while nothing else of
+/// the milestone works; here each ticket counts its own time, so two tickets that wait at the same
+/// time each count their wait. Each moment of a ticket counts once, for the first part that
+/// applies: `agent`, `tests`, `ci`, `pool`, `person`, `other`. Usage-limit waits and the time a
+/// failed run lay stopped aren't parts.
+///
+/// Read from the database; a finished milestone's figures are kept, and worked out again when it
+/// gets a new item or run. There is no event of its own: ask again on `queue_changed`.
+pub async fn get_queue_trends(
+    State(state): State<AppState>,
+    Query(query): Query<QueueTrendsQuery>,
+) -> Result<Json<QueueTrends>, ApiError> {
+    let config = state.config.read().await.clone();
+    // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    let db_path = state.db_path.clone();
+    let trends = crate::timings::spawn_blocking(move || -> Result<QueueTrends, ApiError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let limit = query.limit.unwrap_or(queue::trends::DEFAULT_LIMIT);
+        Ok(queue::queue_trends(
+            &conn,
+            &config,
+            query.repo.as_deref(),
+            limit,
+            chrono::Utc::now(),
+        )?)
+    })
+    .await??;
+    Ok(Json(trends))
 }
 
 /// The window and the repo of a recap.

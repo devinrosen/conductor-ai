@@ -53,10 +53,10 @@ framework, before a route's own code runs: a malformed path, query string or JSO
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
 those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
-decide by its `code`, show its `message`, and find what it is about in `ids`. Six queue routes \
+decide by its `code`, show its `message`, and find what it is about in `ids`. Seven queue routes \
 are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path \
-`/api/queue/report` (deprecated), `/api/queue/recap`, and `close-as-fixed`, `fix-from-note` and \
-`recheck` of an item.";
+`/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, and `close-as-fixed`, \
+`fix-from-note` and `recheck` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -88,6 +88,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         // Milestone queue; the others are runkon's, added below
         crate::routes::queue::get_queue_milestone_report,
         crate::routes::queue::get_queue_report,
+        crate::routes::queue::get_queue_trends,
         crate::routes::queue::get_queue_recap,
         crate::routes::queue::close_queue_item_as_fixed,
         crate::routes::queue::fix_queue_item_from_note,
@@ -645,9 +646,10 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 7] = [
+    const OWN_QUEUE_PATHS: [&str; 8] = [
         "/api/queue/milestone-report",
         "/api/queue/report",
+        "/api/queue/trends",
         "/api/queue/recap",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
@@ -1341,6 +1343,62 @@ mod tests {
             schemas["PoolWaitsRecorded"]["enum"],
             serde_json::json!(["all", "some", "none"])
         );
+    }
+
+    #[test]
+    fn queue_trends_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let get = &doc["paths"]["/api/queue/trends"]["get"];
+        let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/QueueTrends");
+        let params = get["parameters"].as_array().unwrap();
+        for param in ["repo", "limit"] {
+            let documented = params.iter().find(|p| p["name"] == param);
+            let documented = documented.unwrap_or_else(|| panic!("{param}: {get}"));
+            assert_ne!(documented["required"], true, "{param} is optional");
+        }
+        for status in ["400", "404"] {
+            assert!(get["responses"].get(status).is_some(), "{status}: {get}");
+        }
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 8] = [
+            ("QueueTrends", &["repos"]),
+            ("RepoTrends", &["repo", "milestones", "failures"]),
+            (
+                "MilestoneTrends",
+                &[
+                    "milestone",
+                    "first_queued_at",
+                    "last_merged_at",
+                    "wall_ms",
+                    "pool_waits_recorded",
+                    "chain",
+                    "merged_tickets",
+                    "totals",
+                    "tickets",
+                ],
+            ),
+            ("MilestoneTotals", &["cost_usd", "parts_ms", "steps_ms"]),
+            (
+                "TicketTrends",
+                &["ticket", "title", "url", "cost_usd", "run_ids", "parts_ms"],
+            ),
+            (
+                "TimeParts",
+                &["agent", "tests", "ci", "pool", "person", "other"],
+            ),
+            (
+                "StepFailures",
+                &["step", "count", "last_at", "last_error", "occurrences"],
+            ),
+            ("FailureOccurrence", &["run_id", "ticket", "at"]),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
     }
 
     #[test]
