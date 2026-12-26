@@ -143,14 +143,11 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             if json {
                 // Whether an agent handles each item's request (#4473); without it the items
                 // are listed all the same.
-                let handling =
-                    conductor_core::needs_you::agent_handling_by_item(conn, config, Utc::now())
-                        .unwrap_or_else(|e| {
-                            tracing::warn!(
-                                "reading whether an agent handles each item failed: {e}"
-                            );
-                            Default::default()
-                        });
+                let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
+                    conn,
+                    config,
+                    Utc::now(),
+                );
                 let status = queue::status_json_with(&entries, &runner, &mode, &handling);
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {

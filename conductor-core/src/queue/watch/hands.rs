@@ -26,6 +26,7 @@ use super::watchers::{agent_watches, QueueWatch};
 use crate::config::Config;
 use crate::error::Result;
 use crate::pipeline::AgentPolicy;
+use crate::queue::QueueItem;
 use crate::waits::{parse_since, PersonRequest, PersonRequestKind, Subject};
 
 /// Why a request is, or isn't, in an agent's hands.
@@ -243,7 +244,24 @@ pub fn handling_for(
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<Vec<AgentHandling>> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
+    handling_in_mode(conn, config, &mode, requests, now, alive)
+}
+
+/// [`handling_for`] with the watch mode `mode` in force at `now`, which the caller has read.
+///
+/// The queue items are read in one query, the policy of each repo once (its file is read again
+/// only when it changed, see [`repo_policy`]). A gate's step and run are read per gate: each is
+/// a single indexed lookup, and only a request that waits on a gate pays it.
+pub fn handling_in_mode(
+    conn: &Connection,
+    config: &Config,
+    mode: &WatchModeStatus,
+    requests: &[&PersonRequest],
+    now: DateTime<Utc>,
+    alive: &dyn Fn(u32) -> bool,
+) -> Result<Vec<AgentHandling>> {
     let watches = agent_watches(conn, now, alive)?;
+    let mut live: Option<HashMap<String, QueueItem>> = None;
     let mut policies: HashMap<String, (Option<String>, AgentPolicy)> = HashMap::new();
     let mut out = Vec::with_capacity(requests.len());
     for request in requests {
@@ -251,7 +269,20 @@ pub fn handling_for(
             out.push(AgentHandling::persons(HandlingReason::OutsideQueue));
             continue;
         };
-        let Some(item) = crate::queue::store::find_item(conn, id)? else {
+        if live.is_none() {
+            live = Some(
+                crate::queue::store::list_live_items(conn)?
+                    .into_iter()
+                    .map(|item| (item.id.clone(), item))
+                    .collect(),
+            );
+        }
+        let found = match live.as_ref().and_then(|items| items.get(id)) {
+            Some(item) => Some(item.clone()),
+            // Not live (finished): the one item, by its ID.
+            None => crate::queue::store::find_item(conn, id)?,
+        };
+        let Some(item) = found else {
             out.push(AgentHandling::persons(HandlingReason::NotWatched));
             continue;
         };
@@ -266,7 +297,7 @@ pub fn handling_for(
                 repo_id: &item.repo_id,
             }),
             action: action_for(conn, request)?,
-            mode: &mode,
+            mode,
             repo_slug: slug.as_deref(),
             policy,
             watches: &watches,
@@ -361,21 +392,35 @@ mod tests {
     ) -> AgentHandling {
         decide_handling(
             &HandlingFacts {
-                item: Some(ItemRef {
-                    id: "i1",
-                    repo_id: "r1",
-                }),
                 action,
-                mode,
-                repo_slug: Some("alpha"),
-                policy,
-                watches,
-                since: Some(at(0)),
                 mark_until,
-                agent_minutes: 15,
+                ..base_facts(watches, mode, policy)
             },
             at(now),
         )
+    }
+
+    /// The facts of a retry of item `i1` of repo `r1` that began to wait at minute 0, watched by
+    /// `watches`; a test changes the one it is about.
+    fn base_facts<'a>(
+        watches: &'a [QueueWatch],
+        mode: &'a WatchModeStatus,
+        policy: &'a AgentPolicy,
+    ) -> HandlingFacts<'a> {
+        HandlingFacts {
+            item: Some(ItemRef {
+                id: "i1",
+                repo_id: "r1",
+            }),
+            action: Some(AgentAction::Retry),
+            mode,
+            repo_slug: Some("alpha"),
+            policy,
+            watches,
+            since: Some(at(0)),
+            mark_until: None,
+            agent_minutes: 15,
+        }
     }
 
     fn retry(watches: &[QueueWatch], now: i64) -> AgentHandling {
@@ -485,17 +530,12 @@ mod tests {
             5,
         );
         assert_eq!(got.reason, HandlingReason::PersonOnly);
+        let (mode, policy, watches) = (night(), allowing(), [running(0)]);
         let outside = decide_handling(
             &HandlingFacts {
                 item: None,
-                action: Some(AgentAction::Retry),
-                mode: &night(),
                 repo_slug: None,
-                policy: &allowing(),
-                watches: &[running(0)],
-                since: Some(at(0)),
-                mark_until: None,
-                agent_minutes: 15,
+                ..base_facts(&watches, &mode, &policy)
             },
             at(1),
         );
@@ -543,55 +583,17 @@ mod tests {
         let got = retry(&[returned(0, 2)], 10);
         assert!(got.in_agent_hands);
         assert_eq!(got.until, Some(rfc3339(at(15))));
-        let later = decide_handling(
-            &HandlingFacts {
-                item: Some(ItemRef {
-                    id: "i1",
-                    repo_id: "r1",
-                }),
-                action: Some(AgentAction::Retry),
-                mode: &night(),
-                repo_slug: Some("alpha"),
-                policy: &allowing(),
-                watches: &[returned(0, 2)],
-                since: Some(at(10)),
-                mark_until: None,
-                agent_minutes: 15,
-            },
-            at(16),
-        );
+        let (mode, policy, watches) = (night(), allowing(), [returned(0, 2)]);
+        let began_at_10 = HandlingFacts {
+            since: Some(at(10)),
+            ..base_facts(&watches, &mode, &policy)
+        };
+        let later = decide_handling(&began_at_10, at(16));
         assert!(later.in_agent_hands, "within the minutes: {later:?}");
         assert_eq!(later.until, Some(rfc3339(at(17))));
-        let after = decide_handling(
-            &HandlingFacts {
-                since: Some(at(10)),
-                ..facts_of(&[returned(0, 2)])
-            },
-            at(17),
-        );
+        let after = decide_handling(&began_at_10, at(17));
         assert!(!after.in_agent_hands, "after the minutes: {after:?}");
         assert_eq!(after.reason, HandlingReason::NotWatched);
-    }
-
-    /// The facts [`decide_at`] gives, for a test that changes one.
-    fn facts_of(watches: &[QueueWatch]) -> HandlingFacts<'_> {
-        // Leaked so the borrowed mode and policy outlive the facts; a test only.
-        let mode: &'static WatchModeStatus = Box::leak(Box::new(night()));
-        let policy: &'static AgentPolicy = Box::leak(Box::new(allowing()));
-        HandlingFacts {
-            item: Some(ItemRef {
-                id: "i1",
-                repo_id: "r1",
-            }),
-            action: Some(AgentAction::Retry),
-            mode,
-            repo_slug: Some("alpha"),
-            policy,
-            watches,
-            since: Some(at(0)),
-            mark_until: None,
-            agent_minutes: 15,
-        }
     }
 
     #[test]
@@ -632,10 +634,10 @@ mod tests {
             }
         );
         // The limit is `agent_minutes`.
-        let watches = [running(0)];
+        let (mode, policy, watches) = (night(), allowing(), [running(0)]);
         let longer = HandlingFacts {
             agent_minutes: 30,
-            ..facts_of(&watches)
+            ..base_facts(&watches, &mode, &policy)
         };
         assert!(decide_handling(&longer, at(20)).in_agent_hands);
         assert!(!decide_handling(&longer, at(30)).in_agent_hands);

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentManager, FeedbackRequest};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::queue::watch::{handling_for, AgentHandling};
+use crate::queue::watch::{handling_for, handling_in_mode, AgentHandling, WatchModeStatus};
 use crate::queue::{self, QueueItemSource};
 use crate::repo::RepoManager;
 use crate::tickets::{Ticket, TicketSyncer};
@@ -212,7 +212,7 @@ pub fn needs_you_and_resources_at(
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<(NeedsYou, Vec<ResourceWait>)> {
     let waits = gather(conn, config, collect_waits)?;
-    Ok(entries_of(conn, config, waits, now, alive))
+    Ok(entries_of(conn, config, None, waits, now, alive))
 }
 
 /// [`needs_you_at`], but it fails when any source fails, so a request is never missing from it:
@@ -224,7 +224,20 @@ pub fn try_needs_you_at(
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<NeedsYou> {
     let waits = gather(conn, config, try_collect_waits)?;
-    Ok(entries_of(conn, config, waits, now, alive).0)
+    Ok(entries_of(conn, config, None, waits, now, alive).0)
+}
+
+/// [`try_needs_you_at`] with the watch mode `mode` in force at `now`, which the caller has read,
+/// so the poll reads it once.
+pub fn try_needs_you_in_mode(
+    conn: &Connection,
+    config: &Config,
+    mode: &WatchModeStatus,
+    now: chrono::DateTime<chrono::Utc>,
+    alive: &dyn Fn(u32) -> bool,
+) -> Result<NeedsYou> {
+    let waits = gather(conn, config, try_collect_waits)?;
+    Ok(entries_of(conn, config, Some(mode), waits, now, alive).0)
 }
 
 /// The person requests of `waits`, each with what it is about and its handling, and the resource
@@ -233,19 +246,13 @@ pub fn try_needs_you_at(
 fn entries_of(
     conn: &Connection,
     config: &Config,
+    mode: Option<&WatchModeStatus>,
     waits: Vec<(Subject, Wait)>,
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> (NeedsYou, Vec<ResourceWait>) {
-    let mut people = Vec::new();
-    let mut resources = Vec::new();
-    for (_, wait) in waits {
-        match wait {
-            Wait::Person(request) => people.push(request),
-            Wait::Resource(resource) => resources.push(resource),
-        }
-    }
-    let handlings = handlings(conn, config, &people, now, alive);
+    let (people, resources) = split_waits(waits);
+    let handlings = handlings(conn, config, mode, &people, now, alive);
     let requests = people
         .into_iter()
         .zip(handlings)
@@ -258,16 +265,45 @@ fn entries_of(
     (NeedsYou { requests }, resources)
 }
 
+/// The person requests and the resource waits of `waits`.
+fn split_waits(waits: Vec<(Subject, Wait)>) -> (Vec<PersonRequest>, Vec<ResourceWait>) {
+    let mut people = Vec::new();
+    let mut resources = Vec::new();
+    for (_, wait) in waits {
+        match wait {
+            Wait::Person(request) => people.push(request),
+            Wait::Resource(resource) => resources.push(resource),
+        }
+    }
+    (people, resources)
+}
+
+/// The handling of each of `requests`; fails when it can't be read.
+fn try_handlings(
+    conn: &Connection,
+    config: &Config,
+    mode: Option<&WatchModeStatus>,
+    requests: &[PersonRequest],
+    now: chrono::DateTime<chrono::Utc>,
+    alive: &dyn Fn(u32) -> bool,
+) -> Result<Vec<AgentHandling>> {
+    let refs: Vec<&PersonRequest> = requests.iter().collect();
+    match mode {
+        Some(mode) => handling_in_mode(conn, config, mode, &refs, now, alive),
+        None => handling_for(conn, config, &refs, now, alive),
+    }
+}
+
 /// The handling of each of `requests`, or the person's for each when it can't be read.
 fn handlings(
     conn: &Connection,
     config: &Config,
+    mode: Option<&WatchModeStatus>,
     requests: &[PersonRequest],
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Vec<AgentHandling> {
-    let refs: Vec<&PersonRequest> = requests.iter().collect();
-    match handling_for(conn, config, &refs, now, alive) {
+    match try_handlings(conn, config, mode, requests, now, alive) {
         Ok(handlings) => handlings,
         Err(e) => {
             tracing::warn!("reading whether an agent handles each request failed: {e}");
@@ -283,18 +319,12 @@ pub fn agent_handling_by_item(
     config: &Config,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<std::collections::HashMap<String, AgentHandling>> {
-    let requests: Vec<PersonRequest> = gather(conn, config, try_collect_waits)?
-        .into_iter()
-        .filter_map(|(_, wait)| match wait {
-            Wait::Person(request) => Some(request),
-            Wait::Resource(_) => None,
-        })
-        .collect();
-    let refs: Vec<&PersonRequest> = requests.iter().collect();
-    let handlings = handling_for(
+    let (requests, _) = split_waits(gather(conn, config, try_collect_waits)?);
+    let handlings = try_handlings(
         conn,
         config,
-        &refs,
+        None,
+        &requests,
         now,
         &crate::process_utils::pid_is_alive,
     )?;
@@ -306,6 +336,19 @@ pub fn agent_handling_by_item(
             _ => None,
         })
         .collect())
+}
+
+/// [`agent_handling_by_item`], or an empty map when a source fails (logged), so the items are
+/// listed all the same.
+pub fn agent_handling_by_item_or_empty(
+    conn: &Connection,
+    config: &Config,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::collections::HashMap<String, AgentHandling> {
+    agent_handling_by_item(conn, config, now).unwrap_or_else(|e| {
+        tracing::warn!("reading whether an agent handles each item failed: {e}");
+        Default::default()
+    })
 }
 
 /// What `request` is about, from its subject.

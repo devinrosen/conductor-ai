@@ -41,15 +41,11 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
     };
     // Whether an agent handles each item's request (#4473); without it the items are listed all
     // the same.
-    let handling = conductor_core::needs_you::agent_handling_by_item(
+    let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
         &conductor.conn,
         &conductor.config,
         chrono::Utc::now(),
-    )
-    .unwrap_or_else(|e| {
-        tracing::warn!("reading whether an agent handles each item failed: {e}");
-        Default::default()
-    });
+    );
     let mut json = queue::status_json_with(&entries, &runner, &mode, &handling);
     json["finished_hidden"] = (total - entries.len()).into();
     match serde_json::to_string_pretty(&json) {

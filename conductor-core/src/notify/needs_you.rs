@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::db::query_collect;
-use crate::error::Result;
-use crate::needs_you::{try_needs_you_at, NeedsYouEntry};
+use crate::error::{ConductorError, Result};
+use crate::needs_you::{try_needs_you_in_mode, NeedsYouEntry};
 use crate::queue::watch::{current_mode, NotifyMode, WatchModeStatus, OFF};
 use crate::waits::{PersonRequestKind, Subject};
 
@@ -170,17 +170,39 @@ fn waiting_body(entry: &NeedsYouEntry, label: &str) -> String {
     body
 }
 
-/// The `needs_you.waiting` event of `fields`.
-fn waiting_event(fields: &BTreeMap<String, String>, now: DateTime<Utc>) -> Event {
-    let mut fields = fields.clone();
+/// An event of `kind` with `fields` and the `title`, `body` and `timestamp` fields every
+/// `needs_you.*` event has.
+fn event(
+    kind: &str,
+    severity: Severity,
+    title: String,
+    body: String,
+    mut fields: BTreeMap<String, String>,
+    now: DateTime<Utc>,
+) -> Event {
+    fields.insert("title".into(), title.clone());
+    fields.insert("body".into(), body.clone());
     fields.insert("timestamp".into(), now.to_rfc3339());
     Event {
-        kind: catalog::NEEDS_YOU_WAITING.into(),
-        title: fields.get("title").cloned().unwrap_or_default(),
-        body: fields.get("body").cloned().unwrap_or_default(),
-        severity: Severity::Warning,
+        kind: kind.into(),
+        title,
+        body,
+        severity,
         fields: fields.into_iter().collect(),
     }
+}
+
+/// The `needs_you.waiting` event of `fields`.
+fn waiting_event(fields: &BTreeMap<String, String>, now: DateTime<Utc>) -> Event {
+    let text = |name: &str| fields.get(name).cloned().unwrap_or_default();
+    event(
+        catalog::NEEDS_YOU_WAITING,
+        Severity::Warning,
+        text("title"),
+        text("body"),
+        fields.clone(),
+        now,
+    )
 }
 
 /// The `needs_you.waiting` event of `entry`, keyed `key`, at `now`.
@@ -202,18 +224,14 @@ pub fn needs_you_done_event(
     let mut fields = fields.clone();
     let label = fields.get("label").cloned().unwrap_or_default();
     fields.insert("waiting_at".into(), waiting_at.to_string());
-    fields.insert("timestamp".into(), now.to_rfc3339());
-    let title = format!("Done \u{b7} {label}");
-    let body = format!("{label} needs you no more.");
-    fields.insert("title".into(), title.clone());
-    fields.insert("body".into(), body.clone());
-    Event {
-        kind: catalog::NEEDS_YOU_DONE.into(),
-        title,
-        body,
-        severity: Severity::Info,
-        fields: fields.into_iter().collect(),
-    }
+    event(
+        catalog::NEEDS_YOU_DONE,
+        Severity::Info,
+        format!("Done \u{b7} {label}"),
+        format!("{label} needs you no more."),
+        fields,
+        now,
+    )
 }
 
 /// The summary at the end of the mode `mode`, with `notify = none`: `count` requests wait.
@@ -228,29 +246,25 @@ pub fn needs_you_summary_event(
     } else {
         format!("{count} requests")
     };
-    let title = format!("Needs you \u{b7} {requests}");
-    let body = format!("The watch mode `{mode}` ended: {requests} wait for you.");
     let fields: BTreeMap<String, String> = [
         ("kind", SUMMARY_KIND.to_string()),
-        ("label", requests),
-        ("title", title.clone()),
-        ("body", body.clone()),
+        ("label", requests.clone()),
         ("url", web_url.to_string()),
         ("left_by_agent", "false".to_string()),
         ("key", format!("summary|{mode}")),
         ("count", count.to_string()),
-        ("timestamp", now.to_rfc3339()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-    Event {
-        kind: catalog::NEEDS_YOU_WAITING.into(),
-        title,
-        body,
-        severity: Severity::Warning,
-        fields: fields.into_iter().collect(),
-    }
+    event(
+        catalog::NEEDS_YOU_WAITING,
+        Severity::Warning,
+        format!("Needs you \u{b7} {requests}"),
+        format!("The watch mode `{mode}` ended: {requests} wait for you."),
+        fields,
+        now,
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -271,7 +285,9 @@ fn claim_waiting(
         "DELETE FROM needs_you_notices WHERE done_at < :before",
         named_params! { ":before": rfc3339(now - Duration::days(KEEP_DONE_DAYS)) },
     )?;
-    let fields = serde_json::to_string(fields).unwrap_or_else(|_| "{}".into());
+    let fields = serde_json::to_string(fields).map_err(|e| {
+        ConductorError::InvalidInput(format!("the fields of the notice of {key}: {e}"))
+    })?;
     let changed = conn.execute(
         "INSERT INTO needs_you_notices (key, kind, fields, left_by_agent, waiting_at) \
          VALUES (:key, :kind, :fields, :left, :at) \
@@ -289,9 +305,26 @@ fn claim_waiting(
     Ok(changed == 1)
 }
 
-/// A request told of and not yet done: its key, fields and when it was told of.
+/// Claim the notice of `entry`'s request `key`. The fields it is told of with and whether an
+/// agent left it, for the one process that won the claim.
+fn claim_told(
+    conn: &Connection,
+    key: &str,
+    entry: &NeedsYouEntry,
+    web_url: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<(BTreeMap<String, String>, bool)>> {
+    let fields = waiting_fields(entry, key, web_url);
+    let left = entry.handling.left_by_agent;
+    let kind = entry.request.kind.as_str();
+    Ok(claim_waiting(conn, key, kind, &fields, left, now)?.then_some((fields, left)))
+}
+
+/// A request told of and not yet done: its key, fields and when it was told of. `kind` and
+/// `left_by_agent` are the columns' values, which `fields` takes over.
 struct OpenNotice {
     key: String,
+    left_by_agent: bool,
     fields: BTreeMap<String, String>,
     waiting_at: String,
 }
@@ -299,14 +332,29 @@ struct OpenNotice {
 fn open_notices(conn: &Connection) -> Result<Vec<OpenNotice>> {
     query_collect(
         conn,
-        "SELECT key, fields, waiting_at FROM needs_you_notices WHERE done_at IS NULL",
+        "SELECT key, kind, fields, left_by_agent, waiting_at FROM needs_you_notices \
+         WHERE done_at IS NULL",
         [],
         |r| {
-            let fields: String = r.get(1)?;
+            let key: String = r.get(0)?;
+            let kind: String = r.get(1)?;
+            let stored: String = r.get(2)?;
+            let left_by_agent: bool = r.get(3)?;
+            // A row that can't be read still gets its `needs_you.done`, with what the columns
+            // and the key tell.
+            let mut fields: BTreeMap<String, String> = serde_json::from_str(&stored)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("the fields of the notice of {key} can't be read: {e}");
+                    BTreeMap::new()
+                });
+            fields.insert("key".into(), key.clone());
+            fields.insert("kind".into(), kind);
+            fields.insert("left_by_agent".into(), left_by_agent.to_string());
             Ok(OpenNotice {
-                key: r.get(0)?,
-                fields: serde_json::from_str(&fields).unwrap_or_default(),
-                waiting_at: r.get(2)?,
+                key,
+                left_by_agent,
+                fields,
+                waiting_at: r.get(4)?,
             })
         },
     )
@@ -334,13 +382,8 @@ struct SeenMode {
     notify: NotifyMode,
 }
 
-fn seen_mode(
-    conn: &Connection,
-    config: &Config,
-    mode: &WatchModeStatus,
-    now: DateTime<Utc>,
-) -> Result<SeenMode> {
-    let set_at = crate::queue::watch::modes::current_set_at(conn, &config.watch_modes(), now)?;
+fn seen_mode(conn: &Connection, mode: &WatchModeStatus) -> Result<SeenMode> {
+    let set_at = crate::queue::watch::modes::current_set_at(conn, mode)?;
     let instance = match set_at {
         Some(set_at) if mode.mode != OFF => format!("{}|{set_at}", mode.mode),
         _ => OFF.to_string(),
@@ -360,11 +403,18 @@ fn read_last_mode(conn: &Connection) -> Result<Option<SeenMode>> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+    Ok(value.and_then(|v| match serde_json::from_str(&v) {
+        Ok(seen) => Some(seen),
+        Err(e) => {
+            tracing::warn!("the last watch mode a poll saw can't be read ({e}): it is seen as new");
+            None
+        }
+    }))
 }
 
 fn write_last_mode(conn: &Connection, seen: &SeenMode) -> Result<()> {
-    let value = serde_json::to_string(seen).unwrap_or_default();
+    let value = serde_json::to_string(seen)
+        .map_err(|e| ConductorError::InvalidInput(format!("the last watch mode seen: {e}")))?;
     conn.execute(
         "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES (:key, :value)",
         named_params! { ":key": LAST_MODE_KEY, ":value": value },
@@ -465,8 +515,8 @@ impl NeedsYouNotifier {
         now: DateTime<Utc>,
         alive: &dyn Fn(u32) -> bool,
     ) -> Result<Vec<NeedsYouFired>> {
-        let needs = try_needs_you_at(conn, config, now, alive)?;
         let mode = current_mode(conn, &config.watch_modes(), now)?;
+        let needs = try_needs_you_in_mode(conn, config, &mode, now, alive)?;
         let web_url = config.notifications.web_url.clone().unwrap_or_default();
         let fire = |event: &Event, key: &str, event_type: &str| {
             hooks
@@ -482,26 +532,28 @@ impl NeedsYouNotifier {
             .collect();
 
         // The end of a mode with `notify = none`: one summary of what waits.
-        let seen = seen_mode(conn, config, &mode, now)?;
+        let seen = seen_mode(conn, &mode)?;
         let last = read_last_mode(conn)?;
-        if last.as_ref() != Some(&seen) {
-            write_last_mode(conn, &seen)?;
-        }
-        if let Some(last) =
-            last.filter(|last| last.instance != seen.instance && last.notify == NotifyMode::None)
+        if let Some(last) = last
+            .as_ref()
+            .filter(|last| last.instance != seen.instance && last.notify == NotifyMode::None)
         {
             let claim = format!("{MODE_END_CLAIM_TYPE}|{}", last.instance);
-            if try_claim_notification(conn, &claim, MODE_END_CLAIM_TYPE)? {
+            let claimed =
+                try_claim_notification(conn, &claim, MODE_END_CLAIM_TYPE).inspect_err(|e| {
+                    tracing::warn!(
+                        "the end of the watch mode {} isn't told of: {e}",
+                        last.instance
+                    )
+                })?;
+            if claimed {
                 let mut count = 0;
                 for (key, entry) in &entries {
                     if !entry.request.needs_person_at(now) || entry.handling.in_agent_hands {
                         continue;
                     }
-                    let fields = waiting_fields(entry, key, &web_url);
-                    let left = entry.handling.left_by_agent;
-                    let kind = entry.request.kind.as_str();
                     // The summary is its notice: it isn't told of again on its own.
-                    if claim_waiting(conn, key, kind, &fields, left, now)? {
+                    if claim_told(conn, key, entry, &web_url, now)?.is_some() {
                         count += 1;
                         self.told.insert(key.clone());
                     }
@@ -522,6 +574,10 @@ impl NeedsYouNotifier {
                 }
             }
         }
+        // Remembered only once the end is told of: a poll that failed before retries it.
+        if last.as_ref() != Some(&seen) {
+            write_last_mode(conn, &seen)?;
+        }
 
         // Waiting: what the mode lets through.
         for (key, entry) in &entries {
@@ -536,9 +592,7 @@ impl NeedsYouNotifier {
             if !tell {
                 continue;
             }
-            let fields = waiting_fields(entry, key, &web_url);
-            let left = entry.handling.left_by_agent;
-            if claim_waiting(conn, key, entry.request.kind.as_str(), &fields, left, now)? {
+            if let Some((fields, left)) = claim_told(conn, key, entry, &web_url, now)? {
                 let event = waiting_event(&fields, now);
                 fire(
                     &event,
@@ -572,8 +626,7 @@ impl NeedsYouNotifier {
                 fired.push(NeedsYouFired {
                     event: catalog::NEEDS_YOU_DONE,
                     key: notice.key.clone(),
-                    left_by_agent: notice.fields.get("left_by_agent").map(String::as_str)
-                        == Some("true"),
+                    left_by_agent: notice.left_by_agent,
                     count: None,
                 });
             }

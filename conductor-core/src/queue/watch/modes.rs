@@ -650,10 +650,8 @@ pub fn current_mode(
 /// for `off` (#4473).
 pub(crate) fn current_set_at(
     conn: &Connection,
-    modes: &WatchModes,
-    now: DateTime<Utc>,
+    status: &WatchModeStatus,
 ) -> Result<Option<String>> {
-    let status = current_mode(conn, modes, now)?;
     if status.mode == OFF {
         return Ok(None);
     }

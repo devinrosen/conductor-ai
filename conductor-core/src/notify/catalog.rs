@@ -566,93 +566,60 @@ const CONDUCTOR_BUSY_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
-const NEEDS_YOU_WAITING_FIELDS: &[EventField] = &[
-    f(
-        "kind",
-        "The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none`",
-    ),
-    f(
-        "label",
-        "What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests",
-    ),
-    maybe("repo", "The repo's slug, when the request has one"),
-    maybe(
-        "repo_slug",
-        "The same as `repo`; a repo's trusted hooks match on it",
-    ),
-    maybe(
-        "ticket",
-        "The ticket's number or key, when the request has one",
-    ),
-    maybe("run_id", "The run that asks, when there is one"),
-    maybe("gate_step_id", "The gate's step, when a gate asks"),
-    f(
-        "title",
-        "The notification's title, e.g. `Needs you · Failed: alpha#12`",
-    ),
-    f(
-        "body",
-        "The notification's text: what the person is asked to do",
-    ),
-    f(
-        "url",
-        "The request's ticket, else `[notifications] web_url`; empty when neither",
-    ),
-    f(
-        "left_by_agent",
-        "`true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false`",
-    ),
-    f(
-        "key",
-        "The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind",
-    ),
-    maybe("count", "`summary`: how many requests wait"),
-    TIMESTAMP,
-];
+/// The fields both `needs_you.*` events have, then `$extra`, then `timestamp`.
+macro_rules! needs_you_fields {
+    ($($extra:expr),*) => {
+        &[
+        f(
+            "kind",
+            "The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none`",
+        ),
+        f(
+            "label",
+            "What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests",
+        ),
+        maybe("repo", "The repo's slug, when the request has one"),
+        maybe(
+            "repo_slug",
+            "The same as `repo`; a repo's trusted hooks match on it",
+        ),
+        maybe(
+            "ticket",
+            "The ticket's number or key, when the request has one",
+        ),
+        maybe("run_id", "The run that asks, when there is one"),
+        maybe("gate_step_id", "The gate's step, when a gate asks"),
+        f(
+            "title",
+            "The notification's title, e.g. `Needs you · Failed: alpha#12`",
+        ),
+        f(
+            "body",
+            "The notification's text: what the person is asked to do",
+        ),
+        f(
+            "url",
+            "The request's ticket, else `[notifications] web_url`; empty when neither",
+        ),
+        f(
+            "left_by_agent",
+            "`true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false`",
+        ),
+        f(
+            "key",
+            "The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind",
+        ),
+            $($extra,)*
+            TIMESTAMP,
+        ]
+    };
+}
 
-const NEEDS_YOU_DONE_FIELDS: &[EventField] = &[
-    f(
-        "kind",
-        "The request's kind, as `GET /api/needs-you` gives it, e.g. `failed` or `plan_decisions`; `summary` for the notice at the end of a mode with `notify = none`",
-    ),
-    f(
-        "label",
-        "What the request is about: `<repo>#<n>`, else the run that asks, else its subject's ID; for `summary`, how many requests",
-    ),
-    maybe("repo", "The repo's slug, when the request has one"),
-    maybe(
-        "repo_slug",
-        "The same as `repo`; a repo's trusted hooks match on it",
-    ),
-    maybe(
-        "ticket",
-        "The ticket's number or key, when the request has one",
-    ),
-    maybe("run_id", "The run that asks, when there is one"),
-    maybe("gate_step_id", "The gate's step, when a gate asks"),
-    f(
-        "title",
-        "The notification's title, e.g. `Needs you · Failed: alpha#12`",
-    ),
-    f(
-        "body",
-        "The notification's text: what the person is asked to do",
-    ),
-    f(
-        "url",
-        "The request's ticket, else `[notifications] web_url`; empty when neither",
-    ),
-    f(
-        "left_by_agent",
-        "`true` when an agent watched the request and gave it back (`queue wait --ignore`) or ran out of `[queue] agent_minutes`, else `false`",
-    ),
-    f(
-        "key",
-        "The request's key, the same in both events: made of its gate's step, else the agent run that asks, else its subject and kind",
-    ),
-    f("waiting_at", "RFC 3339 time the request was told of"),
-    TIMESTAMP,
-];
+const NEEDS_YOU_WAITING_FIELDS: &[EventField] =
+    needs_you_fields!(maybe("count", "`summary`: how many requests wait"));
+
+const NEEDS_YOU_DONE_FIELDS: &[EventField] =
+    needs_you_fields!(f("waiting_at", "RFC 3339 time the request was told of"));
 
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,

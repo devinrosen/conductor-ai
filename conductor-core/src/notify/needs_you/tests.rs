@@ -366,3 +366,56 @@ fn the_events_carry_the_requests_fields() {
     assert_eq!(summary.fields["kind"], "summary");
     assert_eq!(summary.fields["count"], "3");
 }
+
+#[test]
+fn a_notice_whose_stored_fields_cant_be_read_still_fires_done_with_its_key_and_kind() {
+    let conn = setup_db();
+    let config = config(None);
+    let (_, since, _checkout) = gated_item(&conn, &config);
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 1)),
+        [waiting("gate|g1-gate", false)]
+    );
+    conn.execute("UPDATE needs_you_notices SET fields = 'not json'", [])
+        .unwrap();
+    let open = open_notices(&conn).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].fields["key"], "gate|g1-gate");
+    assert_eq!(open[0].fields["kind"], open_kind(&conn));
+    assert_eq!(open[0].fields["left_by_agent"], "false");
+    answer_gate(&conn);
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(since, 2)),
+        [done("gate|g1-gate", false)]
+    );
+}
+
+fn open_kind(conn: &Connection) -> String {
+    conn.query_row("SELECT kind FROM needs_you_notices", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn the_last_mode_seen_is_kept_when_a_poll_fails_before_its_end_is_told_of() {
+    let conn = setup_db();
+    let config = config(Some(NotifyMode::None));
+    let modes = config.watch_modes();
+    crate::queue::watch::modes::store_mode(&conn, &modes, "night", None, t0()).unwrap();
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    assert!(poll(&mut n, &conn, &config, &store, minutes(t0(), 1)).is_empty());
+    let before = read_last_mode(&conn).unwrap();
+    crate::queue::watch::modes::store_mode(&conn, &modes, "off", None, minutes(t0(), 2)).unwrap();
+    // The claim of the mode's end can't be written, so the poll fails.
+    conn.execute_batch("ALTER TABLE notification_log RENAME TO notification_log_gone")
+        .unwrap();
+    assert!(poll(&mut n, &conn, &config, &store, minutes(t0(), 3)).is_empty());
+    assert_eq!(read_last_mode(&conn).unwrap(), before);
+    conn.execute_batch("ALTER TABLE notification_log_gone RENAME TO notification_log")
+        .unwrap();
+    // The next poll sees the mode end and records it.
+    assert!(poll(&mut n, &conn, &config, &store, minutes(t0(), 4)).is_empty());
+    assert_ne!(read_last_mode(&conn).unwrap(), before);
+}
