@@ -45,6 +45,10 @@
 //! command's output shows how far it is ([`progress`]). Skipped, replayed and deferred checks
 //! and `--summary` print none.
 //!
+//! Live output (#4472): each command's output is also copied to stderr as it comes, after a
+//! header line, every line prefixed with `| ` ([`echo`]), and verify's warnings are printed again
+//! after it. The spool files, the result and stdout don't change.
+//!
 //! Skipping (#4116): a stage whose covered files haven't changed since it passed is not run
 //! again ([`memo`]). Only a pass on a clean, unmoved tree with no untracked covered file is
 //! remembered, with the commit it ran on, a hash of what decides the checks (conductor's
@@ -86,6 +90,7 @@
 //! Nothing else is ever skipped this way.
 
 pub mod acceptance;
+mod echo;
 pub mod evidence;
 pub mod exec;
 pub mod flaky;
@@ -335,7 +340,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
 }
 
 /// [`run_verify`], with its progress lines going to `progress`.
-fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
+fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcome {
     let tested = Tested::read(&opts.repo);
     let mut common = Common {
         load_at_start: load_avg_1m(),
@@ -356,7 +361,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         Err(e) => return config_error(opts, &tested, common, &e),
     };
     for w in &plan.warnings {
-        eprintln!("WARNING: {w}");
+        progress.warn(w);
     }
     let (passed, passed_warning) = passed::resolve(
         opts.passed_suites.as_deref(),
@@ -365,7 +370,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         opts.run_id.as_deref(),
     );
     if let Some(w) = passed_warning {
-        eprintln!("WARNING: {w}");
+        progress.warn(&w);
     }
     let logs = match tempfile::tempdir() {
         Ok(d) => d,
@@ -528,7 +533,8 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
                 !stage_common.tested_sha.is_empty(),
                 stage_memo.as_ref(),
             ) {
-                eprintln!("WARNING: could not keep the {stage} result: {e}");
+                run.progress
+                    .warn(&format!("could not keep the {stage} result: {e}"));
             }
         }
         stopped = rec.failed();
@@ -846,18 +852,22 @@ impl Run<'_> {
 
     /// Run `spec`; a cancel marks the run cancelled.
     fn exec(&mut self, spec: &Spec) -> Ended {
-        let ended = exec::run_watched(spec, &mut self.progress).unwrap_or_else(|e| {
-            let (Capture::Merged(p) | Capture::Split { err: p, .. }) = &spec.capture;
-            if let Err(we) = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program))
-            {
-                eprintln!(
-                    "WARNING: `{}` could not run ({e}), and the reason could not be kept in {}: {we}",
-                    spec.program,
-                    p.display()
-                );
+        let ended = match exec::run_watched(spec, &mut self.progress) {
+            Ok(ended) => ended,
+            Err(e) => {
+                let (Capture::Merged(p) | Capture::Split { err: p, .. }) = &spec.capture;
+                if let Err(we) =
+                    std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program))
+                {
+                    self.progress.warn(&format!(
+                        "`{}` could not run ({e}), and the reason could not be kept in {}: {we}",
+                        spec.program,
+                        p.display()
+                    ));
+                }
+                Ended::NotStarted
             }
-            Ended::NotStarted
-        });
+        };
         if ended == Ended::Cancelled || exec::cancelled() {
             self.cancelled = true;
         } else if !ended.success() && self.disk_full.is_none() && full_disk_in(&spec.capture) {
@@ -896,10 +906,10 @@ impl Run<'_> {
         let before = match tripwire::real_schema_versions() {
             Ok(r) => Some(r),
             Err(e) => {
-                eprintln!(
-                    "WARNING: could not read the schema versions of {} ({e}); the schema tripwire is off",
+                self.progress.warn(&format!(
+                    "could not read the schema versions of {} ({e}); the schema tripwire is off",
                     tripwire::real_db_path().display()
-                );
+                ));
                 None
             }
         };
@@ -1521,10 +1531,10 @@ impl Run<'_> {
         let Some(merge_base) = self.plan.merge_base.clone() else {
             // Diffing against HEAD would list only uncommitted changes and select no tests.
             if !passed.is_empty() {
-                eprintln!(
-                    "WARNING: no merge base with {}; changed tests can't be selected for the flaky rerun",
+                self.progress.warn(&format!(
+                    "no merge base with {}; changed tests can't be selected for the flaky rerun",
                     self.opts.base
-                );
+                ));
                 rec.skip(
                     NAME,
                     "not run: no merge base with the base branch; changed tests can't be selected",
@@ -1543,6 +1553,11 @@ impl Run<'_> {
             }
             let (names, failed) =
                 flaky::changed_tests(&self.opts.repo, krate, &merge_base, &self.plan.changed);
+            for f in &failed {
+                self.progress.warn(&format!(
+                    "git diff failed for {f}; its changed tests can't be selected"
+                ));
+            }
             diff_failed.extend(failed);
             if names.is_empty() {
                 continue;
