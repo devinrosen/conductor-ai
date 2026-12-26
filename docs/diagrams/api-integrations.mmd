@@ -11,11 +11,6 @@ graph LR
             R3["GET /api/worktrees/{id}"]
         end
 
-        subgraph SessionAPI["Sessions (same machine only)"]
-            S1["POST /api/repos/{id}/sessions"]
-            S2["GET /api/sessions/{handle}"]
-        end
-
         subgraph WorkflowAPI["Workflow Runs"]
             WF1["GET /api/workflows/runs"]
             WF2["GET /api/workflows/runs/{id}"]
@@ -44,15 +39,13 @@ graph LR
         RM["RepoManager"]
         WM["WorktreeManager"]
         AM["AgentManager"]
-        SES["session"]
         WF["workflow"]
     end
 
-    APP -->|"HTTP REST"| RepoAPI & SessionAPI & WorkflowAPI & AgentAPI
+    APP -->|"HTTP REST"| RepoAPI & WorkflowAPI & AgentAPI
     APP -->|"SSE stream"| E1
 
     RepoAPI --> RM & WM
-    SessionAPI --> SES
     WorkflowAPI --> WF
     AgentAPI --> AM
     E1 -->|"EventBus broadcast"| APP
