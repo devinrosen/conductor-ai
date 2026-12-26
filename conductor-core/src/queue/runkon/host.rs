@@ -26,7 +26,8 @@ use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
     PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
-    RunResume, RunStart, RunVerdict, SendBackReason, SendBackStart, StartGate, StartVerdict,
+    ResumeReason, RunResume, RunStart, RunVerdict, SendBackReason, SendBackStart, StartGate,
+    StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
 
@@ -57,6 +58,7 @@ use crate::queue::priority::{
 };
 use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer};
 use crate::queue::release_wait::waiting_text;
+use crate::queue::run_ops::tree_is_held;
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
     merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
@@ -2734,6 +2736,13 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             if let Some(refusal) = crate::workflow::dismissed_run_refusal(&run) {
                 return Err(QueueError::host(refusal));
             }
+        }
+        // A person's retry of an item whose run still goes on (#4501): the run is the item's
+        // again, and a second engine would kill the running step's agent and run it twice.
+        let retried = matches!(resume.reason, ResumeReason::Retried { .. });
+        if retried && tree_is_held(&conn, run_id, self.now()).map_err(host_error)? {
+            tracing::info!("queue: run {run_id} still runs; the retry starts no second process");
+            return Ok(());
         }
         self.launcher
             .resume_run(&conn, run_id, resume)

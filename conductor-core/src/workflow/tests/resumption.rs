@@ -1326,6 +1326,141 @@ fn test_resume_runs_second_occurrence_of_repeated_step_name() {
     assert_eq!(a_steps[1].status, WorkflowStepStatus::Completed);
 }
 
+/// A child run's pause by `by`, as its `blocked_on` holds it and runkon's recompute copies it onto
+/// the parent.
+fn paused_in(run_id: &str, by: &str) -> String {
+    serde_json::to_string(&crate::workflow::WaitingOn::Paused {
+        run_id: run_id.into(),
+        by: by.into(),
+        reason: None,
+        step: "fix".into(),
+        since: "2026-12-26T12:31:26+00:00".into(),
+    })
+    .unwrap()
+}
+
+/// `(status, blocked_on)` of the run `id`.
+fn status_and_wait(conn: &Connection, id: &str) -> (String, Option<String>) {
+    conn.query_row(
+        "SELECT status, blocked_on FROM workflow_runs WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// #4501: a parent resumed from the step that calls a child paused by the queue's cost cap. The
+/// old child stays `waiting` on the pause, and at the fresh child's first status write runkon's
+/// ancestor recompute shows that pause on the parent again, while the fresh child runs. Once
+/// [`crate::workflow::end_replaced_children`] ended the old child, the parent shows no pause.
+#[test]
+fn a_replaced_child_no_longer_shows_its_pause_on_the_parent() {
+    use runkon_flow::traits::persistence::prelude::*;
+    use std::sync::Mutex;
+
+    const CAP: &str = crate::queue::watch::cost_cap::COST_CAP_BY;
+    let conn = crate::test_helpers::create_test_conn_fk_off();
+    for (id, name, status) in [
+        ("root", "ticket-to-pr", "waiting"),
+        ("old", "iterate-pr", "waiting"),
+        ("fresh1", "iterate-pr", "pending"),
+        ("fresh2", "iterate-pr", "pending"),
+    ] {
+        crate::test_helpers::insert_test_wf_run(&conn, id, name, status, None);
+    }
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'root' WHERE id = 'old'",
+        [],
+    )
+    .unwrap();
+    let paused = paused_in("old", CAP);
+    conn.execute(
+        "UPDATE workflow_runs SET blocked_on = ?1 WHERE id IN ('root', 'old')",
+        [&paused],
+    )
+    .unwrap();
+    crate::test_helpers::insert_test_wf_step(
+        &conn,
+        "old-fix",
+        "old",
+        "fix",
+        "actor",
+        "waiting",
+        0,
+        "2026-12-26T12:30:00Z",
+        None,
+        None,
+    );
+    let shared = Arc::new(Mutex::new(conn));
+    let store =
+        crate::workflow::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(
+            Arc::clone(&shared),
+        );
+    let now = chrono::Utc::now();
+    // As the engine does on the resume: the parent runs, then starts a fresh child.
+    let resume_with = |fresh: &str| {
+        store
+            .update_run_status("root", WorkflowRunStatus::Running, None, None, now)
+            .unwrap();
+        shared
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'root' WHERE id = ?1",
+                [fresh],
+            )
+            .unwrap();
+        store
+            .update_run_status(fresh, WorkflowRunStatus::Running, None, None, now)
+            .unwrap();
+    };
+
+    // Without the old child ended, the parent shows its pause again: the bug.
+    resume_with("fresh1");
+    let (status, shown) = status_and_wait(&shared.lock().unwrap(), "root");
+    assert_eq!(status, "waiting");
+    let shown = shown.expect("the parent shows a wait");
+    assert!(shown.contains(CAP) && shown.contains("\"old\""), "{shown}");
+
+    let reason = crate::workflow::replaced_on_resume_msg(Some("workflow:iterate-pr"));
+    let ended = crate::workflow::end_replaced_children(
+        &shared.lock().unwrap(),
+        "root",
+        &|name| name == "iterate-pr",
+        &reason,
+    )
+    .unwrap();
+    assert_eq!(ended, 1, "only the waiting child of the replaced workflow");
+    resume_with("fresh2");
+
+    let conn = shared.lock().unwrap();
+    assert_eq!(
+        status_and_wait(&conn, "root"),
+        ("running".to_string(), None),
+        "the parent shows what it does now"
+    );
+    assert_eq!(status_and_wait(&conn, "old"), ("cancelled".to_string(), None));
+    let (error, ended_at): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT error, ended_at FROM workflow_runs WHERE id = 'old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(error.as_deref(), Some(reason.as_str()));
+    assert!(ended_at.is_some());
+    let step: String = conn
+        .query_row(
+            "SELECT status FROM workflow_run_steps WHERE id = 'old-fix'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(step, "failed");
+    // The fresh child that already runs isn't touched.
+    assert_eq!(status_and_wait(&conn, "fresh1").0, "running");
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end: resuming a parent whose `call workflow` child failed (#3211).
 // runkon 0.8.2 gives an exhausted loop a fresh budget on resume (runkon#133),
@@ -1608,6 +1743,105 @@ mod child_resume {
         assert_eq!(children.len(), 2, "restart must start a new child run");
         assert_eq!(children[1].1, "completed");
         assert!(f.ws.path().join("after-ran").exists());
+    }
+
+    /// After the failed first run, make it a run paused by `by` inside its child, before the
+    /// child's step `check`, and fix the cause: the child waits paused, the root shows that wait as
+    /// runkon's recompute does, and the root's `workflow:loop-child` step waits on the child.
+    /// Returns the root and the child.
+    fn paused_in_child(f: &Fixture, by: &str) -> (Connection, String, String) {
+        assert!(!run_parent(f).all_succeeded, "first run must fail");
+        let conn = crate::db::open_database(&f.db_path).unwrap();
+        let root = parent_run_id(&conn);
+        let child = child_runs(&conn)[0].0.clone();
+        let paused = serde_json::to_string(&crate::workflow::WaitingOn::Paused {
+            run_id: child.clone(),
+            by: by.into(),
+            reason: None,
+            step: "check".into(),
+            since: chrono::Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?1, ended_at = NULL, \
+             error = NULL, result_summary = NULL, owner_token = NULL, lease_until = NULL \
+             WHERE id IN (?2, ?3)",
+            rusqlite::params![paused, root, child],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'waiting', step_error = NULL, \
+             ended_at = NULL WHERE workflow_run_id = ?1 AND step_name = 'workflow:loop-child'",
+            [&root],
+        )
+        .unwrap();
+        std::fs::remove_file(f.ws.path().join("broken")).unwrap();
+        (conn, root, child)
+    }
+
+    /// `(status, blocked_on)` of the run `id`.
+    fn state_of(conn: &Connection, id: &str) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT status, blocked_on FROM workflow_runs WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn resume(f: &Fixture, root: &str, from_step: Option<&str>) -> crate::workflow::WorkflowResult {
+        let input = make_resume_input(make_resume_config(), root, &f.db_path, from_step, false);
+        resume_workflow(&input).expect("resume should run")
+    }
+
+    /// The queue's retry of an item parked at the cost cap (#4501): the root resumes from the
+    /// step that calls the paused child. The old child ends, so nothing shows its pause.
+    #[test]
+    fn a_resume_from_the_child_step_ends_the_child_the_cap_paused() {
+        let f = step_fail_fixture();
+        let (conn, root, old) = paused_in_child(&f, crate::queue::watch::cost_cap::COST_CAP_BY);
+
+        let result = resume(&f, &root, Some("workflow:loop-child"));
+        assert!(result.all_succeeded, "resumed parent should succeed");
+        let children = child_runs(&conn);
+        assert_eq!(children.len(), 2, "a fresh child run");
+        assert_eq!(children[0].0, old);
+        assert_eq!(state_of(&conn, &old), ("cancelled".to_string(), None));
+        let error = children[0].2.clone().unwrap_or_default();
+        assert!(error.contains("replaced"), "{error}");
+        assert_eq!(children[1].1, "completed");
+        assert_eq!(state_of(&conn, &root), ("completed".to_string(), None));
+        assert!(f.ws.path().join("after-ran").exists());
+    }
+
+    /// A run a person paused inside its child, resumed as `workflow resume` does: the paused
+    /// child is resumed in place, and neither run shows the old pause.
+    #[test]
+    fn a_plain_resume_after_a_persons_pause_resumes_the_child_and_shows_no_pause() {
+        let f = step_fail_fixture();
+        let (conn, root, child) = paused_in_child(&f, "devin");
+
+        let result = resume(&f, &root, None);
+        assert!(result.all_succeeded, "resumed parent should succeed");
+        let children = child_runs(&conn);
+        assert_eq!(children.len(), 1, "the paused child is resumed, not replaced");
+        assert_eq!(state_of(&conn, &child), ("completed".to_string(), None));
+        assert_eq!(state_of(&conn, &root), ("completed".to_string(), None));
+    }
+
+    /// The same, resumed with `--from-step` on the child's step: the old child ends.
+    #[test]
+    fn a_from_step_resume_after_a_persons_pause_ends_the_paused_child() {
+        let f = step_fail_fixture();
+        let (conn, root, old) = paused_in_child(&f, "devin");
+
+        let result = resume(&f, &root, Some("workflow:loop-child"));
+        assert!(result.all_succeeded, "resumed parent should succeed");
+        let children = child_runs(&conn);
+        assert_eq!(children.len(), 2, "a fresh child run");
+        assert_eq!(state_of(&conn, &old), ("cancelled".to_string(), None));
+        assert_eq!(children[1].1, "completed");
+        assert_eq!(state_of(&conn, &root), ("completed".to_string(), None));
     }
 
     #[test]

@@ -26,6 +26,7 @@ use super::retry::{
 };
 use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
+use super::run_ops::tree_is_held;
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
 use super::watch::authorize::{agent_fix_marks, authorize, AgentAction};
@@ -545,6 +546,11 @@ pub(super) fn retry_loaded_at(
         .transpose()?;
     let issue_closed = action == RetryAction::CloseAsFixed && close_issue(conn, item, closer)?;
     let unparked = unparked_labels(conn, item)?;
+    // A resume of a run that still goes on starts nothing: the runner finds it held (#4501).
+    let run_was_live = match (action, target.as_ref(), item.workflow_run_id.as_deref()) {
+        (RetryAction::Resume, None, Some(run)) => tree_is_held(conn, run, now)?,
+        _ => false,
+    };
     let ops = command_at(conn, Some(item), Some(action), now)?;
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
@@ -571,6 +577,7 @@ pub(super) fn retry_loaded_at(
         issue_closed,
         after_done: target.as_ref().is_some_and(|target| target.state.is_done()),
         after: target.map(|target| target.label()),
+        run_was_live,
     })
 }
 

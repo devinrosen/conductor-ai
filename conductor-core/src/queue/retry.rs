@@ -335,6 +335,9 @@ pub struct RetryOutcome {
     pub after: Option<String>,
     /// The item in `after` is done already: the runner applies the retry at its next poll.
     pub after_done: bool,
+    /// The retry resumes a run that still goes on (#4501): the item is back to `running` on it,
+    /// and nothing new is started.
+    pub run_was_live: bool,
 }
 
 impl RetryOutcome {
@@ -361,6 +364,17 @@ impl RetryOutcome {
             }
         };
         let label = self.item.label();
+        if self.run_was_live && self.after.is_none() {
+            let run = match self.item.workflow_run_id.as_deref() {
+                Some(run) => format!("its run {run}"),
+                None => "its run".to_string(),
+            };
+            let follow_up = self.follow_up(runner_running, " once it merges", Some("it"));
+            return format!(
+                "Retrying {label}: {run} was still going, so {label} goes back to running on it \
+                 and nothing new is started.{follow_up}"
+            );
+        }
         let follow_up = self.follow_up(runner_running, " once it merges", Some("it"));
         let Some(after) = &self.after else {
             return format!("Retrying {label}: {what}.{follow_up}");
