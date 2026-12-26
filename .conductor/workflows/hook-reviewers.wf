@@ -1,7 +1,7 @@
 workflow hook-reviewers {
   meta {
     title       = "Hook: extra reviewers (conductor-ai)"
-    description = "conductor-ai's reviewers for review-pr: DB Migrations and Doc Accuracy. Base hook point; not part of the pipeline base."
+    description = "conductor-ai's reviewers for review-pr: DB Migrations, Setting Names and Doc Accuracy. Base hook point; not part of the pipeline base."
     trigger     = "manual"
     targets     = ["pr", "worktree"]
     group       = "Hooks"
@@ -22,8 +22,8 @@ workflow hook-reviewers {
     only_reviewers default = ""
   }
 
-  // DB Migrations is declared in .conductor/pipeline.toml's [[review.reviewers]] (#4069),
-  // on conductor-core/src/db/migrations/**. This step decides it from the changed files (the
+  // DB Migrations (#4069) and Setting Names (#4500) are declared in .conductor/pipeline.toml's
+  // [[review.reviewers]], with the paths that trigger each. This step decides them from the changed files (the
   // commits since the last review in an incremental one), or from only_reviewers in a
   // disputed-only re-review, which it honours itself.
   script detect-declared-reviewers {
@@ -68,6 +68,7 @@ workflow hook-reviewers {
     with      = ["review-diff-scope", "off-diff-findings"]
     fail_fast = false
     call review-db-migrations { retries = 1  if = "detect-declared-reviewers.run_review_db_migrations" }
+    call review-setting-names { retries = 1  if = "detect-declared-reviewers.run_review_setting_names" }
     call review-doc-accuracy  { retries = 1  if = "select-hook-reviewers.run_review_doc_accuracy" }
   }
 }
