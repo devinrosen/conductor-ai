@@ -154,6 +154,34 @@ impl<'c> Stores<'c> {
         read_rows(conn, &self.queue, self.queue.list_open()?)
     }
 
+    /// The done items last updated at or after `since`, in queue order, read as one batch.
+    pub(crate) fn done_rows_since(
+        &self,
+        conn: &Connection,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<Row>> {
+        // runkon stores times at a fixed width, so the text compares as time does.
+        let from = since.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM runkon_queue_items \
+                 WHERE phase_state = 'done' AND updated_at >= ?1 ORDER BY position, id",
+            )?;
+            let rows = stmt.query_map([from], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut stored = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Ok(id) = id.parse::<ItemId>() else {
+                continue;
+            };
+            if let Some(item) = self.queue.get(&id)? {
+                stored.push(item);
+            }
+        }
+        read_rows(conn, &self.queue, stored)
+    }
+
     /// The item `id`; `None` when it isn't queued, or can't be an item's ID.
     pub(crate) fn row(&self, conn: &Connection, id: &str) -> Result<Option<Row>> {
         self.row_with(conn, id, AnswerFrom::Store)
@@ -547,6 +575,15 @@ pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
 /// and not by the history.
 pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     Ok(views(Stores::on(conn)?.open_rows(conn)?))
+}
+
+/// The done items that were last updated at or after `since`, in queue order: the history is
+/// filtered in SQL, so the read is bounded by `since` and not by the whole history.
+pub(crate) fn list_done_since(
+    conn: &Connection,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<QueueItem>> {
+    Ok(views(Stores::on(conn)?.done_rows_since(conn, since)?))
 }
 
 /// The ticket run and the merge run of each live item.

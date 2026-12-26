@@ -13,7 +13,7 @@ use crate::state::AppState;
 /// Each message has an event name and a JSON `data` line, `{"event": <name>, "data": {…}}`. The
 /// names are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,
 /// `workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,
-/// `queue_changed`, `pools_changed` and `milestones_changed`.
+/// `queue_changed`, `pools_changed`, `milestones_changed` and `idle_changed`.
 ///
 /// `feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as
 /// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A
@@ -24,6 +24,10 @@ use crate::state::AppState;
 /// `milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found
 /// something else than was stored, a repo's sync error appeared, changed or went away, or a repo
 /// was synced for the first time.
+///
+/// `idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this
+/// server or in another process. It has no details, and isn't sent when only the reason changes
+/// inside a spell.
 ///
 /// `workflow_step_progress` says that a running script step reported other progress: `run_id`,
 /// `step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.
