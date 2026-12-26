@@ -1040,14 +1040,27 @@ mod store_conformance {
         ),
     ];
 
-    fn drop_refused_checks(conn: &Connection) {
+    /// Conductor's CHECK on `workflow_run_steps.role`, and the same with `agent`. Since 0.27
+    /// runkon's `migrate` refuses a CHECK without a value of its own list (runkon#473), and
+    /// conductor's lacks `agent`, which neither the engine nor conductor writes. Conductor
+    /// doesn't call `migrate` yet: #4418 does, and widens the real table first. Remove this then.
+    const ROLE_CHECK: &str = "CHECK (role IN \
+        ('actor','reviewer','gate','workflow','script','foreach','loop'))";
+    const ROLE_CHECK_WITH_AGENT: &str = "CHECK (role IN \
+        ('actor','reviewer','gate','workflow','script','foreach','loop','agent'))";
+
+    fn fit_checks_to_suite(conn: &Connection) {
+        let edits = SUITE_REFUSED_CHECKS
+            .map(|(table, check)| (table, check, ""))
+            .into_iter()
+            .chain([("workflow_run_steps", ROLE_CHECK, ROLE_CHECK_WITH_AGENT)]);
         conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
-        for (table, check) in SUITE_REFUSED_CHECKS {
+        for (table, check, replacement) in edits {
             let changed = conn
                 .execute(
-                    "UPDATE sqlite_master SET sql = replace(sql, ?2, '') \
+                    "UPDATE sqlite_master SET sql = replace(sql, ?2, ?3) \
                      WHERE type = 'table' AND name = ?1 AND instr(sql, ?2) > 0",
-                    [table, check],
+                    [table, check, replacement],
                 )
                 .unwrap();
             assert_eq!(changed, 1, "{table} no longer has `{check}`");
@@ -1059,7 +1072,7 @@ mod store_conformance {
 
     fn make_store() -> ConductorPersistence {
         let conn = crate::test_helpers::setup_db();
-        drop_refused_checks(&conn);
+        fit_checks_to_suite(&conn);
         // The suite's runs have no agent run behind `parent_run_id`, which conductor's schema
         // references.
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
