@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::queue::base_check::{self, ThreadCheck};
 use crate::queue::follow_up::PendingCheck;
-use crate::queue::release_wait::{BaseNeeds, BranchOutcome, MilestoneIssue, ReleasePr};
+use crate::queue::release_wait::{BaseNeeds, BranchOutcome, Milestone, ReleasePr};
 use crate::queue::{after, runner, QueueItem};
 use crate::repo::Repo;
 use crate::usage::admission::AdmissionDecision;
@@ -138,7 +138,8 @@ pub trait QueueLauncher: Send + Sync {
     // pipeline base: nothing it is asked about has shipped, has a milestone or needs a newer
     // conductor. `conductor-cli`'s launcher asks `gh` and `git` ([`release_wait`]'s live calls).
 
-    /// The PR from `release/<version>` into `repo`'s default branch.
+    /// The PR from `release/<version>` into `repo`'s default branch. Called from the release
+    /// watch's own thread (#4478), as is [`Self::tag_on_default`].
     fn release_pr(&self, _repo: &Repo, _version: &str) -> Result<ReleasePr> {
         Ok(ReleasePr::None)
     }
@@ -156,9 +157,10 @@ pub trait QueueLauncher: Send + Sync {
         )))
     }
 
-    /// The issues, open or closed, of `repo`'s GitHub milestone titled `title`; `None` when the
-    /// repo has no GitHub remote or no such milestone.
-    fn milestone_issues(&self, _repo: &Repo, _title: &str) -> Result<Option<Vec<MilestoneIssue>>> {
+    /// `repo`'s GitHub milestone titled `title`, whether it is closed and its issues, open or
+    /// closed; `None` when the repo has no GitHub remote or no such milestone. Called from the
+    /// release watch's own thread (#4478).
+    fn milestone_issues(&self, _repo: &Repo, _title: &str) -> Result<Option<Milestone>> {
         Ok(None)
     }
 
