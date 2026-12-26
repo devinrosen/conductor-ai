@@ -218,7 +218,7 @@ pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorW
 
 /// Run lookup that leaves `stop_reason` unset. The stop classifier walks runs through this,
 /// so reading a run to classify it never classifies again.
-pub(crate) fn get_workflow_run_unenriched(
+pub(super) fn get_workflow_run_unenriched(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ConductorWorkflowRun>> {
@@ -507,24 +507,12 @@ pub fn get_last_failed_step(
     conn: &Connection,
     workflow_run_id: &str,
 ) -> Result<Option<WorkflowRunStep>> {
-    let mut rows = query_collect(
-        conn,
-        &format!(
-            "{} \
-                 WHERE s.workflow_run_id = :workflow_run_id AND s.status IN ({FAILED_OR_STOPPED_SQL}) \
-                 ORDER BY s.started_at DESC, s.position DESC \
-                 LIMIT 1",
-            *STEP_SELECT_EXPANDED
-        ),
-        named_params! { ":workflow_run_id": workflow_run_id },
-        row_to_workflow_step,
-    )?;
-    Ok(rows.pop())
+    Ok(get_last_failed_steps(conn, &[workflow_run_id.to_string()])?.remove(workflow_run_id))
 }
 
 /// [`get_last_failed_step`] for many runs in one query: run ID → its last failed or stopped step.
 /// A run with none is absent.
-pub(crate) fn get_last_failed_steps(
+pub(super) fn get_last_failed_steps(
     conn: &Connection,
     run_ids: &[String],
 ) -> Result<HashMap<String, WorkflowRunStep>> {

@@ -7,7 +7,7 @@
 //! through failed `workflow:` steps and return one [`FailureLink`] per level, outermost
 //! first, ending at the leaf failing step.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 
@@ -15,10 +15,10 @@ use crate::error::Result;
 use crate::text_util::cap_with_suffix;
 use crate::workflow::{FailedOrStopped, WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
 
-use super::queries::{get_last_failed_step, get_workflow_run_unenriched};
+use super::queries::{get_last_failed_steps, get_workflow_run_unenriched};
 
 /// Maximum number of levels followed before the walk stops.
-pub(crate) const MAX_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 8;
 /// Maximum length in bytes of an error in the one-line forms.
 const MAX_ERROR_LEN: usize = 300;
 /// Persisted `role` of `call workflow` steps.
@@ -76,31 +76,90 @@ fn step_error_text(step: &WorkflowRunStep) -> String {
 }
 
 /// Follow the last failed or stopped step of `run_id` and, through `call workflow` steps, of
-/// its child runs, calling `visit` once per run with that step (`None` when it has none). Stops at a leaf, a run already in `seen`, or after `max_depth` runs.
+/// its child runs, calling `visit` once per run with that step (`None` when it has none). Stops at a leaf, a run already in `seen`, or after `MAX_DEPTH` runs.
 ///
 /// The single traversal behind [`run_failure_chain`] and [`run_stop_reason`], so their
 /// depth limit and cycle guard cannot drift.
 fn descend_failed_steps(
     conn: &Connection,
-    mut run_id: String,
+    run_id: String,
     seen: &mut HashSet<String>,
     mut visit: impl FnMut(&str, Option<&WorkflowRunStep>) -> Result<()>,
 ) -> Result<()> {
+    descend_many(
+        conn,
+        vec![run_id],
+        std::slice::from_mut(seen),
+        |_, run_id, step| visit(run_id, step),
+    )
+}
+
+/// [`descend_failed_steps`] for several walks at once, one query for each level of them all.
+/// Walk `i` starts at `starts[i]` and keeps its cycle guard in `seen[i]`; `visit` gets `i`.
+fn descend_many(
+    conn: &Connection,
+    starts: Vec<String>,
+    seen: &mut [HashSet<String>],
+    mut visit: impl FnMut(usize, &str, Option<&WorkflowRunStep>) -> Result<()>,
+) -> Result<()> {
+    let mut at: Vec<Option<String>> = starts.into_iter().map(Some).collect();
     for _ in 0..MAX_DEPTH {
-        if !seen.insert(run_id.clone()) {
-            return Ok(());
+        let mut open = Vec::new();
+        for (i, run) in at.iter_mut().enumerate() {
+            if let Some(id) = run.take() {
+                if seen[i].insert(id.clone()) {
+                    open.push((i, id));
+                }
+            }
         }
-        let step = get_last_failed_step(conn, &run_id)?;
-        visit(&run_id, step.as_ref())?;
-        let next = step
-            .filter(is_workflow_call_step)
-            .and_then(|s| s.child_run_id);
-        match next {
-            Some(child) => run_id = child,
-            None => return Ok(()),
+        if open.is_empty() {
+            break;
+        }
+        let ids: Vec<String> = open.iter().map(|(_, id)| id.clone()).collect();
+        let mut steps = get_last_failed_steps(conn, &ids)?;
+        for (i, id) in open {
+            let step = steps.remove(&id);
+            visit(i, &id, step.as_ref())?;
+            at[i] = step
+                .filter(is_workflow_call_step)
+                .and_then(|s| s.child_run_id);
         }
     }
     Ok(())
+}
+
+/// The step at the end of the failure chain of each of the runs `roots`, by run ID: what
+/// [`run_failure_chain`] ends at, for many runs with one query for each level. A run whose chain
+/// ends in a run that ended without a failed step, with an error of its own, has none.
+pub(crate) fn run_failure_leaves(
+    conn: &Connection,
+    roots: &[String],
+) -> Result<HashMap<String, WorkflowRunStep>> {
+    let mut leaves: Vec<Option<WorkflowRunStep>> = vec![None; roots.len()];
+    let mut seen = vec![HashSet::new(); roots.len()];
+    descend_many(conn, roots.to_vec(), &mut seen, |i, run_id, step| {
+        match step {
+            Some(step) => leaves[i] = Some(step.clone()),
+            None => {
+                // A run that ended without a failed step has no link of its own unless it
+                // recorded an error: the step above it is the end then.
+                if let Some(run) = get_workflow_run_unenriched(conn, run_id)? {
+                    if first_nonempty([run.error.as_deref(), run.result_summary.as_deref()])
+                        .is_some()
+                    {
+                        leaves[i] = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(roots
+        .iter()
+        .cloned()
+        .zip(leaves)
+        .filter_map(|(id, leaf)| Some((id, leaf?)))
+        .collect())
 }
 
 fn walk(

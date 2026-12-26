@@ -32,13 +32,9 @@ use super::QueueState;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::workflow::manager::failure_chain::MAX_DEPTH;
-use crate::workflow::manager::queries::get_workflow_run_unenriched;
+use crate::workflow::manager::failure_chain::run_failure_leaves;
 use crate::workflow::run_stats::round_cost;
-use crate::workflow::{
-    failed_root_runs_since, get_last_failed_steps, is_workflow_call_step, WorkflowRun,
-    WorkflowRunStep as FlowStep, WorkflowStepStatus,
-};
+use crate::workflow::{failed_root_runs_since, WorkflowRun, WorkflowStepStatus};
 
 pub(crate) mod cache;
 pub mod steps;
@@ -664,7 +660,7 @@ fn failures(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<Vec<
     let mut by_step: Vec<StepFailures> = Vec::new();
     let runs = failed_root_runs_since(conn, repo_id, &since)?;
     let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
-    let mut leaves = failure_leaves(conn, &ids)?;
+    let mut leaves = run_failure_leaves(conn, &ids)?;
     for run in runs {
         let Some(row) = leaves.remove(&run.id) else {
             continue;
@@ -700,78 +696,6 @@ fn failures(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<Vec<
             .then_with(|| a.step.cmp(&b.step))
     });
     Ok(by_step)
-}
-
-/// The step at the end of the failure chain of each of the runs `roots`, by run ID: the last failed
-/// step of the run, then of the child run of a failed `call workflow` step, and so on. One query
-/// for each level of the chains, not for each run. A run whose chain ends in a run that ended
-/// without a failed step, with an error of its own, has none.
-fn failure_leaves(conn: &Connection, roots: &[String]) -> Result<HashMap<String, FlowStep>> {
-    struct Walk {
-        at: String,
-        seen: HashSet<String>,
-        leaf: Option<FlowStep>,
-    }
-    let mut walks: BTreeMap<&str, Walk> = roots
-        .iter()
-        .map(|id| {
-            let walk = Walk {
-                at: id.clone(),
-                seen: HashSet::new(),
-                leaf: None,
-            };
-            (id.as_str(), walk)
-        })
-        .collect();
-    let mut done: HashMap<String, FlowStep> = HashMap::new();
-    let mut open: Vec<&str> = walks.keys().copied().collect();
-    for _ in 0..MAX_DEPTH {
-        if open.is_empty() {
-            break;
-        }
-        let at: Vec<String> = open.iter().map(|id| walks[id].at.clone()).collect();
-        let steps = get_last_failed_steps(conn, &at)?;
-        let mut next = Vec::new();
-        for root in open {
-            let Some(walk) = walks.get_mut(root) else {
-                continue;
-            };
-            if !walk.seen.insert(walk.at.clone()) {
-                continue;
-            }
-            match steps.get(&walk.at) {
-                Some(step) => {
-                    walk.leaf = Some(step.clone());
-                    let child = Some(step).filter(|s| is_workflow_call_step(s));
-                    if let Some(child) = child.and_then(|s| s.child_run_id.clone()) {
-                        walk.at = child;
-                        next.push(root);
-                    }
-                }
-                None => {
-                    // A run that ended without a failed step has no link of its own unless it
-                    // recorded an error: the step above it is the end then.
-                    let run = get_workflow_run_unenriched(conn, &walk.at)?;
-                    let says_why = run.is_some_and(|r| {
-                        [r.error.as_deref(), r.result_summary.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|t| !t.trim().is_empty())
-                    });
-                    if says_why {
-                        walk.leaf = None;
-                    }
-                }
-            }
-        }
-        open = next;
-    }
-    for (root, walk) in walks {
-        if let Some(leaf) = walk.leaf {
-            done.insert(root.to_string(), leaf);
-        }
-    }
-    Ok(done)
 }
 
 /// Whether a cancel or a shutdown of the executor ended the row, rather than its own failure.
