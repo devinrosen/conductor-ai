@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::needs_you::{needs_you_and_resources, NeedsYouEntry};
 use crate::queue::runner::runner_status_with;
-use crate::queue::{list_items, list_live_items, QueueItem, QueueState, RunnerStatus};
+use crate::queue::{list_done_since, list_live_items, QueueItem, QueueState, RunnerStatus};
 use crate::waits::{admission_hold, parse_since, PersonRequestKind, ResourceWait, Subject};
 
 /// The `_conductor_meta` key of the [`SpellRecord`].
@@ -70,15 +70,20 @@ impl IdleReason {
         }
     }
 
-    /// The notification's title.
-    pub fn title(self) -> &'static str {
+    /// The reason in words, for the title and the status line.
+    pub fn short(self) -> &'static str {
         match self {
-            Self::NeedsYou => "Idle \u{b7} needs you",
-            Self::QueueDone => "Idle \u{b7} queue done",
-            Self::UsageLimit => "Idle \u{b7} usage limit",
-            Self::RunnerStopped => "Idle \u{b7} queue stopped",
-            Self::NothingToDo => "Idle \u{b7} nothing to do",
+            Self::NeedsYou => "needs you",
+            Self::QueueDone => "queue done",
+            Self::UsageLimit => "usage limit",
+            Self::RunnerStopped => "queue stopped",
+            Self::NothingToDo => "nothing to do",
         }
+    }
+
+    /// The notification's title.
+    pub fn title(self) -> String {
+        format!("Idle \u{b7} {}", self.short())
     }
 }
 
@@ -246,7 +251,7 @@ pub fn idle_state(
     let web_url = config.notifications.web_url.clone().unwrap_or_default();
     let state = |reason: IdleReason, body: String, details: Vec<(&str, String)>| IdleState {
         reason,
-        title: reason.title().to_string(),
+        title: reason.title(),
         body,
         url: web_url.clone(),
         details: details
@@ -367,7 +372,7 @@ fn needs_you_state((entry, waiting): (&NeedsYouEntry, usize), live: &[QueueItem]
     .collect();
     IdleState {
         reason: IdleReason::NeedsYou,
-        title: IdleReason::NeedsYou.title().to_string(),
+        title: IdleReason::NeedsYou.title(),
         body,
         url,
         details,
@@ -417,21 +422,16 @@ fn queue_done(
     {
         return Ok(None);
     }
-    let ended: Vec<QueueItem> = list_items(conn)?
-        .into_iter()
-        .filter(|i| {
-            matches!(
-                i.state,
-                QueueState::Merged
-                    | QueueState::Closed
-                    | QueueState::HandedOff
-                    | QueueState::Cancelled
-                    | QueueState::Failed
-                    | QueueState::Parked
-            )
-        })
-        .filter(|i| parse_since(&i.updated_at).is_some_and(|t| t >= from))
-        .collect();
+    // The done items come from SQL, bounded by `from`; parked and failed ones are still live.
+    let mut ended = list_done_since(conn, from)?;
+    ended.extend(
+        live.iter()
+            .filter(|i| {
+                matches!(i.state, QueueState::Failed | QueueState::Parked)
+                    && parse_since(&i.updated_at).is_some_and(|t| t >= from)
+            })
+            .cloned(),
+    );
     if !ended.iter().any(|i| i.state.is_finished()) {
         return Ok(None);
     }
@@ -547,9 +547,13 @@ pub fn read_spell(conn: &Connection) -> Result<SpellRecord> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(stored
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default())
+    let Some(json) = stored else {
+        return Ok(SpellRecord::default());
+    };
+    Ok(serde_json::from_str(&json).unwrap_or_else(|e| {
+        tracing::warn!("stored idle spell unreadable, treating as none: {e}");
+        SpellRecord::default()
+    }))
 }
 
 fn write_spell(conn: &Connection, record: &SpellRecord) -> Result<()> {
@@ -617,37 +621,20 @@ pub fn observe_with(
         )?),
         _ => None,
     };
+    // Read-only first: the write lock is taken only when the record changes or its refresh is due.
+    if matches!(advance(&seen, busy, now, idle_after).1, None) {
+        return Ok(SpellChange::None);
+    }
     let change = immediate(conn, || {
+        // Re-checked inside the transaction: another process may have moved the record.
         let before = read_spell(conn)?;
-        let mut record = before.clone();
-        let mut change = Change::None;
-        if busy {
-            record.idle_from = None;
-            if let Some(since) = record.since.take() {
-                record.busy_from = Some(now_s.clone());
-                change = Change::Closed(since);
+        match advance(&before, busy, now, idle_after) {
+            (record, Some(change)) => {
+                write_spell(conn, &record)?;
+                Ok(change)
             }
-            if record.busy_from.is_none() {
-                record.busy_from = Some(now_s.clone());
-            }
-        } else {
-            if idle_start(&record, now).is_none() {
-                record.idle_from = Some(now_s.clone());
-            }
-            if record.since.is_none() && opens(&record, now, idle_after) {
-                let since = record.idle_from.clone().unwrap_or_else(|| now_s.clone());
-                record.since = Some(since.clone());
-                change = Change::Opened(since, record.busy_from.clone());
-            }
+            _ => Ok(Change::None),
         }
-        let checked = before.checked_at.as_deref().and_then(parse_since);
-        let refresh = checked
-            .is_none_or(|t| t > now || now - t >= Duration::seconds(CHECKED_AT_REFRESH_SECS));
-        if record != before || refresh {
-            record.checked_at = Some(now_s.clone());
-            write_spell(conn, &record)?;
-        }
-        Ok(change)
     })?;
     Ok(match change {
         Change::None => SpellChange::None,
@@ -667,6 +654,47 @@ pub fn observe_with(
             SpellChange::Opened { since, state }
         }
     })
+}
+
+/// The record after a poll at `now`, and what it changed. `None` when nothing changed and no
+/// `checked_at` refresh is due, so nothing needs writing.
+fn advance(
+    before: &SpellRecord,
+    busy: bool,
+    now: DateTime<Utc>,
+    idle_after: Duration,
+) -> (SpellRecord, Option<Change>) {
+    let now_s = now.to_rfc3339();
+    let mut record = before.clone();
+    let mut change = Change::None;
+    if busy {
+        record.idle_from = None;
+        if let Some(since) = record.since.take() {
+            record.busy_from = Some(now_s.clone());
+            change = Change::Closed(since);
+        }
+        if record.busy_from.is_none() {
+            record.busy_from = Some(now_s.clone());
+        }
+    } else {
+        if idle_start(&record, now).is_none() {
+            record.idle_from = Some(now_s.clone());
+        }
+        if record.since.is_none() && opens(&record, now, idle_after) {
+            let since = record.idle_from.clone().unwrap_or_else(|| now_s.clone());
+            record.since = Some(since.clone());
+            change = Change::Opened(since, record.busy_from.clone());
+        }
+    }
+    let checked = before.checked_at.as_deref().and_then(parse_since);
+    let refresh =
+        checked.is_none_or(|t| t > now || now - t >= Duration::seconds(CHECKED_AT_REFRESH_SECS));
+    if record != *before || refresh {
+        record.checked_at = Some(now_s);
+        (record, Some(change))
+    } else {
+        (record, None)
+    }
 }
 
 /// What the transaction of [`observe_with`] decided.
@@ -1073,6 +1101,44 @@ mod tests {
         let oldest = needs.requests[0].subject_label();
         assert_eq!(state(&conn, None).details["subject"], oldest);
         assert_eq!(state(&conn, None).details["waiting"], "0");
+    }
+
+    #[test]
+    fn a_title_is_the_short_reason_after_the_idle_prefix() {
+        for r in [
+            IdleReason::NeedsYou,
+            IdleReason::QueueDone,
+            IdleReason::UsageLimit,
+            IdleReason::RunnerStopped,
+            IdleReason::NothingToDo,
+        ] {
+            assert_eq!(r.title(), format!("Idle \u{b7} {}", r.short()));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_stored_spell_counts_as_none() {
+        let conn = crate::test_helpers::create_test_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES (?1, '{not json')",
+            [SPELL_KEY],
+        )
+        .unwrap();
+        assert_eq!(read_spell(&conn).unwrap(), SpellRecord::default());
+    }
+
+    #[test]
+    fn a_poll_that_changes_nothing_writes_nothing() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        let t = t0();
+        observe_with(&conn, &config, t, &|_| false).unwrap();
+        let stored = read_spell(&conn).unwrap();
+        // A write would rewrite `checked_at`; one second later no refresh is due.
+        let later = t + Duration::seconds(1);
+        let change = observe_with(&conn, &config, later, &|_| false).unwrap();
+        assert!(matches!(change, SpellChange::None));
+        assert_eq!(read_spell(&conn).unwrap(), stored);
     }
 
     #[test]

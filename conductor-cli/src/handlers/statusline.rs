@@ -111,15 +111,12 @@ fn running_part(counts: &StatuslineCounts) -> Option<String> {
 
 fn idle_part(counts: &StatuslineCounts, painter: Painter) -> Option<String> {
     let IdleWord { reason, resets_at } = counts.idle.as_ref()?;
-    let why = match reason {
-        IdleReason::NeedsYou => return Some(painter.paint("idle · needs you", ATTENTION)),
-        IdleReason::QueueDone => "queue done".to_string(),
-        IdleReason::UsageLimit => match resets_at {
-            Some(at) => format!("usage until {}", local_time(at)),
-            None => "usage limit".to_string(),
-        },
-        IdleReason::RunnerStopped => "queue stopped".to_string(),
-        IdleReason::NothingToDo => "nothing to do".to_string(),
+    let why = match (reason, resets_at) {
+        (IdleReason::NeedsYou, _) => {
+            return Some(painter.paint(&format!("idle · {}", reason.short()), ATTENTION))
+        }
+        (IdleReason::UsageLimit, Some(at)) => format!("usage until {}", local_time(at)),
+        _ => reason.short().to_string(),
     };
     Some(format!("idle · {why}"))
 }

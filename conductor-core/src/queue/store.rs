@@ -549,6 +549,32 @@ pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     Ok(views(Stores::on(conn)?.open_rows(conn)?))
 }
 
+/// The done items that were last updated at or after `since`, in queue order: the history is
+/// filtered in SQL, so the read is bounded by `since` and not by the whole history.
+pub(crate) fn list_done_since(
+    conn: &Connection,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<QueueItem>> {
+    // runkon stores times at a fixed width, so the text compares as time does.
+    let from = since.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM runkon_queue_items \
+             WHERE phase_state = 'done' AND updated_at >= ?1 ORDER BY position, id",
+        )?;
+        let rows = stmt.query_map([from], |r| r.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    let stores = Stores::on(conn)?;
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = stores.row(conn, &id)? {
+            items.push(row.view);
+        }
+    }
+    Ok(items)
+}
+
 /// The ticket run and the merge run of each live item.
 pub(crate) fn live_run_ids(conn: &Connection) -> Result<Vec<String>> {
     Ok(list_live_items(conn)?

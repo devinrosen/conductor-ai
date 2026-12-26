@@ -298,7 +298,7 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
         catalog::CONDUCTOR_IDLE => {
             let state = crate::idle::IdleState {
                 reason: crate::idle::IdleReason::NeedsYou,
-                title: crate::idle::IdleReason::NeedsYou.title().into(),
+                title: crate::idle::IdleReason::NeedsYou.title(),
                 body: "test-repo#42 failed: failed at verify: 2 tests fail. 3 more tickets wait on it."
                     .into(),
                 url: ticket_url.clone(),
