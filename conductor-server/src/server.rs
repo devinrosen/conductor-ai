@@ -390,6 +390,11 @@ async fn serve(options: Options) -> Result<()> {
         }
     });
 
+    // Apple push to the iPhone app (#4045): follows the idle spell and the needs-you notices in
+    // the database, in a task of its own so a slow APNs call holds up nothing else. It sends
+    // nothing without `[notifications.apns]`.
+    crate::push::dispatch::spawn(state.clone());
+
     // What a running script step reports is written by the workflow engine, another process.
     tokio::spawn(step_progress::forward_step_progress(
         state.db_path.clone(),

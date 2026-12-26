@@ -554,6 +554,10 @@ const CONDUCTOR_IDLE_FIELDS: &[EventField] = &[
         "`needs_you`: the run that asks; empty when none",
     ),
     maybe(
+        "request",
+        "`needs_you`: the request's key, the `key` of its `needs_you.waiting`",
+    ),
+    maybe(
         "milestone",
         "`queue_done`: the release the items were for, e.g. `1.4.0`; not set when they had none or several",
     ),

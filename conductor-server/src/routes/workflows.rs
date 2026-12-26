@@ -2381,6 +2381,7 @@ mod tests {
             web_url: None,
             session_idle: Default::default(),
             idle_after_secs: 180,
+            apns: None,
         }
     }
 
