@@ -25,10 +25,10 @@ pub struct ActorArg {
 }
 
 impl ActorArg {
-    /// Who took the action: `--actor` when given, else what the environment says
-    /// ([`Actor::from_cli`](conductor_core::queue::Actor::from_cli)).
-    pub fn resolve(self) -> conductor_core::queue::Actor {
-        conductor_core::queue::Actor::from_cli(self.flag)
+    /// Who calls: recorded as [`Actor::from_cli`](conductor_core::queue::Actor::from_cli) says, and
+    /// limited under `CLAUDECODE=1`, even with `--actor person`, or with `--actor agent` (#3999).
+    pub fn caller(self, config: &conductor_core::config::Config) -> conductor_core::queue::Caller {
+        conductor_core::queue::Caller::from_cli(self.flag, config)
     }
 }
 
@@ -673,6 +673,30 @@ pub enum QueueCommands {
         /// Remove the mark: the item is failed again and needs a person
         #[arg(long)]
         clear: bool,
+        #[command(flatten)]
+        actor: ActorArg,
+    },
+    /// Show or set the watch mode: what an agent may do with queue items on this machine (#3999).
+    /// Without a mode it shows the one in force, until when, what it allows and the modes there
+    /// are. With one it sets it, for --for when given, else until it is changed; when the time is
+    /// up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it
+    /// answer holds (`queue recheck`) and retry, and `night` also lets it answer plan,
+    /// review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour;
+    /// `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml
+    /// changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the
+    /// most any mode allows there; without it an agent may do nothing in that repo. Only a person
+    /// sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with
+    /// --actor person
+    #[command(name = "watch-mode")]
+    WatchMode {
+        /// The mode to set: off, day, night or one of config.toml's
+        mode: Option<String>,
+        /// How long it lasts: 10h, 90m, 2d. Without it, until it is changed
+        #[arg(long = "for", value_name = "DURATION", requires = "mode")]
+        duration: Option<String>,
+        /// Print the mode in force as JSON: mode, until, limits
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         actor: ActorArg,
     },

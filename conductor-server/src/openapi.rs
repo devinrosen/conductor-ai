@@ -13,6 +13,7 @@ use conductor_core::queue::ops::{queue_to_describe, ItemDetail};
 use conductor_core::queue::pools::pools_to_describe;
 use conductor_core::queue::runner::RunnerStatus;
 use conductor_core::queue::step_pools::UnpooledStep;
+use conductor_core::queue::watch::WatchModeStatus;
 use conductor_core::queue::QueueStatusItem;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
@@ -94,6 +95,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::queue::close_queue_item_as_fixed,
         crate::routes::queue::fix_queue_item_from_note,
         crate::routes::queue::recheck_queue_item,
+        crate::routes::queue::put_watch_mode,
         // Which workflows use which pool; the pools themselves are runkon's, added below
         crate::pool_assignments::list_assignments,
         crate::pool_assignments::assign,
@@ -142,6 +144,8 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         RunnerStatus,
         conductor_core::queue::DiskHold,
         QueueStatusItem,
+        // `watch_mode`, which conductor adds to runkon's queue (#3999).
+        WatchModeStatus,
         crate::routes::workflows::ActiveStep,
     ))
 )]
@@ -569,7 +573,11 @@ fn add_queue_fields(openapi: &mut utoipa::openapi::OpenApi) {
         queue
             .properties
             .insert("in_flight".to_string(), RefOr::T(Schema::Object(in_flight)));
-        for field in ["runner_status", "in_flight"] {
+        queue.properties.insert(
+            "watch_mode".to_string(),
+            Ref::from_schema_name(WatchModeStatus::name()).into(),
+        );
+        for field in ["runner_status", "in_flight", "watch_mode"] {
             queue.required.push(field.to_string());
         }
     }
@@ -637,13 +645,14 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 6] = [
+    const OWN_QUEUE_PATHS: [&str; 7] = [
         "/api/queue/milestone-report",
         "/api/queue/report",
         "/api/queue/recap",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
         "/api/queue/{item_id}/recheck",
+        "/api/queue/watch-mode",
     ];
 
     /// The queue's routes that are runkon's.
@@ -910,7 +919,7 @@ mod tests {
             );
             changes += usize::from(op.method != "get");
         }
-        assert_eq!(changes, 16);
+        assert_eq!(changes, 17);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).
@@ -1035,6 +1044,7 @@ mod tests {
                     "items",
                     "runner_status",
                     "in_flight",
+                    "watch_mode",
                 ],
             ),
             (

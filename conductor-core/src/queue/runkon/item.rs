@@ -355,6 +355,11 @@ pub struct ConductorItem {
     /// targets its base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone_mismatch: Option<String>,
+    /// The watch mode's cost cap, in cents, that parked the item last (#3999): the runner doesn't
+    /// stop it again at a cap this high or lower. A retry that resumes keeps it; one that starts
+    /// over forgets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_capped_cents: Option<u64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -396,6 +401,7 @@ impl ConductorItem {
             handed_off: None,
             after_release: None,
             milestone_mismatch: None,
+            cost_capped_cents: None,
         }
     }
 }

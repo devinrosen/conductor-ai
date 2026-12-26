@@ -37,6 +37,11 @@ pub struct QueueConfig {
     /// [`MIN_GIVE_BACK_SLOT_AFTER`].
     #[serde(default)]
     pub give_back_slot_after: Option<String>,
+    /// `[queue.agent]`: the most that any watch mode may let an agent do with this repo's queue
+    /// items (#3999). Read from the registered checkout ([`read_agent_policy`]). Without it an
+    /// agent may do nothing here.
+    #[serde(default)]
+    pub agent: Option<crate::queue::watch::ModeOverride>,
 }
 
 /// The shortest `give_back_slot_after`: a shorter one would give places back between the quick
@@ -152,6 +157,11 @@ impl QueueConfig {
                 }
             }
         }
+        if let Some(agent) = &self.agent {
+            agent
+                .validate()
+                .map_err(|e| format!("`[queue.agent]`: {e}"))?;
+        }
         if let Some(value) = &self.give_back_slot_after {
             let d = parse_duration(value).ok_or_else(|| {
                 format!(
@@ -249,6 +259,30 @@ pub fn read_queue_rules(repo_root: &Path) -> Result<QueueRules> {
             finish_on_approve: q.finish_on_approve,
         })
         .unwrap_or_default())
+}
+
+/// What a repo's policy says, for an agent's action: its `[queue.agent]`, that it has none, or
+/// why it can't be read. Never read as allowing more than it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentPolicy {
+    /// `[queue.agent]`, with the keys it left out as `off`'s.
+    Table(crate::queue::watch::ModeOverride),
+    /// No `[queue.agent]`, or no `pipeline.toml`: an agent may do nothing.
+    Missing,
+    /// The file can't be read or is invalid: an agent may do nothing.
+    Unreadable(String),
+}
+
+/// `[queue.agent]` of `<repo_root>/.conductor/pipeline.toml` (#3999). Always called with the repo's
+/// registered checkout, never with an item's worktree, so a PR can't widen its own item's policy.
+pub fn read_agent_policy(repo_root: &Path) -> AgentPolicy {
+    match super::pin::read_pipeline_toml(repo_root) {
+        Ok(file) => match file.and_then(|p| p.queue).and_then(|q| q.agent) {
+            Some(table) => AgentPolicy::Table(table),
+            None => AgentPolicy::Missing,
+        },
+        Err(e) => AgentPolicy::Unreadable(e.to_string()),
+    }
 }
 
 /// Match `text` against `pattern`: `*` is any run of characters (including `/` and none), `?`
@@ -466,6 +500,42 @@ mod tests {
                 "{bad:?}: {err}"
             );
             assert!(err.contains(bad), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_agent_policy_is_read_and_a_missing_or_bad_one_allows_nothing() {
+        use crate::queue::watch::{GateKind, ModeOverride};
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(read_agent_policy(root.path()), AgentPolicy::Missing);
+        write_pipeline_toml(root.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
+        assert_eq!(read_agent_policy(root.path()), AgentPolicy::Missing);
+        write_pipeline_toml(
+            root.path(),
+            "[queue.agent]\nretry = true\nanswer_gates = [\"plan\"]\ncost_cap_usd = 5\n",
+        );
+        assert_eq!(
+            read_agent_policy(root.path()),
+            AgentPolicy::Table(ModeOverride {
+                retry: Some(true),
+                answer_gates: Some(vec![GateKind::Plan]),
+                cost_cap_usd: Some(5.0),
+                ..ModeOverride::default()
+            })
+        );
+        for (body, named) in [
+            ("[queue.agent]\nretries = true\n", "retries"),
+            ("[queue.agent]\nanswer_gates = [\"merge\"]\n", "merge"),
+            ("[queue.agent]\ncost_cap_usd = 0\n", "cost_cap_usd"),
+        ] {
+            write_pipeline_toml(root.path(), body);
+            match read_agent_policy(root.path()) {
+                AgentPolicy::Unreadable(e) => {
+                    assert!(e.contains(named), "{body}: {e}");
+                    assert!(e.contains("pipeline.toml"), "{body}: {e}");
+                }
+                other => panic!("{body}: {other:?}"),
+            }
         }
     }
 

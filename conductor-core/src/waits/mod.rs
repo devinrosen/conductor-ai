@@ -25,7 +25,7 @@
 //! one function that sets it from the request's kind, with every kind `Person` for now.
 
 mod agent_question;
-mod gate_kind;
+pub(crate) mod gate_kind;
 mod run_gate;
 mod run_request;
 mod source;

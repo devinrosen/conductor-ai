@@ -20,6 +20,7 @@ Commands:
   retry             Retry a failed item: a failed ticket run resumes from the step `queue status` recommends, keeping its finished steps, or from --from-step; --start-over starts it over with a new run instead. A run that can't be resumed is refused with the reason, and nothing changes: start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note
   recheck           Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
   fixing            Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
+  watch-mode        Show or set the watch mode: what an agent may do with queue items on this machine (#3999). Without a mode it shows the one in force, until when, what it allows and the modes there are. With one it sets it, for --for when given, else until it is changed; when the time is up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it answer holds (`queue recheck`) and retry, and `night` also lets it answer plan, review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour; `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the most any mode allows there; without it an agent may do nothing in that repo. Only a person sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with --actor person
   hold              Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state, its ticket run goes on and its PR is still prepared; only its merge waits, and the prepared items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved or prepared (`queue retry` then runs the merge again). For a pending, ready, running, gated, approved, preparing or prepared item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
   run               Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
   stop              Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
@@ -385,6 +386,31 @@ Options:
 
       --clear
           Remove the mark: the item is failed again and needs a person
+
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
+  -h, --help
+          Print help
+```
+
+## conductor queue watch-mode
+
+```text
+Show or set the watch mode: what an agent may do with queue items on this machine (#3999). Without a mode it shows the one in force, until when, what it allows and the modes there are. With one it sets it, for --for when given, else until it is changed; when the time is up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it answer holds (`queue recheck`) and retry, and `night` also lets it answer plan, review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour; `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the most any mode allows there; without it an agent may do nothing in that repo. Only a person sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with --actor person
+
+Usage: conductor queue watch-mode [OPTIONS] [MODE]
+
+Arguments:
+  [MODE]
+          The mode to set: off, day, night or one of config.toml's
+
+Options:
+      --for <DURATION>
+          How long it lasts: 10h, 90m, 2d. Without it, until it is changed
+
+      --json
+          Print the mode in force as JSON: mode, until, limits
 
       --actor <ACTOR>
           Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]

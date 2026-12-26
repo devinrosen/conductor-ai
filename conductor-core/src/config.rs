@@ -752,6 +752,12 @@ pub struct QueueConfig {
     /// A repo's `[repos.<slug>.queue.priority]` overrides it key by key.
     #[serde(default, skip_serializing_if = "PriorityConfig::is_unset")]
     pub priority: PriorityConfig,
+    /// `[queue.watch_modes.<name>]`: the owner's changes to the built-in watch modes (`day`,
+    /// `night`) and modes of their own (#3999). A built-in keeps its values for the keys a table
+    /// leaves out, and a new mode takes `off`'s. `off` can't be changed. Which mode is in force is
+    /// stored in the database (`conductor queue watch-mode`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watch_modes: BTreeMap<String, crate::queue::watch::ModeOverride>,
 }
 
 impl QueueConfig {
@@ -876,6 +882,7 @@ impl Default for QueueConfig {
             stall_repeat_minutes: default_stall_repeat_minutes(),
             pool_assignments: Vec::new(),
             priority: PriorityConfig::default(),
+            watch_modes: BTreeMap::new(),
         }
     }
 }
@@ -1514,6 +1521,20 @@ impl Config {
         std::env::var("ANTHROPIC_API_KEY").ok()
     }
 
+    /// The watch modes of this machine: the built-ins with `[queue.watch_modes]` (#3999).
+    pub fn watch_modes(&self) -> crate::queue::watch::WatchModes {
+        crate::queue::watch::WatchModes::new(self.queue.watch_modes.clone())
+    }
+
+    /// The watch mode in force at `now`, from the stored mode and this machine's modes (#3999).
+    pub fn current_watch_mode(
+        &self,
+        conn: &rusqlite::Connection,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> crate::error::Result<crate::queue::watch::WatchModeStatus> {
+        crate::queue::watch::current_mode(conn, &self.watch_modes(), now)
+    }
+
     /// Returns the Gemini API key from the `GEMINI_API_KEY` environment variable.
     pub fn gemini_api_key(&self) -> Option<String> {
         std::env::var("GEMINI_API_KEY").ok()
@@ -1660,6 +1681,7 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     // Before the typed parse, so that an error names the table and the key (#4227).
     validate_priority_tables(&raw)?;
+    crate::queue::watch::validate_watch_modes(&raw)?;
     refuse_old_server_section(&raw, &contents, path)?;
     let mut config: Config =
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;

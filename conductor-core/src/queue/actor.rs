@@ -78,6 +78,72 @@ impl FromStr for Actor {
     }
 }
 
+/// Who calls a queue action, and whether a watch mode limits them (#3999).
+///
+/// `actor` is what is recorded. An agent is limited: an MCP tool's caller, and the CLI's under
+/// `CLAUDECODE=1` (even with `--actor person`, which changes only what is recorded) or with
+/// `--actor agent`. A person is not: the CLI outside an agent's shell, the TUI and the web routes.
+/// An [`Actor`] converts to a caller who isn't limited, as the TUI, the routes and tests pass it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Caller {
+    /// Who the action is recorded as.
+    pub actor: Actor,
+    /// The machine's watch modes, when the caller is limited by them.
+    modes: Option<super::watch::WatchModes>,
+}
+
+impl Caller {
+    /// A person: not limited.
+    pub fn person() -> Self {
+        Actor::Person.into()
+    }
+
+    /// An agent, limited by the watch modes of `config`: an MCP tool's caller.
+    pub fn agent(config: &crate::config::Config) -> Self {
+        Caller {
+            actor: Actor::Agent,
+            modes: Some(config.watch_modes()),
+        }
+    }
+
+    /// The caller of a CLI command: recorded as [`Actor::from_cli`] says, and limited when the
+    /// environment has `CLAUDECODE=1` or the actor is an agent.
+    pub fn from_cli(flag: Option<Actor>, config: &crate::config::Config) -> Self {
+        Self::from_cli_env(flag, std::env::var(AGENT_ENV).ok().as_deref(), config)
+    }
+
+    /// [`Caller::from_cli`] with the value of `CLAUDECODE` given.
+    pub fn from_cli_env(
+        flag: Option<Actor>,
+        env_value: Option<&str>,
+        config: &crate::config::Config,
+    ) -> Self {
+        let actor = Actor::from_cli_env(flag, env_value);
+        let in_agent_shell = env_value.map(str::trim) == Some("1");
+        Caller {
+            actor,
+            modes: (in_agent_shell || actor == Actor::Agent).then(|| config.watch_modes()),
+        }
+    }
+
+    /// Whether a watch mode limits the caller.
+    pub fn is_limited(&self) -> bool {
+        self.modes.is_some()
+    }
+
+    /// The watch modes that limit the caller; `None` for one who isn't limited.
+    pub fn modes(&self) -> Option<&super::watch::WatchModes> {
+        self.modes.as_ref()
+    }
+}
+
+impl From<Actor> for Caller {
+    /// A caller recorded as `actor` whom no watch mode limits.
+    fn from(actor: Actor) -> Self {
+        Caller { actor, modes: None }
+    }
+}
+
 /// What kind of action a row records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -418,6 +484,27 @@ mod tests {
             Actor::Person
         );
         assert_eq!(Actor::from_cli_env(Some(Actor::Agent), None), Actor::Agent);
+    }
+
+    #[test]
+    fn a_cli_caller_is_limited_in_an_agents_shell_even_as_a_person() {
+        let config = crate::config::Config::default();
+        let caller = |flag, env| Caller::from_cli_env(flag, env, &config);
+        assert!(!caller(None, None).is_limited());
+        assert!(!caller(Some(Actor::Person), None).is_limited());
+        assert!(!caller(None, Some("0")).is_limited());
+        assert!(caller(None, Some("1")).is_limited());
+        let as_person = caller(Some(Actor::Person), Some("1"));
+        assert!(as_person.is_limited());
+        assert_eq!(
+            as_person.actor,
+            Actor::Person,
+            "the flag changes what is recorded"
+        );
+        assert!(caller(Some(Actor::Agent), None).is_limited());
+        assert!(Caller::agent(&config).is_limited());
+        assert!(!Caller::person().is_limited());
+        assert!(!Caller::from(Actor::Agent).is_limited());
     }
 
     #[test]

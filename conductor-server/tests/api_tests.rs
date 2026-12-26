@@ -2704,6 +2704,74 @@ async fn contract_queue_reports_in_flight() {
     }
 }
 
+/// `PUT /api/queue/watch-mode` sets the watch mode, as a person, and `GET /api/queue` shows the
+/// mode in force with its end (#3999).
+#[tokio::test]
+async fn contract_queue_watch_mode_is_set_and_shown() {
+    let server = TestServer::spawn(|_| {}).await;
+    let queue_url = format!("{}/api/queue", server.base);
+    let (_, body) = get_json(queue_url.clone()).await;
+    assert_eq!(body["watch_mode"]["mode"], "off", "{body}");
+    assert!(body["watch_mode"]["until"].is_null(), "{body}");
+    let put =
+        |body: &'static str| send_to_queue(&server.base, reqwest::Method::PUT, "watch-mode", body);
+
+    let (status, set) = put(r#"{"mode": "night", "for": "10h"}"#).await;
+    assert_eq!(status, 200, "{set}");
+    assert_eq!(set["mode"], "night");
+    assert!(set["until"].is_string(), "{set}");
+    assert_eq!(set["limits"]["fix_attempts"], 1);
+    assert_eq!(set["limits"]["answer_gates"].as_array().unwrap().len(), 4);
+    let (_, body) = get_json(queue_url.clone()).await;
+    assert_eq!(body["watch_mode"], set);
+
+    let (status, refused) = put(r#"{"mode": "nap"}"#).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("`nap`"),
+        "{refused}"
+    );
+    let (status, refused) = put(r#"{"mode": "day", "for": "soon"}"#).await;
+    assert_eq!(status, 400, "{refused}");
+    let (_, body) = get_json(queue_url.clone()).await;
+    assert_eq!(
+        body["watch_mode"]["mode"], "night",
+        "a refusal changes nothing"
+    );
+
+    let (status, off) = put(r#"{"mode": "off"}"#).await;
+    assert_eq!(status, 200, "{off}");
+    assert_eq!(off["mode"], "off");
+    assert!(off["until"].is_null(), "{off}");
+}
+
+/// The web routes are a person's (#3999): in `off`, for a repo without `[queue.agent]`, a gate's
+/// answer and a retry go through.
+#[tokio::test]
+async fn contract_web_routes_are_never_refused_by_a_watch_mode() {
+    let server = TestServer::spawn(|conn| {
+        seed_waiting_gate(conn);
+    })
+    .await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}{}", server.base, gate_approve_path(&server)))
+        .json(&json!({"step_id": "g1"}))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    assert_eq!(status, 200, "{}", resp.text().await.unwrap());
+    assert_ne!(gate_row(&server).0, "waiting");
+
+    let server = TestServer::spawn(|conn| {
+        seed_failed_item(conn);
+    })
+    .await;
+    let item = queue::list_items(&server.conn()).unwrap()[0].id.clone();
+    let (status, reply) = post_retry(&server.base, &item, "{}").await;
+    assert_eq!(status, 200, "{reply}");
+}
+
 // ── The route list ───────────────────────────────────────────────────
 
 /// Every route the server documents: what the iPhone app needs, and `/health`.
@@ -2727,6 +2795,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/queue/{item_id}/close-as-fixed"),
     ("post", "/api/queue/{item_id}/fix-from-note"),
     ("post", "/api/queue/{item_id}/recheck"),
+    ("put", "/api/queue/watch-mode"),
     ("post", "/api/queue/{item_id}/after"),
     ("delete", "/api/queue/{item_id}/after"),
     ("post", "/api/queue/{item_id}/fixing"),

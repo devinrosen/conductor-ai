@@ -37,6 +37,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/queue/runner/cancel-stop` | Withdraw a stop the runner wasn't told of yet | **changes** | **localhost only** without a token |
 | POST | `/api/queue/runner/drop-holds` | Ask the live runner to drop its holds on pools and ask the host again | **changes** | **localhost only** without a token |
 | POST | `/api/queue/runner/stop` | Ask the live runner to stop at its next poll; runs go on | **changes** | **localhost only** without a token |
+| PUT | `/api/queue/watch-mode` | Set the watch mode. | **changes** | **localhost only** without a token |
 | GET | `/api/queue/{item_id}` | One queue item, open or done, with what it waits for | reads | anyone who can reach the server |
 | DELETE | `/api/queue/{item_id}/after` | Release an item from its hold on another now | **changes** | **localhost only** without a token |
 | POST | `/api/queue/{item_id}/after` | Hold an item until another is done; a parked one is retried then | **changes** | **localhost only** without a token |

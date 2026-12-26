@@ -37,7 +37,7 @@ use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
-use crate::workflow::WorkflowStepStatus;
+use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus};
 
 /// What a retry does with a failed item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +643,12 @@ pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<
     if let Some(step) = crate::workflow::manager::queries::get_last_failed_step(conn, run_id)? {
         return Ok(Some(step.step_name));
     }
+    // A run paused at a step boundary (the cost cap, #3999) resumes from the step it paused
+    // before, which has no row yet. A pause in a child run resumes through the root's
+    // `workflow:<name>` step, which the rest finds.
+    if let Some(step) = paused_before(conn, run_id)? {
+        return Ok(Some(step));
+    }
     let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
     Ok(steps
         .into_iter()
@@ -654,6 +660,20 @@ pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<
         })
         .max_by(|a, b| (&a.started_at, a.position).cmp(&(&b.started_at, b.position)))
         .map(|s| s.step_name))
+}
+
+/// The step the run `run_id` itself paused before, when it waits paused.
+fn paused_before(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {
+        return Ok(None);
+    };
+    let paused = match &run.waiting_on {
+        Some(WaitingOn::Paused {
+            run_id: at, step, ..
+        }) => (at == run_id).then(|| step.clone()),
+        _ => None,
+    };
+    Ok(paused.filter(|step| run.status == WorkflowRunStatus::Waiting && !step.is_empty()))
 }
 
 /// The item's recorded run, when the runner could resume it: the run exists, its status allows

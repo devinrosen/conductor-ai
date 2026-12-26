@@ -10,6 +10,7 @@
 mod acceptance;
 mod checks;
 mod commands;
+mod cost_cap;
 mod disk_hold;
 mod failures;
 mod handoffs;

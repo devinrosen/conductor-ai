@@ -132,11 +132,12 @@ pub(crate) mod store;
 pub mod test_setters;
 pub mod transient_retry;
 pub mod wait;
+pub mod watch;
 
 #[cfg(test)]
 mod tests;
 
-pub use actor::{actions_between, Actor, QueueActionKind, StoredAction};
+pub use actor::{actions_between, Actor, Caller, QueueActionKind, StoredAction};
 pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };
@@ -1838,6 +1839,9 @@ pub struct QueueStatus {
     /// finish). A `gated` item doesn't count: it waits for a person. A script waits for this to be false
     /// to know a paused queue has drained (#4040).
     pub in_flight: bool,
+    /// The watch mode in force on this machine, its end and what it lets an agent do (#3999),
+    /// before a repo's `[queue.agent]` limits it.
+    pub watch_mode: watch::WatchModeStatus,
 }
 
 /// One item of [`QueueStatus`].
@@ -2169,7 +2173,14 @@ impl QueueStatus {
             runner: runner.clone(),
             items: entries.iter().map(QueueStatusItem::from).collect(),
             in_flight,
+            watch_mode: watch::WatchModeStatus::off(),
         }
+    }
+
+    /// With `watch_mode` as the mode in force.
+    pub fn with_watch_mode(mut self, watch_mode: watch::WatchModeStatus) -> Self {
+        self.watch_mode = watch_mode;
+        self
     }
 }
 
@@ -2457,6 +2468,16 @@ impl From<&StepDelay> for QueueStatusDelay {
 /// [`QueueStatus`] as JSON, for `conductor queue status --json` and `conductor_queue_status`.
 /// `GET /api/queue` serializes the same type.
 pub fn status_json(entries: &[StatusEntry], runner: &RunnerStatus) -> Value {
-    serde_json::to_value(QueueStatus::new(entries, runner))
+    status_json_with(entries, runner, &watch::WatchModeStatus::off())
+}
+
+/// [`status_json`] with `watch_mode` as the mode in force (#3999): what `queue status --json` and
+/// `conductor_queue_status` print.
+pub fn status_json_with(
+    entries: &[StatusEntry],
+    runner: &RunnerStatus,
+    watch_mode: &watch::WatchModeStatus,
+) -> Value {
+    serde_json::to_value(QueueStatus::new(entries, runner).with_watch_mode(watch_mode.clone()))
         .expect("QueueStatus has only string keys")
 }

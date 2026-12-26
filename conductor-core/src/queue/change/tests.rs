@@ -129,7 +129,7 @@ fn retry_refusal(conn: &Connection, seen: &QueueItem) -> String {
         &RetryRequest::StartOver,
         &NoClose,
         None,
-        crate::queue::Actor::Person,
+        crate::queue::Actor::Person.into(),
     )
     .unwrap_err()
     .to_string()

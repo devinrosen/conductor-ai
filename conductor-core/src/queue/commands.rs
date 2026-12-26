@@ -5,10 +5,11 @@ use chrono::{DateTime, Utc};
 use runkon_queue::PhaseState;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::actor::{record_on_item, Actor, QueueActionKind};
+use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
 use super::store::{Row, Stores};
+use super::watch::{authorize, AgentAction};
 use super::{
     clear_park, get_item, item_workflow_def, readiness, runner, MergeLookup, QueueItem, QueueState,
     SignOff, WaitingOn,
@@ -177,16 +178,22 @@ pub struct Approval {
 /// goes for a not-ready item with only such blockers, in one call. A blocker that is a synced
 /// ticket is never passed over: it refuses a `pending` item. `lookup` says which blockers are done.
 ///
-/// An approval is recorded as `actor`'s action (#4004), with what it did as the detail:
-/// `sign_off`, `start_anyway` or `pass_over`.
+/// An approval is recorded as the caller's action (#4004), with what it did as the detail:
+/// `sign_off`, `start_anyway` or `pass_over`. An agent's sign-off needs the `pipeline` gate kind in
+/// the watch mode and the repo's policy; starting a held ticket anyway is a person's (#3999).
 pub fn approve_item(
     conn: &Connection,
     config: &Config,
     spec: &str,
     lookup: &dyn MergeLookup,
-    actor: Actor,
+    caller: impl Into<Caller>,
 ) -> Result<Approval> {
-    let approval = approve_unrecorded(conn, config, spec, lookup)?;
+    let caller = caller.into();
+    // Each branch is checked before its first write, so an agent's refusal changes nothing (#3999).
+    let check = |item: &QueueItem, action: AgentAction| {
+        authorize(conn, &caller, Some(&item.repo_id), &action, Utc::now()).map(|_| ())
+    };
+    let approval = approve_unrecorded(conn, config, spec, lookup, &check)?;
     let detail = if approval.check_overridden {
         "start_anyway"
     } else if !approval.passed_over.is_empty() {
@@ -198,7 +205,7 @@ pub fn approve_item(
     let item = &approval.item;
     record_on_item(
         conn,
-        actor,
+        caller.actor,
         QueueActionKind::Approve,
         item,
         detail,
@@ -214,12 +221,14 @@ fn approve_unrecorded(
     config: &Config,
     spec: &str,
     lookup: &dyn MergeLookup,
+    check: &dyn Fn(&QueueItem, AgentAction) -> Result<()>,
 ) -> Result<Approval> {
     let item = super::resolve_item(conn, spec)?;
     if matches!(
         park_kind(&item),
         Some(ParkKind::NotReady | ParkKind::Settling)
     ) {
+        check(&item, AgentAction::StartAnyway)?;
         let blockers = readiness::evaluate(conn, config, &item, lookup)?.waiting_on;
         if !check::override_hold(conn, &item.id)? {
             return Err(changed_meanwhile(&item));
@@ -249,6 +258,7 @@ fn approve_unrecorded(
             )));
         }
         if !blockers.is_empty() {
+            check(&item, AgentAction::StartAnyway)?;
             if !pass_over_all(conn, &item, &blockers)? {
                 return Err(changed_meanwhile(&item));
             }
@@ -298,6 +308,7 @@ fn approve_unrecorded(
             item.label()
         )));
     }
+    check(&item, AgentAction::SignOff)?;
     // A sign-off asked for during prepare is passed to `prepare-merge` (#4217).
     let workflow = if item.prepare_run_id.is_some() && item.merge_run_id.is_none() {
         runner::PREPARE_WORKFLOW

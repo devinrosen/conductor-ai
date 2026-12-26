@@ -2,14 +2,16 @@ use conductor_core::queue::assignments::{AssignRequest, RunsChoice};
 use conductor_core::queue::pools;
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, Actor, AddIo, AddRequest, AddSource, GhMergeLookup, MergeLookup, RetryAction,
+    self, AddIo, AddRequest, AddSource, Caller, GhMergeLookup, MergeLookup, RetryAction,
     RetryRequest,
 };
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok};
+use crate::mcp::helpers::{
+    anyhow_err, get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok,
+};
 
 pub(super) fn tool_queue_status(
     conductor: &Conductor,
@@ -30,7 +32,14 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
     };
     let total = entries.len();
     entries.retain(|e| all || !e.item.state.is_finished());
-    let mut json = queue::status_json(&entries, &runner);
+    let mode = match conductor
+        .config
+        .current_watch_mode(&conductor.conn, chrono::Utc::now())
+    {
+        Ok(mode) => mode,
+        Err(e) => return tool_err(e),
+    };
+    let mut json = queue::status_json_with(&entries, &runner, &mode);
     json["finished_hidden"] = (total - entries.len()).into();
     match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
@@ -462,9 +471,10 @@ pub(super) fn tool_queue_approve(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let ticket = require_arg!(args, "ticket");
-    match crate::queue_host::approve(&conductor.conn, &conductor.config, ticket, Actor::Agent) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::approve(&conductor.conn, &conductor.config, ticket, caller) {
         Ok(message) => tool_ok(message),
-        Err(e) => tool_err(format!("{e:#}")),
+        Err(e) => anyhow_err(&e),
     }
 }
 
@@ -474,9 +484,10 @@ pub(super) fn tool_queue_recheck(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let ticket = require_arg!(args, "ticket");
-    match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket, Actor::Agent) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket, caller) {
         Ok(message) => tool_ok(message),
-        Err(e) => tool_err(format!("{e:#}")),
+        Err(e) => anyhow_err(&e),
     }
 }
 
@@ -509,9 +520,10 @@ pub(super) fn tool_queue_retry(
     let after = get_arg(args, "after")
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, Actor::Agent) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, caller) {
         Ok(message) => tool_ok(message),
-        Err(e) => tool_err(format!("{e:#}")),
+        Err(e) => anyhow_err(&e),
     }
 }
 
@@ -538,9 +550,10 @@ pub(super) fn tool_queue_fixing(
         (false, false, _) => return tool_err("Missing required argument: note (or pass clear)"),
         _ => {}
     }
-    match crate::queue_host::fixing(&conductor.conn, ticket, note, hours, clear, Actor::Agent) {
+    let caller = Caller::agent(&conductor.config);
+    match crate::queue_host::fixing(&conductor.conn, ticket, note, hours, clear, caller) {
         Ok(message) => tool_ok(message),
-        Err(e) => tool_err(format!("{e:#}")),
+        Err(e) => anyhow_err(&e),
     }
 }
 
@@ -622,9 +635,13 @@ mod tests {
         serde_json::from_str(&text(&queue_status(c, all, &NothingMerged))).unwrap()
     }
 
+    /// The repo `alpha` (`r1`) with tickets 1 and 2, in the watch mode `night` and with night's
+    /// values as its `[queue.agent]` (#3999), so that the tools may do what night allows.
     fn seeded() -> (TestDb, Conductor) {
         let (file, c) = make_test_conductor();
         insert_test_repo(&c.conn, "r1", "alpha", "/tmp/mcp-queue-alpha");
+        let checkout = file.path().parent().unwrap().to_path_buf();
+        conductor_core::test_helpers::let_agents_act(&c.conn, "r1", &checkout);
         TicketSyncer::new(&c.conn)
             .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("2", "two")])
             .unwrap();
@@ -1912,5 +1929,218 @@ mod tests {
         let (_f, c) = seeded();
         let result = tool_queue_wait(&c, &args(json!({"repo": "alpha,nope"})), None);
         assert!(err_text(&result).contains("nope"), "{}", err_text(&result));
+    }
+
+    /// The text of an agent's refusal, which starts with the MCP error code (#3999).
+    fn agent_refusal(r: &CallToolResult) -> String {
+        let text = err_text(r);
+        assert!(text.starts_with("agent_not_allowed: "), "{text}");
+        text
+    }
+
+    /// [`seeded`] with alpha#1 queued and failed.
+    fn with_a_failed_item() -> (TestDb, Conductor) {
+        let (f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        (f, c)
+    }
+
+    /// The registered checkout of `alpha` in [`seeded`].
+    fn checkout(f: &TestDb) -> std::path::PathBuf {
+        f.path().parent().unwrap().to_path_buf()
+    }
+
+    #[test]
+    fn an_agents_recheck_needs_answer_holds() {
+        use conductor_core::queue::CheckState;
+        use conductor_core::test_helpers::queue_fixture as fx;
+        let (_f, c) = seeded();
+        let item = queue::insert_item(&c.conn, "r1", "1");
+        queue::edit_item(&c.conn, &item, |item| {
+            item.check = Some(fx::check(CheckState::Passed));
+        })
+        .unwrap();
+        let recheck = || tool_queue_recheck(&c, &args(json!({"ticket": "alpha#1"})));
+        let check = || queue::get_item(&c.conn, &item).unwrap().check_state();
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "off");
+        let refused = agent_refusal(&recheck());
+        assert!(refused.contains("watch mode `off`"), "{refused}");
+        assert!(refused.contains("`answer_holds`"), "{refused}");
+        assert_eq!(
+            check(),
+            Some(CheckState::Passed),
+            "a refusal changes nothing"
+        );
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "night");
+        assert!(text(&recheck()).contains("Checking alpha#1 again"));
+        assert_eq!(check(), Some(CheckState::Due));
+    }
+
+    #[test]
+    fn an_agents_retry_needs_retry_in_the_mode_and_the_policy() {
+        let (f, c) = with_a_failed_item();
+        let retry = || {
+            tool_queue_retry(
+                &c,
+                &args(json!({"ticket": "alpha#1", "action": "start_over"})),
+            )
+        };
+        let state = || queue::resolve_item(&c.conn, "alpha#1").unwrap().state;
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "off");
+        let refused = agent_refusal(&retry());
+        assert!(refused.contains("watch mode `off`"), "{refused}");
+        assert!(refused.contains("`retry`"), "{refused}");
+        assert!(refused.contains("the mode refuses it"), "{refused}");
+        assert_eq!(state(), queue::QueueState::Parked);
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "night");
+        let no_retry = "[queue.agent]\nanswer_holds = true\n";
+        conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), no_retry);
+        let refused = agent_refusal(&retry());
+        assert!(refused.contains("`[queue.agent]` of alpha"), "{refused}");
+        assert!(refused.contains("`retry`"), "{refused}");
+        assert!(
+            refused.contains("the repo's policy refuses it"),
+            "{refused}"
+        );
+        assert_eq!(state(), queue::QueueState::Parked);
+
+        let night = conductor_core::test_helpers::NIGHT_POLICY;
+        conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), night);
+        text(&retry());
+        assert_ne!(state(), queue::QueueState::Parked);
+    }
+
+    #[test]
+    fn an_agents_fixing_mark_needs_an_attempt_left_and_lasts_at_most_fix_hours() {
+        let (_f, c) = with_a_failed_item();
+        let mark = || {
+            tool_queue_fixing(
+                &c,
+                &args(json!({"ticket": "alpha#1", "note": "on it", "hours": 4})),
+            )
+        };
+        text(&mark());
+        let fixed = queue::resolve_item(&c.conn, "alpha#1")
+            .unwrap()
+            .being_fixed
+            .unwrap();
+        let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
+        let hours = (at(&fixed.until) - at(&fixed.since)).num_minutes();
+        assert_eq!(
+            hours, 60,
+            "night's fix_hours cuts the 4 hours asked for to 1"
+        );
+
+        // Night allows one: the next mark is refused, and the first stays.
+        let refused = agent_refusal(&mark());
+        assert!(refused.contains("`fix_attempts`"), "{refused}");
+        assert!(refused.contains("watch mode `night`"), "{refused}");
+        let still = queue::resolve_item(&c.conn, "alpha#1")
+            .unwrap()
+            .being_fixed
+            .unwrap();
+        assert_eq!(still, fixed);
+
+        // Clearing the mark isn't limited.
+        text(&tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "clear": true})),
+        ));
+        let refused = agent_refusal(&mark());
+        assert!(refused.contains("`fix_attempts`"), "{refused}");
+    }
+
+    #[test]
+    fn an_agents_sign_off_needs_the_pipeline_kind() {
+        let (_f, c) = with_a_failed_item();
+        let id = queue::resolve_item(&c.conn, "alpha#1").unwrap().id;
+        queue::edit_item(&c.conn, &id, |item| {
+            item.parked_from = Some(queue::ParkedFrom::Merge);
+            item.sign_off = Some(queue::SignOff::Needed);
+        })
+        .unwrap();
+        let approve = || tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"})));
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "day");
+        let refused = agent_refusal(&approve());
+        assert!(refused.contains("watch mode `day`"), "{refused}");
+        assert!(
+            refused.contains("`answer_gates` to have pipeline"),
+            "{refused}"
+        );
+        let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        assert_eq!(item.sign_off, Some(queue::SignOff::Needed));
+
+        // Night lets it through to the sign-off's own checks.
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "night");
+        let answer = approve();
+        let shown = answer.content[0].as_text().unwrap().text.clone();
+        assert!(!shown.starts_with("agent_not_allowed"), "{shown}");
+    }
+
+    #[test]
+    fn starting_a_held_ticket_anyway_is_a_persons_in_every_mode() {
+        use conductor_core::test_helpers::queue_fixture as fx;
+        let (_f, c) = seeded();
+        let item = queue::insert_item(&c.conn, "r1", "1");
+        fx::mark_settling(&c.conn, &item, "2999-01-01T00:00:00Z");
+        let refused = agent_refusal(&tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"}))));
+        assert!(refused.contains("a person"), "{refused}");
+        assert!(refused.contains("night"), "{refused}");
+        assert_eq!(
+            queue::get_item(&c.conn, &item).unwrap().state,
+            queue::QueueState::Parked
+        );
+    }
+
+    #[test]
+    fn the_policy_is_read_from_the_registered_checkout_not_the_items_worktree() {
+        let (f, c) = with_a_failed_item();
+        // The item's worktree widens the policy; the registered checkout's says no retry.
+        let worktree = f.path().parent().unwrap().join("worktree");
+        let night = conductor_core::test_helpers::NIGHT_POLICY;
+        conductor_core::test_helpers::write_pipeline_toml(&worktree, night);
+        conductor_core::test_helpers::insert_test_worktree(
+            &c.conn,
+            "w1",
+            "r1",
+            "feat-1",
+            worktree.to_str().unwrap(),
+        );
+        let id = queue::resolve_item(&c.conn, "alpha#1").unwrap().id;
+        queue::edit_item(&c.conn, &id, |item| item.worktree_id = Some("w1".into())).unwrap();
+        let no_retry = "[queue.agent]\nanswer_holds = true\n";
+        conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), no_retry);
+        let refused = agent_refusal(&tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"}))));
+        assert!(
+            refused.contains("the repo's policy refuses it"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_status_shows_the_watch_mode_and_no_tool_sets_it() {
+        let (_f, c) = seeded();
+        let mode = &status_json(&c, false)["watch_mode"];
+        assert_eq!(mode["mode"], "night");
+        assert_eq!(mode["until"], Value::Null);
+        assert_eq!(mode["limits"]["fix_attempts"], 1);
+        let names: Vec<String> = super::super::conductor_tools()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.contains("watch")),
+            "no MCP tool may set the watch mode: {names:?}"
+        );
     }
 }

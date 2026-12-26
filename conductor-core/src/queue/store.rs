@@ -321,6 +321,12 @@ pub(super) fn remap(
         mapped.payload.transient_retries = item.payload.transient_retries;
         mapped.payload.transient_retry_at = item.payload.transient_retry_at.clone();
     }
+    // The cost cap that parked it (#3999) holds for its run: a retry that starts over, which
+    // forgets the run, forgets it too.
+    mapped.payload.cost_capped_cents = item
+        .payload
+        .cost_capped_cents
+        .filter(|_| view.workflow_run_id.is_some());
     // Nor whose the conflict with its base is (#4218). A retry from a park in the merge lane
     // into `prepare` makes it the new `prepare-merge` run's, so no base check parks it again
     // before that run completes.
