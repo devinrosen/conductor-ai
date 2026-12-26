@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 119;
+pub const LATEST_SCHEMA_VERSION: u32 = 120;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -477,7 +477,7 @@ type LaterMigration = (u32, fn(&Connection) -> Result<()>);
 /// workflow tables, so it may use what that adds. A new conductor column in those tables starts
 /// with `conductor_` (`db::workflow_table_rules`).
 const LATER_MIGRATIONS: &[LaterMigration] =
-    &[(118, add_milestone_trends), (119, add_queue_branch_suites)];
+    &[(118, add_milestone_trends), (120, add_queue_branch_suites)];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
 /// `GET /api/queue/trends` worked out (#4383). Not a workflow table.
@@ -486,10 +486,10 @@ fn add_milestone_trends(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Migration 119: the device suites on a base branch (#4491), `queue_branch_suites` and
+/// Migration 120: the device suites on a base branch (#4491), `queue_branch_suites` and
 /// `queue_branch_suite_merges`.
 fn add_queue_branch_suites(tx: &Connection) -> Result<()> {
-    tx.execute_batch(include_str!("migrations/119_queue_branch_suites.sql"))?;
+    tx.execute_batch(include_str!("migrations/120_queue_branch_suites.sql"))?;
     Ok(())
 }
 
@@ -6656,15 +6656,15 @@ mod tests {
         assert!(insert("tui-user").is_err());
     }
 
-    // ── Migration 119 (device suites on a base branch) ──────────────────────
+    // ── Migration 120 (device suites on a base branch) ──────────────────────
 
     #[test]
-    fn test_migration_119_adds_the_branch_suite_tables_after_runkon_flow() {
-        const { assert!(LATEST_SCHEMA_VERSION >= 119) };
+    fn test_migration_120_adds_the_branch_suite_tables_after_runkon_flow() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 120) };
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
         assert!(!table_exists(&conn, "queue_branch_suites").unwrap());
-        run(&conn).expect("119 must migrate a database of 0.42.0");
+        run(&conn).expect("120 must migrate a database of 0.42.0");
         for (table, columns) in [
             (
                 "queue_branch_suites",
@@ -6682,8 +6682,8 @@ mod tests {
         }
         // Again with the tables there.
         set_version(&conn, 117);
-        run(&conn).expect("119 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 119);
+        run(&conn).expect("120 must tolerate what is there");
+        assert_eq!(read_schema_version(&conn).unwrap(), 120);
     }
 }
 
