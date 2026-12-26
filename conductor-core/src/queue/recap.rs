@@ -317,10 +317,12 @@ fn merged_items(
         let ticket_run = cost(&item.workflow_run_id)?;
         let prepare_run = cost(&item.prepare_run_id)?;
         let merge_run = cost(&item.merge_run_id)?;
-        let total: f64 = [ticket_run, prepare_run, merge_run]
-            .into_iter()
-            .flatten()
-            .sum();
+        let total = crate::workflow::run_stats::round_cost(
+            [ticket_run, prepare_run, merge_run]
+                .into_iter()
+                .flatten()
+                .sum(),
+        );
         merged.push((
             at,
             RecapMerge {
