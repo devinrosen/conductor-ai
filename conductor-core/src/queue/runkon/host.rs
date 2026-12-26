@@ -1860,6 +1860,7 @@ impl ConductorQueueHost {
                 RunVerdict::advance()
             }
             MergeEnd::Merged => {
+                self.count_merge(conn, &view);
                 let mut state = self.state();
                 if !state.merged.iter().any(|m| m.id == view.id) {
                     state.merged.push(view);
@@ -1911,6 +1912,35 @@ impl ConductorQueueHost {
                 self.merge_failed(conn, item, run_id, &view.label(), error)?
             }
         })
+    }
+
+    /// Count `view`'s merge for the device suites of its base (#4491), when `[queue.branch_suites]`
+    /// of the repo's registered checkout, read now, covers the base. A failure is logged: the
+    /// merge happened, and a missed count only delays the next run.
+    fn count_merge(&self, conn: &Connection, view: &QueueItem) {
+        let counted = self.repo(conn, &view.repo_id).and_then(|repo| {
+            let setting = crate::queue::branch_suites::read_setting(&repo.local_path)?;
+            let label = view.label();
+            crate::queue::branch_suites::record_merge(
+                conn,
+                setting.as_ref(),
+                &crate::queue::branch_suites::Merge {
+                    repo_id: &view.repo_id,
+                    base: &view.base_branch,
+                    item_id: &view.id,
+                    ticket: &label,
+                    pr_number: view.pr_number,
+                },
+                self.now(),
+            )
+        });
+        if let Err(e) = counted {
+            tracing::warn!(
+                "queue: {}: counting its merge for the device suites of {}: {e}",
+                view.label(),
+                view.base_branch
+            );
+        }
     }
 
     /// The verdict on a merge-lane run that failed with `error`. When its failed step gave up on
@@ -2220,6 +2250,17 @@ impl ConductorQueueHost {
             return Ok(Some(reason.clone()));
         }
         if let Some(reason) = self.held_for_person(conn, item, view) {
+            return Ok(Some(reason));
+        }
+        // The device suites failed twice on the base (#4491): its merges wait for a person.
+        let suites = crate::queue::branch_suites::hold_reason(
+            conn,
+            &view.repo_id,
+            &view.repo_slug,
+            &view.base_branch,
+        )
+        .map_err(host_error)?;
+        if let Some(reason) = suites {
             return Ok(Some(reason));
         }
         {

@@ -110,6 +110,9 @@ pub enum QueueWaitOutcome {
     /// The runner starts nothing new until a nearly full disk has room again (#4449). Nothing
     /// needs doing if space frees itself.
     DiskHold,
+    /// The device suites failed twice on a base branch, so the queue merges nothing more into it
+    /// until a person runs them again or accepts the failure (#4491).
+    BranchSuitesFailed,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -130,6 +133,7 @@ impl QueueWaitOutcome {
             Self::OverCost => 8,
             Self::UsageHold => 9,
             Self::DiskHold => 10,
+            Self::BranchSuitesFailed => 11,
         }
     }
 
@@ -144,6 +148,7 @@ impl QueueWaitOutcome {
             Self::OverCost => "over_cost",
             Self::UsageHold => "usage_hold",
             Self::DiskHold => "disk_hold",
+            Self::BranchSuitesFailed => "branch_suites_failed",
         }
     }
 }
@@ -172,10 +177,12 @@ pub enum QueueWaitEvent {
     UsageHold,
     /// [`QueueWaitOutcome::DiskHold`].
     DiskHold,
+    /// [`QueueWaitOutcome::BranchSuitesFailed`].
+    BranchSuitesFailed,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
@@ -185,6 +192,7 @@ impl QueueWaitEvent {
         Self::OverCost,
         Self::UsageHold,
         Self::DiskHold,
+        Self::BranchSuitesFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -198,6 +206,7 @@ impl QueueWaitEvent {
             Self::OverCost => "over-cost",
             Self::UsageHold => "usage-hold",
             Self::DiskHold => "disk-hold",
+            Self::BranchSuitesFailed => "branch-suites-failed",
         }
     }
 
@@ -487,6 +496,10 @@ pub struct QueueWaitSummary {
     /// The disk space hold behind [`QueueWaitOutcome::DiskHold`] (#4449): the path that is short
     /// and its free space. `None` for every other outcome.
     pub disk_hold: Option<DiskHold>,
+    /// The held base branches behind [`QueueWaitOutcome::BranchSuitesFailed`] (#4491): the
+    /// commit, the failing tests and the PRs merged since the last good commit. Empty for every
+    /// other outcome.
+    pub branch_suites: Vec<super::branch_suites::BranchSuitesStatus>,
 }
 
 /// The runner's usage hold, as a wait reports it (#3998).
@@ -950,6 +963,17 @@ fn wait_with(
                 outcome = Some(QueueWaitOutcome::UsageHold);
             }
         }
+        // Like a parked item, a held base needs a person, and ends every wait while it holds.
+        let mut branch_suites = Vec::new();
+        if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::BranchSuitesFailed) {
+            branch_suites = super::branch_suites::held_rows(conn)?;
+            if !repos.is_empty() {
+                branch_suites.retain(|row| repos.contains(&row.repo));
+            }
+            if !branch_suites.is_empty() {
+                outcome = Some(QueueWaitOutcome::BranchSuitesFailed);
+            }
+        }
         let mut disk_hold = None;
         if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::DiskHold) {
             disk_hold = report_disk_hold(conn, &runner);
@@ -977,6 +1001,7 @@ fn wait_with(
                 cost_cap: opts.cost_cap,
                 usage_hold,
                 disk_hold,
+                branch_suites,
             });
         }
         if last_progress.elapsed() >= opts.progress_interval {
@@ -1053,6 +1078,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "cost_cap": s.cost_cap,
         "usage_hold": s.usage_hold,
         "disk_hold": s.disk_hold,
+        "branch_suites": s.branch_suites,
     })
 }
 
@@ -1223,6 +1249,9 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             hold.since,
             hold.describe()
         ));
+    }
+    for row in &s.branch_suites {
+        out.push_str(&super::branch_suites::format_hold(row));
     }
     if s.outcome == QueueWaitOutcome::RunnerGone {
         let ended: Vec<String> = s

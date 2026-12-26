@@ -57,9 +57,11 @@
 # verify` without either, which runs every stage, with VERIFY_PASSED_SUITES =
 # {{suites_passed_record}} (#4410), or with after_review = "quick" (#4367) as
 # verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
-# VERIFY_STAGE=device; the quick-fix-pr.wft template runs it as
-# `script verify` too. Each passes FEATURE_BASE_BRANCH = {{feature_base_branch}}. A change to
-# the path or env must be made in every one.
+# VERIFY_STAGE=device; branch-suites.wf runs it as verify-device with VERIFY_STAGE=device and
+# FEATURE_BASE_BRANCH = {{since}}, the base branch's last good commit (#4491); the
+# quick-fix-pr.wft template runs it as `script verify` too. The others pass
+# FEATURE_BASE_BRANCH = {{feature_base_branch}}. A change to the path or env must be made in
+# every one.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \

@@ -496,3 +496,39 @@ fn kind_and_left_by_agent_are_kept_in_their_columns_only() {
     assert_eq!(open[0].fields["kind"], open_kind(&conn));
     assert_eq!(open[0].fields["left_by_agent"], "false");
 }
+
+#[test]
+fn a_held_base_branch_is_told_of_once_and_done_when_the_hold_ends() {
+    let conn = setup_db();
+    let config = config(None);
+    // Two bases of one repo, each with its own notice (#4491).
+    for base in ["main", "release/1"] {
+        conn.execute(
+            "INSERT INTO queue_branch_suites (repo_id, base_branch, held_at, held_sha) \
+             VALUES ('r1', :base, :at, 'abc')",
+            named_params! { ":base": base, ":at": rfc3339(t0()) },
+        )
+        .unwrap();
+    }
+    let store = Arc::new(RecordingStore::default());
+    let mut n = notifier();
+    let mut fired = poll(&mut n, &conn, &config, &store, minutes(t0(), 1));
+    fired.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(
+        fired,
+        [
+            waiting("branch|r1|main|branch_suites_failed", false),
+            waiting("branch|r1|release/1|branch_suites_failed", false),
+        ]
+    );
+    assert!(poll(&mut n, &conn, &config, &store, minutes(t0(), 2)).is_empty());
+    conn.execute(
+        "UPDATE queue_branch_suites SET held_at = NULL, held_sha = NULL WHERE base_branch = 'main'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        poll(&mut n, &conn, &config, &store, minutes(t0(), 3)),
+        [done("branch|r1|main|branch_suites_failed", false)]
+    );
+}

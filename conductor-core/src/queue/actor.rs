@@ -163,6 +163,12 @@ pub enum QueueActionKind {
     FixingClear,
     /// `queue recheck` (`detail` is what came of it).
     Recheck,
+    /// `queue branch-suites --run` (#4491): the device suites run again on a base branch
+    /// (`detail` is the base, `run_id` the run).
+    BranchSuitesRun,
+    /// `queue branch-suites --accept` (#4491): a person lifted a base branch's hold without a
+    /// pass (`detail` is the base).
+    BranchSuitesAccept,
 }
 
 impl QueueActionKind {

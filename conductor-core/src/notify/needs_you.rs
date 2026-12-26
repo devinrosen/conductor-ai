@@ -83,6 +83,7 @@ pub fn request_key(entry: &NeedsYouEntry) -> String {
         Subject::QueueItem { id } => format!("item|{id}|{kind}"),
         Subject::Run { id } => format!("run|{id}|{kind}"),
         Subject::AgentRun { id } => format!("agent_run|{id}|{kind}"),
+        Subject::Branch { repo_id, base } => format!("branch|{repo_id}|{base}|{kind}"),
     }
 }
 

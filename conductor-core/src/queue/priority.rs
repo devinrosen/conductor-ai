@@ -115,6 +115,8 @@ pub enum WaiterKey {
     Outside,
     /// A run whose gate was answered, waiting for the place it gave back at the gate.
     Gate,
+    /// The device suites of a base branch (#4491): behind every step in line.
+    BranchSuites,
 }
 
 impl WaiterKey {
@@ -123,6 +125,7 @@ impl WaiterKey {
             WaiterKey::Rank(key) => key.as_str(),
             WaiterKey::Outside => "outside",
             WaiterKey::Gate => "gate",
+            WaiterKey::BranchSuites => "branch-suites",
         }
     }
 }

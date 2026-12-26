@@ -48,6 +48,9 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
     );
     let mut json = queue::status_json_with(&entries, &runner, &mode, &handling);
     json["finished_hidden"] = (total - entries.len()).into();
+    if let Err(e) = queue::branch_suites::add_to_status_json(&conductor.conn, &mut json) {
+        return tool_err(e);
+    }
     match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
@@ -497,6 +500,44 @@ pub(super) fn tool_queue_recheck(
     match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket, caller) {
         Ok(message) => tool_ok(message),
         Err(e) => anyhow_err(&e),
+    }
+}
+
+/// The device suites on a base branch (#4491): show their state, run them again (`action` run)
+/// or lift the hold (`action` accept, which an agent is refused). Same path as `conductor queue
+/// branch-suites`.
+pub(super) fn tool_queue_branch_suites(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let repo = require_arg!(args, "repo");
+    let base = require_arg!(args, "base");
+    let (run, accept) = match get_arg(args, "action").map(str::trim).unwrap_or("show") {
+        "" | "show" => (false, false),
+        "run" => (true, false),
+        "accept" => (false, true),
+        other => return tool_err(format!("unknown action '{other}': use show, run or accept")),
+    };
+    let caller = Caller::agent(&conductor.config);
+    let (conn, config) = (&conductor.conn, &conductor.config);
+    let message =
+        match crate::queue_host::branch_suites(conn, config, repo, base, run, accept, &caller) {
+            Ok(message) => message,
+            Err(e) => return anyhow_err(&e),
+        };
+    let status = queue::find_repo(conn, config, repo)
+        .and_then(|repo| queue::branch_suites::show(conn, &repo, base));
+    let mut json = match status.map(serde_json::to_value) {
+        Ok(Ok(json)) => json,
+        Ok(Err(e)) => return tool_err(e),
+        Err(e) => return tool_err(e),
+    };
+    if let Some(message) = message {
+        json["message"] = message.into();
+    }
+    match serde_json::to_string_pretty(&json) {
+        Ok(json) => tool_ok(json),
+        Err(e) => tool_err(e),
     }
 }
 

@@ -35,6 +35,9 @@ pub enum AgentAction {
     Gate { reasons: Option<BTreeSet<GateKind>> },
     /// `queue watch-mode <mode>`.
     SetMode,
+    /// `queue branch-suites --accept` (#4491): lifting the hold of a base branch whose device
+    /// suites failed, without a pass. Only a person decides that.
+    BranchSuitesAccept,
 }
 
 impl AgentAction {
@@ -48,6 +51,7 @@ impl AgentAction {
             AgentAction::StartAnyway => "queue approve (starting a held ticket anyway)",
             AgentAction::Gate { .. } => "answering a gate",
             AgentAction::SetMode => "queue watch-mode",
+            AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
         }
     }
 
@@ -64,7 +68,10 @@ impl AgentAction {
     fn is_persons(&self) -> bool {
         matches!(
             self,
-            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::Gate { reasons: None }
+            AgentAction::StartAnyway
+                | AgentAction::SetMode
+                | AgentAction::BranchSuitesAccept
+                | AgentAction::Gate { reasons: None }
         )
     }
 
@@ -91,7 +98,9 @@ impl AgentAction {
                     .collect();
                 (!missing.is_empty() || kinds.is_empty()).then(|| "answer_gates".to_string())
             }
-            AgentAction::StartAnyway | AgentAction::SetMode => Some("person".to_string()),
+            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept => {
+                Some("person".to_string())
+            }
         }
     }
 
@@ -408,6 +417,31 @@ mod tests {
             AgentAction::SignOff,
             gate(&[GateKind::Plan]),
         ]
+    }
+
+    #[test]
+    fn accepting_failed_branch_suites_is_a_persons_in_every_mode() {
+        for (mode, limits) in [("off", Limits::off()), ("night", Limits::night())] {
+            let r = decide(
+                &AgentAction::BranchSuitesAccept,
+                mode,
+                &limits,
+                Some("r"),
+                &night_policy(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (r.by, r.key.as_str()),
+                (RefusedBy::Person, "person"),
+                "{mode}"
+            );
+            assert!(
+                r.message
+                    .contains("`queue branch-suites --accept` is a person's"),
+                "{}",
+                r.message
+            );
+        }
     }
 
     #[test]

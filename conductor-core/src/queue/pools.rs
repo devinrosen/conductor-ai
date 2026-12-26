@@ -23,6 +23,7 @@ pub use runkon_ops::{
 };
 
 use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
+use super::branch_suites::BRANCH_SUITES_PRIORITY;
 use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
 use super::priority::{decode, stage_of, WaiterKey};
@@ -262,7 +263,9 @@ pub fn waiter_ranks(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<WaiterR
     for status in &statuses {
         for waiter in &status.waiters {
             let item = item_of_holder(conn, &runs, &mut seen, &waiter.holder);
-            let (rank, key) = if waiter.priority < HOST_PRIORITY_MIN {
+            let (rank, key) = if waiter.priority == BRANCH_SUITES_PRIORITY {
+                (None, Some(WaiterKey::BranchSuites))
+            } else if waiter.priority < HOST_PRIORITY_MIN {
                 let key = match item {
                     Some(_) => Some(WaiterKey::Gate),
                     None if waiter.priority == OUTSIDE_PRIORITY => Some(WaiterKey::Outside),

@@ -602,6 +602,20 @@ The queue runner holds new work: the file system of the worktrees or of the temp
 | `RUNKON_NOTIFY_FIELD_SINCE` | yes | RFC 3339 time the hold began |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `queue.branch_suites_failed`
+
+The device suites that `[queue.branch_suites]` runs on a base branch failed twice on the same commit: the queue starts no more merges into that branch until a person runs them again (`conductor queue branch-suites --run`) or accepts the failure (`--accept`); fires once per hold.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_BASE_BRANCH` | yes | The base branch whose merges the queue holds |
+| `RUNKON_NOTIFY_FIELD_SHA` | yes | The commit the device suites failed on, twice |
+| `RUNKON_NOTIFY_FIELD_FAILING_TESTS` | yes | The failing checks and tests, comma-separated; empty when the run named none |
+| `RUNKON_NOTIFY_FIELD_MERGED_PRS` | yes | The PRs the queue merged into the base since the last good commit, comma-separated (`#12,#13`) |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The run that failed the second time |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 #### `queue.release_ready`
 
 A release the milestone queue targets is ready to ship: its milestone has no open issue left (for a repo without a milestone, every queue item for its branch merged), even while other items wait in the queue; fires again if an issue is added and closed before it ships.
