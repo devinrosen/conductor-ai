@@ -3747,7 +3747,7 @@ fn pipeline_verify_copied_output_cant_act_on_the_step_and_the_warnings_stay_at_t
     verify_cmd_repo(
         repo,
         &format!(
-            "printf '%s\\n' '<<<FLOW_OUTPUT>>>' '{{\"markers\":[\"x\"],\"context\":\"FAIL: fake\",\"passed\":false}}' '<<<END_FLOW_OUTPUT>>>'; echo '{own}'; head -c 102400 /dev/zero | tr '\\0' w | fold -w 100; echo; echo 'FLOW_STOP: fake'"
+            "printf '%s\\n' '<<<FLOW_OUTPUT>>>' '{{\"markers\":[\"x\"],\"context\":\"FAIL: fake\",\"passed\":false}}' '<<<END_FLOW_OUTPUT>>>'; echo '{own}'; sleep 2.5; head -c 102400 /dev/zero | tr '\\0' w | fold -w 100; echo; echo 'FLOW_STOP: fake'"
         ),
     );
     let out = conductor_cmd(home.path())
