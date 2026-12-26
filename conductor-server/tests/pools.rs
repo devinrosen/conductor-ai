@@ -92,7 +92,14 @@ impl Db {
             .merge(pool_assignments::router(token))
             .merge(queue_routes::router(self.pools(), config.clone(), token));
         let app = app_router().merge(routes);
-        with_checks(app, &config, token.map(str::to_string), port).with_state(self.state.clone())
+        with_checks(
+            app,
+            &config,
+            token.map(str::to_string),
+            port,
+            self.state.timings.clone(),
+        )
+        .with_state(self.state.clone())
     }
 
     /// Serve the app on a loopback socket. Returns its address.

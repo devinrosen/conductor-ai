@@ -42,7 +42,7 @@ pub async fn list_milestones(
     // background job that runs git or gh.
     let db_path = state.db_path.clone();
     let (list, stale) =
-        tokio::task::spawn_blocking(move || -> CoreResult<(MilestoneList, Vec<String>)> {
+        crate::timings::spawn_blocking(move || -> CoreResult<(MilestoneList, Vec<String>)> {
             let conn = conductor_core::db::open_database(&db_path)?;
             let list = milestones::list_milestones(&conn)?;
             Ok((list, repos_to_sync(&conn, SyncReason::Stale, Utc::now())?))
@@ -84,7 +84,7 @@ pub async fn get_milestone_ticket(
     Query(query): Query<MilestoneTicketQuery>,
 ) -> Result<Json<MilestoneTicketDetail>, ApiError> {
     let db_path = state.db_path.clone();
-    let ticket = tokio::task::spawn_blocking(move || -> CoreResult<MilestoneTicketDetail> {
+    let ticket = crate::timings::spawn_blocking(move || -> CoreResult<MilestoneTicketDetail> {
         let conn = conductor_core::db::open_database(&db_path)?;
         milestones::milestone_ticket(&conn, &query.repo, query.number)
     })

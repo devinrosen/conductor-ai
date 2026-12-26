@@ -132,7 +132,7 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     };
     let config = state.config.read().await.clone();
     let db_path = state.db_path;
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = crate::timings::spawn_blocking(move || {
         // Its own connection: the shared one can be locked by a background job that runs git or
         // gh.
         let queue = SettledQueue::open(&db_path, config, filter)?;
@@ -169,7 +169,7 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         return with_retry_message(response, queue).await;
     }
     // Also for one item: an answer made after a failed read has no details.
-    let summary = match tokio::task::spawn_blocking(move || queue.summary()).await {
+    let summary = match crate::timings::spawn_blocking(move || queue.summary()).await {
         Ok(Ok(summary)) => summary,
         Ok(Err(e)) => return failed("reading the queue", e),
         Err(e) => return failed("reading the queue didn't finish", e),
@@ -629,7 +629,7 @@ async fn with_summary(list: Response, summary: QueueSummary) -> Response {
 /// logged: the answer goes out without the message.
 async fn with_retry_message(changed: Response, queue: SettledQueue) -> Response {
     let finishing = queue.clone();
-    if let Err(e) = tokio::task::spawn_blocking(move || finishing.finish_retry()).await {
+    if let Err(e) = crate::timings::spawn_blocking(move || finishing.finish_retry()).await {
         tracing::warn!("/api/queue: finishing a retry didn't finish: {e}");
     }
     if !queue.has_retried() {
@@ -645,7 +645,7 @@ async fn with_retry_message(changed: Response, queue: SettledQueue) -> Response 
         }
     };
     let original = bytes.clone();
-    let added = tokio::task::spawn_blocking(move || {
+    let added = crate::timings::spawn_blocking(move || {
         with_fields(&bytes, |answer| {
             let live = answer.get("runner_live") == Some(&true.into());
             if let Some(message) = queue.retry_message(live) {
