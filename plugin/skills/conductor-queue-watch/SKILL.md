@@ -1,6 +1,6 @@
 ---
 name: conductor-queue-watch
-description: Watch conductor's milestone queue while it works and handle what needs a person (gates, failed items, tickets held as not ready, stalled steps, a runner that is gone), with one `conductor queue wait` at a time and never a polling script. Use when the user asks to watch, babysit, stay with or keep an eye on the queue or a milestone, or right after starting the queue runner for them.
+description: Watch conductor's milestone queue while it works and handle what needs a person (gates, failed items, tickets held as not ready, stalled steps, a runner that is gone), with one `conductor queue wait` at a time and never a polling script. What it may do on its own comes from the machine's watch mode and the repo's queue policy, which conductor enforces. Use when the user asks to watch, babysit, stay with or keep an eye on the queue or a milestone, to look after the queue overnight or watch the queue while I'm away, or right after starting the queue runner for them.
 ---
 
 # conductor-queue-watch
@@ -12,11 +12,88 @@ The loop a session runs while the milestone queue works: start one wait, act on 
 - **One wait at a time, and only `conductor queue wait`** (or its MCP tool, `conductor_queue_wait`). Never write a polling loop of your own: no `sleep` + `queue status` script, no cron, no `/loop`, no repeated `conductor_queue_status` calls to see whether something changed. The wait already knows when something needs a person.
 - **Never write to `~/.conductor/conductor.db`.** Every step here has a command; if one seems missing, stop and say so.
 - **Don't merge a queued item's PR by hand**, and don't cancel a run (`conductor_cancel_run`) unless the owner asks for it.
-- **The owner's own rules decide the judgment calls.** When to accept a suggested answer to a ticket's questions, how much time or cost to spend on a fix, and what the owner keeps for themselves (checks on a device, risky or design decisions, releases, closing issues) come from the owner's instructions: the user's `~/.claude/CLAUDE.md`, the repo's `CLAUDE.md`, and memory. This skill sets no thresholds of its own. Where those instructions say nothing about a case, ask the owner instead of guessing.
+- **Conductor sets the most that is allowed; the owner's own rules can only narrow it.** What an agent may do comes from the machine's watch mode and the repo's queue policy, read and followed as [Watch modes](#watch-modes) says. When to accept a suggested answer to a ticket's questions, how much time or cost to spend on a fix, and what the owner keeps for themselves (checks on a device, risky or design decisions, releases, closing issues) can be narrowed further by the owner's instructions: the user's `~/.claude/CLAUDE.md`, the repo's `CLAUDE.md`, and memory. Where they are stricter, they win. This skill sets no thresholds of its own. Where neither covers a case, it waits for the owner instead of a guess.
+
+## Watch modes
+
+What an agent may do with queue items comes from the machine's **watch mode** (`off`, `day`, `night` or one of the owner's own) and the repo's queue policy. Everything else in this skill still holds, except that an action the mode or the policy doesn't allow waits for the owner.
+
+### Limits come from conductor
+
+- **Read the mode at the start and after every wait returns:** `watch_mode` in `conductor_queue_status` (or `conductor queue status --json`), with `mode`, `until` and `limits`. The mode can change or run out while you watch; once `until` has passed it is `off`, and `off` allows nothing. This skill names no mode's values: use what `limits` says now.
+- **Each action needs its limit:**
+
+  | Action | Needs |
+  |---|---|
+  | `queue recheck`, and posting answers to a held ticket | `answer_holds` |
+  | A gate answer (approve or reject), `queue approve` of a sign-off | the gate's kind in `answer_gates` (`plan`, `review_stop`, `pipeline`, `removed_tests`) |
+  | Any `queue retry`, also `--after` and `--close-as-fixed` | `retry` |
+  | A `queue fixing` mark | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
+  | `queue approve` of a ticket held as not ready (start it anyway) | always a person |
+
+- **The repo's policy** (`[queue.agent]`) can only narrow the mode, and a repo without one allows nothing. `queue status` doesn't show it: you learn of it from a refusal. Don't try to predict it.
+- **The cost cap** for the wait is `limits.cost_cap_usd`: pass it as `--cost-cap` (`cost_cap` over MCP). When it is null, leave the flag out.
+- **A refused call is final.** The CLI exits 74 and an MCP tool's error starts with `agent_not_allowed:`; the message names the mode, the key and what refused it. Change nothing else: report it to the owner with the key it names, and pass `--ignore` for the item from then on. Never work around it: no `--actor person`, no unsetting or changing `CLAUDECODE`, not through the TUI or the API server's routes, and don't ask another session to do it.
+
+### The session never changes the mode
+
+Only a person sets the mode. When the owner says they are leaving, or asks you to look after the queue overnight, and the mode is `off`, give them the command to run themselves:
+
+```bash
+conductor queue watch-mode night --for 10h
+```
+
+Once they have set one, read `watch_mode` again and say in one message what the mode allows (from `limits`), until when, and what will wait for them.
+
+### When in doubt, leave it
+
+The owner's own instructions win where they are stricter than the rules below. An action the rules below don't cover, or a recommendation you disagree with, waits for the owner, with `--ignore` for that ticket. That includes a `plan` gate: no row below covers it.
+
+### Rules for each outcome
+
+A row applies only when the mode and the policy allow its action. Otherwise the item waits for the owner. "Leave it" means: tell the owner, and pass `--ignore` for it, as under [What stays with the owner](#what-stays-with-the-owner).
+
+| Outcome | Needs | Do | Leave it when |
+|---|---|---|---|
+| Not ready (`not_ready`) | `answer_holds` | Post the check's suggested answers (`gh issue comment`, after `conductor github check-text`) when you agree with all of them and they stay inside the ticket's scope, then `conductor_queue_recheck` (`queue recheck <ticket>`). | An answer would change the scope, is a design choice, or you would answer differently |
+| Failed run or merge (`parked`) | `retry`; to fix, `fix_attempts` and `fix_hours` | A cause outside the ticket (a flaky check, a full disk that has space again): retry from the failed step, `conductor_queue_retry` with `resume` and `from_step` (`queue retry <ticket> --from-step <step>`), or `merge_again` for a merge (`queue retry <ticket>`). Else, with a fix attempt left: mark it with `conductor_queue_fixing` (`queue fixing <ticket> --note <text> --for <hours>`, at most `fix_hours`), fix within the ticket's scope in the item's worktree, run the repo's build and lint, then retry from the failed step. A retry ends the mark. | The time of the attempt has passed (the mark ran out and the item is `parked` again) or the `fix_attempts` are used up: clear the mark (`conductor_queue_fixing` with `clear: true`, `queue fixing <ticket> --clear`) and leave it |
+| Review stop at a gate (`gate_waiting`) | `review_stop` | Check each finding against the code on the PR's branch. Approve (`conductor_approve_gate`) when it is wrong, handled or not worth a round. Reject once (`conductor_reject_gate` with `feedback`) when it is clearly real. | It comes back after that one rejection |
+| Pipeline-change sign-off (a `pipeline` gate, or `sign_off: needed`) | `pipeline` | Read the whole diff (`gh pr diff`). Approve when there is no problem: `conductor_approve_gate`, or `conductor_queue_approve` (`queue approve <ticket>`) for `sign_off: needed`. | Any doubt about what it changes for other repos |
+| Removed or changed tests (a `removed_tests` gate) | `removed_tests` | Approve (`conductor_approve_gate`) when the ticket asks for the behaviour change, or another test covers the same thing. | Neither is clearly true |
+| Already fixed (`already fixed:`) | `retry` | Check the evidence against the item's base branch (`origin/<base>`), then `conductor_queue_retry` with `close_as_fixed` (`queue retry <ticket> --close-as-fixed`), else `start_over` (`--start-over`). | The evidence covers only some criteria |
+| A criterion only a person can check | a person | Nothing. | At once |
+| Stalled (`stalled`) | nothing | Read the step log (`conductor_get_step_log`, `mode: "timeline"`). A step that waits for something that can still come goes on. Never cancel it. | It is stalled a second time without progress since the last report |
+| Over cost (`over_cost`) | nothing | Nothing: the runner stops it when a cap applies. An item parked for its cost is this row, not a failed run. | At once |
+| Usage hold, disk hold (`usage_hold`, `disk_hold`) | nothing | Nothing. Report it and wait again. | |
+| Runner gone (`runner_gone`) | nothing | Start it with `conductor_queue_run` (`queue run`). | It ends again within ten minutes: report it and don't restart it |
+| Nothing to run (`nothing_to_run`) | nothing | Report. Start no release, `queue add` nothing and start no new milestone. | At once |
+
+**Every gate answer's note** (`feedback`) says that an agent answered for the owner, in which watch mode, and why. Without the MCP server, approve with a note through `conductor workflow gate-feedback <run_id> <note> --step-id <step_id>`, not `gate-approve`, which takes none; a rejection takes `--feedback`. `queue approve` takes no note: say why in your message to the owner.
+
+### Never, in any mode
+
+- Merge a queued PR by hand.
+- Approve or start a release.
+- Change another repo's pipeline pin.
+- Force-push.
+- Move tickets between milestones.
+
+A follow-up is filed as an issue without a milestone and isn't queued. Its text goes through `conductor github check-text` first.
+
+### The report when the owner is back
+
+When the owner is back, start from `conductor queue recap --since <start> --json` (`conductor_queue_recap` with `since`), with the time the watch started (see [Before the first wait](#before-the-first-wait)): its `merged`, `waiting` and `agent_actions` with their notes. Then say:
+
+- what merged
+- what was answered or approved for them, and why
+- what waits for them, with your view of each
+- failures and what was tried
+- follow-ups filed
 
 ## Before the first wait
 
-1. Call `conductor_queue_status` once. Note the `runner` object (`running`, `pid`, `admission_hold_until`, `pause`, `last_error`) and the items in flight.
+1. Call `conductor_queue_status` once. Note the `runner` object (`running`, `pid`, `admission_hold_until`, `pause`, `last_error`), the items in flight and `watch_mode` (`mode`, `until`, `limits`; see [Watch modes](#watch-modes)). Note the time now in RFC 3339, for the report when the owner is back.
+   - When the owner is leaving and the mode is `off`, follow [The session never changes the mode](#the-session-never-changes-the-mode).
 2. Take one usage reading: `conductor usage --json` (`reading.five_hour.used_percentage`, `reading.five_hour.resets_at`, `reading.seven_day.used_percentage`, `age_seconds`). It probes when the last reading is older than 10 minutes.
 3. If no runner is running and items are queued, start it with `conductor_queue_run`.
 4. If items already need a person (a gate, a failed item, a not-ready ticket), handle them first (see below): each one would make the first wait return at once. Pass `--ignore` for the ones that stay with the owner.
@@ -29,9 +106,9 @@ In a session that can run a background command (Claude Code can), run this as **
 conductor queue wait --exit-on gate,parked,stalled,done,runner-gone --json
 ```
 
-Add `--repo <slug>` (once per repo) when watching only some repos' milestones, and `--ignore <repo>#<n>` (once per item) for each item that waits for the owner (see [What stays with the owner](#what-stays-with-the-owner)). The session is told when the command ends and stays free meanwhile.
+When `watch_mode.limits.cost_cap_usd` is set, add `--cost-cap <cost_cap_usd>` and `over-cost` to `--exit-on`; without a cap, leave out both. Add `--repo <slug>` (once per repo) when watching only some repos' milestones, and `--ignore <repo>#<n>` (once per item) for each item that waits for the owner (see [What stays with the owner](#what-stays-with-the-owner)). The session is told when the command ends and stays free meanwhile.
 
-Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone"]` (and `repo` and `ignore` when needed). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
+Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone"]` (and `repo` and `ignore` when needed; with a cap, `cost_cap` and `"over-cost"` in `exit_on`). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
 
 - **`slow` is left out on purpose.** A slow step goes on running, and nothing needs doing; leaving it out doesn't use up its report. Add `slow` when the owner wants to hear about slow steps.
 - **An unhandled item makes the next wait return at once.** A failed or unsigned item, a held ticket and an unanswered gate each end the wait again until someone answers it. So before waiting again, answer each gate, and retry, approve, remove or (a failed item only) mark with `queue fixing` each parked item. Retrying with `after` also stops it ending the wait. When only the owner can answer, pass `--ignore` for the item, as under [What stays with the owner](#what-stays-with-the-owner). `queue fixing` is only for an item someone is fixing.
@@ -79,7 +156,7 @@ The merge asks a person: the review posted as a COMMENT and needs a sign-off, or
    - `resume` with `from_step` (the recommended step, or another): the run can go on from where it stopped.
    - `start_over`: a new run.
    - Pass `after: <ticket>` when it has to wait for another queued ticket to merge first.
-3. If it needs a fix first (a bug in the pipeline, a broken base, a test to repair), mark it with `conductor_queue_fixing` (`ticket`, `note` saying what is being done, `hours` if more than the default 4) while you work, then retry it. A retry ends the mark. How long or how much to spend on the fix comes from the owner's instructions.
+3. If it needs a fix first (a bug in the pipeline, a broken base, a test to repair), mark it with `conductor_queue_fixing` (`ticket`, `note` saying what is being done, `hours` if more than the default 4) while you work, then retry it. A retry ends the mark. The mark lasts at most the mode's `fix_hours`, and the owner's instructions may set less.
 
 ### `parked`: already fixed
 
@@ -136,7 +213,7 @@ The wait's own cap or `--timeout` ran out. Start the wait again.
 
 ## What stays with the owner
 
-Anything the owner's instructions reserve for them: a check on a device, a risky decision, a scope or design question, a fix past their limit on time or cost.
+Anything the owner's instructions reserve for them: a check on a device, a risky decision, a scope or design question, a fix past their limit on time or cost. Also an action the watch mode or the repo's policy doesn't allow, and a refused call (see [Watch modes](#watch-modes)).
 
 This goes for a gate, a failed item, a held (`not_ready`) ticket, an already-fixed item and a sign-off alike:
 
@@ -150,7 +227,7 @@ Don't mark such an item with `conductor_queue_fixing`. That mark is only for a f
 
 ## Reporting
 
-After each action, one short message to the owner: what needed a person (`<repo>#<n>` and the event), what you did, and why. For example: "my-repo#41's review gate: rejected; the null check the reviewer flagged is missing in `parse.rs`, feedback names the fix." Then start the wait again.
+After each action, one short message to the owner: what needed a person (`<repo>#<n>` and the event), what you did, and why. For example: "my-repo#41's review gate: rejected; the null check the reviewer flagged is missing in `parse.rs`, feedback names the fix." Then start the wait again. When the owner is back, give the report in [Watch modes](#the-report-when-the-owner-is-back).
 
 ## Without the MCP server
 
@@ -158,8 +235,9 @@ The same steps work from the CLI:
 
 | MCP | CLI |
 |---|---|
-| `conductor_queue_wait` (`exit_on`, `repo`, `ignore`) | `conductor queue wait --exit-on <events> [--repo <slug>] [--ignore <ticket>] --json` |
+| `conductor_queue_wait` (`exit_on`, `repo`, `ignore`, `cost_cap`) | `conductor queue wait --exit-on <events> [--repo <slug>] [--ignore <ticket>] [--cost-cap <usd>] --json` |
 | `conductor_queue_status` | `conductor queue status --json` |
+| `conductor_queue_status`'s `watch_mode` | `conductor queue watch-mode` (read only: no mode argument) |
 | `conductor_queue_run` | `conductor queue run` |
 | `conductor_queue_retry` | `conductor queue retry <ticket>` (`merge_again`, `start_over`) |
 | `conductor_queue_retry` with `from_step` | `conductor queue retry <ticket> --from-step <step>` |
@@ -167,12 +245,15 @@ The same steps work from the CLI:
 | `conductor_queue_retry` with `action: "start_over"` | `conductor queue retry <ticket> --start-over` |
 | `conductor_queue_retry` with `after` | `conductor queue retry <ticket> --after <other>` |
 | `conductor_queue_fixing` | `conductor queue fixing <ticket> --note <text> [--for <hours>]` |
+| `conductor_queue_fixing` with `clear: true` | `conductor queue fixing <ticket> --clear` |
 | `conductor_queue_recheck` | `conductor queue recheck <ticket>` |
 | `conductor_queue_approve` | `conductor queue approve <ticket>` |
 | `conductor_queue_remove` | `conductor queue remove <ticket>...` |
 | `conductor_approve_gate` | `conductor workflow gate-approve <run_id> --step-id <step_id>` |
+| `conductor_approve_gate` with `feedback` | `conductor workflow gate-feedback <run_id> <feedback> --step-id <step_id>` |
 | `conductor_reject_gate` | `conductor workflow gate-reject <run_id> --step-id <step_id> --feedback <text>` |
 | `conductor_get_review` | `conductor workflow review-show <run_id>` |
 | `conductor_get_step_log` | `conductor workflow step-log <run_id> <step_name> --mode <result\|tail\|timeline>` |
 | `conductor_resume_run` (only when told) | `conductor workflow resume <run_id>` |
 | `conductor_queue_resume` (only when told) | `conductor queue resume` |
+| `conductor_queue_recap` (`since`) | `conductor queue recap --since <time> --json` |
