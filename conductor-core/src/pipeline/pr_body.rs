@@ -27,7 +27,8 @@
 //!   a device stage left for the end of the review (`deferred`, #4117) one naming the commit it
 //!   last passed at. A device stage that ran only its early check (#4470, a `deferred` stage
 //!   whose note starts `early:`) gets one naming the early command and saying the full one runs
-//!   at approval.
+//!   at approval. A device stage left to the base branch (`on_base`, #4492) gets one with its
+//!   note: it didn't run on this head, and when it last passed for the PR.
 //!   In a repo with `after_review = "quick"` (#4367) the section comes from the latest of verify,
 //!   a passed `quick-check` and passed `approval-checks`: what the quick check ran and that CI runs
 //!   the rest, or the table of what ran where on the approved commit. It carries
@@ -624,6 +625,14 @@ impl<'a> Ctx<'a> {
                             .filter(|p| !p.is_empty());
                         let note = s.get("note").and_then(Value::as_str).unwrap_or("");
                         let early = note.strip_prefix(EARLY_NOTE_PREFIX);
+                        // Left to the base branch's runs (#4492): it didn't run on this head,
+                        // and the line says so instead of a pass.
+                        if s.get("status").and_then(Value::as_str) == Some("on_base") {
+                            return Some(format!(
+                                "`verify-{stage}` was left to the base branch: {}.",
+                                scrub_paths(note.trim())
+                            ));
+                        }
                         if s.get("status").and_then(Value::as_str) == Some("deferred") {
                             // The early device check (#4470): only it ran, the full one is
                             // still to run.

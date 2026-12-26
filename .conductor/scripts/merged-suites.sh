@@ -51,9 +51,15 @@
 # in a repo that pins the pipeline base the script is only in the base cache.
 # A long suite blocks the step: give the step a timeout (in seconds) that fits it.
 #
+# DEVICE_ON_BASE "true" (merge-prepared, device-on-base.sh's output, #4492): the entries with
+# stage = "device" don't run, whether or not they match. The queue runs the device suites on the
+# base branch. They are listed as left to the base branch in the context, and are never in
+# suites_passed_record, so verify doesn't count them as passed either. Empty, an unfilled
+# `{{...}}` or anything else runs them as before.
+#
 # Env: MERGED_FROM (the head before the merge: check-pr-ready's merged_from, sync-base's
 # synced_from, or the reverify workflows' suites_from), HEAD_SHA, BASE_BRANCH, ON_FAIL
-# (report or stop), DRY_RUN; VERIFY_CONFIG overrides the config path (tests).
+# (report or stop), DEVICE_ON_BASE, DRY_RUN; VERIFY_CONFIG overrides the config path (tests).
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -77,6 +83,8 @@ case "${ON_FAIL}" in report | stop) ;; *) fail "ON_FAIL must be report or stop, 
 FROM="${MERGED_FROM:-}"
 unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
+DEVICE_LEFT=0
+[ "${DEVICE_ON_BASE:-}" != "true" ] || DEVICE_LEFT=1
 
 # Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
 VERIFIED_SHA_SCRIPT=$(lib_path verified-sha) || VERIFIED_SHA_SCRIPT=""
@@ -156,6 +164,7 @@ if ! plan_vars=$(jq -r '"tw_count=\(.test_when // [] | length)",
     @sh "tw_matched=(\(.test_when // [] | map(if .matched then 1 else 0 end)))",
     @sh "tw_repeat=(\(.test_when // [] | map(.repeat)))",
     @sh "tw_cmds=(\(.test_when // [] | map(.run)))",
+    @sh "tw_stages=(\(.test_when // [] | map(.stage // "test")))",
     @sh "tw_paths=(\(.test_when // [] | map(.paths | join(", "))))"' <<< "${VC_PLAN}" 2>&1); then
   fail "verify-plan printed an unreadable plan: ${plan_vars}"
 fi
@@ -164,6 +173,7 @@ tw_names=()
 tw_matched=()
 tw_repeat=()
 tw_cmds=()
+tw_stages=()
 tw_paths=()
 eval "${plan_vars}"
 [ "${tw_count}" -gt 0 ] \
@@ -174,6 +184,7 @@ passed_md=""
 passed_names='[]'
 ran=""
 skipped=""
+on_base=""
 failed_n=0
 fail_lines=""
 checks='[]'
@@ -181,6 +192,11 @@ i=0
 while [ "${i}" -lt "${tw_count}" ]; do
   name="${tw_names[${i}]}"
   cmd="${tw_cmds[${i}]}"
+  if [ "${DEVICE_LEFT}" -eq 1 ] && [ "${tw_stages[${i}]}" = "device" ]; then
+    on_base="${on_base:+${on_base}; }${name}"
+    i=$((i + 1))
+    continue
+  fi
   if [ "${listed}" -eq 1 ] && [ "${tw_matched[${i}]}" -ne 1 ]; then
     skipped="${skipped:+${skipped}; }${name} (no change under ${tw_paths[${i}]})"
     i=$((i + 1))
@@ -212,6 +228,7 @@ done
 context="Path-triggered suites on ${HEAD:0:7} after the base merge (changes since ${FROM:0:7} and the PR's own diff)."
 [ -z "${ran}" ] || context="${context} Ran: ${ran}."
 [ -z "${skipped}" ] || context="${context} Skipped: ${skipped}."
+[ -z "${on_base}" ] || context="${context} Left to the base branch, where the queue runs the device suites: ${on_base}."
 [ "${listed}" -eq 1 ] || context="${context} Every suite ran: could not list ${list_err}."
 suites_head="${HEAD}"
 [ -n "${ran}" ] || suites_head=""

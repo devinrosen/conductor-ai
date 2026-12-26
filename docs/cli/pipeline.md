@@ -15,6 +15,7 @@ Commands:
   verify-config      Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's verify, lint, smoke and detect scripts, and print them (#3705)
   verify-plan        Decide which checks the pipeline's verify.sh runs for the current change and print the plan as JSON (#3706)
   verify             Run the checks that gate a PR, in stages, and print the result as a FLOW_OUTPUT block (#4114)
+  device-on-base     Say whether the merge of the PR checked out here may leave its device suites to the base branch, and print the answer as one JSON object (#4492)
   acceptance-checks  Run the checks of verify.toml that haven't run on this commit yet, before the acceptance verification, and print the result as one JSON object (#4364)
   quick-check        Run the quick check of a review fix, for a repo with `after_review = "quick"` in verify.toml, and print the result as one JSON object (#4367)
   verify-result      Check a verify result against pipeline/verify-result.schema.json, for a repo's override of the verify script (#4114)
@@ -249,7 +250,9 @@ Reads verify.toml and git; never opens the conductor database except read-only, 
 
 `--passed-suites` names the `[[test_when]]` suites an earlier step of the same workflow run passed: merge-prepared's merged-base-suites passes its `suites_passed_record` (#4410). A matched suite named there is reported as passed, "passed in <step> on <commit>", without running again, but only when the record's head is the commit under test, the tree is clean and its run is $CONDUCTOR_WORKFLOW_RUN_ID. Otherwise every suite runs, with a warning. Nothing else is skipped.
 
-Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer` or `--early` without `--stage device`, or `--early` with `--defer`; 143 when cancelled.
+`--device-on-base` (without `--stage`, or with `--stage device`) leaves the device stage to the base branch when the queue runs it there: when `pipeline device-on-base` would say so for `--base`, nothing runs and the stage is reported as `on_base`, a pass, with the commit the device suites last passed on for the PR. It keeps no record. Otherwise the stage runs, with a warning saying why. merge-prepared's verify asks for it (#4492).
+
+Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer` or `--early` without `--stage device`, `--early` with `--defer`, or `--device-on-base` with another stage, `--defer`, `--early` or `--summary`; 143 when cancelled.
 
 Usage: conductor pipeline verify [OPTIONS]
 
@@ -272,11 +275,44 @@ Options:
       --early
           With `--stage device` only, not with `--defer`: a matched `[[test_when]]` entry with `run_early` runs that in place of `run`; the stage then keeps no record and, when it passes, is reported as `deferred` with the `device_pending` marker (#4470)
 
+      --device-on-base
+          Not with `--defer`, `--early`, `--summary` or a stage other than device: when the queue runs the device suites on the base branch (`[queue.branch_suites]`) and they passed on the PR's own changes, report the device stage as `on_base` without running it, and keep no record (#4492)
+
       --passed-suites <JSON>
           The `[[test_when]]` suites an earlier step of this run passed, as JSON `{"run", "step", "head", "suites"}` (merged-suites.sh's suites_passed_record): each matched one is reported as passed without running, when `head` is HEAD, the tree is clean and `run` is $CONDUCTOR_WORKFLOW_RUN_ID (#4410)
 
       --base <REF>
           The base branch (default: $FEATURE_BASE_BRANCH, else main)
+
+      --repo <DIR>
+          The repo or worktree root (default: the current directory)
+
+      --config <PATH>
+          The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline device-on-base
+
+```text
+Say whether the merge of the PR checked out here may leave its device suites to the base branch, and print the answer as one JSON object (#4492).
+
+The pipeline's device-on-base.sh calls it in prepare-merge and merge-prepared. It says yes only when all of these hold: `[queue.branch_suites]` in the registered checkout's .conductor/pipeline.toml (never the PR's own tree) matches `--base`; a full device run passed on the PR's own changes (verify's kept device pass; an early check doesn't count); no file in `--proof-files` is covered by the device stage; the tree is clean; and every commit since that pass on HEAD's first-parent line is a clean merge of origin/<base> (`git merge-tree --write-tree`, git 2.38) or touches no path the device stage covers. Any doubt says no.
+
+The object has `on_base`, `reason`, `passed_on` (the commit the device suites last passed on), `merges_between_runs`, `base_pattern` and `note`, the text the merge's steps show when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
+
+Exit status: 0 with an answer, yes or no; 1 when `--proof-files` can't be read.
+
+Usage: conductor pipeline device-on-base [OPTIONS] --base <REF>
+
+Options:
+      --base <REF>
+          The PR's base branch
+
+      --proof-files <FILE>
+          A file with the files of the tests the PR lists as proof of its criteria, one a line
 
       --repo <DIR>
           The repo or worktree root (default: the current directory)

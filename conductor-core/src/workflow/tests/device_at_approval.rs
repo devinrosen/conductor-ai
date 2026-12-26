@@ -1140,7 +1140,14 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
         "conductor-core/templates/prepare-merge.wft",
     ] {
         let src = squash(&real(file));
-        let pending = pos(&src, "script device-pending {");
+        // The device suites left to the base branch (#4492): device-on-base decides first, and
+        // device-pending with its block runs only without its marker.
+        let on_base = pos(&src, "script device-on-base {");
+        let pending = pos(
+            &src,
+            "unless device-on-base.device_on_base { script device-pending {",
+        );
+        assert!(on_base < pending, "{file}");
         let child = pos(
             &src,
             "if device-pending.device_pending { call workflow verify-at-approval-review script wait-for-device-checks {",
@@ -1154,7 +1161,7 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
         );
         let suites = pos(
             &src,
-            "unless wait-for-acceptance-checks.suites_failed { unless acceptance-checks.suites_failed { if wait-for-acceptance-checks.device_checks_left { script merged-suites {",
+            "unless wait-for-acceptance-checks.suites_failed { unless acceptance-checks.suites_failed { if wait-for-acceptance-checks.device_checks_left { unless device-on-base.device_on_base { script merged-suites {",
         );
         assert!(checks < run && run < suites, "{file}");
         // A comment sits between the `unless` and the step, so look for each apart.

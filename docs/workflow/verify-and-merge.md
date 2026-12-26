@@ -368,6 +368,26 @@ Since `prepare-merge` 1.7.0 (#4365) the PR says which tests prove which criterio
 - **The report** on the PR has a "Proven by" column: `a test it read` or `its own check`.
 - **Without a list,** for a PR from a fork, and for criteria whose tests have no known result (Swift tests often, and every test with a conductor older than 0.44.0), the agent verifies as before.
 
+### Device suites on the base branch
+
+With `[queue.branch_suites]` (#4491) the milestone queue runs verify's device stage on a base branch after every N of its merges into it ([pipeline README](../../pipeline/README.md#device-suites-on-the-base-branch-queuebranch_suites)). Since `prepare-merge` 1.13.0 and `merge-prepared` 1.4.0 (#4492, conductor 0.47.0) a PR into a base the table matches doesn't run the device suites again around its own merge:
+
+- **prepare-merge** skips `device-pending` (and the `verify-at-approval-review` it would call) and the `merged-suites` step, the device part of the checks.
+- **merge-prepared**, after the base moved, skips the `stage = "device"` `[[test_when]]` entries of `merged-base-suites`, the device stage of `verify` (reported as `on_base`, a pass with no record) and, with `after_review = "quick"`, the `merged-suites` step.
+- **Everything else runs as before:** the build, lint, the other tests and suites, CI, `check-proof` and `verify-acceptance`. The ticket's own `verify` before the review still runs its device suites. Without the table, or for a base it doesn't match, nothing changes.
+
+**Who decides.** The step `device-on-base` (`device-on-base.sh`) runs in prepare-merge before `device-pending`, after every step that can push, and in merge-prepared first after a base merge. It asks `conductor pipeline device-on-base`, which says yes only when all of these hold:
+
+- the table is set in the **registered checkout**, as the queue reads it, and its `base_branch` matches the PR's base. A `pipeline.toml` in the PR's own tree doesn't count, so a PR can't switch off its own device suites;
+- a **full device run passed on the PR's own changes**: verify's kept device pass, at commit `P`. An early check (`run_early`, #4470) keeps no record and never counts, and neither does a worktree without the record (another machine, or one pruned after 20 newer commits);
+- every commit on HEAD's first-parent line since `P` is either a **clean merge of the base** (its second parent is on `origin/<base>`, and its tree is what `git merge-tree --write-tree` makes of its parents, which needs git 2.38) or **touches no path the device stage covers**. Only the hand-made part of a merge counts as the PR's own change, so a conflict resolved by hand in a covered path runs the stage, and so do a review fix or a formatting commit there;
+- **no test the PR lists as proof** of a criterion is in a file the device stage covers: such a test still has to pass on the PR's own changes, and `check-proof` stops the merge when it fails;
+- the tree is clean.
+
+Any doubt runs the stage as before: a dry run, a PR from a fork, a PR gh can't read, a git error, an answer that can't be read, or a conductor older than 0.47.0 (with a warning). merge-prepared's `verify` asks again itself before it leaves its device stage out, so a stale answer can only run the stage. The base's own changes, scripts and config aren't compared with the last pass: the run on the base branch covers the merged result. A merge made outside the queue isn't counted toward N; the next run on the base still covers it, but later.
+
+**Say so.** The step's result, verify's device note, the merge gate's prompt and both comments on the PR (post-verification's report and post-prepared's merge comment) carry one text: the device suites didn't run on this head; they run on the base branch `<base>` every N merges (`[queue.branch_suites]`), and last passed for this PR at `<commit>`. post-prepared then says "verify passed on it without the device suites", never that they passed on the merged head.
+
 ## A conflict at the start
 
 When the branch conflicts with its base as the run starts, `check-pr-ready` doesn't refuse with `auto_rereview` on (template 1.11.0, #3869). The same holds when GitHub reports the conflict (`mergeable` is `CONFLICTING`, step 6) and when only the local merge finds it (step 7): GitHub's report only hands the decision to the local merge. A merge that turns out clean takes the base-merge path above, and a branch that already contains its base still refuses. On a real conflict `check-pr-ready` aborts its trial merge, commits and pushes nothing, and emits `base_conflicts` with `head_sha` (the PR head) and `conflict_files` (at most 20, comma-separated). Every earlier refusal still comes first: no or a blocking review, a withheld review nobody may sign off, a failing check. A stale review and still-running checks don't refuse, because what follows covers them.

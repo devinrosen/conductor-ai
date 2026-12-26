@@ -77,6 +77,15 @@
 //! Without an entry with `run_early`, or when [`memo::find_skip`] skips the stage, `early`
 //! changes nothing.
 //!
+//! Left to the base branch (#4492): with `device_on_base` (`--device-on-base`, merge-prepared's
+//! verify after the base moved) a device stage that would run checks first asks
+//! [`device_on_base::decide`](crate::pipeline::device_on_base::decide) whether the queue runs the
+//! device suites on the base branch and they passed on the PR's own changes. When they did,
+//! nothing runs: the stage is `on_base`, a pass, with `passed_on` set to the commit they last
+//! passed on, the decision's note, its checks recorded as skipped and an `ON BASE:` line in the
+//! context. It keeps no record and no memo, since the stage didn't pass on this head. Otherwise
+//! the stage runs as without it, with a warning that says why.
+//!
 //! Across stages: a failed build (`cargo build`, `build` or `test targets compile`) skips the
 //! checks that need it. In a run without `--stage` they are in later stages, which don't run;
 //! `--stage test` (or `device`) on its own after a failed `build` record for the same commit
@@ -159,6 +168,13 @@ pub struct VerifyOptions {
     /// `run_early` runs that in place of `run`, and the stage is not a pass of the stage. Only
     /// with `stage` = device; the CLI refuses it otherwise and with `defer` or `summary`.
     pub early: bool,
+    /// Leave the device stage to the base branch when [`device_on_base::decide`] says the queue
+    /// runs it there (#4492): nothing runs, the stage is `on_base`, a pass, and nothing is kept.
+    /// verify asks again itself, so a stale answer of an earlier step can only run the stage.
+    /// The CLI refuses it with `defer`, `early` and `summary`.
+    ///
+    /// [`device_on_base::decide`]: crate::pipeline::device_on_base::decide
+    pub device_on_base: bool,
     /// The `compute` pool's size, which the caller reads from its config; `None` when it
     /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
     pub compute_places: Option<u32>,
@@ -450,6 +466,8 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
     let mut stopped = false;
     // The deferred device stage's note, when it was deferred (#4117).
     let mut defer_note: Option<String> = None;
+    // The note of a device stage left to the base branch (#4492).
+    let mut left_on_base: Option<String> = None;
     for stage in stages {
         if stopped {
             statuses.push(StageStatus {
@@ -473,6 +491,30 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         let mut passed_on: Option<String> = None;
         let mut deferred = false;
         let mut early_note: Option<String> = None;
+        // Left to the base branch (#4492): asked only when the stage would run checks.
+        let on_base = if opts.device_on_base
+            && stage == Stage::Device
+            && skip.is_none()
+            && found.is_none()
+            && run.device_has_work()
+        {
+            let d = crate::pipeline::device_on_base::decide(
+                &opts.repo,
+                &opts.config,
+                &opts.base,
+                &[],
+            );
+            if !d.on_base {
+                run.progress.warn(&format!(
+                    "the device stage runs here, not on the base branch: {}",
+                    d.reason
+                ));
+            }
+            d.on_base.then_some(d)
+        } else {
+            None
+        };
+        let mut on_base_note: Option<String> = None;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
@@ -485,6 +527,12 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
                     .map(str::to_string);
             }
             passed_on = Some(found.passed_on);
+        } else if let Some(d) = on_base {
+            // The queue runs the device suites on the base branch, and they passed on the PR's
+            // own changes (#4492). Nothing runs, no tripwire, nothing is kept: not a pass.
+            run.defer_device(&mut rec, &d.note);
+            passed_on = d.passed_on;
+            on_base_note = Some(d.note);
         } else if opts.defer && stage == Stage::Device && run.device_has_work() {
             // A covered file changed since it last passed: left for the end of the review
             // (#4117). Nothing runs, no tripwire, nothing is kept.
@@ -517,6 +565,8 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             stage,
             status: if deferred {
                 "deferred"
+            } else if on_base_note.is_some() {
+                ON_BASE
             } else if rec.failed() {
                 "fail"
             } else {
@@ -525,6 +575,7 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             .to_string(),
             seconds: t0.elapsed().as_secs(),
             note: match &passed_on {
+                _ if on_base_note.is_some() => on_base_note.clone(),
                 _ if early_note.is_some() => early_note.clone(),
                 _ if deferred => Some(memo::defer_note(passed_on.as_deref())),
                 Some(p) => Some(memo::skip_note(p)),
@@ -539,6 +590,9 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
         if deferred {
             defer_note = status.note.clone();
+        } else if on_base_note.is_some() {
+            // Not a pass of the stage (#4492): a later run must never stand on it.
+            left_on_base = on_base_note.clone();
         } else if early_note.is_some() {
             // A failed early check keeps no record either: nothing an early run did stands for
             // `run` (#4470). The fix loop reads the round's result from PRIOR_CONTEXTS.
@@ -578,8 +632,17 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
         result.context = format!("PASS: verify-device {note}.");
         result.markers.push(DEVICE_PENDING.to_string());
     }
+    if let (Some(note), true) = (left_on_base, result.passed) {
+        result.context.push_str(&format!("\n{ON_BASE_LINE}{note}."));
+    }
     VerifyOutcome::Result(Box::new(result))
 }
+
+/// The status of a device stage left to the base branch (#4492): a pass, with no record.
+pub const ON_BASE: &str = "on_base";
+
+/// The start of the context line of a device stage left to the base branch (#4492).
+pub const ON_BASE_LINE: &str = "ON BASE: verify-device was left to the base branch: ";
 
 /// The marker of a deferred device stage (#4117): it has to run before the PR merges.
 pub const DEVICE_PENDING: &str = "device_pending";

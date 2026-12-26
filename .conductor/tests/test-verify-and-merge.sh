@@ -3642,6 +3642,18 @@ assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment post
 assert_eq "yes" "$(grep -q 'conductor-verification' "$stub/comment" && grep -q '01ABC' "$stub/comment" && echo yes || echo no)" "marker and run id in the comment"
 assert_eq "yes" "$(grep -q 'ran a\\|b line two' "$stub/comment" && echo yes || echo no)" "evidence on one line, pipe escaped"
 
+case_begin "post-verification: the device suites left to the base branch are named with N and the commit (#4492)"
+new_case
+run_post "$OK_REPORT" DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_exit 0
+assert_marker verified
+grep -qF "**Device suites:** the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab." "$stub/comment" || fail "the report lacks the device note: $(cat "$stub/comment")"
+grep -qF "### Checks before the verification" "$stub/comment" || fail "the note isn't under the checks: $(cat "$stub/comment")"
+new_case
+run_post "$OK_REPORT" DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
+assert_exit 0
+grep -qF "Device suites" "$stub/comment" && fail "an unfilled note was shown: $(cat "$stub/comment")"
+
 case_begin "post-verification: a check read from CI renders its https link"
 new_case
 run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"CI"}],"checks":[{"command":"ci-check-result.sh abc Pipeline","result":"pass","excerpt":"result=pass","link":"https://github.com/o/r/actions/runs/1/job/2"}],"summary":"ok"}'
@@ -4436,6 +4448,23 @@ assert_prompt_has "**Approve** to squash-merge. **Reject** to leave the PR open"
 for st in pass after_merge deferred; do assert_prompt_lacks "criterion $st"; done
 assert_eq 2 "$(gate_prompt | grep -c '\*\*Criterion:\*\*')" "criteria in the prompt"
 assert_jq '.shown_criteria | fromjson == ["first", "second"]'
+
+case_begin "merge-gate: the prompt names the commit the device suites last passed on and N, without changing whether it asks (#4492)"
+run_gate "$(contexts "$(report "$(criterion needs_person "first" "open it on a phone")")")" DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has "**Device suites:** the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab."
+assert_prompt_has "every 3 merges"
+assert_prompt_has "last passed for this PR at 0123456789ab"
+assert_prompt_lacks "passed on the merged head"
+run_gate "$(contexts "$(report "$(criterion pass)")")" DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_no_markers
+assert_jq '.merge_gate_prompt == ""'
+run_gate "$(contexts "$(report "$(criterion pass)")")" CONFIRM=true DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_marker ask_person
+assert_prompt_has "**Device suites:** the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab."
+run_gate "$(contexts "$(report "$(criterion needs_person "first" "x")")")" DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
+assert_prompt_lacks "Device suites"
 
 case_begin "merge-gate: confirm alone asks with the plain prompt"
 run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
@@ -6595,12 +6624,13 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.12.0 since #4400, the wait for CI apart from the checks (1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.13.0 since #4492, the device suites left to the base branch (1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
-# merge-prepared 1.3.0 since #4410 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 #4367,
-# the branch where CI tests the merged head; 1.3.0 each suite once, and nothing after a failed one).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.12.0 merge-prepared:1.3.0; do
+# merge-prepared 1.4.0 since #4492 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 #4367,
+# the branch where CI tests the merged head; 1.3.0 #4410, each suite once, and nothing after a
+# failed one; 1.4.0 the device suites left to the base branch).
+for tv in verify-and-merge:2.1.0 prepare-merge:1.13.0 merge-prepared:1.4.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6640,10 +6670,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"' 'DEFER_BASE = "true"'; do
     case "$recheck" in *"$want"*) ;; *) fail "$wf: recheck-after-note-fix lacks $want" ;; esac
   done
-  # After the conflict block, before the device stage and the verification.
+  # After the conflict block, before the device stage (device-on-base, then device-pending, #4492)
+  # and the verification.
   awk '/^  if check-pr-ready\.base_conflicts \{/ { a = NR } /^  script note-fix \{/ { b = NR } /^  if note-fix\.fix_from_note \{/ { c = NR }
-    /^  script device-pending \{/ { d = NR } END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
-    || fail "$wf: the note fix is not between the conflict block and device-pending"
+    /^  script device-on-base \{/ { d = NR } /^    script device-pending \{/ { e = NR }
+    END { exit !(a && b && c && d && e && a < b && b < c && c < d && d < e) }' "$wf" \
+    || fail "$wf: the note fix is not between the conflict block and device-on-base, before device-pending"
 done
 # Why a PR is prepared again (#4351): prepare-merge takes the queue's records and passes them to each
 # workflow whose agents show them.
@@ -6720,7 +6752,8 @@ checks_shape() {
     "MERGED_FROM = \"{{$from}}\"" 'HEAD_SHA = "{{head_sha}}"' 'PR_NUMBER = "{{pr_number}}"' 'BASE_BRANCH = "{{base_branch}}"' 'timeout = '; do
     grep -qF "$want" <<< "$step" || fail "$f: $checks lacks $want"
   done
-  step=$(awk -v s="$suites" '$0 ~ "^        script " s " \\{" { p = 1 } p { print } p && /^        \}/ { exit }' "$f")
+  # SUITES may sit one level deeper, under `unless device-on-base.device_on_base` (#4492).
+  step=$(awk -v s="$suites" '$0 ~ "^        (  )?script " s " \\{" { p = 1 } p { print } p && /^        (  )?\}/ { exit }' "$f")
   for want in 'run     = ".conductor/scripts/acceptance-checks"' 'PART = "device"' "MERGED_FROM = \"{{$from}}\"" \
     'HEAD_SHA = "{{head_sha}}"' 'EVIDENCE = "{{checks_evidence}}"' 'timeout = '; do
     grep -qF "$want" <<< "$step" || fail "$f: $suites lacks $want"
@@ -6734,7 +6767,7 @@ checks_shape() {
     $0 ~ "^  script " w " \\{" { n[1] = NR } $0 ~ "^  if " w "\\.checks_left \\{" { n[2] = NR }
     $0 ~ "^    script " c " \\{" { n[3] = NR } $0 ~ "^  unless " w "\\.suites_failed \\{" { n[4] = NR }
     $0 ~ "^    unless " c "\\.suites_failed \\{" { n[5] = NR }
-    $0 ~ "^      if " w "\\.device_checks_left \\{" { n[6] = NR } $0 ~ "^        script " s " \\{" { n[7] = NR }
+    $0 ~ "^      if " w "\\.device_checks_left \\{" { n[6] = NR } $0 ~ "^        (  )?script " s " \\{" { n[7] = NR }
     $0 ~ "^      unless " s "\\.suites_failed \\{" { n[8] = NR } $0 ~ "^        script " r " \\{" { n[9] = NR }
     $0 ~ "^        unless " r "\\.suites_failed \\{" { n[10] = NR } /^          call verify-acceptance \{/ { n[11] = NR }
     $0 ~ "^  script " p " \\{" { n[12] = NR }
@@ -6764,7 +6797,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   synced=$(awk '/^    if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
   order=$(printf '%s\n' "$synced" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
   # Without after_review = "quick" the order is the one from #4216; with it CI runs the tests (#4367).
-  assert_eq "after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" \
+  assert_eq "device-on-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" \
     "$order" "$wf: the base_synced block's steps"
   assert_eq "" "$(tr ' ' '\n' <<< "$order" | sort | uniq -d | paste -sd ' ' -)" "$wf: a step name repeated in the base_synced block"
   full=$(printf '%s\n' "$synced" | awk '/^      unless after-base-mode\.ci_after_base \{/ { p = 1 } p { print } p && /^      \}/ { exit }')
@@ -6782,7 +6815,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   assert_eq "verify-build wait-for-ci-merged-checks merged-checks merged-suites" "$order" "$wf: the steps with after_review = quick"
   for want in 'VERIFY_STAGE = "build"' 'unless verify-build.has_failures {' 'ON_FAIL = "report"' \
     'if wait-for-ci-merged-checks.checks_green {' 'unless merged-checks.suites_failed {' \
-    'if merged-checks.device_checks_left {' 'PART = "checks"' 'PART = "device"' 'EVIDENCE = "{{checks_evidence}}"'; do
+    'if merged-checks.device_checks_left {' 'unless device-on-base.device_on_base {' 'PART = "checks"' 'PART = "device"' 'EVIDENCE = "{{checks_evidence}}"'; do
     grep -qF "$want" <<< "$ci" || fail "$wf: the ci_after_base block lacks $want"
   done
   # Both parts count the files the merge brought in, so the incoming base's suites are covered.
@@ -7413,6 +7446,20 @@ run_post BASE_MOVED=true CI_AFTER_BASE=true
 assert_exit 0
 grep -qF "was merged without conflict; it builds, and CI passed on it" "$stub/comment" || fail "the comment doesn't say CI passed: $(cat "$stub/comment")"
 rm "$stub/comment"
+# The device suites left to the base branch (#4492): never "verify passed on it" alone.
+run_post BASE_MOVED=true DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_exit 0
+grep -qF "was merged without conflict; verify passed on it without the device suites: the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab." "$stub/comment" \
+  || fail "the comment doesn't say the device suites were left out: $(cat "$stub/comment")"
+grep -qF "<!-- conductor-prepared-merge head=$head -->" "$stub/comment" || fail "the comment has no marker"
+rm "$stub/comment"
+run_post BASE_MOVED=true CI_AFTER_BASE=true DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
+assert_exit 0
+grep -qF "it builds, and CI passed on it; the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab." "$stub/comment" || fail "the comment doesn't carry the note: $(cat "$stub/comment")"
+rm "$stub/comment"
+run_post BASE_MOVED=true DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
+grep -qF "was merged without conflict; verify passed on it." "$stub/comment" || fail "an unfilled note changed the comment: $(cat "$stub/comment")"
+rm "$stub/comment"
 run_post DRY_RUN=true
 assert_exit 0
 assert_commented no
@@ -7493,7 +7540,7 @@ done
 case_begin "merge-prepared: an unchanged base merges without verify; a moved one runs verify, never verify-acceptance (#4216)"
 for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conductor-core/templates/merge-prepared.wft"; do
   [ -f "$wf" ] || continue
-  assert_eq "read-prepared sync-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites prepared-outcome post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" \
+  assert_eq "read-prepared sync-base device-on-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites prepared-outcome post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" \
     "$(steps_of "$(wf_body "$wf")")" "$wf: the steps"
   # verify runs only when sync-base merged a moved base.
   assert_eq "1" "$(grep -cE '^ +script verify \{' "$wf")" "$wf: verify steps"
@@ -7501,7 +7548,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   full=$(awk '/^      unless after-base-mode\.ci_after_base \{/ { p = 1 } p { print } p && /^      \}/ { exit }' <<< "$synced")
   grep -qE '^          script verify \{' <<< "$full" || fail "$wf: verify isn't in the base_synced block's full branch"
   outer=$(awk '/^  unless read-prepared\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  assert_eq "sync-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" "$(steps_of "$outer")" "$wf: the steps skipped without a record"
+  assert_eq "sync-base device-on-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" "$(steps_of "$outer")" "$wf: the steps skipped without a record"
   sync=$(awk '/script sync-base \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   for want in 'PREPARE_AGAIN = "true"' 'HEAD_SHA = "{{prepared_head}}"' 'ASKED = "true"'; do
     case "$sync" in *"$want"*) ;; *) fail "$wf: sync-base lacks $want" ;; esac

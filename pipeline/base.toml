@@ -42,6 +42,7 @@ version = "0.46.1"
 # Set to "0.44.0" since the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), and quick-check.sh calls conductor pipeline quick-check in a repo with after_review = "quick" in verify.toml, a key an older conductor refuses (#4367)
 # Set to "0.45.0" since the 0.45.0 release: record-gate-answer.sh calls conductor pipeline accepted-tests --gate-run for a prepare-merge run (#4381; an older conductor refuses that run, so a test accepted at the merge gate is asked about again).
 # Set to "0.45.0" since the 0.45.0 release: verify.sh passes --passed-suites to conductor pipeline verify in merge-prepared (#4410; with an older conductor verify.sh warns and runs the suites that merged-base-suites passed again).
+# Raise it to "0.47.0" with the 0.47.0 release: device-on-base.sh calls conductor pipeline device-on-base and verify.sh passes --device-on-base (#4492; with an older conductor the device suites run at the merge as before).
 min_conductor = "0.45.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

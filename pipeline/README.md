@@ -702,6 +702,20 @@ base_branch = "release/*"    # a glob over the base branch, where `*` also match
 - **It needs conductor 0.47.0 or later on every installed binary,** and a pipeline base with the
   `branch-suites` workflow (0.47.0 or later): an older binary refuses a `pipeline.toml` with the
   table, and with an older base the runner notes that the workflow isn't found and starts nothing.
+- **At the merge** (#4492), a PR into a base the table matches doesn't run the device suites
+  again around its own merge, as long as a full device run passed on its own changes: prepare-merge
+  skips `device-pending` and the device part of the checks, and merge-prepared, after the base
+  moved, skips the device-stage `[[test_when]]` entries of `merged-base-suites`, the device stage of
+  `verify` and, with `after_review = "quick"`, `merged-suites`. The build, lint, the other tests and
+  suites, CI and the acceptance verification run as before. The step `device-on-base`
+  (`device-on-base.sh`, which asks `conductor pipeline device-on-base`) decides, and runs the stage
+  as before at any doubt: a commit since the last device pass that is more than a clean merge of the
+  base and touches a path the device stage covers (a review fix, a conflict resolved by hand), an
+  early check (`run_early`) as the only pass, or a proof test the PR lists in a covered file. The
+  merge gate and both PR comments say that the device suites run on the base branch every N merges,
+  with the commit they last passed on for the PR. The skip needs conductor 0.47.0 and a 0.47.0 base;
+  an older one runs the stage at the merge as before. The rules are in
+  [docs/workflow/verify-and-merge.md](../docs/workflow/verify-and-merge.md#device-suites-on-the-base-branch).
 
 How the queue counts, runs and holds is in
 [docs/queue.md](../docs/queue.md#device-suites-on-the-base-branch).

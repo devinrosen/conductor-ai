@@ -2216,6 +2216,10 @@ base_branch = "release/*"    # a glob over the base branch
   the base is the commit before the first counted PR's merge, else every device check runs. The run
   takes the place of `[resources] verify-device` in its pool, behind every other waiter (see
   [Who gets the next place](#who-gets-the-next-place)). The queue's other work goes on while it runs.
+- **At the merge.** A PR into a base the table matches doesn't run the device suites again around
+  its own merge when a full device run passed on its own changes and only clean merges of the base
+  came after it (#4492); the rules are in
+  [verify-and-merge](workflow/verify-and-merge.md#device-suites-on-the-base-branch).
 - **A pass** makes its commit the last good one and forgets the merges it contains.
 - **A failure** runs the suites once more on the same commit, to rule out a flaky test. A pass then
   holds nothing. A second failure **holds the queue's merges into that base**: an item reaching its

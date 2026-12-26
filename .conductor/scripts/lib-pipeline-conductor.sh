@@ -5,7 +5,8 @@
 # (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708; detect-removed-tests.sh,
 # #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853, and
 # review-scope.sh, #4312), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
-# (lib-removed-tests.sh, #4312) and changed (detect-declared-reviewers.sh, #3899),
+# (lib-removed-tests.sh, #4312), changed (detect-declared-reviewers.sh, #3899) and device-on-base
+# (device-on-base.sh, #4492),
 # and `conductor workflow diagram` (workflow-diagrams.sh, #4283).
 # Source it; it defines functions and runs nothing.
 #

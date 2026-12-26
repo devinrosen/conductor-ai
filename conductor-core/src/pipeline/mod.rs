@@ -13,6 +13,7 @@ pub mod changed;
 #[cfg(test)]
 mod ci_steps;
 pub mod commit_message;
+pub mod device_on_base;
 pub mod env_value;
 pub mod hook_context;
 pub mod isolation;
@@ -55,6 +56,7 @@ pub use changed::{
     ChangedReviewers,
 };
 pub use commit_message::{commit_message, CommitMessage, PrSnapshot};
+pub use device_on_base::{decide as device_on_base_decide, Decision as DeviceOnBaseDecision};
 pub use env_value::{env_value, env_value_from};
 pub use hook_context::{hook_context_json, HookContext, HookInputs};
 pub use isolation::{

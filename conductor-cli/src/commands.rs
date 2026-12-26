@@ -2054,9 +2054,16 @@ pub enum PipelineCommands {
     /// test, the tree is clean and its run is $CONDUCTOR_WORKFLOW_RUN_ID. Otherwise every suite
     /// runs, with a warning. Nothing else is skipped.
     ///
+    /// `--device-on-base` (without `--stage`, or with `--stage device`) leaves the device stage
+    /// to the base branch when the queue runs it there: when `pipeline device-on-base` would
+    /// say so for `--base`, nothing runs and the stage is reported as `on_base`, a pass, with the
+    /// commit the device suites last passed on for the PR. It keeps no record. Otherwise the
+    /// stage runs, with a warning saying why. merge-prepared's verify asks for it (#4492).
+    ///
     /// Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads
     /// a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer`
-    /// or `--early` without `--stage device`, or `--early` with `--defer`; 143 when cancelled.
+    /// or `--early` without `--stage device`, `--early` with `--defer`, or `--device-on-base`
+    /// with another stage, `--defer`, `--early` or `--summary`; 143 when cancelled.
     Verify {
         /// Run only this stage's checks
         #[arg(long, value_enum)]
@@ -2074,6 +2081,12 @@ pub enum PipelineCommands {
         /// passes, is reported as `deferred` with the `device_pending` marker (#4470)
         #[arg(long)]
         early: bool,
+        /// Not with `--defer`, `--early`, `--summary` or a stage other than device: when the
+        /// queue runs the device suites on the base branch (`[queue.branch_suites]`) and they
+        /// passed on the PR's own changes, report the device stage as `on_base` without running
+        /// it, and keep no record (#4492)
+        #[arg(long)]
+        device_on_base: bool,
         /// The `[[test_when]]` suites an earlier step of this run passed, as JSON `{"run",
         /// "step", "head", "suites"}` (merged-suites.sh's suites_passed_record): each matched one
         /// is reported as passed without running, when `head` is HEAD, the tree is clean and
@@ -2083,6 +2096,37 @@ pub enum PipelineCommands {
         /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
         #[arg(long, value_name = "REF")]
         base: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+        #[arg(long, value_name = "PATH")]
+        config: Option<std::path::PathBuf>,
+    },
+    /// Say whether the merge of the PR checked out here may leave its device suites to the base
+    /// branch, and print the answer as one JSON object (#4492).
+    ///
+    /// The pipeline's device-on-base.sh calls it in prepare-merge and merge-prepared. It says
+    /// yes only when all of these hold: `[queue.branch_suites]` in the registered checkout's
+    /// .conductor/pipeline.toml (never the PR's own tree) matches `--base`; a full device run
+    /// passed on the PR's own changes (verify's kept device pass; an early check doesn't count);
+    /// no file in `--proof-files` is covered by the device stage; the tree is clean; and every
+    /// commit since that pass on HEAD's first-parent line is a clean merge of origin/<base>
+    /// (`git merge-tree --write-tree`, git 2.38) or touches no path the device stage covers.
+    /// Any doubt says no.
+    ///
+    /// The object has `on_base`, `reason`, `passed_on` (the commit the device suites last passed
+    /// on), `merges_between_runs`, `base_pattern` and `note`, the text the merge's steps show
+    /// when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
+    ///
+    /// Exit status: 0 with an answer, yes or no; 1 when `--proof-files` can't be read.
+    DeviceOnBase {
+        /// The PR's base branch
+        #[arg(long, value_name = "REF")]
+        base: String,
+        /// A file with the files of the tests the PR lists as proof of its criteria, one a line
+        #[arg(long, value_name = "FILE")]
+        proof_files: Option<std::path::PathBuf>,
         /// The repo or worktree root (default: the current directory)
         #[arg(long, value_name = "DIR")]
         repo: Option<std::path::PathBuf>,
