@@ -3356,6 +3356,7 @@
       "retry": false
     },
     "mode": "off",
+    "notify": "unhandled",
     "until": null
   }
 }

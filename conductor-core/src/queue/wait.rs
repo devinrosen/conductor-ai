@@ -281,6 +281,9 @@ pub struct QueueWaitOptions {
     /// The most, in US dollars, that a `running`, `gated`, `preparing` or `merging` item may have
     /// cost before the wait returns `over_cost` (#3998). `None` checks no cost.
     pub cost_cap: Option<f64>,
+    /// Who started the wait (#4473): it is recorded, and only an agent's counts as an agent
+    /// watching the queue. A person's by default.
+    pub started_by: super::Actor,
 }
 
 /// Read a cost cap (#3998): a finite number of US dollars, not below zero. The one check behind
@@ -307,6 +310,7 @@ impl Default for QueueWaitOptions {
             exit_on: QueueWaitEvent::ALL.to_vec(),
             ignore: Vec::new(),
             cost_cap: None,
+            started_by: super::Actor::Person,
         }
     }
 }
@@ -881,6 +885,16 @@ fn wait_with(
     }
     let scope = (!scope.is_empty()).then_some(scope);
     let mut ignores = Ignores::resolve(conn, scope.as_ref(), &opts.ignore, clock())?;
+    // Recorded, with when it returns, so a request can be told to be in an agent's hands (#4473).
+    let mut repo_ids: Vec<String> = scope.iter().flatten().cloned().collect();
+    repo_ids.sort();
+    let mut watch = super::watch::watchers::WatchGuard::start(
+        conn,
+        opts.started_by,
+        &repo_ids,
+        &ignores.item_ids(),
+        clock,
+    );
 
     let started = Instant::now();
     let mut last_progress = started;
@@ -951,6 +965,7 @@ fn wait_with(
             let mut ignored = evaluation.ignored;
             ignored.retain(|w| items.iter().all(|i| i.item.id != w.item.id));
             items.extend(ignored);
+            watch.outcome = outcome.as_str().to_string();
             return Ok(QueueWaitSummary {
                 outcome,
                 waited_secs: started.elapsed().as_secs(),

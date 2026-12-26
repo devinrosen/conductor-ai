@@ -6,6 +6,7 @@ pub mod conductor_idle;
 pub mod dedup;
 pub mod event;
 pub mod gates;
+pub mod needs_you;
 pub mod pending;
 pub mod queue;
 pub mod repo_hooks;
@@ -26,6 +27,10 @@ pub use conductor_idle::{
 pub use dedup::{try_claim_notification, SqliteDedupStore};
 pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
+pub use needs_you::{
+    needs_you_done_event, needs_you_summary_event, needs_you_waiting_event, NeedsYouFired,
+    NeedsYouNotifier, NEEDS_YOU_DONE_EVENT_TYPE, NEEDS_YOU_WAITING_EVENT_TYPE,
+};
 pub use pending::*;
 pub use queue::{
     fire_pool_or_run_event, fire_queue_disk_hold, fire_queue_empty, fire_queue_item_parked,

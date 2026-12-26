@@ -332,6 +332,17 @@ async fn serve(options: Options) -> Result<()> {
                         conn,
                         &cfg,
                         cfg.notify_hooks(),
+                        Arc::new(conductor_core::notify::SqliteDedupStore::new(
+                            db_path.clone(),
+                        )),
+                        now,
+                    );
+                    // Tell a person of what no agent is handling, once per request; shares its
+                    // notices with the TUI (#4473).
+                    w.needs_you_notifier.poll(
+                        conn,
+                        &cfg,
+                        cfg.notify_hooks(),
                         Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
                         now,
                     );
@@ -444,6 +455,8 @@ struct DbEventState {
     // Advances the idle spell and fires `conductor.idle` / `conductor.busy`; shares the spell and
     // its claims with the TUI.
     conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier,
+    // Fires `needs_you.waiting` and `needs_you.done` (#4473); shares its notices with the TUI.
+    needs_you_notifier: conductor_core::notify::NeedsYouNotifier,
     // Sends `idle_changed` when a spell began or ended, in any process.
     idle_watcher: crate::db_events::IdleWatcher,
     // Reads interactive session transcripts (cost/token metrics, denied permissions).
@@ -459,6 +472,7 @@ impl DbEventState {
             pending_notifier: conductor_core::notify::PendingNotifier::new(),
             idle_notifier: conductor_core::notify::SessionIdleNotifier::new(),
             conductor_idle_notifier: conductor_core::notify::ConductorIdleNotifier::new(),
+            needs_you_notifier: conductor_core::notify::NeedsYouNotifier::new(),
             idle_watcher: Default::default(),
             transcript_ingester: conductor_core::session::TranscriptIngester::with_tick_budget(
                 conductor_core::session::WEB_TICK_BYTE_BUDGET,

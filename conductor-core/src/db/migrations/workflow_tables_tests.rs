@@ -284,10 +284,14 @@ fn index_flow_only_col(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
-const LATER: &[LaterMigration] = &[(118, index_flow_only_col)];
+const LATER: &[LaterMigration] = &[(LATEST_SCHEMA_VERSION + 1, index_flow_only_col)];
 
 fn assert_migrated_in_order(conn: &Connection, what: &str) {
-    assert_eq!(read_schema_version(conn).unwrap(), 118, "{what}");
+    assert_eq!(
+        read_schema_version(conn).unwrap(),
+        i64::from(LATEST_SCHEMA_VERSION + 1),
+        "{what}"
+    );
     assert_eq!(flow_version(conn), FLOW_SCHEMA_VERSION + 1, "{what}");
     assert!(
         column_exists(conn, "workflow_runs", "flow_only_col").unwrap(),

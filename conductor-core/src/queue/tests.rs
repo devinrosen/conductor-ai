@@ -2820,6 +2820,7 @@ fn status_json_has_exactly_these_keys() {
         json!({
             "mode": "off",
             "until": null,
+            "notify": "unhandled",
             "limits": {
                 "answer_holds": false,
                 "answer_gates": [],

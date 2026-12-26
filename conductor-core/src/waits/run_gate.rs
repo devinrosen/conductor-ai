@@ -201,6 +201,20 @@ pub(crate) mod test_support {
         .unwrap();
     }
 
+    /// The gate step `id` of run `run_id` answered: the step completed, the run running again.
+    pub fn answer_gate(conn: &Connection, id: &str, run_id: &str) {
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'running' WHERE id = ?1",
+            [run_id],
+        )
+        .unwrap();
+    }
+
     /// A completed `show-plan-decisions` step before the gates of `run_id`.
     pub fn plan_step(conn: &Connection, run_id: &str) {
         insert_test_wf_step(

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::needs_you::{needs_you_and_resources, NeedsYouEntry};
+use crate::needs_you::{needs_you_and_resources_at, NeedsYouEntry};
 use crate::queue::runner::runner_status_with;
 use crate::queue::{list_done_since, list_live_items, QueueItem, QueueState, RunnerStatus};
 use crate::waits::{admission_hold, parse_since, PersonRequestKind, ResourceWait, Subject};
@@ -246,7 +246,12 @@ pub fn idle_state(
     busy_from: Option<&str>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<IdleState> {
-    let (needs, resources) = needs_you_and_resources(conn, config)?;
+    let (mut needs, resources) = needs_you_and_resources_at(conn, config, now, alive)?;
+    // A request in an agent's hands isn't the person's, so it isn't why conductor is idle
+    // (#4473).
+    needs
+        .requests
+        .retain(|entry| !entry.handling.in_agent_hands);
     let live = list_live_items(conn)?;
     let web_url = config.notifications.web_url.clone().unwrap_or_default();
     let state = |reason: IdleReason, body: String, details: Vec<(&str, String)>| IdleState {
@@ -1054,6 +1059,34 @@ mod tests {
         assert_eq!(got.details["subject"], "test-repo#8");
         assert_eq!(got.details["waiting"], "0");
         assert_eq!(got.details["ticket_url"], "https://github.com/o/r/issues/8");
+    }
+
+    #[test]
+    fn a_request_in_an_agents_hands_isnt_the_reason() {
+        let conn = setup_db();
+        let failed = item(&conn, "8");
+        park(&conn, &failed, "failed at verify");
+        // An agent may retry it in `night`, and an agent's wait watches it.
+        let checkout = tempfile::tempdir().unwrap();
+        crate::test_helpers::let_agents_act(&conn, "r1", checkout.path());
+        assert_eq!(
+            reason(&conn, None),
+            IdleReason::NeedsYou,
+            "nobody watches it"
+        );
+        crate::queue::watch::watchers::start(
+            &conn,
+            crate::queue::Actor::Agent,
+            RUNNER_PID,
+            &[],
+            &[],
+            t0(),
+        )
+        .unwrap();
+        let needs =
+            crate::needs_you::needs_you_at(&conn, &Config::default(), t0(), &alive).unwrap();
+        assert!(needs.requests[0].handling.in_agent_hands, "{needs:?}");
+        assert_ne!(reason(&conn, None), IdleReason::NeedsYou);
     }
 
     #[test]

@@ -141,7 +141,14 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             let (entries, runner) = (read.entries, read.runner?);
             let mode = config.current_watch_mode(conn, Utc::now())?;
             if json {
-                let status = queue::status_json_with(&entries, &runner, &mode);
+                // Whether an agent handles each item's request (#4473); without it the items
+                // are listed all the same.
+                let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
+                    conn,
+                    config,
+                    Utc::now(),
+                );
+                let status = queue::status_json_with(&entries, &runner, &mode, &handling);
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!("{}", render_runner(&runner, Utc::now()));
@@ -165,6 +172,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 timeout: timeout.map(std::time::Duration::from_secs),
                 ignore,
                 cost_cap,
+                // An agent's under `CLAUDECODE=1`, else a person's (#4473).
+                started_by: queue::Actor::from_cli(None),
                 ..Default::default()
             };
             if !exit_on.is_empty() {
