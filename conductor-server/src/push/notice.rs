@@ -130,7 +130,9 @@ mod tests {
 
     #[test]
     fn a_background_push_has_content_available_only() {
-        let payload = Notice::background("idle").with("kind", "busy").payload(None);
+        let payload = Notice::background("idle")
+            .with("kind", "busy")
+            .payload(None);
         assert_eq!(
             payload,
             json!({"aps": {"content-available": 1}, "kind": "busy"})

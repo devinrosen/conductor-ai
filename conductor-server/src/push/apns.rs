@@ -113,8 +113,7 @@ pub fn sign_token(config: &ApnsConfig, iat: i64) -> Result<String, String> {
         iss: &config.team_id,
         iat,
     };
-    encode(&header, &claims, &key)
-        .map_err(|_| format!("the APNs key {path} can't sign a token"))
+    encode(&header, &claims, &key).map_err(|_| format!("the APNs key {path} can't sign a token"))
 }
 
 enum Cached {
@@ -239,10 +238,7 @@ impl ReqwestTransport {
 }
 
 impl Transport for ReqwestTransport {
-    fn post(
-        &self,
-        request: Request,
-    ) -> impl Future<Output = Result<(u16, String), String>> + Send {
+    fn post(&self, request: Request) -> impl Future<Output = Result<(u16, String), String>> + Send {
         let mut builder = self.client.post(&request.url).body(request.body);
         for (name, value) in &request.headers {
             builder = builder.header(name.as_str(), value.as_str());
@@ -297,9 +293,7 @@ mod tests {
         let (_dir, config) = test_config();
         let sender = ApnsSender::new(config, StubTransport::ok());
         let dev = device("bb22", PushEnvironment::Development, &["idle"], None);
-        sender
-            .send_at(&dev, &Notice::background("idle"), NOW)
-            .await;
+        sender.send_at(&dev, &Notice::background("idle"), NOW).await;
         let req = &sender.transport().requests()[0];
         assert_eq!(req.url, "https://api.sandbox.push.apple.com/3/device/bb22");
         assert_eq!(req.header("apns-push-type"), Some("background"));
@@ -318,7 +312,9 @@ mod tests {
         validation.required_spec_claims.clear();
         validation.validate_exp = false;
         let key = DecodingKey::from_ec_pem(TEST_PUBLIC_PEM.as_bytes()).unwrap();
-        let claims = decode::<ReadClaims>(&token, &key, &validation).unwrap().claims;
+        let claims = decode::<ReadClaims>(&token, &key, &validation)
+            .unwrap()
+            .claims;
         assert_eq!(claims.iss, "TEAMID1234");
         assert_eq!(claims.iat, NOW);
     }
@@ -346,7 +342,10 @@ mod tests {
     fn gone_tokens_and_failures_are_told_apart() {
         assert_eq!(outcome(200, ""), Outcome::Sent);
         assert_eq!(outcome(410, r#"{"reason":"Unregistered"}"#), Outcome::Gone);
-        assert_eq!(outcome(400, r#"{"reason":"BadDeviceToken"}"#), Outcome::Gone);
+        assert_eq!(
+            outcome(400, r#"{"reason":"BadDeviceToken"}"#),
+            Outcome::Gone
+        );
         assert_eq!(
             outcome(400, r#"{"reason":"BadTopic"}"#),
             Outcome::Failed("APNs answered 400: BadTopic".into())

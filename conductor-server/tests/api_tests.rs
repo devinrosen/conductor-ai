@@ -4114,7 +4114,10 @@ async fn push_device_routes_answer_501_without_apple_push_configured() {
     .await;
     assert_eq!(status, 501, "{body}");
     assert!(
-        body["error"].as_str().unwrap().contains("[notifications.apns]"),
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("[notifications.apns]"),
         "{body}"
     );
     let url = format!("{}/api/push/devices/{PUSH_TOKEN}", server.base);
@@ -4188,11 +4191,8 @@ async fn push_device_with_an_unknown_kind_or_a_long_server_ref_is_refused_with_4
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    let (status, body) = post_json(
-        url,
-        json!({"token": PUSH_TOKEN, "environment": "staging"}),
-    )
-    .await;
+    let (status, body) =
+        post_json(url, json!({"token": PUSH_TOKEN, "environment": "staging"})).await;
     assert_eq!(status, 422, "{body}");
     assert!(conductor_core::push_devices::list(&server.conn())
         .unwrap()

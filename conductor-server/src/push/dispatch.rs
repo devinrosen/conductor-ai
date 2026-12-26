@@ -229,7 +229,9 @@ pub async fn tick<T: Transport>(
     };
     let mut gone = Vec::new();
     for out in &outgoing {
-        gone.extend(gone_tokens(&deliver(sender, &out.devices, &out.notice).await));
+        gone.extend(gone_tokens(
+            &deliver(sender, &out.devices, &out.notice).await,
+        ));
     }
     if gone.is_empty() {
         return;
@@ -438,7 +440,10 @@ mod tests {
         assert_eq!(kinds_sent(&sent), [pair(BOTH, "idle")]);
         let body = &sent[0].1;
         let status = idle::read_idle(&fx.conn, &fx.config, now, false).unwrap();
-        assert_eq!(body["aps"]["alert"]["title"], status.title.unwrap().as_str());
+        assert_eq!(
+            body["aps"]["alert"]["title"],
+            status.title.unwrap().as_str()
+        );
         assert_eq!(body["aps"]["alert"]["body"], status.body.unwrap().as_str());
         assert_eq!(body["aps"]["thread-id"], "conductor-idle");
         assert_eq!(body["reason"], "nothing_to_do");
@@ -472,7 +477,10 @@ mod tests {
         let sent = fx.tick(now).await;
         assert_eq!(kinds_sent(&sent), [pair(BOTH, "needs_you")]);
         let body = &sent[0].1;
-        assert_eq!(body["aps"]["alert"]["title"], "Needs you \u{b7} Failed: test-repo#8");
+        assert_eq!(
+            body["aps"]["alert"]["title"],
+            "Needs you \u{b7} Failed: test-repo#8"
+        );
         assert_eq!(body["aps"]["thread-id"], "test-repo#8");
         assert_eq!(body["request"], "item|Q1|failed");
         assert_eq!(body["request_kind"], "failed");
@@ -579,7 +587,10 @@ mod tests {
         sent.sort();
         assert_eq!(
             sent,
-            [pair(IDLE_ONLY, "busy"), pair(NEEDS_YOU_ONLY, "needs_you_done")]
+            [
+                pair(IDLE_ONLY, "busy"),
+                pair(NEEDS_YOU_ONLY, "needs_you_done")
+            ]
         );
     }
 

@@ -605,10 +605,7 @@ fn app_targets_name_the_request() {
     );
     assert_eq!(app_target("gate|S1", Some("")), APP_QUEUE_TARGET);
     assert_eq!(app_target("run|R1|failed", None), "conductor://runs/R1");
-    assert_eq!(
-        app_target("question|A1", None),
-        "conductor://agent-runs/A1"
-    );
+    assert_eq!(app_target("question|A1", None), "conductor://agent-runs/A1");
     assert_eq!(
         app_target("agent_run|A1|failed", None),
         "conductor://agent-runs/A1"

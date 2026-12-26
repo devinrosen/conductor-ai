@@ -216,7 +216,12 @@ pub fn get(conn: &Connection, token: &str) -> Result<Option<PushDevice>> {
 
 /// Every registered device, by token.
 pub fn list(conn: &Connection) -> Result<Vec<PushDevice>> {
-    query_collect(conn, &format!("{SELECT} ORDER BY token"), [], device_from_row)
+    query_collect(
+        conn,
+        &format!("{SELECT} ORDER BY token"),
+        [],
+        device_from_row,
+    )
 }
 
 #[cfg(test)]
@@ -268,8 +273,7 @@ mod tests {
     #[test]
     fn empty_kinds_are_stored_and_take_nothing() {
         let conn = create_test_conn();
-        let device =
-            register(&conn, TOKEN, PushEnvironment::Production, &[], None, t0()).unwrap();
+        let device = register(&conn, TOKEN, PushEnvironment::Production, &[], None, t0()).unwrap();
         assert!(device.kinds.is_empty());
         assert!(!device.takes(KIND_IDLE));
         assert!(!device.takes(KIND_NEEDS_YOU));

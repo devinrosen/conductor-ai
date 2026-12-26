@@ -210,7 +210,10 @@ mod tests {
     #[test]
     fn the_thread_falls_back_to_the_repo_then_needs_you() {
         let repo_only = push_notice("run|R1|failed", &[("repo", "test-repo")]);
-        assert_eq!(needs_you(&repo_only).thread_id.as_deref(), Some("test-repo"));
+        assert_eq!(
+            needs_you(&repo_only).thread_id.as_deref(),
+            Some("test-repo")
+        );
         let none = push_notice("run|R1|failed", &[]);
         assert_eq!(needs_you(&none).thread_id.as_deref(), Some("needs-you"));
     }
