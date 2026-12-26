@@ -61,9 +61,11 @@ pub fn read_setting(local_path: &str) -> Result<Option<BranchSuitesConfig>> {
 pub fn check_base_name(base: &str) -> Result<()> {
     let valid = !base.is_empty()
         && !base.starts_with('-')
-        && crate::git::check_output(
-            std::process::Command::new("git").args(["check-ref-format", "--branch", base]),
-        )
+        && crate::git::check_output(std::process::Command::new("git").args([
+            "check-ref-format",
+            "--branch",
+            base,
+        ]))
         .is_ok();
     if valid {
         Ok(())
