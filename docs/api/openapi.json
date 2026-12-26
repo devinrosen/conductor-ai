@@ -4349,7 +4349,7 @@
             "type": "string"
           },
           "version": {
-            "description": "The release (`0.30.0`): its branch is `release/<version>`, its tag `v<version>`.",
+            "description": "The release (`0.30.0`): its branch is `release/<version>`, its tag `v<version>` (or as\n`[release] tag` names it).",
             "type": "string"
           },
           "waiting": {
