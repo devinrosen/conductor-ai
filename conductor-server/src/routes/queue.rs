@@ -89,7 +89,7 @@ pub async fn get_queue_milestone_report(
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let db_path = state.db_path.clone();
-    let report = tokio::task::spawn_blocking(move || -> Result<QueueReport, ApiError> {
+    let report = crate::timings::spawn_blocking(move || -> Result<QueueReport, ApiError> {
         let conn = conductor_core::db::open_database(&db_path)?;
         let QueueReportQuery { milestone, repo } = &query;
         queue::milestone_report(&conn, &config, repo, milestone, chrono::Utc::now())?
@@ -159,7 +159,7 @@ pub async fn get_queue_recap(
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let db_path = state.db_path.clone();
-    let recap = tokio::task::spawn_blocking(move || -> Result<QueueRecap, ApiError> {
+    let recap = crate::timings::spawn_blocking(move || -> Result<QueueRecap, ApiError> {
         let conn = conductor_core::db::open_database(&db_path)?;
         let now = chrono::Utc::now();
         let since = queue::parse_recap_since(query.since.as_deref(), now)?;
@@ -286,7 +286,7 @@ async fn with_queue_conn<T: Send + 'static>(
     f: impl FnOnce(&rusqlite::Connection, bool) -> CoreResult<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let db_path = state.db_path.clone();
-    let out = tokio::task::spawn_blocking(move || -> CoreResult<T> {
+    let out = crate::timings::spawn_blocking(move || -> CoreResult<T> {
         let conn = conductor_core::db::open_database(&db_path)?;
         let runner_running = runner::runner_status(&conn)?.running;
         f(&conn, runner_running)

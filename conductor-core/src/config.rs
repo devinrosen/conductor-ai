@@ -437,6 +437,7 @@ pub struct Config {
 /// [server]
 /// hosts = ["proxy.example.com"]
 /// tailscale_hosts = false
+/// slow_request_ms = 500
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -453,6 +454,24 @@ pub struct ServerConfig {
     /// under. Default `true`. Without a working `tailscale` nothing is added.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub tailscale_hosts: bool,
+    /// A request that takes this many milliseconds or more is logged at `warn`, with its route,
+    /// status, time, bytes and statements. Default 500. 0 is refused when the server starts.
+    #[serde(
+        default = "default_slow_request_ms",
+        skip_serializing_if = "is_default_slow_request_ms"
+    )]
+    pub slow_request_ms: u64,
+}
+
+/// The default of `[server] slow_request_ms`.
+pub const DEFAULT_SLOW_REQUEST_MS: u64 = 500;
+
+fn default_slow_request_ms() -> u64 {
+    DEFAULT_SLOW_REQUEST_MS
+}
+
+fn is_default_slow_request_ms(value: &u64) -> bool {
+    *value == DEFAULT_SLOW_REQUEST_MS
 }
 
 impl Default for ServerConfig {
@@ -460,7 +479,21 @@ impl Default for ServerConfig {
         Self {
             hosts: Vec::new(),
             tailscale_hosts: true,
+            slow_request_ms: DEFAULT_SLOW_REQUEST_MS,
         }
+    }
+}
+
+impl ServerConfig {
+    /// Refuse values the server can't start with. The server calls it when it starts, so that
+    /// another command reading the same file isn't refused for a server setting.
+    pub fn validate(&self) -> Result<()> {
+        if self.slow_request_ms == 0 {
+            return Err(ConductorError::Config(
+                "`[server] slow_request_ms` must be 1 or more".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2700,6 +2733,33 @@ mod tests {
         assert!(ServerConfig::default().tailscale_hosts);
         let config = load_text("[server]\ntailscale_hosts = false\n").unwrap();
         assert!(!config.server.tailscale_hosts);
+    }
+
+    #[test]
+    fn server_slow_request_ms_defaults_to_500_and_can_be_set() {
+        assert_eq!(load_text("").unwrap().server.slow_request_ms, 500);
+        assert_eq!(ServerConfig::default().slow_request_ms, 500);
+        ServerConfig::default().validate().unwrap();
+        let config = load_text("[server]\nslow_request_ms = 1200\n").unwrap();
+        assert_eq!(config.server.slow_request_ms, 1200);
+        config.server.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        save_config_to(&Config::default(), &path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("slow_request_ms"),
+            "the default is left out when saved"
+        );
+    }
+
+    #[test]
+    fn server_slow_request_ms_of_zero_is_refused() {
+        let config = load_text("[server]\nslow_request_ms = 0\n").unwrap();
+        let err = config.server.validate().unwrap_err().to_string();
+        assert!(err.contains("`[server] slow_request_ms`"), "{err}");
     }
 
     #[test]
