@@ -171,16 +171,18 @@ pub fn decide(
     limits: &Limits,
     repo: Option<&str>,
     policy: &AgentPolicy,
-) -> std::result::Result<Limits, AgentRefusal> {
+) -> std::result::Result<Limits, Box<AgentRefusal>> {
     let command = action.command();
     let repo_name = repo.unwrap_or("the run's repo");
-    let refusal = |key: String, by: RefusedBy, message: String| AgentRefusal {
-        action: command.to_string(),
-        key,
-        mode: mode.to_string(),
-        by,
-        repo: repo.map(str::to_string),
-        message,
+    let refusal = |key: String, by: RefusedBy, message: String| {
+        Box::new(AgentRefusal {
+            action: command.to_string(),
+            key,
+            mode: mode.to_string(),
+            by,
+            repo: repo.map(str::to_string),
+            message,
+        })
     };
     if action.is_persons() {
         let what = match action {
@@ -282,7 +284,7 @@ pub fn authorize(
     };
     decide(action, &mode.mode, &mode.limits, slug.as_deref(), &policy)
         .map(Some)
-        .map_err(|refusal| ConductorError::QueueAgentRefused(Box::new(refusal)))
+        .map_err(ConductorError::QueueAgentRefused)
 }
 
 /// The slug of the repo `repo_id` and the `[queue.agent]` of its registered checkout. A repo that

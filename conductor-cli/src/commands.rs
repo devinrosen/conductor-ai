@@ -25,14 +25,8 @@ pub struct ActorArg {
 }
 
 impl ActorArg {
-    /// Who took the action: `--actor` when given, else what the environment says
-    /// ([`Actor::from_cli`](conductor_core::queue::Actor::from_cli)).
-    pub fn resolve(self) -> conductor_core::queue::Actor {
-        conductor_core::queue::Actor::from_cli(self.flag)
-    }
-
-    /// Who calls, for the watch mode's checks (#3999): recorded as [`ActorArg::resolve`] says, and
-    /// limited under `CLAUDECODE=1`, even with `--actor person`, or with `--actor agent`.
+    /// Who calls: recorded as [`Actor::from_cli`](conductor_core::queue::Actor::from_cli) says, and
+    /// limited under `CLAUDECODE=1`, even with `--actor person`, or with `--actor agent` (#3999).
     pub fn caller(self, config: &conductor_core::config::Config) -> conductor_core::queue::Caller {
         conductor_core::queue::Caller::from_cli(self.flag, config)
     }

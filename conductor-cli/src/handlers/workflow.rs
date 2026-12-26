@@ -2385,7 +2385,7 @@ fn run_and_report(
 
 /// Record the current user's answer to the gate `step_id` and print what happened. A refused
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing. The
-/// answer is recorded as `actor` resolves it ([`ActorArg::resolve`](crate::commands::ActorArg::resolve)),
+/// answer is recorded as [`Caller::from_cli`](conductor_core::queue::Caller::from_cli) says,
 /// and an agent's is checked against the watch mode and the repo's policy (#3999).
 fn answer_named_gate(
     conn: &Connection,
