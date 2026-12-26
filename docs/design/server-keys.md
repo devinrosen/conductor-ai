@@ -1,6 +1,6 @@
 # Named keys with roles for the API server
 
-Design for [#4528](https://github.com/devinrosen/conductor-ai/issues/4528). Status: draft of 2026-12-26, waiting for the owner to pick the [open choices](#open-choices). It describes the server of `release/0.47.0`.
+Design for [#4528](https://github.com/devinrosen/conductor-ai/issues/4528). Status: agreed with the owner on 2026-12-26 ([decisions](#decisions)). It describes the server of `release/0.47.0`.
 
 Today the API server knows one optional token, and whoever gets through counts as a person. This design gives each caller a key of its own, with a name and one of two roles:
 
@@ -226,15 +226,15 @@ On a server with keys:
 
 Tickets 1 to 5 belong in one minor release, since ticket 1 has the migration. Each updates the user guide for its part. Changing watch modes over the API ([#4479](https://github.com/devinrosen/conductor-ai/issues/4479)) can start after ticket 3.
 
-## Open choices
+## Decisions
 
-Each has a recommendation, which the text above follows.
+The owner picked these on 2026-12-26. The text above follows them.
 
-1. **Does reading need a key too, once a server has keys?** Recommended: yes. Step logs and ticket texts can be about private repos. The other way, only changes need one, and any device on the network can go on reading.
-2. **May a `machine` key read step logs and ticket texts?** Recommended: yes, so that one rule covers every route. The other way, it gets the queue, pools, milestones and runs but no logs or texts. A stolen key then shows less, at the price of a list of exceptions that every new route has to be checked against.
-3. **What happens to a server that never gets a key?** Recommended: it works as today for one minor release, then refuses changes. The other way, it stays open for good, with a warning.
-4. **How strictly is a new `person` key guarded?** Recommended: refused in an agent's shell, with a notification. A Touch ID prompt would be stricter, but works only on a Mac and not over SSH, and an agent could still write to the database.
-5. **Is there an `agent` role now?** Recommended: no, until something needs it.
+1. **Reading needs a key too, once a server has keys.** Step logs and ticket texts can be about private repos. Not chosen: only changes need one, so any device on the network goes on reading.
+2. **A `machine` key may read everything,** step logs and ticket texts included, so that one rule covers every route. Not chosen: leaving out logs and texts. A stolen key would show less, but every new route would have to be checked against a list of exceptions.
+3. **A server that never gets a key works as today for one minor release, then refuses changes.** Not chosen: leaving it open for good, with a warning.
+4. **A new `person` key is refused in an agent's shell and sends a notification.** Not chosen: a Touch ID prompt. It works only on a Mac and not over SSH, and an agent could still write to the database.
+5. **No `agent` role until something needs it.**
 
 ## Not tested
 
