@@ -212,7 +212,10 @@ fn an_own_line_after_dropped_output_wakes_the_printer_before_finish() {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    assert!(written.contains("verify: a warning"), "not written: {written:?}");
+    assert!(
+        written.contains("verify: a warning"),
+        "not written: {written:?}"
+    );
     assert!(written.contains("3 lines"), "{written:?}");
     echo.finish();
 }
