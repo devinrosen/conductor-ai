@@ -142,6 +142,40 @@ device = [\"sh dev.sh\"]" config
   assert_eq "1" "$(wc -l < "$runs" | tr -d ' ')" "device runs"
   cd / || exit 1
 
+  case_begin "device-pending: after an early check passed the same commit is pending, after run passed it isn't (#4470)"
+  repo=$(scratch_repo)
+  runs=$(scratch_dir)/device-runs
+  commit_file "$repo" src/app.swift "let x = 1" init
+  commit_file "$repo" .conductor/verify.toml '[commands]
+test = ["true"]
+
+[[test_when]]
+paths = ["src/**"]
+stage = "device"
+run = "sh dev.sh full"
+run_early = "sh dev.sh early"' config
+  commit_file "$repo" dev.sh "echo \$1 >> $runs" script
+  git -C "$repo" checkout -q -b feature
+  commit_file "$repo" src/app.swift "let x = 2" change
+  cd "$repo" || die "cd failed"
+  # ticket-to-pr's first verify: the early check, a pass that is still pending.
+  run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=device VERIFY_EARLY=true
+  assert_jq '.passed'
+  assert_marker device_pending
+  assert_jq '.stages[0].status == "deferred"'
+  assert_eq "early" "$(cat "$runs")" "the early check ran, not run"
+  run_script device-pending.sh FEATURE_BASE_BRANCH=main
+  assert_exit 0
+  assert_marker device_pending
+  assert_eq "early" "$(cat "$runs")" "device-pending ran nothing"
+  # verify-at-approval's run: `run`, remembered; then nothing is pending on the same commit.
+  run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=device
+  assert_jq '.passed'
+  assert_eq "early full" "$(tr '\n' ' ' < "$runs" | sed 's/ $//')" "device runs"
+  run_script device-pending.sh FEATURE_BASE_BRANCH=main
+  assert_no_markers
+  cd / || exit 1
+
   case_begin "device-pending: a repo without device checks is never pending"
   repo=$(scratch_repo)
   commit_file "$repo" src/app.swift "let x = 1" init

@@ -301,6 +301,7 @@ pub(super) fn run_acceptance_with(
         stage: None,
         summary: false,
         defer: false,
+        early: false,
         compute_places: opts.compute_places,
         passed_suites: None,
         run_id: None,
@@ -320,6 +321,7 @@ pub(super) fn run_acceptance_with(
         gate: Some(Gate::new(evidence, narrow, opts.list)),
         near: None,
         passed: Default::default(),
+        ran_early: Vec::new(),
     };
     let left_status = if opts.list { "left" } else { "not_run" };
     let stages: Vec<Stage> = cfg

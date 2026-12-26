@@ -7,7 +7,9 @@
 //! exists a file the stage covers changed since it last passed: the stage then defers with
 //! `VERIFY_DEFER` (logging `device-deferred` and emitting `device_pending`), and otherwise runs
 //! (logging `device`, failing while `fail-device-<n>` exists, `n` being the agent runs so far)
-//! and a pass removes the file. Without it the stage is skipped (`device-skipped`). With
+//! and a pass removes the file. With `VERIFY_EARLY` (#4470) it runs the early check instead
+//! (logging `device-early`, failing while `fail-device-<n>` exists): a pass keeps
+//! `device-covered` and emits `device_pending`, as the runner does. Without it the stage is skipped (`device-skipped`). With
 //! `no-device` the repo has no device checks (`device-none`). The other stages log their name.
 //! `fixes` counts the agent's fixes and `pushed` the fixes the stub push has pushed.
 //!
@@ -82,6 +84,13 @@ elif [ ! -e "$S/device-covered" ]; then
 elif [ "${{VERIFY_DEFER:-}}" = true ] || [ "${{VERIFY_DEFER:-}}" = 1 ]; then
   echo device-deferred >> "$S/log"
   out "$(result device true deferred '["device_pending"]' 'deferred: left for the end of the review; last passed at 0123456789ab')"
+elif [ "${{VERIFY_EARLY:-}}" = true ] || [ "${{VERIFY_EARLY:-}}" = 1 ]; then
+  echo device-early >> "$S/log"
+  if [ -e "$S/fail-device-$fixes" ]; then
+    out "$(result device false fail '["has_failures"]' 'early: ran the early check `ui.sh --smoke`; the full one (`ui.sh`) runs at approval')"
+  else
+    out "$(result device true deferred '["device_pending"]' 'early: ran the early check `ui.sh --smoke`; the full one (`ui.sh`) runs at approval')"
+  fi
 elif [ -e "$S/fail-device-$fixes" ]; then
   echo device >> "$S/log"
   out "$(result device false fail '["has_failures"]' '')"
@@ -393,6 +402,7 @@ fn assert_completed(d: &Device, run: &ConductorWorkflowRun) {
 }
 
 const DEFER: [(&str, &str); 1] = [("defer_device", "true")];
+const EARLY: [(&str, &str); 1] = [("early_device", "true")];
 
 // --- real runs ------------------------------------------------------------------------------
 
@@ -425,6 +435,73 @@ fn with_two_rounds_of_review_fixes_the_device_stage_runs_before_the_pr_and_once_
     let run = d.run("verify-at-approval", &[]);
     assert_completed(&d, &run);
     assert_eq!(d.count("device"), 2);
+}
+
+#[test]
+fn an_early_check_before_the_pr_leaves_the_full_one_for_approval_even_with_no_review_change() {
+    let d = device("7.6.21");
+    d.cover();
+    // ticket-to-pr's verify: the early check, not the full one.
+    assert_completed(&d, &d.run("verify", &EARLY));
+    assert_eq!(
+        d.log(),
+        ["build", "lint", "test", "device-early", "summary"]
+    );
+    // The review changed nothing; the approval runs the full check once.
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.count("device"), 1, "{:?}", d.log());
+    assert_eq!(d.count("device-early"), 1);
+    let steps = d.completed(&run.id);
+    assert!(steps.contains(&"workflow:verify".to_string()), "{steps:?}");
+    // Nothing more is pending.
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.count("device"), 1);
+}
+
+#[test]
+fn a_failing_early_check_reaches_the_fix_agent_and_the_next_round_runs_it_again() {
+    let d = device("7.6.22");
+    d.cover();
+    d.touch("fail-device-0");
+    let run = d.run("verify", &EARLY);
+    assert_completed(&d, &run);
+    assert_eq!(
+        d.log(),
+        [
+            "build",
+            "lint",
+            "test",
+            "device-early",
+            "summary",
+            "agent",
+            "fmt",
+            "build",
+            "lint",
+            "test",
+            "device-early",
+            "summary",
+        ]
+    );
+    assert_eq!(d.count("device"), 0, "never the full check");
+    // The fix agent was fix-verify, called for the failed device stage.
+    let steps = d.completed(&run.id);
+    assert!(steps.contains(&"fix-verify".to_string()), "{steps:?}");
+}
+
+#[test]
+fn without_early_device_verify_runs_the_full_check() {
+    let d = device("7.6.23");
+    d.cover();
+    assert_completed(&d, &d.run("verify", &[]));
+    assert_eq!(d.count("device"), 1);
+    assert_eq!(d.count("device-early"), 0);
+    // Its pass is remembered: nothing is pending at approval.
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.count("device"), 1);
+    assert_eq!(d.completed(&run.id), ["device-pending"]);
 }
 
 #[test]
@@ -1018,6 +1095,41 @@ fn ticket_to_pr_runs_every_stage_before_the_pr() {
     assert!(
         !src.contains("defer_device"),
         "ticket-to-pr's verify defers nothing"
+    );
+}
+
+#[test]
+fn only_ticket_to_pr_asks_for_the_early_device_check() {
+    let src = squash(&real(".conductor/workflows/ticket-to-pr.wf"));
+    assert_eq!(src.matches("call workflow verify").count(), 1);
+    assert!(
+        src.contains(r#"call workflow verify { inputs { early_device = "true" } }"#),
+        "ticket-to-pr's first verify runs the early check"
+    );
+    for file in [
+        ".conductor/workflows/iterate-pr.wf",
+        ".conductor/workflows/quick-fix-pr.wf",
+        ".conductor/workflows/verify-at-approval.wf",
+        ".conductor/workflows/verify-at-approval-review.wf",
+        ".conductor/workflows/prepare-merge.wf",
+        ".conductor/workflows/merge-prepared.wf",
+        "conductor-core/templates/iterate-pr.wft",
+        "conductor-core/templates/quick-fix-pr.wft",
+        "conductor-core/templates/prepare-merge.wft",
+        "conductor-core/templates/merge-prepared.wft",
+    ] {
+        assert!(
+            !real(file).contains("early_device"),
+            "{file} runs the full device check"
+        );
+    }
+    let verify = squash(&real(".conductor/workflows/verify.wf"));
+    let env = r#"VERIFY_DEFER = "{{defer_device}}" VERIFY_EARLY = "{{early_device}}""#;
+    assert!(verify.contains(env), "verify-device passes both on");
+    assert_eq!(
+        verify.matches("VERIFY_EARLY =").count(),
+        1,
+        "only verify-device runs the early check"
     );
 }
 

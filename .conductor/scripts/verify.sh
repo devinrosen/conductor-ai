@@ -15,6 +15,12 @@
 #                        conductor 0.39.0 or later, #4117): nothing runs, the stage is
 #                        `deferred` and the result carries the device_pending marker. "1" too.
 #                        A runner without `--defer` runs the stage instead, with a warning.
+#   VERIFY_EARLY=true    with VERIFY_STAGE=device: run the early device check (`--early`,
+#                        conductor 0.47.0 or later, #4470): a matched `[[test_when]]` entry with
+#                        `run_early` runs that in place of `run`; the stage keeps no record and,
+#                        when it passes, is `deferred` with the device_pending marker. "1" too;
+#                        ignored with any other stage. A runner without `--early` runs the full
+#                        stage instead, with a warning.
 #   VERIFY_PASSED_SUITES the `[[test_when]]` suites an earlier step of the same run passed
 #                        (merged-suites.sh's suites_passed_record, #4410), passed on as
 #                        `--passed-suites` (conductor 0.45.0 or later): the command reports each
@@ -45,7 +51,8 @@
 #
 # Call sites: verify.wf runs it once per stage (verify-build, verify-lint, verify-test and
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
-# (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117); device-pending.sh runs
+# (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117) and VERIFY_EARLY =
+# {{early_device}} (#4470, ticket-to-pr's first verify passes "true"); device-pending.sh runs
 # it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
 # verify` without either, which runs every stage, with VERIFY_PASSED_SUITES =
 # {{suites_passed_record}} (#4410), or with after_review = "quick" (#4367) as
@@ -73,6 +80,8 @@ args=()
 [ "${VERIFY_SUMMARY:-}" != 1 ] || args+=(--summary)
 defer=0
 case "${VERIFY_DEFER:-}" in true | 1) defer=1 ;; esac
+early=0
+case "${VERIFY_EARLY:-}" in true | 1) [ "${VERIFY_STAGE:-}" != device ] || early=1 ;; esac
 passed_suites="${VERIFY_PASSED_SUITES:-}"
 case "${passed_suites}" in *"{{"*) passed_suites="" ;; esac
 
@@ -142,6 +151,15 @@ if [ "${defer}" -eq 1 ]; then
   case "${PROBE_OUT}" in
     *--defer*) args+=(--defer) ;;
     *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --defer\` (conductor older than 0.39.0); running the device stage instead of deferring it" >&2 ;;
+  esac
+fi
+
+# VERIFY_EARLY needs `--early` (conductor 0.47.0, #4470). An older runner runs the full device
+# stage instead: it never runs `run_early` as a pass of the stage.
+if [ "${early}" -eq 1 ]; then
+  case "${PROBE_OUT}" in
+    *--early*) args+=(--early) ;;
+    *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --early\` (conductor older than 0.47.0); running the full device stage instead of the early check" >&2 ;;
   esac
 fi
 

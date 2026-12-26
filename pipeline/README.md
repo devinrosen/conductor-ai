@@ -2093,6 +2093,29 @@ repeat = 3                      # default 1
 - **Errors.** An entry without `paths` (or with an empty array), without `run` or with a blank
   `run`, a `repeat` that isn't a whole number from 1 to 100, an unknown key, an empty or absolute
   path, and `[test_when]` written as a plain table are config errors naming the line.
+- **A smaller check before the PR opens: `run_early`** (conductor 0.47.0+, #4470). An entry with
+  `stage = "device"` may set `run_early`, a command to run in place of `run` in `ticket-to-pr`'s
+  first verify only. Every other verify (after review fixes, at approval, in `prepare-merge`,
+  `merge-prepared` and `quick-fix-pr`) runs `run`.
+
+  ```toml
+  [[test_when]]
+  paths = ["App/**", "AppUITests/**"]
+  stage = "device"
+  run = ".conductor/scripts/ui-test.sh"
+  run_early = ".conductor/scripts/ui-test.sh --only-touched"
+  ```
+
+  The early check runs as `test_when (early): <run_early>`, a name no full check has, so its
+  pass never stands for `run` as evidence. It isn't a pass of the stage: the device stage keeps
+  no record and no memo, and a pass is reported as `deferred` with the `device_pending` marker,
+  so `verify-at-approval` runs `run` once, also when the review changed nothing
+  ([below](#the-verify-scripts-contract)). A failure is a failure like any other: its failing
+  tests reach the fix agent, and the round after the fix runs `run_early` again. `run_early`
+  without `stage = "device"`, blank, or on a `[commands]` command is a config error naming the
+  line. **An older conductor refuses** a `verify.toml` with the key (unknown keys are refused),
+  so upgrade every installed binary before adding it. A base `verify.sh` with a conductor older
+  than 0.47.0, which has no `pipeline verify --early`, runs `run` with a warning.
 
 `[[test_when]]` is a top-level table, not part of `[commands]`, because any `[commands]` table
 turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
@@ -2839,11 +2862,13 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
 
 - **Inputs.** `VERIFY_STAGE` (`lint`, `build`, `test` or `device`: run that stage only) or
   `VERIFY_SUMMARY=1` (merge the stages' results); `VERIFY_DEFER` (`true` or `1`, with
-  `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `VERIFY_PASSED_SUITES`
+  `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `VERIFY_EARLY`
+  (`true` or `1`, with `VERIFY_STAGE=device`: run the early device check, `run_early`, below);
+  `VERIFY_PASSED_SUITES`
   (the suites an earlier step of the same run passed, below); `FEATURE_BASE_BRANCH`;
   `PRIOR_CONTEXTS` (the engine's, or the file `PRIOR_CONTEXTS_FILE` names, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
   `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as
-  before. The command takes `--stage`, `--summary`, `--defer`, `--passed-suites`, `--base`,
+  before. The command takes `--stage`, `--summary`, `--defer`, `--early`, `--passed-suites`, `--base`,
   `--repo` and `--config` for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
   There are two exceptions, both with no result and a non-zero exit. A runner too old to have
@@ -2952,6 +2977,19 @@ quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device`
   `device-pending.sh` then reads a `has_failures` result as pending too, so a failure still goes
   through the fix loop. An override that supports it passes `--defer` on, or reports `deferred`
   and `device_pending` itself.
+- **The early device check** (conductor 0.47.0+, #4470). `ticket-to-pr`'s first verify, before
+  the PR opens, passes `early_device = "true"`, and `verify-device` runs `verify.sh` with
+  `VERIFY_EARLY=true` (`--early`). A matched device `[[test_when]]` entry with
+  [`run_early`](#a-slow-suite-that-runs-only-when-the-pr-changes-it-test_when) runs that in place
+  of `run`. When it passes, the stage is reported as deferred is: `deferred`, a note starting
+  `early:`, `passed_on` set to its newest remembered pass and `device_pending`, with no record
+  and no memo. So `device-pending.sh` finds the stage pending on the same commit and
+  `verify-at-approval` runs `run` once, also when the review changed nothing. The PR body's
+  `## Verification` names the early command and says the full one runs at approval. When it
+  fails, the fix loop gets its failing tests and the next round runs `run_early` again. A device
+  stage whose files haven't changed since a full pass skips as before, and an entry without
+  `run_early` runs `run` and its pass is remembered. An override that ignores `VERIFY_EARLY`, or
+  a conductor older than 0.47.0 (it warns), runs `run` before the PR, as before.
 
 **Suites an earlier step of the run passed** (conductor 0.45.0+, #4410). merge-prepared runs
 the `[[test_when]]` suites as `merged-base-suites` (`merged-suites.sh`) and then `verify` on the
@@ -3259,7 +3297,7 @@ below. A child sees only the inputs it is passed and the host variables
 
 | Workflow | Called by | Inputs |
 |---|---|---|
-| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117) |
+| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117), `early_device` (boolean: ticket-to-pr passes `"true"` for its first verify, #4470) |
 | `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
 | `ci-at-approval` | `iterate-pr`, instead of `verify-at-approval` with [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) (#4367) | `ci_fix_rounds` (the CI fixes the run already made) and the `hook_*` caller values |
 | `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |
@@ -3307,7 +3345,8 @@ below. A child sees only the inputs it is passed and the host variables
   new run instead. A run of `verify` itself has no such call: use
   `--from-step verify-build`, its first step. A repo with its own `verify.wf` gets only the
   steps that file has. It may ignore `defer_device`: its device checks then run after every
-  round of review fixes, as before #4117.
+  round of review fixes, as before #4117. It may ignore `early_device` too: its device checks
+  then run `run` before the PR, as before #4470.
 - **`verify-at-approval`.** Callers read the result of its step named `push`: iterate-pr's
   `while push.pushed_new_commits` loops again after a device fix it pushed, so the next cycle
   reviews it. A replacement must keep that name for its push, and fail when the device stage

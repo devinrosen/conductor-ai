@@ -64,6 +64,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             stage,
             summary,
             defer,
+            early,
             passed_suites,
             base,
             repo,
@@ -72,6 +73,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             stage,
             summary,
             defer,
+            early,
             passed_suites,
             base,
             repo.as_deref(),
@@ -1148,6 +1150,7 @@ fn handle_quick_check(
         stage: None,
         summary: false,
         defer: false,
+        early: false,
         compute_places: compute_places(),
         passed_suites: None,
         run_id: None,
@@ -1173,13 +1176,15 @@ fn handle_quick_check(
 /// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
-/// schema, 2 for `--defer` without `--stage device`, 75 when a check failed on a full disk
+/// schema, 2 for `--defer` or `--early` without `--stage device` or both together, 75 when a check failed on a full disk
 /// (#4449), 143 when a signal cancelled the run.
 /// `--passed-suites` is checked against the run in `$CONDUCTOR_WORKFLOW_RUN_ID` (#4410).
+#[allow(clippy::too_many_arguments)]
 pub fn handle_verify(
     stage: Option<VerifyStageArg>,
     summary: bool,
     defer: bool,
+    early: bool,
     passed_suites: Option<String>,
     base: Option<String>,
     repo: Option<&Path>,
@@ -1190,6 +1195,20 @@ pub fn handle_verify(
         eprintln!(
             "`pipeline verify --defer` needs --stage device: only the device stage is left for \
              the end of a review"
+        );
+        return Ok(2);
+    }
+    if early && stage != Some(pipeline::Stage::Device) {
+        eprintln!(
+            "`pipeline verify --early` needs --stage device: only the device stage runs an \
+             early check"
+        );
+        return Ok(2);
+    }
+    if early && defer {
+        eprintln!(
+            "`pipeline verify --early` can't go with --defer: the early check runs before the \
+             PR opens, the deferral after review fixes"
         );
         return Ok(2);
     }
@@ -1204,6 +1223,7 @@ pub fn handle_verify(
         stage,
         summary,
         defer,
+        early,
         compute_places: compute_places(),
         passed_suites,
         run_id: std::env::var(conductor_core::workflow::step_env::RUN_ID_ENV)
@@ -1735,11 +1755,42 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, true, None, None, None, None).unwrap(),
+                handle_verify(stage, false, true, false, None, None, None, None).unwrap(),
                 2,
                 "--defer with {stage:?}"
             );
         }
+    }
+
+    #[test]
+    fn verify_early_is_refused_without_the_device_stage_or_with_defer() {
+        for stage in [
+            None,
+            Some(VerifyStageArg::Lint),
+            Some(VerifyStageArg::Build),
+            Some(VerifyStageArg::Test),
+        ] {
+            assert_eq!(
+                handle_verify(stage, false, false, true, None, None, None, None).unwrap(),
+                2,
+                "--early with {stage:?}"
+            );
+        }
+        assert_eq!(
+            handle_verify(
+                Some(VerifyStageArg::Device),
+                false,
+                true,
+                true,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap(),
+            2,
+            "--early with --defer"
+        );
     }
 
     fn bump_report() -> pipeline::BumpReport {

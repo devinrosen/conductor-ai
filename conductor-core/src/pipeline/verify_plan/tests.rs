@@ -539,6 +539,7 @@ fn tw(paths_: &[&str], run: &str, repeat: u32) -> TestWhen {
         stage: crate::pipeline::verify_config::Stage::Test,
         reader: None,
         timeout: None,
+        run_early: None,
     }
 }
 
@@ -694,6 +695,33 @@ fn test_when_names_are_cut_and_unique() {
     assert_eq!(names[4], format!("test_when: {}", "a".repeat(60)));
     // The command itself is kept whole.
     assert_eq!(p.test_when[3].run, long);
+}
+
+#[test]
+fn an_early_device_check_has_its_own_name_no_full_check_has() {
+    let mut with_early = tw(&["x"], "ui.sh", 1);
+    with_early.stage = crate::pipeline::verify_config::Stage::Device;
+    with_early.run_early = Some("ui.sh --only-touched".to_string());
+    let mut same = tw(&["y"], "ui.sh", 1);
+    same.stage = crate::pipeline::verify_config::Stage::Device;
+    same.run_early = Some("ui.sh --only-touched".to_string());
+    let c = with_tw(cfg(), vec![with_early, same, tw(&["z"], "make ui", 1)]);
+    let p = plan(&[], &c);
+    assert_eq!(p.test_when[0].name, "test_when: ui.sh");
+    assert_eq!(
+        p.test_when[0].early_name.as_deref(),
+        Some("test_when (early): ui.sh --only-touched")
+    );
+    assert_eq!(
+        p.test_when[0].run_early.as_deref(),
+        Some("ui.sh --only-touched")
+    );
+    assert_eq!(p.test_when[1].name, "test_when: ui.sh (2)");
+    assert_eq!(
+        p.test_when[1].early_name.as_deref(),
+        Some("test_when (early): ui.sh --only-touched (2)")
+    );
+    assert_eq!(p.test_when[2].early_name, None);
 }
 
 // --- smoke targets -----------------------------------------------------------------------
