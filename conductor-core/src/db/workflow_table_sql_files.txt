@@ -121,6 +121,7 @@ conductor-core/src/queue/runner.rs
 conductor-core/src/queue/step_pools.rs
 conductor-core/src/queue/test_setters.rs
 conductor-core/src/queue/tests.rs
+conductor-core/src/queue/trends.rs
 conductor-core/src/queue/wait.rs
 conductor-core/src/repo.rs
 conductor-core/src/session/takeover.rs
