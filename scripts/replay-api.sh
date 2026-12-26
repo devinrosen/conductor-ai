@@ -76,11 +76,17 @@ chmod +x "$SCRATCH/bin/gh"
 export PATH="$SCRATCH/bin:$PATH"
 
 # The first value `$1` selects from the copy, or nothing.
-q() { sqlite3 -noheader "$COPY" "$1" 2>/dev/null | head -n 1 || true; }
+# A failing query stops the script: an empty answer from a broken query would drop routes silently.
+q() {
+    local out
+    out="$(sqlite3 -noheader "$COPY" "$1")" || { echo "replay-api: query failed: $1" >&2; exit 1; }
+    printf '%s\n' "$out" | head -n 1
+}
 
 RUNS="$(q "SELECT COUNT(*) FROM workflow_runs")"
 STEPS="$(q "SELECT COUNT(*) FROM workflow_run_steps")"
 AGENT_RUNS="$(q "SELECT COUNT(*) FROM agent_runs")"
+[[ -n "$RUNS" && -n "$STEPS" ]] || { echo "replay-api: the copy has no run counts" >&2; exit 1; }
 echo "Database copy: $RUNS workflow runs, $STEPS steps, $AGENT_RUNS agent runs"
 
 # IDs for the detail routes, from the copy: the newest run with a finished step, its step, the
@@ -97,6 +103,7 @@ MILESTONE_TICKET="$(q "SELECT t.number FROM milestone_tickets t JOIN repos r ON 
                        WHERE r.slug = '$MILESTONE_REPO' LIMIT 1")"
 MILESTONE_TITLE="$(q "SELECT m.title FROM milestones m JOIN repos r ON r.id = m.repo_id
                       WHERE r.slug = '$MILESTONE_REPO' LIMIT 1")"
+[[ -n "$RUN_ID" ]] || echo "replay-api: WARNING: no workflow run with a finished step; the run detail routes are skipped" >&2
 SINCE="$(date -u -d '-1 day' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1d +%Y-%m-%dT%H:%M:%SZ)"
 
 BASE="http://127.0.0.1:$PORT"
@@ -154,14 +161,27 @@ REQUESTS=(
     "milestones /api/queue/milestone-report?repo=$(urlencode "$MILESTONE_REPO")&milestone=$(urlencode "$MILESTONE_TITLE")"
 )
 
+TOTAL=0
+FAILED=0
 echo "Replaying ${#REQUESTS[@]} requests $ROUNDS times each"
 for _ in $(seq 1 "$ROUNDS"); do
     for entry in "${REQUESTS[@]}"; do
         page="${entry%% *}"
         path="${entry#* }"
-        curl -s -o /dev/null -A "conductor-replay/1" -e "conductor://$page" "$BASE$path" || true
+        code="$(curl -s -o /dev/null -w '%{http_code}' -A "conductor-replay/1" -e "conductor://$page" "$BASE$path")" || code=000
+        TOTAL=$((TOTAL + 1))
+        if [[ ! "$code" =~ ^2 ]]; then
+            FAILED=$((FAILED + 1))
+            echo "replay-api: $code for $path" >&2
+        fi
     done
 done
+
+echo "Replayed $TOTAL requests, $((TOTAL - FAILED)) answered 2xx, $FAILED did not"
+if (( FAILED > 0 )); then
+    echo "replay-api: WARNING: $FAILED requests failed; don't record this as a baseline" >&2
+    REPLAY_FAILED=1
+fi
 
 REPORT="$SCRATCH/timings.json"
 curl -sf "$BASE/api/debug/timings" >"$REPORT"
@@ -191,3 +211,4 @@ table "The ten largest answers (by median bytes)" median_bytes
 echo
 echo "Full report:"
 jq '{routes, live_events, load_average_1m, slow_request_ms}' "$REPORT"
+[[ -z "${REPLAY_FAILED:-}" ]] || exit 1

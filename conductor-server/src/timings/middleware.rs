@@ -35,13 +35,33 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 /// none), its time runs until the answer's body is sent or the client goes, and its statements are
 /// those the handler ran ([`Counted`], [`super::spawn_blocking`]). A live-event stream counts
 /// apart, in [`super::stats::LiveStats`].
+/// The method a request counts under: the standard ones as they are, any other token (a client
+/// may send any) as `OTHER`, so the per-route map can't grow with what clients send.
+fn method_key(method: &axum::http::Method) -> String {
+    use axum::http::Method;
+    let standard = [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::HEAD,
+        Method::OPTIONS,
+    ];
+    if standard.contains(method) {
+        method.to_string()
+    } else {
+        "OTHER".to_string()
+    }
+}
+
 pub async fn measure(
     State(timings): State<Arc<Timings>>,
     request: Request,
     next: Next,
 ) -> Response {
     let start = Instant::now();
-    let method = request.method().to_string();
+    let method = method_key(request.method());
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -322,6 +342,22 @@ mod tests {
         let missing = timings.route("/missing/{id}", "GET").unwrap();
         assert_eq!(missing.statuses[&404], 1);
         assert_eq!(missing.bytes.max(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_odd_method_counts_as_other() {
+        let timings = Arc::new(Timings::default());
+        let app = app(&timings);
+        for m in ["FOO1", "FOO2", "TRACE"] {
+            let request = Request::builder()
+                .method(m)
+                .uri("/items/1")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap();
+        }
+        assert_eq!(timings.route("/items/{id}", "OTHER").unwrap().count(), 3);
+        assert!(timings.route("/items/{id}", "FOO1").is_none());
     }
 
     #[tokio::test]
