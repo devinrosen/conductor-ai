@@ -41,10 +41,15 @@ impl Fixture {
 
     /// Ship release `version`: its PR merged, and its tag is on the default branch.
     fn ship(&self, version: &str) {
+        self.ship_with_tag(version, &format!("v{version}"));
+    }
+
+    /// Ship release `version` with tag `tag` on the default branch, its PR merged (#4476).
+    fn ship_with_tag(&self, version: &str, tag: &str) {
         self.set_release_pr(version, ReleasePr::Merged(100));
         let mut fake = self.fake();
         fake.tags_on_default
-            .insert(format!("v{version}"), format!("sha-{version}"));
+            .insert(tag.to_string(), format!("sha-{version}"));
     }
 
     fn set_milestone(&self, title: &str, issues: Vec<MilestoneIssue>) {
@@ -204,6 +209,37 @@ fn once_the_release_ships_the_branch_is_created_and_the_first_item_starts_from_i
     assert_eq!(f.item(1).base_branch, "release/0.30.1");
     assert!(f.item(1).after_release.unwrap().shipped);
     assert!(f.entry_of("alpha#2").waiting_for_release.is_none());
+}
+
+#[test]
+fn a_release_ships_with_the_tag_that_release_tag_names_and_its_items_start() {
+    let f = Fixture::new(0);
+    f.pipeline_toml("[release]\ntag = \"runkon-flow-v{version}\"\n");
+    f.add_after_release(1, "release/0.27.0", "0.26.0-alpha");
+    // Merged, and tagged `v<version>` only, which isn't this repo's tag.
+    f.ship_with_tag("0.26.0-alpha", "v0.26.0-alpha");
+    f.settle();
+    assert_eq!(f.runs(), 0);
+    assert!(f.ensured().is_empty(), "nothing is cut before it ships");
+    assert!(f
+        .release_calls()
+        .contains(&"tag_on_default runkon-flow-v0.26.0-alpha".to_string()));
+    let release = f.release("0.26.0-alpha");
+    assert!(!release.shipped);
+    assert_eq!(
+        release.state,
+        "release PR #100 merged, waiting for tag runkon-flow-v0.26.0-alpha on main"
+    );
+
+    // Its own tag on the default branch: shipped, the branch is cut and the item starts.
+    f.ship_with_tag("0.26.0-alpha", "runkon-flow-v0.26.0-alpha");
+    f.watch_again();
+    assert_eq!(f.ensured(), ["release/0.27.0"]);
+    assert!(f.has_run("alpha#1"));
+    assert!(f.item(1).after_release.unwrap().shipped);
+    // And its line leaves `queue status`.
+    f.watch_again();
+    assert!(f.releases().iter().all(|r| r.version != "0.26.0-alpha"));
 }
 
 #[test]

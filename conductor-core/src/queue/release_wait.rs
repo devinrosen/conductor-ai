@@ -2,8 +2,9 @@
 //!
 //! `conductor queue add --after-release X.Y.Z` queues items against the next release's branch,
 //! `release/<next>`, which needn't exist yet. Such an item stays `pending` until release `X.Y.Z`
-//! has shipped: its PR from `release/X.Y.Z` into the default branch has merged, **and** tag
-//! `vX.Y.Z` is on a commit of the default branch (not necessarily the `release:` commit, the rule
+//! has shipped: its PR from `release/X.Y.Z` into the default branch has merged, **and** its tag
+//! (`vX.Y.Z`, or as `[release] tag` in the registered checkout's `.conductor/pipeline.toml` names
+//! it, #4476) is on a commit of the default branch (not necessarily the `release:` commit, the rule
 //! `finish.sh` uses). The runner then creates `release/<next>` from the updated default branch and
 //! pushes it, or takes an existing one that contains the tag, and the items start as usual. An
 //! existing branch without the tag parks them, as nothing is ever force-pushed.
@@ -56,9 +57,30 @@ pub fn release_version(base: &str) -> Option<&str> {
         .filter(|v| version_is_safe(v))
 }
 
-/// The tag a release `version` ships with: `v<version>`.
-pub fn release_tag(version: &str) -> String {
-    format!("v{version}")
+/// The tag a release ships with when `[release] tag` doesn't name it.
+pub const DEFAULT_TAG_TEMPLATE: &str = "v{version}";
+
+/// The tag a release `version` ships with: `template` (`[release] tag`, by default
+/// `v{version}`) with `{version}` replaced.
+pub fn release_tag(template: &str, version: &str) -> String {
+    template.replace("{version}", version)
+}
+
+/// The `[release] tag` template of the repo checked out at `repo_root`, or
+/// [`DEFAULT_TAG_TEMPLATE`] when its `.conductor/pipeline.toml` doesn't exist or doesn't set one.
+/// A malformed file, or a bad value, is an error that names the file.
+pub fn release_tag_template(repo_root: &Path) -> Result<String> {
+    Ok(crate::pipeline::read_pipeline_toml(repo_root)?
+        .and_then(|p| p.release)
+        .and_then(|r| r.tag)
+        .unwrap_or_else(|| DEFAULT_TAG_TEMPLATE.to_string()))
+}
+
+/// The tag `repo`'s release `version` ships with, as its registered checkout's `[release] tag`
+/// names it.
+pub fn repo_release_tag(repo: &Repo, version: &str) -> Result<String> {
+    let template = release_tag_template(Path::new(&repo.local_path))?;
+    Ok(release_tag(&template, version))
 }
 
 /// The release's PR from `release/<version>` into the default branch, as GitHub has it.
@@ -75,7 +97,9 @@ pub enum ReleasePr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseState {
     pub pr: ReleasePr,
-    /// The commit tag `v<version>` points at, when it is on a commit of the default branch.
+    /// The tag looked for: `v<version>`, or as `[release] tag` names it.
+    pub tag: String,
+    /// The commit `tag` points at, when it is on a commit of the default branch.
     pub tag_sha: Option<String>,
 }
 
@@ -88,7 +112,7 @@ impl ReleaseState {
     /// The state in words, for `queue status`: `release PR #12 is open`, `release PR #12 merged,
     /// waiting for tag v0.30.0 on main` and so on.
     pub fn describe(&self, version: &str, default_branch: &str) -> String {
-        let tag = release_tag(version);
+        let tag = &self.tag;
         match (self.pr, &self.tag_sha) {
             (ReleasePr::Merged(_), Some(_)) => "shipped".to_string(),
             (ReleasePr::Merged(n), None) => {
@@ -117,9 +141,9 @@ pub enum BranchOutcome {
     Lacks { head: String },
 }
 
-/// The reason an item parks when its base `branch` exists but lacks the shipped release `version`.
-pub fn lacks_reason(branch: &str, version: &str, head: &str, default_branch: &str) -> String {
-    let tag = release_tag(version);
+/// The reason an item parks when its base `branch` exists but lacks the shipped release, whose
+/// tag is `tag`.
+pub fn lacks_reason(branch: &str, tag: &str, head: &str, default_branch: &str) -> String {
     let head: String = head.chars().take(12).collect();
     format!(
         "{branch} exists but lacks the shipped release {tag} (its head is {head}); merge \
@@ -159,7 +183,8 @@ pub struct Milestone {
 pub struct QueueRelease {
     /// The repo's slug.
     pub repo: String,
-    /// The release (`0.30.0`): its branch is `release/<version>`, its tag `v<version>`.
+    /// The release (`0.30.0`): its branch is `release/<version>`, its tag `v<version>` (or as
+    /// `[release] tag` names it).
     pub version: String,
     /// What the runner last found, in words: `release PR #12 is open`, `release PR #12 merged,
     /// waiting for tag v0.30.0 on main`, `shipped`, or why it couldn't be checked.
@@ -321,15 +346,16 @@ fn remote_tag(dir: &Path, tag: &str) -> Result<Option<String>> {
 }
 
 /// Whether `repo`'s origin knows release `version`: it has its branch `release/<version>`, or its
-/// tag `v<version>` once the branch is gone. `queue add --after-release` refuses a release it
-/// doesn't know, so a typo can't make items wait for ever.
+/// tag (`v<version>`, or as `[release] tag` in the registered checkout names it) once the branch
+/// is gone. A malformed `pipeline.toml` in the checkout is an error. `queue add --after-release`
+/// refuses a release it doesn't know, so a typo can't make items wait for ever.
 pub fn live_release_known(repo: &Repo, version: &str) -> Result<bool> {
     let dir = Path::new(&repo.local_path);
     let branch = format!("{RELEASE_PREFIX}{version}");
     if crate::worktree::remote_branch_exists(dir, &branch)? {
         return Ok(true);
     }
-    Ok(remote_tag(dir, &release_tag(version))?.is_some())
+    Ok(remote_tag(dir, &repo_release_tag(repo, version)?)?.is_some())
 }
 
 /// The release's PR on GitHub: `gh pr list --head release/<version> --base <default>`. A PR from

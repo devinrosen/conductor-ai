@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use super::launcher::QueueLauncher;
-use crate::queue::release_wait::{release_tag, Milestone, ReleasePr, ReleaseState};
+use crate::queue::release_wait::{repo_release_tag, Milestone, ReleasePr, ReleaseState};
 use crate::repo::Repo;
 
 /// How long a poll waits for the batch it just started, so that a fast lookup is applied in the
@@ -163,14 +163,17 @@ fn look_up(launcher: &dyn QueueLauncher, releases: Vec<(Repo, String)>, budget: 
     batch
 }
 
-/// The release PR of `version`, its tag once the PR merged, and its milestone.
+/// The release PR of `version`, its tag once the PR merged, and its milestone. The tag's name is
+/// read from the registered checkout's `[release] tag` (#4476); a `pipeline.toml` that can't be
+/// read makes the release one that couldn't be checked, as a failed GitHub lookup does.
 fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Result<Found, String> {
+    let tag = repo_release_tag(repo, version).map_err(|e| e.to_string())?;
     let pr = launcher
         .release_pr(repo, version)
         .map_err(|e| e.to_string())?;
     let tag_sha = match pr {
         ReleasePr::Merged(_) => launcher
-            .tag_on_default(repo, &release_tag(version))
+            .tag_on_default(repo, &tag)
             .map_err(|e| e.to_string())?,
         _ => None,
     };
@@ -178,7 +181,7 @@ fn look_up_one(launcher: &dyn QueueLauncher, repo: &Repo, version: &str) -> Resu
         .milestone_issues(repo, version)
         .map_err(|e| e.to_string());
     Ok(Found {
-        state: ReleaseState { pr, tag_sha },
+        state: ReleaseState { pr, tag, tag_sha },
         milestone,
     })
 }

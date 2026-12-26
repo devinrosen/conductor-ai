@@ -1232,7 +1232,7 @@ pub struct AddIo<'a> {
     /// Whether origin has the branch (#3819).
     pub branch_exists: &'a dyn Fn(&Repo, &str) -> Result<bool>,
     /// Whether origin knows release `version`: its branch `release/<version>` or its tag
-    /// `v<version>` (#3819).
+    /// (`v<version>`, or as `[release] tag` in the registered checkout names it, #4476) (#3819).
     pub release_known: &'a dyn Fn(&Repo, &str) -> Result<bool>,
 }
 
@@ -1378,8 +1378,12 @@ fn check_after_release(
     }
     let known = (io.release_known)(repo, after).map_err(|e| branch_probe_error(e, repo, after))?;
     if !known {
+        // A `pipeline.toml` that can't be read failed in `release_known` already.
+        let tag = release_wait::repo_release_tag(repo, after).unwrap_or_else(|_| {
+            release_wait::release_tag(release_wait::DEFAULT_TAG_TEMPLATE, after)
+        });
         return refuse(format!(
-            "origin of {} has neither release/{after} nor tag v{after}, so release {after} is \
+            "origin of {} has neither release/{after} nor tag {tag}, so release {after} is \
              unknown; check the version",
             repo.slug
         ));

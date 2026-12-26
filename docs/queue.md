@@ -301,26 +301,42 @@ when release/0.46.0 ships)` and its report has `after_release`. Refused, adding 
   tickets after a queued one, as before.
 - `--after-release` with named tickets and no `--base`, or a `--base` that isn't
   `release/<version>`, or the release the tickets go into.
-- A release origin doesn't know: neither its branch `release/<version>` nor its tag `v<version>`.
+- A release origin doesn't know: neither its branch `release/<version>` nor its tag (`v<version>`
+  unless `[release] tag` names it otherwise, see below).
 - Without `--after-release`, a `--base` that origin doesn't have.
 
 **Waiting.** The items stay `pending` and start nothing: no ready check, no worktree, no run.
 `queue status` shows `waiting for release/0.46.0 to ship: <where it is>`, such as `release PR #12
-is open`, `release PR #12 merged, waiting for tag v0.46.0 on main` or `no release PR from
-release/0.46.0 into main yet`; the JSON has `waiting_for_release`. Its runner section has a
+is open`, `release PR #12 merged, waiting for tag v0.46.0 on main` (the release's tag, see below)
+or `no release PR from release/0.46.0 into main yet`; the JSON has `waiting_for_release`. Its runner section has a
 `Release <repo> <version>` line for each release it watches, and the JSON `releases`, with
 `state`, `shipped`, `ready`, `open_issues`, `not_queued` and `waiting`. They hold nothing else:
 items of other repos and other bases start as before.
 
-**Shipped** means the release PR from `release/<version>` into the default branch merged and the
-tag `v<version>` is on the default branch: the tagged commit itself or an earlier one, so a tag on
-a later commit of the default branch counts. A release PR closed without merging keeps the items
+**Shipped** means the release PR from `release/<version>` into the default branch merged and its
+tag is on the default branch: the tagged commit itself or an earlier one, so a tag on a later
+commit of the default branch counts. A release PR closed without merging keeps the items
 waiting. The runner checks at most once a minute. Once it shipped, it fetches the default branch
 and pushes it as the new branch, then starts the first waiting item from it. A branch that exists
 already is taken as it is when it contains the shipped release's tag. One that lacks it is never
 moved: its items park with the reason, `release/0.47.0 exists but lacks the shipped release
 v0.46.0 (its head is ...); merge origin/main into it, or delete it so the runner cuts it again,
 then \`conductor queue retry\``.
+
+**The release's tag** is `v<version>` unless `[release] tag` in the registered checkout's
+`.conductor/pipeline.toml` names it otherwise (#4476). A repo that tags each crate, such as
+runkon's `<crate>-v<version>`, names one crate's tag:
+
+```toml
+[release]
+tag = "runkon-flow-v{version}"
+```
+
+The value must contain `{version}`, which is replaced by the release's version; a value without it,
+or with characters a tag can't hold, is refused with an error naming `[release] tag`. The queue
+reads it from the registered checkout (`repo.local_path`), not the release branch, and uses it for
+the shipped check, for `queue add --after-release`, and in the `queue status` and parked-item
+messages. See [Settings: `[release]`](../pipeline/README.md#settings-release).
 
 Releases chain: `--after-release 0.47.0` for the 0.48.0 milestone waits while 0.47.0's own items
 wait for 0.46.0, so two releases can be queued behind a third.
