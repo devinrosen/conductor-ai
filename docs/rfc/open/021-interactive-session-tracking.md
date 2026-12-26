@@ -138,13 +138,12 @@ plugin/
 
 ### 5. Launching and resuming sessions
 
-Conductor launches sessions as well as observing them (#3158). One core function backs four surfaces:
+Conductor launches sessions as well as observing them (#3158). One core function backs three surfaces:
 - a TUI key on a worktree ("open session");
 - `conductor session open <repo> [<worktree>] [--new] [--prompt <text> | --prompt-file <path|->] [--window <name>] [--no-focus] [--json]`;
-- an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view;
-- two loopback-only routes of the conductor server (#3764), for the iOS app. `POST /api/repos/{id}/sessions` opens the main checkout, or the worktree given as `worktree_id`, and never switches tmux focus. It returns a `state` (`started`, `resumed` or `live`), a `handle` and the session's Remote Control URL. `GET /api/sessions/{handle}` returns the URL again.
+- an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view.
 
-**The Remote Control URL** is null until Remote Control connects, usually a few seconds after launch, so the client polls the GET route. Conductor reads it on request from Claude Code's `<claude dir>/sessions/<pid>.json` (`https://claude.ai/code/<bridgeSessionId>`) and stores nothing. That file is undocumented, so a missing or unexpected one means "no link yet", never an error. The handle is the Claude process (`<pid>-<start time>`), not the folder, because several sessions can share a folder, and not the run, because the run row doesn't exist until the session hook fires.
+The server's `POST /api/repos/{id}/sessions` and `GET /api/sessions/{handle}` (#3764), which opened a session for the iOS app and returned its Remote Control link, were removed in 0.47.0 (#4421): the Claude app can now start a session on a chosen machine and in a chosen folder itself, so the iOS app stopped calling them.
 
 **Behaviour:**
 1. **The session is live:** focus its pane, using `tmux_pane`.

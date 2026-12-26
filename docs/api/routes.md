@@ -48,9 +48,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/queue/{item_id}/recheck` | Check a ticket that hasn't started again. | **changes** | **localhost only** without a token |
 | POST | `/api/queue/{item_id}/retry` | Retry a parked item, with an option its park offers or the recommended one | **changes** | **localhost only** without a token |
 | GET | `/api/repos` | List the registered repos. | reads | anyone who can reach the server |
-| POST | `/api/repos/{id}/sessions` | Open, resume or find the Claude session of a repo's main checkout or one of its worktrees. | **changes** | **localhost only** |
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | anyone who can reach the server |
-| GET | `/api/sessions/{handle}` | Get a session's Remote Control link, and whether the session is still running. | reads | **localhost only** |
 | POST | `/api/tickets/sync` | Sync the tickets of every repo, or of one, now. | **changes** | **localhost only** without a token |
 | GET | `/api/workflows/runs` | List workflow runs, newest first, with their active steps and time estimates. | reads | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}` | Get one workflow run, with the gates waiting in it. | reads | anyone who can reach the server |
