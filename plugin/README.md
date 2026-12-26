@@ -70,8 +70,12 @@ The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` 
   `conductor_queue_recheck`, or `conductor_queue_approve`), a stalled step (`conductor_get_step_log` with
   `mode=timeline`) and a runner that is gone (`conductor_queue_run`). For an item that stays with the
   owner it passes `--ignore`, so the wait goes on for the others. After each action it reports
-  in one short message and waits again. When to accept an answer, how much to spend on a fix and
-  what the owner keeps for themselves come from the owner's CLAUDE.md and memory, not the skill.
+  in one short message and waits again. Its "Watch modes" section lets it look after the queue
+  unattended: what an agent may do comes from the machine's watch mode (set only by a person, with
+  `conductor queue watch-mode`) and the repo's `[queue.agent]` policy, read from `queue status`'s
+  `watch_mode`, with the mode's cost cap passed to the wait. The owner's CLAUDE.md and memory can only
+  narrow that. A refused call leaves the item to the owner, and the report for when they're back
+  starts from `conductor queue recap`.
   It needs the conductor MCP server, or uses the CLI equivalents it lists.
 
 ## Scope
