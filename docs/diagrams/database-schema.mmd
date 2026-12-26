@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (116 migrations)
+%% Entity-relationship diagram for conductor.db (117 migrations)
 erDiagram
 
     _conductor_meta {
@@ -67,6 +67,14 @@ erDiagram
         text tmux_pane
         text transcript_path
         int transcript_offset
+    }
+
+    conductor_milestone_trends {
+        text repo_id FK
+        text milestone PK
+        text fingerprint
+        text figures
+        text computed_at
     }
 
     conductor_queue_pause {
@@ -439,6 +447,7 @@ erDiagram
     repos ||--o{ features : "has"
     repos ||--o{ agent_created_issues : "has"
     repos ||--o{ workflow_runs : "targets"
+    repos ||--o{ conductor_milestone_trends : "trends of finished milestones"
     worktrees ||--o{ agent_runs : "has"
     worktrees ||--o{ workflow_runs : "runs in"
     tickets ||--o{ worktrees : "linked to"

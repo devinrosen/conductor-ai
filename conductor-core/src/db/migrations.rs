@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 117;
+pub const LATEST_SCHEMA_VERSION: u32 = 118;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -476,7 +476,14 @@ type LaterMigration = (u32, fn(&Connection) -> Result<()>);
 /// Conductor's migrations after 117, in order. **Each runs after runkon-flow's migration** of the
 /// workflow tables, so it may use what that adds. A new conductor column in those tables starts
 /// with `conductor_` (`db::workflow_table_rules`).
-const LATER_MIGRATIONS: &[LaterMigration] = &[];
+const LATER_MIGRATIONS: &[LaterMigration] = &[(118, add_milestone_trends)];
+
+/// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
+/// `GET /api/queue/trends` worked out (#4383). Not a workflow table.
+fn add_milestone_trends(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/118_milestone_trends.sql"))?;
+    Ok(())
+}
 
 /// Conductor's migrations in their fixed order (#4418): up to and including 117, then `flow`,
 /// then `later`. A database already past 117 gets `flow` before the first of `later` it lacks.

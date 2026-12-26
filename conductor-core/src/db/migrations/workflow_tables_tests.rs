@@ -124,7 +124,10 @@ fn a_database_of_0_46_1_keeps_its_rows_columns_triggers_and_indexes() {
 
     let conn = crate::db::open_database(db.path()).unwrap();
 
-    assert_eq!(read_schema_version(&conn).unwrap(), 117);
+    assert_eq!(
+        read_schema_version(&conn).unwrap(),
+        i64::from(LATEST_SCHEMA_VERSION)
+    );
     assert_eq!(flow_version(&conn), FLOW_SCHEMA_VERSION);
     // Every row, with every column it had, is unchanged.
     assert_eq!(workflow_rows(&conn), rows_before);
@@ -313,7 +316,7 @@ fn runkon_flow_migrates_after_117_and_before_a_later_conductor_migration() {
 
     // A database already at 117 gets runkon-flow's migration before the later one.
     let at_117 = Connection::open_in_memory().unwrap();
-    run(&at_117).unwrap();
+    run_own_with(&at_117, &RUNKON_FLOW, &[]).unwrap();
     assert_eq!(read_schema_version(&at_117).unwrap(), 117);
     assert_eq!(flow_version(&at_117), FLOW_SCHEMA_VERSION);
     run_own_with(&at_117, &NEWER_FLOW, LATER).expect("a database at 117");
@@ -344,7 +347,10 @@ fn two_connections_that_open_an_old_database_at_once_migrate_it_once() {
     }
 
     let conn = crate::db::open_database(db.path()).unwrap();
-    assert_eq!(read_schema_version(&conn).unwrap(), 117);
+    assert_eq!(
+        read_schema_version(&conn).unwrap(),
+        i64::from(LATEST_SCHEMA_VERSION)
+    );
     assert_eq!(flow_version(&conn), FLOW_SCHEMA_VERSION);
     assert_eq!(WORKFLOW_TABLE_REBUILDS.lock().unwrap().get(&key), Some(&1));
 }

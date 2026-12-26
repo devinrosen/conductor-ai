@@ -61,6 +61,8 @@
 //! `cost` is what an item has cost, for `queue status` and the wait's cap (#3998).
 //!
 //! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
+//! [`trends`] compares the finished milestones: each ticket's cost and where its time went, the
+//! time of each step, and the steps that failed on their own (#4383).
 //!
 //! [`ops`] lists the queue: it is runkon-ops' host (#4147), and has the one reader,
 //! [`read_queue`], behind `queue status`, the MCP tools and the API server. The changes of all
@@ -131,6 +133,7 @@ pub(crate) mod store;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_setters;
 pub mod transient_retry;
+pub mod trends;
 pub mod wait;
 pub mod watch;
 
@@ -202,6 +205,10 @@ pub(crate) use store::{
 pub use store::{get_item, list_items};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use test_setters::*;
+pub use trends::{
+    queue_trends, FailureOccurrence, MilestoneTotals, MilestoneTrends, QueueTrends, RepoTrends,
+    StepFailures, TicketTrends, TimeParts,
+};
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, parse_cost_cap, wait_for_queue, wait_json,
     QueueWaitCause, QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome,

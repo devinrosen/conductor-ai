@@ -13,7 +13,7 @@ use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, QueueError, RunnerStore, SqliteQueueStore};
 use runkon_stats::{interval, run_set_times, Interval, StatsError, StatsOptions, WaitKind};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::check::CHECK_WORKFLOW;
 use super::runkon::item::AGENT_POOL;
@@ -83,7 +83,7 @@ pub struct ReportWaits {
 }
 
 /// Which of a milestone's runs started after conductor began to record waits for a pool place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum PoolWaitsRecorded {
@@ -128,14 +128,14 @@ pub struct TicketTimes {
 
 /// A ticket of the milestone, with the times the report is worked out from.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Ticket {
-    id: String,
-    source_id: String,
-    queued: Option<DateTime<Utc>>,
-    started: Option<DateTime<Utc>>,
-    merged: Option<DateTime<Utc>>,
+pub(super) struct Ticket {
+    pub(super) id: String,
+    pub(super) source_id: String,
+    pub(super) queued: Option<DateTime<Utc>>,
+    pub(super) started: Option<DateTime<Utc>>,
+    pub(super) merged: Option<DateTime<Utc>>,
     /// Its top-level runs.
-    runs: Vec<String>,
+    pub(super) runs: Vec<String>,
 }
 
 /// A top-level run that ended `failed`, `cancelled` or `stopped`.
@@ -158,11 +158,13 @@ struct EndedAttempt {
 
 /// What the queue and its runs say about a milestone.
 #[derive(Debug, Default)]
-struct Milestone {
-    tickets: Vec<Ticket>,
+pub(super) struct Milestone {
+    pub(super) tickets: Vec<Ticket>,
     broken: Vec<BrokenRun>,
     attempts: Vec<EndedAttempt>,
     run_starts: Vec<DateTime<Utc>>,
+    /// The top-level runs counted for the tickets, oldest first: their ID, status and end.
+    pub(super) root_runs: Vec<(String, String, Option<String>)>,
 }
 
 impl Milestone {
@@ -197,11 +199,23 @@ pub fn milestone_report(
     let repo = super::find_repo(conn, config, repo_slug)?;
     let stores = Stores::on(conn)?;
     let found = read_milestone(conn, &stores, &repo.id, &super::release_branch(milestone))?;
+    report_of(conn, &stores, &repo, milestone, &found, now)
+}
+
+/// The report of `milestone`, whose items and runs `found` has read already.
+pub(super) fn report_of(
+    conn: &Connection,
+    stores: &Stores<'_>,
+    repo: &crate::repo::Repo,
+    milestone: &str,
+    found: &Milestone,
+    now: DateTime<Utc>,
+) -> Result<Option<QueueReport>> {
     if found.tickets.is_empty() {
         return Ok(None);
     }
 
-    let history = history(&stores)?;
+    let history = history(stores)?;
     let opts = StatsOptions::default();
     let times = |runs: &[String]| run_set_times(&history, runs, &opts, now);
     let all_runs: Vec<String> = found.tickets.iter().flat_map(|t| t.runs.clone()).collect();
@@ -212,7 +226,7 @@ pub fn milestone_report(
         Some(window) => {
             let stretches = interval::subtract(&[window], &set.running);
             let holds = usage_holds(&stores.queue, &PoolKey::new(AGENT_POOL), window)?;
-            label_stretches(conn, &stretches, &holds, &found)?
+            label_stretches(conn, &stretches, &holds, found)?
         }
         None => Vec::new(),
     };
@@ -236,7 +250,7 @@ pub fn milestone_report(
     let waited = |kind: WaitKind| set.wait_ms.get(&kind).copied().unwrap_or(0);
     Ok(Some(QueueReport {
         milestone: milestone.to_string(),
-        repo: repo.slug,
+        repo: repo.slug.clone(),
         wall_ms: window.map_or(0, |w| w.duration().num_milliseconds()),
         running_ms: set.running_ms,
         waits_ms: ReportWaits {
@@ -263,17 +277,27 @@ pub fn nothing_to_report(repo_slug: &str, milestone: &str) -> String {
 }
 
 /// The tickets of the milestone with base `base`, and what their runs and starts ended as.
-fn read_milestone(
+pub(super) fn read_milestone(
     conn: &Connection,
     stores: &Stores<'_>,
+    repo_id: &str,
+    base: &str,
+) -> Result<Milestone> {
+    read_milestone_from(conn, &stores.rows(conn)?, repo_id, base)
+}
+
+/// [`read_milestone`] over `rows`, which the caller has read from the queue.
+pub(super) fn read_milestone_from(
+    conn: &Connection,
+    rows: &[super::store::Row],
     repo_id: &str,
     base: &str,
 ) -> Result<Milestone> {
     let mut found = Milestone::default();
     let mut item_runs: HashMap<String, (String, String)> = HashMap::new();
     let mut merge_runs: HashSet<String> = HashSet::new();
-    for row in stores.rows(conn)? {
-        let item = row.view;
+    for row in rows {
+        let item = row.view.clone();
         if item.repo_id != repo_id || item.base_branch != base {
             continue;
         }
@@ -286,7 +310,7 @@ fn read_milestone(
         if item.state == QueueState::Merged {
             merge_runs.extend(item.merge_run_id);
         }
-        for attempt in row.item.attempts {
+        for attempt in row.item.attempts.iter().cloned() {
             found.attempts.push(EndedAttempt {
                 ticket: item.ticket_source_id.clone(),
                 ended: attempt.ended,
@@ -317,6 +341,9 @@ fn read_milestone(
             ticket.merged = ticket.merged.max(ended);
         }
         ticket.runs.push(run.id.clone());
+        found
+            .root_runs
+            .push((run.id.clone(), run.status.to_string(), run.ended_at.clone()));
         found.run_starts.extend(started);
         let broken = matches!(
             run.status,
@@ -381,7 +408,7 @@ fn pool_waits_recorded(
 
 /// From the first ticket queued, or started when that is earlier, to the last one merged, or to
 /// `now` while none is. `None` when no ticket has a start.
-fn window(tickets: &[Ticket], now: DateTime<Utc>) -> Option<Interval> {
+pub(super) fn window(tickets: &[Ticket], now: DateTime<Utc>) -> Option<Interval> {
     let start = tickets
         .iter()
         .flat_map(|t| [t.queued, t.started])
@@ -499,7 +526,7 @@ fn broken_step(conn: &Connection, run: &BrokenRun) -> Result<Option<String>> {
 /// The tickets that set the end, first to last, as source IDs. From the ticket merged last, each
 /// step back goes to the one of its blockers that merged last before it started. `blocks` has
 /// `(blocker, blocked)` ticket IDs.
-fn chain(tickets: &[Ticket], blocks: &[(String, String)]) -> Vec<String> {
+pub(super) fn chain(tickets: &[Ticket], blocks: &[(String, String)]) -> Vec<String> {
     let mut chain: Vec<&Ticket> = Vec::new();
     let mut next = tickets
         .iter()
