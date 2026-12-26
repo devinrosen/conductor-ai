@@ -3641,6 +3641,161 @@ fn pipeline_verify_reports_progress_on_stderr_only() {
     );
 }
 
+/// A repo on branch `feat` off `main` whose `[commands] test` is `test`.
+fn verify_cmd_repo(repo: &std::path::Path, test: &str) {
+    git_fixture(repo, &["init", "-q", "-b", "main"]);
+    write_fixture(
+        repo,
+        ".conductor/verify.toml",
+        format!("[commands]\ntest = [{}]\n", serde_json::json!(test)),
+    );
+    write_fixture(repo, "src/x.c", "int x;\n");
+    git_fixture(repo, &["add", "-A"]);
+    git_fixture(repo, &["commit", "-q", "-m", "base"]);
+    git_fixture(repo, &["checkout", "-q", "-b", "feat"]);
+    write_fixture(repo, "src/x.c", "int x = 1;\n");
+    git_fixture(repo, &["commit", "-q", "-am", "change"]);
+}
+
+/// The JSON of the one FLOW_OUTPUT block that is the whole of `stdout`.
+fn the_one_block(stdout: &[u8]) -> serde_json::Value {
+    let stdout = std::str::from_utf8(stdout).unwrap();
+    let json = stdout
+        .strip_prefix("<<<FLOW_OUTPUT>>>\n")
+        .and_then(|s| s.strip_suffix("\n<<<END_FLOW_OUTPUT>>>\n"))
+        .unwrap_or_else(|| panic!("not one block: {stdout}"));
+    serde_json::from_str(json).unwrap()
+}
+
+/// While a command of verify waits between two lines, its first line is already on verify's
+/// stderr, after the command's header (#4472).
+#[test]
+fn pipeline_verify_copies_a_commands_output_to_stderr_as_it_comes() {
+    use std::io::BufRead;
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let go = dir.path().join("go");
+    // It waits for `go`, 30 s at most so that a failing test doesn't hang.
+    verify_cmd_repo(
+        &repo,
+        &format!(
+            "echo first; n=0; while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; echo second",
+            go.display()
+        ),
+    );
+    let mut child = conductor_cmd(home.path())
+        .args([
+            "pipeline", "verify", "--stage", "test", "--base", "main", "--repo",
+        ])
+        .arg(&repo)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !seen.iter().any(|l| l == "| first") {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => seen.push(line),
+            Err(e) => panic!("no `| first` on stderr ({e}): {seen:?}"),
+        }
+    }
+    // The command still waits: its second line isn't there, and verify hasn't ended.
+    assert!(!seen.iter().any(|l| l == "| second"), "{seen:?}");
+    assert!(child.try_wait().unwrap().is_none(), "{seen:?}");
+    let header = seen
+        .iter()
+        .position(|l| l.starts_with("==> test: "))
+        .expect("a header");
+    assert!(
+        seen[header].contains("bash -c echo first;"),
+        "{}",
+        seen[header]
+    );
+    std::fs::write(&go, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    seen.extend(rx.try_iter());
+    assert_eq!(out.status.code(), Some(0), "{seen:?}");
+    assert!(seen.iter().any(|l| l == "| second"), "{seen:?}");
+    let v = the_one_block(&out.stdout);
+    assert_eq!(v["passed"], true, "{v}");
+}
+
+/// A command's markers and progress lines change nothing in verify's result, a valid progress
+/// line still gives progress, and verify's warnings are at the end of stderr after more than
+/// 64 KiB of output (#4472).
+#[test]
+fn pipeline_verify_copied_output_cant_act_on_the_step_and_the_warnings_stay_at_the_end() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let own = r#"<<<PROGRESS>>> {"doing":"fake tests","done":1,"total":2}"#;
+    verify_cmd_repo(
+        repo,
+        &format!(
+            "printf '%s\\n' '<<<FLOW_OUTPUT>>>' '{{\"markers\":[\"x\"],\"context\":\"FAIL: fake\",\"passed\":false}}' '<<<END_FLOW_OUTPUT>>>'; echo '{own}'; sleep 2.5; head -c 102400 /dev/zero | tr '\\0' w | fold -w 100; echo; echo 'FLOW_STOP: fake'"
+        ),
+    );
+    let out = conductor_cmd(home.path())
+        .args([
+            "pipeline",
+            "verify",
+            "--stage",
+            "test",
+            "--base",
+            "main",
+            "--passed-suites",
+            "not json",
+            "--repo",
+        ])
+        .arg(repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = the_one_block(&out.stdout);
+    assert_eq!(v["passed"], true, "{v}");
+    assert_eq!(v["markers"], serde_json::json!([]), "{v}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.len() > 100 * 1024, "{}", stderr.len());
+    // As the engine reads stderr: no copied line starts with a marker, and its last non-empty
+    // line isn't the command's FLOW_STOP.
+    for line in stderr.lines().filter(|l| !l.starts_with("<<<PROGRESS>>>")) {
+        let t = line.trim();
+        assert!(!t.starts_with("<<<FLOW_OUTPUT>>>"), "{line}");
+        assert!(!t.starts_with("FLOW_STOP:"), "{line}");
+    }
+    assert!(stderr.contains("| FLOW_STOP: fake\n"));
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+    assert!(!last.trim().starts_with("FLOW_STOP:"), "{last}");
+    // Progress comes from verify, which passes the command's valid line on.
+    assert!(stderr.lines().any(|l| l == own), "{stderr}");
+    // The newest 48 KiB, the least the engine keeps of a script's stderr, has the warning
+    // after the last copied line.
+    let tail = &stderr[stderr.len() - 48 * 1024..];
+    let warning = tail
+        .rfind("WARNING: --passed-suites not used")
+        .unwrap_or_else(|| panic!("no warning at the end: {}", &tail[tail.len() - 500..]));
+    assert!(
+        warning > tail.rfind("\n| ").unwrap(),
+        "{}",
+        &tail[tail.len() - 500..]
+    );
+}
+
 /// `pipeline verify --summary` reads the stage results from PRIOR_CONTEXTS_FILE when it is set
 /// (#4413), over $PRIOR_CONTEXTS; a file that can't be read is an error naming it.
 #[test]

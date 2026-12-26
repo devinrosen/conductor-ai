@@ -271,3 +271,66 @@ fn a_silent_reporter_prints_nothing() {
     r.tick(Instant::now());
     assert!(r.last.is_none());
 }
+
+// --- the copy of the commands' output and the warnings (#4472) -----------------------------
+
+/// A reporter whose copy of the commands' output goes to the second sink.
+fn echoing() -> (Reporter, SharedSink, SharedSink) {
+    let (lines, copy) = (SharedSink::default(), SharedSink::default());
+    let r = Reporter::with_echo(Box::new(lines.clone()), Box::new(copy.clone()));
+    (r, lines, copy)
+}
+
+#[test]
+fn a_command_is_opened_by_its_header_and_its_lines_are_prefixed() {
+    let (mut r, lines, copy) = echoing();
+    r.start("test: make\ttest", Instant::now());
+    let mut feed = r.echo_command("make\ntest");
+    feed.push(b"ok\n");
+    r.finish();
+    assert_eq!(copy.take(), "==> test: maketest: maketest\n| ok\n");
+    // The progress lines are where they always were, without the copy.
+    assert_eq!(
+        lines.take(),
+        "<<<PROGRESS>>> {\"doing\":\"test: maketest\"}\n"
+    );
+}
+
+#[test]
+fn the_warnings_come_again_after_the_copied_output() {
+    let (mut r, _lines, copy) = echoing();
+    r.warn("first");
+    r.start("check", Instant::now());
+    let mut feed = r.echo_command("cmd");
+    feed.push(b"out\n");
+    r.warn("second");
+    feed.push(b"more\n");
+    r.finish();
+    r.finish();
+    assert_eq!(
+        copy.take(),
+        format!(
+            "WARNING: first\n==> check: cmd\n| out\nWARNING: second\n| more\n{WARNINGS_AGAIN}\nWARNING: first\nWARNING: second\n"
+        )
+    );
+}
+
+#[test]
+fn without_copied_output_the_warnings_arent_printed_again() {
+    let (mut r, _lines, copy) = echoing();
+    r.warn("only");
+    r.start("check", Instant::now());
+    let _feed = r.echo_command("true");
+    drop(r);
+    assert_eq!(copy.take(), "WARNING: only\n==> check: true\n");
+}
+
+#[test]
+fn a_reporter_without_a_copy_copies_nothing() {
+    let (mut r, lines, _t0) = reporter();
+    r.start("check", Instant::now());
+    let mut feed = r.echo_command("cmd");
+    feed.push(b"text\n");
+    r.finish();
+    assert_eq!(lines.take(), "<<<PROGRESS>>> {\"doing\":\"check\"}\n");
+}

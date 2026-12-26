@@ -15,6 +15,10 @@
 //!   into a spool file of at most [`SPOOL_CAP`] bytes; the rest is read and dropped, and the
 //!   file ends with [`TRUNCATED_MARKER`]. Memory stays bounded whatever the command prints. A
 //!   command can ask for its stdout apart from its stderr ([`Capture::Split`]).
+//! - **Live copy.** The drain threads also hand each line to the reporter's copy on stderr,
+//!   after a header line (`==> <check>: <command>`), each prefixed with `| ` ([`super::echo`],
+//!   #4472). It never waits on stderr and drops what stderr can't take; the spool keeps every
+//!   byte as before. A background process's output after its command ended isn't copied.
 //! - **Progress.** The drain threads also show each chunk to a [`Scanner`], and the wait loop
 //!   prints the progress line that is due ([`super::progress`], #4329). The spool keeps every
 //!   byte, a command's own progress lines included.
@@ -265,14 +269,20 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
     crate::process_group::die_with_parent(&mut cmd);
 
     let feed = progress.command();
+    let echo = progress.echo_command(&super::command_line(spec));
     let mut drains: Vec<(thread::JoinHandle<()>, mpsc::Receiver<()>)> = Vec::new();
     let mut spawn_drain = |read_end: OwnedFd, path: &Path| -> std::io::Result<()> {
         let file = File::create(path)?;
         let (tx, rx) = mpsc::channel();
         let from = File::from(read_end);
         let mut scanner = Scanner::new(feed.clone());
+        let mut copy = echo.stream();
         let h = thread::spawn(move || {
-            drain(from, file, |chunk| scanner.push(chunk));
+            drain(from, file, |chunk| {
+                scanner.push(chunk);
+                copy.push(chunk);
+            });
+            copy.end();
             let _ = tx.send(());
         });
         drains.push((h, rx));
@@ -305,13 +315,14 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
             for (h, _) in drains {
                 let _ = h.join();
             }
+            echo.close();
             let reason = format!("could not start `{}`: {e}\n", spec.program);
             if let Err(we) = std::fs::write(&first_log, &reason) {
-                eprintln!(
-                    "WARNING: {} (the reason could not be kept in {}: {we})",
+                progress.warn(&format!(
+                    "{} (the reason could not be kept in {}: {we})",
                     reason.trim_end(),
                     first_log.display()
-                );
+                ));
             }
             return Ok(Ended::NotStarted);
         }
@@ -328,10 +339,10 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!(
-                    "WARNING: verify: could not wait for `{}`: {e}",
+                progress.warn(&format!(
+                    "verify: could not wait for `{}`: {e}",
                     spec.program
-                );
+                ));
                 let _ = child.wait();
                 break Ended::Exited { code: 1 };
             }
@@ -360,6 +371,9 @@ pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Resu
             let _ = h.join();
         }
     }
+    // Output a background process prints from now on is in the spool, not in the copy: it
+    // would land in the next command's part of the log.
+    echo.close();
     // The last output may have come after the loop's last look.
     progress.tick(Instant::now());
     Ok(ended)
