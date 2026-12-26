@@ -25,10 +25,19 @@
 # other failure refuses as before.
 # TRUSTED_REVIEW_BOTS: bot logins whose earlier report counts as already posted.
 #
-# Verdicts: pass (verified), fail, and incomplete (#3659): not verified, no criterion `fail`,
+# Verdicts: pass (verified), fail, incomplete (#3659): not verified, no criterion `fail`,
 # no check `fail`, and at least one check `incomplete` (cut short, for example by the agent's
 # command timeout). Incomplete still stops the run and never merges, but its report and stop
-# reason say that nothing failed, so a resume or a hand merge is safe.
+# reason say that nothing failed, so a resume or a hand merge is safe. And refused (#4077).
+#
+# A refusal (#4077): the recipe ruled that verify-and-merge must not merge this PR, and the report
+# has `refused: {reason}` with `verified: false`. It is a decision, not a failure: the report is a
+# short "Refused" one (the reason, the summary and the checks before the verification; no criteria
+# table), no fix is tried (no try_fix, even with AUTO_FIX), AFTER_FIX, SHOWN_CRITERIA and the
+# full-disk check don't apply, and the run stops with `FLOW_STOP: refused: <reason>`. conductor
+# reads that reserved prefix: the run gets a `refused` field, can't be resumed, and the queue hands
+# its item off instead of parking it. Fails closed: `refused` that isn't an object, has no
+# non-blank `reason`, or comes with `verified: true` exits 1 without posting.
 #
 # One fix after a failed verification (#3876):
 # AUTO_FIX: true, false or empty (an unfilled placeholder counts as empty, which is off). With
@@ -100,6 +109,9 @@ source "$(lib_path lib-disk-full.sh)"
 # flatten their message to one line, so embedded command output can neither push the marker off
 # the last line nor put a line of its own that starts with it.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# A refusal by the recipe (#4077): the run stops with the reserved `refused: ` reason, which
+# conductor shows as refused and never resumes. Flattened to one line, as above.
+refused_stop() { printf 'FLOW_STOP: refused: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 # An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
@@ -176,10 +188,22 @@ VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
        and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "incomplete")] | length) > 0
   then "incomplete"
   else "fail" end')
+# A refusal by the recipe (#4077). null counts as no refusal; anything else must be an object with
+# a non-blank reason, on a report that isn't verified.
+REFUSED_REASON=""
+if echo "${PRIOR_OUTPUT}" | jq -e '.refused != null' >/dev/null 2>&1; then
+  REFUSED_REASON=$(echo "${PRIOR_OUTPUT}" | jq -r '
+    if (.refused | type) == "object" and (.refused.reason | type) == "string" then .refused.reason else "" end') \
+    || REFUSED_REASON=""
+  [[ "${REFUSED_REASON}" =~ [^[:space:]] ]] \
+    || fail "verification report unreadable (refused has no reason); nothing was merged"
+  [ "${VERIFIED}" = "false" ] || fail "report says verified but also refused; nothing was merged"
+  VERDICT=refused
+fi
 # A failure on a full disk (#4449) is nobody's to fix: a person frees space and resumes.
 DISK_FULL=""
 UNREADABLE_FAILURE=""
-if [ "${VERDICT}" != "pass" ]; then
+if [ "${VERDICT}" != "pass" ] && [ "${VERDICT}" != "refused" ]; then
   FAILED_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
     [ (.criteria[] | select(crit_status == "fail") | (.evidence // "")),
       ((.checks // [])[] | select(type == "object")
@@ -223,7 +247,7 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" \
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg refused "${REFUSED_REASON}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" \
   --arg checks_report "${CHECKS_REPORT:-}" --arg device_report "${DEVICE_REPORT:-}" "${CRITERIA_JQ_DEFS}"'
   # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
   # could forge a pipeline marker. Every agent-written field goes through it (#3989).
@@ -241,11 +265,12 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
     ([ .criteria[] | select(crit_status == $status) ] | length) as $n
     | if $n == 0 then empty elif $n == 1 then "1 criterion \($one)", "" else "\($n) criteria \($many)", "" end;
   "<!-- conductor-verification -->",
-  "## verify-and-merge — \({pass: "Verified", incomplete: "Verification incomplete"}[$verdict] // "Verification failed")",
+  "## verify-and-merge — \({pass: "Verified", incomplete: "Verification incomplete", refused: "Refused"}[$verdict] // "Verification failed")",
   "",
   "Head: `\($sha[0:7])`. Verdict: `\($verdict)`. Issues: \((.issues // []) | map("#\(.)") | join(", ") | if . == "" then "none" else . end).",
   "",
-  (if $after_fix == "true" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
+  (if $verdict == "refused" then "Refused: \($refused | inert | gsub("\r?\n"; " "))", "", "The recipe rules that verify-and-merge doesn\u0027t merge this PR, so nothing was checked or merged and no fix is tried. The PR is left open.", "" else empty end),
+  (if $after_fix == "true" and $verdict != "refused" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
   (.summary // "" | inert),
   "",
   (if .suite_failure == true and .source == "acceptance-checks" then "A check failed on this head, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", ""
@@ -254,9 +279,10 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   (if $carried == "" then empty
    elif $carried == "1" then "1 criterion accepted unverified at human_review carries over.", ""
    else "\($carried) criteria accepted unverified at human_review carry over.", "" end),
-  count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
-  count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge."),
-  (if .suite_failure == true and (.criteria | length) == 0 then empty else
+  (if $verdict == "refused" then empty else
+    count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
+    count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge.") end),
+  (if $verdict == "refused" or (.suite_failure == true and (.criteria | length) == 0) then empty else
     "### Acceptance criteria",
     "",
     (any(.criteria[]; (.proven_by // "") != "") as $proven
@@ -300,6 +326,9 @@ else
   fi
 fi
 
+if [ "${VERDICT}" = "refused" ]; then
+  refused_stop "${REFUSED_REASON}"
+fi
 if [ -n "${DISK_FULL}" ]; then
   refuse "the disk is full (No space left on device) during verification on ${HEAD_SHA:0:7}; nothing failed in the change and no fix was tried: free disk space, then resume the run from the step that ran the checks (a resume of this step stops here again); PR #${PR_NUMBER} left open"
 fi

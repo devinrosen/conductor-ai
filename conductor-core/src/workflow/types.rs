@@ -34,6 +34,11 @@ pub struct ConductorWorkflowRun {
     /// `conductor-stop:` line or a person's gate rejection (#3611; its status stays `failed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Set on a `stopped` run that a recipe or script refused on purpose (#4077): its stop
+    /// reason begins with the reserved `refused: `. Such a run is not a failure and can't be
+    /// resumed, since it would refuse again. No other run has the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<RunRefusal>,
     #[serde(flatten)]
     pub figures: RunFigures,
     #[serde(flatten)]
@@ -245,6 +250,15 @@ impl FailedOrStopped for runkon_flow::status::WorkflowStepStatus {
     fn is_failed_or_stopped(&self) -> bool {
         matches!(self, Self::Failed | Self::Stopped)
     }
+}
+
+/// Why a run was refused on purpose (#4077), such as a verify recipe's rule that
+/// verify-and-merge must not merge the PR.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRefusal {
+    /// The refusal's reason: the run's stop reason without its `refused: ` prefix.
+    pub reason: String,
 }
 
 /// A usage-limit failure waiting for its window to reset.

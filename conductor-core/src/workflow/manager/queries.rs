@@ -152,7 +152,8 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
 
 /// Set `stop_reason`, the one field every surface reads to show a run as stopped:
 /// - on a `Stopped` run, from the run's `error` (where runkon stores the reason), else the
-///   deepest stopped step's reason, else `"stopped"`;
+///   deepest stopped step's reason, else `"stopped"`; and `refused` when that reason begins
+///   with the reserved `refused: ` (#4077), never on any other run;
 /// - on a `Failed` run whose deepest failed step is a deliberate stop (a legacy
 ///   `conductor-stop:` line or a person's gate rejection, see
 ///   [`super::failure_chain::run_stop_reason`]).
@@ -165,9 +166,15 @@ fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
                 .map(String::from)
                 .or_else(|| super::failure_chain::run_stop_reason(conn, &run.id))
                 .or_else(|| Some(super::failure_chain::DEFAULT_STOP_REASON.to_string()));
+            run.refused = run
+                .stop_reason
+                .as_deref()
+                .and_then(super::failure_chain::refusal_in)
+                .map(|reason| crate::workflow::RunRefusal { reason });
         }
         WorkflowRunStatus::Failed => {
             run.stop_reason = super::failure_chain::run_stop_reason(conn, &run.id);
+            run.refused = None;
         }
         _ => {}
     }

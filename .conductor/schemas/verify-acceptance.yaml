@@ -43,6 +43,13 @@ fields:
     type: array
     desc: "Smaller problems you saw that fail no criterion and no check (a clipped outline, a misaligned label, a misleading message), one sentence each with where it is; omit or leave empty when none"
     items: string
+  refused?:
+    type: object
+    desc: "Only when the recipe itself rules that verify-and-merge must not merge this PR (for example, a person merges it): set it with verified false, the criteria you have (may be empty) and empty checks, and run nothing else. Never for a failed, incomplete or unrunnable check: that is verified false without refused. post-verification posts a Refused report and stops the run with `refused: <reason>`, which conductor and the queue don't treat as a failure"
+    fields:
+      reason:
+        type: string
+        desc: "The recipe's reason, in one sentence; never empty"
   run_ids:
     type: array
     desc: "Run IDs of `workflow validate --dry-run` smokes; empty when none were needed"
@@ -54,6 +61,9 @@ fields:
     type: string
     desc: "One or two sentences: VERIFIED, or what failed"
 
+# A refusal (`refused` set, verified false) still gives verification_failed: marker rules read only
+# top-level fields and can't test the `refused` object. Nothing reads that marker:
+# post-verification decides, and never emits try_fix or verified for a refusal (#4077).
 markers:
   verified: "verified == true"
   verification_failed: "verified == false"

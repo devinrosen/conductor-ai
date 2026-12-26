@@ -32,8 +32,8 @@ use runkon_queue::{
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
-    phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
-    HANDOFF_PHASE, MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+    phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, HandOff, RunKind,
+    CHECK_PHASE, HANDOFF_PHASE, MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
     TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
@@ -1884,6 +1884,27 @@ impl ConductorQueueHost {
                     kind: KIND_SIGN_OFF.to_string(),
                     reason,
                 }
+            }
+            // A verify recipe refused the PR on purpose (#4077): the item is handed off with the
+            // recipe's reason and waits in `merge`, which never starts for it, as an item a
+            // `[[queue.finish_on_approve]]` rule hands off does. It isn't parked, so no person
+            // is asked and no `queue.item_parked` goes out. The payload goes first: a runner
+            // that dies in between asks again and gets the same answer.
+            MergeEnd::Refused(reason) => {
+                tracing::info!(
+                    "queue: {}: handed off: refused by verify-and-merge ({reason})",
+                    view.label()
+                );
+                self.edit(&item.id, |p| {
+                    p.handed_off = Some(HandOff {
+                        reason: reason.clone(),
+                        workflow: None,
+                        finished: true,
+                    });
+                    p.hold_merge = None;
+                    p.sign_off = None;
+                })?;
+                RunVerdict::advance()
             }
             MergeEnd::Failed(error) => {
                 self.edit(&item.id, |p| p.sign_off = None)?;

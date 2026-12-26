@@ -2068,6 +2068,20 @@ STATE shows `Handed off: <reason>`. It needs no person from the queue and sends 
 - A binary older than 0.46.0 refuses a `pipeline.toml` with the rule (the `[queue]` table allows no
   unknown keys), so upgrade every installed binary before adding one.
 
+#### A merge the recipe refuses
+
+A repo's verify recipe can refuse a PR on purpose (#4077): `verify-acceptance` returns
+`refused.reason`, and `post-verification` stops the run with `refused: <reason>`
+([verify-and-merge](workflow/verify-and-merge.md#how-a-recipe-refuses-a-pr)). When the item's
+`prepare-merge` run ends refused, the item becomes `handed_off` with the recipe's reason, the same
+end state as a rule without `workflow`: it isn't parked, needs no person, is not on needs-you and
+sends no `queue.item_parked`, and its merge never starts. Everything above about `handed_off` items
+applies: dependents wait for its PR's merge, and `queue retry` and `queue approve` refuse it. The
+refused run itself can't be resumed. A rule is the cheaper way for PRs the queue knows in advance,
+since it hands the item off without running `prepare-merge`. In a repo without `merge-prepared`,
+whose queue merges with one `verify-and-merge` run in the merge phase, a refused run still parks
+the item as a failed merge, because the end of that run ends the phase.
+
 ### Admission holds
 
 A usage refusal holds only launches at least as big as the refused one, until the window resets.
@@ -2347,7 +2361,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 | Lane | When |
 |---|---|
 | `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), or its engine died too often (`run <id> died after <n> resumes`) |
-| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
+| `merge` | `verify-and-merge` refused (except a refusal by the verify recipe in `prepare-merge`, which hands the item off instead: [A merge the recipe refuses](#a-merge-the-recipe-refuses)), a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
 An item its check found not ready is parked from the `run` lane with `check.state` `held` and

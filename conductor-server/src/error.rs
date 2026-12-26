@@ -21,8 +21,8 @@ pub struct ErrorResponse {
     /// `queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or
     /// `queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
-    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled). A
-    /// pause: `run_not_pausable` (the run has ended or is being cancelled).
+    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or
+    /// refused). A pause: `run_not_pausable` (the run has ended or is being cancelled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate
