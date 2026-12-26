@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (116 migrations)
+%% Entity-relationship diagram for conductor.db (117 migrations)
 erDiagram
 
     _conductor_meta {
@@ -179,6 +179,40 @@ erDiagram
         text step_name
         text detail
         text note
+    }
+
+    queue_branch_suite_merges {
+        int seq PK
+        text repo_id
+        text base_branch
+        text item_id
+        text ticket
+        int pr_number
+        text merged_at
+    }
+
+    queue_branch_suites {
+        text repo_id PK
+        text base_branch PK
+        text last_good_sha
+        text last_good_at
+        text last_good_kind
+        int run_after_next_merge
+        text run_id
+        text run_sha
+        text run_since_sha
+        int run_through_seq
+        int attempt
+        text requested_by
+        text last_run_id
+        text last_run_sha
+        text last_result
+        text last_run_at
+        text last_failures
+        text retry_after
+        text held_at
+        text held_sha
+        text held_failures
     }
 
     queue_pool_assignments {
