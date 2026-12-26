@@ -6701,7 +6701,7 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 120);
+        assert_eq!(read_schema_version(&conn).unwrap(), 121);
     }
 }
 

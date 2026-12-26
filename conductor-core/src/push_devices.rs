@@ -3,7 +3,7 @@
 //! A device registers with `POST /api/push/devices`: its APNs token, the APNs environment it
 //! belongs to, the kinds of push it wants and an optional `server_ref`, its own name for this
 //! server, which every push to it repeats. Registering the same token again replaces its whole
-//! entry. `push_devices` (migration 120) holds them; all SQL on the table is here.
+//! entry. `push_devices` (migration 121) holds them; all SQL on the table is here.
 //!
 //! [`validate`] checks what a client sends against [`PUSH_KINDS`]. The store itself takes any
 //! kind, so a new kind needs no change here beyond the list.
