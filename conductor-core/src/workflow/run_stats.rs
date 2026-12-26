@@ -405,12 +405,24 @@ pub(crate) fn tree_cost(conn: &Connection, run_id: &str) -> Result<Option<f64>> 
         }
     }
     let (agents, _) = load_agents(conn, &runs, links.iter().map(|(r, c)| (*r, c.as_str())))?;
-    let mut costs = agents
+    let mut costs: Vec<f64> = agents
         .iter()
         .filter(|a| a.has_cost)
         .map(|a| a.usage.cost_usd)
-        .peekable();
-    Ok(costs.peek().is_some().then(|| costs.sum()))
+        .collect();
+    if costs.is_empty() {
+        return Ok(None);
+    }
+    // The agents come back in no fixed order, and a float sum depends on its order.
+    costs.sort_by(f64::total_cmp);
+    Ok(Some(round_cost(costs.iter().sum())))
+}
+
+/// `cost` rounded to a millionth of a dollar. Costs are summed in a fixed order and rounded, so
+/// that the same recorded costs always give the same figure, and a watcher that compares them
+/// sees no change where there is none (#4481).
+pub(crate) fn round_cost(cost: f64) -> f64 {
+    (cost * 1e6).round() / 1e6
 }
 
 fn load_tree(conn: &Connection, root_ids: &[String]) -> Result<Tree> {
@@ -1552,6 +1564,27 @@ mod tests {
     }
 
     #[test]
+    fn tree_cost_is_the_same_whatever_order_the_costs_are_stored_in() {
+        // In this order f64 gives two different sums, so the test means something.
+        assert_ne!(0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1);
+        let conn = db();
+        // Two trees, each a parent run and a child run whose agents record 0.1, 0.2 and 0.3,
+        // stored in opposite orders, all starting at the same time.
+        for (root, child, costs) in [("A", "A1", [0.1, 0.2, 0.3]), ("B", "B1", [0.3, 0.2, 0.1])] {
+            let (pa, pc) = (format!("P{root}"), format!("P{child}"));
+            wf_run(&conn, root, "wf", &pa, None);
+            wf_run(&conn, child, "wf", &pc, Some(root));
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-0"), &pa, costs[0]);
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-1"), &pc, costs[1]);
+            test_helpers::insert_test_costed_agent_run(&conn, &format!("{root}-2"), &pa, costs[2]);
+        }
+        for _ in 0..20 {
+            assert_eq!(tree_cost(&conn, "A").unwrap(), Some(0.6));
+            assert_eq!(tree_cost(&conn, "B").unwrap(), Some(0.6));
+        }
+    }
+
+    #[test]
     fn tree_cost_is_the_run_stats_total() {
         let conn = db();
         two_cycle_fixture(&conn);
@@ -1566,7 +1599,7 @@ mod tests {
                 .usage
                 .cost_usd;
             let cost = tree_cost(&conn, root).unwrap().unwrap();
-            assert!((cost - total).abs() < 1e-9, "{root}: {cost} != {total}");
+            assert!((cost - total).abs() < 1e-6, "{root}: {cost} != {total}");
         }
 
         // Unknown is not free: only a tree with no recorded cost at all has none.
