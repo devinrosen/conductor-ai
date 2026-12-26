@@ -13,7 +13,8 @@ use anyhow::Result;
 use chrono::Utc;
 use conductor_core::config::{cache_dir, db_path, load_config};
 use conductor_core::db::open_current_database_read_only;
-use conductor_core::statusline::{read_counts, StatuslineCounts};
+use conductor_core::idle::{local_time, IdleReason};
+use conductor_core::statusline::{read_counts, IdleWord, StatuslineCounts};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{Painter, ATTENTION};
@@ -65,7 +66,8 @@ fn columns_width(columns: Option<&str>) -> Option<usize> {
 }
 
 /// The line for `counts`, without a newline; empty when there is nothing to show. A line longer
-/// than `max_width` columns loses the queue, then the running runs, never the requests.
+/// than `max_width` columns loses the queue (or the idle reason in its place), then the running
+/// runs, never the requests.
 fn render(counts: &StatuslineCounts, painter: Painter, max_width: Option<usize>) -> String {
     let plain = Painter::new(false);
     let fits = |parts: usize| {
@@ -75,12 +77,13 @@ fn render(counts: &StatuslineCounts, painter: Painter, max_width: Option<usize>)
     line(counts, painter, parts)
 }
 
-/// The first `parts` of requests, running runs and queue, without the ones that are zero.
+/// The first `parts` of requests, running runs and queue, without the ones that are zero. When
+/// conductor is idle, why takes the queue's place (#4044).
 fn line(counts: &StatuslineCounts, painter: Painter, parts: usize) -> String {
     [
         requests_part(counts, painter),
         running_part(counts),
-        queue_part(counts),
+        idle_part(counts, painter).or_else(|| queue_part(counts)),
     ]
     .into_iter()
     .take(parts)
@@ -104,6 +107,18 @@ fn requests_part(counts: &StatuslineCounts, painter: Painter) -> Option<String> 
 
 fn running_part(counts: &StatuslineCounts) -> Option<String> {
     (counts.running > 0).then(|| format!("▶ {} running", counts.running))
+}
+
+fn idle_part(counts: &StatuslineCounts, painter: Painter) -> Option<String> {
+    let IdleWord { reason, resets_at } = counts.idle.as_ref()?;
+    let why = match (reason, resets_at) {
+        (IdleReason::NeedsYou, _) => {
+            return Some(painter.paint(&format!("idle · {}", reason.short()), ATTENTION))
+        }
+        (IdleReason::UsageLimit, Some(at)) => format!("usage until {}", local_time(at)),
+        _ => reason.short().to_string(),
+    };
+    Some(format!("idle · {why}"))
 }
 
 fn queue_part(counts: &StatuslineCounts) -> Option<String> {
@@ -187,7 +202,71 @@ mod tests {
             fix: 1,
             running: 2,
             queue: queue(4, 1, RunnerWord::Running),
+            idle: None,
         }
+    }
+
+    fn idle(reason: IdleReason, resets_at: Option<&str>) -> Option<IdleWord> {
+        Some(IdleWord {
+            reason,
+            resets_at: resets_at.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn the_idle_reason_takes_the_queues_place() {
+        let at = "2026-01-01T19:20:00Z";
+        let usage = format!("idle · usage until {}", local_time(at));
+        for (word, want) in [
+            (idle(IdleReason::NeedsYou, None), "idle · needs you"),
+            (idle(IdleReason::UsageLimit, Some(at)), usage.as_str()),
+            (idle(IdleReason::QueueDone, None), "idle · queue done"),
+            (
+                idle(IdleReason::RunnerStopped, None),
+                "idle · queue stopped",
+            ),
+            (idle(IdleReason::NothingToDo, None), "idle · nothing to do"),
+        ] {
+            let counts = StatuslineCounts {
+                idle: word,
+                ..full()
+            };
+            let got = plain(&counts, None);
+            assert_eq!(
+                got,
+                format!("● 2 decide ● 1 answer ● 1 fix  │  ▶ 2 running  │  {want}")
+            );
+        }
+    }
+
+    #[test]
+    fn idle_needs_you_is_painted_red() {
+        let counts = StatuslineCounts {
+            idle: idle(IdleReason::NeedsYou, None),
+            ..StatuslineCounts::default()
+        };
+        let painted = render(&counts, Painter::new(true), None);
+        let red = format!("{ATTENTION}idle · needs you{ATTENTION:#}");
+        assert_eq!(painted, red);
+        let counts = StatuslineCounts {
+            idle: idle(IdleReason::QueueDone, None),
+            ..StatuslineCounts::default()
+        };
+        assert!(!render(&counts, Painter::new(true), None).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_cache_without_idle_still_reads() {
+        let db = Path::new("/a/conductor.db");
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({
+            "read_at_ms": READ_AT,
+            "db_path": db,
+            "counts": {"decide": 2, "answer": 1, "fix": 1, "running": 2,
+                       "queue": {"items": 4, "parked": 1, "runner": "running"}},
+        });
+        std::fs::write(dir.path().join(CACHE_FILE), old.to_string()).unwrap();
+        assert_eq!(read_cache(dir.path(), db, READ_AT), Some(full()));
     }
 
     fn plain(counts: &StatuslineCounts, max_width: Option<usize>) -> String {

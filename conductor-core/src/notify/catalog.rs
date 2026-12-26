@@ -35,6 +35,8 @@ pub const POOL_GRANTED: &str = "pool.granted";
 pub const POOL_WAITING: &str = "pool.waiting";
 pub const RUN_SUSPENDED: &str = "run.suspended";
 pub const RUN_RESUMED: &str = "run.resumed";
+pub const CONDUCTOR_IDLE: &str = "conductor.idle";
+pub const CONDUCTOR_BUSY: &str = "conductor.busy";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +515,71 @@ const RUN_RESUMED_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const CONDUCTOR_IDLE_FIELDS: &[EventField] = &[
+    f(
+        "reason",
+        "Why conductor is idle: `needs_you`, `queue_done`, `usage_limit`, `runner_stopped` or `nothing_to_do`",
+    ),
+    f("title", "The notification's title, e.g. `Idle · needs you`"),
+    f("body", "The notification's text: what waits, in one line"),
+    f(
+        "url",
+        "The request's ticket for `needs_you`, else `[notifications] web_url`; empty when neither",
+    ),
+    f(
+        "since",
+        "RFC 3339 time the idle spell began, the same for the whole spell",
+    ),
+    maybe(
+        "request_kind",
+        "`needs_you`: the request's kind, as `GET /api/needs-you` gives it, e.g. `failed`",
+    ),
+    maybe(
+        "subject",
+        "`needs_you`: what the request is about, `<repo>#<n>` or a run ID",
+    ),
+    maybe(
+        "ticket_url",
+        "`needs_you`: the request's ticket URL; empty when none",
+    ),
+    maybe("asks", "`needs_you`: what the person is asked to do, one line"),
+    maybe(
+        "waiting",
+        "`needs_you`: how many other queue items wait on the request's item",
+    ),
+    maybe(
+        "run_id",
+        "`needs_you`: the run that asks; empty when none",
+    ),
+    maybe(
+        "milestone",
+        "`queue_done`: the release the items were for, e.g. `1.4.0`; not set when they had none or several",
+    ),
+    maybe(
+        "merged",
+        "`queue_done`: how many items merged or were closed as already fixed",
+    ),
+    maybe(
+        "failed",
+        "`queue_done`: how many items failed, are parked or were cancelled",
+    ),
+    maybe(
+        "resets_at",
+        "`usage_limit`: RFC 3339 time the usage window resets and work resumes",
+    ),
+    maybe(
+        "stop_reason",
+        "`runner_stopped`: why no runner serves the queue: the runner's last error, or that the queue was stopped or paused",
+    ),
+    TIMESTAMP,
+];
+
+const CONDUCTOR_BUSY_FIELDS: &[EventField] = &[
+    f("since", "RFC 3339 time the idle spell that ended began"),
+    f("duration_ms", "How long the idle spell lasted, in ms"),
+    TIMESTAMP,
+];
+
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,
     f("worktree_slug", "Worktree slug"),
@@ -699,6 +766,18 @@ pub const EVENTS: &[EventSpec] = &[
         description: "The queue resumed a run",
         is_workflow: false,
         fields: RUN_RESUMED_FIELDS,
+    },
+    EventSpec {
+        name: CONDUCTOR_IDLE,
+        description: "Nothing has run for `[notifications] idle_after_secs` (default 3 minutes): no workflow run does work and no queue item starts one; `reason` says why, the first of something waits on a person, the queue finished, a usage limit, the queue's runner stopped, or nothing to do; fires once per idle spell, and not again when only the reason changes",
+        is_workflow: false,
+        fields: CONDUCTOR_IDLE_FIELDS,
+    },
+    EventSpec {
+        name: CONDUCTOR_BUSY,
+        description: "Work started again after a `conductor.idle`: the idle spell ended; fires once per spell",
+        is_workflow: false,
+        fields: CONDUCTOR_BUSY_FIELDS,
     },
 ];
 

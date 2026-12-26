@@ -2067,6 +2067,82 @@
         ],
         "type": "string"
       },
+      "IdleReason": {
+        "description": "Why conductor is idle: the first that applies, in this order.",
+        "enum": [
+          "needs_you",
+          "queue_done",
+          "usage_limit",
+          "runner_stopped",
+          "nothing_to_do"
+        ],
+        "type": "string"
+      },
+      "IdleStatus": {
+        "description": "Whether conductor is idle now, for `GET /api/idle` and the status line.",
+        "properties": {
+          "body": {
+            "description": "The notification's text, as the `conductor.idle` hook event's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The reason's own details, by the names of the `conductor.idle` hook fields: for\n`needs_you` `request_kind`, `subject`, `ticket_url`, `asks`, `waiting` and `run_id`; for\n`queue_done` `milestone`, `merged` and `failed`; for `usage_limit` `resets_at`; for\n`runner_stopped` `stop_reason`.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "idle": {
+            "description": "`true` in an idle spell. Idle for less than `[notifications] idle_after_secs` is `false`.",
+            "type": "boolean"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdleReason",
+                "description": "Why conductor is idle now. It can change inside a spell."
+              }
+            ]
+          },
+          "since": {
+            "description": "When the spell began (RFC 3339), the same for as long as it lasts. A client that knows\nthe spell already doesn't tell again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "The notification's title, as the `conductor.idle` hook event's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The request's ticket for `needs_you`, else `[notifications] web_url`; empty when neither.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "idle"
+        ],
+        "type": "object"
+      },
       "IdleStretch": {
         "description": "A stretch of time in which none of the milestone's runs was going.",
         "properties": {
@@ -9113,7 +9189,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed` and `milestones_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed`, `milestones_changed` and `idle_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`idle_changed` says when to fetch `/api/idle` again: an idle spell began or ended, in this\nserver or in another process. It has no details, and isn't sent when only the reason changes\ninside a spell.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -9130,6 +9206,38 @@
         "summary": "Stream live events, as server-sent events.",
         "tags": [
           "events"
+        ]
+      }
+    },
+    "/api/idle": {
+      "get": {
+        "description": "Conductor is idle when no workflow run does work (a run waiting at a gate or for a usage\nreset does none) and no queue item starts one. Idle counts only once it has lasted\n`[notifications] idle_after_secs` (default 180): before that, and while anything runs, the\nanswer is `{\"idle\": false}`. In a spell the answer has `since`, when it began, which stays the\nsame for as long as it lasts, also after a restart of the server: a client that knows the\nspell already doesn't tell again. `reason`, `title`, `body`, `url` and `details` are the\n`conductor.idle` hook event's. `reason` is the first of `needs_you`, `queue_done`,\n`usage_limit`, `runner_stopped` and `nothing_to_do`, and can change inside a spell. The route\nreads the database only. The `idle_changed` event on `/api/events` says when to fetch it\nagain, and a client fetches it after connecting.",
+        "operationId": "get_idle",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdleStatus"
+                }
+              }
+            },
+            "description": "The idle spell conductor is in, or `{\"idle\": false}`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Say whether conductor is idle now, and why.",
+        "tags": [
+          "idle"
         ]
       }
     },

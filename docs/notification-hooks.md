@@ -57,6 +57,10 @@ flowchart TD
         QP["pool.granted / pool.waiting"]
         QR["run.suspended / run.resumed"]
     end
+
+    subgraph CD["conductor domain"]
+        CI["conductor.idle / conductor.busy"]
+    end
 ```
 
 The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. `workflow_run.cost_spike`, `workflow_run.duration_spike` and `gate.pending_too_long` need a threshold field on the hook.
@@ -702,6 +706,40 @@ The queue resumed a run. (not sent to a hook with `on = "*"`)
 | `RUNKON_NOTIFY_FIELD_REASON` | yes | `granted` (it got its place), `died` (its engine had died) or `retried` (a person retried it) |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `conductor.idle`
+
+Nothing has run for `[notifications] idle_after_secs` (default 3 minutes): no workflow run does work and no queue item starts one; `reason` says why, the first of something waits on a person, the queue finished, a usage limit, the queue's runner stopped, or nothing to do; fires once per idle spell, and not again when only the reason changes.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why conductor is idle: `needs_you`, `queue_done`, `usage_limit`, `runner_stopped` or `nothing_to_do` |
+| `RUNKON_NOTIFY_FIELD_TITLE` | yes | The notification's title, e.g. `Idle · needs you` |
+| `RUNKON_NOTIFY_FIELD_BODY` | yes | The notification's text: what waits, in one line |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | The request's ticket for `needs_you`, else `[notifications] web_url`; empty when neither |
+| `RUNKON_NOTIFY_FIELD_SINCE` | yes | RFC 3339 time the idle spell began, the same for the whole spell |
+| `RUNKON_NOTIFY_FIELD_REQUEST_KIND` | no | `needs_you`: the request's kind, as `GET /api/needs-you` gives it, e.g. `failed` |
+| `RUNKON_NOTIFY_FIELD_SUBJECT` | no | `needs_you`: what the request is about, `<repo>#<n>` or a run ID |
+| `RUNKON_NOTIFY_FIELD_TICKET_URL` | no | `needs_you`: the request's ticket URL; empty when none |
+| `RUNKON_NOTIFY_FIELD_ASKS` | no | `needs_you`: what the person is asked to do, one line |
+| `RUNKON_NOTIFY_FIELD_WAITING` | no | `needs_you`: how many other queue items wait on the request's item |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | no | `needs_you`: the run that asks; empty when none |
+| `RUNKON_NOTIFY_FIELD_MILESTONE` | no | `queue_done`: the release the items were for, e.g. `1.4.0`; not set when they had none or several |
+| `RUNKON_NOTIFY_FIELD_MERGED` | no | `queue_done`: how many items merged or were closed as already fixed |
+| `RUNKON_NOTIFY_FIELD_FAILED` | no | `queue_done`: how many items failed, are parked or were cancelled |
+| `RUNKON_NOTIFY_FIELD_RESETS_AT` | no | `usage_limit`: RFC 3339 time the usage window resets and work resumes |
+| `RUNKON_NOTIFY_FIELD_STOP_REASON` | no | `runner_stopped`: why no runner serves the queue: the runner's last error, or that the queue was stopped or paused |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `conductor.busy`
+
+Work started again after a `conductor.idle`: the idle spell ended; fires once per spell.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_SINCE` | yes | RFC 3339 time the idle spell that ended began |
+| `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | How long the idle spell lasted, in ms |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 <!-- END GENERATED: notify-events -->
 
 ### Queue events
@@ -717,6 +755,31 @@ The queue resumed a run. (not sent to a hook with `on = "*"`)
 `queue.release_ready`, `queue.release_started` and `queue.needs_conductor` fire from the queue runner about releases (#3819; [Waiting for a release to ship](queue.md#waiting-for-a-release-to-ship)). `queue.release_ready` says a release is ready to ship: its milestone's last open issue closed (without a milestone, all its items merged or were closed), even with other items waiting in the queue. It is deduped on the release and its milestone's issues, so an issue added later and closed announces it again. `queue.release_started` warns that a release shipped with open issues, which `open_issues` names, and that the items queued after it start anyway; it is deduped on the release and the new branch. `queue.needs_conductor` says the pipeline base of a branch with queued items needs a newer conductor than the runner: `min_conductor` is the one to install, then `conductor queue run`. It is deduped on that version and the runner's.
 
 `pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are the queue runner's events about places in the queue's pools and resumed runs (#4020, #4021; [Gates and slots](queue.md#gates-and-slots)). They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped. `run.resumed` with the reason `died` also fires for a run outside the queue, and takes the place of `workflow_run.orphan_resumed` and `workflow_run.reaped`: only the queue runner resumes a dead run now ([After a restart](queue.md#after-a-restart)).
+
+### `conductor.idle` and `conductor.busy`
+
+`conductor.idle` says that no work is being done anywhere, and why (#4044): one event for a quiet stretch, in place of one per gate, failure or merge, for a hook that tells a phone. Conductor is busy while a workflow run does work, root or child, from the queue or started by hand, and while a queue item starts a run. A run that waits at a gate or for a usage reset does no work, nor does a parent whose child waits. Idle has to last `[notifications] idle_after_secs` (default 180) before it counts, so the gap between one item ending and the next starting never fires it; a busy moment inside that time starts it over.
+
+`reason` is the first that applies, with the title and body the event gives:
+
+| `reason` | Title | Body |
+|---|---|---|
+| `needs_you` | `Idle · needs you` | The request that blocks the most queue items (else the oldest): `<repo>#<n> failed: <its reason>. 3 more tickets wait on it.` A request other than a failure says what it asks. |
+| `queue_done` | `Idle · queue done` | The items that finished since the last busy stretch: `1.4.0: 6 merged.`, with `, 1 failed` when any failed, were parked or cancelled. The milestone is there when every item was for one `release/<version>`. |
+| `usage_limit` | `Idle · usage limit` | `Resumes at 7:20 PM.`, in local time; `resets_at` gives the time. |
+| `runner_stopped` | `Idle · queue stopped` | `The runner exited: <reason>.`, or `The queue is paused: <note>.` |
+| `nothing_to_do` | `Idle · nothing to do` | `The queue is empty and nothing is running.`, or `Nothing is running; <n> queued items wait.` when the items left wait for something else (a release, a disk hold). |
+
+One idle spell fires `conductor.idle` once: a change of reason inside the spell fires nothing. `conductor.busy` fires once when work starts again, with how long the spell lasted. The TUI and the API server fire them from their poll loops; the spell is kept in the database (`_conductor_meta`, key `conductor_idle_spell`), so with both running, and after a restart, each spell is announced once. Both are deduped in `notification_log` on the time the spell began. Like `queue.empty`, they need a sink: `[notifications] enabled = true` or a `[[notify.hooks]]` entry. `GET /api/idle` and `idle_changed` on `/api/events` give the same spell to a client ([the web guide](user-guides/getting-started-web.md#idle)), and `conductor statusline` shows its reason.
+
+```toml
+[notifications]
+idle_after_secs = 180   # default; 0 counts the first idle poll
+
+[[notify.hooks]]
+on = "conductor.idle"
+run = 'notify-send "$RUNKON_NOTIFY_FIELD_TITLE" "$RUNKON_NOTIFY_FIELD_BODY"'
+```
 
 ### Worktree events
 

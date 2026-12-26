@@ -2,6 +2,7 @@ use crate::config::NotificationConfig;
 
 pub mod anomalies;
 pub mod catalog;
+pub mod conductor_idle;
 pub mod dedup;
 pub mod event;
 pub mod gates;
@@ -18,6 +19,10 @@ pub mod worktree;
 
 pub use anomalies::*;
 pub use catalog::{event_spec, EventField, EventSpec, EVENTS};
+pub use conductor_idle::{
+    conductor_busy_event, conductor_idle_event, ConductorIdleNotifier, CONDUCTOR_BUSY_EVENT_TYPE,
+    CONDUCTOR_IDLE_EVENT_TYPE,
+};
 pub use dedup::{try_claim_notification, SqliteDedupStore};
 pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;

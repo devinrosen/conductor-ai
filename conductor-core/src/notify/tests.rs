@@ -22,6 +22,7 @@ fn config(enabled: bool, on_success: bool, on_failure: bool) -> NotificationConf
         }),
         web_url: None,
         session_idle: Default::default(),
+        idle_after_secs: 180,
     }
 }
 
@@ -1480,6 +1481,21 @@ fn every_produced_event_matches_registry() {
             "pool_or_run_event",
         );
     }
+
+    // Every reason of `conductor.idle`, as `idle_state` builds it, and `conductor.busy`.
+    for state in crate::idle::tests_support::every_reason() {
+        check(
+            crate::notify::conductor_idle::conductor_idle_event("2026-01-01T00:00:00Z", &state),
+            "conductor_idle_event",
+        );
+    }
+    check(
+        crate::notify::conductor_idle::conductor_busy_event(
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:05:00Z",
+        ),
+        "conductor_busy_event",
+    );
 
     for spec in EVENTS {
         assert!(
