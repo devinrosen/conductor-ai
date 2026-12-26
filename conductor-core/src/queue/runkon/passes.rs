@@ -1256,11 +1256,16 @@ impl QueueDriver {
         Ok(())
     }
 
+    /// When this runner started; `fallback` before the first poll set it.
+    fn started(&self, fallback: DateTime<Utc>) -> DateTime<Utc> {
+        self.started_at.unwrap_or(fallback)
+    }
+
     /// The releases to watch at `now` ([`watched_releases`]).
     fn watched(&self, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<(String, String)> {
         watched_releases(
             snapshot,
-            self.started_at.unwrap_or(now),
+            self.started(now),
             now,
             &self.shipped_releases,
             &self.settled_releases,
@@ -1334,21 +1339,7 @@ impl QueueDriver {
 
     /// Store the shipped releases, those that some item still names only.
     fn store_shipped(&mut self, conn: &Connection, snapshot: &Snapshot, report: &mut DriverReport) {
-        let named: HashSet<(String, String)> = snapshot
-            .pairs()
-            .flat_map(|(item, view)| {
-                let target = release_version(&view.base_branch).map(str::to_string);
-                let waits = item
-                    .payload
-                    .after_release
-                    .as_ref()
-                    .map(|w| w.version.clone());
-                [target, waits]
-                    .into_iter()
-                    .flatten()
-                    .map(|version| (view.repo_id.clone(), version))
-            })
-            .collect();
+        let named: HashSet<(String, String)> = named_releases(snapshot).collect();
         self.shipped_releases.retain(|key| named.contains(key));
         if let Err(e) = write_shipped_releases(conn, &self.shipped_releases) {
             report.note(format!("storing the shipped releases: {e}"));
@@ -1438,8 +1429,9 @@ impl QueueDriver {
         watch.ready = is_ready(issues.as_deref(), &states);
         // A release whose items all finished before the runner started is in the past: nothing is
         // announced for it (#4478).
-        let fresh = Targeted::of(snapshot, &repo.id, &base)
-            .fresh(self.started_at.unwrap_or_else(|| host.now()));
+        let fresh = Targeted::by_release(snapshot)
+            .get(&key)
+            .is_some_and(|t| t.fresh(self.started(host.now())));
         if watch.ready && fresh {
             self.settled_releases.insert(key.clone());
             let members: Vec<String> = match &issues {
@@ -1986,6 +1978,25 @@ impl QueueDriver {
     }
 }
 
+/// The release (repo id, version) whose `release/<version>` branch an item targets.
+fn target_release(view: &QueueItem) -> Option<(String, String)> {
+    release_version(&view.base_branch).map(|v| (view.repo_id.clone(), v.to_string()))
+}
+
+/// The release (repo id, version) an item was told to wait for with `--after-release`.
+fn waits_release(item: &RunkonItem, view: &QueueItem) -> Option<(String, String)> {
+    let wait = item.payload.after_release.as_ref()?;
+    Some((view.repo_id.clone(), wait.version.clone()))
+}
+
+/// Every release an item names: the one it targets and the one it waits for.
+fn named_releases(snapshot: &Snapshot) -> impl Iterator<Item = (String, String)> + '_ {
+    snapshot
+        .pairs()
+        .flat_map(|(item, view)| [target_release(view), waits_release(item, view)])
+        .flatten()
+}
+
 /// What the queue holds of a release's branch: whether an item for it is unfinished, and when
 /// the last finished one finished (#4478).
 #[derive(Debug, Default, Clone, Copy)]
@@ -1995,16 +2006,15 @@ struct Targeted {
 }
 
 impl Targeted {
-    /// The items of `repo_id` for `base`.
-    fn of(snapshot: &Snapshot, repo_id: &str, base: &str) -> Self {
-        let mut targeted = Self::default();
-        for (item, _) in snapshot
-            .pairs()
-            .filter(|(_, view)| view.repo_id == repo_id && view.base_branch == base)
-        {
-            targeted.add(item);
+    /// What the queue holds of each release its items target, by repo id and version.
+    fn by_release(snapshot: &Snapshot) -> HashMap<(String, String), Self> {
+        let mut targets: HashMap<(String, String), Self> = HashMap::new();
+        for (item, view) in snapshot.pairs() {
+            if let Some(key) = target_release(view) {
+                targets.entry(key).or_default().add(item);
+            }
         }
-        targeted
+        targets
     }
 
     fn add(&mut self, item: &RunkonItem) {
@@ -2041,29 +2051,23 @@ fn watched_releases(
 ) -> Vec<(String, String)> {
     let mut order: Vec<(String, String)> = Vec::new();
     let mut waited: HashSet<(String, String)> = HashSet::new();
-    let mut targets: HashMap<(String, String), Targeted> = HashMap::new();
+    let targets = Targeted::by_release(snapshot);
     for (item, view) in snapshot.pairs() {
-        if let Some(wait) = item
-            .payload
-            .after_release
-            .as_ref()
-            .filter(|w| w.waiting(item.is_done()))
-        {
-            let key = (view.repo_id.clone(), wait.version.clone());
+        if let Some(key) = waits_release(item, view).filter(|_| {
+            item.payload
+                .after_release
+                .as_ref()
+                .is_some_and(|w| w.waiting(item.is_done()))
+        }) {
             if !order.contains(&key) {
                 order.push(key.clone());
             }
             waited.insert(key);
         }
-        if let Some(version) = release_version(&view.base_branch) {
-            let key = (view.repo_id.clone(), version.to_string());
-            if shipped.contains(&key) {
-                continue;
-            }
+        if let Some(key) = target_release(view).filter(|key| !shipped.contains(key)) {
             if !order.contains(&key) {
-                order.push(key.clone());
+                order.push(key);
             }
-            targets.entry(key).or_default().add(item);
         }
     }
     let window = chrono::Duration::seconds(RELEASE_WATCH_AFTER_DONE_SECS);

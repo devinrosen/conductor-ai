@@ -562,10 +562,16 @@ pub fn read_shipped_releases(conn: &Connection) -> Result<HashSet<(String, Strin
             |r| r.get(0),
         )
         .optional()?;
-    Ok(stored
-        .and_then(|json| serde_json::from_str::<Vec<(String, String)>>(&json).ok())
-        .map(|list| list.into_iter().collect())
-        .unwrap_or_default())
+    let Some(json) = stored else {
+        return Ok(HashSet::new());
+    };
+    match serde_json::from_str::<Vec<(String, String)>>(&json) {
+        Ok(list) => Ok(list.into_iter().collect()),
+        Err(e) => {
+            tracing::warn!("queue: the stored shipped releases can't be read, starting empty: {e}");
+            Ok(HashSet::new())
+        }
+    }
 }
 
 /// Store `shipped`, sorted so that the same set is always the same text.
