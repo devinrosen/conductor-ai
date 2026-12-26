@@ -27,6 +27,8 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/pools/{pool}` | One pool or pattern | reads | anyone who can reach the server |
 | DELETE | `/api/pools/{pool}/capacity` | Clear the size set on a pool or pattern, so its default applies again | **changes** | **localhost only** |
 | PUT | `/api/pools/{pool}/capacity` | Set the size of a pool or pattern, for good or until a time | **changes** | **localhost only** |
+| POST | `/api/push/devices` | Register a device for Apple push. | **changes** | anyone who can reach the server |
+| DELETE | `/api/push/devices/{token}` | Remove a device: it gets no more pushes. A token that isn't registered is no error. | **changes** | anyone who can reach the server |
 | GET | `/api/queue` | The runner, and the queue's items with what each waits for | reads | anyone who can reach the server |
 | POST | `/api/queue` | Add items, made by the host from its own requests, as one block | **changes** | **localhost only** without a token |
 | GET | `/api/queue/milestone-report` | Show how long a milestone took and where the time went. | reads | anyone who can reach the server |

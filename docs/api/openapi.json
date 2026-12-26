@@ -2161,7 +2161,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "The reason's own details, by the names of the `conductor.idle` hook fields: for\n`needs_you` `request_kind`, `subject`, `ticket_url`, `asks`, `waiting` and `run_id`; for\n`queue_done` `milestone`, `merged` and `failed`; for `usage_limit` `resets_at`; for\n`runner_stopped` `stop_reason`.",
+            "description": "The reason's own details, by the names of the `conductor.idle` hook fields: for\n`needs_you` `request_kind`, `subject`, `ticket_url`, `asks`, `waiting`, `run_id` and\n`request` (the key of the request's `needs_you.waiting`); for\n`queue_done` `milestone`, `merged` and `failed`; for `usage_limit` `resets_at`; for\n`runner_stopped` `stop_reason`.",
             "propertyNames": {
               "type": "string"
             },
@@ -4402,6 +4402,56 @@
         ],
         "type": "string"
       },
+      "PushDevice": {
+        "description": "A registered device.",
+        "properties": {
+          "created_at": {
+            "description": "RFC 3339: when the token was first registered.",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PushEnvironment"
+          },
+          "kinds": {
+            "description": "The kinds of push it takes: `needs_you`, `idle`. Empty takes none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "server_ref": {
+            "description": "The device's own name for this server, repeated as `server_ref` in every push to it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "description": "The APNs device token, in lowercase hex.",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "RFC 3339: when it was last registered.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "environment",
+          "kinds",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "PushEnvironment": {
+        "description": "The APNs environment a device token belongs to: a development build's tokens go to the\nsandbox.",
+        "enum": [
+          "development",
+          "production"
+        ],
+        "type": "string"
+      },
       "QueueActionKind": {
         "description": "What kind of action a row records.",
         "enum": [
@@ -5861,6 +5911,41 @@
         "required": [
           "kind",
           "id"
+        ],
+        "type": "object"
+      },
+      "RegisterDevice": {
+        "description": "The device to register.",
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/PushEnvironment",
+            "description": "`development` for a development build, whose pushes go to the APNs sandbox; else\n`production`."
+          },
+          "kinds": {
+            "description": "The kinds of push it takes: `needs_you` and `idle`. Both when left out; an empty list\ntakes none.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "server_ref": {
+            "description": "The device's own name for this server, at most 64 characters, repeated as `server_ref` in\nevery push to it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "description": "The APNs device token, in hex.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "environment"
         ],
         "type": "object"
       },
@@ -10476,6 +10561,113 @@
           "pools"
         ],
         "x-localhost-only": true
+      }
+    },
+    "/api/push/devices": {
+      "post": {
+        "description": "The server sends the device an alert when an idle spell begins and a background push when it\nends (kind `idle`), and an alert for each request that needs the person and a background push\nwhen it is done (kind `needs_you`). Registering the same token again replaces its whole entry:\nenvironment, kinds and `server_ref`. Every push to the device carries its `server_ref` in the\ncustom data, so an app with several servers can say which one it is from.",
+        "operationId": "register_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushDevice"
+                }
+              }
+            },
+            "description": "The device as registered"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A body that can't be read, a token that isn't hex, an unknown kind (named) or a `server_ref` over 64 characters"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Apple push isn't configured (`[notifications.apns]`)"
+          }
+        },
+        "summary": "Register a device for Apple push.",
+        "tags": [
+          "push"
+        ]
+      }
+    },
+    "/api/push/devices/{token}": {
+      "delete": {
+        "operationId": "remove_device",
+        "parameters": [
+          {
+            "description": "The APNs device token",
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The device is no longer registered, also when it wasn't"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Apple push isn't configured (`[notifications.apns]`)"
+          }
+        },
+        "summary": "Remove a device: it gets no more pushes. A token that isn't registered is no error.",
+        "tags": [
+          "push"
+        ]
       }
     },
     "/api/queue": {

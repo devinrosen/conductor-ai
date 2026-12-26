@@ -4,6 +4,8 @@
 **Date:** 2026-04-08
 **Author:** Devin
 
+> **Note (#4045):** with one owner who holds the APNs key, the API server now sends Apple push to the app directly (`[notifications.apns]`, [the web guide](../../user-guides/getting-started-web.md#apple-push)). The relay stays the path for other people's instances, and plugs in at the seam that sends: `conductor-server/src/push/`, where a `Notice` says what a push is and a `Transport` makes the HTTP call. A relay is one more transport, or a sender of its own taking the same `Notice`; the kinds, the devices and what is sent when stay as they are.
+
 ---
 
 ## Problem

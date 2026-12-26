@@ -376,6 +376,97 @@ fn claim_done(conn: &Connection, key: &str, now: DateTime<Utc>) -> Result<bool> 
     Ok(changed == 1)
 }
 
+/// A row of `needs_you_notices`, as Apple push reads it (#4045): the request's key, its kind,
+/// the fields it was told of with, and when it was told of and done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushNotice {
+    pub key: String,
+    pub kind: String,
+    /// The fields of its `needs_you.waiting`, with `key`, `kind` and `left_by_agent`.
+    pub fields: BTreeMap<String, String>,
+    pub waiting_at: String,
+    pub done_at: Option<String>,
+}
+
+fn push_notice_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PushNotice> {
+    let key: String = r.get(0)?;
+    let kind: String = r.get(1)?;
+    let stored: String = r.get(2)?;
+    let left_by_agent: bool = r.get(3)?;
+    let mut fields: BTreeMap<String, String> = serde_json::from_str(&stored).unwrap_or_else(|e| {
+        tracing::warn!("the fields of the notice of {key} can't be read: {e}");
+        BTreeMap::new()
+    });
+    fields.insert("key".into(), key.clone());
+    fields.insert("kind".into(), kind.clone());
+    fields.insert("left_by_agent".into(), left_by_agent.to_string());
+    Ok(PushNotice {
+        key,
+        kind,
+        fields,
+        waiting_at: r.get(4)?,
+        done_at: r.get(5)?,
+    })
+}
+
+/// The requests told of and not done yet, oldest first.
+pub fn open_notices_for_push(conn: &Connection) -> Result<Vec<PushNotice>> {
+    query_collect(
+        conn,
+        "SELECT key, kind, fields, left_by_agent, waiting_at, done_at FROM needs_you_notices \
+         WHERE done_at IS NULL ORDER BY waiting_at",
+        [],
+        push_notice_from_row,
+    )
+}
+
+/// The requests told of that were done at `since` or later, oldest first.
+pub fn done_notices_since(conn: &Connection, since: DateTime<Utc>) -> Result<Vec<PushNotice>> {
+    query_collect(
+        conn,
+        "SELECT key, kind, fields, left_by_agent, waiting_at, done_at FROM needs_you_notices \
+         WHERE done_at >= :since ORDER BY done_at",
+        named_params! { ":since": rfc3339(since) },
+        push_notice_from_row,
+    )
+}
+
+/// Whether the request `key` has a notice, open or done: a person was told of it.
+pub fn has_notice(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM needs_you_notices WHERE key = :key)",
+        named_params! { ":key": key },
+        |r| r.get(0),
+    )?)
+}
+
+/// The iPhone app's target for everything that isn't one request: the queue.
+pub const APP_QUEUE_TARGET: &str = "conductor://queue";
+
+/// The iPhone app's target of the request `key` ([`request_key`]), whose run is `run_id`, for the
+/// `url` of an Apple push (#4045):
+///
+/// - a queue item: `conductor://queue/items/<id>`;
+/// - a gate: `conductor://runs/<run_id>/gates/<step_id>`;
+/// - another request of a run: `conductor://runs/<run_id>`;
+/// - a question: `conductor://agent-runs/<id>`;
+/// - else, and for a gate with no run, [`APP_QUEUE_TARGET`].
+pub fn app_target(key: &str, run_id: Option<&str>) -> String {
+    let run_id = run_id.filter(|r| !r.is_empty());
+    let mut parts = key.split('|');
+    let (tag, id) = (parts.next(), parts.next().filter(|id| !id.is_empty()));
+    match (tag, id) {
+        (Some("item"), Some(id)) => format!("conductor://queue/items/{id}"),
+        (Some("gate"), Some(step)) => match run_id {
+            Some(run) => format!("conductor://runs/{run}/gates/{step}"),
+            None => APP_QUEUE_TARGET.to_string(),
+        },
+        (Some("run"), Some(id)) => format!("conductor://runs/{id}"),
+        (Some("question" | "agent_run"), Some(id)) => format!("conductor://agent-runs/{id}"),
+        _ => APP_QUEUE_TARGET.to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The mode's end
 // ---------------------------------------------------------------------------------------
@@ -464,7 +555,8 @@ impl NeedsYouNotifier {
         self
     }
 
-    /// Fire for what changed at `now`. With no notification sink configured it does nothing. A
+    /// Fire for what changed at `now`. With no notification sink configured, and no
+    /// `[notifications.apns]` (whose pushes follow the notices), it does nothing. A
     /// failed read is logged and fires nothing, so a request is never told of as gone by mistake.
     pub fn poll(
         &mut self,
@@ -494,7 +586,10 @@ impl NeedsYouNotifier {
         now: DateTime<Utc>,
         alive: &dyn Fn(u32) -> bool,
     ) -> Vec<NeedsYouFired> {
-        if !notification_sink_configured(&config.notifications, hooks) {
+        // Apple push reads the notices this writes, so it is a sink of its own (#4045).
+        if !notification_sink_configured(&config.notifications, hooks)
+            && config.notifications.apns.is_none()
+        {
             return Vec::new();
         }
         if self
