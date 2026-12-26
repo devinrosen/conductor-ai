@@ -120,7 +120,11 @@ fn classify_run_reads_the_device_steps_result() {
     let going = run_with(&conn, WorkflowRunStatus::Running, None);
     assert_eq!(classify_run(&conn, &going).unwrap(), RunEnd::Going);
 
-    let passed = run_with(&conn, WorkflowRunStatus::Completed, Some(r#"{"passed":true}"#));
+    let passed = run_with(
+        &conn,
+        WorkflowRunStatus::Completed,
+        Some(r#"{"passed":true}"#),
+    );
     assert_eq!(classify_run(&conn, &passed).unwrap(), RunEnd::Passed);
 
     let failed = run_with(
@@ -133,7 +137,11 @@ fn classify_run_reads_the_device_steps_result() {
         RunEnd::Failed(vec!["device: A.testB".to_string()])
     );
     // A failure that names nothing names the step.
-    let bare = run_with(&conn, WorkflowRunStatus::Failed, Some(r#"{"passed":false}"#));
+    let bare = run_with(
+        &conn,
+        WorkflowRunStatus::Failed,
+        Some(r#"{"passed":false}"#),
+    );
     assert_eq!(
         classify_run(&conn, &bare).unwrap(),
         RunEnd::Failed(vec![STEP.to_string()])

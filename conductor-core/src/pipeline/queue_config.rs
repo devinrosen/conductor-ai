@@ -671,14 +671,32 @@ mod tests {
     fn each_invalid_branch_suites_value_is_refused_naming_the_key() {
         let root = tempfile::tempdir().unwrap();
         for (body, key) in [
-            ("merges_between_runs = 0\nbase_branch = \"release/*\"\n", "merges_between_runs"),
-            ("merges_between_runs = -2\nbase_branch = \"release/*\"\n", "merges_between_runs"),
-            ("merges_between_runs = 2.5\nbase_branch = \"release/*\"\n", "merges_between_runs"),
-            ("merges_between_runs = \"5\"\nbase_branch = \"release/*\"\n", "merges_between_runs"),
+            (
+                "merges_between_runs = 0\nbase_branch = \"release/*\"\n",
+                "merges_between_runs",
+            ),
+            (
+                "merges_between_runs = -2\nbase_branch = \"release/*\"\n",
+                "merges_between_runs",
+            ),
+            (
+                "merges_between_runs = 2.5\nbase_branch = \"release/*\"\n",
+                "merges_between_runs",
+            ),
+            (
+                "merges_between_runs = \"5\"\nbase_branch = \"release/*\"\n",
+                "merges_between_runs",
+            ),
             ("base_branch = \"release/*\"\n", "merges_between_runs"),
             ("merges_between_runs = 5\n", "base_branch"),
-            ("merges_between_runs = 5\nbase_branch = \" \"\n", "base_branch"),
-            ("merges_between_runs = 5\nbase_branch = \"main\"\nbase = \"x\"\n", "base"),
+            (
+                "merges_between_runs = 5\nbase_branch = \" \"\n",
+                "base_branch",
+            ),
+            (
+                "merges_between_runs = 5\nbase_branch = \"main\"\nbase = \"x\"\n",
+                "base",
+            ),
         ] {
             write_pipeline_toml(root.path(), &format!("[queue.branch_suites]\n{body}"));
             let err = read_branch_suites(root.path()).unwrap_err().to_string();

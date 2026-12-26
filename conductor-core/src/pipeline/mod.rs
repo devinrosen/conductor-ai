@@ -78,7 +78,8 @@ pub use pr_body::{
 };
 pub use queue_config::{
     long_tool_calls, read_agent_policy, read_branch_suites, read_hold_merge_rules,
-    read_queue_rules, AgentPolicy, BranchSuitesConfig, FinishOnApproveRule, HoldMergeRule, QueueConfig, QueueRules, MIN_GIVE_BACK_SLOT_AFTER,
+    read_queue_rules, AgentPolicy, BranchSuitesConfig, FinishOnApproveRule, HoldMergeRule,
+    QueueConfig, QueueRules, MIN_GIVE_BACK_SLOT_AFTER,
 };
 pub use removed_tests::{removed_tests, RemovedTestsReport};
 pub use resolve::{

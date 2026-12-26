@@ -260,11 +260,7 @@ fn write_state(conn: &Connection, state: &SuitesState) -> Result<()> {
 }
 
 /// The queue's merges into `repo_id`'s `base` since its last good commit, oldest first.
-pub fn merges_since_good(
-    conn: &Connection,
-    repo_id: &str,
-    base: &str,
-) -> Result<Vec<MergedPr>> {
+pub fn merges_since_good(conn: &Connection, repo_id: &str, base: &str) -> Result<Vec<MergedPr>> {
     query_collect(
         conn,
         "SELECT seq, item_id, ticket, pr_number, merged_at FROM queue_branch_suite_merges \

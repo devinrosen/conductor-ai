@@ -399,9 +399,14 @@ mod tests {
                 &night_policy(),
             )
             .unwrap_err();
-            assert_eq!((r.by, r.key.as_str()), (RefusedBy::Person, "person"), "{mode}");
+            assert_eq!(
+                (r.by, r.key.as_str()),
+                (RefusedBy::Person, "person"),
+                "{mode}"
+            );
             assert!(
-                r.message.contains("`queue branch-suites --accept` is a person's"),
+                r.message
+                    .contains("`queue branch-suites --accept` is a person's"),
                 "{}",
                 r.message
             );

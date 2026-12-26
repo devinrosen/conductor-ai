@@ -161,8 +161,15 @@ fn the_run_gets_the_last_good_commit_as_its_base() {
     assert_eq!(first.inputs["since"], NO_GOOD_COMMIT);
     f.end_suites(&first.run, &[]);
     let state = f.suites_state("main").unwrap();
-    assert_eq!(state.last_good_sha.as_deref(), Some(first.inputs["sha"].as_str()));
-    assert_eq!(f.counted("main"), 0, "the pass forgets the merges it covers");
+    assert_eq!(
+        state.last_good_sha.as_deref(),
+        Some(first.inputs["sha"].as_str())
+    );
+    assert_eq!(
+        f.counted("main"),
+        0,
+        "the pass forgets the merges it covers"
+    );
 
     f.merge_each([2]);
     let second = f.last_suite_run();
@@ -284,7 +291,12 @@ fn accept_lifts_the_hold_and_is_refused_for_an_agent() {
     .unwrap_err();
     match refused {
         ConductorError::QueueAgentRefused(r) => {
-            assert_eq!(r.by, crate::queue::watch::RefusedBy::Person, "{}", r.message);
+            assert_eq!(
+                r.by,
+                crate::queue::watch::RefusedBy::Person,
+                "{}",
+                r.message
+            );
         }
         other => panic!("{other}"),
     }
@@ -341,10 +353,16 @@ fn a_hold_names_the_merged_prs_in_queue_status_json_and_ends_queue_wait() {
     assert_eq!(summary.outcome, QueueWaitOutcome::BranchSuitesFailed);
     assert_eq!(summary.outcome.exit_code(), 11);
     let json = crate::queue::wait_json(&summary);
-    assert_eq!(json["branch_suites"][0]["hold"]["merged_prs"][0]["pr_number"], 42);
+    assert_eq!(
+        json["branch_suites"][0]["hold"]["merged_prs"][0]["pr_number"],
+        42
+    );
     let text = crate::queue::format_queue_wait(&summary);
     assert!(text.contains("branch suites failed: alpha main"), "{text}");
-    assert!(text.contains("merged since the last good commit: #42"), "{text}");
+    assert!(
+        text.contains("merged since the last good commit: #42"),
+        "{text}"
+    );
 }
 
 #[test]
