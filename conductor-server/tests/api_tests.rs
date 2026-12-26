@@ -2781,8 +2781,6 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/repos"),
     ("get", "/api/repos/{id}/worktrees"),
     ("get", "/api/worktrees/{id}"),
-    ("post", "/api/repos/{id}/sessions"),
-    ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
     ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/milestone-report"),
@@ -2981,7 +2979,6 @@ async fn documented_errors_match_the_server() {
     let answered = asked[0]["id"].as_str().unwrap();
 
     const WORKTREES: &str = "/api/repos/{id}/worktrees";
-    const SESSIONS: &str = "/api/repos/{id}/sessions";
     const RESPOND: &str = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond";
     const TIMELINE: &str = "/api/agent/runs/{id}/timeline";
     const RUNS: &str = "/api/workflows/runs";
@@ -3007,7 +3004,6 @@ async fn documented_errors_match_the_server() {
         (TIMELINE, "", &["nope"], 404, JSON),
         // Not a ULID, so it has no valid log path.
         (TIMELINE, "", &["ar1"], 400, JSON),
-        ("/api/sessions/{handle}", "", &["nope"], 400, JSON),
         (RUNS, "?status=bogus", &[], 400, JSON),
         (RUNS, "?limit=many", &[], 400, TEXT),
         (RUNS, "?repo=nope", &[], 404, JSON),
@@ -3026,10 +3022,6 @@ async fn documented_errors_match_the_server() {
         (RESPOND, &["w1", answered], JSON, "{", 400, TEXT),
         (RESPOND, &["w1", answered], JSON, "{}", 422, TEXT),
         (RESPOND, &["w1", answered], TEXT, "{}", 415, TEXT),
-        (SESSIONS, &["nope"], JSON, "{}", 404, JSON),
-        (SESSIONS, &["nope"], JSON, "{", 400, TEXT),
-        (SESSIONS, &["nope"], JSON, r#"{"typo":1}"#, 422, TEXT),
-        (SESSIONS, &["nope"], TEXT, "{}", 415, TEXT),
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
@@ -3388,6 +3380,8 @@ async fn removed_routes_answer_the_json_404() {
         ("POST", "/api/config/hooks/test"),
         ("GET", "/api/config/hooks/events"),
         ("PATCH", "/api/config/hooks/0/on"),
+        ("POST", "/api/repos/r1/sessions"),
+        ("GET", "/api/sessions/1-0"),
     ] {
         let resp = client
             .request(method.parse().unwrap(), format!("{}{path}", server.base))
