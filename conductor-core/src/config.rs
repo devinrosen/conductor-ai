@@ -1526,6 +1526,15 @@ impl Config {
         crate::queue::watch::WatchModes::new(self.queue.watch_modes.clone())
     }
 
+    /// The watch mode in force at `now`, from the stored mode and this machine's modes (#3999).
+    pub fn current_watch_mode(
+        &self,
+        conn: &rusqlite::Connection,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> crate::error::Result<crate::queue::watch::WatchModeStatus> {
+        crate::queue::watch::current_mode(conn, &self.watch_modes(), now)
+    }
+
     /// Returns the Gemini API key from the `GEMINI_API_KEY` environment variable.
     pub fn gemini_api_key(&self) -> Option<String> {
         std::env::var("GEMINI_API_KEY").ok()

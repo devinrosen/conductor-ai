@@ -487,7 +487,7 @@ pub fn retry_item_after_at(
         closer,
         after,
         now,
-        caller,
+        caller.into(),
     )
 }
 
@@ -506,7 +506,7 @@ pub fn retry_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request, closer, None, caller)
+    retry_loaded(conn, &item, request, closer, None, caller.into())
 }
 
 /// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
@@ -520,7 +520,7 @@ pub(super) fn retry_loaded(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
     after: Option<&str>,
-    caller: impl Into<Caller>,
+    caller: Caller,
 ) -> Result<RetryOutcome> {
     retry_loaded_at(conn, item, request, closer, after, Utc::now(), caller)
 }
@@ -533,9 +533,8 @@ pub(super) fn retry_loaded_at(
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
-    caller: impl Into<Caller>,
+    caller: Caller,
 ) -> Result<RetryOutcome> {
-    let caller = caller.into();
     // Before anything is read or written for the retry, so a refusal changes nothing (#3999).
     authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Retry, now)?;
     check_failed(conn, item)?;

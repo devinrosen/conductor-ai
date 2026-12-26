@@ -775,7 +775,7 @@ fn a_retry_of_an_item_that_failed_again_since_is_refused() {
         &RetryRequest::StartOver,
         &NoClose,
         None,
-        crate::queue::Actor::Person,
+        crate::queue::Actor::Person.into(),
     )
     .unwrap_err();
     assert_eq!(refusal_code(err), "queue_item_changed");

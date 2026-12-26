@@ -32,7 +32,7 @@ use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::manager::steps::validate_gate_selections;
 use crate::workflow::{
-    get_run_place, get_step_by_id, get_workflow_run_status, waiting_gates_in_tree, GateRefusal,
+    get_run_place, get_step_by_id, get_workflow_run, get_workflow_run_status, waiting_gates_in_tree, GateRefusal,
     GateRefusalReason, OpenGate, WaitGateSummary, WorkflowRunStatus,
 };
 
@@ -168,17 +168,10 @@ fn authorize_gate(
     let Some(step) = step.filter(|step| step.workflow_run_id == run_id) else {
         return Ok(());
     };
-    let run: Option<(String, Option<String>)> = query_collect(
-        conn,
-        "SELECT workflow_name, repo_id FROM workflow_runs WHERE id = :run",
-        named_params! { ":run": run_id },
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?
-    .into_iter()
-    .next();
-    let Some((workflow_name, repo_id)) = run else {
+    let Some(run) = get_workflow_run(conn, run_id)? else {
         return Ok(());
     };
+    let (workflow_name, repo_id) = (run.run.workflow_name, run.repo_id);
     let repo_id = match repo_id {
         Some(repo_id) => Some(repo_id),
         None => gate_item(conn, run_id)?.map(|item| item.repo_id),

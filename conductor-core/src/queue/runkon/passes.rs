@@ -83,7 +83,6 @@ use crate::queue::runner::{
 };
 use crate::queue::transient_retry;
 use crate::queue::watch::cost_cap::{self, CapPause, COST_CAP_BY};
-use crate::queue::watch::current_mode;
 use crate::queue::{
     item_left_to_run, item_worktree, park_kind_at, IssueCloser, ParkKind, ParkedFrom, QueueItem,
     QueueState,
@@ -943,8 +942,10 @@ impl QueueDriver {
         report: &mut DriverReport,
     ) -> HostResult<()> {
         let host = self.host.clone();
-        let modes = host.config.watch_modes();
-        let mode = current_mode(conn, &modes, now).map_err(host_error)?;
+        let mode = host
+            .config
+            .current_watch_mode(conn, now)
+            .map_err(host_error)?;
         let snapshot = host.snapshot(conn)?;
         let mut caps: HashMap<String, Option<f64>> = HashMap::new();
         for (item, view) in snapshot.pairs() {

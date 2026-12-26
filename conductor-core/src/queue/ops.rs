@@ -1157,7 +1157,7 @@ fn settle(
 ) -> Result<SettledRead> {
     let QueueRead { entries, runner } =
         read_queue_at(conn, config, filter, &mut StepLimits::default(), now)?;
-    let watch_mode = super::watch::current_mode(conn, &config.watch_modes(), now)?;
+    let watch_mode = config.current_watch_mode(conn, now)?;
     let QueueStatus {
         runner: runner_status,
         items: _,

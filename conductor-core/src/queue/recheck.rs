@@ -134,7 +134,7 @@ pub fn recheck_item_at(
     now: DateTime<Utc>,
     caller: impl Into<Caller>,
 ) -> Result<RecheckOutcome> {
-    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now, caller)
+    recheck_loaded(conn, config, &resolve_item(conn, spec)?, now, caller.into())
 }
 
 /// [`recheck_item`] for the item whose ID is exactly `item_id`.
@@ -150,7 +150,7 @@ pub fn recheck_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    recheck_loaded(conn, config, &item, Utc::now(), caller)
+    recheck_loaded(conn, config, &item, Utc::now(), caller.into())
 }
 
 fn recheck_loaded(
@@ -158,9 +158,8 @@ fn recheck_loaded(
     config: &Config,
     item: &QueueItem,
     now: DateTime<Utc>,
-    caller: impl Into<Caller>,
+    caller: Caller,
 ) -> Result<RecheckOutcome> {
-    let caller = caller.into();
     // Before the check is made due, so a refusal changes nothing (#3999).
     authorize(
         conn,

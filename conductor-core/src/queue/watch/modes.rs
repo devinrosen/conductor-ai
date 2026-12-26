@@ -102,23 +102,33 @@ impl Limits {
 
     /// These limits with `over`'s keys on top.
     pub fn with(mut self, over: &ModeOverride) -> Limits {
-        if let Some(v) = over.answer_holds {
-            self.answer_holds = v;
+        // Destructured without `..`, so a key added to `ModeOverride` doesn't compile until it is
+        // handled here.
+        let ModeOverride {
+            answer_holds,
+            answer_gates,
+            retry,
+            fix_attempts,
+            fix_hours,
+            cost_cap_usd,
+        } = over;
+        if let Some(v) = answer_holds {
+            self.answer_holds = *v;
         }
-        if let Some(v) = &over.answer_gates {
+        if let Some(v) = answer_gates {
             self.answer_gates = v.iter().copied().collect();
         }
-        if let Some(v) = over.retry {
-            self.retry = v;
+        if let Some(v) = retry {
+            self.retry = *v;
         }
-        if let Some(v) = over.fix_attempts {
-            self.fix_attempts = v;
+        if let Some(v) = fix_attempts {
+            self.fix_attempts = *v;
         }
-        if let Some(v) = over.fix_hours {
-            self.fix_hours = v;
+        if let Some(v) = fix_hours {
+            self.fix_hours = *v;
         }
-        if let Some(v) = over.cost_cap_usd {
-            self.cost_cap_usd = Some(v);
+        if let Some(v) = cost_cap_usd {
+            self.cost_cap_usd = Some(*v);
         }
         self
     }
@@ -549,6 +559,30 @@ mod tests {
 
     fn kinds(names: &[GateKind]) -> BTreeSet<GateKind> {
         names.iter().copied().collect()
+    }
+
+    /// Every key of `ModeOverride` is in `KEYS`, and `with` applies each one.
+    #[test]
+    fn keys_cover_every_override_key_and_with_applies_each() {
+        let all = ModeOverride {
+            answer_holds: Some(true),
+            answer_gates: Some(vec![GateKind::Plan]),
+            retry: Some(true),
+            fix_attempts: Some(3),
+            fix_hours: Some(4),
+            cost_cap_usd: Some(5.0),
+        };
+        let json = serde_json::to_value(&all).unwrap();
+        let mut names: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut keys = KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(names, keys);
+        let applied = Limits::off().with(&all);
+        assert!(applied.answer_holds && applied.retry);
+        assert_eq!(applied.answer_gates, kinds(&[GateKind::Plan]));
+        assert_eq!((applied.fix_attempts, applied.fix_hours), (3, 4));
+        assert_eq!(applied.cost_cap_usd, Some(5.0));
     }
 
     #[test]

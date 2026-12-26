@@ -82,7 +82,7 @@ pub fn watch_mode(
             let duration = duration.map(watch::parse_for).transpose()?;
             watch::set_watch_mode(conn, &modes, mode, duration, caller, now)?
         }
-        None => watch::current_mode(conn, &modes, now)?,
+        None => config.current_watch_mode(conn, now)?,
     };
     if json {
         return Ok(serde_json::to_string_pretty(&status)?);

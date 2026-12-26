@@ -32,8 +32,10 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
     };
     let total = entries.len();
     entries.retain(|e| all || !e.item.state.is_finished());
-    let modes = conductor.config.watch_modes();
-    let mode = match queue::watch::current_mode(&conductor.conn, &modes, chrono::Utc::now()) {
+    let mode = match conductor
+        .config
+        .current_watch_mode(&conductor.conn, chrono::Utc::now())
+    {
         Ok(mode) => mode,
         Err(e) => return tool_err(e),
     };

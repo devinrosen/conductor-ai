@@ -139,7 +139,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Status { json, all, color } => {
             let read = queue::refresh_queue(conn, config, &GhMergeLookup::new())?;
             let (entries, runner) = (read.entries, read.runner?);
-            let mode = queue::watch::current_mode(conn, &config.watch_modes(), Utc::now())?;
+            let mode = config.current_watch_mode(conn, Utc::now())?;
             if json {
                 let status = queue::status_json_with(&entries, &runner, &mode);
                 println!("{}", serde_json::to_string_pretty(&status)?);

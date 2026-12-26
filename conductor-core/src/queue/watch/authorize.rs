@@ -163,6 +163,11 @@ impl fmt::Display for AgentRefusal {
     }
 }
 
+/// A refusal's text: the part every one shares, then `tail`.
+fn refusal_text(command: &str, needs: &str, mode: &str, tail: &str) -> String {
+    format!("refused for an agent: `{command}` needs {needs}, which watch mode `{mode}` {tail}")
+}
+
 /// Decide `action` for an agent under the mode `mode` (`limits`) and the repo's `policy`. On
 /// success, the limits in force: the stricter of both.
 pub fn decide(
@@ -229,9 +234,11 @@ pub fn decide(
         return Err(refusal(
             key,
             RefusedBy::Mode,
-            format!(
-                "refused for an agent: `{command}` needs {needs}, which watch mode `{mode}` \
-                 doesn't allow (the mode refuses it){too}. {ask}"
+            refusal_text(
+                command,
+                &needs,
+                mode,
+                &format!("doesn't allow (the mode refuses it){too}. {ask}"),
             ),
         ));
     }
@@ -242,9 +249,11 @@ pub fn decide(
             Err(refusal(
                 key,
                 RefusedBy::Policy,
-                format!(
-                    "refused for an agent: `{command}` needs {needs}, which watch mode `{mode}` \
-                     allows, but {why} (the repo's policy refuses it). A person can do it."
+                refusal_text(
+                    command,
+                    &needs,
+                    mode,
+                    &format!("allows, but {why} (the repo's policy refuses it). A person can do it."),
                 ),
             ))
         }
@@ -253,11 +262,15 @@ pub fn decide(
             Err(refusal(
                 key,
                 RefusedBy::Policy,
-                format!(
-                    "refused for an agent: `{command}` needs {needs}, which watch mode `{mode}` \
-                     allows but the `[queue.agent]` of {repo_name} doesn't (the repo's policy \
-                     refuses it). A person can do it, or the policy can allow it in the repo's \
-                     `.conductor/pipeline.toml`."
+                refusal_text(
+                    command,
+                    &needs,
+                    mode,
+                    &format!(
+                        "allows but the `[queue.agent]` of {repo_name} doesn't (the repo's \
+                         policy refuses it). A person can do it, or the policy can allow it in \
+                         the repo's `.conductor/pipeline.toml`."
+                    ),
                 ),
             ))
         }
