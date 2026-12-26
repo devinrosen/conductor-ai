@@ -45,6 +45,41 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Merge `origin/release/x` into the worktree and expect a conflict that leaves `MERGE_HEAD`, so
+/// the commit that resolves it has two parents. Same identity flags as [`git`]: a CI runner has
+/// none of its own.
+fn merge_conflicts(dir: &Path) {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            &format!("origin/{BASE}"),
+        ])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the merge conflicts: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let head = git(dir, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+    assert!(
+        dir.join(head).exists(),
+        "the merge left no MERGE_HEAD: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn write(dir: &Path, rel: &str, text: &str) {
     let p = dir.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -297,12 +332,7 @@ fn a_conflict_resolved_by_hand_in_a_covered_path_runs_the_suites() {
     let r = Repos::new(CONFIG, Some(SETTING));
     r.pass_device();
     r.base_commit("ios/a.swift", "let a = 3\n");
-    let out = std::process::Command::new("git")
-        .args(["merge", "-q", "--no-edit", &format!("origin/{BASE}")])
-        .current_dir(&r.wt)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the merge conflicts");
+    merge_conflicts(&r.wt);
     write(&r.wt, "ios/a.swift", "let a = 4\n");
     commit(&r.wt, "merge the base, resolved by hand");
     let d = r.decide(&[]);
@@ -317,12 +347,7 @@ fn a_conflict_resolved_by_hand_in_an_uncovered_path_leaves_the_suites_to_the_bas
     commit(&r.wt, "src change");
     r.pass_device();
     r.base_commit("src/x.c", "int x = 3;\n");
-    let out = std::process::Command::new("git")
-        .args(["merge", "-q", "--no-edit", &format!("origin/{BASE}")])
-        .current_dir(&r.wt)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the merge conflicts");
+    merge_conflicts(&r.wt);
     write(&r.wt, "src/x.c", "int x = 4;\n");
     commit(&r.wt, "merge the base, resolved by hand");
     let d = r.decide(&[]);
