@@ -2855,6 +2855,21 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   the step can be reported as [stalled](../docs/queue.md#slow-and-stalled-steps): keep a long
   command printing. A replacement `verify` may print such lines itself; without them the step
   shows only its name and time.
+- **Live output** (conductor 0.47.0+, #4472). The command copies its commands' output to its
+  stderr as it comes, so the step's log can be followed while it runs; stdout stays the one
+  FLOW_OUTPUT block, and each command's log keeps every byte as before. A line
+  `==> <check>: <command>` opens each command, and every copied line starts with `| `, so a
+  command's output never counts as a FLOW_OUTPUT block, a `FLOW_STOP` line or a progress line
+  (its valid progress lines still give progress, as above). Lines are cut at about 4 KiB, invalid
+  UTF-8 is replaced, and when stderr can't keep up the copy drops lines, never the commands'
+  speed: a line `| [verify: N lines (X MiB) of output not shown here]` says how much. Output a
+  background process prints after its command ended isn't copied. The engine keeps only the
+  newest 64 KiB of a script's log, so verify prints its warnings again after the last command's
+  output. A command that prints counts as alive for the
+  [stalled](../docs/queue.md#slow-and-stalled-steps) rule; one that prints nothing shows only its
+  header and is still reported as stalled. A command that keeps its output in a file of its own
+  shows only what it prints. `acceptance-checks` and `quick-check` do the same. A replacement
+  `verify` needn't.
 
 **Skipping a stage that still holds** (conductor 0.39.0+, #4116). A stage is not run again
 when none of the files it covers has changed since it passed:
