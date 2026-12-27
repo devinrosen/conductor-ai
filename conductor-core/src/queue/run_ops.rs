@@ -745,7 +745,7 @@ pub(crate) fn tree_hold(conn: &Connection, root: &str, now: DateTime<Utc>) -> Re
                 return Ok(TreeHold::Live);
             }
         } else if finishing.is_none() && ended_engine_is_finishing(&run, now) {
-            finishing = Some(run.id);
+            finishing = Some(run.id.clone());
         }
     }
     Ok(finishing.map_or(TreeHold::Free, |run| TreeHold::Finishing { run }))
