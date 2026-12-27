@@ -10,7 +10,7 @@ use rusqlite::{named_params, Connection};
 use crate::error::Result;
 use crate::workflow::RUN_TREE_CTE;
 
-use super::run_gate::root_run_id;
+use super::run_gate::roots_of;
 use super::source::WaitSource;
 use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
@@ -62,19 +62,26 @@ pub(super) fn pending_questions(
             crate::db::query_collect(conn, &sql, named_params! { ":root": root }, map)?
         }
     };
-    rows.into_iter()
+    // The roots of every owner, in one query.
+    let owners: Vec<&str> = rows
+        .iter()
+        .filter_map(|(_, _, owner)| owner.as_deref())
+        .collect();
+    let roots = roots_of(conn, &owners)?;
+    Ok(rows
+        .into_iter()
         .map(|(agent_run_id, created_at, owner)| {
             let subject = match owner {
                 Some(run_id) => Subject::Run {
-                    id: root_run_id(conn, &run_id)?,
+                    id: roots.get(&run_id).cloned().unwrap_or(run_id),
                 },
                 None => Subject::AgentRun {
                     id: agent_run_id.clone(),
                 },
             };
-            Ok(question(subject, agent_run_id, created_at))
+            question(subject, agent_run_id, created_at)
         })
-        .collect()
+        .collect())
 }
 
 fn question(subject: Subject, agent_run_id: String, since: String) -> PersonRequest {

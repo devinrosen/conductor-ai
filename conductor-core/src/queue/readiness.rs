@@ -28,7 +28,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::ops::{read_evaluated, read_queue_at, ItemFilter, QueueRead};
 use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{item_slot_wait, WaitingForSlot};
-use super::retry::{retry_plan_or_none, RetryPlan};
+use super::retry::{retry_plan_or_none, retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
@@ -41,13 +41,15 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{
     find_repo_by_remote, unresolved_blockers, BlockerRef, UnresolvedBlocker, UnresolvedCause,
 };
+use crate::waits::gate_kind::classify_with_preceding;
 use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
 };
 use crate::workflow::step_delay::{running_steps, RunningStep, StepDelay, StepDelays, StepLimits};
 use crate::workflow::{
-    waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRun, WorkflowRunStatus,
+    waiting_gates_in_tree, waiting_gates_in_trees, GateType, WaitGateSummary, WorkflowRun,
+    WorkflowRunStatus,
 };
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
@@ -1068,11 +1070,7 @@ pub(super) fn waiting_person_gates(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Vec<WaitGateSummary>> {
-    let run_id = match item.state {
-        QueueState::Merging | QueueState::Gated | QueueState::Preparing => item.own_run_id(),
-        _ => None,
-    };
-    let Some(run_id) = run_id else {
+    let Some(run_id) = gate_tree_run(item) else {
         return Ok(Vec::new());
     };
     let mut gates = waiting_gates_in_tree(conn, run_id).map_err(|e| {
@@ -1081,13 +1079,26 @@ pub(super) fn waiting_person_gates(
             item.label()
         ))
     })?;
-    gates.retain(|g| {
-        !matches!(
-            GateType::from(g.gate_type.as_str()),
-            GateType::PrChecks | GateType::QualityGate
-        )
-    });
+    gates.retain(asks_a_person);
     Ok(gates)
+}
+
+/// The run whose tree a `gated`, `merging` or `preparing` item's gate waits in; `None` for an
+/// item in any other state.
+fn gate_tree_run(item: &QueueItem) -> Option<&str> {
+    match item.state {
+        QueueState::Merging | QueueState::Gated | QueueState::Preparing => item.own_run_id(),
+        _ => None,
+    }
+}
+
+/// Whether the waiting gate `g` is one a person answers: conductor decides `pr_checks` and
+/// `quality_gate` itself.
+fn asks_a_person(g: &WaitGateSummary) -> bool {
+    !matches!(
+        GateType::from(g.gate_type.as_str()),
+        GateType::PrChecks | GateType::QualityGate
+    )
 }
 
 /// [`try_waiting_gate`] for `queue status`, which a failed lookup must not fail: it is logged
@@ -1194,6 +1205,122 @@ pub(super) fn item_facts(
         person_request,
         run_status: own_run_status(conn, item),
     })
+}
+
+/// The open gate, the retry plan and the person request of each of `items` at `now`, as
+/// [`item_facts`] gives them with [`GateLookup::Lenient`], but in a fixed number of queries
+/// however many items there are: item ID → facts. The slot and the run status, which only a
+/// resource wait reads, are left out. A failed lookup is logged and leaves that fact out of
+/// every item, as a failed lookup of one item does.
+pub(super) fn request_facts(
+    conn: &Connection,
+    items: &[&QueueItem],
+    now: DateTime<Utc>,
+) -> HashMap<String, ItemFacts> {
+    let runs: Vec<&str> = items
+        .iter()
+        .filter_map(|item| gate_tree_run(item))
+        .collect();
+    let trees = waiting_gates_in_trees(conn, &runs).unwrap_or_else(|e| {
+        tracing::warn!("waiting gate lookup failed for the queue's items: {e}");
+        HashMap::new()
+    });
+    let mut plans = retry_plans(conn, items).unwrap_or_else(|e| {
+        tracing::warn!("retry lookup failed for the queue's items: {e}");
+        HashMap::new()
+    });
+    items
+        .iter()
+        .map(|item| {
+            let gate = gate_tree_run(item)
+                .and_then(|run| trees.get(run))
+                .and_then(|gates| gates.iter().find(|g| asks_a_person(&g.summary)));
+            let kind = gate.map(|g| {
+                match classify_with_preceding(&g.step, &g.summary.workflow_name, &g.preceding) {
+                    GateWait::Person(kind) => kind,
+                    GateWait::Resource(_) => PersonRequestKind::Gate,
+                }
+            });
+            let waiting_gate = gate.map(|g| g.summary.clone());
+            let retry = plans.remove(&item.id).flatten();
+            let person_request =
+                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now);
+            let facts = ItemFacts {
+                waiting_gate,
+                retry,
+                person_request,
+                ..ItemFacts::default()
+            };
+            (item.id.clone(), facts)
+        })
+        .collect()
+}
+
+/// The request a person has to answer for each of the open items `rows` at `now`, in queue
+/// order: what [`snapshot_at`] gives as each entry's person `wait`, in a fixed number of queries
+/// however many items there are. An item whose run is paused (#3911) asks nobody, by runkon's
+/// own rule ([`runkon_queue::wait_for`]); one whose runs can't be read is shown as not paused,
+/// as runkon shows it.
+pub(crate) fn open_requests(
+    conn: &Connection,
+    rows: &[Row],
+    now: DateTime<Utc>,
+) -> Vec<(String, PersonRequest)> {
+    let paused = paused_items(conn, rows, now);
+    let items: Vec<&QueueItem> = rows.iter().map(|row| &row.view).collect();
+    let mut facts = request_facts(conn, &items, now);
+    rows.iter()
+        .filter(|row| !paused.contains(row.view.id.as_str()))
+        .filter_map(|row| {
+            let request = facts.remove(&row.view.id)?.person_request?;
+            Some((row.view.id.clone(), request))
+        })
+        .collect()
+}
+
+/// The items of `rows` whose run of their current phase is paused at `now`, as runkon's list
+/// works it out: one read of their runs.
+fn paused_items<'r>(
+    conn: &Connection,
+    rows: &'r [Row],
+    now: DateTime<Utc>,
+) -> std::collections::HashSet<&'r str> {
+    let phase_run = |row: &'r Row| match &row.item.phase {
+        runkon_queue::PhaseState::InPhase {
+            run_id: Some(run_id),
+            ..
+        } => Some(run_id.as_str()),
+        _ => None,
+    };
+    let run_ids: Vec<&str> = rows.iter().filter_map(phase_run).collect();
+    if run_ids.is_empty() {
+        return Default::default();
+    }
+    let runs = match crate::workflow::get_workflow_runs_unenriched(conn, &run_ids) {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!("could not read the runs to see whether any is paused: {e}");
+            return Default::default();
+        }
+    };
+    rows.iter()
+        .filter(|row| {
+            let run_paused = phase_run(row)
+                .and_then(|run_id| runs.get(run_id))
+                .filter(|run| run.status == WorkflowRunStatus::Waiting)
+                .and_then(|run| run.waiting_on.as_ref())
+                .and_then(runkon_queue::RunPause::of);
+            let facts = runkon_queue::WaitFacts {
+                run_paused,
+                ..Default::default()
+            };
+            matches!(
+                runkon_queue::wait_for(&row.item, &facts, now),
+                Some(runkon_queue::Wait::RunPaused(_))
+            )
+        })
+        .map(|row| row.view.id.as_str())
+        .collect()
 }
 
 /// The run a `running`, `merging`, `preparing` or `gated` item is on: its merge run while

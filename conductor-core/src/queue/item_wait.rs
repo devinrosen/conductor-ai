@@ -23,8 +23,9 @@ use rusqlite::Connection;
 use super::check;
 use super::parking::{park_kind_at, person_merges, ParkKind};
 use super::pause::QueuePause;
-use super::readiness::{snapshot, StatusEntry, WaitingOn};
+use super::readiness::{open_requests, snapshot, StatusEntry, WaitingOn};
 use super::runner::RunnerStatus;
+use super::store::{Row, Stores};
 use super::{QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::Result;
@@ -324,22 +325,63 @@ pub(crate) fn item_waits(
 /// only ([`snapshot`]): it never asks GitHub and writes nothing, so it is cheap to poll.
 pub struct QueueItemSource<'a> {
     config: &'a Config,
+    read: Read<'a>,
+}
+
+/// What a [`QueueItemSource`] reads.
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    /// Every wait, from the whole `queue status` read.
+    Full,
+    /// Only the person requests ([`open_requests`]), of these open rows when the caller read
+    /// them already.
+    Requests(Option<&'a [Row]>),
 }
 
 impl<'a> QueueItemSource<'a> {
     pub fn new(config: &'a Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            read: Read::Full,
+        }
+    }
+
+    /// A source of the person requests only, the same ones [`Self::new`]'s gives, without what
+    /// only a resource wait needs (#4494): the read a person's list makes. `rows` are the open
+    /// rows, when the caller read them already.
+    pub(crate) fn requests_only(config: &'a Config, rows: Option<&'a [Row]>) -> Self {
+        Self {
+            config,
+            read: Read::Requests(rows),
+        }
     }
 }
 
 impl WaitSource for QueueItemSource<'_> {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
-        Ok(snapshot(conn, self.config)?
+        let rows = match self.read {
+            Read::Full => {
+                return Ok(snapshot(conn, self.config)?
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let subject = Subject::QueueItem { id: entry.item.id };
+                        entry.wait.map(|wait| (subject, wait))
+                    })
+                    .collect())
+            }
+            Read::Requests(rows) => rows,
+        };
+        let read;
+        let rows = match rows {
+            Some(rows) => rows,
+            None => {
+                read = Stores::on(conn)?.open_rows(conn)?;
+                &read
+            }
+        };
+        Ok(open_requests(conn, rows, Utc::now())
             .into_iter()
-            .filter_map(|entry| {
-                let subject = Subject::QueueItem { id: entry.item.id };
-                entry.wait.map(|wait| (subject, wait))
-            })
+            .map(|(id, request)| (Subject::QueueItem { id }, Wait::Person(request)))
             .collect())
     }
 }

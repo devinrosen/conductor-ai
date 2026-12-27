@@ -9,6 +9,8 @@ pub(crate) mod trace;
 mod workflow_table_rules;
 
 pub use statements::{current_statement_sink, with_statement_sink};
+#[cfg(any(test, feature = "test-helpers"))]
+pub use statements::{statement_report, with_statement_log};
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::ToSql;

@@ -40,7 +40,7 @@ pub use gate_kind::{
 #[cfg(test)]
 pub(crate) use run_gate::test_support;
 pub use run_gate::GateSource;
-pub(crate) use run_gate::{root_run_id, root_run_ids};
+pub(crate) use run_gate::{gate_waits, root_run_id, root_run_ids};
 #[cfg(test)]
 pub(crate) use run_request::live_queue_item_of;
 pub use run_request::{person_request_for_run, person_request_for_run_with};

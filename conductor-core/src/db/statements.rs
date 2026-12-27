@@ -18,6 +18,13 @@ thread_local! {
     static SINK: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    /// The SQL of each statement that finished on this thread, while [`with_statement_log`]
+    /// records.
+    static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
 /// Puts the previous sink back when the scope ends, also on a panic.
 struct Restore(Option<Arc<AtomicU64>>);
 
@@ -57,7 +64,65 @@ pub(super) fn on_profile(sql: &str, dur: Duration) {
             }
         }
     });
+    #[cfg(any(test, feature = "test-helpers"))]
+    let _ = LOG.try_with(|l| {
+        if let Ok(mut slot) = l.try_borrow_mut() {
+            if let Some(log) = slot.as_mut() {
+                log.push(sql.to_string());
+            }
+        }
+    });
     super::trace::on_profile(sql, dur);
+}
+
+/// Run `f` and return, beside its result, the SQL of every statement that finished on this
+/// thread meanwhile, in order: what a test that counts statements prints when the count is
+/// wrong ([`statement_report`]). Scopes nest: the outer log gets the inner one's statements too.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn with_statement_log<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    /// Puts the outer log back when the scope ends, also on a panic, with the scope's
+    /// statements added to it.
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            let _ = LOG.try_with(|l| {
+                if let Ok(mut slot) = l.try_borrow_mut() {
+                    let inner = std::mem::replace(&mut *slot, outer);
+                    if let (Some(outer), Some(inner)) = (slot.as_mut(), inner) {
+                        outer.extend(inner);
+                    }
+                }
+            });
+        }
+    }
+    let outer = LOG.with(|l| l.borrow_mut().replace(Vec::new()));
+    let restore = Restore(outer);
+    let result = f();
+    let log = LOG.with(|l| l.borrow().clone().unwrap_or_default());
+    drop(restore);
+    (result, log)
+}
+
+/// `log` grouped by statement, the most frequent first, each line `<count>x <sql>` with the
+/// whitespace of the SQL folded: which statements repeat.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn statement_report(log: &[String]) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for sql in log {
+        let folded = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        match counts.iter_mut().find(|(s, _)| *s == folded) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((folded, 1)),
+        }
+    }
+    // Stable: statements as often as each other stay in the order they first ran.
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out = format!("{} statements:\n", log.len());
+    for (sql, n) in counts {
+        out.push_str(&format!("{n}x {sql}\n"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -142,6 +207,24 @@ mod tests {
             .unwrap();
         });
         assert_eq!(sink.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_log_lists_each_statement_of_the_scope() {
+        let conn = test_helpers::create_test_conn();
+        run(&conn, 1);
+        let ((), log) = with_statement_log(|| run(&conn, 2));
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|sql| sql.contains("FROM repos")), "{log:?}");
+        let report = statement_report(&log);
+        assert!(
+            report.starts_with("2 statements:\n2x SELECT COUNT(*) FROM repos"),
+            "{report}"
+        );
+        // Nothing is recorded outside a scope.
+        run(&conn, 1);
+        let ((), log) = with_statement_log(|| ());
+        assert!(log.is_empty());
     }
 
     #[test]

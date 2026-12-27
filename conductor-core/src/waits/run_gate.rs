@@ -8,15 +8,16 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::{named_params, Connection};
 
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 use crate::queue::live_run_ids;
-use crate::workflow::{person_gates_outside, WorkflowRunStep, ANCESTORS_CTE};
+use crate::workflow::manager::wait::preceding_step_outputs;
+use crate::workflow::{person_gates_outside, WorkflowRunStep};
 
-use super::gate_kind::person_kind_of_gate;
+use super::gate_kind::{classify_with_preceding, person_kind_of_gate, GateWait};
 use super::source::WaitSource;
-use super::types::{ActionKind, PersonRequest, RequestAction, Subject, Wait};
+use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
 /// Every gate on a run outside the queue that waits for a person, as a person request whose
 /// subject is the root run of the gate's tree.
@@ -24,41 +25,101 @@ pub struct GateSource;
 
 impl WaitSource for GateSource {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
-        let mut out = Vec::new();
-        for (step, workflow_name) in person_gates_outside(conn, &live_run_ids(conn)?)? {
-            let root = root_run_id(conn, &step.workflow_run_id)?;
-            // A paused tree's gate waits for the resume, not for a person (#3911): it can
-            // still be answered, but nobody is asked to.
-            if tree_is_paused(conn, &root)? {
-                continue;
-            }
-            let subject = Subject::Run { id: root };
-            if let Some(request) = gate_request(conn, &step, &workflow_name, subject.clone())? {
-                out.push((subject, Wait::Person(request)));
-            }
-        }
-        Ok(out)
+        gate_waits(conn, &live_run_ids(conn)?)
     }
 }
 
-/// Whether the tree of the root run `root` is paused (#3911): `waiting` on a pause, its own or
-/// that of a run under it.
-pub(crate) fn tree_is_paused(conn: &Connection, root: &str) -> Result<bool> {
-    Ok(crate::workflow::get_workflow_run(conn, root)?
-        .is_some_and(|run| crate::queue::paused_wait(&run).is_some()))
+/// [`GateSource`]'s waits, given the ticket and merge runs of the live queue items, whose trees
+/// are the queue's. The roots, the runs and the outputs the gates' kinds read are read once for
+/// all the gates.
+pub(crate) fn gate_waits(conn: &Connection, live_runs: &[String]) -> Result<Vec<(Subject, Wait)>> {
+    let gates = person_gates_outside(conn, live_runs)?;
+    if gates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gate_runs: Vec<&str> = gates
+        .iter()
+        .map(|(step, _)| step.workflow_run_id.as_str())
+        .collect();
+    let roots = roots_of(conn, &gate_runs)?;
+    let mut run_ids: Vec<&str> = roots.values().map(String::as_str).collect();
+    run_ids.extend(&gate_runs);
+    run_ids.sort_unstable();
+    run_ids.dedup();
+    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    let steps: Vec<&WorkflowRunStep> = gates.iter().map(|(step, _)| step).collect();
+    let preceding = preceding_step_outputs(conn, &steps);
+    let mut out = Vec::new();
+    for (step, workflow_name) in &gates {
+        let root = roots
+            .get(&step.workflow_run_id)
+            .cloned()
+            .unwrap_or_else(|| step.workflow_run_id.clone());
+        // A paused tree's gate waits for the resume, not for a person (#3911): it can
+        // still be answered, but nobody is asked to.
+        if runs
+            .get(&root)
+            .is_some_and(|run| crate::queue::paused_wait(run).is_some())
+        {
+            continue;
+        }
+        let kind = match &preceding {
+            Ok(outputs) => {
+                let output = outputs.get(&step.id).cloned().unwrap_or_default();
+                match classify_with_preceding(step, workflow_name, &output) {
+                    GateWait::Person(kind) => Some(kind),
+                    GateWait::Resource(_) => None,
+                }
+            }
+            Err(e) => {
+                tracing::warn!("classifying gate {} failed: {e}", step.id);
+                Some(PersonRequestKind::Gate)
+            }
+        };
+        let started = runs
+            .get(&step.workflow_run_id)
+            .map(|run| run.started_at.clone());
+        let subject = Subject::Run { id: root };
+        if let Some(request) = request_of_gate(step, kind, subject.clone(), started) {
+            out.push((subject, Wait::Person(request)));
+        }
+    }
+    Ok(out)
 }
 
 /// The root of `run_id`'s tree: the run reached by following `parent_workflow_run_id` up. A run
 /// that isn't found is its own root.
 pub(crate) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
-    let root: Option<String> = conn
-        .query_row(
-            &format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth DESC LIMIT 1"),
-            named_params! { ":id": run_id },
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(root.unwrap_or_else(|| run_id.to_string()))
+    Ok(roots_of(conn, &[run_id])?
+        .remove(run_id)
+        .unwrap_or_else(|| run_id.to_string()))
+}
+
+/// [`root_run_id`] of each of `run_ids`, in one query: run ID → its root. A run that isn't
+/// found is absent, and is its own root.
+pub(crate) fn roots_of(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, String>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids =
+        serde_json::to_string(run_ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
+    // Each walk keeps the run it started from; the deepest row of a walk is the root (SQLite
+    // takes the bare `id` from the row of `MAX(depth)`).
+    crate::db::query_collect(
+        conn,
+        "WITH RECURSIVE up(start, id, parent, depth) AS (
+           SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs
+           WHERE id IN (SELECT value FROM json_each(:ids))
+           UNION ALL
+           SELECT u.start, r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
+         )
+         SELECT start, id, MAX(depth) FROM up GROUP BY start",
+        named_params! { ":ids": ids },
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .map(|rows| rows.into_iter().collect())
 }
 
 /// The root of each of `run_ids`' trees, as [`root_run_id`] has it, by run ID, with one query for
@@ -120,9 +181,26 @@ pub(super) fn gate_request(
     subject: Subject,
 ) -> Result<Option<PersonRequest>> {
     // A person gate is never a resource wait; skip one rather than report it wrongly.
-    let Some(kind) = person_kind_of_gate(conn, step, workflow_name) else {
+    let kind = person_kind_of_gate(conn, step, workflow_name);
+    if kind.is_none() {
         return Ok(None);
+    }
+    let started = match &step.started_at {
+        Some(_) => None,
+        None => run_started_at(conn, &step.workflow_run_id)?,
     };
+    Ok(request_of_gate(step, kind, subject, started))
+}
+
+/// The person request for the gate `step` of `kind` (`None`: it waits on a resource), asked of
+/// `subject`, `run_started` the start of its run, for a step with no start of its own.
+fn request_of_gate(
+    step: &WorkflowRunStep,
+    kind: Option<PersonRequestKind>,
+    subject: Subject,
+    run_started: Option<String>,
+) -> Option<PersonRequest> {
+    let kind = kind?;
     let asker = match &subject {
         Subject::Run { id } if *id == step.workflow_run_id => None,
         _ => Some(Subject::Run {
@@ -131,7 +209,7 @@ pub(super) fn gate_request(
     };
     let since = match &step.started_at {
         Some(at) => at.clone(),
-        None => run_started_at(conn, &step.workflow_run_id)?.unwrap_or_default(),
+        None => run_started.unwrap_or_default(),
     };
     let request = PersonRequest::new(
         kind,
@@ -141,10 +219,11 @@ pub(super) fn gate_request(
         gate_actions(&step.workflow_run_id, &step.id),
         None,
     );
-    Ok(Some(request.with_gate(&step.workflow_run_id, &step.id)))
+    Some(request.with_gate(&step.workflow_run_id, &step.id))
 }
 
 fn run_started_at(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
             "SELECT started_at FROM workflow_runs WHERE id = :id",

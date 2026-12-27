@@ -36,6 +36,8 @@
 //! ([`retry_item_after`](super::retry_item_after), #3877): the rules are in [`super::after`]. A
 //! retry ends a being-fixed mark.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -486,7 +488,27 @@ fn lane(item: &QueueItem) -> ParkedFrom {
 /// What a retry of `item` can do, or `None` unless the item failed or its run found it already
 /// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
-    let mut plan = plan_of(conn, item)?;
+    Ok(retry_plans(conn, &[item])?.remove(&item.id).flatten())
+}
+
+/// [`retry_plan`] of each of `items`, read in a fixed number of queries however many items there
+/// are: item ID → plan.
+pub(super) fn retry_plans(
+    conn: &Connection,
+    items: &[&QueueItem],
+) -> Result<HashMap<String, Option<RetryPlan>>> {
+    let mut facts = retry_facts(conn, items)?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let facts = facts.remove(&item.id).unwrap_or_default();
+            (item.id.clone(), options_of(item, plan_of(item, &facts)))
+        })
+        .collect())
+}
+
+/// `plan` with each option's runkon option.
+fn options_of(item: &QueueItem, mut plan: Option<RetryPlan>) -> Option<RetryPlan> {
     let run = item.workflow_run_id.as_deref();
     for o in plan.iter_mut().flat_map(|plan| &mut plan.options) {
         o.option = match o.action {
@@ -496,18 +518,105 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
             action => Some(runkon_option(action, o.from_step.as_deref(), run)),
         };
     }
-    Ok(plan)
+    plan
 }
 
-fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
+/// What [`plan_of`] reads about an item besides the item itself.
+#[derive(Debug, Clone, Default)]
+struct RetryFacts {
+    /// Its ticket's source, for an item found already fixed: `None` when the ticket row is gone.
+    ticket_source_type: Option<String>,
+    /// Whether the merge lane parked it for a rejection at [`NOTE_GATE`] with a note.
+    gate_note: bool,
+    /// The step a resume of its run resumes from ([`resume_step`]).
+    resume_step: Option<String>,
+    /// Whether its recorded worktree is still in the database.
+    has_worktree: bool,
+    /// Whether [`finished_run_offered`] offers its finished run.
+    finished_run: bool,
+}
+
+/// The [`RetryFacts`] of each of `items` that has a plan, by item ID, in a fixed number of
+/// queries.
+fn retry_facts(conn: &Connection, items: &[&QueueItem]) -> Result<HashMap<String, RetryFacts>> {
+    let mut tickets = Vec::new();
+    let mut notes = Vec::new();
+    let mut run_lane = Vec::new();
+    let mut resumes = Vec::new();
+    for item in items {
+        match park_kind(item) {
+            Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => {
+                if lane(item) == ParkedFrom::Merge {
+                    if let Some(run_id) = note_tree_run(item) {
+                        notes.push(run_id);
+                    }
+                } else {
+                    run_lane.push(*item);
+                    if item.state == QueueState::Parked {
+                        resumes.push(*item);
+                    }
+                }
+            }
+            Some(ParkKind::AlreadyFixed) => tickets.push(item.ticket_id.as_str()),
+            _ => {}
+        }
+    }
+    let source_types = ticket_source_types(conn, &tickets)?;
+    let gate_notes = gate_notes_in(conn, &notes)?;
+    let worktrees = existing_worktrees(
+        conn,
+        &run_lane
+            .iter()
+            .filter_map(|item| item.worktree_id.as_deref())
+            .collect::<Vec<_>>(),
+    )?;
+    let mut resume = resume_steps_with(conn, &resumes, &worktrees)?;
+    let now = chrono::Utc::now();
+    let candidates: Vec<(&str, &str)> = run_lane
+        .iter()
+        .filter_map(|item| Some((item.id.as_str(), finished_run_candidate(item, now)?)))
+        .collect();
+    let candidate_runs = crate::workflow::get_workflow_runs_unenriched(
+        conn,
+        &candidates.iter().map(|(_, run)| *run).collect::<Vec<_>>(),
+    )?;
+    let finished: HashSet<&str> = candidates
+        .iter()
+        .filter(|(_, run)| {
+            candidate_runs
+                .get(*run)
+                .is_some_and(|r| r.status == WorkflowRunStatus::Completed)
+        })
+        .map(|(item, _)| *item)
+        .collect();
+    Ok(items
+        .iter()
+        .map(|item| {
+            let facts = RetryFacts {
+                ticket_source_type: source_types.get(&item.ticket_id).cloned(),
+                gate_note: note_tree_run(item).is_some_and(|run| gate_notes.contains_key(run)),
+                resume_step: resume.remove(&item.id).flatten(),
+                has_worktree: item
+                    .worktree_id
+                    .as_deref()
+                    .is_some_and(|id| worktrees.contains(id)),
+                finished_run: finished.contains(item.id.as_str()),
+            };
+            (item.id.clone(), facts)
+        })
+        .collect())
+}
+
+/// The plan of `item`, given what [`retry_facts`] read of it.
+fn plan_of(item: &QueueItem, facts: &RetryFacts) -> Option<RetryPlan> {
     match park_kind(item) {
         // A retry of an item being fixed ends the mark (#3877). One the runner retries itself
         // (#4265) runs its merge again at once.
         Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => {}
-        Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
+        Some(ParkKind::AlreadyFixed) => return Some(already_fixed_plan(facts)),
         // A settling item (#4220) is checked again at once, as a not-ready one.
         Some(ParkKind::NotReady | ParkKind::Settling) => {
-            return Ok(Some(RetryPlan {
+            return Some(RetryPlan {
                 options: vec![RetryOption::new(
                     RetryAction::CheckAgain,
                     None,
@@ -515,13 +624,13 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
                      the ticket checks it again too, and `conductor queue approve` starts it \
                      anyway.",
                 )],
-            }))
+            })
         }
-        _ => return Ok(None),
+        _ => return None,
     }
     if lane(item) == ParkedFrom::Merge {
         let mut options = Vec::new();
-        if rejected_gate_note(conn, item)?.is_some() {
+        if facts.gate_note {
             options.push(RetryOption::new(
                 RetryAction::FixFromNote,
                 None,
@@ -535,11 +644,11 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
             None,
             "Runs the merge checks again and merges the PR if they pass.",
         ));
-        return Ok(Some(RetryPlan { options }));
+        return Some(RetryPlan { options });
     }
     let mut options = Vec::new();
     // A run that completed after the park is taken on first (#4524).
-    if finished_run_offered(conn, item)?.is_some() {
+    if facts.finished_run {
         options.push(RetryOption::new(
             RetryAction::UseFinishedRun,
             None,
@@ -549,22 +658,26 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
         ));
     }
     if item.state == QueueState::Parked {
-        if let Some(step) = resume_step(conn, item)? {
+        if let Some(step) = &facts.resume_step {
             let what =
                 format!("Resumes the run from step {step}. Earlier finished steps are kept.");
-            options.push(RetryOption::new(RetryAction::Resume, Some(step), what));
+            options.push(RetryOption::new(
+                RetryAction::Resume,
+                Some(step.clone()),
+                what,
+            ));
         }
     }
     options.push(RetryOption::new(
         RetryAction::StartOver,
         None,
-        if has_worktree(conn, item)? {
+        if facts.has_worktree {
             "Starts the ticket over with a new run in the same worktree."
         } else {
             "Starts the ticket over with a new run."
         },
     ));
-    Ok(Some(RetryPlan { options }))
+    Some(RetryPlan { options })
 }
 
 /// Whether `item` is parked as failed (or being fixed) in its own ticket run, not a hand-off's,
@@ -579,22 +692,25 @@ pub(crate) fn parked_in_own_run(item: &QueueItem, now: chrono::DateTime<chrono::
         )
 }
 
+/// The run [`finished_run_offered`] checks for `item`, before reading it: the runner found it
+/// completed, and it is still the item's recorded run.
+fn finished_run_candidate(item: &QueueItem, now: chrono::DateTime<chrono::Utc>) -> Option<&str> {
+    if !parked_in_own_run(item, now) {
+        return None;
+    }
+    let run_id = item.finished_run.as_ref()?.run_id.as_str();
+    // The runner notes only a run of the `run` phase, so a hand-off's run is never one.
+    (item.workflow_run_id.as_deref() == Some(run_id)).then_some(run_id)
+}
+
 /// The run [`RetryAction::UseFinishedRun`] takes `item` on from (#4524), when it applies: the item
 /// is parked as failed in its ticket run, the runner found its own run completed after the park
 /// with its PR open ([`QueueItem::finished_run`]), and that run is still the item's recorded run
 /// and still completed. Only reads, and asks GitHub nothing.
 pub(super) fn finished_run_offered(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
-    if !parked_in_own_run(item, chrono::Utc::now()) {
-        return Ok(None);
-    }
-    let Some(found) = item.finished_run.as_ref() else {
+    let Some(run_id) = finished_run_candidate(item, chrono::Utc::now()) else {
         return Ok(None);
     };
-    let run_id = found.run_id.as_str();
-    // The runner notes only a run of the `run` phase, so a hand-off's run is never one.
-    if item.workflow_run_id.as_deref() != Some(run_id) {
-        return Ok(None);
-    }
     let completed = crate::workflow::get_workflow_run(conn, run_id)?
         .is_some_and(|run| run.status == WorkflowRunStatus::Completed);
     Ok(completed.then(|| run_id.to_string()))
@@ -623,19 +739,25 @@ fn gate_tree_run(item: &QueueItem) -> Option<&str> {
         .or(item.merge_run_id.as_deref())
 }
 
-/// The note of the `human_review` gate a person rejected in `item`'s last merge run, when the
-/// merge lane parked it for that rejection and the note isn't blank. Only reads.
-pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<GateNote>> {
+/// The run whose tree holds the `human_review` gate a person rejected in `item`'s last merge
+/// run, when the merge lane parked it for that rejection.
+fn note_tree_run(item: &QueueItem) -> Option<&str> {
     if lane(item) != ParkedFrom::Merge
         || !item
             .parked_reason
             .as_deref()
             .is_some_and(|r| r.contains(&format!("rejected at {NOTE_GATE}")))
     {
-        return Ok(None);
+        return None;
     }
     // The gate is in `prepare-merge`; a repo without it has it under `verify-and-merge`.
-    let Some(run_id) = gate_tree_run(item) else {
+    gate_tree_run(item)
+}
+
+/// The note of the `human_review` gate a person rejected in `item`'s last merge run, when the
+/// merge lane parked it for that rejection and the note isn't blank. Only reads.
+pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<GateNote>> {
+    let Some(run_id) = note_tree_run(item) else {
         return Ok(None);
     };
     gate_note_in(conn, run_id)
@@ -644,44 +766,71 @@ pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<
 /// The newest `human_review` gate a person rejected with a note that isn't blank, in the run
 /// tree of `run_id`. `None` when there is none, or the run is gone.
 pub fn gate_note_in(conn: &Connection, run_id: &str) -> Result<Option<GateNote>> {
-    // `+s.status`: look the steps up by run, not by status (#4339).
-    let found: Option<(Option<String>, Option<String>)> = conn
-        .query_row(
-            &format!(
-                "{cte}
-                 SELECT s.gate_prompt, s.gate_feedback FROM workflow_run_steps s \
-                 WHERE s.workflow_run_id IN (SELECT id FROM tree) \
-                   AND s.step_name = :gate AND s.gate_type = :gate AND +s.status = 'failed' \
-                   AND s.gate_approved_by IS NOT NULL \
-                 ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC LIMIT 1",
-                cte = crate::workflow::RUN_TREE_CTE,
-            ),
-            named_params! { ":root": run_id, ":gate": NOTE_GATE },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    Ok(gate_notes_in(conn, &[run_id])?.remove(run_id))
+}
+
+/// [`gate_note_in`] for the trees of many runs, in one query: run ID → its note. A run with
+/// none is absent.
+fn gate_notes_in(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, GateNote>> {
+    let mut roots: Vec<&str> = run_ids.to_vec();
+    roots.sort_unstable();
+    roots.dedup();
+    if roots.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let roots =
+        serde_json::to_string(&roots).map_err(|e| ConductorError::Workflow(e.to_string()))?;
+    // Each tree keeps its root. The steps are looked up by run, the tree's runs first (`CROSS
+    // JOIN` keeps that order), not by status, name or gate type (#4339).
+    let rows: Vec<(String, Option<String>, Option<String>)> = crate::db::query_collect(
+        conn,
+        "WITH RECURSIVE tree(root, id, depth) AS (
+           SELECT value, value, 0 FROM json_each(:roots)
+           UNION ALL
+           SELECT t.root, r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
+         )
+         SELECT t.root, s.gate_prompt, s.gate_feedback FROM tree t
+         CROSS JOIN workflow_run_steps s
+         WHERE s.workflow_run_id = t.id \
+           AND +s.step_name = :gate AND +s.gate_type = :gate AND +s.status = 'failed' \
+           AND s.gate_approved_by IS NOT NULL \
+         ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC",
+        named_params! { ":roots": roots, ":gate": NOTE_GATE },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut newest: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for (root, prompt, note) in rows {
+        // The newest gate of each tree decides.
+        newest.entry(root).or_insert((prompt, note));
+    }
     // An empty or blank note is no note, as `record-gate-answer.sh` has it.
-    Ok(found.and_then(|(prompt, note)| {
-        let note = note.filter(|n| !n.trim().is_empty())?;
-        Some(GateNote {
-            run_id: run_id.to_string(),
-            prompt: prompt.unwrap_or_default(),
-            note,
+    Ok(newest
+        .into_iter()
+        .filter_map(|(run_id, (prompt, note))| {
+            let note = note.filter(|n| !n.trim().is_empty())?;
+            let gate = GateNote {
+                run_id: run_id.clone(),
+                prompt: prompt.unwrap_or_default(),
+                note,
+            };
+            Some((run_id, gate))
         })
-    }))
+        .collect())
 }
 
 /// The options for an item whose run found its ticket already fixed (#3891): close it, or start
 /// it over for a person who disagrees. Its run completed, so there is nothing to resume.
-fn already_fixed_plan(conn: &Connection, item: &QueueItem) -> Result<RetryPlan> {
-    let close = if ticket_source_type(conn, item)?.as_deref() == Some("github") {
+fn already_fixed_plan(facts: &RetryFacts) -> RetryPlan {
+    let close = if facts.ticket_source_type.as_deref() == Some("github") {
         "Closes the issue as completed with a link to the evidence, and finishes the item; the \
          items waiting on it become ready."
     } else {
         "Finishes the item; close the ticket in its tracker yourself. The items waiting on it \
          become ready."
     };
-    Ok(RetryPlan {
+    RetryPlan {
         options: vec![
             RetryOption::new(RetryAction::CloseAsFixed, None, close),
             RetryOption::new(
@@ -690,7 +839,7 @@ fn already_fixed_plan(conn: &Connection, item: &QueueItem) -> Result<RetryPlan> 
                 "Starts the ticket over with a new run, for when it isn't fixed.",
             ),
         ],
-    })
+    }
 }
 
 /// The item's ticket source (`github`, `jira`, ...), `None` when the ticket row is gone.
@@ -702,6 +851,22 @@ pub(super) fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// The source of each of the tickets `ids`, in one query: ticket ID → source. A ticket whose
+/// row is gone is absent.
+fn ticket_source_types(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(ids).map_err(|e| ConductorError::Workflow(e.to_string()))?;
+    let rows: Vec<(String, String)> = crate::db::query_collect(
+        conn,
+        "SELECT id, source_type FROM tickets WHERE id IN (SELECT value FROM json_each(:ids))",
+        named_params! { ":ids": ids },
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// The remote URL of the item's repo.
@@ -728,45 +893,95 @@ pub(super) fn retry_plan_or_none(conn: &Connection, item: &QueueItem) -> Option<
 /// Always a step of the item's own run, because a resume takes no other: for a failure in a
 /// child run it is the `workflow:<name>` step that called it.
 pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
-    let run_id = match resumable_run(conn, item) {
-        Ok(run_id) => run_id,
-        Err(ConductorError::QueueRetryRefused(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if let Some(step) = crate::workflow::manager::queries::get_last_failed_step(conn, run_id)? {
-        return Ok(Some(step.step_name));
-    }
-    // A run paused at a step boundary (the cost cap, #3999) resumes from the step it paused
-    // before, which has no row yet. A pause in a child run resumes through the root's
-    // `workflow:<name>` step, which the rest finds.
-    if let Some(step) = paused_before(conn, run_id)? {
-        return Ok(Some(step));
-    }
-    let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
-    Ok(steps
-        .into_iter()
-        .filter(|s| {
-            !matches!(
-                s.status,
-                WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped
-            )
-        })
-        .max_by(|a, b| (&a.started_at, a.position).cmp(&(&b.started_at, b.position)))
-        .map(|s| s.step_name))
+    let worktrees = existing_worktrees(
+        conn,
+        &item.worktree_id.as_deref().into_iter().collect::<Vec<_>>(),
+    )?;
+    Ok(resume_steps_with(conn, &[item], &worktrees)?
+        .remove(&item.id)
+        .flatten())
 }
 
-/// The step the run `run_id` itself paused before, when it waits paused.
-fn paused_before(conn: &Connection, run_id: &str) -> Result<Option<String>> {
-    let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {
-        return Ok(None);
-    };
+/// [`resume_step`] of each of `items`, whose existing worktrees are `worktrees`, in a fixed
+/// number of queries: item ID → step.
+fn resume_steps_with(
+    conn: &Connection,
+    items: &[&QueueItem],
+    worktrees: &HashSet<String>,
+) -> Result<HashMap<String, Option<String>>> {
+    let mut out: HashMap<String, Option<String>> =
+        items.iter().map(|item| (item.id.clone(), None)).collect();
+    let run_ids: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item.workflow_run_id.as_deref())
+        .collect();
+    if run_ids.is_empty() {
+        return Ok(out);
+    }
+    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    // The run of each item that a resume can take, as [`resumable_run`] checks it.
+    let resumable: Vec<(&QueueItem, &str)> = items
+        .iter()
+        .filter_map(|item| {
+            let run_id = item.workflow_run_id.as_deref()?;
+            let run = runs.get(run_id)?;
+            let resumes =
+                crate::workflow::validate_resume_preconditions(&run.status, false, None).is_ok();
+            let worktree = item
+                .worktree_id
+                .as_deref()
+                .is_some_and(|id| worktrees.contains(id));
+            (resumes && worktree).then_some((*item, run_id))
+        })
+        .collect();
+    let mut ids: Vec<String> = resumable.iter().map(|(_, run)| run.to_string()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let failed = crate::workflow::get_last_failed_steps(conn, &ids)?;
+    let mut rest = Vec::new();
+    for (item, run_id) in resumable {
+        if let Some(step) = failed.get(run_id) {
+            out.insert(item.id.clone(), Some(step.step_name.clone()));
+            continue;
+        }
+        // A run paused at a step boundary (the cost cap, #3999) resumes from the step it paused
+        // before, which has no row yet. A pause in a child run resumes through the root's
+        // `workflow:<name>` step, which the rest finds.
+        if let Some(step) = runs.get(run_id).and_then(|run| paused_before(run, run_id)) {
+            out.insert(item.id.clone(), Some(step));
+            continue;
+        }
+        rest.push((item, run_id));
+    }
+    let rest_runs: Vec<&str> = rest.iter().map(|(_, run)| *run).collect();
+    let steps = crate::workflow::get_steps_for_runs(conn, &rest_runs)?;
+    for (item, run_id) in rest {
+        let step = steps
+            .get(run_id)
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                !matches!(
+                    s.status,
+                    WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped
+                )
+            })
+            .max_by(|a, b| (&a.started_at, a.position).cmp(&(&b.started_at, b.position)))
+            .map(|s| s.step_name.clone());
+        out.insert(item.id.clone(), step);
+    }
+    Ok(out)
+}
+
+/// The step the run `run`, whose ID is `run_id`, itself paused before, when it waits paused.
+fn paused_before(run: &crate::workflow::WorkflowRun, run_id: &str) -> Option<String> {
     let paused = match &run.waiting_on {
         Some(WaitingOn::Paused {
             run_id: at, step, ..
         }) => (at == run_id).then(|| step.clone()),
         _ => None,
     };
-    Ok(paused.filter(|step| run.status == WorkflowRunStatus::Waiting && !step.is_empty()))
+    paused.filter(|step| run.status == WorkflowRunStatus::Waiting && !step.is_empty())
 }
 
 /// The item's recorded run, when the runner could resume it: the run exists, its status allows
@@ -817,6 +1032,21 @@ fn has_worktree(conn: &Connection, item: &QueueItem) -> Result<bool> {
         )
         .optional()?
         .is_some())
+}
+
+/// Which of the worktrees `ids` are still in the database, in one query.
+fn existing_worktrees(conn: &Connection, ids: &[&str]) -> Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids = serde_json::to_string(ids).map_err(|e| ConductorError::Workflow(e.to_string()))?;
+    let rows: Vec<String> = crate::db::query_collect(
+        conn,
+        "SELECT id FROM worktrees WHERE id IN (SELECT value FROM json_each(:ids))",
+        named_params! { ":ids": ids },
+        |r| r.get(0),
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Refuse a resume from `step` that the runner couldn't do: see [`resumable_run`], and the run

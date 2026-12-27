@@ -166,6 +166,16 @@ pub fn gate_reasons(
     workflow_name: &str,
 ) -> Result<Option<BTreeSet<GateKind>>> {
     let preceding = preceding_step_output(conn, step)?;
+    Ok(reasons_with_preceding(step, workflow_name, &preceding))
+}
+
+/// [`gate_reasons`] given the output of the step before the gate, which the caller has read
+/// already with `preceding_step_output` or `preceding_step_outputs`.
+pub(crate) fn reasons_with_preceding(
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+    preceding: &PrecedingOutput,
+) -> Option<BTreeSet<GateKind>> {
     let facts = GateFacts {
         workflow_name,
         gate_type: gate_type_or_name(step),
@@ -175,7 +185,7 @@ pub fn gate_reasons(
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
     };
-    Ok(reasons_of(&facts, preceding.review_stop_reason.as_deref()))
+    reasons_of(&facts, preceding.review_stop_reason.as_deref())
 }
 
 /// [`gate_reasons`] from the facts and review-stop's `review_stop_reason`.

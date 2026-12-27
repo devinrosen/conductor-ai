@@ -232,6 +232,29 @@ pub(crate) fn get_workflow_run_unenriched(
         .optional()?)
 }
 
+/// [`get_workflow_run_unenriched`] for many runs in one query: run ID → run. An ID with no run is
+/// absent. For a caller that reads only the runs' own columns.
+pub(crate) fn get_workflow_runs_unenriched(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, ConductorWorkflowRun>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids =
+        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
+    let runs = query_collect(
+        conn,
+        &format!(
+            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE id IN (SELECT value FROM json_each(:ids))"
+        ),
+        named_params! { ":ids": ids },
+        row_to_conductor_run,
+    )?;
+    Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
+}
+
 /// Every run of the tree of `root` (the root and its descendants) in one query, unenriched
 /// (#4501). For a check that reads only a run's own columns, such as its owner and lease.
 pub(crate) fn get_run_tree_unenriched(
@@ -513,7 +536,7 @@ pub fn get_last_failed_step(
 
 /// [`get_last_failed_step`] for many runs in one query: run ID → its last failed or stopped step.
 /// A run with none is absent.
-pub(super) fn get_last_failed_steps(
+pub(crate) fn get_last_failed_steps(
     conn: &Connection,
     run_ids: &[String],
 ) -> Result<HashMap<String, WorkflowRunStep>> {
@@ -626,6 +649,32 @@ fn fetch_steps_for_runs_filtered(
             .push(step);
     }
     Ok(map)
+}
+
+/// [`get_step_by_id`] for many steps in one query: step ID → step. An ID with no step is absent.
+pub(crate) fn get_steps_by_ids(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, WorkflowRunStep>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids =
+        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
+    let steps = query_collect(
+        conn,
+        &format!(
+            "{} \
+                 WHERE s.id IN (SELECT value FROM json_each(:ids))",
+            *STEP_SELECT_EXPANDED
+        ),
+        named_params! { ":ids": ids },
+        row_to_workflow_step,
+    )?;
+    Ok(steps
+        .into_iter()
+        .map(|step| (step.id.clone(), step))
+        .collect())
 }
 
 pub fn get_step_by_id(conn: &Connection, step_id: &str) -> Result<Option<WorkflowRunStep>> {

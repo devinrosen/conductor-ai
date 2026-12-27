@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 pub use authorize::{authorize, decide, AgentAction, AgentRefusal, RefusedBy};
+pub(crate) use hands::handling_with_items;
 pub use hands::{handling_for, handling_in_mode, AgentHandling, HandlingReason};
 pub use modes::{
     current_mode, parse_for, GateKind, Limits, ModeOverride, NotifyMode, WatchModeStatus,
