@@ -5,17 +5,22 @@
 //! [`Ignores::resolve`] notes it once, and [`Ignores::check`] compares it on every poll. Once the
 //! item needs a person for something else, or for nothing, the note is dropped for good.
 //! Nothing is stored: other waits and `needs_person` don't know about it.
+//!
+//! A ticket conductor knows that has no queue item any more (removed, or merged outside the
+//! queue) needs nobody: it is named in `nothing_to_ignore`, so a wait restarted with the same
+//! list goes on (#4510).
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
+use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::parked_run_id;
 use crate::error::{ConductorError, Result};
 use crate::queue::parking::{park_kind_at, ParkKind};
 use crate::queue::readiness::{try_waiting_gate, waiting_person_gates};
 use crate::queue::{list_items, pick_item, QueueItem};
+use crate::tickets::TicketSyncer;
 use crate::workflow::WaitGateSummary;
 
 /// What an item needs a person for.
@@ -109,6 +114,42 @@ impl Need {
     }
 }
 
+/// The synced ticket `spec` names, as (ticket ID, repo ID, `<repo>#<n>` label): a ticket ULID or
+/// `<repo>#<n>`. A bare number names no repo, so it names no ticket here.
+fn known_ticket(conn: &Connection, spec: &str) -> Result<Option<(String, String, String)>> {
+    let spec = spec.trim();
+    let syncer = TicketSyncer::new(conn);
+    let ticket = if spec.len() == 26 && !spec.contains('#') {
+        match syncer.get_by_id(spec) {
+            Ok(ticket) => ticket,
+            Err(ConductorError::TicketNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    } else {
+        let Some((slug, n)) = spec.split_once('#').filter(|(slug, _)| !slug.is_empty()) else {
+            return Ok(None);
+        };
+        let repo_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM repos WHERE slug = :slug",
+                named_params! { ":slug": slug },
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(repo_id) = repo_id else {
+            return Ok(None);
+        };
+        match syncer.get_by_source_id(&repo_id, n) {
+            Ok(ticket) => ticket,
+            Err(ConductorError::TicketNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    };
+    let slug = syncer.repo_slug(&ticket)?;
+    let label = format!("{slug}#{}", ticket.source_id);
+    Ok(Some((ticket.id, ticket.repo_id, label)))
+}
+
 /// How an item's present need compares with the one noted for it.
 pub(super) enum Ignored {
     /// Nothing is noted for it, or it needs a person for something else, or for nothing.
@@ -130,8 +171,10 @@ pub(super) struct Ignores {
 
 impl Ignores {
     /// Find the items `specs` name, as `queue retry` does, among those of `scope` (repo ids;
-    /// `None` is every repo), and note what each needs a person for at `now`. A ticket that isn't
-    /// queued, or not in `scope`, is an error.
+    /// `None` is every repo), and note what each needs a person for at `now`. A known ticket
+    /// (`<repo>#<n>` or its ULID) with no queue item is named in `nothing_to_ignore`. A ticket
+    /// conductor doesn't know, a bare number that matches no queue item, or a ticket outside
+    /// `scope` is an error.
     pub(super) fn resolve(
         conn: &Connection,
         scope: Option<&HashSet<String>>,
@@ -148,17 +191,39 @@ impl Ignores {
             .filter(|i| scope.is_none_or(|ids| ids.contains(&i.repo_id)))
             .cloned()
             .collect();
+        let out_of_scope = |spec: &str, label: &str| {
+            ConductorError::InvalidInput(format!(
+                "can't ignore '{spec}': {label} isn't in a repo this wait is limited to"
+            ))
+        };
         let mut seen = HashSet::new();
         for spec in specs {
-            let item = pick_item(&in_scope, spec).map_err(|e| match pick_item(&all, spec) {
-                Ok(other) if scope.is_some_and(|ids| !ids.contains(&other.repo_id)) => {
-                    ConductorError::InvalidInput(format!(
-                        "can't ignore '{spec}': {} isn't in a repo this wait is limited to",
-                        other.label()
-                    ))
-                }
-                _ => e,
-            })?;
+            let item = match pick_item(&in_scope, spec) {
+                Ok(item) => item,
+                Err(e) => match pick_item(&all, spec) {
+                    Ok(other) if scope.is_some_and(|ids| !ids.contains(&other.repo_id)) => {
+                        return Err(out_of_scope(spec, &other.label()));
+                    }
+                    Ok(_) => return Err(e),
+                    Err(_) => {
+                        // No queue item anywhere: a ticket conductor knows has left the queue.
+                        let Some((ticket_id, repo_id, label)) = known_ticket(conn, spec)? else {
+                            return Err(e);
+                        };
+                        // Its items match more than once: say so, as `queue retry` does.
+                        if all.iter().any(|i| i.ticket_id == ticket_id) {
+                            return Err(e);
+                        }
+                        if scope.is_some_and(|ids| !ids.contains(&repo_id)) {
+                            return Err(out_of_scope(spec, &label));
+                        }
+                        if seen.insert(format!("ticket:{ticket_id}")) {
+                            ignores.nothing_to_ignore.push(label);
+                        }
+                        continue;
+                    }
+                },
+            };
             if !seen.insert(item.id.clone()) {
                 continue;
             }
