@@ -52,9 +52,10 @@ PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json body,creat
 BODY=$(echo "${PR}" | jq -r '.body // ""' | tr -d '\r')
 CREATED=$(echo "${PR}" | jq -r '.createdAt // ""')
 
+# awk reads to the end: leaving early would end printf with SIGPIPE on a long body (#4543).
 SUMMARY=$(printf '%s\n' "${BODY}" | awk '
-  /^## Summary[[:space:]]*$/ { s = 1; next }
-  s && /^## / { exit }
+  !done && /^## Summary[[:space:]]*$/ { s = 1; next }
+  s && /^## / { s = 0; done = 1 }
   s { print }' | sed -e '/./,$!d')
 if [ -z "${SUMMARY}" ]; then
   emit summary_current "No ## Summary section; squash-merge uses the first paragraph as before."

@@ -302,6 +302,7 @@ pub(super) fn run_acceptance_with(
         summary: false,
         defer: false,
         early: false,
+        device_on_base: false,
         compute_places: opts.compute_places,
         passed_suites: None,
         run_id: None,

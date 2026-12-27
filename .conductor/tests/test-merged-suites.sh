@@ -154,6 +154,46 @@ assert_jq '.suite_report == ""'
 assert_jq '.suites_passed == "- `test_when: tw-suite`: `tw-suite` (ok)"'
 assert_context_contains "Ran: test_when: tw-suite: ok"
 
+# The device suites left to the base branch (#4492): tw-device logs its runs to $STUB_DIR/device.
+cat > "$STUB_DIR/bin/tw-device" <<'STUB'
+#!/usr/bin/env bash
+echo ran >> "$STUB_DIR/device"
+echo "** TEST SUCCEEDED **"
+STUB
+chmod +x "$STUB_DIR/bin/tw-device"
+DEVICE_CONFIG="$CONFIG
+
+[[test_when]]
+paths = [\"ui/**\"]
+run = \"tw-device\"
+stage = \"device\""
+device_runs() { grep -c . "$STUB_DIR/device" 2>/dev/null || echo 0; }
+
+case_begin "DEVICE_ON_BASE=true: the device-stage suites don't run, are listed as left to the base branch and aren't in the record; the others run (#4492)"
+new_repo "$DEVICE_CONFIG"
+rm -f "$STUB_DIR/device"
+base_moves ui/NewTests.swift
+run_suites report DEVICE_ON_BASE=true CONDUCTOR_WORKFLOW_RUN_ID=run-1 CONDUCTOR_STEP=merged-base-suites
+assert_exit 0
+assert_no_markers
+assert_eq "main" "$(calls)" "the test-stage suite ran"
+assert_eq "0" "$(device_runs)" "device suite runs"
+assert_context_contains "Left to the base branch, where the queue runs the device suites: test_when: tw-device."
+assert_jq '.suites_passed_record | fromjson | .suites == ["test_when: tw-suite"]'
+assert_jq '.suites_passed | contains("tw-device") | not'
+
+case_begin "DEVICE_ON_BASE false, empty or unfilled: the device-stage suites run as before (#4492)"
+for v in false "" "{{device_on_base}}"; do
+  new_repo "$DEVICE_CONFIG"
+  rm -f "$STUB_DIR/device"
+  base_moves ui/NewTests.swift
+  run_suites report "DEVICE_ON_BASE=$v"
+  assert_exit 0
+  assert_eq "main" "$(calls)" "the test-stage suite ran ($v)"
+  assert_eq "1" "$(device_runs)" "device suite runs ($v)"
+  case "$(flow_output | jq -r .context)" in *"Left to the base branch"*) fail "listed as left with [$v]" ;; esac
+done
+
 case_begin "a suite sees the five variables clean_env keeps and no other CONDUCTOR_* or FLOW_* one (#4403)"
 cat > "$STUB_DIR/bin/tw-env" <<'STUB'
 #!/usr/bin/env bash

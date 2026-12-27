@@ -21,6 +21,14 @@
 #                        when it passes, is `deferred` with the device_pending marker. "1" too;
 #                        ignored with any other stage. A runner without `--early` runs the full
 #                        stage instead, with a warning.
+#   VERIFY_DEVICE_ON_BASE=true  leave the device stage to the base branch when the queue runs
+#                        it there (`--device-on-base`, conductor 0.47.0 or later, #4492): the
+#                        command asks `pipeline device-on-base` itself, and when it says yes
+#                        nothing of the device stage runs and the stage is `on_base`, a pass,
+#                        with no record. "1" too; empty or an unfilled `{{...}}` is nothing.
+#                        Ignored with VERIFY_STAGE other than device, VERIFY_SUMMARY, VERIFY_DEFER
+#                        and VERIFY_EARLY. A runner without `--device-on-base` runs the device
+#                        stage, with a warning.
 #   VERIFY_PASSED_SUITES the `[[test_when]]` suites an earlier step of the same run passed
 #                        (merged-suites.sh's suites_passed_record, #4410), passed on as
 #                        `--passed-suites` (conductor 0.45.0 or later): the command reports each
@@ -55,7 +63,7 @@
 # {{early_device}} (#4470, ticket-to-pr's first verify passes "true"); device-pending.sh runs
 # it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
 # verify` without either, which runs every stage, with VERIFY_PASSED_SUITES =
-# {{suites_passed_record}} (#4410), or with after_review = "quick" (#4367) as
+# {{suites_passed_record}} (#4410) and VERIFY_DEVICE_ON_BASE = {{device_on_base}} (#4492), or with after_review = "quick" (#4367) as
 # verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
 # VERIFY_STAGE=device; branch-suites.wf runs it as verify-device with VERIFY_STAGE=device and
 # FEATURE_BASE_BRANCH = {{since}}, the base branch's last good commit (#4491); the
@@ -82,6 +90,14 @@ defer=0
 case "${VERIFY_DEFER:-}" in true | 1) defer=1 ;; esac
 early=0
 case "${VERIFY_EARLY:-}" in true | 1) [ "${VERIFY_STAGE:-}" != device ] || early=1 ;; esac
+on_base=0
+case "${VERIFY_DEVICE_ON_BASE:-}" in
+  true | 1)
+    case "${VERIFY_STAGE:-}" in "" | device) on_base=1 ;; esac
+    [ "${VERIFY_SUMMARY:-}" != 1 ] || on_base=0
+    [ "${defer}" -eq 0 ] && [ "${early}" -eq 0 ] || on_base=0
+    ;;
+esac
 passed_suites="${VERIFY_PASSED_SUITES:-}"
 case "${passed_suites}" in *"{{"*) passed_suites="" ;; esac
 
@@ -160,6 +176,15 @@ if [ "${early}" -eq 1 ]; then
   case "${PROBE_OUT}" in
     *--early*) args+=(--early) ;;
     *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --early\` (conductor older than 0.47.0); running the full device stage instead of the early check" >&2 ;;
+  esac
+fi
+
+# VERIFY_DEVICE_ON_BASE needs `--device-on-base` (conductor 0.47.0, #4492). An older runner runs
+# the device stage at the merge, as before #4492.
+if [ "${on_base}" -eq 1 ]; then
+  case "${PROBE_OUT}" in
+    *--device-on-base*) args+=(--device-on-base) ;;
+    *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --device-on-base\` (conductor older than 0.47.0); running the device stage instead of leaving it to the base branch" >&2 ;;
   esac
 fi
 
