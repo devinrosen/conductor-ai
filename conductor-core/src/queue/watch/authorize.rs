@@ -84,9 +84,7 @@ impl AgentAction {
     fn is_persons(&self) -> bool {
         matches!(
             self,
-            AgentAction::StartAnyway
-                | AgentAction::SetMode
-                | AgentAction::BranchSuitesAccept
+            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept
         ) || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
     }
 

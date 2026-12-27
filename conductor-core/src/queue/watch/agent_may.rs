@@ -402,7 +402,12 @@ mod tests {
 
     fn agent_rechecks(conn: &Connection, id: &str) -> Option<String> {
         let config = Config::default();
-        refusal(recheck_item_by_id(conn, &config, id, Caller::agent(&config)))
+        refusal(recheck_item_by_id(
+            conn,
+            &config,
+            id,
+            Caller::agent(&config),
+        ))
     }
 
     fn agent_approves(conn: &Connection, label: &str) -> Option<String> {
@@ -516,15 +521,24 @@ mod tests {
         let gate_may = may_of(&items[&pipeline_item]);
         assert!(!gate_may.allowed);
         let reason = gate_may.reason.clone().unwrap();
-        assert!(reason.contains("(the repo's policy refuses it)"), "{reason}");
-        assert!(reason.contains("`answer_gates` to have pipeline"), "{reason}");
+        assert!(
+            reason.contains("(the repo's policy refuses it)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("`answer_gates` to have pipeline"),
+            "{reason}"
+        );
         assert!(reason.contains("`night`"), "{reason}");
         assert_eq!(agent_answers(&conn, &config, &run, &step), Some(reason));
 
         let retry_may = may_of(&items[&failed]);
         assert!(!retry_may.allowed);
         let reason = retry_may.reason.clone().unwrap();
-        assert!(reason.contains("(the repo's policy refuses it)"), "{reason}");
+        assert!(
+            reason.contains("(the repo's policy refuses it)"),
+            "{reason}"
+        );
         assert!(reason.contains("`retry`"), "{reason}");
         assert_eq!(agent_retries(&conn, &failed), Some(reason));
 
@@ -541,6 +555,10 @@ mod tests {
         let conn = setup_db();
         let pending = crate::queue::insert_item(&conn, "r1", "1");
         let items = status_items(&conn, &config);
-        assert!(items[&pending].get("agent_may").is_none(), "{}", items[&pending]);
+        assert!(
+            items[&pending].get("agent_may").is_none(),
+            "{}",
+            items[&pending]
+        );
     }
 }

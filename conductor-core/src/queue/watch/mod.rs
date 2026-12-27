@@ -25,6 +25,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
+/// What a gate asks, which a gate's [`AgentAction`] carries (#4514).
+pub use crate::waits::gate_kind::{GateAsk, PersonGate};
 pub use agent_may::{agent_may, agent_may_by_item, agent_may_by_item_or_empty, AgentMay};
 pub use authorize::{authorize, decide, AgentAction, AgentRefusal, RefusedBy};
 pub use hands::{handling_for, handling_in_mode, AgentHandling, HandlingReason};
@@ -34,8 +36,6 @@ pub use modes::{
     WatchModeTable, WatchModes, OFF,
 };
 pub use watchers::QueueWatch;
-/// What a gate asks, which a gate's [`AgentAction`] carries (#4514).
-pub use crate::waits::gate_kind::{GateAsk, PersonGate};
 
 pub(crate) use modes::validate_watch_modes;
 

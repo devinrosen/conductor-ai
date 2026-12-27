@@ -1749,8 +1749,16 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert!(row(&may(false)).ends_with(" (a person's)"), "{}", row(&may(false)));
-        assert!(!row(&may(true)).contains("(a person's)"), "{}", row(&may(true)));
+        assert!(
+            row(&may(false)).ends_with(" (a person's)"),
+            "{}",
+            row(&may(false))
+        );
+        assert!(
+            !row(&may(true)).contains("(a person's)"),
+            "{}",
+            row(&may(true))
+        );
         assert!(!row(&HashMap::new()).contains("(a person's)"));
     }
 

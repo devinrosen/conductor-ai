@@ -2220,7 +2220,11 @@ mod tests {
             for ticket in ["1", "2", "3"] {
                 let may = &of(ticket)["agent_may"];
                 assert_eq!(may["allowed"], night, "{mode} alpha#{ticket}: {may}");
-                assert_eq!(may["reason"].is_null(), night, "{mode} alpha#{ticket}: {may}");
+                assert_eq!(
+                    may["reason"].is_null(),
+                    night,
+                    "{mode} alpha#{ticket}: {may}"
+                );
             }
             assert_eq!(of("1")["agent_may"]["kinds"], json!(["pipeline"]));
             assert_eq!(of("2")["agent_may"]["kinds"], json!([]));
