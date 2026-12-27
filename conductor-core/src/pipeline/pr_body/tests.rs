@@ -259,6 +259,33 @@ fn verification_names_the_commit_a_deferred_device_stage_last_passed_at() {
 }
 
 #[test]
+fn verification_says_a_device_stage_left_to_the_base_branch_didnt_run_on_this_head() {
+    let note = "the device suites didn't run on this head: they run on the base branch \
+                release/x every 3 merges ([queue.branch_suites]), and they last passed for this \
+                PR at 0123456789ab";
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"},
+            {"name": "device: ./sim.sh", "status": "skipped", "summary": note}
+        ], "stages": [
+            {"stage": "build", "status": "pass", "seconds": 3},
+            {"stage": "device", "status": "on_base", "seconds": 0, "note": note,
+             "passed_on": "0123456789abcdef0123456789abcdef01234567"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        format!(
+            "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was \
+             opened:\n\n- build: ok\n`verify-device` was left to the base branch: {note}."
+        )
+    );
+}
+
+#[test]
 fn verification_names_the_early_device_check_and_that_the_full_one_is_still_to_run() {
     let note = "early: ran the early check `./ui-test.sh --only-touched`; the full one \
                 (`./ui-test.sh`) runs at approval";

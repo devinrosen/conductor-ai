@@ -65,6 +65,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             summary,
             defer,
             early,
+            device_on_base,
             passed_suites,
             base,
             repo,
@@ -74,8 +75,20 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             summary,
             defer,
             early,
+            device_on_base,
             passed_suites,
             base,
+            repo.as_deref(),
+            config.as_deref(),
+        ),
+        PipelineCommands::DeviceOnBase {
+            base,
+            proof_files,
+            repo,
+            config,
+        } => handle_device_on_base(
+            &base,
+            proof_files.as_deref(),
             repo.as_deref(),
             config.as_deref(),
         ),
@@ -1151,6 +1164,7 @@ fn handle_quick_check(
         summary: false,
         defer: false,
         early: false,
+        device_on_base: false,
         compute_places: compute_places(),
         passed_suites: None,
         run_id: None,
@@ -1176,8 +1190,9 @@ fn handle_quick_check(
 /// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
-/// schema, 2 for `--defer` or `--early` without `--stage device` or both together, 75 when a check failed on a full disk
-/// (#4449), 143 when a signal cancelled the run.
+/// schema, 2 for `--defer` or `--early` without `--stage device` or both together, or
+/// `--device-on-base` with another stage, `--defer`, `--early` or `--summary`, 75 when a check
+/// failed on a full disk (#4449), 143 when a signal cancelled the run.
 /// `--passed-suites` is checked against the run in `$CONDUCTOR_WORKFLOW_RUN_ID` (#4410).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_verify(
@@ -1185,12 +1200,23 @@ pub fn handle_verify(
     summary: bool,
     defer: bool,
     early: bool,
+    device_on_base: bool,
     passed_suites: Option<String>,
     base: Option<String>,
     repo: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<i32> {
     let stage: Option<pipeline::Stage> = stage.map(Into::into);
+    if device_on_base
+        && (defer || early || summary || stage.is_some_and(|s| s != pipeline::Stage::Device))
+    {
+        eprintln!(
+            "`pipeline verify --device-on-base` goes only with all stages or --stage device, and \
+             not with --defer, --early or --summary: it leaves the device stage of a run to the \
+             base branch"
+        );
+        return Ok(2);
+    }
     if defer && stage != Some(pipeline::Stage::Device) {
         eprintln!(
             "`pipeline verify --defer` needs --stage device: only the device stage is left for \
@@ -1224,6 +1250,7 @@ pub fn handle_verify(
         summary,
         defer,
         early,
+        device_on_base,
         compute_places: compute_places(),
         passed_suites,
         run_id: std::env::var(conductor_core::workflow::step_env::RUN_ID_ENV)
@@ -1245,6 +1272,37 @@ pub fn handle_verify(
             Ok(1)
         }
     }
+}
+
+/// Whether the merge of the PR at `repo` may leave its device suites to the base branch `base`
+/// (#4492), printed as one line of JSON. Exit 0 with an answer, 1 when `proof_files` can't be
+/// read.
+pub fn handle_device_on_base(
+    base: &str,
+    proof_files: Option<&Path>,
+    repo: Option<&Path>,
+    config: Option<&Path>,
+) -> Result<i32> {
+    let files: Vec<String> = match proof_files {
+        None => Vec::new(),
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(text) => text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect(),
+            Err(e) => {
+                eprintln!("device-on-base: {} can't be read: {e}", p.display());
+                return Ok(1);
+            }
+        },
+    };
+    let root = verify_root(repo);
+    let (config, _) = verify_config_path(&root, config);
+    let decision = pipeline::device_on_base_decide(&root, &config, base, &files);
+    println!("{}", serde_json::to_string(&decision)?);
+    Ok(0)
 }
 
 /// Check a verify result on stdin against the schema, and with `record` keep it as the
@@ -1755,7 +1813,7 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, true, false, None, None, None, None).unwrap(),
+                handle_verify(stage, false, true, false, false, None, None, None, None).unwrap(),
                 2,
                 "--defer with {stage:?}"
             );
@@ -1771,7 +1829,7 @@ mod tests {
             Some(VerifyStageArg::Test),
         ] {
             assert_eq!(
-                handle_verify(stage, false, false, true, None, None, None, None).unwrap(),
+                handle_verify(stage, false, false, true, false, None, None, None, None).unwrap(),
                 2,
                 "--early with {stage:?}"
             );
@@ -1782,6 +1840,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 None,
                 None,
                 None,
@@ -1790,6 +1849,44 @@ mod tests {
             .unwrap(),
             2,
             "--early with --defer"
+        );
+    }
+
+    #[test]
+    fn verify_device_on_base_is_refused_with_another_stage_defer_early_or_summary() {
+        for stage in [
+            Some(VerifyStageArg::Lint),
+            Some(VerifyStageArg::Build),
+            Some(VerifyStageArg::Test),
+        ] {
+            assert_eq!(
+                handle_verify(stage, false, false, false, true, None, None, None, None).unwrap(),
+                2,
+                "--device-on-base with {stage:?}"
+            );
+        }
+        let device = Some(VerifyStageArg::Device);
+        for (summary, defer, early) in [
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let stage = if summary { None } else { device };
+            assert_eq!(
+                handle_verify(stage, summary, defer, early, true, None, None, None, None).unwrap(),
+                2,
+                "--device-on-base with summary {summary}, defer {defer}, early {early}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_on_base_refuses_a_proof_files_list_it_cant_read() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing.txt");
+        assert_eq!(
+            handle_device_on_base("main", Some(&missing), Some(d.path()), None).unwrap(),
+            1
         );
     }
 

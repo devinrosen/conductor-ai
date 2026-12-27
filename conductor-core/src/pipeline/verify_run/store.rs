@@ -24,7 +24,9 @@
 //!
 //! A device stage `--defer` left for the end of the review (#4117) keeps its `deferred`
 //! status, note and `passed_on` in the merge. It counts as a pass, and the context ends with a
-//! `DEFERRED:` line naming the commit it last passed on.
+//! `DEFERRED:` line naming the commit it last passed on. A device stage left to the base branch
+//! (`on_base`, #4492) is kept the same way, with an `ON BASE:` line and no `device_pending`
+//! marker: it doesn't have to run before the PR merges.
 
 use std::path::{Path, PathBuf};
 
@@ -354,11 +356,15 @@ pub fn merge(
         let note = own.and_then(|s| s.note.clone());
         let passed_on = own.and_then(|s| s.passed_on.clone());
         let is_deferred = r.passed && own.is_some_and(|s| s.status == "deferred");
+        let is_on_base = r.passed && own.is_some_and(|s| s.status == super::ON_BASE);
         if is_deferred {
             let why = note
                 .clone()
                 .unwrap_or_else(|| "deferred: left for the end of the review".to_string());
-            deferred.push(format!("verify-{stage} {why}"));
+            deferred.push(format!("DEFERRED: verify-{stage} {why}."));
+        } else if is_on_base {
+            let why = note.clone().unwrap_or_default();
+            deferred.push(format!("{}{why}.", super::ON_BASE_LINE));
         }
         if !r.passed {
             fail_text.push_str(&fail_part(&r));
@@ -375,6 +381,8 @@ pub fn merge(
             stage: *stage,
             status: if is_deferred {
                 "deferred"
+            } else if is_on_base {
+                super::ON_BASE
             } else if r.passed {
                 "pass"
             } else {
@@ -401,7 +409,7 @@ pub fn merge(
     let mut context = context_from(&checks, &fail_text, skip.as_deref(), output);
     if passed {
         for d in &deferred {
-            context.push_str(&format!("\nDEFERRED: {d}."));
+            context.push_str(&format!("\n{d}"));
         }
     }
     let (failures, failure_count) = signature(failures.into_iter(), output.max_failures);

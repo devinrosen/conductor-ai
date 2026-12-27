@@ -71,14 +71,14 @@
       "enum": ["lint", "build", "test", "device", "all"]
     },
     "stages": {
-      "description": "Each stage's outcome. `deferred` (a pass) is a device stage left for the end of the review (#4117); its `passed_on` is the commit it last passed on. It may also be a device stage that ran only its early check, `run_early` (#4470), with a note starting `early:`.",
+      "description": "Each stage's outcome. `deferred` (a pass) is a device stage left for the end of the review (#4117); its `passed_on` is the commit it last passed on. It may also be a device stage that ran only its early check, `run_early` (#4470), with a note starting `early:`. `on_base` (a pass) is a device stage left to the base branch's runs of `[queue.branch_suites]` (#4492): nothing ran on this head, its `passed_on` is the commit it last passed on for the PR, and its note says so.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["stage", "status", "seconds"],
         "properties": {
           "stage": { "enum": ["lint", "build", "test", "device"] },
-          "status": { "enum": ["pass", "fail", "not_run", "deferred"] },
+          "status": { "enum": ["pass", "fail", "not_run", "deferred", "on_base"] },
           "seconds": { "type": "integer", "minimum": 0 },
           "note": { "type": "string" },
           "passed_on": { "type": "string" }

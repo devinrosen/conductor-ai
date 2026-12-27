@@ -33,6 +33,11 @@
 #                   from check-pr-ready too: whether the review was withheld, the changed
 #                   review-pipeline files (a JSON array), the PR's link and the head. An unset
 #                   REVIEW_WITHHELD is false: the run's workflow definition is older than it.
+#   DEVICE_ON_BASE_NOTE  device-on-base.sh's device_on_base_note (#4492): when the device suites
+#                   were left to the base branch, a prompt that asks gets a line with it, naming
+#                   the commit they last passed on for the PR and how often the base runs them.
+#                   It doesn't change whether the gate asks. Empty or an unfilled `{{...}}` adds
+#                   nothing.
 #
 # Emits merge_gate_prompt (Markdown, "" when not asking), asked_person ("true" or "false", for
 # sync-base.sh), shown_criteria (the criteria the prompt lists, as a JSON array in a string, for
@@ -85,6 +90,8 @@ fi
 [[ "${PR_URL:-}" =~ ^https://[^[:space:]]+$ ]] && URL="${PR_URL}"
 
 HEAD_SHA="${HEAD_SHA:-}"
+DEVICE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
+case "${DEVICE_NOTE}" in *"{{"*) DEVICE_NOTE="" ;; esac
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
@@ -145,8 +152,10 @@ fi
 # File names come from the PR as well: each is one line of inline code, without backticks.
 OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson withheld "${REVIEW_WITHHELD}" \
   --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" --argjson unv "${UNVERIFIED}" \
-  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
-  [ .criteria[] | select(crit_status == "needs_person") ] as $ask
+  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
+  ($devnote | crit_line(1000)) as $dev
+  | (if $dev == "" then [] else [ "**Device suites:** \($dev).", "" ] end) as $device
+  | [ .criteria[] | select(crit_status == "needs_person") ] as $ask
   | ($ask | length) as $count
   | (if $unv == null then [] else [ $unv.criterion ] end) as $accepting
   | (if $unv == null then [] else
@@ -232,6 +241,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
                                 elif $cut then $how + " (the full text is in the report on the PR)"
                                 else $how end)",
                 "" ]
+          + $device
           + [ "**Approve** to squash-merge. **Reject** to leave the PR open, with your note as the reason. "
               + "Your answer and note are posted on the PR, next to the full verification report."
               + (if $withheld then " A merge of the base branch alone needs no new answer; any other new commit does."
@@ -245,7 +255,9 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
         shown_criteria: "[]",
         accepted_unverified: "[]",
         context: "Asking a person before the merge: the run was started with confirm=true.",
-        merge_gate_prompt: "verify-and-merge posted its verification report on the PR (see the post-verification step). The Summary may have been refreshed from the final diff. Approve to squash-merge, or reject to leave the PR open." }
+        merge_gate_prompt: ("verify-and-merge posted its verification report on the PR (see the post-verification step). The Summary may have been refreshed from the final diff."
+          + (if $dev == "" then "" else " **Device suites:** \($dev)." end)
+          + " Approve to squash-merge, or reject to leave the PR open.") }
     else
       { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
     end

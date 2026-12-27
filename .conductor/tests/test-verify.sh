@@ -379,7 +379,8 @@ assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 # A shim that logs the arguments verify.sh passes and answers with a passing device result;
 # NO_DEFER_HELP drops `--defer` from its help, as a conductor older than 0.39.0 (#4117), and
 # NO_PASSED_HELP drops `--passed-suites`, as a conductor older than 0.45.0 (#4410), and
-# NO_EARLY_HELP drops `--early`, as a conductor older than 0.47.0 (#4470).
+# NO_EARLY_HELP drops `--early`, as a conductor older than 0.47.0 (#4470), and NO_ON_BASE_HELP
+# drops `--device-on-base`, as a conductor older than 0.47.0 (#4492).
 ARGS_CONDUCTOR=$(scratch_dir)
 cat > "$ARGS_CONDUCTOR/conductor" <<'SHIM'
 #!/usr/bin/env bash
@@ -387,6 +388,7 @@ if [ "$3" = "--help" ]; then
   if [ -n "${NO_DEFER_HELP:-}" ]; then echo "Usage: conductor pipeline verify [--stage <STAGE>]"; else echo "Usage: conductor pipeline verify [--stage <STAGE>] [--defer]"; fi
   [ -n "${NO_PASSED_HELP:-}" ] || echo "      --passed-suites <JSON>"
   [ -n "${NO_EARLY_HELP:-}" ] || echo "      --early"
+  [ -n "${NO_ON_BASE_HELP:-}" ] || echo "      --device-on-base"
   exit 0
 fi
 echo "$*" > "$ARGS_LOG"
@@ -438,6 +440,40 @@ assert_exit 0
 assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments"
 assert_stderr_contains "older than 0.47.0"
 assert_stderr_contains "running the full device stage"
+assert_jq '.passed'
+
+case_begin "VERIFY_DEVICE_ON_BASE passes --device-on-base for every stage or the device stage only (#4492)"
+new_repo "$PASSING"
+for v in true 1; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_DEVICE_ON_BASE=$v
+  assert_exit 0
+  assert_eq "pipeline verify --device-on-base" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEVICE_ON_BASE=$v)"
+done
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_DEVICE_ON_BASE=true
+assert_eq "pipeline verify --stage device --device-on-base" "$(cat "$TEST_TMP/args")" "the arguments (device stage)"
+for v in false "" "{{device_on_base}}"; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" "VERIFY_DEVICE_ON_BASE=$v"
+  assert_exit 0
+  assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEVICE_ON_BASE=$v)"
+  case "$STDERR" in *device-on-base*) fail "a warning for VERIFY_DEVICE_ON_BASE=$v: $STDERR" ;; esac
+done
+# Another stage, the summary, a deferral or an early check ignore it: the command refuses those.
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=test VERIFY_DEVICE_ON_BASE=true
+assert_eq "pipeline verify --stage test" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_STAGE=test)"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_DEFER=true VERIFY_DEVICE_ON_BASE=true
+assert_eq "pipeline verify --stage device --defer" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEFER)"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_EARLY=true VERIFY_DEVICE_ON_BASE=true
+assert_eq "pipeline verify --stage device --early" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_EARLY)"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_SUMMARY=1 VERIFY_DEVICE_ON_BASE=true
+assert_eq "pipeline verify --summary" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_SUMMARY)"
+
+case_begin "VERIFY_DEVICE_ON_BASE with a conductor older than 0.47.0 runs the device stage, with a warning (#4492)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" NO_ON_BASE_HELP=1 VERIFY_DEVICE_ON_BASE=true
+assert_exit 0
+assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments"
+assert_stderr_contains "older than 0.47.0"
+assert_stderr_contains "running the device stage instead of leaving it to the base branch"
 assert_jq '.passed'
 
 case_begin "VERIFY_PASSED_SUITES passes --passed-suites to the command (#4410)"

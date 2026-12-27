@@ -73,6 +73,10 @@
 # CHECKS_REPORT, DEVICE_REPORT: acceptance-checks.sh's tables of the checks that ran or were
 # skipped, with why (#4364), shown under "Checks before the verification". Unset, empty or an
 # unfilled `{{...}}` placeholder shows nothing.
+# DEVICE_ON_BASE_NOTE: device-on-base.sh's device_on_base_note (#4492). When the device suites
+# were left to the base branch it is shown there too, as a "Device suites:" line naming how often
+# the base branch runs them and the commit they last passed on for the PR, so the report never
+# reads as if they passed on this head. Unset, empty or an unfilled `{{...}}` shows nothing.
 #
 # A full disk (#4449): when a failed criterion's evidence, or a failed or incomplete check's
 # command or excerpt (of the report, which a SUITE_REPORT is), or CHECKS_REPORT, says `No space
@@ -167,6 +171,8 @@ if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
 fi
 [[ "${CHECKS_REPORT:-}" != "{{"* ]] || CHECKS_REPORT=""
 [[ "${DEVICE_REPORT:-}" != "{{"* ]] || DEVICE_REPORT=""
+DEVICE_ON_BASE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
+case "${DEVICE_ON_BASE_NOTE}" in *"{{"*) DEVICE_ON_BASE_NOTE="" ;; esac
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
   || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"
@@ -248,7 +254,7 @@ trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
 echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg refused "${REFUSED_REASON}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" \
-  --arg checks_report "${CHECKS_REPORT:-}" --arg device_report "${DEVICE_REPORT:-}" "${CRITERIA_JQ_DEFS}"'
+  --arg checks_report "${CHECKS_REPORT:-}" --arg device_report "${DEVICE_REPORT:-}" --arg device_note "${DEVICE_ON_BASE_NOTE}" "${CRITERIA_JQ_DEFS}"'
   # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
   # could forge a pipeline marker. Every agent-written field goes through it (#3989).
   def inert: tostring | gsub("<!--"; "&lt;!--");
@@ -294,7 +300,9 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | inert | gsub("\r?\n"; " ")) | select(length > 0)
    | "### Other defects", "", (.[] | "- \(.)"), ""),
   # Each is a Markdown table built by the script, not by an agent; test and job names are in it.
-  ([$checks_report, $device_report] | map(select(. != "") | inert)
+  # The device suites left to the base branch (#4492): the text from conductor, on one line.
+  (([$checks_report, $device_report] | map(select(. != "") | inert))
+   + (if $device_note == "" then [] else [ "**Device suites:** \($device_note | cell)." ] end)
    | if length == 0 then empty else "### Checks before the verification", "", (.[] | ., "") end),
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",

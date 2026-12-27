@@ -75,8 +75,9 @@ pub const STAGE_NAMES: &[&str] = &["lint", "build", "test", "device", "all"];
 /// The values a check's `status` may take.
 pub const CHECK_STATUSES: &[&str] = &["pass", "fail", "skipped"];
 /// The values a `stages` entry's `status` may take.
-/// `deferred` is a device stage left for the end of a review (#4117), a pass.
-pub const STAGE_STATUSES: &[&str] = &["pass", "fail", "not_run", "deferred"];
+/// `deferred` is a device stage left for the end of a review (#4117), a pass; `on_base` one left
+/// to the base branch's runs (#4492), a pass too.
+pub const STAGE_STATUSES: &[&str] = &["pass", "fail", "not_run", "deferred", "on_base"];
 
 /// Why a result doesn't fit.
 #[derive(Debug, Clone, PartialEq, Eq)]
