@@ -624,6 +624,71 @@ mod tests {
             .wait
     }
 
+    /// Which item a run belongs to, and through which of the item's runs, as literal pairs.
+    #[test]
+    fn a_run_belongs_to_the_nearest_item_run_above_it_first_in_queue_order() {
+        let conn = setup_db();
+        // Overlapping trees: `a1` (item A) has `b1` (item B) below it, and `deep` below that.
+        run(&conn, "a1", "ticket-to-pr", "running", None);
+        run(&conn, "b1", "ticket-to-pr", "running", Some("a1"));
+        run(&conn, "deep", "review", "running", Some("b1"));
+        run(&conn, "a-kid", "review", "running", Some("a1"));
+        let a = queue_item(&conn, "1", "running", Some("a1"), None);
+        let b = queue_item(&conn, "2", "running", Some("b1"), None);
+        // Two items with the same run: the first in queue order wins.
+        run(&conn, "c1", "ticket-to-pr", "running", None);
+        run(&conn, "c-kid", "review", "running", Some("c1"));
+        let c = queue_item(&conn, "3", "running", Some("c1"), None);
+        queue_item(&conn, "4", "running", Some("c1"), None);
+        // An item with a ticket run, a prepare run and a merge run, each with a child.
+        for (id, parent) in [("e1", None), ("pe", None), ("me", None)] {
+            run(&conn, id, "wf", "running", parent);
+            run(&conn, &format!("{id}-kid"), "review", "running", Some(id));
+        }
+        let e = queue_item(&conn, "5", "merging", Some("e1"), Some("me"));
+        crate::queue::edit_item(&conn, &e, |item| item.prepare_run_id = Some("pe".into()))
+            .unwrap();
+        // An item whose run has no row yet, and a finished item.
+        let ghost = queue_item(&conn, "6", "running", Some("ghost"), None);
+        run(&conn, "g1", "ticket-to-pr", "completed", None);
+        run(&conn, "g-kid", "review", "completed", Some("g1"));
+        queue_item(&conn, "7", "merged", Some("g1"), None);
+
+        let items = crate::queue::store::list_live_items(&conn).unwrap();
+        assert_eq!(items.len(), 6, "the finished item isn't live");
+        let seeds: Vec<String> = [
+            "a1", "b1", "deep", "a-kid", "c1", "c-kid", "e1", "e1-kid", "pe", "pe-kid", "me",
+            "me-kid", "ghost", "g1", "g-kid",
+        ]
+        .map(String::from)
+        .into();
+        let ancestry = crate::workflow::RunAncestry::read(&conn, &seeds).unwrap();
+        let data = PageData {
+            items: Some(&items),
+            pools: &[],
+            ancestry: &ancestry,
+        };
+        let of = |run: &str, prepare: bool| data.item_of(&items, run, prepare);
+        let pair = |item: &str, run: &str| Some((item.to_string(), run.to_string()));
+
+        assert_eq!(of("deep", false), pair(&b, "b1"), "nearest item run wins");
+        assert_eq!(of("b1", false), pair(&b, "b1"));
+        assert_eq!(of("a-kid", false), pair(&a, "a1"));
+        assert_eq!(of("a1", false), pair(&a, "a1"));
+        assert_eq!(of("c-kid", false), pair(&c, "c1"), "first in queue order");
+        assert_eq!(of("c1", false), pair(&c, "c1"));
+        assert_eq!(of("e1-kid", false), pair(&e, "e1"));
+        assert_eq!(of("me-kid", false), pair(&e, "me"));
+        assert_eq!(of("me-kid", true), pair(&e, "me"));
+        assert_eq!(of("pe-kid", true), pair(&e, "pe"), "prepare run counts");
+        assert_eq!(of("pe", true), pair(&e, "pe"));
+        assert_eq!(of("pe-kid", false), None, "without prepare, no item");
+        assert_eq!(of("pe", false), None);
+        assert_eq!(of("ghost", false), None, "a run with no row");
+        assert_eq!(of("g-kid", false), None, "a finished item's runs");
+        assert_eq!(of("g1", true), None);
+    }
+
     #[test]
     fn a_merge_held_behind_another_merge_waits_for_it_like_its_item() {
         let conn = setup_db();
