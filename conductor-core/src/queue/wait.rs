@@ -3100,14 +3100,9 @@ mod tests {
     #[test]
     fn an_ignored_ticket_that_left_the_queue_is_accepted_and_named() {
         let f = Fixture::new();
-        let ticket_id = f
-            .conn
-            .query_row(
-                "SELECT ticket_id FROM queue_items WHERE id = ?1",
-                [f.id("alpha#1")],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap();
+        let ticket_id = crate::queue::get_item(&f.conn, &f.id("alpha#1"))
+            .unwrap()
+            .ticket_id;
         remove(&f, "alpha#1");
 
         // Its label, its ticket ULID, and the same ticket named twice: named once.
