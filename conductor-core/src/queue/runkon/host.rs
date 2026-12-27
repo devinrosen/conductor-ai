@@ -9,7 +9,8 @@
 //! # Starts that fail
 //!
 //! Only what passes by itself answers [`QueueError::Transient`], which runkon retries without a
-//! limit: a busy database, and an item that is due another phase than the one it was claimed for.
+//! limit: a busy database, an item that is due another phase than the one it was claimed for, and
+//! a retry that waits a few seconds for the engine of a run that has just ended to finish.
 //! A failure that waiting may fix (`git`, `gh`, a process that didn't start) is counted, and the
 //! item parks at its `max_attempts`th. Any other parks it at once. A ready check that can't start
 //! lets its ticket go on unchecked.
@@ -58,7 +59,7 @@ use crate::queue::priority::{
 };
 use crate::queue::readiness::{evaluate_with, start_held_by_merge, BlockerAnswer};
 use crate::queue::release_wait::waiting_text;
-use crate::queue::run_ops::tree_is_held;
+use crate::queue::run_ops::{tree_hold, tree_is_held, TreeHold};
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
     merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
@@ -1542,6 +1543,17 @@ impl ConductorQueueHost {
                 ))
                 .into_error());
             }
+            // The engine that just ended a run of the tree may still be at work (#4570): wait for
+            // it, so that the resume doesn't race its last writes. runkon tries again at a later
+            // poll, without counting an attempt.
+            let hold = tree_hold(conn, run_id, self.now())
+                .map_err(|e| start_error(e.to_string(), &e))?;
+            if let TreeHold::Finishing { run } = hold {
+                return Err(QueueError::transient(format!(
+                    "run {run} has just ended and its engine is still finishing; \
+                     the retry resumes it at a later poll"
+                )));
+            }
             return self
                 .needs_worktree(conn, &view, "resume its run by hand")
                 .map(|_| ());
@@ -2800,7 +2812,10 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             }
         }
         // A person's retry of an item whose run still goes on (#4501): the run is the item's
-        // again, and a second engine would kill the running step's agent and run it twice.
+        // again, and a second engine would kill the running step's agent and run it twice. A run
+        // that has ended isn't held, whatever its lease (#4570); one whose engine is still
+        // finishing was held back in `prepare_run`, so nothing returns here without a resume
+        // unless a run of the tree is alive.
         let retried = matches!(resume.reason, ResumeReason::Retried { .. });
         if retried && tree_is_held(&conn, run_id, self.now()).map_err(host_error)? {
             tracing::info!("queue: run {run_id} still runs; the retry starts no second process");
