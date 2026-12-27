@@ -564,6 +564,14 @@ pub fn first_errors(log: &str) -> String {
     out.join("\n")
 }
 
+/// The first line of `text` that [`first_errors`] counts as an error (`^error(\[E[0-9]+\])?:`),
+/// without its trailing whitespace (#4513).
+pub(crate) fn first_error_line(text: &str) -> Option<&str> {
+    text.lines()
+        .find(|line| is_error_line(line))
+        .map(str::trim_end)
+}
+
 /// `^error(\[E[0-9]+\])?:`
 fn is_error_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("error") else {
