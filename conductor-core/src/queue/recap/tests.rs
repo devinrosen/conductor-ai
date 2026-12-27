@@ -574,6 +574,28 @@ fn bare() -> Connection {
 }
 
 #[test]
+fn a_run_that_no_longer_exists_has_no_run_time() {
+    let conn = bare();
+    queued_run(
+        &conn,
+        "real",
+        at("2026-12-24T21:00:00Z"),
+        Some(at("2026-12-24T22:00:00Z")),
+    );
+    queued_run(
+        &conn,
+        "gone",
+        at("2026-12-24T22:00:00Z"),
+        Some(at("2026-12-24T23:00:00Z")),
+    );
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute("DELETE FROM workflow_runs WHERE id = 'run-gone'", [])
+        .unwrap();
+    let recap = recap_of(&conn, None);
+    assert_eq!(recap.totals.run_ms, 60 * 60_000, "only the run that exists");
+}
+
+#[test]
 fn old_runs_outside_the_window_are_not_read() {
     let conn = bare();
     let long_ago = at("2026-12-23T00:00:00Z");

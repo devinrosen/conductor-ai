@@ -51,30 +51,12 @@ fn merged_items(
             continue;
         }
         let cost = |run: &Option<String>| run.as_deref().map(|id| run_cost(conn, id)).transpose();
-        let ticket_run = cost(&item.workflow_run_id)?;
-        let prepare_run = cost(&item.prepare_run_id)?;
-        let merge_run = cost(&item.merge_run_id)?;
-        let total = crate::workflow::run_stats::round_cost(
-            [ticket_run, prepare_run, merge_run]
-                .into_iter()
-                .flatten()
-                .sum(),
-        );
-        merged.push((
-            at,
-            RecapMerge {
-                item_id: item.id.clone(),
-                repo: item.repo_slug.clone(),
-                ticket: item.ticket_source_id.clone(),
-                title: item.ticket_title.clone(),
-                pr_number: item.pr_number,
-                merged_at: at.to_rfc3339(),
-                ticket_run_cost_usd: ticket_run.map(round_cents),
-                prepare_run_cost_usd: prepare_run.map(round_cents),
-                merge_run_cost_usd: merge_run.map(round_cents),
-                cost_usd: round_cents(total),
-            },
-        ));
+        let costs = [
+            cost(&item.workflow_run_id)?,
+            cost(&item.prepare_run_id)?,
+            cost(&item.merge_run_id)?,
+        ];
+        merged.push((at, recap_merge(item, at, costs)));
     }
     merged.sort_by(|a, b| (a.0, &a.1.item_id).cmp(&(b.0, &b.1.item_id)));
     Ok(merged.into_iter().map(|(_, m)| m).collect())

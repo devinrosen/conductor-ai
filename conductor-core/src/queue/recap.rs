@@ -379,34 +379,35 @@ fn merged_items(
                 run.as_deref()
                     .map(|id| costs.get(id).copied().unwrap_or(0.0))
             };
-            let ticket_run = cost(&item.workflow_run_id);
-            let prepare_run = cost(&item.prepare_run_id);
-            let merge_run = cost(&item.merge_run_id);
-            let total = crate::workflow::run_stats::round_cost(
-                [ticket_run, prepare_run, merge_run]
-                    .into_iter()
-                    .flatten()
-                    .sum(),
-            );
-            (
-                at,
-                RecapMerge {
-                    item_id: item.id.clone(),
-                    repo: item.repo_slug.clone(),
-                    ticket: item.ticket_source_id.clone(),
-                    title: item.ticket_title.clone(),
-                    pr_number: item.pr_number,
-                    merged_at: at.to_rfc3339(),
-                    ticket_run_cost_usd: ticket_run.map(round_cents),
-                    prepare_run_cost_usd: prepare_run.map(round_cents),
-                    merge_run_cost_usd: merge_run.map(round_cents),
-                    cost_usd: round_cents(total),
-                },
-            )
+            let costs = [
+                cost(&item.workflow_run_id),
+                cost(&item.prepare_run_id),
+                cost(&item.merge_run_id),
+            ];
+            (at, recap_merge(item, at, costs))
         })
         .collect();
     merged.sort_by(|a, b| (a.0, &a.1.item_id).cmp(&(b.0, &b.1.item_id)));
     Ok(merged.into_iter().map(|(_, m)| m).collect())
+}
+
+/// The recap entry of the merged `item`, merged at `at`, from the costs of its ticket, prepare
+/// and merge runs (`None` for a run it doesn't have).
+fn recap_merge(item: &QueueItem, at: DateTime<Utc>, costs: [Option<f64>; 3]) -> RecapMerge {
+    let [ticket_run, prepare_run, merge_run] = costs;
+    let total = crate::workflow::run_stats::round_cost(costs.into_iter().flatten().sum());
+    RecapMerge {
+        item_id: item.id.clone(),
+        repo: item.repo_slug.clone(),
+        ticket: item.ticket_source_id.clone(),
+        title: item.ticket_title.clone(),
+        pr_number: item.pr_number,
+        merged_at: at.to_rfc3339(),
+        ticket_run_cost_usd: ticket_run.map(round_cents),
+        prepare_run_cost_usd: prepare_run.map(round_cents),
+        merge_run_cost_usd: merge_run.map(round_cents),
+        cost_usd: round_cents(total),
+    }
 }
 
 /// The status and end of each of the runs `ids` that exists, by run ID, with one query.
