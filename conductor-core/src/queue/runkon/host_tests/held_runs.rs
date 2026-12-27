@@ -35,29 +35,14 @@ fn retry_outcome(f: &Fixture) -> RetryOutcome {
 
 /// A child run of alpha#1's run, as `status`. Returns it.
 fn add_child(f: &Fixture, status: &str) -> String {
-    let child = crate::new_id();
     let root = f.run_of(1);
-    f.conn
-        .execute(
-            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, \
-             trigger, started_at, parent_workflow_run_id) \
-             SELECT ?1, 'verify', parent_run_id, ?2, 0, 'manual', ?3, id \
-             FROM workflow_runs WHERE id = ?4",
-            rusqlite::params![child, status, f.now.get().to_rfc3339(), root],
-        )
-        .unwrap();
-    child
+    crate::queue::test_setters::add_child_run(&f.conn, &root, status, f.now.get())
 }
 
 /// The engine `engine` holds `run` under a lease that runs out `secs` from now.
 fn hold_with_lease(f: &Fixture, run: &str, engine: &str, secs: i64) {
-    let until = (f.now.get() + Duration::seconds(secs)).to_rfc3339();
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET owner_token = ?2, lease_until = ?3 WHERE id = ?1",
-            [run, engine, until.as_str()],
-        )
-        .unwrap();
+    let until = f.now.get() + Duration::seconds(secs);
+    crate::queue::test_setters::set_run_lease(&f.conn, run, engine, until);
 }
 
 /// alpha#1's run failed at `verify` `ended_ago` seconds ago, and so did a child run of it. Both
@@ -124,13 +109,7 @@ fn a_retry_of_a_root_that_waits_on_a_child_a_live_engine_holds_starts_no_second_
     let f = parked_chain();
     let root = f.run_of(1);
     // The root waits on its child, and its own lease isn't held; the child's engine holds it.
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET status = 'waiting', ended_at = NULL, owner_token = NULL, \
-             lease_until = NULL WHERE id = ?1",
-            [&root],
-        )
-        .unwrap();
+    crate::queue::test_setters::set_run_waiting(&f.conn, &root);
     let child = add_child(&f, "running");
     hold_with_lease(&f, &child, "child-engine", 120);
     assert!(tree_is_held(&f.conn, &root, f.now.get()).unwrap());
@@ -151,13 +130,7 @@ fn a_failed_child_beside_a_running_sibling_keeps_the_tree_held() {
     // A child failed under a lease that hasn't run out; the root waits on its other child, and
     // its own lease isn't held.
     let (f, root, _) = failed_under_lease(94);
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET status = 'waiting', ended_at = NULL, owner_token = NULL, \
-             lease_until = NULL WHERE id = ?1",
-            [&root],
-        )
-        .unwrap();
+    crate::queue::test_setters::set_run_waiting(&f.conn, &root);
     let sibling = add_child(&f, "running");
     hold_with_lease(&f, &sibling, "sibling-engine", 120);
     assert!(tree_is_held(&f.conn, &root, f.now.get()).unwrap());
