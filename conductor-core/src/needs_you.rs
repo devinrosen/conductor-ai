@@ -7,6 +7,8 @@
 //!
 //! It lives outside [`crate::waits`], which stays free of conductor types.
 
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -499,6 +501,90 @@ pub(crate) fn run_about(conn: &Connection, config: &Config, run_id: &str) -> Req
     about
 }
 
+/// [`run_about`] for each of `run_ids`, read in one query: the same ticket (the run's, else its
+/// worktree's) and repo (the run's, else the worktree's, else the ticket's). `config` is
+/// [`run_about`]'s, which reads no setting. A query that fails is logged and leaves the fields
+/// `null`, as [`run_about`] does for a run it can't read.
+pub(crate) fn runs_about(
+    conn: &Connection,
+    _config: &Config,
+    run_ids: &[&str],
+) -> HashMap<String, RequestAbout> {
+    let mut found: HashMap<String, RequestAbout> = run_ids
+        .iter()
+        .map(|id| {
+            let about = RequestAbout {
+                run_id: Some(id.to_string()),
+                ..RequestAbout::default()
+            };
+            (id.to_string(), about)
+        })
+        .collect();
+    if found.is_empty() {
+        return found;
+    }
+    if let Err(e) = read_runs_about(conn, &mut found) {
+        tracing::warn!("looking up {} workflow runs failed: {e}", found.len());
+        for (id, about) in found.iter_mut() {
+            *about = RequestAbout {
+                run_id: Some(id.clone()),
+                ..RequestAbout::default()
+            };
+        }
+    }
+    found
+}
+
+/// Fill `found`, keyed by run id, from the runs, their worktrees, tickets and repos.
+fn read_runs_about(
+    conn: &Connection,
+    found: &mut HashMap<String, RequestAbout>,
+) -> rusqlite::Result<()> {
+    let ids: Vec<&str> = found.keys().map(String::as_str).collect();
+    let ids = serde_json::json!(ids).to_string();
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, r.workflow_name, r.inputs, t.id, t.source_id, t.title, t.url, p.slug
+         FROM json_each(:ids) j
+         CROSS JOIN workflow_runs r ON r.id = j.value
+         LEFT JOIN worktrees w ON w.id = r.worktree_id
+         LEFT JOIN tickets t ON t.id = COALESCE(r.ticket_id, w.ticket_id)
+         LEFT JOIN repos p ON p.id = COALESCE(r.repo_id, w.repo_id, t.repo_id)",
+    )?;
+    let rows = stmt.query_map(rusqlite::named_params! { ":ids": ids }, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, workflow, inputs, ticket_id, source_id, title, url, slug) = row?;
+        let Some(about) = found.get_mut(&id) else {
+            continue;
+        };
+        about.workflow = non_empty(workflow);
+        let inputs: HashMap<String, String> = inputs
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        about.pr_number = inputs
+            .get("pr_number")
+            .and_then(|n| n.trim().parse::<u64>().ok());
+        about.repo = slug;
+        if ticket_id.is_some() {
+            about.ticket = source_id.and_then(non_empty);
+            about.title = title.and_then(non_empty);
+            about.url = url.and_then(non_empty);
+        }
+    }
+    Ok(())
+}
+
 /// An agent run's request is about its worktree's ticket and its repo.
 fn agent_run_about(conn: &Connection, config: &Config, agent_run_id: &str) -> RequestAbout {
     let mut about = RequestAbout::default();
@@ -670,6 +756,66 @@ mod tests {
 
         question(&conn, "a1", "w1", "2026-12-16T12:00:00Z");
         (conn, config)
+    }
+
+    /// What many runs are about, read in one query, is what each is about read on its own, for
+    /// each way a run names its worktree, ticket and repo, or names one that is gone.
+    #[test]
+    fn what_many_runs_are_about_is_what_each_is_about() {
+        let conn = setup_db();
+        let config = Config::default();
+        let t1 = ticket(&conn, "41");
+        crate::test_helpers::insert_test_repo(&conn, "r2", "beta", "/tmp/beta");
+        let syncer = TicketSyncer::new(&conn);
+        syncer
+            .upsert_tickets("r2", &[make_ticket("7", "beta ticket")])
+            .unwrap();
+        let t2 = syncer.get_by_source_id("r2", "7").unwrap().id;
+        crate::test_helpers::insert_test_worktree(&conn, "w2", "r2", "feat-7", "/tmp/ws/feat-7");
+        conn.execute("UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w2'", [&t2])
+            .unwrap();
+        let t1 = t1.as_str();
+        let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 10] = [
+            ("bare", None, None, None),
+            ("worktree", Some("w1"), None, None),
+            ("worktree-ticket", Some("w2"), None, None),
+            ("ticket", None, Some(t1), None),
+            ("ticket-over-worktree", Some("w2"), Some(t1), None),
+            ("repo", None, None, Some("r2")),
+            ("repo-gone", Some("w1"), Some(t1), Some("gone")),
+            ("ticket-gone", None, Some("no-ticket"), None),
+            ("worktree-gone", Some("no-worktree"), None, None),
+            ("repo-over-worktree", Some("w1"), None, Some("r2")),
+        ];
+        for (id, worktree, ticket, repo) in cases {
+            run(&conn, id, "ticket-to-pr", "running", None);
+            conn.execute(
+                "UPDATE workflow_runs SET worktree_id = ?2, ticket_id = ?3, repo_id = ?4 \
+                 WHERE id = ?1",
+                rusqlite::params![id, worktree, ticket, repo],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE workflow_runs SET inputs = '{\"pr_number\":\"12\"}' WHERE id = 'repo';
+             UPDATE workflow_runs SET inputs = 'not json' WHERE id = 'ticket';
+             UPDATE workflow_runs SET workflow_name = '' WHERE id = 'bare';",
+        )
+        .unwrap();
+        let mut ids: Vec<&str> = cases.iter().map(|case| case.0).collect();
+        ids.push("missing");
+        let many = runs_about(&conn, &config, &ids);
+        assert_eq!(many.len(), ids.len());
+        for id in &ids {
+            assert_eq!(many[*id], run_about(&conn, &config, id), "{id}");
+        }
+        assert_eq!(many["repo"].pr_number, Some(12));
+        assert_eq!(many["worktree-ticket"].repo.as_deref(), Some("beta"));
+        assert_eq!(many["worktree-ticket"].ticket.as_deref(), Some("7"));
+        assert_eq!(many["ticket-over-worktree"].ticket.as_deref(), Some("41"));
+        assert_eq!(many["repo-gone"].repo, None);
+        assert_eq!(many["missing"].run_id.as_deref(), Some("missing"));
+        assert!(runs_about(&conn, &config, &[]).is_empty());
     }
 
     #[test]

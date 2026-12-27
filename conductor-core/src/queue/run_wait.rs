@@ -9,18 +9,18 @@
 //! call it (or [`run_wait_for`] for one run) and assemble nothing themselves.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
 use runkon_ops::PoolView;
 use rusqlite::{named_params, Connection};
 
 use super::pool_wait::{held_merge, item_slot_wait, slot_wait};
-use super::store::Stores;
-use super::{list_live_items, QueueItem, QueueState};
+use super::reads::QueueReads;
+use super::{QueueItem, QueueState};
 use crate::error::Result;
 use crate::waits::{
-    person_request_for_run, root_run_id, run_usage_limit, run_wait, ResourceWait, Wait,
+    person_request_for_run, person_request_for_run_with, root_run_id, run_usage_limit, run_wait,
+    ResourceWait, Wait,
 };
 use crate::workflow::{
     get_run_place, ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus,
@@ -38,35 +38,43 @@ struct QueueHolds {
 }
 
 impl QueueHolds {
+    #[cfg(test)]
     fn read(conn: &Connection) -> Result<Self> {
-        let items = list_live_items(conn)?;
-        let pools = Stores::on(conn)?.pool_views(Utc::now())?;
-        let mut tree = conn.prepare(
-            "WITH RECURSIVE down(run_id, depth) AS (
-               SELECT :root, 0
-               UNION ALL
-               SELECT r.id, d.depth + 1
-               FROM workflow_runs r JOIN down d ON r.parent_workflow_run_id = d.run_id
-               WHERE d.depth < 64
-             )
-             SELECT run_id, depth FROM down",
-        )?;
-        // The nearest ancestor wins, and on a tie the first item in queue order.
-        let mut nearest: HashMap<String, (u32, String, String)> = HashMap::new();
+        Self::read_with(conn, &QueueReads::now(conn))
+    }
+
+    /// The holds from the live items and the pools of `reads`. The trees of all the items' runs
+    /// are read in one query.
+    fn read_with(conn: &Connection, reads: &QueueReads<'_>) -> Result<Self> {
+        let items = reads.items()?.to_vec();
+        let pools = reads.views()?.to_vec();
+        let mut roots: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
         for item in &items {
-            let roots = [
+            let own = [
                 &item.workflow_run_id,
                 &item.prepare_run_id,
                 &item.merge_run_id,
             ];
-            for root in roots.into_iter().flatten() {
-                let runs = tree.query_map(named_params! { ":root": root }, |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
-                })?;
-                for run in runs {
-                    let (run_id, depth) = run?;
-                    if nearest.get(&run_id).is_none_or(|(d, ..)| depth < *d) {
-                        nearest.insert(run_id, (depth, item.id.clone(), root.clone()));
+            for root in own.into_iter().flatten() {
+                if seen.insert(root.as_str()) {
+                    roots.push(root.as_str());
+                }
+            }
+        }
+        let trees = run_trees(conn, &roots)?;
+        // The nearest ancestor wins, and on a tie the first item in queue order.
+        let mut nearest: HashMap<String, (u32, String, String)> = HashMap::new();
+        for item in &items {
+            let own = [
+                &item.workflow_run_id,
+                &item.prepare_run_id,
+                &item.merge_run_id,
+            ];
+            for root in own.into_iter().flatten() {
+                for (run_id, depth) in trees.get(root).into_iter().flatten() {
+                    if nearest.get(run_id).is_none_or(|(d, ..)| *depth < *d) {
+                        nearest.insert(run_id.clone(), (*depth, item.id.clone(), root.clone()));
                     }
                 }
             }
@@ -107,6 +115,38 @@ impl QueueHolds {
     }
 }
 
+/// The runs of the tree of each of `roots`, each with its depth under the root, in one query. A
+/// root is in its own tree also when it has no row.
+fn run_trees(conn: &Connection, roots: &[&str]) -> Result<HashMap<String, Vec<(String, u32)>>> {
+    let mut trees: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    if roots.is_empty() {
+        return Ok(trees);
+    }
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE down(root, run_id, depth) AS (
+           SELECT j.value, j.value, 0 FROM json_each(:roots) j
+           UNION ALL
+           SELECT d.root, r.id, d.depth + 1
+           FROM down d CROSS JOIN workflow_runs r ON r.parent_workflow_run_id = d.run_id
+           WHERE d.depth < 64
+         )
+         SELECT root, run_id, depth FROM down",
+    )?;
+    let roots = serde_json::json!(roots).to_string();
+    let rows = stmt.query_map(named_params! { ":roots": roots }, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, u32>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (root, run_id, depth) = row?;
+        trees.entry(root).or_default().push((run_id, depth));
+    }
+    Ok(trees)
+}
+
 /// The slot that a run started outside the queue waits for (#4086).
 fn outside_hold(conn: &Connection, run_id: &str) -> Result<Option<ResourceWait>> {
     let Some(wait) = slot_wait(conn, run_id)? else {
@@ -131,12 +171,8 @@ impl RunWaits {
     /// The queue, read once. A failed read is logged and gives an empty queue, so runs show no
     /// queue hold rather than fail.
     fn holds(&self, conn: &Connection) -> &QueueHolds {
-        self.holds.get_or_init(|| {
-            QueueHolds::read(conn).unwrap_or_else(|e| {
-                tracing::warn!("queue lookup for run waits failed: {e}");
-                QueueHolds::default()
-            })
-        })
+        self.holds
+            .get_or_init(|| holds_or_empty(QueueHolds::read_with(conn, &QueueReads::now(conn))))
     }
 
     /// `run`'s one wait. A finished run can only wait for its usage limit (a failed run that
@@ -146,37 +182,53 @@ impl RunWaits {
     /// is a held `merging` one; else for its usage
     /// limit, if it has one. A failed lookup is logged and leaves that part out.
     pub fn wait(&self, conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wait> {
-        if run.status.is_terminal() {
-            return run_wait(None, run_usage_limit(run));
-        }
-        // A paused tree (#3911) waits for its resume, not for a person: a gate it waits at
-        // stays answerable, and its answer counts after the resume.
-        if let Some(paused) = paused_wait(run) {
-            return run_wait(None, Some(paused));
-        }
-        let person = person_request_for_run(conn, &run.id).unwrap_or_else(|e| {
-            tracing::warn!(
-                run_id = run.id.as_str(),
-                "person_request_for_run failed: {e}"
-            );
-            None
-        });
-        if person.is_some() {
-            return run_wait(person, None);
-        }
-        let hold = match self.holds(conn).hold(conn, &run.id) {
-            Ok(hold) => hold,
-            Err(e) => {
-                tracing::warn!(run_id = run.id.as_str(), "queue hold lookup failed: {e}");
-                None
-            }
-        };
-        run_wait(
-            None,
-            hold.or_else(|| automatic_wait(run))
-                .or_else(|| run_usage_limit(run)),
+        wait_of(
+            conn,
+            run,
+            || person_request_for_run(conn, &run.id),
+            || self.holds(conn),
         )
     }
+}
+
+/// `run`'s one wait, as [`RunWaits::wait`] says, with its person request from `person` and the
+/// queue's holds from `holds`, each asked for only when it is needed.
+fn wait_of<'h>(
+    conn: &Connection,
+    run: &ConductorWorkflowRun,
+    person: impl FnOnce() -> Result<Option<crate::waits::PersonRequest>>,
+    holds: impl FnOnce() -> &'h QueueHolds,
+) -> Option<Wait> {
+    if run.status.is_terminal() {
+        return run_wait(None, run_usage_limit(run));
+    }
+    // A paused tree (#3911) waits for its resume, not for a person: a gate it waits at
+    // stays answerable, and its answer counts after the resume.
+    if let Some(paused) = paused_wait(run) {
+        return run_wait(None, Some(paused));
+    }
+    let person = person().unwrap_or_else(|e| {
+        tracing::warn!(
+            run_id = run.id.as_str(),
+            "person_request_for_run failed: {e}"
+        );
+        None
+    });
+    if person.is_some() {
+        return run_wait(person, None);
+    }
+    let hold = match holds().hold(conn, &run.id) {
+        Ok(hold) => hold,
+        Err(e) => {
+            tracing::warn!(run_id = run.id.as_str(), "queue hold lookup failed: {e}");
+            None
+        }
+    };
+    run_wait(
+        None,
+        hold.or_else(|| automatic_wait(run))
+            .or_else(|| run_usage_limit(run)),
+    )
 }
 
 /// The wait of a run whose tree is paused (#3911): `waiting` on `WaitingOn::Paused`, its own
@@ -230,6 +282,31 @@ fn automatic_wait(run: &ConductorWorkflowRun) -> Option<ResourceWait> {
 /// [`RunWaits::wait`] for one run.
 pub fn run_wait_for(conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wait> {
     RunWaits::new().wait(conn, run)
+}
+
+/// [`run_wait_for`] with the live items and the pools of `reads`, shared with the other readers
+/// of one request.
+pub fn run_wait_for_with(
+    conn: &Connection,
+    reads: &QueueReads<'_>,
+    run: &ConductorWorkflowRun,
+) -> Option<Wait> {
+    let holds = OnceCell::new();
+    wait_of(
+        conn,
+        run,
+        || person_request_for_run_with(conn, reads, &run.id),
+        || holds.get_or_init(|| holds_or_empty(QueueHolds::read_with(conn, reads))),
+    )
+}
+
+/// `read`, or an empty queue when it failed, which is logged: runs then show no queue hold rather
+/// than fail.
+fn holds_or_empty(read: Result<QueueHolds>) -> QueueHolds {
+    read.unwrap_or_else(|e| {
+        tracing::warn!("queue lookup for run waits failed: {e}");
+        QueueHolds::default()
+    })
 }
 
 #[cfg(test)]
@@ -432,6 +509,102 @@ mod tests {
             assert_eq!(holds.owners.get(id).cloned(), want, "{id}");
         }
         assert_eq!(holds.owners["n1cc"].0, inner);
+    }
+
+    /// The owner of each run as the trees were read before (#4498): one query per root of each
+    /// live item, the nearest root winning, then the first item in queue order.
+    fn owners_one_root_at_a_time(conn: &Connection) -> HashMap<String, (String, String)> {
+        let items = crate::queue::list_live_items(conn).unwrap();
+        let mut tree = conn
+            .prepare(
+                "WITH RECURSIVE down(run_id, depth) AS (
+                   SELECT :root, 0
+                   UNION ALL
+                   SELECT r.id, d.depth + 1
+                   FROM workflow_runs r JOIN down d ON r.parent_workflow_run_id = d.run_id
+                   WHERE d.depth < 64
+                 )
+                 SELECT run_id, depth FROM down",
+            )
+            .unwrap();
+        let mut nearest: HashMap<String, (u32, String, String)> = HashMap::new();
+        for item in &items {
+            let roots = [
+                &item.workflow_run_id,
+                &item.prepare_run_id,
+                &item.merge_run_id,
+            ];
+            for root in roots.into_iter().flatten() {
+                let runs = tree
+                    .query_map(named_params! { ":root": root }, |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                    })
+                    .unwrap();
+                for run in runs {
+                    let (run_id, depth) = run.unwrap();
+                    if nearest.get(&run_id).is_none_or(|(d, ..)| depth < *d) {
+                        nearest.insert(run_id, (depth, item.id.clone(), root.clone()));
+                    }
+                }
+            }
+        }
+        nearest
+            .into_iter()
+            .map(|(run_id, (_, item_id, root))| (run_id, (item_id, root)))
+            .collect()
+    }
+
+    #[test]
+    fn the_trees_read_together_give_the_owners_read_one_root_at_a_time() {
+        use crate::queue::set_prepare_run;
+        let conn = setup_db();
+        // Two items whose trees overlap: the second's run is in the first's tree.
+        run(&conn, "a", "ticket-to-pr", "running", None);
+        run(&conn, "a1", "iterate-pr", "running", Some("a"));
+        run(&conn, "a11", "review-pr", "running", Some("a1"));
+        run(&conn, "a111", "review-pr", "running", Some("a11"));
+        let outer = queue_item(&conn, "1", "running", Some("a"), None);
+        queue_item(&conn, "2", "running", Some("a1"), None);
+        // Two items with the same run: the first in queue order wins the tie.
+        run(&conn, "shared", "ticket-to-pr", "running", None);
+        run(&conn, "shared-c", "iterate-pr", "running", Some("shared"));
+        let first = queue_item(&conn, "3", "gated", Some("shared"), None);
+        queue_item(&conn, "4", "gated", Some("shared"), None);
+        // An item with a ticket run, a prepare run and a merge run, and runs under each.
+        run(&conn, "t", "ticket-to-pr", "completed", None);
+        run(&conn, "tc", "iterate-pr", "completed", Some("t"));
+        run(&conn, "p", "prepare-merge", "running", None);
+        run(&conn, "pc", "rebase", "running", Some("p"));
+        run(&conn, "m", "verify-and-merge", "running", None);
+        run(&conn, "mc", "suites", "running", Some("m"));
+        let merging = queue_item(&conn, "5", "merging", Some("t"), Some("m"));
+        set_prepare_run(&conn, &merging, Some("p")).unwrap();
+        // An item whose merge run has no row yet, and a finished item.
+        queue_item(&conn, "6", "merging", Some("no-row"), Some("no-merge-row"));
+        run(&conn, "done", "ticket-to-pr", "completed", None);
+        queue_item(&conn, "7", "merged", Some("done"), None);
+
+        let want = owners_one_root_at_a_time(&conn);
+        let holds = QueueHolds::read(&conn).unwrap();
+        assert_eq!(holds.owners, want);
+        assert_eq!(holds.owners["a"], (outer, "a".to_string()));
+        assert_eq!(holds.owners["a111"].1, "a1");
+        assert_eq!(holds.owners["shared-c"], (first, "shared".to_string()));
+        assert_eq!(holds.owners["pc"], (merging.clone(), "p".to_string()));
+        assert_eq!(holds.owners["mc"], (merging, "m".to_string()));
+        assert!(holds.owners.contains_key("no-merge-row"));
+        assert!(!holds.owners.contains_key("done"));
+
+        // Every run waits on the same with the reads shared as on their own.
+        let reads = QueueReads::now(&conn);
+        for id in ["a", "a1", "a111", "shared-c", "t", "pc", "mc", "done"] {
+            let run = get(&conn, id);
+            assert_eq!(
+                run_wait_for_with(&conn, &reads, &run),
+                run_wait_for(&conn, &run),
+                "{id}"
+            );
+        }
     }
 
     #[test]

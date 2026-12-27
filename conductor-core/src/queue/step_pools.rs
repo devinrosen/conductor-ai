@@ -18,7 +18,7 @@
 //! queue. A step that waits (at a gate, for the usage limit, for a merge ahead) isn't running, and
 //! keeps its own wait reason.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -27,12 +27,13 @@ use runkon_pool::Holder;
 use rusqlite::{named_params, Connection};
 use serde::{Deserialize, Serialize};
 
+use super::reads::QueueReads;
 use super::runkon::item::{CHECK_PHASE, HANDOFF_PHASE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
-use super::store::{find_item, Stores};
+use super::store::{find_item, list_live_items, Stores};
+use super::QueueItem;
 use crate::config::Config;
 use crate::error::Result;
-use crate::needs_you::run_about;
-use crate::waits::root_run_id;
+use crate::needs_you::runs_about;
 use crate::workflow::ANCESTORS_CTE;
 
 /// A running step that holds no place and works under none: `none` in a pool view.
@@ -81,8 +82,43 @@ pub struct StepPools {
 
 impl StepPools {
     /// The places in `views`. A queue item's place counts for the run of its phase: the item's
-    /// ready check, ticket run or merge run.
+    /// ready check, ticket run or merge run. The live items are read once, and only when a queue
+    /// item has a place.
     pub fn read(conn: &Connection, views: &[PoolView]) -> Result<Self> {
+        let items = if has_item_holder(views) {
+            list_live_items(conn)?
+        } else {
+            Vec::new()
+        };
+        Self::read_with(conn, views, &items)
+    }
+
+    /// [`Self::read`] with the pools and the live items of `reads`, which are read at the first
+    /// use and shared with the other readers of one request.
+    pub fn of_reads(conn: &Connection, reads: &QueueReads<'_>) -> Result<Self> {
+        let views = reads.views()?;
+        let items: &[QueueItem] = if has_item_holder(views) {
+            reads.items()?
+        } else {
+            &[]
+        };
+        Self::read_with(conn, views, items)
+    }
+
+    /// [`Self::of_reads`] when `any_active`, else no places, as [`Self::at_if`].
+    pub fn of_reads_if(conn: &Connection, reads: &QueueReads<'_>, any_active: bool) -> Result<Self> {
+        if any_active {
+            Self::of_reads(conn, reads)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// [`Self::read`], with a queue item's place found among the live `items`. An item that isn't
+    /// among them, such as one that has finished since, is read on its own.
+    pub fn read_with(conn: &Connection, views: &[PoolView], items: &[QueueItem]) -> Result<Self> {
+        let live: HashMap<&str, &QueueItem> =
+            items.iter().map(|item| (item.id.as_str(), item)).collect();
         let mut pools = Self::default();
         for view in views.iter().filter(|view| !view.is_pattern) {
             let pool = view.key.to_string();
@@ -100,7 +136,11 @@ impl StepPools {
                         }
                     }
                     Holder::QueueItem { item_id, phase } if holds => {
-                        if let Some(root) = phase_run(conn, item_id, phase)? {
+                        let run = match live.get(item_id.as_str()) {
+                            Some(item) => phase_run_of(item, phase),
+                            None => phase_run(conn, item_id, phase)?,
+                        };
+                        if let Some(root) = run {
                             pools.trees.insert(root, pool.clone());
                         }
                     }
@@ -154,6 +194,32 @@ impl StepPools {
         Ok(ancestor.or_else(|| self.trees.get(root)).cloned())
     }
 
+    /// Find the ancestry of each of `run_ids` that isn't known yet, in one query, so that
+    /// [`Self::pool_of`] asks the database nothing for them.
+    pub fn prefetch(&self, conn: &Connection, run_ids: &[&str]) -> Result<()> {
+        if self.held.is_empty() && self.trees.is_empty() {
+            // `pool_of` needs no ancestry then.
+            return Ok(());
+        }
+        let missing: Vec<&str> = {
+            let cache = self.ancestry.lock().unwrap_or_else(PoisonError::into_inner);
+            run_ids
+                .iter()
+                .copied()
+                .filter(|id| !cache.contains_key(*id))
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let found = ancestors_of_many(conn, &missing)?;
+        self.ancestry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(found);
+        Ok(())
+    }
+
     /// [`ancestors`] of `run_id`, found once.
     fn ancestry(&self, conn: &Connection, run_id: &str) -> Result<Vec<String>> {
         let cache = || self.ancestry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -164,6 +230,15 @@ impl StepPools {
         cache().insert(run_id.to_string(), up.clone());
         Ok(up)
     }
+}
+
+/// Whether a queue item has a place in one of `views`, so that the live items are needed.
+fn has_item_holder(views: &[PoolView]) -> bool {
+    views
+        .iter()
+        .filter(|view| !view.is_pattern)
+        .flat_map(|view| &view.holders)
+        .any(|held| matches!(held.holder, Holder::QueueItem { .. }))
 }
 
 /// The pools as they are at `now`.
@@ -196,6 +271,12 @@ pub type UnpooledKey = (String, String, String);
 /// left out: its child runs' steps are the ones that run.
 pub fn unpooled_keys(conn: &Connection, views: &[PoolView]) -> Result<Vec<UnpooledKey>> {
     let pools = StepPools::read(conn, views)?;
+    unpooled_keys_in(conn, &pools)
+}
+
+/// [`unpooled_keys`] with the places of `pools`. The ancestry of every running run is read in
+/// one query.
+fn unpooled_keys_in(conn: &Connection, pools: &StepPools) -> Result<Vec<UnpooledKey>> {
     let mut stmt = conn.prepare(
         "SELECT s.workflow_run_id, s.step_name, COALESCE(s.started_at, r.started_at)
          FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id
@@ -215,6 +296,8 @@ pub fn unpooled_keys(conn: &Connection, views: &[PoolView]) -> Result<Vec<Unpool
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let run_ids: Vec<&str> = running.iter().map(|key| key.0.as_str()).collect();
+    pools.prefetch(conn, &run_ids)?;
     let mut out = Vec::new();
     for key in running {
         if pools.pool_of(conn, &key.0, &key.1)?.is_none() {
@@ -236,21 +319,58 @@ pub fn unpooled_keys_at(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<Unp
 
 /// [`unpooled_keys`], each with the repo, ticket and workflow it is for.
 pub fn unpooled_steps(conn: &Connection, views: &[PoolView]) -> Result<Vec<UnpooledStep>> {
-    let config = Config::default();
-    unpooled_keys(conn, views)?
+    let pools = StepPools::read(conn, views)?;
+    unpooled_steps_in(conn, &pools)
+}
+
+/// [`unpooled_steps`] with the pools and the live items of `reads`, shared with the other
+/// readers of one request.
+pub fn unpooled_steps_with(conn: &Connection, reads: &QueueReads<'_>) -> Result<Vec<UnpooledStep>> {
+    let pools = StepPools::of_reads(conn, reads)?;
+    unpooled_steps_in(conn, &pools)
+}
+
+/// [`unpooled_steps`] with the places of `pools`. The roots of the steps' runs and what each
+/// root is about are read once for all of them.
+fn unpooled_steps_in(conn: &Connection, pools: &StepPools) -> Result<Vec<UnpooledStep>> {
+    let keys = unpooled_keys_in(conn, pools)?;
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run_ids: Vec<&str> = keys.iter().map(|key| key.0.as_str()).collect();
+    let ancestry = ancestors_of_many(conn, &run_ids)?;
+    // A run's root is the last of its ancestry, else the run itself (one with no row).
+    let root_of = |run_id: &str| -> String {
+        ancestry
+            .get(run_id)
+            .and_then(|up| up.last())
+            .map_or_else(|| run_id.to_string(), String::clone)
+    };
+    let mut roots: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for key in &keys {
+        let root = root_of(&key.0);
+        if seen.insert(root.clone()) {
+            roots.push(root);
+        }
+    }
+    let root_ids: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let about = runs_about(conn, &Config::default(), &root_ids);
+    Ok(keys
         .into_iter()
         .map(|(run_id, step, since)| {
-            let about = run_about(conn, &config, &root_run_id(conn, &run_id)?);
-            Ok(UnpooledStep {
+            let root = root_of(&run_id);
+            let about = about.get(&root).cloned().unwrap_or_default();
+            UnpooledStep {
                 repo: about.repo,
                 ticket: about.ticket,
                 workflow: about.workflow.unwrap_or_default(),
                 run_id,
                 step,
                 since,
-            })
+            }
         })
-        .collect()
+        .collect())
 }
 
 /// [`unpooled_steps`] with the pools as they are now. A database whose pools can't be read is
@@ -274,19 +394,60 @@ pub(super) fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> 
     Ok(ids)
 }
 
+/// The ancestry of each of `run_ids`, as [`ancestors`] finds it, in one query: the run first, its
+/// root last. A run with no row has an empty one.
+pub fn ancestors_of_many(
+    conn: &Connection,
+    run_ids: &[&str],
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut found: HashMap<String, Vec<String>> = run_ids
+        .iter()
+        .map(|id| (id.to_string(), Vec::new()))
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let ids: Vec<&str> = found.keys().map(String::as_str).collect();
+    let ids = serde_json::json!(ids).to_string();
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE up(start, id, parent, depth) AS (
+           SELECT j.value, r.id, r.parent_workflow_run_id, 0
+           FROM json_each(:ids) j CROSS JOIN workflow_runs r ON r.id = j.value
+           UNION ALL
+           SELECT u.start, r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM up u CROSS JOIN workflow_runs r ON r.id = u.parent
+           WHERE u.depth < 64
+         )
+         SELECT start, id FROM up ORDER BY start, depth",
+    )?;
+    let rows = stmt.query_map(named_params! { ":ids": ids }, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (start, id) = row?;
+        found.entry(start).or_default().push(id);
+    }
+    Ok(found)
+}
+
 /// The run of the item `item_id`'s phase `phase`, which works under the item's place.
 pub(super) fn phase_run(conn: &Connection, item_id: &str, phase: &str) -> Result<Option<String>> {
     let Some(item) = find_item(conn, item_id)? else {
         return Ok(None);
     };
-    Ok(match phase {
-        CHECK_PHASE => item.check.and_then(|check| check.run_id),
+    Ok(phase_run_of(&item, phase))
+}
+
+/// The run of `item`'s phase `phase`, which works under the item's place.
+pub(super) fn phase_run_of(item: &QueueItem, phase: &str) -> Option<String> {
+    match phase {
+        CHECK_PHASE => item.check.as_ref().and_then(|check| check.run_id.clone()),
         // While the item is in the `handoff` phase (#4076), its run is the hand-off's workflow's.
-        RUN_PHASE | HANDOFF_PHASE => item.workflow_run_id,
-        PREPARE_PHASE => item.prepare_run_id,
-        MERGE_PHASE => item.merge_run_id,
+        RUN_PHASE | HANDOFF_PHASE => item.workflow_run_id.clone(),
+        PREPARE_PHASE => item.prepare_run_id.clone(),
+        MERGE_PHASE => item.merge_run_id.clone(),
         _ => None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +658,148 @@ mod tests {
                 .as_deref(),
             Some("simulator")
         );
+    }
+
+    #[test]
+    fn the_ancestry_of_many_runs_is_that_of_each() {
+        let db = db();
+        db.running_run("a", "ticket-to-pr", None);
+        db.running_run("b", "iterate-pr", Some("a"));
+        db.running_run("c", "review-pr", Some("b"));
+        db.running_run("d", "ticket-to-pr", None);
+        // A child whose parent row is gone.
+        db.running_run("orphan", "review-pr", Some("gone"));
+        let ids = ["c", "b", "a", "d", "orphan", "missing", "c"];
+        let many = ancestors_of_many(&db.conn, &ids).unwrap();
+        assert_eq!(many.len(), 6);
+        for id in ids {
+            assert_eq!(many[id], ancestors(&db.conn, id).unwrap(), "{id}");
+        }
+        assert_eq!(many["c"], ["c", "b", "a"]);
+        assert!(many["missing"].is_empty());
+        assert!(ancestors_of_many(&db.conn, &[]).unwrap().is_empty());
+    }
+
+    /// The pool of each step, from the live items read once, is the pool found by reading each
+    /// queue item's place on its own and each run's ancestry on its own.
+    #[test]
+    fn places_from_the_live_items_are_those_read_one_by_one() {
+        let db = db();
+        let agent = PoolKey::new(AGENT_POOL);
+        // A queue item's ticket run, with a child, works under the item's agent place.
+        let running = insert_item(&db.conn, "r1", "1");
+        db.running_run("t1", "ticket-to-pr", None);
+        db.running_run("t1c", "iterate-pr", Some("t1"));
+        crate::queue::set_run(&db.conn, &running, "t1").unwrap();
+        assert!(db.take(&agent, Holder::queue_item(&running, RUN_PHASE)));
+        // A merge run under its item's merge place, and a step of it that holds `compute`.
+        let merging = insert_item(&db.conn, "r1", "2");
+        db.running_run("m1", "verify-and-merge", None);
+        db.running_run("m1c", "suites", Some("m1"));
+        set_merge_run(&db.conn, &merging, Some("m1")).unwrap();
+        assert!(db.take(&merge_pool("alpha", "main"), Holder::queue_item(&merging, MERGE_PHASE)));
+        assert!(db.take(&PoolKey::new(COMPUTE_POOL), Holder::run("m1", "merged-suites")));
+        // A finished item that still has a place: it is read on its own.
+        let merged = insert_item(&db.conn, "r1", "3");
+        db.running_run("old", "ticket-to-pr", None);
+        crate::queue::set_run(&db.conn, &merged, "old").unwrap();
+        let lane = PoolKey::new("merge:gamma/main");
+        assert!(db.take(&lane, Holder::queue_item(&merged, RUN_PHASE)));
+        let state = crate::queue::QueueState::Merged;
+        crate::queue::set_state(&db.conn, &merged, state, None).unwrap();
+        // A place of an item that isn't queued at all.
+        let gone = PoolKey::new("merge:beta/main");
+        assert!(db.take(&gone, Holder::queue_item("01NOSUCHITEM", MERGE_PHASE)));
+        // A run outside the queue, with a child.
+        db.running_run("o1", "review-pr", None);
+        db.running_run("o1c", "review-pr", Some("o1"));
+        assert!(db.take(&PoolKey::new("simulator"), Holder::run("o1", "tests")));
+
+        let views = db.views();
+        let together = StepPools::read(&db.conn, &views).unwrap();
+        let one_by_one = StepPools::read_with(&db.conn, &views, &[]).unwrap();
+        let prefetched = StepPools::read(&db.conn, &views).unwrap();
+        let runs = ["t1", "t1c", "m1", "m1c", "old", "o1", "o1c", "missing"];
+        prefetched.prefetch(&db.conn, &runs).unwrap();
+        for run in runs {
+            for step in ["implement", "merged-suites", "tests", "other"] {
+                let want = one_by_one.pool_of(&db.conn, run, step).unwrap();
+                let got = together.pool_of(&db.conn, run, step).unwrap();
+                assert_eq!(got, want, "{run} {step}");
+                let got = prefetched.pool_of(&db.conn, run, step).unwrap();
+                assert_eq!(got, want, "{run} {step}, prefetched");
+            }
+        }
+        assert_eq!(
+            together.pool_of(&db.conn, "t1c", "x").unwrap().as_deref(),
+            Some(AGENT_POOL)
+        );
+        assert_eq!(
+            together.pool_of(&db.conn, "old", "x").unwrap().as_deref(),
+            Some("merge:gamma/main")
+        );
+    }
+
+    /// The unpooled steps, with what each root run is about read for all of them, are those
+    /// found by reading each step's root and what it is about on its own.
+    #[test]
+    fn unpooled_steps_are_those_read_one_by_one() {
+        let db = db();
+        let config = Config::default();
+        db.conn
+            .execute_batch(
+                "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+                 VALUES ('repo1', 'alpha', '/nonexistent', 'https://example.test', '/tmp', '2024-01-01');
+                 INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+                 VALUES ('wt1', 'repo1', 'feat-1', 'feat/1', '/nonexistent/wt1', 'active', '2024-01-01');",
+            )
+            .unwrap();
+        db.running_run("r1", "ticket-to-pr", None);
+        db.running_run("r1c", "iterate-pr", Some("r1"));
+        db.running_run("r1cc", "review-pr", Some("r1c"));
+        db.running_run("r2", "review-pr", None);
+        db.running_run("r3", "quick-fix", None);
+        db.conn
+            .execute_batch(
+                "UPDATE workflow_runs SET worktree_id = 'wt1' WHERE id = 'r1';
+                 UPDATE workflow_runs SET repo_id = 'repo1' WHERE id = 'r2';
+                 UPDATE workflow_runs SET repo_id = 'gone' WHERE id = 'r3';",
+            )
+            .unwrap();
+        db.step("r1", "plan", "2026-12-21T10:00:00Z");
+        db.step("r1c", "fix", "2026-12-21T10:01:00Z");
+        db.step("r1cc", "review", "2026-12-21T10:02:00Z");
+        db.step("r2", "lint", "2026-12-21T10:03:00Z");
+        db.step("r3", "build", "2026-12-21T10:04:00Z");
+        // A child whose parent row is gone is its own root.
+        db.running_run("orphan", "review-pr", Some("gone"));
+        db.step("orphan", "check", "2026-12-21T10:05:00Z");
+        assert!(db.take(&PoolKey::new("simulator"), Holder::run("r2", "tests")));
+
+        let views = db.views();
+        let got = unpooled_steps(&db.conn, &views).unwrap();
+        let want: Vec<UnpooledStep> = unpooled_keys(&db.conn, &views)
+            .unwrap()
+            .into_iter()
+            .map(|(run_id, step, since)| {
+                let root = crate::waits::root_run_id(&db.conn, &run_id).unwrap();
+                let about = crate::needs_you::run_about(&db.conn, &config, &root);
+                UnpooledStep {
+                    repo: about.repo,
+                    ticket: about.ticket,
+                    workflow: about.workflow.unwrap_or_default(),
+                    run_id,
+                    step,
+                    since,
+                }
+            })
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0].repo.as_deref(), Some("alpha"));
+        assert_eq!(got[2].workflow, "ticket-to-pr");
+        let reads = QueueReads::at(&db.conn, crate::test_helpers::t0());
+        assert_eq!(unpooled_steps_with(&db.conn, &reads).unwrap(), got);
     }
 
     #[test]

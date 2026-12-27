@@ -120,6 +120,7 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod reads;
 pub mod recap;
 pub mod recheck;
 pub mod release_wait;
@@ -197,7 +198,8 @@ pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
     ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
 };
-pub use run_wait::{paused_wait, run_wait_for, RunWaits};
+pub use reads::QueueReads;
+pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunWaits};
 pub use runner::{DiskHold, RunnerStatus};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_done_since, list_live_items, live_item_for_ticket,

@@ -1,0 +1,427 @@
+//! How many statements `GET /api/workflows/runs/{id}`, `GET /api/pools` and
+//! `GET /api/pool-assignments` run (#4498): at most a fixed number, the same with 5 as with 50
+//! steps or places. The statements of opening a connection aren't counted, and neither are those
+//! runkon-http runs on its own threads for the pool list.
+//!
+//! The last test checks that the run detail is what the single-run functions give, for every run
+//! of the queue fixture.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use chrono::{DateTime, Utc};
+use conductor_core::config::Config;
+use conductor_core::db::{open_database, open_database_read_only, with_statement_sink};
+use conductor_core::queue::pools::open_pools;
+use conductor_core::queue::step_pools::StepPools;
+use conductor_core::queue::{self, QueueState};
+use conductor_core::test_helpers::queue_fixture as fx;
+use conductor_core::test_helpers::{
+    insert_test_wf_run, insert_test_wf_step, insert_test_worktree, open_test_db_file,
+};
+use conductor_server::checks::with_checks;
+use conductor_server::fallback::app_router;
+use conductor_server::state::AppState;
+use conductor_server::{pool_assignments, pools};
+use http_body_util::BodyExt;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+conductor_core::isolate_test_home!();
+
+const PORT: u16 = 3000;
+const HOST: &str = "localhost:3000";
+const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
+const POOLS: &str = "/api/pools";
+const ASSIGNMENTS: &str = "/api/pool-assignments";
+
+/// The most statements each route may run.
+const RUN_DETAIL_LIMIT: u64 = 25;
+const POOLS_LIMIT: u64 = 20;
+const ASSIGNMENTS_LIMIT: u64 = 20;
+
+/// A database file, seeded, and the server's state on it.
+struct Db {
+    _dir: tempfile::TempDir,
+    state: AppState,
+    path: PathBuf,
+}
+
+impl Db {
+    /// A database that `seed` fills at `now`.
+    fn new(seed: impl FnOnce(&Connection, DateTime<Utc>)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&path);
+        seed(&conn, Utc::now());
+        let state = AppState::new(conn, Config::default(), path.clone(), 64);
+        Db {
+            _dir: dir,
+            state,
+            path,
+        }
+    }
+
+    /// The app, wired as in `main.rs`.
+    fn app(&self) -> Router {
+        let bind = [127, 0, 0, 1].into();
+        let config = pools::http_config(bind, PORT, &[]).unwrap();
+        let pool_ops = open_pools(&self.path).unwrap();
+        let routes = pools::router(pool_ops, &self.path, config.clone(), None)
+            .merge(pool_assignments::router(None));
+        with_checks(
+            app_router().merge(routes),
+            &config,
+            None,
+            PORT,
+            self.state.timings.clone(),
+        )
+        .with_state(self.state.clone())
+    }
+
+    /// The JSON answer to `GET path`, which must succeed.
+    async fn get(&self, path: &str) -> Value {
+        let request = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let response = self.app().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(status, 200, "GET {path}: {text}");
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("GET {path}: {e}: {text}"))
+    }
+
+    /// The statements the one request to `route` ran, less `opens`.
+    fn statements(&self, route: &str, opens: u64) -> u64 {
+        let stats = self.state.timings.route(route, "GET").expect("the route was asked");
+        assert_eq!(stats.count(), 1, "{route} was asked once");
+        stats.statements.max() - opens
+    }
+
+    /// The statements one open of the database runs, by `open`.
+    fn opens<T>(&self, open: impl FnOnce(&Path) -> T) -> u64 {
+        let sink = Arc::new(AtomicU64::new(0));
+        let conn = with_statement_sink(&sink, || open(&self.path));
+        drop(conn);
+        sink.load(Ordering::Relaxed)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Seeding
+// ---------------------------------------------------------------------------------------
+
+/// A pool key or holder from its JSON, for a crate without runkon-pool.
+fn from_json<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+fn run_holder(run_id: &str, step: &str) -> Value {
+    json!({"kind": "run", "run_id": run_id, "step": step})
+}
+
+fn item_holder(item_id: &str, phase: &str) -> Value {
+    json!({"kind": "queue_item", "item_id": item_id, "phase": phase})
+}
+
+/// `holder` has a place in `pool`.
+fn take(conn: &Connection, pool: &str, holder: Value, now: DateTime<Utc>) {
+    let key = from_json(json!(pool));
+    let holder = from_json(holder);
+    queue::take_place_at(conn, &key, &holder, now);
+}
+
+/// `holder` waits for a place in `pool`.
+fn join(conn: &Connection, pool: &str, holder: Value, now: DateTime<Utc>) {
+    let key = from_json(json!(pool));
+    let holder = from_json(holder);
+    queue::join_pool_at(conn, &key, &holder, now);
+}
+
+/// A run of `workflow` with `status`, under `parent` if given, in the worktree `w1`.
+fn run(conn: &Connection, id: &str, workflow: &str, status: &str, parent: Option<&str>) {
+    insert_test_wf_run(conn, id, workflow, status, None);
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?2, worktree_id = 'w1' WHERE id = ?1",
+        rusqlite::params![id, parent],
+    )
+    .unwrap();
+}
+
+fn step(conn: &Connection, run_id: &str, name: &str, status: &str, position: i64) {
+    let id = format!("{run_id}-{name}");
+    let started = "2026-12-21T10:00:00Z";
+    insert_test_wf_step(
+        conn, &id, run_id, name, "actor", status, position, started, None, None,
+    );
+}
+
+/// A live queue item `label` whose ticket run `run_id` is running. Returns the item's ID.
+fn queued_run(conn: &Connection, label: &str, run_id: &str) -> String {
+    let item = queue::insert_item(conn, "r1", label);
+    run(conn, run_id, "ticket-to-pr", "running", None);
+    queue::set_run(conn, &item, run_id).unwrap();
+    queue::set_state(conn, &item, QueueState::Running, None).unwrap();
+    item
+}
+
+/// The repo `r1` (made by the first queue item) and its worktree `w1`.
+fn worktree(conn: &Connection) {
+    queue::insert_item(conn, "r1", "first");
+    insert_test_worktree(conn, "w1", "r1", "feat-1", "/nonexistent/w1");
+}
+
+/// `n` places taken or waited for, of every kind of holder: a queue item for its run, a queue
+/// item's run, a child run of one, a run started outside the queue, and a waiting outside run.
+/// Each queue item's run has a running step, and a fifth as many runs outside the queue have a
+/// running step in no pool.
+fn places(conn: &Connection, n: usize, now: DateTime<Utc>) {
+    worktree(conn);
+    for i in 0..n {
+        match i % 5 {
+            0 => {
+                let run_id = format!("item-run-{i}");
+                let item = queued_run(conn, &format!("q{i}"), &run_id);
+                take(conn, "agent", item_holder(&item, "run"), now);
+                step(conn, &run_id, "implement", "running", 0);
+                // A run of its own in no pool.
+                let free = format!("free-{i}");
+                run(conn, &free, "review-pr", "running", None);
+                step(conn, &free, "lint", "running", 0);
+            }
+            1 => {
+                let run_id = format!("item-run-{i}");
+                queued_run(conn, &format!("q{i}"), &run_id);
+                take(conn, "compute", run_holder(&run_id, "verify"), now);
+                step(conn, &run_id, "verify", "running", 0);
+            }
+            2 => {
+                let run_id = format!("item-run-{i}");
+                queued_run(conn, &format!("q{i}"), &run_id);
+                let child = format!("child-{i}");
+                run(conn, &child, "iterate-pr", "running", Some(&run_id));
+                take(conn, "simulator", run_holder(&child, "tests"), now);
+                step(conn, &child, "tests", "running", 0);
+            }
+            3 => {
+                let outside = format!("outside-{i}");
+                run(conn, &outside, "review-pr", "running", None);
+                take(conn, "compute", run_holder(&outside, "build"), now);
+                step(conn, &outside, "build", "running", 0);
+            }
+            _ => {
+                let outside = format!("waiting-{i}");
+                run(conn, &outside, "review-pr", "waiting", None);
+                join(conn, "agent", run_holder(&outside, "implement"), now);
+            }
+        }
+    }
+}
+
+/// The run `main-run` of a live queue item, with `n` steps: a third running, each with a place
+/// or waiting for one, the rest completed or failed. A fifth as many other live items hold a
+/// place for their run, and the run has a child.
+fn run_with_steps(conn: &Connection, n: usize, now: DateTime<Utc>) {
+    worktree(conn);
+    queued_run(conn, "main", "main-run");
+    run(conn, "main-child", "iterate-pr", "running", Some("main-run"));
+    for j in 0..n {
+        let name = format!("step-{j}");
+        let position = i64::try_from(j).unwrap();
+        match j % 3 {
+            0 => {
+                step(conn, "main-run", &name, "running", position);
+                if j % 2 == 0 {
+                    take(conn, "compute", run_holder("main-run", &name), now);
+                } else {
+                    join(conn, "agent", run_holder("main-run", &name), now);
+                }
+            }
+            1 => step(conn, "main-run", &name, "completed", position),
+            _ => step(conn, "main-run", &name, "failed", position),
+        }
+    }
+    for k in 0..n.div_ceil(5) {
+        let run_id = format!("other-run-{k}");
+        let item = queued_run(conn, &format!("other{k}"), &run_id);
+        take(conn, "agent", item_holder(&item, "run"), now);
+    }
+}
+
+/// A live assignment: `review-pr` runs started outside the queue use the agents' pool for two
+/// hours.
+fn assign_review_runs(conn: &Connection, now: DateTime<Utc>) {
+    use conductor_core::queue::assignments::{assign, AssignRequest, RunsChoice};
+    let request = AssignRequest {
+        workflow: "review-pr".to_string(),
+        pool: "agent".to_string(),
+        repo: None,
+        runs: Some(RunsChoice::Outside),
+        capacity: None,
+        for_: Some("2h".to_string()),
+    };
+    assign(conn, &Config::default().queue, &request, now).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// The counts
+// ---------------------------------------------------------------------------------------
+
+/// Assert that `counts`, one per size, are at most `limit` and all equal.
+fn assert_bounded(route: &str, limit: u64, counts: &[(usize, u64)]) {
+    for (size, count) in counts {
+        assert!(
+            *count <= limit,
+            "{route} ran {count} statements with {size}, more than {limit}: {counts:?}"
+        );
+    }
+    let first = counts[0].1;
+    assert!(
+        counts.iter().all(|(_, count)| *count == first),
+        "{route} ran a number of statements that grows: {counts:?} (size, statements)"
+    );
+    println!("{route}: {counts:?} (size, statements)");
+}
+
+#[tokio::test]
+async fn the_run_detail_runs_a_bounded_number_of_statements() {
+    let mut counts = Vec::new();
+    for n in [5, 50] {
+        let db = Db::new(|conn, now| run_with_steps(conn, n, now));
+        let detail = db.get("/api/workflows/runs/main-run").await;
+        let active = detail["active_steps"].as_array().map_or(0, Vec::len);
+        assert_eq!(active, n.div_ceil(3), "{detail}");
+        // The run detail uses the server's own connection: it opens none.
+        counts.push((n, db.statements(RUN_DETAIL, 0)));
+    }
+    assert_bounded(RUN_DETAIL, RUN_DETAIL_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_pool_list_runs_a_bounded_number_of_statements() {
+    let mut counts = Vec::new();
+    for n in [5, 50] {
+        let db = Db::new(|conn, now| places(conn, n, now));
+        let list = db.get(POOLS).await;
+        let unpooled = list["unpooled"].as_array().map_or(0, Vec::len);
+        assert_eq!(unpooled, n.div_ceil(5), "{list}");
+        let opens = db.opens(|path| open_database_read_only(path).unwrap());
+        counts.push((n, db.statements(POOLS, opens)));
+    }
+    assert_bounded(POOLS, POOLS_LIMIT, &counts);
+}
+
+#[tokio::test]
+async fn the_pool_assignments_run_a_bounded_number_of_statements() {
+    let mut counts = Vec::new();
+    for n in [5, 50] {
+        let db = Db::new(|conn, now| {
+            places(conn, n, now);
+            assign_review_runs(conn, now);
+        });
+        let list = db.get(ASSIGNMENTS).await;
+        assert!(list["assignments"].is_array(), "{list}");
+        let opens = db.opens(|path| open_database(path).unwrap());
+        counts.push((n, db.statements(ASSIGNMENTS, opens)));
+    }
+    assert_bounded(ASSIGNMENTS, ASSIGNMENTS_LIMIT, &counts);
+}
+
+// ---------------------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------------------
+
+/// What the route answers for the run `id`, built from the functions that read one thing at a
+/// time: each step's pool from the pools read per queue item and per run, and the run's wait.
+fn detail_one_by_one(db: &Db, id: &str) -> Value {
+    let conn = open_database(&db.path).unwrap();
+    let run = conductor_core::workflow::get_workflow_run(&conn, id)
+        .unwrap()
+        .unwrap();
+    let gates = conductor_core::workflow::gates_to_report(&conn, &run).unwrap();
+    let steps = if run.status.is_terminal() {
+        Vec::new()
+    } else {
+        conductor_core::workflow::get_active_steps_for_runs(&conn, &[id])
+            .unwrap()
+            .remove(id)
+            .unwrap_or_default()
+    };
+    let mut detail = serde_json::Map::new();
+    if !gates.is_empty() {
+        detail.insert("waiting_gates".into(), serde_json::to_value(&gates).unwrap());
+    }
+    if !steps.is_empty() {
+        let views = open_pools(&db.path).unwrap().list(Utc::now()).unwrap();
+        // No live items given: each queue item's place is read on its own.
+        let pools = StepPools::read_with(&conn, &views, &[]).unwrap();
+        let active: Vec<Value> = steps
+            .iter()
+            .map(|step| {
+                let pool = pools
+                    .pool_of(&conn, &step.workflow_run_id, &step.step_name)
+                    .unwrap();
+                let mut value = serde_json::to_value(step).unwrap();
+                value["pool"] = json!(pool);
+                value
+            })
+            .collect();
+        detail.insert("active_steps".into(), Value::Array(active));
+    }
+    let wait = queue::run_wait_for(&conn, &run);
+    let person = match &wait {
+        Some(conductor_core::waits::Wait::Person(request)) => Some(request.clone()),
+        _ => None,
+    };
+    detail.insert("person_request".into(), serde_json::to_value(person).unwrap());
+    detail.insert("wait".into(), serde_json::to_value(&wait).unwrap());
+    Value::Object(detail)
+}
+
+/// The parts of a run detail that the pools, the queue and the gates give.
+fn changed_parts(detail: &Value) -> Value {
+    let mut parts = serde_json::Map::new();
+    for key in ["waiting_gates", "active_steps", "person_request", "wait"] {
+        if let Some(value) = detail.get(key) {
+            parts.insert(key.into(), value.clone());
+        }
+    }
+    Value::Object(parts)
+}
+
+#[tokio::test]
+async fn the_run_detail_of_every_fixture_run_is_the_one_by_one_answer() {
+    let db = Db::new(|conn, now| {
+        let fixture = fx::seed_at(conn, now);
+        fx::pools_at(conn, &fixture, now);
+        fx::prepare_waiter_at(conn, &fixture, now);
+    });
+    let ids: Vec<String> = {
+        let conn = open_database(&db.path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM workflow_runs ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert!(ids.len() > 5, "the fixture has runs in several states");
+    let mut with_steps = 0;
+    let mut with_wait = 0;
+    for id in &ids {
+        let got = db.get(&format!("/api/workflows/runs/{id}")).await;
+        with_steps += usize::from(got.get("active_steps").is_some());
+        with_wait += usize::from(!got["wait"].is_null());
+        assert_eq!(changed_parts(&got), detail_one_by_one(&db, id), "run {id}");
+    }
+    assert!(with_steps > 0, "no fixture run has an active step");
+    assert!(with_wait > 0, "no fixture run waits");
+}
