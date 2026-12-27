@@ -957,7 +957,11 @@ mod tests {
             claim = queue::renew_claim_at(&conn, &claim, lease, t0() + Duration::seconds(secs));
             assert!(!poll(), "a renewal alone, at +{secs} s");
         }
-        assert_ne!(before, updated_at(), "the renewals moved the item's updated_at");
+        assert_ne!(
+            before,
+            updated_at(),
+            "the renewals moved the item's updated_at"
+        );
     }
 
     #[test]
