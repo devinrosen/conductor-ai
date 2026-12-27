@@ -4215,3 +4215,147 @@ async fn push_device_is_removed_and_removing_an_unknown_token_is_no_error() {
         .is_empty());
     assert_eq!(delete_status(url).await, 204);
 }
+
+// ── Compression (#4505) ──────────────────────────────────────────────
+
+/// A client that unpacks nothing itself, so a test sees the bytes as they were sent.
+fn raw_client() -> reqwest::Client {
+    reqwest::Client::builder().no_gzip().build().unwrap()
+}
+
+/// Thirty agent runs: a list of several KB.
+fn seed_many_agent_runs(conn: &Connection) {
+    seed_repo_and_worktree(conn);
+    let mgr = AgentManager::new(conn);
+    for i in 0..30 {
+        let prompt = format!("prompt {i}: {}", "fix the thing ".repeat(8));
+        mgr.create_run(Some("w1"), &prompt, None).unwrap();
+    }
+}
+
+/// `url` with `Accept-Encoding: gzip` when `gzip`: its `Content-Encoding` and its body as sent.
+async fn get_raw(
+    client: &reqwest::Client,
+    url: &str,
+    gzip: bool,
+) -> (Option<String>, axum::body::Bytes) {
+    let mut request = client.get(url);
+    if gzip {
+        request = request.header("accept-encoding", "gzip");
+    }
+    let resp = request.send().await.unwrap();
+    assert_eq!(resp.status(), 200, "{url}");
+    let encoding = resp
+        .headers()
+        .get("content-encoding")
+        .map(|value| value.to_str().unwrap().to_string());
+    (encoding, resp.bytes().await.unwrap())
+}
+
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut plain = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut plain)
+        .unwrap();
+    plain
+}
+
+/// With `Accept-Encoding: gzip` a large list comes gzipped, and unpacked it is the very answer a
+/// client without the header gets, which has no `Content-Encoding`.
+#[tokio::test]
+async fn a_large_list_is_gzipped_for_a_client_that_asks() {
+    let server = TestServer::spawn(seed_many_agent_runs).await;
+    let client = raw_client();
+    let url = format!("{}/api/agent/runs", server.base);
+
+    let (plain_encoding, plain) = get_raw(&client, &url, false).await;
+    assert_eq!(plain_encoding, None);
+    assert!(plain.len() >= 1024, "a large list: {} bytes", plain.len());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plain).unwrap().as_array().unwrap().len(),
+        30
+    );
+
+    let (encoding, gzipped) = get_raw(&client, &url, true).await;
+    assert_eq!(encoding.as_deref(), Some("gzip"));
+    assert!(gzipped.len() < plain.len(), "{} >= {}", gzipped.len(), plain.len());
+    assert_eq!(gunzip(&gzipped), plain.to_vec());
+}
+
+/// An answer below 1 KB is sent as it is, even to a client that asks for gzip, and so is any
+/// answer to a client that doesn't ask.
+#[tokio::test]
+async fn a_small_answer_or_a_client_that_does_not_ask_gets_no_encoding() {
+    let server = TestServer::spawn(seed_agent_run).await;
+    let client = raw_client();
+
+    let small = format!("{}/api/agent/runs", server.base);
+    let (encoding, body) = get_raw(&client, &small, true).await;
+    assert!(body.len() < 1024, "a small answer: {} bytes", body.len());
+    assert_eq!(encoding, None);
+    serde_json::from_slice::<Value>(&body).unwrap();
+
+    let (encoding, _) = get_raw(&client, &small, false).await;
+    assert_eq!(encoding, None);
+}
+
+/// A client that accepts gzip gets the event stream uncompressed, and an event at once.
+#[tokio::test]
+async fn an_event_reaches_a_gzip_client_at_once_and_uncompressed() {
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "running");
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(runs.clone()).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let mut stream = raw_client()
+        .get(format!("{}/api/events", server.base))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+    let content_type = stream.headers()["content-type"].to_str().unwrap();
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    assert!(stream.headers().get("content-encoding").is_none());
+
+    let (status, _) = post_json(format!("{runs}/{run_id}/cancel"), json!({})).await;
+    assert_eq!(status, 200);
+
+    // gzip would hold a small event back until it had enough to compress, or the stream ended.
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.chunk())
+        .await
+        .expect("the event arrives at once")
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(chunk.to_vec()).expect("plain text, not gzip");
+    assert!(
+        text.contains("event: workflow_run_status_changed"),
+        "{text}"
+    );
+}
+
+/// The timings count an answer's size before compression, so their numbers stay comparable.
+#[tokio::test]
+async fn timings_count_the_size_before_compression() {
+    let server = TestServer::spawn(seed_many_agent_runs).await;
+    let client = raw_client();
+    let url = format!("{}/api/agent/runs", server.base);
+
+    let (encoding, gzipped) = get_raw(&client, &url, true).await;
+    assert_eq!(encoding.as_deref(), Some("gzip"));
+    let plain = gunzip(&gzipped);
+    assert!(gzipped.len() < plain.len());
+
+    let report = timings_when(&client, &server.base, |r| {
+        route_entry(r, "/api/agent/runs", "GET").is_some()
+    })
+    .await;
+    let entry =
+        route_entry(&report, "/api/agent/runs", "GET").unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(entry["count"], 1, "{entry}");
+    assert_eq!(entry["max_bytes"], plain.len() as u64, "{entry}");
+}

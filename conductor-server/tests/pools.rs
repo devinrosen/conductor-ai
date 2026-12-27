@@ -578,6 +578,61 @@ async fn the_pool_list_has_the_running_steps_in_no_pool() {
     assert!(one.get("unpooled").is_none(), "{one}");
 }
 
+/// runkon-http's answers pass through the server's gzip too (#4505): a pool list of 1 KB or more
+/// comes gzipped to a client that asks, and unpacked it is the answer a client without the header
+/// gets, which has no `Content-Encoding`.
+#[tokio::test]
+async fn a_large_pool_list_is_gzipped_for_a_client_that_asks() {
+    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    use std::io::Read as _;
+    let db = Db::new();
+    {
+        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+        for i in 0..20 {
+            let run = format!("01RUNGZIP{i:02}");
+            insert_test_wf_run(&conn, &run, "lint-only", "running", None);
+            insert_test_wf_step(
+                &conn,
+                &format!("01STEPGZIP{i:02}"),
+                &run,
+                "lint",
+                "script",
+                "running",
+                0,
+                "2026-12-21T10:00:00Z",
+                None,
+                None,
+            );
+        }
+    }
+    let addr = db.serve(&[], None).await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let url = format!("http://{addr}/api/pools");
+    let get = |gzip: bool| {
+        let mut request = client.get(&url);
+        if gzip {
+            request = request.header("accept-encoding", "gzip");
+        }
+        request.send()
+    };
+
+    let plain = get(false).await.unwrap();
+    assert_eq!(plain.status(), 200);
+    assert!(plain.headers().get("content-encoding").is_none());
+    let plain = plain.bytes().await.unwrap();
+    assert!(plain.len() >= 1024, "a large list: {} bytes", plain.len());
+
+    let gzipped = get(true).await.unwrap();
+    assert_eq!(gzipped.status(), 200);
+    assert_eq!(gzipped.headers()["content-encoding"], "gzip");
+    let gzipped = gzipped.bytes().await.unwrap();
+    let mut unpacked = Vec::new();
+    flate2::read::GzDecoder::new(&gzipped[..])
+        .read_to_end(&mut unpacked)
+        .unwrap();
+    assert_eq!(unpacked, plain.to_vec());
+}
+
 /// A holder or waiter of `GET /api/pools` whose run belongs to a queue item carries the item's
 /// `item_id` (#4264): here a `prepare-merge` run that waits for an agent, and the merge lane's
 /// queue item holder.

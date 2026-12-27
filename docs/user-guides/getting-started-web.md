@@ -367,11 +367,15 @@ Every push also has `server_ref` when the device registered one. `request` is th
 - `conductor://agent-runs/<id>`: an agent's question;
 - `conductor://queue`: anything else, and an idle spell for any reason but `needs_you`.
 
+### Compressed answers
+
+An answer of 1 KB or more is sent gzip-compressed, with `Content-Encoding: gzip`, when the client's `Accept-Encoding` allows gzip. A smaller answer, or any answer to a client that doesn't ask, is sent as it is. The `/api/events` stream is never compressed, so a live event goes out at once. There is no setting for it.
+
 ### Request timings
 
 The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost, reports them since the server started:
 
-- **Per route and method:** `count`, `statuses`, `median_ms`, `p95_ms` (the slowest 5% take this long or longer), `max_ms`, `median_bytes`, `max_bytes`, `median_statements` and `max_statements`. A request no route matched counts under `unmatched`. Medians and `p95_ms` are read from bounded histograms, at most 10% off; counts and largest values are exact. Statements that runkon-http runs on threads of its own aren't seen, so for the pool and queue routes it answers alone, the statements are a lower bound.
+- **Per route and method:** `count`, `statuses`, `median_ms`, `p95_ms` (the slowest 5% take this long or longer), `max_ms`, `median_bytes`, `max_bytes`, `median_statements` and `max_statements`. The bytes are the answer's size before compression. A request no route matched counts under `unmatched`. Medians and `p95_ms` are read from bounded histograms, at most 10% off; counts and largest values are exact. Statements that runkon-http runs on threads of its own aren't seen, so for the pool and queue routes it answers alone, the statements are a lower bound.
 - **`live_events`:** the `/api/events` streams `open` now, `connections_total`, `events_sent` (keep-alives left out) and `bytes`. The streams aren't in `routes`.
 - **`clients`:** requests and requests per minute per client, page and route. The client is the first product of `User-Agent` (`ConductorMac/1.4`, `curl/8.5.0`), `unknown` without one. The page is the first part of a `Referer` of `conductor://<page>/…`, such as `now` for `conductor://now/run/01…`; any other `Referer`, or none, is no page (`null`). A value is cut to 64 characters, and any character other than an ASCII letter, digit, `-`, `.`, `_` or `/` becomes `_`. Past 50 clients or 100 pages, a new one counts as `other`.
 - **`repeats`:** per client and route, the requests that asked for the same path (with its query) as an earlier one of the client within 5 seconds, with up to 5 of those paths.
