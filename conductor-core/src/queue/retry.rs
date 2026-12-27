@@ -567,18 +567,24 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
     Ok(Some(RetryPlan { options }))
 }
 
+/// Whether `item` is parked as failed (or being fixed) in its own ticket run, not a hand-off's,
+/// the merge lane's or a dependency's (#4524). The one rule both the runner, which looks for a
+/// completed run, and [`finished_run_offered`] build on.
+pub(crate) fn parked_in_own_run(item: &QueueItem, now: chrono::DateTime<chrono::Utc>) -> bool {
+    item.state == QueueState::Parked
+        && lane(item) == ParkedFrom::Run
+        && matches!(
+            super::parking::park_kind_at(item, now),
+            Some(ParkKind::Failed | ParkKind::BeingFixed)
+        )
+}
+
 /// The run [`RetryAction::UseFinishedRun`] takes `item` on from (#4524), when it applies: the item
 /// is parked as failed in its ticket run, the runner found its own run completed after the park
 /// with its PR open ([`QueueItem::finished_run`]), and that run is still the item's recorded run
 /// and still completed. Only reads, and asks GitHub nothing.
 pub(super) fn finished_run_offered(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
-    if item.state != QueueState::Parked
-        || lane(item) != ParkedFrom::Run
-        || !matches!(
-            park_kind(item),
-            Some(ParkKind::Failed | ParkKind::BeingFixed)
-        )
-    {
+    if !parked_in_own_run(item, chrono::Utc::now()) {
         return Ok(None);
     }
     let Some(found) = item.finished_run.as_ref() else {

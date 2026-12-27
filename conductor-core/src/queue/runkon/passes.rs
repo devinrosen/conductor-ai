@@ -79,7 +79,7 @@ use crate::queue::release_wait::{
     ticket_milestone, write_shipped_releases, BaseNeeds, BranchOutcome, MilestoneIssue,
     NeedsConductor, QueueRelease, ReleaseState, RELEASE_PREFIX,
 };
-use crate::queue::retry::{close_issue, unavailable};
+use crate::queue::retry::{close_issue, parked_in_own_run, unavailable};
 use crate::queue::run_ops::{clear_pause_of, pause_run_at, tree_is_held};
 use crate::queue::runner::{
     approved_ending, closed_unmerged, empty_summary, outside_end, read_notes,
@@ -293,13 +293,7 @@ fn finished_run_of(
     };
     let in_run =
         matches!(&item.phase, PhaseState::InPhase { name, .. } if name.as_str() == RUN_PHASE);
-    if !in_run
-        || view.parked_from == Some(ParkedFrom::Merge)
-        || !matches!(
-            park_kind_at(view, now),
-            Some(ParkKind::Failed | ParkKind::BeingFixed)
-        )
-    {
+    if !in_run || !parked_in_own_run(view, now) {
         return Ok(None);
     }
     let Some(run_id) = view.workflow_run_id.as_deref() else {
