@@ -225,6 +225,7 @@ fn stored_status(e: &Env, run_id: &str) -> WorkflowRunStatus {
         .unwrap()
         .unwrap()
         .status
+        .clone()
 }
 
 const EMIT_GO: &str = "echo '<<<FLOW_OUTPUT>>>'\n\
