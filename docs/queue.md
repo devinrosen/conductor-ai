@@ -197,6 +197,9 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   it too.
   The report's `placed` (`placement` `before` or `after`, and `anchor`, `<repo>#<n>`) says where
   the tickets went; it is `null` when they went at the end or nothing was added.
+  With `--after-release` (#4511) the tickets go at that place and wait for the release, and the
+  anchor must be a queued ticket of the same repo and base:
+  `conductor queue add conductor-ai 4600 --base release/0.48.0 --after-release 0.47.0 --after conductor-ai#4590`.
   `conductor queue move <ticket>... --before|--after <ticket>` (MCP `conductor_queue_move`, with
   `ticket`, one or several, and `before` or `after`) moves one or several tickets as a block, in
   the order given. Both refuse a move relative to one of the moved tickets, a ticket that isn't
@@ -298,10 +301,12 @@ conductor queue add conductor-ai --milestone 0.47.0 --after-release 0.46.0
 MCP: `conductor_queue_add` with `milestone` and `after_release`. Named tickets take
 `--base release/<version>` instead of `--milestone`. The base is `release/<the milestone>` and
 needn't exist yet: the add prints `base: release/0.47.0 (the milestone's release branch, cut
-when release/0.46.0 ships)` and its report has `after_release`. Refused, adding nothing:
+when release/0.46.0 ships)` and its report has `after_release`. `--before` or `--after
+<ticket>` (MCP `before` or `after`) places the new tickets, and `--after-release` sets what they
+wait for (#4511). Refused, adding nothing:
 
-- `--after-release` together with `--after <ticket>`: give one of them. `--after` places the
-  tickets after a queued one, as before.
+- With `--after-release`, a `--before` or `--after` ticket that isn't a queued ticket of the same
+  repo and base (`release/<the milestone>`, or `--base`) as the new tickets.
 - `--after-release` with named tickets and no `--base`, or a `--base` that isn't
   `release/<version>`, or the release the tickets go into.
 - A release origin doesn't know: neither its branch `release/<version>` nor its tag (`v<version>`
