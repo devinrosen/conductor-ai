@@ -146,23 +146,71 @@ pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<W
     Ok(Some(slot_wait_of(wait, answer)))
 }
 
+/// What the rules of a queue item's wait read of its runs: where the data comes from. One source
+/// reads a run at a time from the database ([`DbFacts`]); another has a page of runs in hand
+/// (`run_wait::RunPage`). The rules in [`item_slot_wait_with`] and [`held_merge_ahead`] are the
+/// same for both.
+pub(crate) trait RunWaitFacts {
+    type Err;
+    /// What the run `run_id` is suspended for.
+    fn pool_wait(&mut self, run_id: &str) -> std::result::Result<Option<PoolWait>, Self::Err>;
+    /// Whether the merge run `run_id` has its merge place in `pool` ([`is_own_merge_pool_of`]).
+    fn is_own_merge_pool(
+        &mut self,
+        run_id: &str,
+        pool: &PoolKey,
+    ) -> std::result::Result<bool, Self::Err>;
+    /// The gate a person answered last in the waiting run ([`last_answer`]).
+    fn last_answer(
+        &mut self,
+        wait: &PoolWait,
+    ) -> std::result::Result<Option<(String, String)>, Self::Err>;
+}
+
+/// [`RunWaitFacts`] read from the database, one run at a time.
+pub(crate) struct DbFacts<'c>(pub(crate) &'c Connection);
+
+impl RunWaitFacts for DbFacts<'_> {
+    type Err = crate::error::ConductorError;
+
+    fn pool_wait(&mut self, run_id: &str) -> Result<Option<PoolWait>> {
+        pool_wait(self.0, run_id)
+    }
+
+    fn is_own_merge_pool(&mut self, run_id: &str, pool: &PoolKey) -> Result<bool> {
+        is_own_merge_pool(self.0, run_id, pool)
+    }
+
+    fn last_answer(&mut self, wait: &PoolWait) -> Result<Option<(String, String)>> {
+        last_answer(self.0, wait)
+    }
+}
+
 /// The place that the run of a `running`, `gated`, `preparing` or `merging` `item` waits for. A
 /// merge that waits for its own place waits for another merge instead ([`held_merge`]).
 pub(crate) fn item_slot_wait(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Option<WaitingForSlot>> {
+    item_slot_wait_with(&mut DbFacts(conn), item)
+}
+
+/// [`item_slot_wait`] over any source of the facts.
+pub(crate) fn item_slot_wait_with<F: RunWaitFacts>(
+    facts: &mut F,
+    item: &QueueItem,
+) -> std::result::Result<Option<WaitingForSlot>, F::Err> {
     let Some(run_id) = item.own_run_id() else {
         return Ok(None);
     };
-    let wait = slot_wait(conn, run_id)?;
-    let Some(wait) = wait else { return Ok(None) };
-    if item.state == QueueState::Merging
-        && is_own_merge_pool(conn, run_id, &PoolKey::new(&*wait.pool))?
-    {
+    let Some(wait) = facts.pool_wait(run_id)? else {
+        return Ok(None);
+    };
+    if item.state == QueueState::Merging && facts.is_own_merge_pool(run_id, &wait.pool)? {
         return Ok(None);
     }
-    Ok(Some(wait))
+    let answer = facts.last_answer(&wait)?;
+    Ok(Some(slot_wait_of(wait, answer)))
 }
 
 /// Whether the merge run `run_id` has its merge place in `pool`: the pool it started with, or for
@@ -322,26 +370,41 @@ pub(crate) fn held_merge<'a>(
     pools: &[PoolView],
     item: &QueueItem,
 ) -> Result<Option<(String, &'a QueueItem)>> {
+    let mut facts = DbFacts(conn);
+    let Some((wait, ahead)) = held_merge_ahead(&mut facts, items, pools, item)? else {
+        return Ok(None);
+    };
+    let step = match facts.last_answer(&wait)? {
+        Some((step, _)) => step,
+        None => wait.step,
+    };
+    Ok(Some((step, ahead)))
+}
+
+/// The wait of the suspended merge of `item` and the merge it lets go first, over any source of
+/// the facts. `None` when the item isn't merging, doesn't wait for its merge place, or is next.
+pub(crate) fn held_merge_ahead<'a, F: RunWaitFacts>(
+    facts: &mut F,
+    items: &'a [QueueItem],
+    pools: &[PoolView],
+    item: &QueueItem,
+) -> std::result::Result<Option<(PoolWait, &'a QueueItem)>, F::Err> {
     if item.state != QueueState::Merging {
         return Ok(None);
     }
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return Ok(None);
     };
-    let Some(wait) = pool_wait(conn, run_id)? else {
+    let Some(wait) = facts.pool_wait(run_id)? else {
         return Ok(None);
     };
-    if !is_own_merge_pool(conn, run_id, &wait.pool)? {
+    if !facts.is_own_merge_pool(run_id, &wait.pool)? {
         return Ok(None);
     }
     let Some(ahead) = merge_ahead_in_pool(items, pools, &wait.pool, item) else {
         return Ok(None);
     };
-    let step = match last_answer(conn, &wait)? {
-        Some((step, _)) => step,
-        None => wait.step,
-    };
-    Ok(Some((step, ahead)))
+    Ok(Some((wait, ahead)))
 }
 
 #[cfg(test)]

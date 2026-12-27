@@ -16,8 +16,8 @@ use runkon_ops::PoolView;
 use rusqlite::Connection;
 
 use super::pool_wait::{
-    is_own_merge_pool_of, last_answers, merge_ahead_in_pool, pool_wait_of, slot_wait_of, PoolWait,
-    WaitingForSlot,
+    held_merge_ahead, is_own_merge_pool_of, item_slot_wait_with, last_answers, pool_wait_of,
+    slot_wait_of, PoolWait, RunWaitFacts,
 };
 use super::step_pools::StepPools;
 use super::store::Stores;
@@ -418,17 +418,18 @@ impl PageData<'_> {
             QueueState::Running | QueueState::Gated | QueueState::Preparing
                 if item.own_run_id() == Some(item_run.as_str()) =>
             {
-                Ok(self
-                    .item_slot_wait(item, answer)?
+                Ok(item_slot_wait_with(&mut self.facts(answer), item)?
                     .as_ref()
                     .map(ResourceWait::from))
             }
             QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
-                if let Some(ahead) = self.held_merge(items, item) {
+                // The step the merge goes on with isn't needed here, so no answer is read for it.
+                if let Some((_, ahead)) =
+                    held_merge_ahead(&mut self.facts(answer), items, self.pools, item)?
+                {
                     return Ok(Some(ResourceWait::merge_of(ahead.label(), ahead.pr_number)));
                 }
-                Ok(self
-                    .item_slot_wait(item, answer)?
+                Ok(item_slot_wait_with(&mut self.facts(answer), item)?
                     .as_ref()
                     .map(ResourceWait::from))
             }
@@ -455,39 +456,42 @@ impl PageData<'_> {
         Ok(Some(ResourceWait::from(&slot_wait_of(wait, answered))))
     }
 
-    /// The slot the run of `item` waits for, as `pool_wait::item_slot_wait` finds it.
-    fn item_slot_wait(
-        &self,
-        item: &QueueItem,
-        answer: &mut AnswerOf<'_>,
-    ) -> std::result::Result<Option<WaitingForSlot>, String> {
-        let Some(run_id) = item.own_run_id() else {
-            return Ok(None);
-        };
-        let Some(row) = self.row(run_id) else {
-            return Ok(None);
-        };
-        let Some(wait) = pool_wait_of(&row.run) else {
-            return Ok(None);
-        };
-        if item.state == QueueState::Merging && is_own_merge_pool_of(&row.place, &wait.pool) {
-            return Ok(None);
-        }
-        let answered = answer(&wait)?;
-        Ok(Some(slot_wait_of(wait, answered)))
+    /// The facts of the page for the rules of [`super::pool_wait`], with `answer` giving the last
+    /// answer of a wait.
+    fn facts<'s, 'a>(&'s self, answer: &'s mut AnswerOf<'a>) -> PageFacts<'s, 'a> {
+        PageFacts { data: self, answer }
+    }
+}
+
+/// [`RunWaitFacts`] of a page: the rows are in hand, the answers come from `answer`.
+struct PageFacts<'s, 'a> {
+    data: &'s PageData<'s>,
+    answer: &'s mut AnswerOf<'a>,
+}
+
+impl RunWaitFacts for PageFacts<'_, '_> {
+    type Err = String;
+
+    fn pool_wait(&mut self, run_id: &str) -> std::result::Result<Option<PoolWait>, String> {
+        Ok(self.data.row(run_id).and_then(|row| pool_wait_of(&row.run)))
     }
 
-    /// The merge that the suspended merge of `item` lets go first, as [`held_merge`] finds it.
-    fn held_merge<'i>(&self, items: &'i [QueueItem], item: &QueueItem) -> Option<&'i QueueItem> {
-        if item.state != QueueState::Merging {
-            return None;
-        }
-        let row = self.row(item.merge_run_id.as_deref()?)?;
-        let wait = pool_wait_of(&row.run)?;
-        if !is_own_merge_pool_of(&row.place, &wait.pool) {
-            return None;
-        }
-        merge_ahead_in_pool(items, self.pools, &wait.pool, item)
+    fn is_own_merge_pool(
+        &mut self,
+        run_id: &str,
+        pool: &runkon_pool::PoolKey,
+    ) -> std::result::Result<bool, String> {
+        Ok(self
+            .data
+            .row(run_id)
+            .is_some_and(|row| is_own_merge_pool_of(&row.place, pool)))
+    }
+
+    fn last_answer(
+        &mut self,
+        wait: &PoolWait,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        (self.answer)(wait)
     }
 }
 

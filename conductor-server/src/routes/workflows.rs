@@ -595,6 +595,9 @@ fn run_responses(
     // active. Each run's wait comes from there too (#4495).
     let with_steps: Vec<&str> = steps_by_run.keys().map(String::as_str).collect();
     let page = RunPage::read(db, &runs, &with_steps)?;
+    // The ancestry of every run with an active step, in one query, so that the pool of each step
+    // asks the database nothing more.
+    page.step_pools().prefetch(db, &with_steps)?;
     // Each active step with its pool, before the runs are built.
     let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
     for (run_id, steps) in &steps_by_run {
@@ -4653,6 +4656,52 @@ mod list_page_tests {
             counts.push(statements);
         }
         assert_eq!(counts[0], counts[1]);
+    }
+
+    /// Running runs under a run that holds a place in a pool, each with a running step in no
+    /// pool of its own: the pool of each comes from its ancestor, and the ancestry of all of them
+    /// is read once for the page, not once for each.
+    #[test]
+    fn runs_under_a_held_pool_run_as_many_statements_as_one() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let uri = "/api/workflows/runs?limit=200";
+        let mut counts = Vec::new();
+        for n in [2, 20] {
+            let (_db, state) = state_with(true, 0);
+            {
+                let conn = state.db.blocking_lock();
+                for i in 0..n {
+                    let id = format!("h{i:03}");
+                    let minute = 200 + i as u32;
+                    wf_run(
+                        &conn,
+                        &id,
+                        "held-wf",
+                        "running",
+                        Some("qa-cc"),
+                        Some("r1"),
+                        Some("w1"),
+                        minute,
+                    );
+                    step(
+                        &conn,
+                        &format!("{id}-s"),
+                        &id,
+                        "work",
+                        "actor",
+                        "running",
+                        0,
+                        minute,
+                    );
+                }
+            }
+            let (body, statements) = get_counted(&rt, uri, &state);
+            let listed = ids(&body).iter().filter(|id| id.starts_with('h')).count();
+            assert_eq!(listed, n, "{uri}");
+            assert!(statements <= MAX_STATEMENTS, "{n} runs: {statements}");
+            counts.push(statements);
+        }
+        assert_eq!(counts[0], counts[1], "2 runs and 20 runs");
     }
 
     /// The answer, compared to the assembly from before for `uris`.

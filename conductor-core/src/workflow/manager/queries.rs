@@ -2032,51 +2032,14 @@ fn timeline_of(
     }
 }
 
-/// The structured outputs of the completed steps of `run_count` runs. Binds the run ids. `+status`
-/// for the same reason as in [`steps_for_runs_sql`].
-fn plan_estimates_sql(run_count: usize) -> String {
-    let placeholders = sql_placeholders(run_count);
-    format!(
-        "SELECT workflow_run_id, structured_output FROM workflow_run_steps \
-             WHERE workflow_run_id IN ({placeholders}) \
-               AND +status = 'completed' \
-               AND structured_output IS NOT NULL \
-             ORDER BY position ASC"
-    )
-}
-
 /// Batch-fetch the LLM `estimated_minutes` from plan-step structured output
-/// for the given run IDs. Returns a map of `run_id → estimate_ms`.
-///
-/// Scans completed steps with non-null `structured_output` and parses the
-/// JSON to find an `estimated_minutes` field. Only the first match per run
-/// is returned.
+/// for the given run IDs. Returns a map of `run_id → estimate_ms`, from the steps of the runs as
+/// [`get_steps_for_runs`] gives them: the one selection rule is [`plan_estimates_of_steps`].
 pub fn get_plan_estimates_for_runs(
     conn: &Connection,
     run_ids: &[&str],
 ) -> Result<HashMap<String, i64>> {
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut stmt = conn.prepare(&plan_estimates_sql(run_ids.len()))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |row| {
-        let run_id: String = row.get(0)?;
-        let json_str: String = row.get(1)?;
-        Ok((run_id, json_str))
-    })?;
-
-    let mut result: HashMap<String, i64> = HashMap::new();
-    for row in rows {
-        let (run_id, json_str) = row?;
-        // Only keep the first match per run
-        if result.contains_key(&run_id) {
-            continue;
-        }
-        if let Some(ms) = plan_estimate_ms(&json_str) {
-            result.insert(run_id, ms);
-        }
-    }
-    Ok(result)
+    Ok(plan_estimates_of_steps(&get_steps_for_runs(conn, run_ids)?))
 }
 
 /// The `estimated_minutes` of a step's structured output, in milliseconds.
@@ -2086,9 +2049,9 @@ fn plan_estimate_ms(structured_output: &str) -> Option<i64> {
     Some((minutes * 60_000.0) as i64)
 }
 
-/// [`get_plan_estimates_for_runs`] from the steps of the runs, read already, as
-/// [`get_steps_for_runs`] gives them (#4495): the first completed step by position whose
-/// structured output has an `estimated_minutes`.
+/// The plan estimate of each run, from its steps in position order, as [`get_steps_for_runs`]
+/// gives them (#4495): the first completed step whose structured output has an
+/// `estimated_minutes`. The one selection rule; the steps must be in position order.
 pub fn plan_estimates_of_steps(
     steps_by_run: &HashMap<String, Vec<WorkflowRunStep>>,
 ) -> HashMap<String, i64> {
@@ -2756,7 +2719,6 @@ mod tests {
         let conn = setup_db();
         for n in [1, 2, 20] {
             for sql in [
-                super::plan_estimates_sql(n),
                 super::steps_for_runs_sql(n, Some(super::PROGRESS_STATUSES)),
                 super::steps_for_runs_sql(n, Some(&["running", "waiting"])),
             ] {
