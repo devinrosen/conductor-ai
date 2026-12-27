@@ -57,12 +57,23 @@
 //! outcome lists it after its own items, with its usual cause. It ends the wait again once it
 //! needs a person for something else. Its slow and stalled steps still end the wait.
 //!
+//! Every result carries a `cursor` of what it reported, and a wait given one (`--since`, #4517;
+//! see the `since` submodule) doesn't end again for what that cursor reported while it stays the
+//! same: a gate by its step, a park by its attempt, a ready-check hold by its check, an item over
+//! the cost cap by its runs and the cap, a held base branch by its hold. What the cursor reported
+//! is compared with what is there now, so anything that changed since, even before the wait
+//! started, ends it at once. Such an item is set aside as an ignored one is, and listed after the
+//! new ones with `seen`, but it isn't left to a person: only `--ignore` does that (#4473).
+//! Nothing is written for a cursor.
+//!
 //! Each item carries `run_status`, the status of its own run (#3951), read the same way as for
 //! `queue status`. The outcomes don't use it: only the runner writes item states, so with the
 //! runner stopped an item whose run ended still counts as left to run and the wait returns
 //! `runner_gone`, whose text then lists the items whose runs ended.
 
 mod ignore;
+mod need;
+mod since;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -72,7 +83,9 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use self::ignore::{Ignored, Ignores};
+use self::ignore::Ignores;
+use self::need::Noted;
+use self::since::{CostNote, CursorBuilder, Seen};
 use super::after::waiting_after;
 use super::cost::{item_cost, over_cost_state};
 use super::item_wait::idle_while_paused;
@@ -287,6 +300,9 @@ pub struct QueueWaitOptions {
     /// Tickets, in the forms [`resolve_item`](super::resolve_item) takes, whose present need of a
     /// person doesn't end the wait (#4302).
     pub ignore: Vec<String>,
+    /// The `cursor` of an earlier wait's result (#4517): what it reported doesn't end this wait
+    /// while it stays the same. `None` has seen nothing.
+    pub since: Option<String>,
     /// The most, in US dollars, that a `running`, `gated`, `preparing` or `merging` item may have
     /// cost before the wait returns `over_cost` (#3998). `None` checks no cost.
     pub cost_cap: Option<f64>,
@@ -318,6 +334,7 @@ impl Default for QueueWaitOptions {
             silent_grace: SILENT_RUNNER_GRACE,
             exit_on: QueueWaitEvent::ALL.to_vec(),
             ignore: Vec::new(),
+            since: None,
             cost_cap: None,
             started_by: super::Actor::Person,
         }
@@ -426,6 +443,10 @@ pub struct QueueWaitItem {
     /// It still needs a person only for what the wait was told to ignore (#4302), so it isn't
     /// behind the outcome.
     pub ignored: bool,
+    /// It still needs a person only for what the cursor of [`QueueWaitOptions::since`] reported
+    /// (#4517), so it isn't behind the outcome. It stays in the caller's hands, unlike an ignored
+    /// one.
+    pub seen: bool,
     /// What the item has cost ([`super::cost::item_cost`]), for [`QueueWaitCause::OverCost`].
     pub cost_usd: Option<f64>,
 }
@@ -484,7 +505,8 @@ pub struct QueueWaitSummary {
     /// with a delayed step (the stalled before the slow), or the stranded ones when the runner is
     /// gone. With nothing left to run, the items parked
     /// behind another repo's item and the ones the queue pause holds. None after a timeout.
-    /// Then, for every outcome, the ignored items that still wait for a person (#4302).
+    /// Then, for every outcome, the items the cursor of [`QueueWaitOptions::since`] reported that
+    /// still wait for a person (#4517), and last the ignored ones that do (#4302).
     pub items: Vec<QueueWaitItem>,
     /// The labels of the items named in [`QueueWaitOptions::ignore`] that needed nobody when the
     /// wait started, so nothing was ignored for them.
@@ -500,6 +522,9 @@ pub struct QueueWaitSummary {
     /// commit, the failing tests and the PRs merged since the last good commit. Empty for every
     /// other outcome.
     pub branch_suites: Vec<super::branch_suites::BranchSuitesStatus>,
+    /// What this result reports, for [`QueueWaitOptions::since`] of the next wait (#4517). The
+    /// caller passes it back unread.
+    pub cursor: String,
 }
 
 /// The runner's usage hold, as a wait reports it (#3998).
@@ -524,6 +549,12 @@ struct Evaluation {
     items: Vec<QueueWaitItem>,
     /// The items that need a person only for what the wait ignores (#4302), whatever `outcome`.
     ignored: Vec<QueueWaitItem>,
+    /// The items that need a person only for what the cursor reported (#4517), whatever
+    /// `outcome`, and those over the cost cap it reported.
+    seen: Vec<QueueWaitItem>,
+    /// The items over the cost cap that the cursor reported and still are, or, when no cost was
+    /// read, that have the runs they had then.
+    cost_notes: Vec<CostNote>,
     remaining: usize,
     /// The items with steps past their limit, each with those steps, the worst first. They go
     /// before `outcome` when one of them can still be reported ([`claim_delays`]). Empty when a
@@ -534,7 +565,8 @@ struct Evaluation {
 /// How long the machine has been awake ([`crate::process_utils::awake_for`]).
 type AwakeFor<'a> = &'a dyn Fn() -> Option<Duration>;
 
-/// Classify the queue's `items`, leaving out what `ignores` covers (#4302).
+/// Classify the queue's `items`, leaving out what `ignores` covers (#4302) and what the cursor
+/// `seen` reported (#4517).
 /// Only the events of `exit_on` give an outcome or a delayed step (#4174). An item that needs a
 /// person for an event left out is dropped, and a delayed step of a level left out isn't kept,
 /// so it isn't claimed and its report stays for a watcher that asks for it.
@@ -548,6 +580,7 @@ fn evaluate(
     conn: &Connection,
     items: Vec<QueueItem>,
     ignores: &mut Ignores,
+    seen: &mut Seen,
     runner: &RunnerStatus,
     delays: &mut StepDelays<'_>,
     awake: AwakeFor<'_>,
@@ -570,7 +603,12 @@ fn evaluate(
     let mut for_runner = 0;
     let mut need_person = Vec::new();
     let mut ignored_items = Vec::new();
+    let mut seen_items = Vec::new();
     let mut others = Vec::new();
+    // Kept while no cost is read.
+    let mut cost_notes = cost_cap
+        .map(|cap| seen.cost_notes_of(&items, cap))
+        .unwrap_or_default();
     for item in items {
         let ItemFacts {
             mut waiting_gate,
@@ -593,6 +631,7 @@ fn evaluate(
                 waiting_for_slot,
                 delayed_step: None,
                 ignored: false,
+                seen: false,
                 cost_usd: None,
             });
             continue;
@@ -603,16 +642,28 @@ fn evaluate(
             Some(QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady)
         );
         let ignored = match ignores.check(conn, &item, waiting_gate.as_ref(), now)? {
-            Ignored::No => false,
+            Noted::No => false,
             // An ignored failure that is being fixed needs nobody: it is as any other.
-            Ignored::Yes => needs_person,
-            Ignored::ButGate(gate) if on(QueueWaitEvent::Gate) => {
+            Noted::Yes => needs_person,
+            Noted::ButGate(gate) if on(QueueWaitEvent::Gate) => {
                 waiting_gate = Some(*gate);
                 false
             }
-            Ignored::ButGate(_) => true,
+            Noted::ButGate(_) => true,
         };
-        if !ignored && !held(&item) {
+        // What the cursor reported is set aside the same way (#4517). An ignored item is handled
+        // as ignored, and shown as seen too when the cursor reported it.
+        let seen_item = match seen.check(conn, &item, waiting_gate.as_ref(), now)? {
+            Noted::No => false,
+            Noted::Yes => needs_person,
+            Noted::ButGate(_) if ignored => needs_person,
+            Noted::ButGate(gate) if on(QueueWaitEvent::Gate) => {
+                waiting_gate = Some(*gate);
+                false
+            }
+            Noted::ButGate(_) => true,
+        };
+        if !ignored && !seen_item && !held(&item) {
             remaining += usize::from(item_left_to_run(&item, now));
             // An item being fixed is left to run, but not for the runner (#3877). A settling one
             // is left to run for the runner, which checks it again (#4220), and so is one whose
@@ -629,6 +680,7 @@ fn evaluate(
         };
         let list = match cause {
             _ if ignored => &mut ignored_items,
+            _ if seen_item => &mut seen_items,
             QueueWaitCause::Gate if !on(QueueWaitEvent::Gate) => continue,
             QueueWaitCause::Parked | QueueWaitCause::NotReady if !on(QueueWaitEvent::Parked) => {
                 continue
@@ -655,30 +707,45 @@ fn evaluate(
             waiting_for_slot,
             delayed_step: None,
             ignored,
+            seen: seen_item,
             cost_usd: None,
         });
     }
 
     let mut delayed = Vec::new();
-    // The steps of an ignored item count too: one can run beside its gate. So does its cost.
+    // The steps of an ignored or seen item count too: one can run beside its gate. So does its
+    // cost.
     let at_work: Vec<&QueueWaitItem> = others
         .iter()
         .filter(|w| w.cause == QueueWaitCause::LeftToRun)
         .chain(&ignored_items)
+        .chain(&seen_items)
         .collect();
     let mut over_cost = Vec::new();
+    let mut seen_over_cost = Vec::new();
     let cap = cost_cap
         .filter(|_| need_person.is_empty() && remaining > 0 && on(QueueWaitEvent::OverCost));
     if let Some(cap) = cap {
+        cost_notes.clear();
         for w in at_work.iter().filter(|w| over_cost_state(w.item.state)) {
             let Some(cost) = item_cost(conn, &w.item)? else {
                 continue;
             };
             if cost > cap {
-                over_cost.push(QueueWaitItem {
+                // Reported by the cursor with these runs and this cap: listed, but it ends
+                // nothing (#4517).
+                let seen_now = seen.over_cost_seen(&w.item, cap);
+                let list = if seen_now {
+                    cost_notes.push(CostNote::of(&w.item, cap));
+                    &mut seen_over_cost
+                } else {
+                    &mut over_cost
+                };
+                list.push(QueueWaitItem {
                     cause: QueueWaitCause::OverCost,
                     cost_usd: Some(cost),
                     ignored: false,
+                    seen: seen_now,
                     ..(*w).clone()
                 });
             }
@@ -718,10 +785,13 @@ fn evaluate(
     } else {
         (None, Vec::new())
     };
+    seen_items.extend(seen_over_cost);
     Ok(Evaluation {
         outcome,
         items,
         ignored: ignored_items,
+        seen: seen_items,
+        cost_notes,
         remaining,
         delayed,
     })
@@ -752,6 +822,7 @@ fn claim_delays(
         item.cause = QueueWaitCause::Delayed(step.level);
         item.delayed_step = Some(step);
         item.ignored = false;
+        item.seen = false;
         reported.push(item);
     }
     reported.sort_by_key(|item| item.cause != QueueWaitCause::Delayed(DelayLevel::Stalled));
@@ -858,6 +929,10 @@ fn report_disk_hold(conn: &Connection, runner: &RunnerStatus) -> Option<DiskHold
 /// anything else they need later does. The summary lists the ones that still wait, and names the
 /// ones that needed nobody, a known ticket with no queue item among them (#4510).
 ///
+/// What the cursor `opts.since` reported doesn't end it either while it stays the same (#4517);
+/// the summary lists those items after the new ones, and its `cursor` notes what it reported. A
+/// cursor that can't be read is an error that says to start without one.
+///
 /// Returns `RepoNotFound` for an unknown slug, an error for a ticket to ignore that conductor
 /// doesn't know, a bare number that matches no queue item or a ticket outside `opts.repos`, and
 /// an error when an item's gate can't be read:
@@ -900,7 +975,10 @@ fn wait_with(
     }
     let scope = (!scope.is_empty()).then_some(scope);
     let mut ignores = Ignores::resolve(conn, scope.as_ref(), &opts.ignore, clock())?;
+    // Read before the wait is recorded, so a cursor that can't be read records none (#4517).
+    let mut seen = Seen::decode(opts.since.as_deref())?;
     // Recorded, with when it returns, so a request can be told to be in an agent's hands (#4473).
+    // Only the ignored items are left to a person: one the cursor reported stays in the caller's.
     let mut repo_ids: Vec<String> = scope.iter().flatten().cloned().collect();
     repo_ids.sort();
     let mut watch = super::watch::watchers::WatchGuard::start(
@@ -931,6 +1009,7 @@ fn wait_with(
             conn,
             items,
             &mut ignores,
+            &mut seen,
             &runner,
             &mut delays,
             awake,
@@ -965,13 +1044,16 @@ fn wait_with(
                 outcome = Some(QueueWaitOutcome::UsageHold);
             }
         }
-        // Like a parked item, a held base needs a person, and ends every wait while it holds.
+        // Like a parked item, a held base needs a person, and ends every wait while it holds,
+        // but one whose hold the cursor reported (#4517).
         let mut branch_suites = Vec::new();
+        let mut seen_suites = None;
         if outcome.is_none() && opts.exit_on.contains(&QueueWaitEvent::BranchSuitesFailed) {
-            branch_suites = super::branch_suites::held_rows(conn)?;
-            if !repos.is_empty() {
-                branch_suites.retain(|row| repos.contains(&row.repo));
-            }
+            let (old, new): (Vec<_>, Vec<_>) = held_suites(conn, &repos)?
+                .into_iter()
+                .partition(|row| seen.suite_seen(row));
+            branch_suites = new;
+            seen_suites = Some(old);
             if !branch_suites.is_empty() {
                 outcome = Some(QueueWaitOutcome::BranchSuitesFailed);
             }
@@ -987,10 +1069,51 @@ fn wait_with(
             outcome = Some(QueueWaitOutcome::Timeout);
         }
         if let Some(outcome) = outcome {
-            // One listed for its delayed step isn't listed again.
-            let mut ignored = evaluation.ignored;
-            ignored.retain(|w| items.iter().all(|i| i.item.id != w.item.id));
-            items.extend(ignored);
+            let mut cursor = CursorBuilder::default();
+            for w in &items {
+                match w.cause {
+                    QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
+                        cursor.note_item(conn, &seen, w, now)?
+                    }
+                    QueueWaitCause::OverCost => {
+                        if let Some(cap) = opts.cost_cap {
+                            cursor.note_cost(&w.item, cap);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for w in evaluation.seen.iter().chain(&evaluation.ignored) {
+                if w.cause == QueueWaitCause::OverCost {
+                    continue;
+                }
+                cursor.note_item(conn, &seen, w, now)?;
+            }
+            for note in evaluation.cost_notes {
+                cursor.add_cost(note);
+            }
+            for row in &branch_suites {
+                cursor.note_suite(row);
+            }
+            // The held bases the cursor reported stay reported while their hold lasts.
+            let seen_suites = match seen_suites {
+                Some(rows) => rows,
+                None if seen.has_suites() => held_suites(conn, &repos)?
+                    .into_iter()
+                    .filter(|row| seen.suite_seen(row))
+                    .collect(),
+                None => Vec::new(),
+            };
+            for row in &seen_suites {
+                cursor.note_suite(row);
+            }
+            // One listed for its delayed step isn't listed again, nor one listed twice: the new
+            // items, then the seen ones, then the ignored ones.
+            for w in evaluation.seen.into_iter().chain(evaluation.ignored) {
+                if items.iter().all(|i| i.item.id != w.item.id) {
+                    items.push(w);
+                }
+            }
             watch.outcome = outcome.as_str().to_string();
             return Ok(QueueWaitSummary {
                 outcome,
@@ -1004,6 +1127,7 @@ fn wait_with(
                 usage_hold,
                 disk_hold,
                 branch_suites,
+                cursor: cursor.encode(),
             });
         }
         if last_progress.elapsed() >= opts.progress_interval {
@@ -1019,6 +1143,18 @@ fn wait_with(
         };
         std::thread::sleep(nap);
     }
+}
+
+/// The held base branches of `repos` (every repo when empty).
+fn held_suites(
+    conn: &Connection,
+    repos: &[String],
+) -> Result<Vec<super::branch_suites::BranchSuitesStatus>> {
+    let mut rows = super::branch_suites::held_rows(conn)?;
+    if !repos.is_empty() {
+        rows.retain(|row| repos.contains(&row.repo));
+    }
+    Ok(rows)
 }
 
 /// One-line progress message, e.g. `3 queue items left to run (waited 12m)`.
@@ -1050,6 +1186,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "state": i.state,
                 "cause": w.cause,
                 "ignored": w.ignored,
+                "seen": w.seen,
                 "pr_number": i.pr_number,
                 "parked_reason": i.parked_reason,
                 "parked_from": i.parked_from,
@@ -1081,6 +1218,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         "usage_hold": s.usage_hold,
         "disk_hold": s.disk_hold,
         "branch_suites": s.branch_suites,
+        "cursor": s.cursor,
     })
 }
 
@@ -1095,12 +1233,16 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         "waited: {}s\nleft to run: {}\n",
         s.waited_secs, s.remaining
     ));
+    let mut in_seen = false;
     let mut in_ignored = false;
     for w in &s.items {
-        // They come last.
+        // They come last, the ignored after the seen.
         if w.ignored && !in_ignored {
             in_ignored = true;
             out.push_str("ignored, still waiting for a person:\n");
+        } else if w.seen && !w.ignored && !in_seen {
+            in_seen = true;
+            out.push_str("seen, still waiting for a person:\n");
         }
         let label = w.item.label();
         let reason = w.item.parked_reason.as_deref().unwrap_or("no reason given");
@@ -3243,6 +3385,452 @@ mod tests {
         assert_eq!(
             listed(&s),
             [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
+        );
+    }
+
+    /// [`options`] with the cursor `cursor` (#4517).
+    fn since(cursor: &str) -> QueueWaitOptions {
+        QueueWaitOptions {
+            since: Some(cursor.to_string()),
+            ..options(&[])
+        }
+    }
+
+    fn wait_since(f: &Fixture, cursor: &str) -> QueueWaitSummary {
+        f.try_wait(&since(cursor), &mut |_| {}).unwrap()
+    }
+
+    /// A wait with `opts` and a long timeout, where `change` happens after the first poll, and how
+    /// many polls went by before it returned. With none, it returned at its first.
+    fn wait_through(
+        f: &Fixture,
+        opts: QueueWaitOptions,
+        change: impl Fn(),
+    ) -> (QueueWaitSummary, usize) {
+        let opts = QueueWaitOptions {
+            timeout: Some(Duration::from_secs(30)),
+            progress_interval: Duration::ZERO,
+            ..opts
+        };
+        let mut polls = 0;
+        let s = f
+            .try_wait(&opts, &mut |_| {
+                polls += 1;
+                if polls == 1 {
+                    change();
+                }
+            })
+            .unwrap();
+        (s, polls)
+    }
+
+    /// `(label, cause, seen)` of every item in the summary.
+    fn seen_listed(s: &QueueWaitSummary) -> Vec<(String, QueueWaitCause, bool)> {
+        s.items
+            .iter()
+            .map(|i| (i.item.label(), i.cause, i.seen))
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_with_the_cursor_doesnt_end_for_the_gate_it_reported_but_for_a_new_one() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::GateWaiting);
+        let a = ("alpha#1".to_string(), QueueWaitCause::Gate, true);
+
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(seen_listed(&s), [a.clone()]);
+        assert_eq!(s.remaining, 3, "the seen item isn't left to run");
+
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {
+            f.gate("alpha#2", "run2", "human_approval", false);
+        });
+        assert!(polls > 0, "the seen gate ended the wait: {:?}", s.items);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#2".to_string(), QueueWaitCause::Gate, false), a]
+        );
+
+        // The cursor of that result has seen both.
+        let s = wait_since(&f, &s.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.items.iter().all(|i| i.seen), "{:?}", seen_listed(&s));
+    }
+
+    #[test]
+    fn a_gate_that_opens_between_two_waits_ends_the_second_at_once() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::GateWaiting);
+
+        // Another item's gate.
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {});
+        assert_eq!(polls, 0, "the wait didn't end at once");
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            seen_listed(&s),
+            [
+                ("alpha#2".to_string(), QueueWaitCause::Gate, false),
+                ("alpha#1".to_string(), QueueWaitCause::Gate, true),
+            ]
+        );
+
+        // The seen item's gate answered, and another one opened.
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        answer(&f, "run1");
+        open_gate(&f, "run1", "run1-gate2");
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {});
+        assert_eq!(polls, 0, "the wait didn't end at once");
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
+        );
+        assert_eq!(
+            s.items[0].waiting_gate.as_ref().unwrap().step_id,
+            "run1-gate2"
+        );
+    }
+
+    /// The gate seen is the older one, and must not hide the other; once both are reported,
+    /// neither ends the next wait.
+    #[test]
+    fn a_second_gate_beside_the_seen_one_ends_the_wait_once() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {
+            open_gate(&f, "run1", "run1-gate2")
+        });
+        assert!(polls > 0);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, false)]
+        );
+        assert_eq!(
+            s.items[0].waiting_gate.as_ref().unwrap().step_id,
+            "run1-gate2"
+        );
+
+        let s = wait_since(&f, &s.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, true)]
+        );
+    }
+
+    #[test]
+    fn a_seen_failure_that_is_retried_and_fails_again_ends_the_wait() {
+        let parked = [("alpha#1".to_string(), QueueWaitCause::Parked, false)];
+
+        // Resumed, in the same run.
+        let f = Fixture::new();
+        fail_run(&f, "alpha#1", "run1", "2026-01-01T01:00:00Z");
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::Parked);
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked, true)]
+        );
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {
+            run_ended_at(&f, "run1", "2026-01-01T02:00:00Z");
+        });
+        assert!(polls > 0);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(seen_listed(&s), parked);
+
+        // Started over, in a new run.
+        let f = Fixture::new();
+        fail_run(&f, "alpha#1", "run1", "2026-01-01T01:00:00Z");
+        let first = f.wait(&[]);
+        let (s, polls) = wait_through(&f, since(&first.cursor), || {
+            fail_run(&f, "alpha#1", "run2", "2026-01-01T02:00:00Z");
+        });
+        assert!(polls > 0);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(seen_listed(&s), parked);
+    }
+
+    #[test]
+    fn a_seen_ready_check_hold_that_a_later_check_holds_again_ends_the_wait() {
+        let f = Fixture::new();
+        hold_not_ready(&f, "alpha#1");
+        let held_by = |run: &str| {
+            edit_item(&f.conn, &f.id("alpha#1"), |item| {
+                let check = item.check.as_mut().unwrap();
+                check.run_id = Some(run.to_string());
+                check.fingerprint = Some(format!("fp-{run}"));
+            })
+            .unwrap();
+        };
+        held_by("check1");
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::Parked);
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::NotReady, true)]
+        );
+
+        let (s, polls) = wait_through(&f, since(&first.cursor), || held_by("check2"));
+        assert!(polls > 0);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::NotReady, false)]
+        );
+    }
+
+    #[test]
+    fn seen_items_are_listed_as_seen_after_the_new_ones_and_before_the_ignored_ones() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        f.park("alpha#2", ParkedFrom::Run, None);
+        f.gate("alpha#3", "run3", "human_approval", false);
+        let opts = QueueWaitOptions {
+            ignore: vec!["alpha#2".into()],
+            ..since(&first.cursor)
+        };
+        let s = f.try_wait(&opts, &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [
+                ("alpha#3".to_string(), QueueWaitCause::Gate, false),
+                ("alpha#1".to_string(), QueueWaitCause::Gate, false),
+                ("alpha#2".to_string(), QueueWaitCause::Parked, true),
+            ]
+        );
+        assert_eq!(
+            seen_listed(&s).iter().map(|i| i.2).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let json = wait_json(&s);
+        for (i, seen) in [false, true, false].iter().enumerate() {
+            assert_eq!(json["items"][i]["seen"], *seen);
+        }
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "seen, still waiting for a person:\ngate: alpha#1 (gated) waits at the-gate"
+            ),
+            "{text}"
+        );
+        let (seen_at, ignored_at) = (
+            text.find("seen, still waiting").unwrap(),
+            text.find("ignored, still waiting").unwrap(),
+        );
+        assert!(seen_at < ignored_at, "{text}");
+    }
+
+    #[test]
+    fn with_only_seen_items_left_there_is_nothing_to_run() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.park("alpha#2", ParkedFrom::Run, None);
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::GateWaiting);
+
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.outcome.exit_code(), 0);
+        assert_eq!(s.remaining, 0);
+        assert_eq!(
+            seen_listed(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::Gate, true),
+                ("alpha#2".to_string(), QueueWaitCause::Parked, true),
+            ]
+        );
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "nothing_to_run");
+        assert_eq!(json["items"][0]["seen"], true);
+        assert_eq!(json["items"][0]["ignored"], false);
+
+        // Neither is stranded without a runner.
+        f.no_runner();
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+    }
+
+    #[test]
+    fn an_unreadable_cursor_is_an_error_and_records_no_wait() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let watches = || -> i64 {
+            f.conn
+                .query_row("SELECT COUNT(*) FROM queue_watches", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = watches();
+        for bad in ["junk", "c1.!!!", "c1.bm90IGpzb24", "c9.e30", ""] {
+            let err = f.try_wait(&since(bad), &mut |_| {}).unwrap_err();
+            assert!(matches!(err, ConductorError::InvalidInput(_)), "{bad}: {err}");
+            assert!(
+                err.to_string().contains("start the wait without --since"),
+                "{bad}: {err}"
+            );
+        }
+        assert_eq!(watches(), before);
+    }
+
+    #[test]
+    fn without_since_the_outcomes_are_the_same_and_nothing_is_written_for_the_cursor() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.park("alpha#2", ParkedFrom::Run, None);
+        let read = |sql: &str| -> Vec<String> {
+            let mut stmt = f.conn.prepare(sql).unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, Option<String>>(0))
+                .unwrap()
+                .map(|r| r.unwrap().unwrap_or_default())
+                .collect();
+            rows
+        };
+        let meta = "SELECT key || '=' || value FROM _conductor_meta ORDER BY key";
+        let schema = "SELECT sql FROM sqlite_master ORDER BY name";
+        let watch_columns = "SELECT name FROM pragma_table_info('queue_watches') ORDER BY cid";
+        let (meta_before, schema_before, columns_before) =
+            (read(meta), read(schema), read(watch_columns));
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::Gate, false),
+                ("alpha#2".to_string(), QueueWaitCause::Parked, false),
+            ]
+        );
+        assert!(s.items.iter().all(|i| !i.seen));
+        assert!(s.cursor.starts_with("c1.") && s.cursor.len() > 3, "{}", s.cursor);
+        let json = wait_json(&s);
+        assert_eq!(json["cursor"], s.cursor);
+        assert_eq!(json["items"][0]["seen"], false);
+        let text = format_queue_wait(&s);
+        assert!(!text.contains("seen"), "{text}");
+        assert!(!text.contains(&s.cursor), "{text}");
+
+        assert_eq!(read(meta), meta_before);
+        assert_eq!(read(schema), schema_before);
+        assert_eq!(read(watch_columns), columns_before);
+        // The next wait without one ends for them again.
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::GateWaiting);
+    }
+
+    /// Unlike an ignored item, a seen one is left in the caller's hands (#4473).
+    #[test]
+    fn a_seen_item_isnt_left_to_its_owner() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        let ignored: String = f
+            .conn
+            .query_row(
+                "SELECT ignored_item_ids FROM queue_watches ORDER BY started_at DESC, id DESC \
+                 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ignored, "[]");
+    }
+
+    #[test]
+    fn a_seen_item_over_the_cap_ends_the_next_wait_only_once_retried_or_the_cap_changes() {
+        let f = Fixture::new();
+        running_at_cost(&f, 25.0);
+        let first = wait_capped(&f, 20.0);
+        assert_eq!(first.outcome, QueueWaitOutcome::OverCost);
+        let opts = |cap: f64, cursor: &str| QueueWaitOptions {
+            since: Some(cursor.to_string()),
+            ..capped(cap)
+        };
+        let s = f.try_wait(&opts(20.0, &first.cursor), &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::OverCost, true)]
+        );
+        // Still seen by the cursor of that result.
+        let again = f.try_wait(&opts(20.0, &s.cursor), &mut |_| {}).unwrap();
+        assert_eq!(again.outcome, QueueWaitOutcome::Timeout);
+
+        // Another cap that it is over too.
+        let s = f.try_wait(&opts(10.0, &first.cursor), &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::OverCost);
+
+        // Retried, in a new run that is over the cap too.
+        run_item(&f, "alpha#1", "run2", "running");
+        spend(&f.conn, "run2", 30.0);
+        let s = f.try_wait(&opts(20.0, &first.cursor), &mut |_| {}).unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::OverCost);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::OverCost, false)]
+        );
+    }
+
+    #[test]
+    fn a_stalled_step_of_a_seen_item_still_ends_the_wait() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let first = f.wait(&[]);
+        assert_eq!(first.outcome, QueueWaitOutcome::GateWaiting);
+        // Another step works beside the gate.
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running' WHERE id = 'run1'",
+                [],
+            )
+            .unwrap();
+        insert_test_wf_step(
+            &f.conn,
+            "run1-step",
+            "run1",
+            "implement",
+            "actor",
+            "running",
+            1,
+            &(t0() - chrono::Duration::minutes(600)).to_rfc3339(),
+            None,
+            None,
+        );
+        let s = wait_since(&f, &first.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
+        assert_eq!(
+            seen_listed(&s),
+            [(
+                "alpha#1".to_string(),
+                QueueWaitCause::Delayed(DelayLevel::Stalled),
+                false
+            )]
+        );
+
+        // The gate stays seen through that result's cursor.
+        let s = wait_since(&f, &s.cursor);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(
+            seen_listed(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Gate, true)]
         );
     }
 

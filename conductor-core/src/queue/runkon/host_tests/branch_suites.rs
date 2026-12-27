@@ -363,6 +363,23 @@ fn a_hold_names_the_merged_prs_in_queue_status_json_and_ends_queue_wait() {
         text.contains("merged since the last good commit: #42"),
         "{text}"
     );
+
+    // With the cursor of that result, the same hold doesn't end the next wait (#4517).
+    let opts = QueueWaitOptions {
+        timeout: Some(std::time::Duration::from_millis(30)),
+        since: Some(summary.cursor.clone()),
+        ..opts
+    };
+    let seen = crate::queue::wait_for_queue(&f.conn, &f.config, &opts, &mut |_| {}).unwrap();
+    assert_eq!(seen.outcome, QueueWaitOutcome::Timeout);
+    assert!(seen.branch_suites.is_empty());
+    // And its own cursor still has the hold.
+    let opts = QueueWaitOptions {
+        since: Some(seen.cursor.clone()),
+        ..opts
+    };
+    let again = crate::queue::wait_for_queue(&f.conn, &f.config, &opts, &mut |_| {}).unwrap();
+    assert_eq!(again.outcome, QueueWaitOutcome::Timeout);
 }
 
 #[test]
