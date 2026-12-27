@@ -360,6 +360,22 @@ pub struct ConductorItem {
     /// over forgets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_capped_cents: Option<u64>,
+    /// What the runner found of an item parked in its ticket run whose own run completed after
+    /// the park (#4524): that run, and its PR, which was open at the runner's last look. A retry
+    /// can then take the item on to its merge from that run's result (`use_finished_run`).
+    /// Cleared when a retry or an approve takes the item out of its park.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_run: Option<FinishedRun>,
+}
+
+/// An item's own ticket run that completed after the item was parked in it, with its PR open,
+/// as the runner found it (#4524).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    /// The completed run: the item's own ticket run.
+    pub run_id: String,
+    /// The PR of the item's branch, open when the runner last looked.
+    pub pr: i64,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -402,6 +418,7 @@ impl ConductorItem {
             after_release: None,
             milestone_mismatch: None,
             cost_capped_cents: None,
+            finished_run: None,
         }
     }
 }

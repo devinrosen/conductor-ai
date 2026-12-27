@@ -101,6 +101,7 @@ impl QueueStatusAfter {
             (RetryAction::CloseAsFixed, _) => "close as fixed".to_string(),
             (RetryAction::CheckAgain, _) => "check again".to_string(),
             (RetryAction::FixFromNote, _) => "fix from the note".to_string(),
+            (RetryAction::UseFinishedRun, _) => "take on its finished run".to_string(),
         }
     }
 }
@@ -203,6 +204,10 @@ pub(super) fn check_action(item: &QueueItem, action: RetryAction) -> Result<()> 
             "--after doesn't go with {label}, which its check found not ready: check it \
              again with `conductor queue recheck {label}`, edit or comment on the ticket, or run \
              `conductor queue approve {label}` to start it anyway"
+        ),
+        RetryAction::UseFinishedRun => format!(
+            "--after doesn't go with taking {label} on from its finished run: retry it without \
+             --after, or with --start-over to wait"
         ),
         RetryAction::StartOver | RetryAction::Resume | RetryAction::MergeAgain => return Ok(()),
     };

@@ -218,7 +218,8 @@ Each failed item has a `retry` object whose `options` say what a retry can do, t
   - **`close_as_fixed`: `POST /api/queue/{item_id}/close-as-fixed`.** It is offered, first, for an item whose run found its ticket already fixed on the base (`state` `parked` with an `already_fixed` object; `needs_person` is true). It closes the GitHub issue as completed with a link to the evidence comment and makes the item `closed` at once, so the items waiting on it become ready. `start_over` is the other option, for a person who disagrees. If the issue can't be closed, nothing changes and the answer is a 502.
   - **`fix_from_note`: `POST /api/queue/{item_id}/fix-from-note`.** It is offered, first, for an item whose merge stopped at the `human_review` gate a person rejected with a note (`parked_from` `merge`, the `parked_reason` has `rejected at human_review: <note>`). The merge runs again and first has an agent make the change the note asks for, then builds, tests, pushes and reviews it; the person is asked at the gate again if a criterion still needs them. `merge_again` is the other option. A rejection without a note doesn't offer it, and sending it then is a 409 `queue_retry_unavailable` ("the rejection has no note to fix from").
 - **The answer of `retry`** has the `item` as the queue has it now, `runner_live` and, since 0.45.0, `message`: a sentence for a person that says what the retry does and when the ticket starts, also when no queue runner is running. The route only records the retry: with no queue runner nothing starts until `conductor queue run` on the Mac.
-- **The answer of the other two** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close-as-fixed` closed the GitHub issue), `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person.
+  - **`use_finished_run`: `POST /api/queue/{item_id}/use-finished-run`.** It is offered, first, for an item parked in its ticket run (`parked_from` `run`) whose own run completed after the park, for example after a resume outside the queue, while its PR is open. The item goes back to `running` on that run and the queue runner reads its result: with an approved or accepted review it goes on to preparing the merge, with any other it is parked again and isn't merged. No new run starts. `start_over` is the other option. A plain `POST …/retry` without an `option` is refused for it (409 `queue_retry_unavailable`), as for any run that can't be resumed, and names this route. Where it isn't offered, sending it is a 409 `queue_retry_unavailable`.
+- **The answer of the other three** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close-as-fixed` closed the GitHub issue), `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person.
 
 A refused retry changes nothing. `retry` answers with `code`, `message` and `ids`:
 
@@ -231,7 +232,7 @@ A refused retry changes nothing. `retry` answers with `code`, `message` and `ids
 | 409 | `changed_meanwhile` | another process kept writing the item: fetch the queue again |
 | 422 | `invalid_item_id`, `invalid_body` | the ID or the body can't be read |
 
-`close-as-fixed` and `fix-from-note` answer with `error`, the sentence to show, and a `code`:
+`close-as-fixed`, `fix-from-note` and `use-finished-run` answer with `error`, the sentence to show, and a `code`:
 
 | Status | `code` | Why |
 |---|---|---|
