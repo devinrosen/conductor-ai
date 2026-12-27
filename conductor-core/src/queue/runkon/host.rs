@@ -1546,8 +1546,8 @@ impl ConductorQueueHost {
             // The engine that just ended a run of the tree may still be at work (#4570): wait for
             // it, so that the resume doesn't race its last writes. runkon tries again at a later
             // poll, without counting an attempt.
-            let hold = tree_hold(conn, run_id, self.now())
-                .map_err(|e| start_error(e.to_string(), &e))?;
+            let hold =
+                tree_hold(conn, run_id, self.now()).map_err(|e| start_error(e.to_string(), &e))?;
             if let TreeHold::Finishing { run } = hold {
                 return Err(QueueError::transient(format!(
                     "run {run} has just ended and its engine is still finishing; \

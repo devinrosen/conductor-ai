@@ -612,7 +612,11 @@ fn an_ended_tree_under_a_live_lease_isnt_held_and_waits_only_just_after_its_end(
 #[test]
 fn a_failed_child_beside_a_running_sibling_counts_as_held() {
     let conn = tree(&[("failed-child", "failed"), ("sibling", "running")]);
-    set_run(&conn, "run1", "status = 'waiting', owner_token = NULL, lease_until = NULL");
+    set_run(
+        &conn,
+        "run1",
+        "status = 'waiting', owner_token = NULL, lease_until = NULL",
+    );
     set_run(&conn, "failed-child", &ended_under_lease(120, 2));
     set_run(&conn, "sibling", &live_lease("sibling-engine"));
     // A live run wins over one whose engine is finishing.

@@ -104,7 +104,10 @@ fn a_retry_right_after_the_end_waits_for_the_engine_to_finish_and_then_resumes()
 
     // Its engine may still be finishing: nothing is resumed yet, and the item isn't parked.
     f.settle();
-    assert!(f.fake().resumes.is_empty(), "no resume while the engine finishes");
+    assert!(
+        f.fake().resumes.is_empty(),
+        "no resume while the engine finishes"
+    );
     assert_ne!(f.state(1), QueueState::Parked);
 
     // Once the engine has had its time, the retry resumes the run, once.
