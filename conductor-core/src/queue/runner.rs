@@ -32,7 +32,7 @@ use super::person::person_request;
 use super::pools::{live_sizes, pool_processes, LivePoolSize, PoolProcess};
 use super::release_wait::{NeedsConductor, QueueRelease};
 use super::store::Stores;
-use super::{readiness, MergeLookup, QueueItem, QueueState, SignOff};
+use super::{check_reason, readiness, MergeLookup, QueueItem, QueueState, SignOff};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
@@ -614,6 +614,12 @@ const FULL_DISK_RETRY: &str =
 
 /// How a run that ended badly is worded: its reason and the step it failed at. `workflow` names
 /// a hand-off's workflow; `None` is a ticket run. `None` for a class that isn't a failure.
+///
+/// A run that failed because verify reported failing checks is worded from verify's result
+/// (#4513): `<check> failed[ (+N more)]: <its first error line>`, at most
+/// [`check_reason::REASON_MAX`] bytes, with a hand-off's `<workflow>: ` before it. The step stays
+/// in the second value. A full disk keeps its own wording, and every other failure is worded as
+/// `failed at <step>: <its text>`.
 fn run_failure(
     conn: &Connection,
     run_id: &str,
@@ -626,14 +632,24 @@ fn run_failure(
         Some(w) => (format!("{w} "), format!("the {w} run")),
         None => (String::new(), "the run".to_string()),
     };
-    let with_step = |what: &str, why: &str| {
+    // `checks` is a worded check failure (#4513): it replaces the `failed at <step>: <why>` wording
+    // unless `why` is a full disk, which keeps its own.
+    let with_step = |what: &str, why: &str, checks: Option<String>| {
         let step = find_failed_step(conn, run_id, 0);
-        let reason = match &step {
-            Some(step) => format!("{at}{what} at {step}: {why}"),
-            None => format!("{run} {what}: {why}"),
+        let full_disk = crate::disk::mentions_full_disk(why);
+        let reason = match (checks, &step) {
+            (Some(checks), _) if !full_disk => {
+                let reason = match workflow {
+                    Some(w) => format!("{w}: {checks}"),
+                    None => checks,
+                };
+                crate::text_util::truncate_str(&reason, check_reason::REASON_MAX).to_string()
+            }
+            (_, Some(step)) => format!("{at}{what} at {step}: {why}"),
+            (_, None) => format!("{run} {what}: {why}"),
         };
         // The failure isn't the ticket's own (#4449).
-        let reason = if crate::disk::mentions_full_disk(why) {
+        let reason = if full_disk {
             format!("{FULL_DISK}: {reason}; {FULL_DISK_RETRY}")
         } else {
             reason
@@ -644,12 +660,14 @@ fn run_failure(
         RunClass::Failed {
             pending_resume: false,
             reason,
-        } => with_step(
-            "failed",
-            &failed_step_message(conn, run_id).unwrap_or(reason),
-        ),
+        } => {
+            let why = failed_step_message(conn, run_id).unwrap_or(reason);
+            let checks = check_reason::verify_output_of_failed_run(conn, run_id)
+                .and_then(|output| check_reason::check_failure_reason(&output));
+            with_step("failed", &why, checks)
+        }
         // It is never a usage-limit wait, so nothing resumes it on its own.
-        RunClass::Stopped { reason } => with_step("stopped", &reason),
+        RunClass::Stopped { reason } => with_step("stopped", &reason, None),
         RunClass::Cancelled => Some((format!("{run} was cancelled"), None)),
         RunClass::Missing => Some((format!("{run} no longer exists"), None)),
         _ => None,

@@ -372,7 +372,7 @@ impl SmokeOutcome {
 /// The deepest failed or stopped step of a run, with the names of the child workflows it
 /// sits in (innermost first): a failed or stopped child run's step wins over the parent's
 /// `call workflow` step that merely reports it.
-fn deepest_failed_step(
+pub(crate) fn deepest_failed_step(
     conn: &rusqlite::Connection,
     run_id: &str,
     depth: u32,
