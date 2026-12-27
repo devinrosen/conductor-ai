@@ -3092,7 +3092,16 @@ mod tests {
         ];
         for (agg, submit, event, approved, blocking, line) in cases {
             let conn = setup();
-            insert_review(&conn, "rv", None, "completed", "-1 hours", false, agg, Some(submit));
+            insert_review(
+                &conn,
+                "rv",
+                None,
+                "completed",
+                "-1 hours",
+                false,
+                agg,
+                Some(submit),
+            );
             let s = eval(&conn, "rv").unwrap();
             assert_eq!(s.outcome, WaitOutcome::Completed, "{event}");
             assert_eq!(s.outcome.exit_code(), 0, "{event}");
@@ -3155,7 +3164,12 @@ mod tests {
         let s = eval(&conn, "r").unwrap();
         assert!(s.review.is_none());
         let json = serde_json::to_value(&s).unwrap();
-        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort();
         assert_eq!(
             keys,

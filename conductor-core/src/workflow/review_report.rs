@@ -1322,7 +1322,9 @@ mod tests {
     fn blocking_finding_maps_text_and_line() {
         let f = |v: Value| BlockingFinding::from_value(&v);
         assert_eq!(
-            f(serde_json::json!({"file":"a.rs","line":3,"reviewer":"Security","message":"bad","title":"t"})),
+            f(
+                serde_json::json!({"file":"a.rs","line":3,"reviewer":"Security","message":"bad","title":"t"})
+            ),
             BlockingFinding {
                 file: "a.rs".into(),
                 line: Some(3),
@@ -1330,7 +1332,9 @@ mod tests {
                 text: "bad".into(),
             }
         );
-        let b = f(serde_json::json!({"file":"b.rs","line":0,"reviewer":"DB","message":"","title":"the title"}));
+        let b = f(
+            serde_json::json!({"file":"b.rs","line":0,"reviewer":"DB","message":"","title":"the title"}),
+        );
         assert_eq!((b.line, b.text.as_str()), (None, "the title"));
         assert_eq!(f(serde_json::json!({"line":"12"})).line, Some(12));
         assert_eq!(f(serde_json::json!({"line":"n/a"})).line, None);
@@ -1353,8 +1357,11 @@ mod tests {
         assert_eq!(r.blocking.len(), 1);
         assert_eq!(r.blocking[0].text, "bad");
 
-        conn.execute("UPDATE workflow_runs SET status = 'running' WHERE id = 'R'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'running' WHERE id = 'R'",
+            [],
+        )
+        .unwrap();
         assert_eq!(review_for_wait(&conn, "R").unwrap(), None);
 
         run(

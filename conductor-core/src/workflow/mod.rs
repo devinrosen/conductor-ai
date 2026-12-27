@@ -176,7 +176,6 @@ pub use manager::wait::{
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
     WaitProgress, WaitStepSummary, WaitSummary,
 };
-pub use review_report::{review_for_wait, BlockingFinding, WaitReview};
 pub(crate) use manager::wait::{
     person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, waiting_gates_in_trees,
     AncestorRow, RunAncestry, TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL,
@@ -188,6 +187,7 @@ pub use output_excerpt::{
     step_gave_up_on_transient, step_has_output_error, step_output_error_excerpt,
     GH_RETRY_GAVE_UP_MARKER, STDERR_EXCERPT_LINES,
 };
+pub use review_report::{review_for_wait, BlockingFinding, WaitReview};
 pub use run_figures::{load_run_waits, load_run_waits_or_none, waits_of};
 pub use runkon_flow::traits::persistence::{
     FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
