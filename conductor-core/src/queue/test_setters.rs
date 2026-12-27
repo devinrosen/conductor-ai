@@ -428,10 +428,7 @@ pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
 
 /// [`fill_pool`], with the place taken at `now` (for four hours).
 pub fn fill_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
-    let place = pool_store(conn, &[(pool.as_str(), 1)])
-        .acquire(pool, holder, 0, Duration::hours(4), now)
-        .unwrap();
-    assert!(place.is_some(), "the pool {pool} is full");
+    take_place_in(conn, pool, 1, holder, now);
 }
 
 /// Places in a pool of [`take_place_at`] and [`join_pool_at`]: more than a test takes.
@@ -439,7 +436,18 @@ const MANY_PLACES: u32 = 1000;
 
 /// `holder` has a place in `pool`, which has room for many, taken at `now` (for four hours).
 pub fn take_place_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
-    let place = pool_store(conn, &[(pool.as_str(), MANY_PLACES)])
+    take_place_in(conn, pool, MANY_PLACES, holder, now);
+}
+
+/// `holder` has a place in `pool`, which has room for `capacity`, taken at `now` (for four hours).
+fn take_place_in(
+    conn: &Connection,
+    pool: &PoolKey,
+    capacity: u32,
+    holder: &Holder,
+    now: DateTime<Utc>,
+) {
+    let place = pool_store(conn, &[(pool.as_str(), capacity)])
         .acquire(pool, holder, 0, Duration::hours(4), now)
         .unwrap();
     assert!(place.is_some(), "the pool {pool} is full");
