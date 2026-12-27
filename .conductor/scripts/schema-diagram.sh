@@ -14,6 +14,11 @@ set -uo pipefail
 # only. With no migration change it does nothing: no cargo, no commit. Otherwise
 # it commits only the diagram, and only when the generator changed it.
 #
+# Also runs from conductor-ai's hook-after-rebase, after rebase-worktree takes in
+# the base and before its push (#4547). The merge base is then the base's tip, so
+# the diff holds exactly the migrations the branch has and the base doesn't,
+# including one the rebase renumbered.
+#
 # The generator applies the migrations to an in-memory database, so it never
 # opens a conductor home.
 #
