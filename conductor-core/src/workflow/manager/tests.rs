@@ -4520,6 +4520,58 @@ fn test_completed_run_timelines_offsets_and_order() {
     );
 }
 
+/// The histories of several workflows, read together (#4495), are those each workflow's own
+/// lookup gives: one with a dry run and runs that didn't complete, one with more runs than a
+/// history keeps, and one without any. The waits of the runs asked for come with them.
+#[test]
+fn load_workflow_histories_match_each_workflows_own_history() {
+    let conn = setup_db();
+    let (older, _) = seed_estimation_history(&conn);
+    insert_timed_step(
+        &conn,
+        &older,
+        "plan",
+        0,
+        "completed",
+        Some("2024-01-01T00:00:01Z"),
+        Some("2024-01-01T00:02:00Z"),
+    );
+    let limit = crate::workflow::estimation::HISTORY_RUN_LIMIT;
+    for i in 0..limit + 3 {
+        let id = create_named_worktree_run(&conn, "w1", "many-wf").id.clone();
+        let start = format!("2024-02-{:02}T00:00:00Z", i + 1);
+        let end = format!("2024-02-{:02}T00:{:02}:00Z", i + 1, i + 1);
+        set_run_times(&conn, &id, "completed", &start, Some(&end));
+        insert_timed_step(&conn, &id, "plan", 0, "completed", Some(&start), Some(&end));
+    }
+    let live = create_named_worktree_run(&conn, "w1", "many-wf").id.clone();
+    set_run_times(&conn, &live, "running", "2024-03-01T00:00:00Z", None);
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+         VALUES ('w', ?1, 'external', 'ci', '2024-03-01T00:01:00Z', '2024-03-01T00:02:00Z')",
+        [&live],
+    )
+    .unwrap();
+
+    let names = ["est-wf", "many-wf", "no-wf"];
+    let loaded = crate::workflow::load_workflow_histories(&conn, &names, &[live.as_str()]).unwrap();
+    assert_eq!(loaded.histories.len(), names.len());
+    for name in names {
+        let one = crate::workflow::load_workflow_history(&conn, name).unwrap();
+        assert_eq!(
+            loaded.histories[name].timelines(),
+            one.timelines(),
+            "{name}"
+        );
+    }
+    assert_eq!(loaded.histories["many-wf"].timelines().len(), limit);
+    assert!(loaded.histories["no-wf"].timelines().is_empty());
+    let waits =
+        crate::workflow::load_run_waits(&conn, &[live.as_str()], chrono::Utc::now()).unwrap();
+    assert_eq!(loaded.waits, waits);
+    assert_eq!(loaded.waits[&live].len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // The wake counter (#4130): a run's end wakes the queue runner
 // ---------------------------------------------------------------------------

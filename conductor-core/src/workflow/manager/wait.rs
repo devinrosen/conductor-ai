@@ -464,7 +464,7 @@ fn build_summary(
 }
 
 /// What the step just before a gate emitted.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PrecedingOutput {
     pub plan_path: Option<String>,
     pub context: Option<String>,
@@ -491,80 +491,70 @@ pub(crate) fn preceding_step_output(
     conn: &Connection,
     step: &crate::workflow::WorkflowRunStep,
 ) -> Result<PrecedingOutput> {
-    use rusqlite::types::Value;
-    type Row = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Value,
-        Value,
-        Value,
-        Option<String>,
-    );
-    let row: Option<Row> = conn
+    let output = conn
         .query_row(
-            "SELECT CASE WHEN json_valid(structured_output)
-                         THEN NULLIF(json_extract(structured_output, '$.plan_path'), '')
-                    END,
-                    NULLIF(context_out, ''),
-                    step_name,
-                    CASE WHEN json_valid(structured_output)
-                         THEN json_extract(structured_output, '$.asked_sign_off')
-                    END,
-                    CASE WHEN json_valid(structured_output)
-                         THEN json_extract(structured_output, '$.shown_criteria')
-                    END,
-                    CASE WHEN json_valid(structured_output)
-                         THEN json_extract(structured_output, '$.asked_findings')
-                    END,
-                    CASE WHEN json_valid(structured_output)
-                         THEN NULLIF(json_extract(structured_output, '$.review_stop_reason'), '')
-                    END
-             FROM workflow_run_steps
-             WHERE workflow_run_id = :run AND position < :pos
-             ORDER BY position DESC, datetime(started_at) DESC
-             LIMIT 1",
+            &format!(
+                "SELECT {cols}
+                 FROM workflow_run_steps
+                 WHERE workflow_run_id = :run AND position < :pos
+                 ORDER BY position DESC, datetime(started_at) DESC
+                 LIMIT 1",
+                cols = preceding_columns_sql(""),
+            ),
             named_params![":run": step.workflow_run_id, ":pos": step.position],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get::<_, Value>(6).map(|v| match v {
-                        Value::Text(t) => Some(t),
-                        _ => None,
-                    })?,
-                ))
-            },
+            |row| preceding_from_row(row, 0),
         )
         .optional()?;
-    let Some((
-        plan_path,
-        context,
-        step_name,
-        asked_sign_off,
-        shown_criteria,
-        asked_findings,
-        review_stop_reason,
-    )) = row
-    else {
-        return Ok(PrecedingOutput::default());
+    Ok(output.unwrap_or_default())
+}
+
+/// The seven columns [`preceding_from_row`] reads, of the step table prefixed `prefix` (`""` or
+/// `"p."`).
+pub(crate) fn preceding_columns_sql(prefix: &str) -> String {
+    let json = |key: &str, empty_is_null: bool| {
+        let value = format!("json_extract({prefix}structured_output, '$.{key}')");
+        let value = if empty_is_null {
+            format!("NULLIF({value}, '')")
+        } else {
+            value
+        };
+        format!("CASE WHEN json_valid({prefix}structured_output) THEN {value} END")
     };
+    [
+        json("plan_path", true),
+        format!("NULLIF({prefix}context_out, '')"),
+        format!("{prefix}step_name"),
+        json("asked_sign_off", false),
+        json("shown_criteria", false),
+        json("asked_findings", false),
+        json("review_stop_reason", true),
+    ]
+    .join(", ")
+}
+
+/// The [`PrecedingOutput`] of the columns of [`preceding_columns_sql`], from the column `first`
+/// on.
+pub(crate) fn preceding_from_row(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<PrecedingOutput> {
+    use rusqlite::types::Value;
     let count = |v: Value| match v {
         Value::Text(t) => count_json_array(&t),
         _ => None,
     };
+    let context: Option<String> = row.get(first + 1)?;
     Ok(PrecedingOutput {
-        plan_path,
+        plan_path: row.get(first)?,
         context: context.map(|c| cap_context(&c)),
-        step_name,
-        asked_sign_off: parse_asked_sign_off(asked_sign_off),
-        shown_criteria: count(shown_criteria),
-        asked_findings: count(asked_findings),
-        review_stop_reason,
+        step_name: row.get(first + 2)?,
+        asked_sign_off: parse_asked_sign_off(row.get(first + 3)?),
+        shown_criteria: count(row.get(first + 4)?),
+        asked_findings: count(row.get(first + 5)?),
+        review_stop_reason: row.get::<_, Value>(first + 6).map(|v| match v {
+            Value::Text(t) => Some(t),
+            _ => None,
+        })?,
     })
 }
 
@@ -636,6 +626,155 @@ pub(crate) fn person_gates_outside(
     let outside = "s.workflow_run_id NOT IN (SELECT id FROM skipped)";
     let sql = person_gates_query(cte, outside, "s");
     query_person_gates(conn, &sql, named_params! { ":roots": roots })
+}
+
+/// A gate that waits for a person in a run tree, with what [`crate::waits::GateSource`] and the
+/// run waits need to classify it without reading more.
+#[derive(Debug, Clone)]
+pub(crate) struct TreeGate {
+    pub step: crate::workflow::WorkflowRunStep,
+    pub workflow_name: String,
+    /// What the step before it emitted, as [`preceding_step_output`] reads it.
+    pub preceding: PrecedingOutput,
+    /// When the gate's run started.
+    pub run_started_at: Option<String>,
+}
+
+/// [`person_gates_in_tree`] of each of the runs `roots`, by root, with the output of the step
+/// before each gate and when its run started, in one query (#4495). Oldest first in each tree,
+/// as [`person_gates_in_tree`] orders them. A root without such gates isn't in the map.
+pub(crate) fn person_gates_in_trees(
+    conn: &Connection,
+    roots: &[String],
+) -> Result<std::collections::HashMap<String, Vec<TreeGate>>> {
+    let mut out: std::collections::HashMap<String, Vec<TreeGate>> = Default::default();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    // The step before a gate, picked as `preceding_step_output` picks it.
+    let sql = format!(
+        "WITH RECURSIVE tree(root, id, depth) AS (
+           SELECT value, value, 0 FROM json_each(:roots)
+           UNION ALL
+           SELECT t.root, r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
+         ),
+         runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+         SELECT {cols}, r.workflow_name, r.target_label,
+                t.root AS gate_tree_root, r.started_at AS gate_run_started_at,
+                p.id AS preceding_id, {preceding}
+         FROM runs t
+         JOIN workflow_run_steps s ON s.workflow_run_id = t.id
+         JOIN workflow_runs r ON r.id = s.workflow_run_id
+         LEFT JOIN workflow_run_steps p ON p.id = (
+           SELECT q.id FROM workflow_run_steps q
+           WHERE q.workflow_run_id = s.workflow_run_id AND q.position < s.position
+           ORDER BY q.position DESC, datetime(q.started_at) DESC
+           LIMIT 1
+         )
+         WHERE {waits}
+         ORDER BY datetime(s.started_at), s.position",
+        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
+        preceding = preceding_columns_sql("p."),
+        waits = waits_for_person_sql("+s", "r"),
+    );
+    let roots_json = serde_json::json!(roots).to_string();
+    let mut stmt = conn.prepare(&sql)?;
+    let preceding_at = stmt.column_index("preceding_id")? + 1;
+    let rows = stmt.query_map(named_params! { ":roots": roots_json }, |row| {
+        let (step, workflow_name, _) = waiting_gate_step_row_mapper(row)?;
+        let root: String = row.get("gate_tree_root")?;
+        let run_started_at: Option<String> = row.get("gate_run_started_at")?;
+        let preceding_id: Option<String> = row.get("preceding_id")?;
+        let preceding = match preceding_id {
+            Some(_) => preceding_from_row(row, preceding_at)?,
+            None => PrecedingOutput::default(),
+        };
+        Ok((
+            root,
+            TreeGate {
+                step,
+                workflow_name,
+                preceding,
+                run_started_at,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (root, gate) = row?;
+        out.entry(root).or_default().push(gate);
+    }
+    Ok(out)
+}
+
+/// Each of the runs `seeds` and its ancestors, the run first and its root last, as
+/// [`ANCESTORS_CTE`] walks them, with the rows of all those runs (unenriched), in one query
+/// (#4495). A seed that isn't a run isn't in `chains`.
+#[derive(Debug, Default)]
+pub(crate) struct RunAncestry {
+    pub chains: std::collections::HashMap<String, Vec<String>>,
+    pub rows: std::collections::HashMap<String, AncestorRow>,
+}
+
+/// A run's row as [`RunAncestry`] reads it: the run and its place ([`super::place::RunPlace`]).
+#[derive(Debug, Clone)]
+pub(crate) struct AncestorRow {
+    pub run: ConductorWorkflowRun,
+    pub place: super::place::RunPlace,
+}
+
+impl RunAncestry {
+    /// [`RunAncestry`] of `seeds`. None are read without seeds.
+    pub(crate) fn read(conn: &Connection, seeds: &[String]) -> Result<Self> {
+        use crate::workflow::constants::{
+            CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, RUN_COLUMNS,
+        };
+        let mut out = Self::default();
+        if seeds.is_empty() {
+            return Ok(out);
+        }
+        let sql = format!(
+            "WITH RECURSIVE up(seed, run, parent, depth) AS (
+               SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs
+               WHERE id IN (SELECT value FROM json_each(:seeds))
+               UNION ALL
+               SELECT u.seed, r.id, r.parent_workflow_run_id, u.depth + 1
+               FROM workflow_runs r JOIN up u ON r.id = u.parent
+               WHERE u.depth < 64
+             )
+             SELECT up.seed AS ancestry_seed, up.depth AS ancestry_depth,
+                    {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA},
+                    started_by AS place_started_by, place_pool AS place_pool_name
+             FROM up JOIN workflow_runs ON workflow_runs.id = up.run
+             ORDER BY up.seed, up.depth"
+        );
+        let seeds_json = serde_json::json!(seeds).to_string();
+        let rows =
+            crate::db::query_collect(conn, &sql, named_params! { ":seeds": seeds_json }, |row| {
+                let seed: String = row.get("ancestry_seed")?;
+                let run = super::helpers::row_to_conductor_run(row)?;
+                let place = super::place::run_place_of(
+                    row.get("place_started_by")?,
+                    row.get("place_pool_name")?,
+                );
+                Ok((seed, AncestorRow { run, place }))
+            })?;
+        for (seed, row) in rows {
+            out.chains.entry(seed).or_default().push(row.run.id.clone());
+            out.rows.entry(row.run.id.clone()).or_insert(row);
+        }
+        Ok(out)
+    }
+
+    /// The root of `run_id`'s tree, as [`crate::waits::root_run_id`] finds it: the last of its
+    /// chain, else the run itself.
+    pub(crate) fn root_of<'a>(&'a self, run_id: &'a str) -> &'a str {
+        self.chains
+            .get(run_id)
+            .and_then(|chain| chain.last())
+            .map_or(run_id, String::as_str)
+    }
 }
 
 /// Every gate that waits for a person ([`waits_for_person_sql`]), in any run, queue runs

@@ -11,16 +11,22 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
+use chrono::Utc;
 use runkon_ops::PoolView;
 use rusqlite::{named_params, Connection};
 
-use super::pool_wait::{held_merge, item_slot_wait, slot_wait};
+use super::pool_wait::{
+    held_merge, is_own_merge_pool_of, item_slot_wait, last_answers, merge_ahead_in_pool,
+    pool_wait_of, slot_wait, slot_wait_of, PoolWait, WaitingForSlot,
+};
 use super::reads::QueueReads;
+use super::step_pools::StepPools;
+use super::store::Stores;
 use super::{QueueItem, QueueState};
 use crate::error::Result;
 use crate::waits::{
-    person_request_for_run, person_request_for_run_with, root_run_id, run_usage_limit, run_wait,
-    ResourceWait, Wait,
+    first_questions_in_trees, person_request_for_run, person_request_for_run_with, root_run_id,
+    run_usage_limit, run_wait, tree_gate_request, PersonRequest, ResourceWait, Subject, Wait,
 };
 use crate::workflow::{
     get_run_place, ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus,
@@ -229,6 +235,463 @@ fn wait_of<'h>(
         hold.or_else(|| automatic_wait(run))
             .or_else(|| run_usage_limit(run)),
     )
+}
+
+/// What each run of a page waits for, and the pool of each of their active steps, read with a
+/// fixed number of statements whatever the number of runs and of queue items (#4495).
+///
+/// [`RunPage::wait`] is [`RunWaits::wait`] of the run, and [`RunPage::step_pools`] the pools
+/// that [`StepPools::now_if`] reads. Each kind of data is read once for the page: the live
+/// queue and the pools through one store, the ancestry of the runs with the rows of those runs, the
+/// person gates of all their trees, the agent questions of the trees without a gate, and the
+/// answers that the runs that wait for a place gave up their place after.
+pub struct RunPage {
+    waits: HashMap<String, Option<Wait>>,
+    step_pools: StepPools,
+}
+
+/// The data a [`RunPage`] reads its waits from.
+struct PageData<'a> {
+    /// The live items; `None` when they couldn't be read.
+    items: Option<&'a [QueueItem]>,
+    pools: &'a [PoolView],
+    ancestry: &'a crate::workflow::RunAncestry,
+}
+
+impl RunPage {
+    /// The waits of `runs`, and the pools of the steps of the runs `with_steps` (those with a
+    /// running or waiting step). A failed read of a wait is logged and leaves that part out, as
+    /// [`RunWaits::wait`] does; pools that can't be read are an error, as for
+    /// [`StepPools::now_if`].
+    pub fn read(
+        conn: &Connection,
+        runs: &[ConductorWorkflowRun],
+        with_steps: &[&str],
+    ) -> Result<Self> {
+        let now = Utc::now();
+        let live: Vec<&ConductorWorkflowRun> = runs
+            .iter()
+            .filter(|run| !run.status.is_terminal() && paused_wait(run).is_none())
+            .collect();
+        let any_steps = !with_steps.is_empty();
+        let mut page = RunPage {
+            waits: HashMap::new(),
+            step_pools: StepPools::default(),
+        };
+        let (items, pools) = if any_steps || !live.is_empty() {
+            read_queue(conn, now, any_steps)?
+        } else {
+            (None, None)
+        };
+        let mut seeds: Vec<String> = live.iter().map(|run| run.id.clone()).collect();
+        seeds.extend(with_steps.iter().map(|id| id.to_string()));
+        for item in items.iter().flatten() {
+            let runs = [
+                &item.workflow_run_id,
+                &item.prepare_run_id,
+                &item.merge_run_id,
+            ];
+            seeds.extend(runs.into_iter().flatten().cloned());
+        }
+        seeds.sort();
+        seeds.dedup();
+        let ancestry = if seeds.is_empty() {
+            Some(crate::workflow::RunAncestry::default())
+        } else {
+            crate::workflow::RunAncestry::read(conn, &seeds)
+                .inspect_err(|e| tracing::warn!("run ancestry for the run waits failed: {e}"))
+                .ok()
+        };
+        // The pools of the steps, read only when a step is active, as `StepPools::now_if` does.
+        if let (true, Some(pools)) = (any_steps, &pools) {
+            // A run that isn't found has no ancestors.
+            let known = ancestry.as_ref().map(|a| &a.chains);
+            let chains = with_steps
+                .iter()
+                .filter_map(|id| {
+                    let chain = known?.get(*id).cloned().unwrap_or_default();
+                    Some((id.to_string(), chain))
+                })
+                .collect();
+            let items = items.as_deref().unwrap_or_default();
+            page.step_pools = StepPools::read_with_items(conn, pools, items, chains)?;
+        }
+        let data = ancestry.as_ref().map(|ancestry| PageData {
+            items: items.as_deref(),
+            pools: pools.as_deref().unwrap_or_default(),
+            ancestry,
+        });
+        let live_waits = match &data {
+            Some(data) => data.waits(conn, &live),
+            // Without the ancestry, nothing that holds a live run can be told.
+            None => live
+                .iter()
+                .map(|run| {
+                    let wait = automatic_wait(run).or_else(|| run_usage_limit(run));
+                    (run.id.clone(), run_wait(None, wait))
+                })
+                .collect(),
+        };
+        for run in runs {
+            let wait = if run.status.is_terminal() {
+                run_wait(None, run_usage_limit(run))
+            } else if let Some(paused) = paused_wait(run) {
+                run_wait(None, Some(paused))
+            } else {
+                live_waits.get(&run.id).cloned().flatten()
+            };
+            page.waits.insert(run.id.clone(), wait);
+        }
+        Ok(page)
+    }
+
+    /// `run`'s one wait, as [`RunWaits::wait`] gives it. A run that wasn't on the page has its
+    /// own lookup.
+    pub fn wait(&self, conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wait> {
+        match self.waits.get(&run.id) {
+            Some(wait) => wait.clone(),
+            None => run_wait_for(conn, run),
+        }
+    }
+
+    /// The pools of the active steps of the runs `with_steps`.
+    pub fn step_pools(&self) -> &StepPools {
+        &self.step_pools
+    }
+}
+
+/// The live items and the pools, through one store. With `need_pools`, pools that can't be read
+/// are an error; otherwise a failed read is logged and gives `None`.
+#[allow(clippy::type_complexity)]
+fn read_queue(
+    conn: &Connection,
+    now: chrono::DateTime<Utc>,
+    need_pools: bool,
+) -> Result<(Option<Vec<QueueItem>>, Option<Vec<PoolView>>)> {
+    let stores = match Stores::on(conn) {
+        Ok(stores) => stores,
+        Err(e) if need_pools => return Err(e),
+        Err(e) => {
+            tracing::warn!("queue lookup for run waits failed: {e}");
+            return Ok((None, None));
+        }
+    };
+    let pools = match stores.pool_views(now) {
+        Ok(pools) => Some(pools),
+        Err(e) if need_pools => return Err(e),
+        Err(e) => {
+            tracing::warn!("pool lookup for run waits failed: {e}");
+            None
+        }
+    };
+    let items = super::store::live_items_on(&stores, conn)
+        .inspect_err(|e| tracing::warn!("queue lookup for run waits failed: {e}"))
+        .ok();
+    Ok((items, pools))
+}
+
+/// The answer a person gave last in a waiting run ([`super::pool_wait`]'s `last_answer`), or why
+/// it couldn't be read.
+type AnswerOf<'f> =
+    dyn FnMut(&PoolWait) -> std::result::Result<Option<(String, String)>, String> + 'f;
+
+/// Who a person request about a run is asked of, and in which tree its gates are.
+#[derive(Debug, Clone)]
+struct Asked {
+    /// The run whose tree holds the gates: the queue item's run, else the root.
+    tree_root: String,
+    subject: Subject,
+    /// Whether a pending agent question counts when no gate does: not for a queue item's run.
+    questions: bool,
+}
+
+impl PageData<'_> {
+    /// The waits of the live runs `live` (none finished or paused), by run id.
+    fn waits(
+        &self,
+        conn: &Connection,
+        live: &[&ConductorWorkflowRun],
+    ) -> HashMap<String, Option<Wait>> {
+        let mut persons = self.person_requests(conn, live);
+        let holds = self.holds(conn, live, &persons);
+        live.iter()
+            .map(|run| {
+                let wait = match persons.remove(&run.id).flatten() {
+                    Some(person) => run_wait(Some(person), None),
+                    None => {
+                        let hold = holds.get(&run.id).cloned().flatten();
+                        run_wait(
+                            None,
+                            hold.or_else(|| automatic_wait(run))
+                                .or_else(|| run_usage_limit(run)),
+                        )
+                    }
+                };
+                (run.id.clone(), wait)
+            })
+            .collect()
+    }
+
+    /// `run_id` and its ancestors, the run first.
+    fn chain(&self, run_id: &str) -> &[String] {
+        self.ancestry
+            .chains
+            .get(run_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The live item whose ticket run or merge run is `run_id` or its nearest ancestor, with
+    /// that run, as `crate::waits::live_queue_item_of` finds it.
+    fn live_item_of(&self, items: &[QueueItem], run_id: &str) -> Option<(String, String)> {
+        self.chain(run_id).iter().find_map(|ancestor| {
+            items
+                .iter()
+                .find(|item| {
+                    [&item.workflow_run_id, &item.merge_run_id]
+                        .into_iter()
+                        .flatten()
+                        .any(|run| run == ancestor)
+                })
+                .map(|item| (item.id.clone(), ancestor.clone()))
+        })
+    }
+
+    /// The item whose ticket run, `prepare-merge` run or merge run is `run_id` or its nearest
+    /// ancestor, the first in queue order, with that run, as `QueueHolds` finds it.
+    fn owner_of(&self, items: &[QueueItem], run_id: &str) -> Option<(String, String)> {
+        self.chain(run_id).iter().find_map(|ancestor| {
+            items
+                .iter()
+                .find(|item| {
+                    [
+                        &item.workflow_run_id,
+                        &item.prepare_run_id,
+                        &item.merge_run_id,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|run| run == ancestor)
+                })
+                .map(|item| (item.id.clone(), ancestor.clone()))
+        })
+    }
+
+    /// [`person_request_for_run`] of each of `live`, by run id: `None` for a run nobody is
+    /// asked about, and for each run when the queue or a batch can't be read (logged).
+    fn person_requests(
+        &self,
+        conn: &Connection,
+        live: &[&ConductorWorkflowRun],
+    ) -> HashMap<String, Option<PersonRequest>> {
+        let Some(items) = self.items else {
+            return live.iter().map(|run| (run.id.clone(), None)).collect();
+        };
+        let asked: Vec<(&str, Asked)> = live
+            .iter()
+            .map(|run| {
+                let asked = match self.live_item_of(items, &run.id) {
+                    Some((item_id, item_run)) => Asked {
+                        tree_root: item_run,
+                        subject: Subject::QueueItem { id: item_id },
+                        questions: false,
+                    },
+                    None => {
+                        let root = self.ancestry.root_of(&run.id).to_string();
+                        Asked {
+                            subject: Subject::Run { id: root.clone() },
+                            tree_root: root,
+                            questions: true,
+                        }
+                    }
+                };
+                (run.id.as_str(), asked)
+            })
+            .collect();
+        let mut roots: Vec<String> = asked.iter().map(|(_, a)| a.tree_root.clone()).collect();
+        roots.sort();
+        roots.dedup();
+        let gates = match crate::workflow::person_gates_in_trees(conn, &roots) {
+            Ok(gates) => gates,
+            Err(e) => {
+                tracing::warn!("person gates for the run waits failed: {e}");
+                return live.iter().map(|run| (run.id.clone(), None)).collect();
+            }
+        };
+        let mut out: HashMap<String, Option<PersonRequest>> = asked
+            .iter()
+            .map(|(run_id, asked)| {
+                let request = gates.get(&asked.tree_root).and_then(|gates| {
+                    gates
+                        .iter()
+                        .find_map(|gate| tree_gate_request(gate, asked.subject.clone()))
+                });
+                (run_id.to_string(), request)
+            })
+            .collect();
+        let mut question_roots: Vec<String> = asked
+            .iter()
+            .filter(|(run_id, asked)| asked.questions && out[*run_id].is_none())
+            .map(|(_, asked)| asked.tree_root.clone())
+            .collect();
+        question_roots.sort();
+        question_roots.dedup();
+        if question_roots.is_empty() {
+            return out;
+        }
+        match first_questions_in_trees(conn, &question_roots) {
+            Ok(questions) => {
+                for (run_id, of_run) in &asked {
+                    let request = out.get_mut(*run_id).expect("every live run is asked");
+                    if of_run.questions && request.is_none() {
+                        *request = questions.get(&of_run.tree_root).cloned();
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("agent questions for the run waits failed: {e}"),
+        }
+        out
+    }
+
+    /// The queue hold of each of `live` that nobody is asked about, by run id, as
+    /// [`QueueHolds::hold`] gives it. The answers the waits need are read in one query.
+    fn holds(
+        &self,
+        conn: &Connection,
+        live: &[&ConductorWorkflowRun],
+        persons: &HashMap<String, Option<PersonRequest>>,
+    ) -> HashMap<String, Option<ResourceWait>> {
+        let held: Vec<&ConductorWorkflowRun> = live
+            .iter()
+            .copied()
+            .filter(|run| persons.get(&run.id).is_none_or(Option::is_none))
+            .collect();
+        // First the waits whose answers are needed, then the holds with those answers.
+        let mut needed: Vec<PoolWait> = Vec::new();
+        for run in &held {
+            let _ = self.hold(run, &mut |wait| {
+                needed.push(wait.clone());
+                Ok(None)
+            });
+        }
+        let answers = if needed.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            let waits: Vec<&PoolWait> = needed.iter().collect();
+            last_answers(conn, &waits)
+        };
+        held.iter()
+            .map(|run| {
+                // A run that needs no answer doesn't fail when the answers can't be read.
+                let hold = self.hold(run, &mut |wait| match &answers {
+                    Ok(answers) => Ok(answers
+                        .get(&(wait.run_id.clone(), wait.step.clone()))
+                        .cloned()),
+                    Err(e) => Err(format!("{e}")),
+                });
+                let hold = hold.unwrap_or_else(|e| {
+                    tracing::warn!(run_id = run.id.as_str(), "queue hold lookup failed: {e}");
+                    None
+                });
+                (run.id.clone(), hold)
+            })
+            .collect()
+    }
+
+    /// The row of the run `run_id`, as the ancestry read it.
+    fn row(&self, run_id: &str) -> Option<&crate::workflow::AncestorRow> {
+        self.ancestry.rows.get(run_id)
+    }
+
+    /// [`QueueHolds::hold`] of `run`, with `answer` giving [`super::pool_wait`]'s last answer
+    /// of a wait.
+    fn hold(
+        &self,
+        run: &ConductorWorkflowRun,
+        answer: &mut AnswerOf<'_>,
+    ) -> std::result::Result<Option<ResourceWait>, String> {
+        let items = self.items.unwrap_or_default();
+        let Some((item_id, item_run)) = self.owner_of(items, &run.id) else {
+            return self.outside_hold(run, answer);
+        };
+        let Some(item) = items.iter().find(|i| i.id == item_id) else {
+            return Ok(None);
+        };
+        match item.state {
+            QueueState::Running | QueueState::Gated | QueueState::Preparing
+                if item.own_run_id() == Some(item_run.as_str()) =>
+            {
+                Ok(self
+                    .item_slot_wait(item, answer)?
+                    .as_ref()
+                    .map(ResourceWait::from))
+            }
+            QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
+                if let Some(ahead) = self.held_merge(items, item) {
+                    return Ok(Some(ResourceWait::merge_of(ahead.label(), ahead.pr_number)));
+                }
+                Ok(self
+                    .item_slot_wait(item, answer)?
+                    .as_ref()
+                    .map(ResourceWait::from))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`outside_hold`] of `run`.
+    fn outside_hold(
+        &self,
+        run: &ConductorWorkflowRun,
+        answer: &mut AnswerOf<'_>,
+    ) -> std::result::Result<Option<ResourceWait>, String> {
+        let row = self.row(&run.id).map_or(run, |row| &row.run);
+        let Some(wait) = pool_wait_of(row) else {
+            return Ok(None);
+        };
+        let root = self.ancestry.root_of(&run.id);
+        let outside = self.row(root).is_some_and(|row| row.place.is_outside());
+        if !outside {
+            return Ok(None);
+        }
+        let answered = answer(&wait)?;
+        Ok(Some(ResourceWait::from(&slot_wait_of(wait, answered))))
+    }
+
+    /// [`item_slot_wait`] of `item`.
+    fn item_slot_wait(
+        &self,
+        item: &QueueItem,
+        answer: &mut AnswerOf<'_>,
+    ) -> std::result::Result<Option<WaitingForSlot>, String> {
+        let Some(run_id) = item.own_run_id() else {
+            return Ok(None);
+        };
+        let Some(row) = self.row(run_id) else {
+            return Ok(None);
+        };
+        let Some(wait) = pool_wait_of(&row.run) else {
+            return Ok(None);
+        };
+        if item.state == QueueState::Merging && is_own_merge_pool_of(&row.place, &wait.pool) {
+            return Ok(None);
+        }
+        let answered = answer(&wait)?;
+        Ok(Some(slot_wait_of(wait, answered)))
+    }
+
+    /// The merge that the suspended merge of `item` lets go first, as [`held_merge`] finds it.
+    fn held_merge<'i>(&self, items: &'i [QueueItem], item: &QueueItem) -> Option<&'i QueueItem> {
+        if item.state != QueueState::Merging {
+            return None;
+        }
+        let row = self.row(item.merge_run_id.as_deref()?)?;
+        let wait = pool_wait_of(&row.run)?;
+        if !is_own_merge_pool_of(&row.place, &wait.pool) {
+            return None;
+        }
+        merge_ahead_in_pool(items, self.pools, &wait.pool, item)
+    }
 }
 
 /// The wait of a run whose tree is paused (#3911): `waiting` on `WaitingOn::Paused`, its own
@@ -605,6 +1068,159 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// Every run of the database, enriched as a list gives them, oldest first.
+    fn all_runs(conn: &Connection) -> Vec<ConductorWorkflowRun> {
+        let mut stmt = conn
+            .prepare("SELECT id FROM workflow_runs WHERE id >= '' ORDER BY id")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        ids.iter().map(|id| get(conn, id)).collect()
+    }
+
+    /// The waits and step pools of a page of all the runs are those each run's own lookup gives
+    /// (#4495).
+    fn assert_page_agrees(conn: &Connection) {
+        let runs = all_runs(conn);
+        let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        let active = crate::workflow::get_active_steps_for_runs(conn, &ids).unwrap();
+        let with_steps: Vec<&str> = active.keys().map(String::as_str).collect();
+        let page = RunPage::read(conn, &runs, &with_steps).unwrap();
+        for run in &runs {
+            assert_eq!(page.wait(conn, run), run_wait_for(conn, run), "{}", run.id);
+        }
+        let own = crate::queue::step_pools::StepPools::now(conn).unwrap();
+        for step in active.values().flatten() {
+            let (run_id, name) = (&step.workflow_run_id, &step.step_name);
+            assert_eq!(
+                page.step_pools().pool_of(conn, run_id, name).unwrap(),
+                own.pool_of(conn, run_id, name).unwrap(),
+                "{run_id} {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_waits_agree_with_each_runs_own_lookup() {
+        use crate::agent::AgentManager;
+        use crate::test_helpers::{insert_test_agent_run, insert_test_wf_step, paused_by};
+
+        // Merges: one held behind another, one waiting for another pool, one for its own.
+        let conn = setup_db();
+        let ahead = queue_item(&conn, "9", "merging", Some("old-9"), None);
+        set_pr_number(&conn, &ahead, 77).unwrap();
+        let pool = merge_pool("test-repo", "main");
+        fill_pool(&conn, &pool, &Holder::queue_item(&ahead, "merge"));
+        run(&conn, "m1", "verify-and-merge", "waiting", None);
+        gate(&conn, "g1", "m1", "human_review", "waiting");
+        answer(&conn, "g1");
+        suspend_for_place(&conn, "m1", &pool, "merge");
+        queue_item(&conn, "5", "merging", Some("old-5"), Some("m1"));
+        run(&conn, "m2", "verify-and-merge", "waiting", None);
+        run(&conn, "m3", "verify-and-merge", "running", None);
+        let simulator = PoolKey::new("simulator");
+        fill_pool(&conn, &simulator, &Holder::run("m3", "merged-suites"));
+        insert_test_wf_step(
+            &conn,
+            "m3s",
+            "m3",
+            "merged-suites",
+            "script",
+            "running",
+            1,
+            "2026-12-16T10:05:00Z",
+            None,
+            None,
+        );
+        suspend_for_place(&conn, "m2", &simulator, "merged-suites");
+        queue_item(&conn, "6", "merging", Some("old-6"), Some("m2"));
+        queue_item(&conn, "7", "merging", Some("old-7"), Some("m3"));
+        assert_page_agrees(&conn);
+
+        // A gated item's tree after an answered gate, a nested item, and a finished item.
+        let conn = setup_db();
+        run(&conn, "t1", "ticket-to-pr", "waiting", None);
+        run(&conn, "t1c", "iterate-pr", "waiting", Some("t1"));
+        gate(&conn, "g1", "t1c", "human_approval", "waiting");
+        answer(&conn, "g1");
+        suspend_for_place(&conn, "t1c", &PoolKey::new(AGENT_POOL), "implement");
+        inherit_wait(&conn, "t1", "t1c");
+        queue_item(&conn, "1", "gated", Some("t1"), None);
+        run(&conn, "n1", "ticket-to-pr", "running", None);
+        run(&conn, "n1c", "ticket-to-pr", "running", Some("n1"));
+        run(&conn, "n1cc", "review-pr", "waiting", Some("n1c"));
+        gate(&conn, "g2", "n1cc", "human_review", "waiting");
+        queue_item(&conn, "3", "running", Some("n1"), None);
+        queue_item(&conn, "4", "running", Some("n1c"), None);
+        run(&conn, "old", "ticket-to-pr", "completed", None);
+        run(&conn, "oldc", "iterate-pr", "completed", Some("old"));
+        queue_item(&conn, "2", "merged", Some("old"), None);
+        assert_page_agrees(&conn);
+
+        // Outside the queue: person gates, a question, a pause, a PR gate, a usage limit, and a
+        // run started outside the queue that waits for a place after an answered gate.
+        let conn = setup_db();
+        run(&conn, "root", "ticket-to-pr", "running", None);
+        run(&conn, "child", "iterate-pr", "waiting", Some("root"));
+        gate(&conn, "stop", "child", "human_approval", "waiting");
+        run(&conn, "asks", "ticket-to-pr", "running", None);
+        insert_test_agent_run(&conn, "a1", "w1");
+        insert_test_wf_step(
+            &conn,
+            "s1",
+            "asks",
+            "plan",
+            "actor",
+            "running",
+            0,
+            "2026-12-16T10:00:00Z",
+            Some("a1"),
+            None,
+        );
+        AgentManager::new(&conn)
+            .request_feedback("a1", "Which base?", None)
+            .unwrap();
+        run(&conn, "paused", "ticket-to-pr", "waiting", None);
+        gate(&conn, "pg", "paused", "human_review", "waiting");
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = ?2 WHERE id = ?1",
+            [
+                "paused",
+                &paused_by("paused", "me", "plan", "2026-12-16T10:00:00Z"),
+            ],
+        )
+        .unwrap();
+        run(&conn, "pr", "iterate-pr", "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = ?2 WHERE id = ?1",
+            ["pr", r#"{"type":"pr_checks","gate_name":"ci"}"#],
+        )
+        .unwrap();
+        run(&conn, "u1", "ticket-to-pr", "failed", None);
+        conn.execute(
+            "UPDATE workflow_runs SET resume_after = '2026-12-16T13:00:00Z' WHERE id = 'u1'",
+            [],
+        )
+        .unwrap();
+        run(&conn, "out", "ticket-to-pr", "waiting", None);
+        gate(&conn, "og", "out", "human_approval", "waiting");
+        answer(&conn, "og");
+        suspend_for_place(&conn, "out", &PoolKey::new(AGENT_POOL), "implement");
+        crate::workflow::set_run_place(
+            &conn,
+            "out",
+            crate::queue::assignments::Runs::Outside,
+            Some(&PoolKey::new(AGENT_POOL)),
+        )
+        .unwrap();
+        run(&conn, "plain", "ticket-to-pr", "running", None);
+        run(&conn, "fin", "ticket-to-pr", "completed", None);
+        assert_page_agrees(&conn);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod types;
 mod usage_hold;
 mod who;
 
+pub(crate) use agent_question::first_questions_in_trees;
 pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
@@ -40,6 +41,7 @@ pub use gate_kind::{
 pub(crate) use run_gate::root_run_id;
 #[cfg(test)]
 pub(crate) use run_gate::test_support;
+pub(crate) use run_gate::tree_gate_request;
 pub use run_gate::GateSource;
 #[cfg(test)]
 pub(crate) use run_request::live_queue_item_of;

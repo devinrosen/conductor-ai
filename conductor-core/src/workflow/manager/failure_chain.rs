@@ -296,6 +296,42 @@ pub fn run_stop_reason(conn: &Connection, run_id: &str) -> Option<String> {
     }
 }
 
+/// [`run_stop_reason`] of each of the runs `run_ids`, by run ID, with one query for each level of
+/// their failure chains together (#4495). A run without a reason isn't in the map. A failed
+/// lookup is logged and gives no reasons.
+pub(crate) fn run_stop_reasons(conn: &Connection, run_ids: &[String]) -> HashMap<String, String> {
+    // One walk for each run: two walks of one run would look its step up once in a level.
+    let mut unique = HashSet::new();
+    let run_ids: Vec<String> = run_ids
+        .iter()
+        .filter(|id| unique.insert(id.as_str()))
+        .cloned()
+        .collect();
+    if run_ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut leaves: Vec<Option<WorkflowRunStep>> = vec![None; run_ids.len()];
+    let mut seen = vec![HashSet::new(); run_ids.len()];
+    let walked = descend_many(conn, run_ids.to_vec(), &mut seen, |i, _, step| {
+        leaves[i] = step.cloned();
+        Ok(())
+    });
+    if let Err(e) = walked {
+        tracing::warn!(error = %e, "stop reason lookup failed");
+        return HashMap::new();
+    }
+    run_ids
+        .iter()
+        .zip(leaves)
+        .filter_map(|(id, leaf)| {
+            let reason = leaf
+                .filter(|step| !is_workflow_call_step(step))
+                .and_then(|step| step_stop_reason(&step))?;
+            Some((id.clone(), reason))
+        })
+        .collect()
+}
+
 fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
     let mut leaf = None;
     descend_failed_steps(conn, run_id.to_string(), &mut HashSet::new(), |_, step| {
@@ -1146,6 +1182,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run_stop_reason(&conn, "r1"), None);
+    }
+
+    /// The stop reasons of many runs, read one level at a time for them all (#4495), are those
+    /// each run's own lookup finds: a marker, a child's marker, a stopped step, a rejected gate,
+    /// none, and a run that isn't there.
+    #[test]
+    fn run_stop_reasons_match_each_runs_own_lookup() {
+        let conn = setup();
+        insert_run(&conn, "marker", "wf", "failed", None);
+        insert_step(
+            &conn,
+            "m1",
+            "marker",
+            "check",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("exited 1\nconductor-stop: not merged: review is stale"),
+        );
+        insert_run(&conn, "parent", "parent", "failed", None);
+        insert_run(&conn, "child", "child", "failed", None);
+        insert_run(&conn, "grandchild", "grandchild", "failed", None);
+        insert_step(
+            &conn,
+            "p1",
+            "parent",
+            "workflow:child",
+            "workflow",
+            0,
+            "2026-01-01T00:00:01Z",
+            Some("child"),
+            Some("Sub-workflow 'child' failed"),
+        );
+        insert_step(
+            &conn,
+            "c1",
+            "child",
+            "workflow:grandchild",
+            "workflow",
+            0,
+            "2026-01-01T00:00:02Z",
+            Some("grandchild"),
+            Some("Sub-workflow 'grandchild' failed"),
+        );
+        insert_step(
+            &conn,
+            "g1",
+            "grandchild",
+            "leaf",
+            "script",
+            0,
+            "2026-01-01T00:00:03Z",
+            None,
+            Some("conductor-stop: not merged: check failing"),
+        );
+        insert_run(&conn, "stopped", "wf", "stopped", None);
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "st1",
+            "stopped",
+            "check-pr-ready",
+            "script",
+            "stopped",
+            0,
+            "2026-01-01T00:00:02Z",
+            None,
+            Some("refused: QA merges release PRs"),
+        );
+        insert_run(&conn, "rejected", "wf", "failed", None);
+        insert_step(
+            &conn,
+            "r1",
+            "rejected",
+            "confirm",
+            "gate",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            None,
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'human_review', gate_approved_by = 'me', \
+             gate_feedback = 'not now' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        insert_run(&conn, "plain", "wf", "failed", None);
+        insert_step(
+            &conn,
+            "pl1",
+            "plain",
+            "leaf",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("exited 1"),
+        );
+        let ids: Vec<String> = [
+            "marker", "parent", "child", "stopped", "rejected", "plain", "missing", "marker",
+        ]
+        .map(String::from)
+        .to_vec();
+        let reasons = run_stop_reasons(&conn, &ids);
+        for id in &ids {
+            assert_eq!(reasons.get(id).cloned(), run_stop_reason(&conn, id), "{id}");
+        }
+        assert_eq!(reasons.len(), 5, "{reasons:?}");
+        assert!(run_stop_reasons(&conn, &[]).is_empty());
     }
 
     #[test]

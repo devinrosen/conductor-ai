@@ -42,10 +42,15 @@ fn stored_place(conn: &Connection, run_id: &str) -> Result<(Option<String>, Opti
 /// `none` ([`set_outside_run_without_pool`]) has no pool.
 pub fn get_run_place(conn: &Connection, run_id: &str) -> Result<RunPlace> {
     let (started_by, pool) = stored_place(conn, run_id)?;
-    Ok(RunPlace {
+    Ok(run_place_of(started_by, pool))
+}
+
+/// The [`RunPlace`] of a run whose row has `started_by` and `place_pool`.
+pub(crate) fn run_place_of(started_by: Option<String>, pool: Option<String>) -> RunPlace {
+    RunPlace {
         started_by: started_by.and_then(|s| s.parse().ok()),
         pool: pool.filter(|pool| pool != NO_POOL).map(PoolKey::new),
-    })
+    }
 }
 
 /// Keep who started the run `run_id`, and its pool.
