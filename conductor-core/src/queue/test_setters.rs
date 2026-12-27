@@ -896,6 +896,39 @@ pub fn set_run_end(
     assert_eq!(changed, 1, "no run {run}");
 }
 
+/// A child run of `root`'s tree, as `status`, started at `now`. Returns its id.
+pub fn add_child_run(conn: &Connection, root: &str, status: &str, now: DateTime<Utc>) -> String {
+    let child = crate::new_id();
+    conn.execute(
+        "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, \
+         trigger, started_at, parent_workflow_run_id) \
+         SELECT ?1, 'verify', parent_run_id, ?2, 0, 'manual', ?3, id \
+         FROM workflow_runs WHERE id = ?4",
+        params![child, status, now.to_rfc3339(), root],
+    )
+    .unwrap();
+    child
+}
+
+/// The engine `engine` holds the run `run` under a lease that runs out at `until`.
+pub fn set_run_lease(conn: &Connection, run: &str, engine: &str, until: DateTime<Utc>) {
+    conn.execute(
+        "UPDATE workflow_runs SET owner_token = ?2, lease_until = ?3 WHERE id = ?1",
+        params![run, engine, until.to_rfc3339()],
+    )
+    .unwrap();
+}
+
+/// The run `run` waits on a child: not ended, and held by no engine.
+pub fn set_run_waiting(conn: &Connection, run: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'waiting', ended_at = NULL, owner_token = NULL, \
+         lease_until = NULL WHERE id = ?1",
+        [run],
+    )
+    .unwrap();
+}
+
 /// The run `run` is a dry run.
 pub fn set_run_dry_run(conn: &Connection, run: &str) {
     let changed = conn
