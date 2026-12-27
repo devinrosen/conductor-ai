@@ -10,7 +10,7 @@ use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
-use conductor_core::queue::{run_wait_for, RunWaits};
+use conductor_core::queue::{run_wait_for_with, QueueReads, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
@@ -141,6 +141,8 @@ fn with_pools(
     pools: &StepPools,
     steps: Vec<WorkflowRunStep>,
 ) -> conductor_core::error::Result<Vec<ActiveStep>> {
+    let run_ids: Vec<&str> = steps.iter().map(|s| s.workflow_run_id.as_str()).collect();
+    pools.prefetch(db, &run_ids)?;
     steps
         .into_iter()
         .map(|step| {
@@ -774,8 +776,11 @@ pub async fn get_workflow_run(
         conductor_core::workflow::get_active_steps_for_runs(&db, &[id.as_str()])?
     };
     let steps = steps.remove(&id).unwrap_or_default();
-    let active_steps = with_pools(&db, &StepPools::now_if(&db, !steps.is_empty())?, steps)?;
-    let wait = run_wait_for(&db, &run);
+    // The live queue and the pools are read once, for the steps' pools and the run's wait.
+    let reads = QueueReads::now(&db);
+    let pools = StepPools::of_reads_if(&db, &reads, !steps.is_empty())?;
+    let active_steps = with_pools(&db, &pools, steps)?;
+    let wait = run_wait_for_with(&db, &reads, &run);
     let person_request = person_of(&wait);
     Ok(Json(WorkflowRunDetail {
         run,
