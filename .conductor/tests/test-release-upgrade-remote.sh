@@ -338,7 +338,7 @@ assert_stderr_contains "error: studio: step migrate failed: Error: schema error:
 assert_stderr_contains "the migration rolled back: the database is unchanged"
 assert_stderr_contains "to go back to 0.9.8: cd ~/conductor-ai && git checkout v0.9.8 && ./install-cli.sh"
 assert_stderr_contains "the queue runner is stopped; once conductor opens the database, start it on studio with: conductor queue run"
-assert_order "conductor --version" "conductor queue stop" install-cli
+assert_order "conductor queue stop" "conductor --version" install-cli
 assert_not_called launchctl
 assert_not_called "queue run"
 assert_not_called "pipeline"
