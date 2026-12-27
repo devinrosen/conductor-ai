@@ -14,6 +14,9 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
+mod common;
+use common::{get_raw, gunzip, raw_client};
+
 use conductor_server::api_docs::LOCALHOST_ONLY;
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
@@ -4218,11 +4221,6 @@ async fn push_device_is_removed_and_removing_an_unknown_token_is_no_error() {
 
 // ── Compression (#4505) ──────────────────────────────────────────────
 
-/// A client that unpacks nothing itself, so a test sees the bytes as they were sent.
-fn raw_client() -> reqwest::Client {
-    reqwest::Client::builder().no_gzip().build().unwrap()
-}
-
 /// Thirty agent runs: a list of several KB.
 fn seed_many_agent_runs(conn: &Connection) {
     seed_repo_and_worktree(conn);
@@ -4231,34 +4229,6 @@ fn seed_many_agent_runs(conn: &Connection) {
         let prompt = format!("prompt {i}: {}", "fix the thing ".repeat(8));
         mgr.create_run(Some("w1"), &prompt, None).unwrap();
     }
-}
-
-/// `url` with `Accept-Encoding: gzip` when `gzip`: its `Content-Encoding` and its body as sent.
-async fn get_raw(
-    client: &reqwest::Client,
-    url: &str,
-    gzip: bool,
-) -> (Option<String>, axum::body::Bytes) {
-    let mut request = client.get(url);
-    if gzip {
-        request = request.header("accept-encoding", "gzip");
-    }
-    let resp = request.send().await.unwrap();
-    assert_eq!(resp.status(), 200, "{url}");
-    let encoding = resp
-        .headers()
-        .get("content-encoding")
-        .map(|value| value.to_str().unwrap().to_string());
-    (encoding, resp.bytes().await.unwrap())
-}
-
-fn gunzip(bytes: &[u8]) -> Vec<u8> {
-    use std::io::Read as _;
-    let mut plain = Vec::new();
-    flate2::read::GzDecoder::new(bytes)
-        .read_to_end(&mut plain)
-        .unwrap();
-    plain
 }
 
 /// With `Accept-Encoding: gzip` a large list comes gzipped, and unpacked it is the very answer a

@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+mod common;
+use common::{get_raw, gunzip, raw_client};
+
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
@@ -584,7 +587,6 @@ async fn the_pool_list_has_the_running_steps_in_no_pool() {
 #[tokio::test]
 async fn a_large_pool_list_is_gzipped_for_a_client_that_asks() {
     use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
-    use std::io::Read as _;
     let db = Db::new();
     {
         let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
@@ -606,30 +608,16 @@ async fn a_large_pool_list_is_gzipped_for_a_client_that_asks() {
         }
     }
     let addr = db.serve(&[], None).await;
-    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let client = raw_client();
     let url = format!("http://{addr}/api/pools");
-    let get = |gzip: bool| {
-        let mut request = client.get(&url);
-        if gzip {
-            request = request.header("accept-encoding", "gzip");
-        }
-        request.send()
-    };
 
-    let plain = get(false).await.unwrap();
-    assert_eq!(plain.status(), 200);
-    assert!(plain.headers().get("content-encoding").is_none());
-    let plain = plain.bytes().await.unwrap();
+    let (plain_encoding, plain) = get_raw(&client, &url, false).await;
+    assert!(plain_encoding.is_none());
     assert!(plain.len() >= 1024, "a large list: {} bytes", plain.len());
 
-    let gzipped = get(true).await.unwrap();
-    assert_eq!(gzipped.status(), 200);
-    assert_eq!(gzipped.headers()["content-encoding"], "gzip");
-    let gzipped = gzipped.bytes().await.unwrap();
-    let mut unpacked = Vec::new();
-    flate2::read::GzDecoder::new(&gzipped[..])
-        .read_to_end(&mut unpacked)
-        .unwrap();
+    let (encoding, gzipped) = get_raw(&client, &url, true).await;
+    assert_eq!(encoding.as_deref(), Some("gzip"));
+    let unpacked = gunzip(&gzipped);
     assert_eq!(unpacked, plain.to_vec());
 }
 
