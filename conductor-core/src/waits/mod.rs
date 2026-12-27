@@ -45,8 +45,6 @@ pub(crate) use run_gate::test_support;
 pub(crate) use run_gate::tree_gate_request;
 pub use run_gate::GateSource;
 #[cfg(test)]
-pub(crate) use run_request::live_queue_item_of;
-#[cfg(test)]
 pub use run_request::{person_request_for_run, person_request_for_run_with};
 pub use source::{collect_waits, try_collect_waits, WaitSource};
 pub(crate) use types::named_pool;
