@@ -288,14 +288,7 @@ mod tests {
     }
 
     fn fill(conn: &Mutex<Connection>, dir: &Path, wait: Duration) -> StoppedCost {
-        fill_stopped_run_cost(
-            conn,
-            "ar1",
-            "impl",
-            Path::new(WORK_DIR),
-            Some(dir),
-            wait,
-        )
+        fill_stopped_run_cost(conn, "ar1", "impl", Path::new(WORK_DIR), Some(dir), wait)
     }
 
     fn add_to_step(conn: &Mutex<Connection>) {
@@ -401,9 +394,11 @@ mod tests {
         let turns: i64 = conn
             .lock()
             .unwrap()
-            .query_row("SELECT num_turns FROM agent_runs WHERE id = 'ar1'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT num_turns FROM agent_runs WHERE id = 'ar1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(turns, 30, "the turn count is kept");
     }
@@ -542,7 +537,12 @@ mod tests {
     #[test]
     fn a_completed_run_keeps_its_result_cost_and_is_counted_once() {
         let sid = "11111111-2222-3333-4444-555555555501";
-        let conn = db("completed", Some("claude"), Some(sid), "2026-12-02T10:00:00Z");
+        let conn = db(
+            "completed",
+            Some("claude"),
+            Some(sid),
+            "2026-12-02T10:00:00Z",
+        );
         conn.lock()
             .unwrap()
             .execute(
@@ -551,7 +551,10 @@ mod tests {
             )
             .unwrap();
         let dir = claude_dir_with(sid, MAX_TURNS);
-        assert_eq!(fill(&conn, dir.path(), Duration::ZERO), StoppedCost::Skipped);
+        assert_eq!(
+            fill(&conn, dir.path(), Duration::ZERO),
+            StoppedCost::Skipped
+        );
         assert_eq!(
             usage(&conn, "agent_runs", "ar1"),
             (Some(0.75), Some(40), None, None, None)
@@ -568,7 +571,10 @@ mod tests {
             .unwrap()
             .execute("UPDATE agent_runs SET cost_usd = 0.25 WHERE id = 'ar1'", [])
             .unwrap();
-        assert_eq!(fill(&conn, dir.path(), Duration::ZERO), StoppedCost::Skipped);
+        assert_eq!(
+            fill(&conn, dir.path(), Duration::ZERO),
+            StoppedCost::Skipped
+        );
         assert_eq!(usage(&conn, "agent_runs", "ar1").0, Some(0.25));
     }
 
@@ -577,7 +583,10 @@ mod tests {
         let sid = "11111111-2222-3333-4444-555555555501";
         let conn = db("failed", Some("gemini"), Some(sid), "2026-12-02T10:00:00Z");
         let dir = claude_dir_with(sid, MAX_TURNS);
-        assert_eq!(fill(&conn, dir.path(), Duration::ZERO), StoppedCost::Skipped);
+        assert_eq!(
+            fill(&conn, dir.path(), Duration::ZERO),
+            StoppedCost::Skipped
+        );
         left_empty(&conn);
     }
 
@@ -610,10 +619,16 @@ mod tests {
         );
         // Not a session id: never a path.
         for bad in ["", "../abc-123", "abc/123", "abc.123", "abc 123"] {
-            assert_eq!(locate_transcript(dir.path(), Path::new(WORK_DIR), bad), None);
+            assert_eq!(
+                locate_transcript(dir.path(), Path::new(WORK_DIR), bad),
+                None
+            );
         }
         // No projects directory at all.
         let empty = tempfile::tempdir().unwrap();
-        assert_eq!(locate_transcript(empty.path(), Path::new(WORK_DIR), sid), None);
+        assert_eq!(
+            locate_transcript(empty.path(), Path::new(WORK_DIR), sid),
+            None
+        );
     }
 }

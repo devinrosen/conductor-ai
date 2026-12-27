@@ -219,7 +219,10 @@ pub(crate) mod tests {
         let cap = 10.0;
         let before = item_cost(&conn, &item).unwrap().unwrap();
         assert_eq!(before, 5.0);
-        assert!(before <= cap, "the completed attempt alone is under the cap");
+        assert!(
+            before <= cap,
+            "the completed attempt alone is under the cap"
+        );
 
         let claude_dir = tempfile::tempdir().unwrap();
         let project = claude_dir.path().join("projects").join("-work-feat-1");
