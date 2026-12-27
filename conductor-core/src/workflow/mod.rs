@@ -166,6 +166,8 @@ pub use manager::steps::{
     set_step_output_file, set_step_parallel_group, set_step_subprocess_pid,
     supersede_waiting_gates, update_step_child_run_id, update_step_status, update_step_status_full,
 };
+#[cfg(test)]
+pub(crate) use manager::wait::person_gates_in_tree;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
     list_person_waiting_gates, open_gates, wait_for_workflow_run,
@@ -173,9 +175,8 @@ pub use manager::wait::{
     WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
-    person_gates_in_tree, person_gates_in_trees, person_gates_outside, waiting_gates_in_tree,
-    AncestorRow, RunAncestry, TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL,
-    DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+    person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, AncestorRow, RunAncestry,
+    TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{

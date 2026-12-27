@@ -9,7 +9,7 @@
 //! list, person requests oldest first. [`classify_gate`] is the one mapping from a waiting
 //! gate to its kind. [`GateSource`] reports the gates on runs outside the queue that wait for
 //! a person, [`AgentQuestionSource`] the questions agents asked, and
-//! [`person_request_for_run`] what a person is asked about one run.
+//! `person_request_for_run` (test-only since #4495) what a person is asked about one run.
 //!
 //! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
 //! queue items and runs share, [`run_wait`] puts a person request before a resource, and
@@ -27,6 +27,7 @@
 mod agent_question;
 pub(crate) mod gate_kind;
 mod run_gate;
+#[cfg(test)]
 mod run_request;
 mod source;
 mod types;
