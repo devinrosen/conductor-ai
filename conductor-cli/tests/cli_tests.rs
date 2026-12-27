@@ -6922,6 +6922,137 @@ fn an_agents_gate_answer_needs_its_kind_and_a_persons_is_never_refused() {
     assert_ne!(gate_status(&conn, "gate-2"), "waiting");
 }
 
+/// The stored `gate_approved_by` of the gate `step_id`.
+fn gate_approved_by(conn: &rusqlite::Connection, step_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT gate_approved_by FROM workflow_run_steps WHERE id = ?1",
+        [step_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// An agent's CLI answer to a gate, approving, rejecting or approving with feedback, is stored
+/// and printed as `agent for <user>`, under `CLAUDECODE=1` or `--actor agent`; a person's, with
+/// `--actor person` outside an agent's shell, keeps the plain name (#4512).
+#[test]
+fn a_gate_answer_names_the_agent_for_the_person_or_the_person() {
+    use conductor_core::test_helpers::{self as th, GateIn};
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", checkout.path().to_str().unwrap());
+    th::let_agents_act(&conn, "r1", checkout.path());
+
+    let callers: [(Option<&str>, &[&str], &str); 3] = [
+        (Some("1"), &[], "agent for devin"),
+        (None, &["--actor", "agent"], "agent for devin"),
+        (None, &["--actor", "person"], "devin"),
+    ];
+    let mut ticket = 0;
+    for (claudecode, actor, expected) in callers {
+        for (command, done) in [
+            ("gate-approve", "approved"),
+            ("gate-reject", "rejected"),
+            ("gate-feedback", "approved with feedback"),
+        ] {
+            ticket += 1;
+            let ticket = ticket.to_string();
+            let run_id = th::seed_item_at_gate(&conn, "r1", &ticket, GateIn::MergeRun);
+            // The gate follows a merge-gate that asked for a sign-off: a `pipeline` gate, which
+            // the night policy lets an agent answer.
+            th::insert_test_step_output(
+                &conn,
+                &format!("mg-{ticket}"),
+                &run_id,
+                "merge-gate",
+                "script",
+                0,
+                "2026-01-01T00:00:00Z",
+                "[]",
+                r#"{"asked_sign_off": "true", "shown_criteria": "[]"}"#,
+            );
+            let gate = format!("gate-{ticket}");
+            let mut cmd = conductor_cmd(home.path());
+            cmd.env("USER", "devin");
+            if let Some(value) = claudecode {
+                cmd.env("CLAUDECODE", value);
+            }
+            cmd.args(["workflow", command, &run_id, "--step-id", &gate]);
+            match command {
+                "gate-reject" => {
+                    cmd.args(["--feedback", "not yet"]);
+                }
+                "gate-feedback" => {
+                    cmd.arg("looks fine");
+                }
+                _ => {}
+            }
+            cmd.args(actor)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!(
+                    "Gate 'human_review' {done} by {expected}."
+                )));
+            assert_eq!(
+                gate_approved_by(&conn, &gate).as_deref(),
+                Some(expected),
+                "{command} CLAUDECODE={claudecode:?} {actor:?}"
+            );
+        }
+    }
+}
+
+/// `pipeline review-acceptance` takes a review stop's approval that an agent was allowed to give
+/// (#4512): the night policy lets an agent answer a `review_stop` gate, and the acceptance names
+/// `agent for <user>`.
+#[test]
+fn pipeline_review_acceptance_takes_an_approval_an_agent_was_allowed_to_give() {
+    use conductor_core::test_helpers::{
+        self as th, insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+        insert_test_review_stop, insert_test_wf_run, open_test_db_file, test_review_stop_output,
+    };
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", checkout.path().to_str().unwrap());
+    insert_test_wf_run(&conn, "i1", "iterate-pr", "waiting", None);
+    conn.execute(
+        "UPDATE workflow_runs SET repo_id = 'r1', lease_until = datetime('now', '+1 hour')",
+        [],
+    )
+    .unwrap();
+    let shown = test_review_stop_output(7, HEAD, "false");
+    insert_test_review_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown);
+    insert_test_approval_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "waiting",
+        None,
+        None,
+        None,
+    );
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+    th::let_agents_act(&conn, "r1", checkout.path());
+
+    conductor_cmd(home.path())
+        .env("USER", "devin")
+        .env("CLAUDECODE", "1")
+        .args(["workflow", "gate-approve", "i1", "--step-id", "s2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("by agent for devin."));
+
+    let by_run = review_acceptance(home.path(), &["--gate-run", "i1"]);
+    assert_eq!(by_run["accepted"], true, "{by_run:#}");
+    assert_eq!(by_run["gate_step_id"], "s2");
+    assert_eq!(by_run["accepted_by"], "agent for devin");
+}
+
 /// A person's CLI call, outside an agent's shell, is never refused by the mode or the policy: in
 /// `off`, and in a repo without `[queue.agent]` (#3999).
 #[test]

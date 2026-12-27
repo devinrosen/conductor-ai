@@ -773,8 +773,12 @@ such as an unknown repo.
     to run as usual, so the wait goes on for them.
   - An item that needed nobody when the wait started is accepted, and named in
     `nothing_to_ignore` (the owner may have answered in the meantime). Nothing is ignored for it.
+  - So is a ticket conductor knows (it is in the synced tickets) that has no queue item any more,
+    for example after `queue remove` or a merge outside the queue (#4510), named as `<repo>#<n>`
+    or by its ticket ULID. A session that restarts its wait with the same list goes on.
   - A slow or stalled step of an ignored item still ends the wait.
-  - A ticket that isn't queued, or not in the repos of `--repo`, is an error.
+  - A ticket conductor doesn't know, a bare number that matches no queue item, or a ticket outside
+    the repos of `--repo` is an error.
   - Nothing is stored. The item keeps `needs_person` and stays in every client's list, and other
     waits still return for it.
 - **`--cost-cap <usd>`** (#3998) returns `over_cost` (8) when a `running`, `gated`, `preparing` or
@@ -838,7 +842,8 @@ The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`
 The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
 the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
-is an error. `ignore` takes the tickets `--ignore` does, in the same two forms. `cost_cap` is a
+is an error. `ignore` takes the tickets `--ignore` does, in the same two forms, and answers the
+same way. `cost_cap` is a
 number of US dollars (or a string of one), as `--cost-cap` takes. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
@@ -1097,6 +1102,10 @@ agent did them, their time and their note:
 - The web routes and the TUI record a person.
 - What the runner and workflows do on their own (a gate a resolver answers, a retry the runner
   makes, `workflow resume`) records nothing. A refused change records nothing.
+- The gate's step stores who answered it in `gate_approved_by`, which the run, the apps and the
+  PR comments show: an agent's CLI answer (under `CLAUDECODE=1` or with `--actor agent`) as
+  `agent for <user>`, which the CLI prints too, a person's as their name, and the MCP tool's as
+  `mcp`.
 
 The recap lists only an agent's actions: a person knows their own. A gate answered before the
 migration that added the table (116, in 0.46.0) has no row, so it is listed under `not_recorded`.
