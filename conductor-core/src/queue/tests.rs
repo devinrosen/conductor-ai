@@ -3661,26 +3661,124 @@ fn after_release_with_a_release_base_names_that_branch() {
     );
 }
 
-#[test]
-fn after_together_with_after_release_is_refused_and_nothing_is_added() {
-    let f = Fixture::new();
+/// Queue alpha#2 on `base`, then add alpha#1 on `release/0.30.1` waiting for 0.30.0 and placed
+/// with `place` (`before` or `after`) alpha#2.
+fn place_waiting_for_a_release(f: &Fixture, anchor_base: &str, place: Placement) -> AddReport {
+    let two = f.ticket("alpha", "2");
     f.ticket("alpha", "1");
+    f.queue("alpha", &[&two], anchor_base);
     let specs = ["1".to_string()];
+    let anchor = Some("alpha#2");
+    let (before, after) = match place {
+        Placement::Before => (anchor, None),
+        Placement::After => (None, anchor),
+    };
     let request = AddRequest {
         base: Some("release/0.30.1"),
-        after: Some("2"),
+        before,
+        after,
         after_release: Some("0.30.0"),
         ..add_request(AddSource::Tickets(&specs))
     };
-    let err = add_on_origin(&f, &request, &[], &["0.30.0"]).unwrap_err();
-    let msg = err.to_string();
+    add_on_origin(f, &request, &[], &["0.30.0"]).unwrap()
+}
+
+/// The release the queue item `spec` waits for.
+fn waits_for(f: &Fixture, spec: &str) -> Option<String> {
+    resolve_item(&f.conn, spec)
+        .unwrap()
+        .after_release
+        .map(|w| w.version)
+}
+
+#[test]
+fn after_with_after_release_places_the_item_after_the_anchor_waiting_for_the_release() {
+    let f = Fixture::new();
+    let report = place_waiting_for_a_release(&f, "release/0.30.1", Placement::After);
+    assert_eq!(queued(&f.conn), ["alpha#2", "alpha#1"]);
+    assert_eq!(waits_for(&f, "alpha#1").as_deref(), Some("0.30.0"));
+    assert_eq!(report.after_release.as_deref(), Some("0.30.0"));
+    assert_eq!(
+        report.placed,
+        Some(AddPlacement {
+            placement: "after",
+            anchor: Some("alpha#2".into())
+        })
+    );
+}
+
+#[test]
+fn before_with_after_release_places_the_item_before_the_anchor_waiting_for_the_release() {
+    let f = Fixture::new();
+    let report = place_waiting_for_a_release(&f, "release/0.30.1", Placement::Before);
+    assert_eq!(queued(&f.conn), ["alpha#1", "alpha#2"]);
+    assert_eq!(waits_for(&f, "alpha#1").as_deref(), Some("0.30.0"));
+    assert_eq!(report.after_release.as_deref(), Some("0.30.0"));
+    assert_eq!(
+        report.placed,
+        Some(AddPlacement {
+            placement: "before",
+            anchor: Some("alpha#2".into())
+        })
+    );
+}
+
+#[test]
+fn an_anchor_of_another_base_or_repo_is_refused_with_after_release_and_nothing_is_added() {
+    let f = Fixture::new();
+    let two = f.ticket("alpha", "2");
+    f.ticket("alpha", "1");
+    f.queue("alpha", &[&two], "main");
+    let five = f.ticket("beta", "5");
+    f.queue("beta", &[&five], "release/0.30.1");
+    let refused = |request: &AddRequest<'_>| {
+        let err = add_on_origin(&f, request, &[], &["0.30.0"]).unwrap_err();
+        assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("nothing was added"), "{msg}");
+        msg
+    };
+    let specs = ["1".to_string()];
+    let other_base = AddRequest {
+        base: Some("release/0.30.1"),
+        after: Some("alpha#2"),
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let msg = refused(&other_base);
     assert!(
-        msg.contains("--after-release")
-            && msg.contains("--after")
-            && msg.contains("nothing was added"),
+        msg.contains("--after alpha#2 is queued on main") && msg.contains("release/0.30.1"),
         "{msg}"
     );
-    assert!(list_items(&f.conn).unwrap().is_empty());
+    // A milestone source: the refusal comes before the listing, which would add 5 and 6.
+    let other_repo = AddRequest {
+        before: Some("beta#5"),
+        after_release: Some("0.30.0"),
+        ..add_request(AddSource::Milestone("0.30.1"))
+    };
+    let msg = refused(&other_repo);
+    assert!(msg.contains("--before beta#5 is a ticket of beta"), "{msg}");
+    let mut left = queued(&f.conn);
+    left.sort();
+    assert_eq!(left, ["alpha#2", "beta#5"]);
+}
+
+#[test]
+fn after_alone_still_takes_an_anchor_of_another_base() {
+    let f = Fixture::new();
+    let two = f.ticket("alpha", "2");
+    f.ticket("alpha", "1");
+    f.queue("alpha", &[&two], "main");
+    let specs = ["1".to_string()];
+    let request = AddRequest {
+        base: Some("release/0.30.1"),
+        after: Some("alpha#2"),
+        ..add_request(AddSource::Tickets(&specs))
+    };
+    let report = add_on_origin(&f, &request, &["release/0.30.1"], &[]).unwrap();
+    assert!(report.after_release.is_none());
+    assert_eq!(queued(&f.conn), ["alpha#2", "alpha#1"]);
+    assert_eq!(waits_for(&f, "alpha#1"), None);
 }
 
 #[test]

@@ -435,11 +435,13 @@ pub enum QueueCommands {
         #[arg(long)]
         no_check: bool,
         /// Put the new tickets, in order, directly before this queued ticket instead of at the
-        /// end; refused, adding nothing, when it isn't queued
+        /// end; refused, adding nothing, when it isn't queued, or, with --after-release, when it
+        /// isn't of the same repo and base as the new tickets
         #[arg(long, value_name = "TICKET", conflicts_with = "after")]
         before: Option<String>,
         /// Put the new tickets, in order, directly after this queued ticket instead of at the
-        /// end; refused, adding nothing, when it isn't queued
+        /// end; refused, adding nothing, when it isn't queued, or, with --after-release, when it
+        /// isn't of the same repo and base as the new tickets
         #[arg(long, value_name = "TICKET")]
         after: Option<String>,
         /// Put the new tickets, in order, ahead of every ticket not yet started (pending or
@@ -454,8 +456,9 @@ pub enum QueueCommands {
         /// branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone>
         /// with --milestone, or --base release/<version>) may not exist yet: the runner creates
         /// it from the default branch once the release ships, and the tickets start from it.
-        /// Until then they are pending, and `queue status` names the release
-        #[arg(long, value_name = "VERSION", conflicts_with = "after")]
+        /// Until then they are pending, and `queue status` names the release. With --before or
+        /// --after, the tickets go at that place; that ticket must be of the same repo and base
+        #[arg(long, value_name = "VERSION")]
         after_release: Option<String>,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
@@ -2871,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_add_refuses_after_release_together_with_after() {
+    fn queue_add_takes_after_release_together_with_after_or_before() {
         let base = [
             "conductor",
             "queue",
@@ -2887,10 +2890,8 @@ mod tests {
         };
         assert_eq!(with(&["--after-release", "0.30.0"]), None);
         assert_eq!(with(&["--after", "12"]), None);
-        assert_eq!(
-            with(&["--after-release", "0.30.0", "--after", "12"]),
-            Some(clap::error::ErrorKind::ArgumentConflict)
-        );
+        assert_eq!(with(&["--after-release", "0.30.0", "--after", "12"]), None);
+        assert_eq!(with(&["--after-release", "0.30.0", "--before", "12"]), None);
     }
 
     #[test]

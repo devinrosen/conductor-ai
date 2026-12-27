@@ -538,3 +538,127 @@ fn since_takes_a_duration_or_a_time() {
         assert!(err.contains(refused), "{refused}: {err}");
     }
 }
+
+/// An item `label` of the repo `r1` with one run, `run-<label>`, from `from` to `to`: merged when
+/// the run ended, running when it is still going (`to` is `None`).
+fn queued_run(conn: &Connection, label: &str, from: DateTime<Utc>, to: Option<DateTime<Utc>>) {
+    let (item, ticket) = insert_item_on_base(conn, "r1", label, "main", from);
+    let run_id = format!("run-{label}");
+    let status = if to.is_some() { "completed" } else { "running" };
+    insert_queue_run(
+        conn,
+        &run_id,
+        &format!("wt-{label}"),
+        &ticket,
+        "ticket-to-pr",
+        status,
+        from,
+        to,
+    );
+    edit_item(conn, &item, |item| {
+        item.state = if to.is_some() {
+            QueueState::Merged
+        } else {
+            QueueState::Running
+        };
+        item.workflow_run_id = Some(run_id.clone());
+    })
+    .unwrap();
+}
+
+/// A database with the repo `r1` and no items.
+fn bare() -> Connection {
+    let conn = create_test_conn();
+    insert_test_repo(&conn, "r1", "alpha", "/nonexistent/alpha");
+    conn
+}
+
+#[test]
+fn old_runs_outside_the_window_are_not_read() {
+    let conn = bare();
+    let long_ago = at("2026-12-23T00:00:00Z");
+    for i in 0..250 {
+        let from = long_ago + Duration::minutes(i);
+        queued_run(
+            &conn,
+            &format!("old-{i}"),
+            from,
+            Some(from + Duration::minutes(30)),
+        );
+    }
+    queued_run(
+        &conn,
+        "new-1",
+        at("2026-12-24T21:00:00Z"),
+        Some(at("2026-12-24T22:00:00Z")),
+    );
+    queued_run(
+        &conn,
+        "new-2",
+        at("2026-12-24T23:00:00Z"),
+        Some(at("2026-12-24T23:30:00Z")),
+    );
+    let recap = recap_of(&conn, None);
+    assert_eq!(recap.totals.run_ms, 90 * 60_000, "only the 2 in the window");
+}
+
+#[test]
+fn a_window_with_more_runs_than_the_limit_counts_overlaps_once() {
+    let conn = bare();
+    let since = at(SINCE);
+    for i in 0..250 {
+        let from = since + Duration::minutes(i);
+        queued_run(
+            &conn,
+            &format!("busy-{i}"),
+            from,
+            Some(from + Duration::minutes(60)),
+        );
+    }
+    let recap = recap_of(&conn, None);
+    // From 20:00 to the end of the last run, 249 + 60 minutes later; not 250 hours.
+    assert_eq!(recap.totals.run_ms, (249 + 60) * 60_000);
+}
+
+#[test]
+fn runs_across_the_window_edges_count_their_part_in_it() {
+    let conn = bare();
+    queued_run(
+        &conn,
+        "before",
+        at("2026-12-24T18:00:00Z"),
+        Some(at("2026-12-24T21:00:00Z")),
+    );
+    queued_run(&conn, "going", at("2026-12-25T07:00:00Z"), None);
+    let recap = recap_of(&conn, None);
+    // 20:00 to 21:00, and 07:00 to now, 08:00.
+    assert_eq!(recap.totals.run_ms, 120 * 60_000);
+}
+
+#[test]
+fn under_the_limit_the_recap_is_unchanged() {
+    let (conn, _) = filled();
+    let recap = recap_of(&conn, None);
+    // The calculation before the window filter: every item's runs in one call, cut to the window.
+    let stores = Stores::on(&conn).unwrap();
+    let runs: Vec<String> = stores
+        .rows(&conn)
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.view.run_ids())
+        .collect();
+    assert!(runs.len() < StatsOptions::default().max_set_roots);
+    let set = run_set_times(
+        &history(&stores).unwrap(),
+        &runs,
+        &StatsOptions::default(),
+        at(NOW),
+    )
+    .unwrap();
+    let before: i64 = interval::clip(&set.running, Interval::new(at(SINCE), at(NOW)))
+        .iter()
+        .map(|span| span.duration().num_milliseconds())
+        .sum();
+    assert_eq!(recap.totals.run_ms, before);
+    assert_eq!(recap.totals.run_ms, 210 * 60_000);
+}

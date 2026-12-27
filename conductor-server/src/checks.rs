@@ -10,6 +10,9 @@
 //! Both checks are runkon-http's [`RequestChecks`], built from the same [`HttpConfig`] as the pool
 //! routes ([`crate::pools::http_config`]). Conductor only rewords a `foreign_host` refusal, to name
 //! the setting that allows the host.
+//!
+//! An answer of [`MIN_COMPRESSED_BYTES`] or more is sent gzipped to a client whose
+//! `Accept-Encoding` allows it (#4505). A live-event stream never is.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
@@ -19,6 +22,8 @@ use axum::response::Response;
 use axum::Router;
 use runkon_http::{ErrorBody, HttpConfig, RequestChecks};
 use std::sync::Arc;
+use tower_http::compression::predicate::{And, NotForContentType, Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -29,8 +34,10 @@ use crate::timings::Timings;
 /// `router` with the layers the server serves it with, innermost first: the token check, then
 /// runkon-http's Host and Origin checks (`RequestChecks` from `config`), with conductor's
 /// `[server] hosts` message on a `foreign_host` refusal, then the measuring of each request into
-/// `timings` (outside the checks, so a refusal is measured too), then CORS for the localhost
-/// origins on `port`, outermost so a preflight is answered without the token.
+/// `timings` (outside the checks, so a refusal is measured too), then gzip for a client that asks
+/// ([`compression`]: outside the timings, so they count the size before compression; never an
+/// event stream), then CORS for the localhost origins on `port`, outermost so a preflight is
+/// answered without the token.
 pub fn with_checks<S>(
     router: Router<S>,
     config: &HttpConfig,
@@ -48,8 +55,34 @@ where
             timings,
             crate::timings::middleware::measure,
         ))
+        .layer(compression())
         .layer(TraceLayer::new_for_http())
         .layer(cors(port))
+}
+
+/// The smallest answer sent gzipped, in bytes. Below it gzip saves too little to be worth it.
+pub(crate) const MIN_COMPRESSED_BYTES: u16 = 1024;
+
+/// When an answer is compressed: [`MIN_COMPRESSED_BYTES`] or more, and neither gRPC, an image nor
+/// an event stream. The stream has no known size, so only its content type keeps it out: a live
+/// event goes out at once, uncompressed.
+type CompressWhen =
+    And<And<And<SizeAbove, NotForContentType>, NotForContentType>, NotForContentType>;
+
+/// gzip, and only gzip, for a client whose `Accept-Encoding` allows it. Any other client gets the
+/// answer as it was.
+fn compression() -> CompressionLayer<CompressWhen> {
+    CompressionLayer::new()
+        .gzip(true)
+        .no_br()
+        .no_deflate()
+        .no_zstd()
+        .compress_when(
+            SizeAbove::new(MIN_COMPRESSED_BYTES)
+                .and(NotForContentType::GRPC)
+                .and(NotForContentType::IMAGES)
+                .and(NotForContentType::SSE),
+        )
 }
 
 /// CORS for the pages the server on `port` serves.
@@ -179,6 +212,31 @@ mod tests {
         }
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "forbidden");
+    }
+
+    async fn encoding_of(len: usize) -> Option<String> {
+        let app = Router::new()
+            .route("/", get(move || async move { "x".repeat(len) }))
+            .layer(compression());
+        let resp = app
+            .oneshot(
+                Request::get("/")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        resp.headers()
+            .get(header::CONTENT_ENCODING)
+            .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn gzip_starts_at_the_minimum_size() {
+        let min = usize::from(MIN_COMPRESSED_BYTES);
+        assert_eq!(encoding_of(min - 1).await, None);
+        assert_eq!(encoding_of(min).await.as_deref(), Some("gzip"));
     }
 
     #[tokio::test]

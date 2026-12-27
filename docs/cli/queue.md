@@ -69,10 +69,10 @@ Options:
           Don't check that the tickets are ready before they start. By default the runner checks each new ticket with qualify-ticket-comment first and holds one that isn't ready; `[repos.<slug>] queue_check = false` turns it off for a repo
 
       --before <TICKET>
-          Put the new tickets, in order, directly before this queued ticket instead of at the end; refused, adding nothing, when it isn't queued
+          Put the new tickets, in order, directly before this queued ticket instead of at the end; refused, adding nothing, when it isn't queued, or, with --after-release, when it isn't of the same repo and base as the new tickets
 
       --after <TICKET>
-          Put the new tickets, in order, directly after this queued ticket instead of at the end; refused, adding nothing, when it isn't queued
+          Put the new tickets, in order, directly after this queued ticket instead of at the end; refused, adding nothing, when it isn't queued, or, with --after-release, when it isn't of the same repo and base as the new tickets
 
       --first
           Put the new tickets, in order, ahead of every ticket not yet started (pending or ready); started items keep their places. They still get their ready check and still wait on their blockers
@@ -81,7 +81,7 @@ Options:
           Put the new tickets behind every item (the default; makes it explicit)
 
       --after-release <VERSION>
-          Wait for release VERSION to ship before the tickets start: its PR into the default branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone> with --milestone, or --base release/<version>) may not exist yet: the runner creates it from the default branch once the release ships, and the tickets start from it. Until then they are pending, and `queue status` names the release
+          Wait for release VERSION to ship before the tickets start: its PR into the default branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone> with --milestone, or --base release/<version>) may not exist yet: the runner creates it from the default branch once the release ships, and the tickets start from it. Until then they are pending, and `queue status` names the release. With --before or --after, the tickets go at that place; that ticket must be of the same repo and base
 
   -h, --help
           Print help
