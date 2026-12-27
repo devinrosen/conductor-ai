@@ -246,7 +246,9 @@ mod tests {
             "item-a".into(),
             Note::Gate(BTreeSet::from(["step-1".into(), "step-2".into()])),
         );
-        cursor.items.insert("item-b".into(), Note::Hold("abcd".into()));
+        cursor
+            .items
+            .insert("item-b".into(), Note::Hold("abcd".into()));
         cursor.items.insert(
             "item-c".into(),
             Note::Park {
@@ -287,9 +289,19 @@ mod tests {
     fn a_cursor_that_cant_be_read_is_an_error_that_says_to_start_without_one() {
         let not_json = format!("c1.{}", URL_SAFE_NO_PAD.encode(b"not json"));
         let other_version = format!("c9.{}", URL_SAFE_NO_PAD.encode(b"{}"));
-        for bad in ["", "junk", "c1.", "c1.!!!", not_json.as_str(), other_version.as_str()] {
+        for bad in [
+            "",
+            "junk",
+            "c1.",
+            "c1.!!!",
+            not_json.as_str(),
+            other_version.as_str(),
+        ] {
             let err = Seen::decode(Some(bad)).unwrap_err();
-            assert!(matches!(err, ConductorError::InvalidInput(_)), "{bad}: {err}");
+            assert!(
+                matches!(err, ConductorError::InvalidInput(_)),
+                "{bad}: {err}"
+            );
             assert!(
                 err.to_string().contains("start the wait without --since"),
                 "{bad}: {err}"

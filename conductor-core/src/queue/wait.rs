@@ -3679,7 +3679,10 @@ mod tests {
         let before = watches();
         for bad in ["junk", "c1.!!!", "c1.bm90IGpzb24", "c9.e30", ""] {
             let err = f.try_wait(&since(bad), &mut |_| {}).unwrap_err();
-            assert!(matches!(err, ConductorError::InvalidInput(_)), "{bad}: {err}");
+            assert!(
+                matches!(err, ConductorError::InvalidInput(_)),
+                "{bad}: {err}"
+            );
             assert!(
                 err.to_string().contains("start the wait without --since"),
                 "{bad}: {err}"
@@ -3718,7 +3721,11 @@ mod tests {
             ]
         );
         assert!(s.items.iter().all(|i| !i.seen));
-        assert!(s.cursor.starts_with("c1.") && s.cursor.len() > 3, "{}", s.cursor);
+        assert!(
+            s.cursor.starts_with("c1.") && s.cursor.len() > 3,
+            "{}",
+            s.cursor
+        );
         let json = wait_json(&s);
         assert_eq!(json["cursor"], s.cursor);
         assert_eq!(json["items"][0]["seen"], false);
