@@ -16,8 +16,10 @@
 //! When step 3 or 4 fails, the comment stays: the error, an [`AnswerUnfinished`], says that it was
 //! posted and which command to run next, so nobody posts it twice.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::parking::{park_kind, ParkKind};
@@ -191,10 +193,15 @@ pub fn answer_item_at(
 
     let comment_url = github
         .post_comment(&owner, &name, &item.ticket_source_id, text)
-        .map_err(|e| {
-            ConductorError::TicketSync(format!(
-                "posting the answer on {label} failed, so nothing changed: {e}"
-            ))
+        .map_err(|e| match e {
+            // The outcome is unknown: the comment may be on the issue.
+            ConductorError::Io(_) => ConductorError::TicketSync(format!(
+                "posting the answer on {label} may or may not have worked: {e}; look at the \
+                 issue before running `queue answer` again, or the answer may be posted twice"
+            )),
+            e => ConductorError::TicketSync(format!(
+                "posting the answer on {label} failed, and nothing was posted: {e}"
+            )),
         })?;
     let posted = |failed: AnswerStep, what: &str, e: &ConductorError| {
         unfinished(&item, comment_url.clone(), failed, what, e)
@@ -298,41 +305,52 @@ fn sync_ticket(
         ))
     })?;
     let syncer = TicketSyncer::new(conn);
-    let ticket = github.fetch_issue(owner, name, number)?;
+    let ticket = github
+        .fetch_issue(owner, name, number)
+        .map_err(|e| ConductorError::TicketSync(format!("reading {owner}/{name}#{number}: {e}")))?;
     syncer.upsert_tickets(&item.repo_id, &[ticket])?;
 
+    let mut remotes: HashMap<String, Option<(String, String)>> = HashMap::new();
     let mut synced = 0;
-    for (repo_id, remote, source_id) in synced_blockers(conn, &item.ticket_id)? {
-        let Some((owner, name)) = parse_github_remote(&remote) else {
+    let mut skipped = Vec::new();
+    for (blocker, _origin) in syncer.get_blocker_origins(&item.ticket_id)? {
+        if blocker.source_type != "github" {
+            continue;
+        }
+        let remote = match remotes.get(&blocker.repo_id) {
+            Some(remote) => remote.clone(),
+            None => {
+                let remote: Option<String> = conn
+                    .query_row(
+                        "SELECT remote_url FROM repos WHERE id = :id",
+                        named_params! { ":id": blocker.repo_id },
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let remote = remote.and_then(|url| parse_github_remote(&url));
+                remotes.insert(blocker.repo_id.clone(), remote.clone());
+                remote
+            }
+        };
+        let (Some((owner, name)), Ok(number)) = (remote, blocker.source_id.parse::<i64>()) else {
+            skipped.push(blocker.source_id.clone());
             continue;
         };
-        let Ok(number) = source_id.parse() else {
-            continue;
-        };
-        let ticket = github.fetch_issue(&owner, &name, number)?;
-        syncer.upsert_tickets(&repo_id, &[ticket])?;
+        let ticket = github.fetch_issue(&owner, &name, number).map_err(|e| {
+            ConductorError::TicketSync(format!("reading blocker {owner}/{name}#{number}: {e}"))
+        })?;
+        syncer.upsert_tickets(&blocker.repo_id, &[ticket])?;
         synced += 1;
     }
+    if !skipped.is_empty() {
+        tracing::warn!(
+            "queue answer: {} blocker(s) of {} are not on a GitHub remote and were not re-read: {}",
+            skipped.len(),
+            item.label(),
+            skipped.join(", ")
+        );
+    }
     Ok(synced)
-}
-
-/// The blockers of ticket `ticket_id` that are synced GitHub tickets: `(repo_id, remote_url,
-/// source_id)` of each.
-fn synced_blockers(conn: &Connection, ticket_id: &str) -> Result<Vec<(String, String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.repo_id, r.remote_url, t.source_id FROM ticket_dependencies d \
-         JOIN tickets t ON t.id = d.from_ticket_id \
-         JOIN repos r ON r.id = t.repo_id \
-         WHERE d.to_ticket_id = :id AND d.dep_type = 'blocks' AND t.source_type = 'github' \
-         ORDER BY t.repo_id, t.source_id",
-    )?;
-    let rows = stmt.query_map(named_params! { ":id": ticket_id }, |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    })?;
-    let mut blockers: Vec<(String, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
-    // A blocker named both in the relation and in the body has two edges.
-    blockers.dedup();
-    Ok(blockers)
 }
 
 /// The error of a step that failed after the comment was posted.

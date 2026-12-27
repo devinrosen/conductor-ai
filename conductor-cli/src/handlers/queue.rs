@@ -310,14 +310,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         } => {
             let text = match (body, body_file) {
                 (Some(body), _) => body,
-                (None, Some(path)) if path.as_os_str() == "-" => {
-                    let mut text = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                        .context("reading the answer from stdin")?;
-                    text
-                }
-                (None, Some(path)) => std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading the answer from {}", path.display()))?,
+                (None, Some(path)) => crate::helpers::read_input(&path, "the answer")?,
                 (None, None) => bail!("give the answer with --body or --body-file"),
             };
             let visibility = conductor_core::private_names::GhVisibility::default_cache();

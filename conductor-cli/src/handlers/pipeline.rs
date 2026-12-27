@@ -1403,18 +1403,6 @@ pub fn handle_hook_context(
     Ok(0)
 }
 
-/// Read a file, or stdin for `-`.
-fn read_input(path: &Path, what: &str) -> Result<String> {
-    if path == Path::new("-") {
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-            .with_context(|| format!("could not read {what} from stdin"))?;
-        Ok(s)
-    } else {
-        std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
-    }
-}
-
 /// An environment value as the pipeline scripts read it: unset, or a `{{...}}` placeholder the
 /// engine left literal, counts as "".
 fn env_or_empty(name: &str) -> String {
@@ -1442,7 +1430,7 @@ pub fn handle_commit_message(
         Some(i) => i,
         None => env_or_empty("LINKED_ISSUES"),
     };
-    let text = read_input(pr_json, "the PR JSON")?;
+    let text = crate::helpers::read_input(pr_json, "the PR JSON")?;
     let pr = match pipeline::PrSnapshot::from_json(&text) {
         Ok(pr) => pr,
         Err(e) => {
@@ -1491,8 +1479,9 @@ pub fn handle_pr_body(
             eprintln!("pr-body: --section removed-tests needs --replace-in and --section-file");
             return Ok(1);
         };
-        let body = read_input(body_file, "the PR body")?;
-        let rendered = read_input(section_file, "the Removed or changed tests section")?;
+        let body = crate::helpers::read_input(body_file, "the PR body")?;
+        let rendered =
+            crate::helpers::read_input(section_file, "the Removed or changed tests section")?;
         print!(
             "{}",
             pipeline::replace_section(&body, pipeline::REMOVED_TESTS_HEADING, &rendered)
@@ -1511,9 +1500,9 @@ pub fn handle_pr_body(
                 return Ok(1);
             }
         };
-        let body = read_input(body_file, "the PR body")?;
+        let body = crate::helpers::read_input(body_file, "the PR body")?;
         let rendered = match section_file {
-            Some(f) => read_input(f, what)?,
+            Some(f) => crate::helpers::read_input(f, what)?,
             None => match build_pr_body(input, section, head)? {
                 Ok(text) => text.unwrap_or_default(),
                 Err(code) => return Ok(code),

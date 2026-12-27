@@ -18,6 +18,10 @@ struct FakeGithub<'a> {
     /// What a fetch of each issue returns, once; by default the issue as [`make_ticket`] makes it.
     issues: RefCell<HashMap<i64, TicketInput>>,
     fail_fetch: bool,
+    /// Fetching this issue number fails.
+    fail_fetch_of: Option<i64>,
+    /// Posting fails with this error.
+    fail_post: RefCell<Option<ConductorError>>,
 }
 
 impl<'a> FakeGithub<'a> {
@@ -27,6 +31,8 @@ impl<'a> FakeGithub<'a> {
             calls: RefCell::default(),
             issues: RefCell::default(),
             fail_fetch: false,
+            fail_fetch_of: None,
+            fail_post: RefCell::default(),
         }
     }
 
@@ -50,6 +56,9 @@ impl crate::queue::AnswerGithub for FakeGithub<'_> {
     ) -> Result<Option<String>> {
         let call = format!("post {owner}/{name}#{number}: {body}");
         self.calls.borrow_mut().push(call);
+        if let Some(e) = self.fail_post.borrow_mut().take() {
+            return Err(e);
+        }
         Ok(Some(format!(
             "https://github.com/{owner}/{name}/issues/{number}#issuecomment-1"
         )))
@@ -62,7 +71,7 @@ impl crate::queue::AnswerGithub for FakeGithub<'_> {
             .map_or("none".to_string(), |state| state.to_string());
         let call = format!("fetch {owner}/{name}#{number} (alpha#1's check {check})");
         self.calls.borrow_mut().push(call);
-        if self.fail_fetch {
+        if self.fail_fetch || self.fail_fetch_of == Some(number) {
             return Err(ConductorError::TicketSync("gh: offline".into()));
         }
         let given = self.issues.borrow_mut().remove(&number);
@@ -332,7 +341,7 @@ fn a_failed_sync_after_the_post_says_the_comment_was_posted_and_names_the_next_c
     let message = err.to_string();
     for said in [
         "The answer was posted on alpha#1 (https://github.com/test/repo/issues/1#issuecomment-1)",
-        "syncing its ticket failed: ticket sync error: gh: offline",
+        "syncing its ticket failed: ticket sync error: reading test/repo#1: ticket sync error: gh: offline",
         "Don't post it again",
         "run `conductor tickets sync alpha`, then `conductor queue recheck alpha#1`.",
     ] {
@@ -353,4 +362,55 @@ fn a_failed_sync_after_the_post_says_the_comment_was_posted_and_names_the_next_c
     // The command it names checks the ticket again.
     let outcome = recheck_item(&f.conn, &f.config, "alpha#1", Actor::Person).unwrap();
     assert_eq!(outcome.status, RecheckStatus::Due);
+}
+
+#[test]
+fn a_post_that_gh_refused_says_nothing_was_posted() {
+    let f = held();
+    let github = FakeGithub::new(&f.conn);
+    *github.fail_post.borrow_mut() = Some(ConductorError::TicketSync(
+        "gh issue comment on test/repo#1 failed (exit status: 1): bad credentials".into(),
+    ));
+    let err = answer(&f, "Use the v2 API.", Actor::Person, &github).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("nothing was posted"), "{message}");
+    assert!(message.contains("bad credentials"), "{message}");
+    assert_eq!(f.check_state(1), Some(CheckState::Held));
+    assert!(rechecks(&f).is_empty());
+}
+
+#[test]
+fn a_post_with_an_unknown_outcome_says_to_look_at_the_issue_before_trying_again() {
+    let f = held();
+    let github = FakeGithub::new(&f.conn);
+    *github.fail_post.borrow_mut() = Some(ConductorError::Io(std::io::Error::other("pipe closed")));
+    let err = answer(&f, "Use the v2 API.", Actor::Person, &github).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("may or may not have worked"), "{message}");
+    assert!(message.contains("look at the issue"), "{message}");
+    assert!(!message.contains("nothing was posted"), "{message}");
+}
+
+#[test]
+fn a_blocker_that_cannot_be_read_is_named_in_the_error() {
+    let f = held();
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    TicketSyncer::new(&f.conn)
+        .upsert_tickets(&repo.id, &[make_ticket("2", "ticket 2")])
+        .unwrap();
+    let mut one = make_ticket("1", "ticket 1");
+    one.github_deps = Some(GithubDeps {
+        relation: Some(vec![DepRef::Issue {
+            repo: None,
+            number: 2,
+        }]),
+        own_repo: Some(("test".into(), "repo".into())),
+        ..GithubDeps::default()
+    });
+    let mut github = FakeGithub::new(&f.conn);
+    github.returns(one);
+    github.fail_fetch_of = Some(2);
+    let err = answer(&f, "Use the v2 API.", Actor::Person, &github).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("reading blocker test/repo#2"), "{message}");
 }
