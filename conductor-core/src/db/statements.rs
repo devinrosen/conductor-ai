@@ -117,7 +117,7 @@ pub fn statement_report(log: &[String]) -> String {
         }
     }
     // Stable: statements as often as each other stay in the order they first ran.
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     let mut out = format!("{} statements:\n", log.len());
     for (sql, n) in counts {
         out.push_str(&format!("{n}x {sql}\n"));
