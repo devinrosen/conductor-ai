@@ -393,33 +393,13 @@ fn load_agents<'a>(
 /// The cost `run-stats` reports for `run_id`, its child runs included, or `None` when no agent
 /// run in the tree has a recorded cost. Reads no step outputs, which can be large.
 pub(crate) fn tree_cost(conn: &Connection, run_id: &str) -> Result<Option<f64>> {
-    let runs = load_runs(conn, &[run_id.to_string()])?;
-    let mut links: Vec<(&str, String)> = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT child_run_id FROM workflow_run_steps \
-         WHERE workflow_run_id = ?1 AND child_run_id IS NOT NULL",
-    )?;
-    for r in &runs {
-        for child in stmt.query_map(params![r.id], |row| row.get(0))? {
-            links.push((r.id.as_str(), child?));
-        }
-    }
-    let (agents, _) = load_agents(conn, &runs, links.iter().map(|(r, c)| (*r, c.as_str())))?;
-    let mut costs: Vec<f64> = agents
-        .iter()
-        .filter(|a| a.has_cost)
-        .map(|a| a.usage.cost_usd)
-        .collect();
-    if costs.is_empty() {
-        return Ok(None);
-    }
-    // The agents come back in no fixed order, and a float sum depends on its order.
-    costs.sort_by(f64::total_cmp);
-    Ok(Some(round_cost(costs.iter().sum())))
+    Ok(tree_costs(conn, &[run_id.to_string()])?
+        .remove(run_id)
+        .flatten())
 }
 
-/// [`tree_cost`] of each of `root_ids` (a root that doesn't exist has `None`), with a fixed number
-/// of statements per level of the run tree instead of several per root (#4497): the run closure
+/// The [`tree_cost`] of each of `root_ids`, the one place the rule lives (a root that doesn't
+/// exist has `None`), with a fixed number of statements per level of the run tree instead of several per root (#4497): the run closure
 /// is read one level at a time for all roots, then the step links and the agent runs once.
 pub(crate) fn tree_costs(
     conn: &Connection,
