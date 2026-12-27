@@ -282,7 +282,10 @@ pub(crate) mod tests {
             }],
             &["fmt"],
         );
-        assert_eq!(reason, "test failed: test result: FAILED. 199 passed; 1 failed");
+        assert_eq!(
+            reason,
+            "test failed: test result: FAILED. 199 passed; 1 failed"
+        );
     }
 
     #[test]
@@ -345,7 +348,10 @@ pub(crate) mod tests {
             reason.starts_with("clippy failed (+1 more): error[E0308]: mismatched types"),
             "{reason}"
         );
-        assert!(!reason.contains("rerun"), "the next check's block: {reason}");
+        assert!(
+            !reason.contains("rerun"),
+            "the next check's block: {reason}"
+        );
         assert!(!reason.contains("PASS"), "{reason}");
     }
 
