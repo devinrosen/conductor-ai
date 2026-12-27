@@ -27,7 +27,7 @@ Excluded, and why:
   (it hardcodes `docs/workflow/**`); DB Migrations has no detect script, since conductor-ai
   declares it in its `pipeline.toml` (`[[review.reviewers]]`);
 - conductor-ai's fillings of the hook points (`hook-before-push`, `hook-before-push-review`,
-  `hook-reviewers`);
+  `hook-after-rebase`, `hook-reviewers`);
 - `cargo-audit.sh`, which hardcodes cargo, and the workflow that runs it, with the agent only
   that uses (#3567): `security-audit` (cargo audit, files RUSTSEC advisories; Rust only) with
   `file-vulnerability-issues`;
@@ -1355,6 +1355,7 @@ validate` lists an unfilled hook as info.
 |---|---|---|
 | `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `verify` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170); and `verify-at-approval` before it pushes a device fix (#4117), with the values its caller's `hook-context-device` step (iterate-pr, quick-fix-pr) computed, or none in prepare-merge | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
+| `hook-after-rebase` | `rebase-worktree`, when the branch took in new base commits: after `sync-with-base` (and `resolve-conflicts`), just before the `push`. A failing hook fails `rebase-worktree` before the push (#4547) | none: no caller values, only the host variables such as `{{feature_base_branch}}` |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
@@ -1367,7 +1368,7 @@ To replace a whole stage instead of adding steps around it, see [Replaceable wor
 is passed and the host variables, so `hook-reviewers` declares all seven inputs (and `hook-before-review` its four) with
 `default = ""`. `scope_paths` (0.40.0, a JSON array of the files an incremental review is limited to, see
 [Re-review after a conflict](#re-review-after-a-conflict)) goes to the detect scripts as `SCOPE_PATHS`; a hook that
-doesn't declare it still runs, and its reviewers then see the incremental diff without the limit. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
+doesn't declare it still runs, and its reviewers then see the incremental diff without the limit. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it), `hook-after-rebase` (the schema diagram again, after a base taken in) and
 `hook-reviewers` (the DB Migrations reviewer, declared in `[[review.reviewers]]`, and Doc Accuracy with its detect script);
 those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
 the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
@@ -3381,6 +3382,8 @@ below. A child sees only the inputs it is passed and the host variables
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
+  The base's optional `hook-after-rebase` call comes just before that `push`, so `push` stays
+  the last step (#4547); a replacement that calls the hook must keep it before its push too.
   The base's `push-rebased.sh` and `push.sh` (iterate-pr, quick-fix-pr) refuse to push the base
   branch, a detached HEAD or a branch other than `worktree_branch`, and push with
   `--force-with-lease=<branch>:<sha>` on the commit the worktree last saw (no tracking ref: the
