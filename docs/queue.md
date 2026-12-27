@@ -1102,6 +1102,10 @@ agent did them, their time and their note:
 - The web routes and the TUI record a person.
 - What the runner and workflows do on their own (a gate a resolver answers, a retry the runner
   makes, `workflow resume`) records nothing. A refused change records nothing.
+- The gate's step stores who answered it in `gate_approved_by`, which the run, the apps and the
+  PR comments show: an agent's CLI answer (under `CLAUDECODE=1` or with `--actor agent`) as
+  `agent for <user>`, which the CLI prints too, a person's as their name, and the MCP tool's as
+  `mcp`.
 
 The recap lists only an agent's actions: a person knows their own. A gate answered before the
 migration that added the table (116, in 0.46.0) has no row, so it is listed under `not_recorded`.

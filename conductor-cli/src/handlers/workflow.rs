@@ -2388,7 +2388,8 @@ fn run_and_report(
 /// Record the current user's answer to the gate `step_id` and print what happened. A refused
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing. The
 /// answer is recorded as [`Caller::from_cli`](conductor_core::queue::Caller::from_cli) says,
-/// and an agent's is checked against the watch mode and the repo's policy (#3999).
+/// and an agent's is checked against the watch mode and the repo's policy (#3999). An agent's
+/// answer is stored and printed as `agent for <user>`, a person's as their name (#4512).
 fn answer_named_gate(
     conn: &Connection,
     config: &Config,
@@ -2399,8 +2400,10 @@ fn answer_named_gate(
     actor: crate::commands::ActorArg,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let gate = answer_held_gate(conn, holder, step_id, &user, answer, actor.caller(config))?;
-    println!("Gate '{}' {done} by {user}.", gate.step_name);
+    let caller = actor.caller(config);
+    let by = caller.answerer(&user);
+    let gate = answer_held_gate(conn, holder, step_id, &by, answer, caller)?;
+    println!("Gate '{}' {done} by {by}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {
         println!("{message}");
