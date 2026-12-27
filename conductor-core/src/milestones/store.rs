@@ -1,12 +1,12 @@
 //! All SQL on the milestone tables (migration 114).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::{MilestoneIssueState, MilestoneLabel};
-use crate::db::{immediate, query_collect};
+use crate::db::{group_by_key, immediate, query_collect};
 use crate::error::{ConductorError, Result};
 
 /// What the milestones need of a registered repo.
@@ -169,7 +169,6 @@ pub(super) fn contents(
 /// repo with no bodies (`None`), with three queries for them all. A repo with nothing stored has
 /// no entry.
 pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents>> {
-    let mut all: HashMap<String, Contents> = HashMap::new();
     let milestones: Vec<(String, StoredMilestone)> = query_collect(
         conn,
         "SELECT repo_id, number, title, description, url FROM milestones \
@@ -177,9 +176,6 @@ pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents
         [],
         |row| Ok((row.get("repo_id")?, milestone_of(row)?)),
     )?;
-    for (repo_id, milestone) in milestones {
-        all.entry(repo_id).or_default().milestones.push(milestone);
-    }
     let tickets: Vec<(String, StoredTicket)> = query_collect(
         conn,
         "SELECT repo_id, number, milestone_number, title, url, state, labels, umbrella, part_of, \
@@ -188,9 +184,6 @@ pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents
         [],
         |row| Ok((row.get("repo_id")?, ticket_of(row)?)),
     )?;
-    for (repo_id, ticket) in tickets {
-        all.entry(repo_id).or_default().tickets.push(ticket);
-    }
     let blockers: Vec<(String, StoredBlocker)> = query_collect(
         conn,
         "SELECT repo_id, ticket_number, reference, github_repo, number, title, state, milestone, \
@@ -199,10 +192,27 @@ pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents
         [],
         |row| Ok((row.get("repo_id")?, blocker_of(row)?)),
     )?;
-    for (repo_id, blocker) in blockers {
-        all.entry(repo_id).or_default().blockers.push(blocker);
-    }
-    Ok(all)
+    let repo_ids: HashSet<&String> = milestones
+        .iter()
+        .map(|(id, _)| id)
+        .chain(tickets.iter().map(|(id, _)| id))
+        .chain(blockers.iter().map(|(id, _)| id))
+        .collect();
+    let repo_ids: Vec<String> = repo_ids.into_iter().cloned().collect();
+    let mut milestones = group_by_key(milestones);
+    let mut tickets = group_by_key(tickets);
+    let mut blockers = group_by_key(blockers);
+    Ok(repo_ids
+        .into_iter()
+        .map(|repo_id| {
+            let contents = Contents {
+                milestones: milestones.remove(&repo_id).unwrap_or_default(),
+                tickets: tickets.remove(&repo_id).unwrap_or_default(),
+                blockers: blockers.remove(&repo_id).unwrap_or_default(),
+            };
+            (repo_id, contents)
+        })
+        .collect())
 }
 
 fn milestone_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMilestone> {
@@ -268,11 +278,13 @@ pub(super) fn all_ticket_ids(conn: &Connection) -> Result<HashMap<String, HashMa
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let mut all: HashMap<String, HashMap<u64, String>> = HashMap::new();
-    for (repo_id, number, id) in ids {
-        all.entry(repo_id).or_default().insert(number, id);
-    }
-    Ok(all)
+    Ok(group_by_key(
+        ids.into_iter()
+            .map(|(repo_id, number, id)| (repo_id, (number, id))),
+    )
+    .into_iter()
+    .map(|(repo_id, ids)| (repo_id, ids.into_iter().collect()))
+    .collect())
 }
 
 /// `(repo ID, number, part_of)` of every stored ticket that is a part of an umbrella.

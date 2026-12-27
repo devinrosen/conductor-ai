@@ -33,6 +33,15 @@ pub struct IssueSourceManager<'a> {
     conn: &'a Connection,
 }
 
+fn issue_source_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueSource> {
+    Ok(IssueSource {
+        id: row.get("id")?,
+        repo_id: row.get("repo_id")?,
+        source_type: row.get("source_type")?,
+        config_json: row.get("config_json")?,
+    })
+}
+
 impl<'a> IssueSourceManager<'a> {
     pub fn new(conn: &'a Connection) -> Self {
         Self { conn }
@@ -80,14 +89,7 @@ impl<'a> IssueSourceManager<'a> {
             self.conn,
             "SELECT id, repo_id, source_type, config_json FROM repo_issue_sources WHERE repo_id = :repo_id",
             named_params! { ":repo_id": repo_id },
-            |row| {
-                Ok(IssueSource {
-                    id: row.get("id")?,
-                    repo_id: row.get("repo_id")?,
-                    source_type: row.get("source_type")?,
-                    config_json: row.get("config_json")?,
-                })
-            },
+            issue_source_of,
         )
     }
 
@@ -99,23 +101,13 @@ impl<'a> IssueSourceManager<'a> {
             self.conn,
             "SELECT id, repo_id, source_type, config_json FROM repo_issue_sources ORDER BY rowid",
             [],
-            |row| {
-                Ok(IssueSource {
-                    id: row.get("id")?,
-                    repo_id: row.get("repo_id")?,
-                    source_type: row.get("source_type")?,
-                    config_json: row.get("config_json")?,
-                })
-            },
+            issue_source_of,
         )?;
-        let mut by_repo: HashMap<String, Vec<IssueSource>> = HashMap::new();
-        for source in sources {
-            by_repo
-                .entry(source.repo_id.clone())
-                .or_default()
-                .push(source);
-        }
-        Ok(by_repo)
+        Ok(crate::db::group_by_key(
+            sources
+                .into_iter()
+                .map(|source| (source.repo_id.clone(), source)),
+        ))
     }
 
     /// Replace the config of the issue source with this ID.

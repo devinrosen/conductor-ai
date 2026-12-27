@@ -142,9 +142,9 @@ struct Memo {
 
 /// The IDs of `ids` that `known` has no entry for, each once, in order.
 fn missing<V>(known: &HashMap<String, V>, ids: &[String]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    ids.iter()
-        .filter(|id| !known.contains_key(*id) && seen.insert(id.as_str()))
+    distinct(ids)
+        .into_iter()
+        .filter(|id| !known.contains_key(*id))
         .cloned()
         .collect()
 }
@@ -153,6 +153,46 @@ fn missing<V>(known: &HashMap<String, V>, ids: &[String]) -> Vec<String> {
 fn distinct(ids: &[String]) -> Vec<&String> {
     let mut seen = std::collections::HashSet::new();
     ids.iter().filter(|id| seen.insert(id.as_str())).collect()
+}
+
+/// Make sure `memo(self)` has an entry for each of `ids`: read the ones it lacks with one call of
+/// `read`, and store each one's part of the answer, or `default()` when it got none.
+fn fill<V>(
+    memo: &Mutex<Memo>,
+    map: impl Fn(&mut Memo) -> &mut HashMap<String, V>,
+    ids: &[String],
+    read: impl FnOnce(&[String]) -> Result<HashMap<String, V>>,
+    default: impl Fn() -> V,
+) -> Result<()> {
+    let wanted = missing(
+        map(&mut memo.lock().unwrap_or_else(|e| e.into_inner())),
+        ids,
+    );
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let mut got = read(&wanted)?;
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    let known = map(&mut guard);
+    for id in wanted {
+        let value = got.remove(&id).unwrap_or_else(&default);
+        known.insert(id, value);
+    }
+    Ok(())
+}
+
+/// What `cache` holds, read with `read` and kept when it holds nothing yet.
+fn cached(
+    cache: &Mutex<Memo>,
+    field: fn(&mut Memo) -> &mut Option<bool>,
+    read: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(known) = *field(&mut cache.lock().unwrap_or_else(|e| e.into_inner())) {
+        return known;
+    }
+    let known = read();
+    *field(&mut cache.lock().unwrap_or_else(|e| e.into_inner())) = Some(known);
+    known
 }
 
 /// [`ConductorHistory`] that keeps what it has read (#4497). Several answers over the same runs,
@@ -195,15 +235,20 @@ impl HistorySource for MemoHistory {
     }
 
     fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>> {
-        let wanted = missing(&self.memo().runs, run_ids);
-        if !wanted.is_empty() {
-            let mut read = self.inner.runs(&wanted)?;
-            let mut memo = self.memo();
-            for id in wanted {
-                let run = read.remove(&id);
-                memo.runs.insert(id, run);
-            }
-        }
+        fill(
+            &self.memo,
+            |m| &mut m.runs,
+            run_ids,
+            |ids| {
+                Ok(self
+                    .inner
+                    .runs(ids)?
+                    .into_iter()
+                    .map(|(id, run)| (id, Some(run)))
+                    .collect())
+            },
+            || None,
+        )?;
         let memo = self.memo();
         Ok(distinct(run_ids)
             .into_iter()
@@ -226,15 +271,13 @@ impl HistorySource for MemoHistory {
     }
 
     fn children_of(&self, run_ids: &[String]) -> Result<HashMap<String, Vec<RunSummary>>> {
-        let wanted = missing(&self.memo().children, run_ids);
-        if !wanted.is_empty() {
-            let mut read = self.inner.children_of(&wanted)?;
-            let mut memo = self.memo();
-            for id in wanted {
-                let children = read.remove(&id).unwrap_or_default();
-                memo.children.insert(id, children);
-            }
-        }
+        fill(
+            &self.memo,
+            |m| &mut m.children,
+            run_ids,
+            |ids| self.inner.children_of(ids),
+            Vec::new,
+        )?;
         let memo = self.memo();
         Ok(distinct(run_ids)
             .into_iter()
@@ -246,15 +289,13 @@ impl HistorySource for MemoHistory {
     }
 
     fn steps_of(&self, run_ids: &[String]) -> Result<HashMap<String, Vec<WorkflowRunStep>>> {
-        let wanted = missing(&self.memo().steps, run_ids);
-        if !wanted.is_empty() {
-            let mut read = self.inner.steps_of(&wanted)?;
-            let mut memo = self.memo();
-            for id in wanted {
-                let steps = read.remove(&id).unwrap_or_default();
-                memo.steps.insert(id, steps);
-            }
-        }
+        fill(
+            &self.memo,
+            |m| &mut m.steps,
+            run_ids,
+            |ids| self.inner.steps_of(ids),
+            Vec::new,
+        )?;
         let memo = self.memo();
         Ok(distinct(run_ids)
             .into_iter()
@@ -268,20 +309,20 @@ impl HistorySource for MemoHistory {
     /// The waits of the runs, by start as [`ConductorHistory::waits`] has them. Waits that start
     /// at the same moment keep the order of the runs asked for.
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>> {
-        let wanted = missing(&self.memo().waits, run_ids);
-        if !wanted.is_empty() {
-            let read = self.inner.waits(&wanted)?;
-            let mut memo = self.memo();
-            for id in &wanted {
-                memo.waits.insert(id.clone(), Vec::new());
-            }
-            for wait in read {
-                memo.waits
-                    .entry(wait.run_id.clone())
-                    .or_default()
-                    .push(wait);
-            }
-        }
+        fill(
+            &self.memo,
+            |m| &mut m.waits,
+            run_ids,
+            |ids| {
+                Ok(crate::db::group_by_key(
+                    self.inner
+                        .waits(ids)?
+                        .into_iter()
+                        .map(|wait| (wait.run_id.clone(), wait)),
+                ))
+            },
+            Vec::new,
+        )?;
         let memo = self.memo();
         let mut waits: Vec<WaitRecord> = distinct(run_ids)
             .into_iter()
@@ -292,24 +333,28 @@ impl HistorySource for MemoHistory {
     }
 
     fn records_waits(&self) -> bool {
-        if let Some(known) = self.memo().records_waits {
-            return known;
-        }
-        let known = self.inner.records_waits();
-        self.memo().records_waits = Some(known);
-        known
+        cached(
+            &self.memo,
+            |m| &mut m.records_waits,
+            || self.inner.records_waits(),
+        )
     }
 
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>> {
-        let wanted = missing(&self.memo().costs, run_ids);
-        if !wanted.is_empty() {
-            let mut read = self.inner.costs(&wanted)?;
-            let mut memo = self.memo();
-            for id in wanted {
-                let cost = read.remove(&id);
-                memo.costs.insert(id, cost);
-            }
-        }
+        fill(
+            &self.memo,
+            |m| &mut m.costs,
+            run_ids,
+            |ids| {
+                Ok(self
+                    .inner
+                    .costs(ids)?
+                    .into_iter()
+                    .map(|(id, cost)| (id, Some(cost)))
+                    .collect())
+            },
+            || None,
+        )?;
         let memo = self.memo();
         Ok(distinct(run_ids)
             .into_iter()
@@ -331,11 +376,10 @@ impl HistorySource for MemoHistory {
     }
 
     fn records_usage_holds(&self) -> bool {
-        if let Some(known) = self.memo().records_usage_holds {
-            return known;
-        }
-        let known = self.inner.records_usage_holds();
-        self.memo().records_usage_holds = Some(known);
-        known
+        cached(
+            &self.memo,
+            |m| &mut m.records_usage_holds,
+            || self.inner.records_usage_holds(),
+        )
     }
 }

@@ -62,7 +62,8 @@ pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
 }
 
 /// The run-tree cost of each of `run_ids`, as [`run_cost`] has it, by run ID: the stored figures
-/// with one query for them all, and the live sum only of a run whose stored figure isn't current.
+/// with one query for them all, and the live sums of the runs whose stored figure isn't current
+/// with a fixed number of queries ([`run_stats::tree_costs`]).
 /// A run that no longer exists costs 0.
 pub(crate) fn run_costs(conn: &Connection, run_ids: &[String]) -> Result<HashMap<String, f64>> {
     let mut costs: HashMap<String, f64> = run_ids.iter().map(|id| (id.clone(), 0.0)).collect();
@@ -84,12 +85,18 @@ pub(crate) fn run_costs(conn: &Connection, run_ids: &[String]) -> Result<HashMap
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The runs whose stored figure isn't current have their live sums read together.
+    let mut live: Vec<String> = Vec::new();
     for (id, current, cost) in stored {
-        let cost = match (current, cost) {
-            (true, Some(cost)) => cost,
-            _ => run_stats::tree_cost(conn, &id)?.unwrap_or(0.0),
-        };
-        costs.insert(id, cost);
+        match (current, cost) {
+            (true, Some(cost)) => {
+                costs.insert(id, cost);
+            }
+            _ => live.push(id),
+        }
+    }
+    for (id, cost) in run_stats::tree_costs(conn, &live)? {
+        costs.insert(id, cost.unwrap_or(0.0));
     }
     Ok(costs)
 }

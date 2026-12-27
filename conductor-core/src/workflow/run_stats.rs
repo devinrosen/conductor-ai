@@ -418,6 +418,154 @@ pub(crate) fn tree_cost(conn: &Connection, run_id: &str) -> Result<Option<f64>> 
     Ok(Some(round_cost(costs.iter().sum())))
 }
 
+/// [`tree_cost`] of each of `root_ids` (a root that doesn't exist has `None`), with a fixed number
+/// of statements per level of the run tree instead of several per root (#4497): the run closure
+/// is read one level at a time for all roots, then the step links and the agent runs once.
+pub(crate) fn tree_costs(
+    conn: &Connection,
+    root_ids: &[String],
+) -> Result<HashMap<String, Option<f64>>> {
+    fn rows<T>(
+        conn: &Connection,
+        sql: &str,
+        ids: &[String],
+        f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let ids = serde_json::json!(ids).to_string();
+        let mut stmt = conn.prepare(sql)?;
+        let out = stmt
+            .query_map(params![ids], f)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(out)
+    }
+    let pair = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+
+    // run ID -> its agent parent, and parent run -> child runs.
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    let mut kids: HashMap<String, Vec<String>> = HashMap::new();
+    let roots = rows(
+        conn,
+        "SELECT id, parent_run_id FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(?1))",
+        root_ids,
+        pair,
+    )?;
+    let mut frontier: Vec<String> = Vec::new();
+    for (id, parent) in roots {
+        parent_of.insert(id.clone(), parent);
+        frontier.push(id);
+    }
+    while !frontier.is_empty() {
+        let children = rows(
+            conn,
+            "SELECT id, parent_run_id, parent_workflow_run_id FROM workflow_runs \
+             WHERE parent_workflow_run_id IN (SELECT value FROM json_each(?1))",
+            &frontier,
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        frontier.clear();
+        for (id, parent, up) in children {
+            kids.entry(up).or_default().push(id.clone());
+            if parent_of.insert(id.clone(), parent).is_none() {
+                frontier.push(id);
+            }
+        }
+    }
+
+    let run_ids: Vec<String> = parent_of.keys().cloned().collect();
+    let mut links: HashMap<String, Vec<String>> = HashMap::new();
+    for (run, child) in rows(
+        conn,
+        "SELECT workflow_run_id, child_run_id FROM workflow_run_steps \
+         WHERE child_run_id IS NOT NULL \
+           AND workflow_run_id IN (SELECT value FROM json_each(?1))",
+        &run_ids,
+        pair,
+    )? {
+        links.entry(run).or_default().push(child);
+    }
+    // Agent runs by parent, and the agent runs the steps link, each with its cost.
+    let parents: Vec<String> = parent_of
+        .values()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
+    let mut agent_cost: HashMap<String, Option<f64>> = HashMap::new();
+    for (id, parent, cost) in rows(
+        conn,
+        "SELECT id, parent_run_id, cost_usd FROM agent_runs \
+         WHERE parent_run_id IN (SELECT value FROM json_each(?1))",
+        &parents,
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        },
+    )? {
+        by_parent.entry(parent).or_default().push(id.clone());
+        agent_cost.insert(id, cost);
+    }
+    let linked: Vec<String> = links.values().flatten().cloned().collect();
+    for (id, cost) in rows(
+        conn,
+        "SELECT id, cost_usd FROM agent_runs WHERE id IN (SELECT value FROM json_each(?1))",
+        &linked,
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)),
+    )? {
+        agent_cost.insert(id, cost);
+    }
+
+    let mut out = HashMap::new();
+    for root in root_ids {
+        if !parent_of.contains_key(root) {
+            out.insert(root.clone(), None);
+            continue;
+        }
+        // The root's run tree, then its agents: those of the runs' parents, plus linked ones that
+        // are agent runs and not runs of the tree.
+        let mut runs: HashSet<&str> = HashSet::new();
+        let mut stack = vec![root.as_str()];
+        while let Some(run) = stack.pop() {
+            if runs.insert(run) {
+                stack.extend(kids.get(run).into_iter().flatten().map(String::as_str));
+            }
+        }
+        let mut agents: HashSet<&str> = HashSet::new();
+        for run in &runs {
+            let parent = &parent_of[*run];
+            agents.extend(
+                by_parent
+                    .get(parent)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+            for child in links.get(*run).into_iter().flatten() {
+                if !runs.contains(child.as_str()) && agent_cost.contains_key(child) {
+                    agents.insert(child);
+                }
+            }
+        }
+        let mut costs: Vec<f64> = agents.iter().filter_map(|id| agent_cost[*id]).collect();
+        costs.sort_by(f64::total_cmp);
+        out.insert(
+            root.clone(),
+            (!costs.is_empty()).then(|| round_cost(costs.iter().sum())),
+        );
+    }
+    Ok(out)
+}
+
 /// `cost` rounded to a millionth of a dollar. Costs are summed in a fixed order and rounded, so
 /// that the same recorded costs always give the same figure, and a watcher that compares them
 /// sees no change where there is none (#4481).
@@ -1582,6 +1730,29 @@ mod tests {
             assert_eq!(tree_cost(&conn, "A").unwrap(), Some(0.6));
             assert_eq!(tree_cost(&conn, "B").unwrap(), Some(0.6));
         }
+    }
+
+    #[test]
+    fn tree_costs_are_each_roots_tree_cost() {
+        let conn = db();
+        two_cycle_fixture(&conn);
+        agent(&conn, "retry", "PA", "implement", 1, 0.75, 5);
+        step(&conn, "x", "C1", "extra", 0, 5, 6, Some("ax"), None);
+        agent(&conn, "ax", "elsewhere", "extra", 5, 0.125, 5);
+        let roots: Vec<String> = ["R", "C1", "C2", "R", "gone"].map(String::from).to_vec();
+        let costs = tree_costs(&conn, &roots).unwrap();
+        assert_eq!(costs.len(), 4);
+        for root in ["R", "C1", "C2"] {
+            assert_eq!(costs[root], tree_cost(&conn, root).unwrap(), "{root}");
+        }
+        assert_eq!(costs["gone"], None);
+        conn.execute("UPDATE agent_runs SET cost_usd = NULL WHERE id != 'a0'", [])
+            .unwrap();
+        let costs = tree_costs(&conn, &roots).unwrap();
+        for root in ["R", "C1", "C2"] {
+            assert_eq!(costs[root], tree_cost(&conn, root).unwrap(), "{root}");
+        }
+        assert_eq!(costs["C1"], None);
     }
 
     #[test]
