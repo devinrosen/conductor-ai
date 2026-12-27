@@ -2033,7 +2033,7 @@ fn timeline_of(
 }
 
 /// The structured outputs of the completed steps of `run_count` runs. Binds the run ids. `+status`
-/// for the same reason as in [`completed_steps_sql`].
+/// for the same reason as in [`steps_for_runs_sql`].
 fn plan_estimates_sql(run_count: usize) -> String {
     let placeholders = sql_placeholders(run_count);
     format!(
@@ -2756,7 +2756,6 @@ mod tests {
         let conn = setup_db();
         for n in [1, 2, 20] {
             for sql in [
-                super::completed_steps_sql(n),
                 super::plan_estimates_sql(n),
                 super::steps_for_runs_sql(n, Some(super::PROGRESS_STATUSES)),
                 super::steps_for_runs_sql(n, Some(&["running", "waiting"])),
