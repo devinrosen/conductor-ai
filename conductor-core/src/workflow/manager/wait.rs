@@ -274,15 +274,28 @@ pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id, depth) AS (
            WHERE t.depth < 64
          )";
 
-/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
-/// (depth 0 is `:id` itself). Depth-guarded against a cyclic parent chain.
-pub(crate) const ANCESTORS_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
-           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
+/// The ancestors walk, from the runs `$seed` (a `WHERE` clause on `workflow_runs`) selects:
+/// the one definition of [`ANCESTORS_CTE`] and [`ANCESTORS_OF_CTE`]. Depth-guarded against a
+/// cyclic parent chain.
+macro_rules! ancestors_cte {
+    ($seed:literal) => {
+        concat!(
+            "WITH RECURSIVE up(id, parent, depth) AS (
+           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE ",
+            $seed,
+            "
            UNION ALL
            SELECT r.id, r.parent_workflow_run_id, u.depth + 1
            FROM workflow_runs r JOIN up u ON r.id = u.parent
            WHERE u.depth < 64
-         )";
+         )"
+        )
+    };
+}
+
+/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
+/// (depth 0 is `:id` itself).
+pub(crate) const ANCESTORS_CTE: &str = ancestors_cte!("id = :id");
 
 /// Recursive CTE yielding `tree(root, id, depth)` for each run of the JSON array `:roots` and all
 /// its descendant runs, each row with the root it came from (depth 0 is the root itself).
@@ -296,15 +309,10 @@ pub(crate) const ROOTS_TREE_CTE: &str = "WITH RECURSIVE tree(root, id, depth) AS
          )";
 
 /// Recursive CTE yielding `up(id, parent, depth)` for each run of the JSON array `:ids` and each
-/// of its ancestor runs (depth 0 is the run itself): [`ANCESTORS_CTE`] for many runs.
-pub(crate) const ANCESTORS_OF_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
-           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs
-           WHERE id IN (SELECT value FROM json_each(:ids))
-           UNION
-           SELECT r.id, r.parent_workflow_run_id, u.depth + 1
-           FROM workflow_runs r JOIN up u ON r.id = u.parent
-           WHERE u.depth < 64
-         )";
+/// of its ancestor runs (depth 0 is the run itself): [`ANCESTORS_CTE`] for many runs. A run
+/// shared by two walks comes up twice; the callers read it with `IN`, so that doesn't show.
+pub(crate) const ANCESTORS_OF_CTE: &str =
+    ancestors_cte!("id IN (SELECT value FROM json_each(:ids))");
 
 /// Signs of life in a run tree, from one query so every age shares one `now`.
 #[derive(Debug, Clone, Default)]
