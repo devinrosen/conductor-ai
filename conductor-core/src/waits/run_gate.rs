@@ -41,20 +41,13 @@ pub(crate) fn gate_waits(conn: &Connection, live_runs: &[String]) -> Result<Vec<
         .iter()
         .map(|(step, _)| step.workflow_run_id.as_str())
         .collect();
-    let roots = roots_of(conn, &gate_runs)?;
-    let mut run_ids: Vec<&str> = roots.values().map(String::as_str).collect();
-    run_ids.extend(&gate_runs);
-    run_ids.sort_unstable();
-    run_ids.dedup();
-    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    // The gates' runs and their ancestors in one read; a run's root is the top of its parents.
+    let runs = crate::workflow::get_runs_with_ancestors(conn, &gate_runs)?;
     let steps: Vec<&WorkflowRunStep> = gates.iter().map(|(step, _)| step).collect();
     let preceding = preceding_step_outputs(conn, &steps);
     let mut out = Vec::new();
     for (step, workflow_name) in &gates {
-        let root = roots
-            .get(&step.workflow_run_id)
-            .cloned()
-            .unwrap_or_else(|| step.workflow_run_id.clone());
+        let root = root_in(&runs, &step.workflow_run_id);
         // A paused tree's gate waits for the resume, not for a person (#3911): it can
         // still be answered, but nobody is asked to.
         if runs
@@ -85,6 +78,22 @@ pub(crate) fn gate_waits(conn: &Connection, live_runs: &[String]) -> Result<Vec<
         }
     }
     Ok(out)
+}
+
+/// The root of `run_id`'s tree in `runs`, which hold its ancestors: the run reached by following
+/// `parent_workflow_run_id` up, at most 64 parents. A run that isn't there is its own root.
+fn root_in(runs: &HashMap<String, crate::workflow::ConductorWorkflowRun>, run_id: &str) -> String {
+    let mut root = run_id;
+    for _ in 0..64 {
+        match runs
+            .get(root)
+            .and_then(|run| run.parent_workflow_run_id.as_deref())
+        {
+            Some(parent) if runs.contains_key(parent) => root = parent,
+            _ => break,
+        }
+    }
+    root.to_string()
 }
 
 /// The root of `run_id`'s tree: the run reached by following `parent_workflow_run_id` up. A run

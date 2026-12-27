@@ -214,7 +214,27 @@ pub struct PersonRequest {
     pub claim: Option<Claim>,
     /// The gate that asks, with the IDs an answer names. `None` when no gate asks.
     pub gate: Option<RequestGate>,
+    /// What an agent answering the gate has to give, when the source that built the request
+    /// read it already (#4494). Never serialized, and never compared: it only saves the reader
+    /// of the request a lookup.
+    #[serde(skip)]
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    gate_reasons: KnownGateReasons,
 }
+
+/// [`PersonRequest::gate_reasons`]: the reasons of the request's gate, as
+/// `reasons_with_preceding` gives them, when they are known. It is no part of what a request is,
+/// so all of them are equal.
+#[derive(Debug, Clone, Default)]
+struct KnownGateReasons(Option<Option<std::collections::BTreeSet<crate::queue::watch::GateKind>>>);
+
+impl PartialEq for KnownGateReasons {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for KnownGateReasons {}
 
 /// The gate behind a person request. Both IDs are what `gate-approve` and `gate-reject` take.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -247,7 +267,25 @@ impl PersonRequest {
             actions,
             claim,
             gate: None,
+            gate_reasons: KnownGateReasons::default(),
         }
+    }
+
+    /// The request, with the reasons of its gate, which the source read already.
+    pub(crate) fn with_gate_reasons(
+        mut self,
+        reasons: Option<std::collections::BTreeSet<crate::queue::watch::GateKind>>,
+    ) -> Self {
+        self.gate_reasons = KnownGateReasons(Some(reasons));
+        self
+    }
+
+    /// The reasons of the request's gate when its source read them: `None` when it didn't,
+    /// `Some(None)` for a gate that asks for none.
+    pub(crate) fn known_gate_reasons(
+        &self,
+    ) -> Option<&Option<std::collections::BTreeSet<crate::queue::watch::GateKind>>> {
+        self.gate_reasons.0.as_ref()
     }
 
     /// The request, asked by the gate `step_id` of run `run_id`.

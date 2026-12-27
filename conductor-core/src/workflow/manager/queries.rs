@@ -255,6 +255,38 @@ pub(crate) fn get_workflow_runs_unenriched(
     Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
 }
 
+/// The runs of `ids` and each of their ancestors, up to the 64 above a run, in one query
+/// (#4494): run ID → run. An ID with no run is absent. For a caller that reads only the runs'
+/// own columns and follows `parent_workflow_run_id` up in the map.
+pub(crate) fn get_runs_with_ancestors(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, ConductorWorkflowRun>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids =
+        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
+    let runs = query_collect(
+        conn,
+        &format!(
+            "WITH RECURSIVE up(id, parent, depth) AS (
+               SELECT id, parent_workflow_run_id, 0 FROM workflow_runs
+               WHERE id IN (SELECT value FROM json_each(:ids))
+               UNION
+               SELECT r.id, r.parent_workflow_run_id, u.depth + 1
+               FROM workflow_runs r JOIN up u ON r.id = u.parent
+               WHERE u.depth < 64
+             )
+             SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE id IN (SELECT id FROM up)"
+        ),
+        named_params! { ":ids": ids },
+        row_to_conductor_run,
+    )?;
+    Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
+}
+
 /// Every run of the tree of `root` (the root and its descendants) in one query, unenriched
 /// (#4501). For a check that reads only a run's own columns, such as its owner and lease.
 pub(crate) fn get_run_tree_unenriched(

@@ -488,7 +488,7 @@ fn lane(item: &QueueItem) -> ParkedFrom {
 /// What a retry of `item` can do, or `None` unless the item failed or its run found it already
 /// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
-    Ok(retry_plans(conn, &[item])?.remove(&item.id).flatten())
+    Ok(retry_plans(conn, &[item], None)?.remove(&item.id).flatten())
 }
 
 /// [`retry_plan`] of each of `items`, read in a fixed number of queries however many items there
@@ -496,8 +496,9 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
 pub(super) fn retry_plans(
     conn: &Connection,
     items: &[&QueueItem],
+    runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
 ) -> Result<HashMap<String, Option<RetryPlan>>> {
-    let mut facts = retry_facts(conn, items)?;
+    let mut facts = retry_facts(conn, items, runs)?;
     Ok(items
         .iter()
         .map(|item| {
@@ -538,7 +539,11 @@ struct RetryFacts {
 
 /// The [`RetryFacts`] of each of `items` that has a plan, by item ID, in a fixed number of
 /// queries.
-fn retry_facts(conn: &Connection, items: &[&QueueItem]) -> Result<HashMap<String, RetryFacts>> {
+fn retry_facts(
+    conn: &Connection,
+    items: &[&QueueItem],
+    runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
+) -> Result<HashMap<String, RetryFacts>> {
     let mut tickets = Vec::new();
     let mut notes = Vec::new();
     let mut run_lane = Vec::new();
@@ -570,16 +575,23 @@ fn retry_facts(conn: &Connection, items: &[&QueueItem]) -> Result<HashMap<String
             .filter_map(|item| item.worktree_id.as_deref())
             .collect::<Vec<_>>(),
     )?;
-    let mut resume = resume_steps_with(conn, &resumes, &worktrees)?;
+    let mut resume = resume_steps_with(conn, &resumes, &worktrees, runs)?;
     let now = chrono::Utc::now();
     let candidates: Vec<(&str, &str)> = run_lane
         .iter()
         .filter_map(|item| Some((item.id.as_str(), finished_run_candidate(item, now)?)))
         .collect();
-    let candidate_runs = crate::workflow::get_workflow_runs_unenriched(
-        conn,
-        &candidates.iter().map(|(_, run)| *run).collect::<Vec<_>>(),
-    )?;
+    let read;
+    let candidate_runs = match runs {
+        Some(runs) if candidates.iter().all(|(_, run)| runs.contains_key(*run)) => runs,
+        _ => {
+            read = crate::workflow::get_workflow_runs_unenriched(
+                conn,
+                &candidates.iter().map(|(_, run)| *run).collect::<Vec<_>>(),
+            )?;
+            &read
+        }
+    };
     let finished: HashSet<&str> = candidates
         .iter()
         .filter(|(_, run)| {
@@ -897,7 +909,7 @@ pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<
         conn,
         &item.worktree_id.as_deref().into_iter().collect::<Vec<_>>(),
     )?;
-    Ok(resume_steps_with(conn, &[item], &worktrees)?
+    Ok(resume_steps_with(conn, &[item], &worktrees, None)?
         .remove(&item.id)
         .flatten())
 }
@@ -908,6 +920,7 @@ fn resume_steps_with(
     conn: &Connection,
     items: &[&QueueItem],
     worktrees: &HashSet<String>,
+    known_runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
 ) -> Result<HashMap<String, Option<String>>> {
     let mut out: HashMap<String, Option<String>> =
         items.iter().map(|item| (item.id.clone(), None)).collect();
@@ -918,7 +931,15 @@ fn resume_steps_with(
     if run_ids.is_empty() {
         return Ok(out);
     }
-    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    // The runs the caller read already, with each of the items' own, or one read for them all.
+    let read;
+    let runs = match known_runs {
+        Some(runs) => runs,
+        None => {
+            read = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+            &read
+        }
+    };
     // The run of each item that a resume can take, as [`resumable_run`] checks it.
     let resumable: Vec<(&QueueItem, &str)> = items
         .iter()

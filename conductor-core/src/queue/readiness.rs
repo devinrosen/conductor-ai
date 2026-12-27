@@ -1216,6 +1216,7 @@ pub(super) fn request_facts(
     conn: &Connection,
     items: &[&QueueItem],
     now: DateTime<Utc>,
+    known_runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
 ) -> HashMap<String, ItemFacts> {
     let runs: Vec<&str> = items
         .iter()
@@ -1225,7 +1226,7 @@ pub(super) fn request_facts(
         tracing::warn!("waiting gate lookup failed for the queue's items: {e}");
         HashMap::new()
     });
-    let mut plans = retry_plans(conn, items).unwrap_or_else(|e| {
+    let mut plans = retry_plans(conn, items, known_runs).unwrap_or_else(|e| {
         tracing::warn!("retry lookup failed for the queue's items: {e}");
         HashMap::new()
     });
@@ -1244,7 +1245,20 @@ pub(super) fn request_facts(
             let waiting_gate = gate.map(|g| g.summary.clone());
             let retry = plans.remove(&item.id).flatten();
             let person_request =
-                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now);
+                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now).map(
+                    |request| match (gate, &request.gate) {
+                        // What an agent answering the gate has to give, read here with the
+                        // gate, so the handling of the request needn't read it again (#4494).
+                        (Some(g), Some(_)) => request.with_gate_reasons(
+                            crate::waits::gate_kind::reasons_with_preceding(
+                                &g.step,
+                                &g.summary.workflow_name,
+                                &g.preceding,
+                            ),
+                        ),
+                        _ => request,
+                    },
+                );
             let facts = ItemFacts {
                 waiting_gate,
                 retry,
@@ -1266,9 +1280,9 @@ pub(crate) fn open_requests(
     rows: &[Row],
     now: DateTime<Utc>,
 ) -> Vec<(String, PersonRequest)> {
-    let paused = paused_items(conn, rows, now);
+    let (paused, runs) = paused_items(conn, rows, now);
     let items: Vec<&QueueItem> = rows.iter().map(|row| &row.view).collect();
-    let mut facts = request_facts(conn, &items, now);
+    let mut facts = request_facts(conn, &items, now, runs.as_ref());
     rows.iter()
         .filter(|row| !paused.contains(row.view.id.as_str()))
         .filter_map(|row| {
@@ -1279,12 +1293,17 @@ pub(crate) fn open_requests(
 }
 
 /// The items of `rows` whose run of their current phase is paused at `now`, as runkon's list
-/// works it out: one read of their runs.
+/// works it out: one read of their runs. It also gives the runs it read, which are the runs of
+/// the items' phases and their own, for what reads those next (#4494); `None` when they can't
+/// be read.
 fn paused_items<'r>(
     conn: &Connection,
     rows: &'r [Row],
     now: DateTime<Utc>,
-) -> std::collections::HashSet<&'r str> {
+) -> (
+    std::collections::HashSet<&'r str>,
+    Option<HashMap<String, crate::workflow::ConductorWorkflowRun>>,
+) {
     let phase_run = |row: &'r Row| match &row.item.phase {
         runkon_queue::PhaseState::InPhase {
             run_id: Some(run_id),
@@ -1292,18 +1311,25 @@ fn paused_items<'r>(
         } => Some(run_id.as_str()),
         _ => None,
     };
-    let run_ids: Vec<&str> = rows.iter().filter_map(phase_run).collect();
+    let mut run_ids: Vec<&str> = rows
+        .iter()
+        .flat_map(|row| [phase_run(row), row.view.workflow_run_id.as_deref()])
+        .flatten()
+        .collect();
+    run_ids.sort_unstable();
+    run_ids.dedup();
     if run_ids.is_empty() {
-        return Default::default();
+        return (Default::default(), None);
     }
     let runs = match crate::workflow::get_workflow_runs_unenriched(conn, &run_ids) {
         Ok(runs) => runs,
         Err(e) => {
             tracing::warn!("could not read the runs to see whether any is paused: {e}");
-            return Default::default();
+            return (Default::default(), None);
         }
     };
-    rows.iter()
+    let paused = rows
+        .iter()
         .filter(|row| {
             let run_paused = phase_run(row)
                 .and_then(|run_id| runs.get(run_id))
@@ -1320,7 +1346,8 @@ fn paused_items<'r>(
             )
         })
         .map(|row| row.view.id.as_str())
-        .collect()
+        .collect();
+    (paused, Some(runs))
 }
 
 /// The run a `running`, `merging`, `preparing` or `gated` item is on: its merge run while

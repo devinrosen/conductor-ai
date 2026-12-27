@@ -215,9 +215,15 @@ pub fn decide_handling(f: &HandlingFacts<'_>, now: DateTime<Utc>) -> AgentHandli
 
 /// The agent's action that answers each of `requests`, in their order: a gate's answer with the
 /// reasons it asks for, a sign-off, a retry or a recheck. `None` for one only a person answers.
-/// The gates' steps, runs and the outputs before them are read in three queries for all of them.
+/// The gates' steps, runs and the outputs before them are read in three queries for all of them,
+/// for the gates whose requests don't carry their reasons.
 fn actions_for(conn: &Connection, requests: &[&PersonRequest]) -> Result<Vec<Option<AgentAction>>> {
-    let gates: Vec<_> = requests.iter().filter_map(|r| r.gate.as_ref()).collect();
+    // A gate whose source read its reasons with it needs no lookup (#4494).
+    let gates: Vec<_> = requests
+        .iter()
+        .filter(|r| r.known_gate_reasons().is_none())
+        .filter_map(|r| r.gate.as_ref())
+        .collect();
     let step_ids: Vec<&str> = gates.iter().map(|g| g.step_id.as_str()).collect();
     let run_ids: Vec<&str> = gates.iter().map(|g| g.run_id.as_str()).collect();
     let steps = crate::workflow::get_steps_by_ids(conn, &step_ids)?;
@@ -233,6 +239,11 @@ fn actions_for(conn: &Connection, requests: &[&PersonRequest]) -> Result<Vec<Opt
         .iter()
         .map(|request| {
             if let Some(gate) = &request.gate {
+                if let Some(reasons) = request.known_gate_reasons() {
+                    return Some(AgentAction::Gate {
+                        reasons: reasons.clone(),
+                    });
+                }
                 let reasons = match (steps.get(&gate.step_id), runs.get(&gate.run_id)) {
                     (Some(step), Some(run)) => reasons_with_preceding(
                         step,
