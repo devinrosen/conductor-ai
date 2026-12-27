@@ -117,6 +117,22 @@ impl StepPools {
         }
     }
 
+    /// [`Self::read_with`] for a list that knows the ancestry of its runs already (#4495), the
+    /// run first and its root last, which [`Self::pool_of`] then reads instead of the database.
+    pub(crate) fn read_with_items(
+        conn: &Connection,
+        views: &[PoolView],
+        items: &[QueueItem],
+        ancestry: HashMap<String, Vec<String>>,
+    ) -> Result<Self> {
+        let pools = Self::read_with(conn, views, items)?;
+        *pools
+            .ancestry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ancestry;
+        Ok(pools)
+    }
+
     /// [`Self::read`], with a queue item's place found among the live `items`. An item that isn't
     /// among them, such as one that has finished since, is read on its own.
     pub fn read_with(conn: &Connection, views: &[PoolView], items: &[QueueItem]) -> Result<Self> {

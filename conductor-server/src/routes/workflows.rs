@@ -10,14 +10,13 @@ use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
-use conductor_core::queue::{run_wait_for_with, QueueReads, RunWaits};
+use conductor_core::queue::{run_wait_for_with, QueueReads, RunPage};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
     estimation, ConductorWorkflowRun, OpenGate, WorkflowDef, WorkflowHistory,
     WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
-use conductor_core::worktree::WorktreeManager;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
@@ -469,6 +468,27 @@ pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
 ) -> Result<(HeaderMap, Json<Vec<WorkflowRunResponse>>), ApiError> {
+    let db = state.db.lock().await;
+    let config = state.config.read().await;
+    let runs = list_runs_page(&db, &config, &params)?;
+    let responses = run_responses(&db, runs)?;
+    Ok((
+        applied_filters_header(
+            params.top_level_only.unwrap_or(false),
+            conductor_core::workflow::ticket_search_text(params.ticket.as_deref()).is_some(),
+            params.min_percentile.is_some(),
+            params.exclude_dismissed.unwrap_or(false),
+        ),
+        Json(responses),
+    ))
+}
+
+/// The page of runs `params` asks for, enriched as core lists them.
+fn list_runs_page(
+    db: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    params: &ListAllRunsQuery,
+) -> Result<Vec<ConductorWorkflowRun>, ApiError> {
     use std::str::FromStr;
 
     // NaN is in no range.
@@ -505,11 +525,9 @@ pub async fn list_all_workflow_runs_handler(
         )));
     }
 
-    let db = state.db.lock().await;
-    let config = state.config.read().await;
     let repo_id = match params.repo.as_deref() {
         Some(value) => {
-            let mgr = RepoManager::new(&db, &config);
+            let mgr = RepoManager::new(db, config);
             let repo = match mgr.get_by_id(value) {
                 Ok(r) => r,
                 Err(ConductorError::RepoNotFound { .. }) => mgr.get_by_slug(value)?,
@@ -530,7 +548,7 @@ pub async fn list_all_workflow_runs_handler(
     let exclude_dismissed = params.exclude_dismissed.unwrap_or(false);
     let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
     let runs = conductor_core::workflow::list_workflow_runs_page(
-        &db,
+        db,
         &conductor_core::workflow::WorkflowRunListFilter {
             statuses: &statuses,
             repo_id: repo_id.as_deref(),
@@ -546,34 +564,17 @@ pub async fn list_all_workflow_runs_handler(
         },
     )?;
 
-    // Batch-fetch only running/waiting steps for all runs (filter pushed to SQL)
+    Ok(runs)
+}
+
+/// The list's answer for `runs`: each run with its active steps, slugs, time estimates and wait.
+/// Each kind of data is read once for all of them, so the statements don't grow with the runs
+/// (#4495).
+fn run_responses(
+    db: &rusqlite::Connection,
+    runs: Vec<ConductorWorkflowRun>,
+) -> Result<Vec<WorkflowRunResponse>, ApiError> {
     let run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-    let mut steps_by_run = conductor_core::workflow::get_active_steps_for_runs(&db, &run_ids)?;
-    // The pools are read once, and only when a step is active.
-    let step_pools = StepPools::now_if(&db, !steps_by_run.is_empty())?;
-    // Each active step with its pool, before the runs are built.
-    let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
-    for (run_id, steps) in &steps_by_run {
-        pooled_by_run.insert(run_id.clone(), with_pools(&db, &step_pools, steps.clone())?);
-    }
-
-    // Build slug lookup maps for repo_slug / worktree_slug enrichment
-    let repo_slug_map: HashMap<String, String> = RepoManager::new(&db, &config)
-        .list()?
-        .into_iter()
-        .map(|r| (r.id, r.slug))
-        .collect();
-    let wt_ids: Vec<&str> = runs
-        .iter()
-        .filter_map(|r| r.worktree_id.as_deref())
-        .collect();
-    let wt_slug_map: HashMap<String, String> = WorktreeManager::new(&db, &config)
-        .get_by_ids(&wt_ids)?
-        .into_iter()
-        .map(|wt| (wt.id, wt.slug))
-        .collect();
-
-    // ── Time estimation: batch-fetch workflow histories and LLM estimates ──
     let active_run_ids: Vec<&str> = runs
         .iter()
         .filter(|r| {
@@ -584,11 +585,44 @@ pub async fn list_all_workflow_runs_handler(
         })
         .map(|r| r.id.as_str())
         .collect();
-    let plan_estimates =
-        conductor_core::workflow::get_plan_estimates_for_runs(&db, &active_run_ids)?;
+    // One query for the running and waiting steps of every run, and for all the steps of the
+    // active runs (for live remaining estimation).
+    let conductor_core::workflow::ListSteps {
+        active: mut steps_by_run,
+        all: mut all_active_run_steps,
+    } = conductor_core::workflow::get_list_steps_for_runs(db, &run_ids, &active_run_ids)?;
+    // The queue and the pools are read once for the page, and the pools only when a step is
+    // active. Each run's wait comes from there too (#4495).
+    let with_steps: Vec<&str> = steps_by_run.keys().map(String::as_str).collect();
+    let page = RunPage::read(db, &runs, &with_steps)?;
+    // The ancestry of every run with an active step, in one query, so that the pool of each step
+    // asks the database nothing more.
+    page.step_pools().prefetch(db, &with_steps)?;
+    // Each active step with its pool, before the runs are built.
+    let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
+    for (run_id, steps) in &steps_by_run {
+        pooled_by_run.insert(
+            run_id.clone(),
+            with_pools(db, page.step_pools(), steps.clone())?,
+        );
+    }
 
-    // Collect unique workflow names for active runs
-    let active_workflow_names: std::collections::HashSet<&str> = runs
+    // The slugs of every repo and of the runs' worktrees, for repo_slug / worktree_slug, in one
+    // query.
+    let wt_ids: Vec<&str> = runs
+        .iter()
+        .filter_map(|r| r.worktree_id.as_deref())
+        .collect();
+    let conductor_core::workflow::RunListSlugs {
+        repos: repo_slug_map,
+        worktrees: wt_slug_map,
+    } = conductor_core::workflow::run_list_slugs(db, &wt_ids)?;
+
+    // ── Time estimation: workflow histories, and LLM estimates from the steps in hand ──
+    let plan_estimates = conductor_core::workflow::plan_estimates_of_steps(&all_active_run_steps);
+
+    // The unique workflow names of the active runs
+    let mut active_workflow_names: Vec<&str> = runs
         .iter()
         .filter(|r| {
             matches!(
@@ -598,32 +632,29 @@ pub async fn list_all_workflow_runs_handler(
         })
         .map(|r| r.workflow_name.as_str())
         .collect();
+    active_workflow_names.sort_unstable();
+    active_workflow_names.dedup();
 
-    // Batch-fetch each workflow's history
-    // (owned keys: `runs` is consumed while the histories are still in use)
-    let histories: HashMap<String, WorkflowHistory> = active_workflow_names
-        .into_iter()
-        .filter_map(
-            |name| match conductor_core::workflow::load_workflow_history(&db, name) {
-                Ok(history) => Some((name.to_owned(), history)),
-                Err(e) => {
-                    tracing::warn!(workflow = %name, "load_workflow_history failed: {e}");
-                    None
-                }
-            },
-        )
-        .collect();
+    // The histories of all the workflows, and the waits of the active runs, which don't count in
+    // the time a run has spent so far (owned keys: `runs` is consumed while they are still in
+    // use). The estimates do without them rather than fail the list.
+    let (histories, waits_by_run) = match conductor_core::workflow::load_workflow_histories(
+        db,
+        &active_workflow_names,
+        &active_run_ids,
+    ) {
+        Ok(loaded) => (loaded.histories, loaded.waits),
+        Err(e) => {
+            tracing::warn!("load_workflow_histories failed: {e}");
+            let waits = conductor_core::workflow::load_run_waits_or_none(
+                db,
+                &active_run_ids,
+                chrono::Utc::now(),
+            );
+            (HashMap::new(), waits)
+        }
+    };
     let no_history = WorkflowHistory::default();
-    // The waits don't count in the time a run has spent so far. The estimates do without them
-    // rather than fail the list.
-    let waits_by_run =
-        conductor_core::workflow::load_run_waits_or_none(&db, &active_run_ids, chrono::Utc::now());
-
-    // Batch-fetch all steps for active runs (for live remaining estimation)
-    let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
-        conductor_core::workflow::get_steps_for_runs(&db, &active_run_ids)?;
-    // The queue is read once, on the first run that can be held.
-    let run_waits = RunWaits::new();
     let responses: Vec<WorkflowRunResponse> = runs
         .into_iter()
         .map(|run| {
@@ -704,7 +735,7 @@ pub async fn list_all_workflow_runs_handler(
                 (None, None, None, None, None, None)
             };
             // One run's lookup that fails is logged and gives no wait, so it can't fail the list.
-            let wait = run_waits.wait(&db, &run);
+            let wait = page.wait(db, &run);
             let person_request = person_of(&wait);
             WorkflowRunResponse {
                 run,
@@ -727,16 +758,7 @@ pub async fn list_all_workflow_runs_handler(
             }
         })
         .collect();
-
-    Ok((
-        applied_filters_header(
-            top_level_only,
-            ticket.is_some(),
-            params.min_percentile.is_some(),
-            exclude_dismissed,
-        ),
-        Json(responses),
-    ))
+    Ok(responses)
 }
 
 /// The person request inside `wait`, for the older `person_request` field.
@@ -3808,5 +3830,953 @@ mod tests {
             assert!(schema["properties"]["feedback"].is_object(), "{schema}");
             assert_eq!(schema["required"], serde_json::json!(["step_id"]));
         }
+    }
+}
+
+/// `GET /api/workflows/runs` reads each kind of data once for its page (#4495): the statements it
+/// runs, and its answer against the assembly it had before, run by run.
+#[cfg(test)]
+mod list_page_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use conductor_core::queue;
+    use conductor_core::test_helpers as th;
+    use conductor_core::worktree::WorktreeManager;
+    use rusqlite::Connection;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::routes::api_router;
+    use crate::test_helpers::seeded_state;
+
+    /// The most statements the list may run, whatever the number of runs and queue items.
+    const MAX_STATEMENTS: u64 = 50;
+
+    /// The difference allowed in a field worked out from the current time, in milliseconds: the
+    /// two answers compared are made a moment apart.
+    const TIME_TOLERANCE_MS: f64 = 5_000.0;
+
+    /// Every run status, for a list of all runs.
+    fn all_statuses() -> String {
+        use WorkflowRunStatus::*;
+        [
+            Pending,
+            Running,
+            Completed,
+            Failed,
+            Cancelled,
+            Waiting,
+            Stopped,
+            NeedsResume,
+            Cancelling,
+        ]
+        .map(|s| s.to_string())
+        .join(",")
+    }
+
+    /// `minute` minutes into a day in the past, as runs store a time.
+    fn at(minute: u32) -> String {
+        format!("2026-12-20T{:02}:{:02}:00Z", 8 + minute / 60, minute % 60)
+    }
+
+    /// A run `id` of `workflow` with `status`, under `parent`, on `worktree` of `repo`, started at
+    /// `minute`. A finished run ended ten minutes later.
+    #[allow(clippy::too_many_arguments)]
+    fn wf_run(
+        conn: &Connection,
+        id: &str,
+        workflow: &str,
+        status: &str,
+        parent: Option<&str>,
+        repo: Option<&str>,
+        worktree: Option<&str>,
+        minute: u32,
+    ) {
+        th::insert_test_wf_run(conn, id, workflow, status, None);
+        let ended = ["completed", "failed", "cancelled", "stopped"]
+            .contains(&status)
+            .then(|| at(minute + 10));
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?2, repo_id = ?3, \
+             worktree_id = ?4, started_at = ?5, ended_at = ?6 WHERE id = ?1",
+            rusqlite::params![id, parent, repo, worktree, at(minute), ended],
+        )
+        .unwrap();
+    }
+
+    /// A step `id` of `run` with `role` and `status`, at `position`, started at `minute`.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        conn: &Connection,
+        id: &str,
+        run: &str,
+        name: &str,
+        role: &str,
+        status: &str,
+        position: i64,
+        minute: u32,
+    ) {
+        th::insert_test_wf_step(
+            conn,
+            id,
+            run,
+            name,
+            role,
+            status,
+            position,
+            &at(minute),
+            None,
+            None,
+        );
+        if !["running", "waiting", "pending"].contains(&status) {
+            conn.execute(
+                "UPDATE workflow_run_steps SET ended_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, at(minute + 1)],
+            )
+            .unwrap();
+        }
+    }
+
+    /// A gate step `id` of `gate_type` in `run`, waiting since `minute`.
+    fn gate(conn: &Connection, id: &str, run: &str, gate_type: &str, position: i64, minute: u32) {
+        step(conn, id, run, id, "gate", "waiting", position, minute);
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = ?2 WHERE id = ?1",
+            [id, gate_type],
+        )
+        .unwrap();
+    }
+
+    /// The gate `id` answered by a person, its run still waiting.
+    fn answer(conn: &Connection, id: &str, minute: u32) {
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed', gate_approved_at = ?2, \
+             gate_approved_by = 'someone', ended_at = ?2 WHERE id = ?1",
+            rusqlite::params![id, at(minute)],
+        )
+        .unwrap();
+    }
+
+    fn set(conn: &Connection, sql: &str, id: &str) {
+        conn.execute(sql, [id]).unwrap();
+    }
+
+    /// A queue item for ticket `label` in `state`, with its ticket run, `prepare-merge` run and
+    /// merge run.
+    fn item(
+        conn: &Connection,
+        label: &str,
+        state: &str,
+        run: Option<&str>,
+        prepare: Option<&str>,
+        merge: Option<&str>,
+    ) -> String {
+        let id = queue::insert_item(conn, "r1", label);
+        let (run, prepare, merge) = (
+            run.map(String::from),
+            prepare.map(String::from),
+            merge.map(String::from),
+        );
+        queue::edit_item(conn, &id, |item| {
+            item.state = state.parse().unwrap();
+            item.workflow_run_id = run.clone();
+            item.prepare_run_id = prepare.clone();
+            item.merge_run_id = merge.clone();
+        })
+        .unwrap();
+        id
+    }
+
+    /// Runs and queue items in every state: two repos, an inactive worktree, child runs two
+    /// levels deep (unless `children` is false), failed and stopped chains, a refused stop,
+    /// person gates of several kinds (one without a start), an agent question, a paused tree, a
+    /// run that waits for a place after an answered gate, queue items in each live state, full
+    /// pools, history runs, a plan estimate, a dry run, a dismissed run, tickets and percentiles.
+    fn seed_core(conn: &Connection, children: bool) {
+        let now = chrono::Utc::now();
+        let r1 = Some("r1");
+        let w1 = Some("w1");
+        th::insert_test_worktree(conn, "w2", "r1", "gone", "/tmp/ws/gone");
+        set(
+            conn,
+            "UPDATE worktrees SET status = 'merged' WHERE id = ?1",
+            "w2",
+        );
+        th::insert_test_repo(conn, "r2", "other-repo", "/tmp/other-repo");
+        th::insert_test_worktree(conn, "w3", "r2", "feat-other", "/tmp/ws/feat-other");
+        // A tree's work happens in its child when there are children, else in the run itself.
+        let under = |parent: &str, child: &str, workflow: &str, status: &str, minute: u32| {
+            if children {
+                wf_run(conn, child, workflow, status, Some(parent), r1, w1, minute);
+                child.to_string()
+            } else {
+                parent.to_string()
+            }
+        };
+
+        // A running item whose agent step holds the one place of the agent pool.
+        wf_run(conn, "qa", "ticket-to-pr", "running", None, r1, w1, 1);
+        let qa = under("qa", "qa-c", "iterate-pr", "running", 2);
+        let qa = under(qa.as_str(), "qa-cc", "review-pr", "running", 3);
+        step(conn, "qa-s", &qa, "implement", "actor", "running", 0, 3);
+        queue::give_step_a_place_in(conn, "agent", &qa, "implement", now);
+        let item_a = item(conn, "11", "running", Some("qa"), None, None);
+
+        // A gated item whose run waits at a person's gate.
+        wf_run(conn, "qb", "ticket-to-pr", "waiting", None, r1, w1, 4);
+        let qb = under("qb", "qb-c", "iterate-pr", "waiting", 5);
+        gate(conn, "qb-g", &qb, "human_approval", 1, 5);
+        item(conn, "12", "gated", Some("qb"), None, None);
+
+        // A gated item answered at its gate, waiting for a place in the agent pool.
+        wf_run(conn, "qc", "ticket-to-pr", "waiting", None, r1, w1, 6);
+        let qc = under("qc", "qc-c", "iterate-pr", "waiting", 7);
+        gate(conn, "qc-g", &qc, "human_approval", 1, 7);
+        answer(conn, "qc-g", 8);
+        queue::suspend_for_named_place(conn, &qc, "agent", "implement");
+        if children {
+            queue::inherit_wait(conn, "qc", &qc);
+        }
+        item(conn, "13", "gated", Some("qc"), None, None);
+
+        // A merge held behind another that has the place in its base's merge pool.
+        let merge_pool = queue::merge_pool_name("test-repo", "main");
+        let ahead = item(conn, "14", "merging", Some("old-14"), None, None);
+        queue::set_pr_number(conn, &ahead, 77).unwrap();
+        queue::give_item_a_place_in(conn, &merge_pool, &ahead, "merge", now);
+        wf_run(conn, "md", "verify-and-merge", "waiting", None, r1, w1, 9);
+        gate(conn, "md-g", "md", "human_review", 1, 9);
+        answer(conn, "md-g", 10);
+        queue::suspend_for_named_place(conn, "md", &merge_pool, "merge");
+        let held = item(conn, "15", "merging", Some("old-15"), None, Some("md"));
+        queue::set_pr_number(conn, &held, 55).unwrap();
+
+        // A preparing item, and a ready one.
+        wf_run(conn, "qp", "prepare-merge", "running", None, r1, w1, 11);
+        step(conn, "qp-s", "qp", "sync-base", "script", "running", 0, 11);
+        item(conn, "16", "preparing", Some("old-16"), Some("qp"), None);
+        item(conn, "17", "ready", None, None, None);
+
+        // Outside the queue: a plan gate after the plan, on a ticket.
+        wf_run(conn, "o1", "ticket-to-pr", "waiting", None, r1, w1, 12);
+        step(
+            conn,
+            "o1-p",
+            "o1",
+            "show-plan-decisions",
+            "script",
+            "completed",
+            0,
+            12,
+        );
+        set(
+            conn,
+            r#"UPDATE workflow_run_steps SET structured_output = '{"plan_path":"/tmp/plan.md"}' WHERE id = ?1"#,
+            "o1-p",
+        );
+        gate(conn, "o1-g", "o1", "human_review", 1, 13);
+        let ticket = queue::get_item(conn, &item_a).unwrap().ticket_id;
+        conn.execute(
+            "UPDATE workflow_runs SET ticket_id = ?2 WHERE id = ?1",
+            ["o1", ticket.as_str()],
+        )
+        .unwrap();
+        // A merge gate after merge-gate asked for a sign-off, on the other repo.
+        wf_run(
+            conn,
+            "o2",
+            "verify-and-merge",
+            "waiting",
+            None,
+            Some("r2"),
+            Some("w3"),
+            14,
+        );
+        step(
+            conn,
+            "o2-m",
+            "o2",
+            "merge-gate",
+            "script",
+            "completed",
+            0,
+            14,
+        );
+        set(
+            conn,
+            r#"UPDATE workflow_run_steps SET structured_output = '{"asked_sign_off":"true","shown_criteria":"[\"a\",\"b\"]"}' WHERE id = ?1"#,
+            "o2-m",
+        );
+        gate(conn, "o2-g", "o2", "human_review", 1, 15);
+        // A gate that has no start time.
+        wf_run(conn, "o3", "ticket-to-pr", "waiting", None, r1, w1, 16);
+        gate(conn, "o3-g", "o3", "human_approval", 0, 16);
+        set(
+            conn,
+            "UPDATE workflow_run_steps SET started_at = NULL WHERE id = ?1",
+            "o3-g",
+        );
+        // An agent that asked a question.
+        wf_run(conn, "o4", "ticket-to-pr", "running", None, r1, w1, 17);
+        let o4 = under("o4", "o4-c", "iterate-pr", "running", 18);
+        th::insert_test_agent_run(conn, "a1", "w1");
+        th::insert_test_wf_step(
+            conn,
+            "o4-s",
+            &o4,
+            "plan",
+            "actor",
+            "running",
+            0,
+            &at(18),
+            Some("a1"),
+            None,
+        );
+        conductor_core::agent::AgentManager::new(conn)
+            .request_feedback("a1", "Which base?", None)
+            .unwrap();
+        // A paused tree, at a gate.
+        wf_run(conn, "o5", "ticket-to-pr", "waiting", None, r1, w1, 19);
+        gate(conn, "o5-g", "o5", "human_review", 0, 19);
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = ?2 WHERE id = ?1",
+            ["o5", &th::paused_by("o5", "someone", "o5-g", &at(19))],
+        )
+        .unwrap();
+        // Started outside the queue, answered, waiting for a place.
+        wf_run(conn, "o6", "ticket-to-pr", "waiting", None, r1, w1, 20);
+        gate(conn, "o6-g", "o6", "human_approval", 0, 20);
+        answer(conn, "o6-g", 21);
+        queue::suspend_for_named_place(conn, "o6", "agent", "implement");
+        conductor_core::workflow::set_run_place(
+            conn,
+            "o6",
+            queue::assignments::Runs::Outside,
+            None,
+        )
+        .unwrap();
+        // Waiting at a PR gate.
+        wf_run(conn, "o7", "iterate-pr", "waiting", None, r1, w1, 22);
+        set(
+            conn,
+            r#"UPDATE workflow_runs SET blocked_on = '{"type":"pr_checks","gate_name":"ci"}' WHERE id = ?1"#,
+            "o7",
+        );
+        // A failed run whose chain ends in a deliberate stop below it.
+        wf_run(conn, "o8", "ticket-to-pr", "failed", None, r1, w1, 23);
+        if children {
+            wf_run(conn, "o8-c", "iterate-pr", "failed", Some("o8"), r1, w1, 24);
+            th::insert_test_wf_step(
+                conn,
+                "o8-s",
+                "o8",
+                "workflow:iterate-pr",
+                "workflow",
+                "failed",
+                0,
+                &at(24),
+                Some("o8-c"),
+                Some("Sub-workflow 'iterate-pr' failed"),
+            );
+            th::insert_test_wf_step(
+                conn,
+                "o8-cs",
+                "o8-c",
+                "check",
+                "script",
+                "failed",
+                0,
+                &at(25),
+                None,
+                Some("exited 1\nconductor-stop: not merged: review is stale"),
+            );
+        } else {
+            th::insert_test_wf_step(
+                conn,
+                "o8-s",
+                "o8",
+                "check",
+                "script",
+                "failed",
+                0,
+                &at(24),
+                None,
+                Some("exited 1\nconductor-stop: not merged: review is stale"),
+            );
+        }
+        // Stopped: refused, with an error, and without one.
+        wf_run(conn, "o9", "verify-and-merge", "stopped", None, r1, w1, 26);
+        set(
+            conn,
+            "UPDATE workflow_runs SET error = 'refused: QA merges release PRs' WHERE id = ?1",
+            "o9",
+        );
+        wf_run(conn, "o10", "verify-and-merge", "stopped", None, r1, w1, 27);
+        th::insert_test_wf_step(
+            conn,
+            "o10-s",
+            "o10",
+            "check-pr-ready",
+            "script",
+            "stopped",
+            0,
+            &at(27),
+            None,
+            Some("not merged: stale"),
+        );
+        // Failed on the usage limit, resuming later.
+        wf_run(conn, "o11", "ticket-to-pr", "failed", None, r1, w1, 28);
+        set(
+            conn,
+            "UPDATE workflow_runs SET resume_after = '2026-12-20T13:00:00Z' WHERE id = ?1",
+            "o11",
+        );
+        // History: completed runs with steps, one with percentiles.
+        for (i, id) in ["h1", "h2", "h3"].into_iter().enumerate() {
+            let minute = 30 + 15 * i as u32;
+            wf_run(conn, id, "ticket-to-pr", "completed", None, r1, w1, minute);
+            step(
+                conn,
+                &format!("{id}-p"),
+                id,
+                "plan",
+                "actor",
+                "completed",
+                0,
+                minute,
+            );
+            step(
+                conn,
+                &format!("{id}-i"),
+                id,
+                "implement",
+                "actor",
+                "completed",
+                1,
+                minute + 2,
+            );
+        }
+        set(
+            conn,
+            "UPDATE workflow_runs SET cost_percentile = 95, duration_percentile = 40, \
+             tree_cost_usd = 1.5, active_duration_ms = 60000, figures_ended_at = ended_at \
+             WHERE id = ?1",
+            "h2",
+        );
+        // Pending, cancelled, a dry run, a dismissed run.
+        wf_run(conn, "o13", "ticket-to-pr", "pending", None, r1, w1, 80);
+        wf_run(conn, "o14", "ticket-to-pr", "cancelled", None, r1, w1, 81);
+        wf_run(conn, "o15", "ticket-to-pr", "running", None, r1, w1, 82);
+        set(
+            conn,
+            "UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1",
+            "o15",
+        );
+        wf_run(conn, "o16", "ticket-to-pr", "completed", None, r1, w1, 83);
+        set(
+            conn,
+            "UPDATE workflow_runs SET dismissed = 1 WHERE id = ?1",
+            "o16",
+        );
+        // On the inactive worktree, and with a plan estimate on the other repo.
+        wf_run(
+            conn,
+            "o17",
+            "ticket-to-pr",
+            "running",
+            None,
+            r1,
+            Some("w2"),
+            84,
+        );
+        step(conn, "o17-s", "o17", "implement", "actor", "running", 0, 84);
+        wf_run(
+            conn,
+            "o18",
+            "ticket-to-pr",
+            "running",
+            None,
+            Some("r2"),
+            Some("w3"),
+            85,
+        );
+        step(conn, "o18-p", "o18", "plan", "actor", "completed", 0, 85);
+        set(
+            conn,
+            r#"UPDATE workflow_run_steps SET structured_output = '{"estimated_minutes": 30}' WHERE id = ?1"#,
+            "o18-p",
+        );
+        step(conn, "o18-i", "o18", "implement", "actor", "running", 1, 86);
+    }
+
+    /// `n` more runs, five kinds in turn, each no deeper than [`seed_core`]'s: running at a step,
+    /// failed at a deliberate stop, waiting at a person's gate, stopped at a step, completed.
+    fn seed_filler(conn: &Connection, n: usize) {
+        let (r1, w1) = (Some("r1"), Some("w1"));
+        for i in 0..n {
+            let id = format!("f{i:03}");
+            let minute = 100 + i as u32;
+            let (status, kind) = match i % 5 {
+                0 => ("running", "actor"),
+                1 => ("failed", "script"),
+                2 => ("waiting", "gate"),
+                3 => ("stopped", "script"),
+                _ => ("completed", "actor"),
+            };
+            wf_run(conn, &id, "fill-wf", status, None, r1, w1, minute);
+            let step_id = format!("{id}-s");
+            match status {
+                "waiting" => gate(conn, &step_id, &id, "human_approval", 0, minute),
+                "failed" | "stopped" => th::insert_test_wf_step(
+                    conn,
+                    &step_id,
+                    &id,
+                    "check",
+                    kind,
+                    status,
+                    0,
+                    &at(minute),
+                    None,
+                    Some("conductor-stop: not merged: check failing"),
+                ),
+                _ => step(conn, &step_id, &id, "work", kind, status, 0, minute),
+            }
+        }
+    }
+
+    /// A state with [`seed_core`] and `filler` more runs.
+    fn state_with(children: bool, filler: usize) -> (th::TestDb, AppState) {
+        let (db, state) = seeded_state();
+        {
+            let conn = state.db.blocking_lock();
+            seed_core(&conn, children);
+            seed_filler(&conn, filler);
+        }
+        (db, state)
+    }
+
+    /// The answer to `uri`, and the statements the request ran.
+    fn get_counted(
+        rt: &tokio::runtime::Runtime,
+        uri: &str,
+        state: &AppState,
+    ) -> (serde_json::Value, u64) {
+        let sink = Arc::new(AtomicU64::new(0));
+        let app = api_router().with_state(state.clone());
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = rt
+            .block_on(crate::timings::Counted::new(
+                app.oneshot(request),
+                Arc::clone(&sink),
+            ))
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = rt
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap();
+        (json, sink.load(Ordering::Relaxed))
+    }
+
+    /// The answer to `uri` from the assembly the list had before #4495, run by run.
+    fn reference(state: &AppState, uri: &str) -> serde_json::Value {
+        let conn = state.db.blocking_lock();
+        let config = state.config.blocking_read();
+        let uri: axum::http::Uri = uri.parse().unwrap();
+        let Query(params) = Query::<ListAllRunsQuery>::try_from_uri(&uri).unwrap();
+        let runs = list_runs_page(&conn, &config, &params).unwrap();
+        serde_json::to_value(reference_responses(&conn, &config, runs)).unwrap()
+    }
+
+    /// The list's assembly before #4495: the pools read for the steps, a wait read run by run,
+    /// the slugs, plan estimates and histories each read on their own.
+    fn reference_responses(
+        db: &Connection,
+        config: &conductor_core::config::Config,
+        runs: Vec<ConductorWorkflowRun>,
+    ) -> Vec<WorkflowRunResponse> {
+        let run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        let mut steps_by_run =
+            conductor_core::workflow::get_active_steps_for_runs(db, &run_ids).unwrap();
+        let step_pools = StepPools::now_if(db, !steps_by_run.is_empty()).unwrap();
+        let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
+        for (run_id, steps) in &steps_by_run {
+            pooled_by_run.insert(
+                run_id.clone(),
+                with_pools(db, &step_pools, steps.clone()).unwrap(),
+            );
+        }
+        let repo_slug_map: HashMap<String, String> = RepoManager::new(db, config)
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.slug))
+            .collect();
+        let wt_ids: Vec<&str> = runs
+            .iter()
+            .filter_map(|r| r.worktree_id.as_deref())
+            .collect();
+        let wt_slug_map: HashMap<String, String> = WorktreeManager::new(db, config)
+            .get_by_ids(&wt_ids)
+            .unwrap()
+            .into_iter()
+            .map(|wt| (wt.id, wt.slug))
+            .collect();
+        let is_active = |r: &&ConductorWorkflowRun| {
+            matches!(
+                r.status,
+                WorkflowRunStatus::Running | WorkflowRunStatus::Pending
+            )
+        };
+        let active_run_ids: Vec<&str> = runs
+            .iter()
+            .filter(is_active)
+            .map(|r| r.id.as_str())
+            .collect();
+        let plan_estimates =
+            conductor_core::workflow::get_plan_estimates_for_runs(db, &active_run_ids).unwrap();
+        let names: std::collections::HashSet<&str> = runs
+            .iter()
+            .filter(is_active)
+            .map(|r| r.workflow_name.as_str())
+            .collect();
+        let histories: HashMap<String, WorkflowHistory> = names
+            .into_iter()
+            .map(|name| {
+                let history = conductor_core::workflow::load_workflow_history(db, name).unwrap();
+                (name.to_owned(), history)
+            })
+            .collect();
+        let no_history = WorkflowHistory::default();
+        let waits_by_run = conductor_core::workflow::load_run_waits_or_none(
+            db,
+            &active_run_ids,
+            chrono::Utc::now(),
+        );
+        let mut all_active_run_steps =
+            conductor_core::workflow::get_steps_for_runs(db, &active_run_ids).unwrap();
+        runs.into_iter()
+            .map(|run| {
+                let active_steps = steps_by_run.remove(&run.id).unwrap_or_default();
+                let repo_slug = run
+                    .repo_id
+                    .as_deref()
+                    .and_then(|id| repo_slug_map.get(id))
+                    .cloned();
+                let worktree_slug = run
+                    .worktree_id
+                    .as_deref()
+                    .and_then(|id| wt_slug_map.get(id))
+                    .cloned();
+                let current = active_steps
+                    .iter()
+                    .find(|s| matches!(s.status, WorkflowStepStatus::Running));
+                let current_step = current.map(|s| s.position + 1);
+                let current_step_name = current.map(|s| s.step_name.clone());
+                let current_iteration = current.map(|s| s.iteration);
+                let active_steps = pooled_by_run.remove(&run.id).unwrap_or_default();
+                let def: Option<WorkflowDef> = run
+                    .definition_snapshot
+                    .as_deref()
+                    .and_then(|snap| serde_json::from_str(snap).unwrap_or(None));
+                let total_steps = def.as_ref().map(|d| d.total_nodes());
+                let max_iterations = current_step_name
+                    .as_deref()
+                    .and_then(|name| def.as_ref().and_then(|d| d.max_iterations_for_step(name)))
+                    .map(|v| v as i64);
+                let active = is_active(&&run);
+                let (duration, remaining, confidence, low, high, step_estimates) = if active {
+                    let history = histories
+                        .get(run.workflow_name.as_str())
+                        .unwrap_or(&no_history);
+                    let run_steps = all_active_run_steps.remove(&run.id).unwrap_or_default();
+                    let estimation::RunEstimate {
+                        whole_run,
+                        remaining,
+                    } = history.estimate_run(
+                        &run_steps,
+                        plan_estimates.get(&run.id).copied(),
+                        &run.started_at,
+                        conductor_core::workflow::waits_of(&waits_by_run, &run.id),
+                    );
+                    let step_ests = history.step_estimates();
+                    (
+                        whole_run.map(|e| e.point_ms),
+                        remaining.as_ref().map(|e| e.remaining_ms),
+                        remaining.as_ref().map(|e| e.confidence),
+                        remaining.as_ref().map(|e| e.low_remaining_ms),
+                        remaining.as_ref().map(|e| e.high_remaining_ms),
+                        (!step_ests.is_empty()).then(|| step_ests.clone()),
+                    )
+                } else {
+                    (None, None, None, None, None, None)
+                };
+                let wait = queue::run_wait_for(db, &run);
+                let person_request = person_of(&wait);
+                WorkflowRunResponse {
+                    run,
+                    active_steps,
+                    repo_slug,
+                    worktree_slug,
+                    total_steps,
+                    current_step,
+                    current_step_name,
+                    current_iteration,
+                    max_iterations,
+                    estimated_duration_ms: duration,
+                    estimated_remaining_ms: remaining,
+                    estimate_confidence: confidence,
+                    estimated_remaining_low_ms: low,
+                    estimated_remaining_high_ms: high,
+                    step_estimates,
+                    person_request,
+                    wait,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the value at `path` is worked out from the current time.
+    fn from_the_clock(path: &str) -> bool {
+        path.contains("waits_so_far")
+            || [
+                "estimated_remaining_ms",
+                "estimated_remaining_low_ms",
+                "estimated_remaining_high_ms",
+            ]
+            .iter()
+            .any(|key| path.ends_with(key))
+    }
+
+    /// `got` is `want`: every field, value and order, but for a value from the clock, which may
+    /// be [`TIME_TOLERANCE_MS`] off.
+    fn assert_same(got: &serde_json::Value, want: &serde_json::Value, path: &str) {
+        use serde_json::Value;
+        match (got, want) {
+            (Value::Object(g), Value::Object(w)) => {
+                let keys =
+                    |m: &serde_json::Map<String, Value>| m.keys().cloned().collect::<Vec<_>>();
+                assert_eq!(keys(g), keys(w), "{path}: fields");
+                for (key, value) in g {
+                    assert_same(value, &w[key], &format!("{path}.{key}"));
+                }
+            }
+            (Value::Array(g), Value::Array(w)) => {
+                assert_eq!(g.len(), w.len(), "{path}: length");
+                for (i, (g, w)) in g.iter().zip(w).enumerate() {
+                    assert_same(g, w, &format!("{path}[{i}]"));
+                }
+            }
+            (Value::Number(g), Value::Number(w)) if from_the_clock(path) => {
+                let (g, w) = (g.as_f64().unwrap(), w.as_f64().unwrap());
+                assert!((g - w).abs() <= TIME_TOLERANCE_MS, "{path}: {g} vs {w}");
+            }
+            _ => assert_eq!(got, want, "{path}"),
+        }
+    }
+
+    /// The ids of the runs in an answer.
+    fn ids(body: &serde_json::Value) -> Vec<&str> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect()
+    }
+
+    /// The fixture's waits are all there: each kind the list tells apart shows on some run.
+    #[test]
+    fn the_fixture_has_runs_in_every_state() {
+        let (_db, state) = state_with(true, 5);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let uri = format!("/api/workflows/runs?status={}&limit=200", all_statuses());
+        let (body, _) = get_counted(&rt, &uri, &state);
+        let runs = body.as_array().unwrap();
+        let wait_of = |id: &str| {
+            let run = runs
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap_or_else(|| panic!("{id}"));
+            run["wait"].clone()
+        };
+        for id in ["qb", "o1", "o2", "o3", "o4"] {
+            assert!(wait_of(id)["person"].is_object(), "{id}: {}", wait_of(id));
+        }
+        for id in ["o5", "qc", "qc-c", "md", "o6", "o7", "o11"] {
+            assert!(wait_of(id)["resource"].is_object(), "{id}: {}", wait_of(id));
+        }
+        let run = |id: &str| runs.iter().find(|r| r["id"] == id).unwrap().clone();
+        assert!(run("o8")["stop_reason"].is_string());
+        assert!(run("o9")["refused"].is_object());
+        assert!(run("o10")["stop_reason"].is_string());
+        assert!(run("qa-cc")["active_steps"][0]["pool"].is_string());
+    }
+
+    /// The list runs at most [`MAX_STATEMENTS`] statements, and the same number with 5 and with 50
+    /// runs more on the page, by default and with every status.
+    #[test]
+    fn the_list_runs_the_same_few_statements_for_5_and_50_runs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let all = format!("/api/workflows/runs?status={}&limit=200", all_statuses());
+        for uri in ["/api/workflows/runs?limit=200", all.as_str()] {
+            let mut counts = Vec::new();
+            for filler in [5, 50] {
+                let (_db, state) = state_with(true, filler);
+                let (body, statements) = get_counted(&rt, uri, &state);
+                let fillers = ids(&body).iter().filter(|id| id.starts_with('f')).count();
+                assert!(
+                    fillers >= filler * 2 / 5,
+                    "{uri}: {fillers} filler runs listed"
+                );
+                assert!(
+                    statements <= MAX_STATEMENTS,
+                    "{uri} with {filler} runs more: {statements} statements"
+                );
+                counts.push(statements);
+            }
+            assert_eq!(counts[0], counts[1], "{uri}: 5 runs and 50 runs");
+        }
+    }
+
+    /// The statements don't grow with the runs either on a page of only the five kinds of runs.
+    #[test]
+    fn a_page_of_5_runs_and_one_of_50_run_as_many_statements() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let all = format!("/api/workflows/runs?status={}&limit=200", all_statuses());
+        let mut counts = Vec::new();
+        for filler in [5, 50] {
+            let (_db, state) = seeded_state();
+            seed_filler(&state.db.blocking_lock(), filler);
+            let (body, statements) = get_counted(&rt, &all, &state);
+            assert_eq!(ids(&body).len(), filler);
+            assert!(statements <= MAX_STATEMENTS, "{filler} runs: {statements}");
+            counts.push(statements);
+        }
+        assert_eq!(counts[0], counts[1]);
+    }
+
+    /// Running runs under a run that holds a place in a pool, each with a running step in no
+    /// pool of its own: the pool of each comes from its ancestor, and the ancestry of all of them
+    /// is read once for the page, not once for each.
+    #[test]
+    fn runs_under_a_held_pool_run_as_many_statements_as_one() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let uri = "/api/workflows/runs?limit=200";
+        let mut counts = Vec::new();
+        for n in [2, 20] {
+            let (_db, state) = state_with(true, 0);
+            {
+                let conn = state.db.blocking_lock();
+                for i in 0..n {
+                    let id = format!("h{i:03}");
+                    let minute = 200 + i as u32;
+                    wf_run(
+                        &conn,
+                        &id,
+                        "held-wf",
+                        "running",
+                        Some("qa-cc"),
+                        Some("r1"),
+                        Some("w1"),
+                        minute,
+                    );
+                    step(
+                        &conn,
+                        &format!("{id}-s"),
+                        &id,
+                        "work",
+                        "actor",
+                        "running",
+                        0,
+                        minute,
+                    );
+                }
+            }
+            let (body, statements) = get_counted(&rt, uri, &state);
+            let listed = ids(&body).iter().filter(|id| id.starts_with('h')).count();
+            assert_eq!(listed, n, "{uri}");
+            assert!(statements <= MAX_STATEMENTS, "{n} runs: {statements}");
+            counts.push(statements);
+        }
+        assert_eq!(counts[0], counts[1], "2 runs and 20 runs");
+    }
+
+    /// The answer, compared to the assembly from before for `uris`.
+    fn assert_same_answers(state: &AppState, uris: &[String]) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for uri in uris {
+            let (got, _) = get_counted(&rt, uri, state);
+            let want = reference(state, uri);
+            assert_same(&got, &want, uri);
+        }
+    }
+
+    /// With runs and queue items in every state, the answer is the same as before (#4495).
+    #[test]
+    fn the_answer_is_the_same_as_before() {
+        let (_db, state) = state_with(true, 5);
+        let uris = [
+            "/api/workflows/runs".to_string(),
+            format!("/api/workflows/runs?status={}&limit=200", all_statuses()),
+        ];
+        assert_same_answers(&state, &uris);
+    }
+
+    /// The same with each filter, with `limit` and `offset`, and without child runs.
+    #[test]
+    fn the_answer_is_the_same_as_before_with_each_filter() {
+        let (_db, state) = state_with(true, 5);
+        let all = all_statuses();
+        let mut uris: Vec<String> = all
+            .split(',')
+            .map(|s| format!("/api/workflows/runs?status={s}"))
+            .collect();
+        uris.extend(
+            [
+                "status=running,waiting",
+                "repo=r1",
+                "repo=test-repo",
+                "repo=other-repo",
+                "worktree=w1",
+                "worktree=w2",
+                "include_inactive=true",
+                "include_inactive=false",
+                "include_dry_run=true",
+                "top_level_only=true",
+                "ticket=11",
+                "ticket=%2311",
+                "min_percentile=90",
+                "exclude_dismissed=true&status=completed",
+                "limit=3",
+                "limit=3&offset=2",
+                "offset=4",
+                "limit=5&offset=1000",
+            ]
+            .map(|q| format!("/api/workflows/runs?{q}")),
+        );
+        uris.extend(
+            [
+                "top_level_only=true&limit=4&offset=1",
+                "include_inactive=true&include_dry_run=true&limit=200",
+            ]
+            .map(|q| format!("/api/workflows/runs?status={all}&{q}")),
+        );
+        assert_same_answers(&state, &uris);
+    }
+
+    /// Without child runs, the answer is the same as before.
+    #[test]
+    fn the_answer_is_the_same_as_before_without_child_runs() {
+        let (_db, state) = state_with(false, 5);
+        let all = all_statuses();
+        let uris = [
+            "/api/workflows/runs".to_string(),
+            format!("/api/workflows/runs?status={all}&limit=200"),
+            format!("/api/workflows/runs?status={all}&top_level_only=true"),
+        ];
+        assert_same_answers(&state, &uris);
     }
 }

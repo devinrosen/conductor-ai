@@ -81,7 +81,7 @@ pub struct RunListFlags {
 const ACTIVE_WORKTREE_GUARD: &str =
     "workflow_runs.worktree_id IS NULL OR worktrees.status = 'active'";
 use crate::workflow::types::{ActiveWorkflowCounts, ConductorWorkflowRun, WorkflowRunContext};
-use crate::workflow::{WorkflowRun, WorkflowRunStep, WorkflowStepSummary};
+use crate::workflow::{WorkflowRun, WorkflowRunStep, WorkflowStepStatus, WorkflowStepSummary};
 
 /// Common SELECT clause for step queries. Token / cost / duration columns
 /// live on `workflow_run_steps` directly since migration 081 — no JOIN to
@@ -158,13 +158,14 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
 ///   `conductor-stop:` line or a person's gate rejection, see
 ///   [`super::failure_chain::run_stop_reason`]).
 ///
-/// Other runs are left as they are.
-fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
+/// Other runs are left as they are. `chain_reason` is the run's
+/// [`super::failure_chain::run_stop_reason`], read for all the runs of a list at once.
+fn fill_stop_reason(run: &mut ConductorWorkflowRun, chain_reason: Option<String>) {
     match run.status {
         WorkflowRunStatus::Stopped => {
             run.stop_reason = super::failure_chain::first_nonempty([run.error.as_deref()])
                 .map(String::from)
-                .or_else(|| super::failure_chain::run_stop_reason(conn, &run.id))
+                .or(chain_reason)
                 .or_else(|| Some(super::failure_chain::DEFAULT_STOP_REASON.to_string()));
             run.refused = run
                 .stop_reason
@@ -173,24 +174,47 @@ fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
                 .map(|reason| crate::workflow::RunRefusal { reason });
         }
         WorkflowRunStatus::Failed => {
-            run.stop_reason = super::failure_chain::run_stop_reason(conn, &run.id);
+            run.stop_reason = chain_reason;
             run.refused = None;
         }
         _ => {}
     }
 }
 
+/// Whether [`fill_stop_reason`] reads `run`'s failure chain: a `Failed` run, or a `Stopped` one
+/// whose own `error` gives no reason.
+fn needs_chain_reason(run: &ConductorWorkflowRun) -> bool {
+    match run.status {
+        WorkflowRunStatus::Failed => true,
+        WorkflowRunStatus::Stopped => {
+            super::failure_chain::first_nonempty([run.error.as_deref()]).is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Fill `stop_reason` on each `Failed` or `Stopped` run and `waits_so_far` on each one in
 /// progress.
 ///
-/// Run lists and the single-run lookup both enrich through here. Each `Failed`
-/// run costs a last-failed-step lookup plus one per child run below it (at most
-/// `MAX_DEPTH`), on every poll of the TUI and web lists; a `Stopped` run reads its own
-/// `error`. The waits of all runs in progress take one query together, and none when the list
-/// has no such run.
+/// Run lists and the single-run lookup both enrich through here. The failure chains of all the
+/// `Failed` runs, and of the `Stopped` runs without an `error`, are walked together: one
+/// last-failed-step query for each level below them (at most `MAX_DEPTH`), whatever the number
+/// of runs (#4495). The waits of all runs in progress take one query together, and none when
+/// the list has no such run.
 fn enrich_runs(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    let chained: Vec<String> = runs
+        .iter()
+        .filter(|run| needs_chain_reason(run))
+        .map(|run| run.id.clone())
+        .collect();
+    let reasons = super::failure_chain::run_stop_reasons(conn, &chained);
     for run in runs.iter_mut() {
-        fill_stop_reason(conn, run);
+        let chain_reason = if needs_chain_reason(run) {
+            reasons.get(&run.id).cloned()
+        } else {
+            None
+        };
+        fill_stop_reason(run, chain_reason);
     }
     fill_waits_so_far(conn, runs);
 }
@@ -600,6 +624,67 @@ pub fn get_active_steps_for_runs(
     run_ids: &[&str],
 ) -> Result<HashMap<String, Vec<WorkflowRunStep>>> {
     fetch_steps_for_runs_filtered(conn, run_ids, Some(&["running", "waiting"]))
+}
+
+/// The steps a run list shows, read in one query (#4495).
+#[derive(Debug, Default)]
+pub struct ListSteps {
+    /// The running and waiting steps of each run, as [`get_active_steps_for_runs`] gives them.
+    pub active: HashMap<String, Vec<WorkflowRunStep>>,
+    /// Every step of each run of `all_of`, as [`get_steps_for_runs`] gives them.
+    pub all: HashMap<String, Vec<WorkflowRunStep>>,
+}
+
+/// [`get_active_steps_for_runs`] of `run_ids` and [`get_steps_for_runs`] of `all_of` in one
+/// query, each in the same order. `all_of` are some of `run_ids`: a run that isn't among them
+/// has no steps in `all`.
+pub fn get_list_steps_for_runs(
+    conn: &Connection,
+    run_ids: &[&str],
+    all_of: &[&str],
+) -> Result<ListSteps> {
+    if run_ids.is_empty() {
+        return Ok(ListSteps::default());
+    }
+    let ids = serde_json::json!(run_ids).to_string();
+    let all_ids = serde_json::json!(all_of).to_string();
+    // `+s.status`: the steps are looked up by run (#4339).
+    let sql = format!(
+        "{} \
+         WHERE s.workflow_run_id IN (SELECT value FROM json_each(:ids)) \
+           AND (+s.status IN ('running', 'waiting') \
+                OR +s.workflow_run_id IN (SELECT value FROM json_each(:all))) \
+         ORDER BY s.workflow_run_id, s.position, s.id",
+        *STEP_SELECT_EXPANDED
+    );
+    let steps = query_collect(
+        conn,
+        &sql,
+        named_params! { ":ids": ids, ":all": all_ids },
+        row_to_workflow_step,
+    )?;
+    let all_set: std::collections::HashSet<&str> = all_of.iter().copied().collect();
+    let mut out = ListSteps::default();
+    for step in steps {
+        let run = step.workflow_run_id.as_str();
+        let is_active = matches!(
+            step.status,
+            WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
+        );
+        if is_active {
+            out.active
+                .entry(step.workflow_run_id.clone())
+                .or_default()
+                .push(step.clone());
+        }
+        if all_set.contains(run) {
+            out.all
+                .entry(step.workflow_run_id.clone())
+                .or_default()
+                .push(step);
+        }
+    }
+    Ok(out)
 }
 
 /// The step statuses [`get_progress_steps_for_runs`] reads.
@@ -1809,63 +1894,149 @@ pub fn load_workflow_history(conn: &Connection, workflow_name: &str) -> Result<W
         .map(WorkflowHistory::from_timelines)
 }
 
+/// What a run list estimates its runs in progress from: the history of each workflow, by name,
+/// and the waits of each run, by run id (#4495).
+#[derive(Debug, Default)]
+pub struct HistoriesAndWaits {
+    pub histories: HashMap<String, WorkflowHistory>,
+    /// The waits of the runs asked for, as [`load_run_waits`] gives them.
+    pub waits: HashMap<String, Vec<Interval>>,
+}
+
+/// [`load_workflow_history`] of each of the workflows `names`, and [`load_run_waits`] of the runs
+/// `waits_for`: one query for the history runs of all the workflows with their completed steps,
+/// and one for the waits of those runs and of `waits_for` together (#4495). A workflow without
+/// completed runs has an empty history.
+///
+/// A failed read is an error for all the workflows together, where one read per workflow failed
+/// for that workflow alone: the reads are the same statements over the same tables, so a failure
+/// reaches all of them.
+pub fn load_workflow_histories(
+    conn: &Connection,
+    names: &[&str],
+    waits_for: &[&str],
+) -> Result<HistoriesAndWaits> {
+    let mut runs = recent_completed_runs_with_steps(conn, names, HISTORY_RUN_LIMIT)?;
+    let mut ids: Vec<&str> = runs
+        .values()
+        .flatten()
+        .map(|(run, _)| run.id.as_str())
+        .collect();
+    ids.extend(waits_for.iter().copied());
+    ids.sort_unstable();
+    ids.dedup();
+    let waits = load_run_waits(conn, &ids, Utc::now())?;
+    let histories = names
+        .iter()
+        .map(|name| {
+            let lines = timelines_of(runs.remove(*name).unwrap_or_default(), &waits);
+            (name.to_string(), WorkflowHistory::from_timelines(lines))
+        })
+        .collect();
+    let waits = waits_for
+        .iter()
+        .filter_map(|id| Some((id.to_string(), waits.get(*id)?.clone())))
+        .collect();
+    Ok(HistoriesAndWaits { histories, waits })
+}
+
+/// The newest `limit` completed runs of each of the workflows `names`, by name, newest first,
+/// without dry runs and runs whose timestamps don't give a positive duration, each with its
+/// completed steps ordered by start, in one query. The one read of a workflow's history, for
+/// one workflow or many.
+///
+/// The unary `+` on the step's status keeps SQLite off the status index, which would read every
+/// completed step in the database (#4339).
+#[allow(clippy::type_complexity)]
+fn recent_completed_runs_with_steps(
+    conn: &Connection,
+    names: &[&str],
+    limit: usize,
+) -> Result<HashMap<String, Vec<(CompletedRun, Vec<TimedStep>)>>> {
+    if names.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // By the stored start, because steps around a wait can have the same offset.
+    let sql = format!(
+        "WITH recent AS (
+           SELECT workflow_name, id, started_at, ended_at, n FROM (
+             SELECT workflow_name, id, started_at, ended_at,
+                    ROW_NUMBER() OVER (PARTITION BY workflow_name ORDER BY ended_at DESC) AS n
+             FROM workflow_runs
+             WHERE workflow_name IN (SELECT value FROM json_each(:names))
+               AND status = 'completed'
+               AND {NOT_DRY_RUN}
+               AND julianday(ended_at) > julianday(started_at)
+           )
+           WHERE n <= :limit
+         )
+         SELECT r.workflow_name, r.id, r.started_at, r.ended_at,
+                s.step_name, s.started_at, s.ended_at
+         FROM recent r
+         LEFT JOIN workflow_run_steps s
+           ON s.workflow_run_id = r.id
+          AND +s.status = 'completed'
+          AND julianday(s.ended_at) >= julianday(s.started_at)
+         ORDER BY r.workflow_name, r.n, julianday(s.started_at), s.position"
+    );
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let names_json = serde_json::json!(names).to_string();
+    let rows: Vec<Row> = query_collect(
+        conn,
+        &sql,
+        named_params! { ":names": names_json, ":limit": limit as i64 },
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+    let mut out: HashMap<String, Vec<(CompletedRun, Vec<TimedStep>)>> = HashMap::new();
+    for (name, id, started, ended, step, step_started, step_ended) in rows {
+        let runs = out.entry(name).or_default();
+        if runs.last().is_none_or(|(run, _)| run.id != id) {
+            let times = WorkflowRun::parse_stored_time(&started)
+                .zip(WorkflowRun::parse_stored_time(&ended));
+            let Some((started, ended)) = times else {
+                continue;
+            };
+            runs.push((CompletedRun { id, started, ended }, Vec::new()));
+        }
+        let Some((step, step_started, step_ended)) = step
+            .zip(step_started)
+            .zip(step_ended)
+            .map(|((name, from), to)| (name, from, to))
+        else {
+            continue;
+        };
+        let times = WorkflowRun::parse_stored_time(&step_started)
+            .zip(WorkflowRun::parse_stored_time(&step_ended));
+        if let (Some((from, to)), Some((_, steps))) = (times, runs.last_mut()) {
+            steps.push((step, from, to));
+        }
+    }
+    Ok(out)
+}
+
 /// A completed run and the times it started and ended.
 struct CompletedRun {
     id: String,
     started: DateTime<Utc>,
     ended: DateTime<Utc>,
-}
-
-/// The newest completed runs of a workflow, without dry runs and runs whose timestamps don't
-/// give a positive duration.
-fn recent_completed_runs(
-    conn: &Connection,
-    workflow_name: &str,
-    limit: usize,
-) -> Result<Vec<CompletedRun>> {
-    let sql = format!(
-        "SELECT id, started_at, ended_at \
-         FROM workflow_runs \
-         WHERE workflow_name = :workflow_name \
-           AND status = 'completed' \
-           AND {NOT_DRY_RUN} \
-           AND julianday(ended_at) > julianday(started_at) \
-         ORDER BY ended_at DESC \
-         LIMIT :limit"
-    );
-    let rows: Vec<(String, String, String)> = query_collect(
-        conn,
-        &sql,
-        named_params! { ":workflow_name": workflow_name, ":limit": limit as i64 },
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, started, ended)| {
-            Some(CompletedRun {
-                started: WorkflowRun::parse_stored_time(&started)?,
-                ended: WorkflowRun::parse_stored_time(&ended)?,
-                id,
-            })
-        })
-        .collect())
-}
-
-/// When each completed step of `run_count` runs ran. Binds the run ids.
-///
-/// The unary `+` keeps SQLite off the status index, which would read every completed step in the
-/// database (#4339).
-fn completed_steps_sql(run_count: usize) -> String {
-    let placeholders = sql_placeholders(run_count);
-    // By the stored start, because steps around a wait can have the same offset.
-    format!(
-        "SELECT s.workflow_run_id, s.step_name, s.started_at, s.ended_at \
-         FROM workflow_run_steps s \
-         WHERE s.workflow_run_id IN ({placeholders}) \
-           AND +s.status = 'completed' \
-           AND julianday(s.ended_at) >= julianday(s.started_at) \
-         ORDER BY julianday(s.started_at), s.position"
-    )
 }
 
 /// Return when each completed step ran in the most recent completed runs of a workflow,
@@ -1878,104 +2049,111 @@ pub fn get_completed_run_timelines(
     workflow_name: &str,
     limit_runs: usize,
 ) -> Result<Vec<CompletedRunTimeline>> {
-    let runs = recent_completed_runs(conn, workflow_name, limit_runs)?;
+    let mut by_name = recent_completed_runs_with_steps(conn, &[workflow_name], limit_runs)?;
+    let runs = by_name.remove(workflow_name).unwrap_or_default();
     if runs.is_empty() {
         return Ok(Vec::new());
     }
-    let run_ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let run_ids: Vec<&str> = runs.iter().map(|(run, _)| run.id.as_str()).collect();
     let waits = load_run_waits(conn, &run_ids, Utc::now())?;
-
-    let mut stmt = conn.prepare(&completed_steps_sql(run_ids.len()))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(&run_ids), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut steps_by_run: HashMap<String, Vec<TimedStep>> = HashMap::new();
-    for row in rows {
-        let (run_id, step_name, started, ended) = row?;
-        let times =
-            WorkflowRun::parse_stored_time(&started).zip(WorkflowRun::parse_stored_time(&ended));
-        if let Some((started, ended)) = times {
-            steps_by_run
-                .entry(run_id)
-                .or_default()
-                .push((step_name, started, ended));
-        }
-    }
-
-    Ok(runs
-        .iter()
-        .map(|run| {
-            let waits = waits_of(&waits, &run.id);
-            let offset_ms = |to| working_ms(Interval::new(run.started, to), waits);
-            CompletedRunTimeline {
-                ended_ms: offset_ms(run.ended),
-                steps: steps_by_run
-                    .remove(&run.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(step_name, started, ended)| TimelineStep {
-                        step_name,
-                        started_ms: offset_ms(started),
-                        ended_ms: offset_ms(ended),
-                    })
-                    .collect(),
-            }
-        })
-        .collect())
+    Ok(timelines_of(runs, &waits))
 }
 
-/// The structured outputs of the completed steps of `run_count` runs. Binds the run ids. `+status`
-/// for the same reason as in [`completed_steps_sql`].
-fn plan_estimates_sql(run_count: usize) -> String {
-    let placeholders = sql_placeholders(run_count);
-    format!(
-        "SELECT workflow_run_id, structured_output FROM workflow_run_steps \
-             WHERE workflow_run_id IN ({placeholders}) \
-               AND +status = 'completed' \
-               AND structured_output IS NOT NULL \
-             ORDER BY position ASC"
-    )
+/// The timelines of `runs` with their completed steps, in order, with their waits `waits`
+/// ([`load_run_waits`]).
+fn timelines_of(
+    runs: Vec<(CompletedRun, Vec<TimedStep>)>,
+    waits: &HashMap<String, Vec<Interval>>,
+) -> Vec<CompletedRunTimeline> {
+    runs.into_iter()
+        .map(|(run, steps)| timeline_of(&run, steps, waits_of(waits, &run.id)))
+        .collect()
+}
+
+/// The timeline of the completed run `run` with its completed `steps`, in working time: its
+/// `waits` are left out.
+fn timeline_of(
+    run: &CompletedRun,
+    steps: Vec<TimedStep>,
+    waits: &[Interval],
+) -> CompletedRunTimeline {
+    let offset_ms = |to| working_ms(Interval::new(run.started, to), waits);
+    CompletedRunTimeline {
+        ended_ms: offset_ms(run.ended),
+        steps: steps
+            .into_iter()
+            .map(|(step_name, started, ended)| TimelineStep {
+                step_name,
+                started_ms: offset_ms(started),
+                ended_ms: offset_ms(ended),
+            })
+            .collect(),
+    }
 }
 
 /// Batch-fetch the LLM `estimated_minutes` from plan-step structured output
-/// for the given run IDs. Returns a map of `run_id → estimate_ms`.
-///
-/// Scans completed steps with non-null `structured_output` and parses the
-/// JSON to find an `estimated_minutes` field. Only the first match per run
-/// is returned.
+/// for the given run IDs. Returns a map of `run_id → estimate_ms`, from the steps of the runs as
+/// [`get_steps_for_runs`] gives them: the one selection rule is [`plan_estimates_of_steps`].
 pub fn get_plan_estimates_for_runs(
     conn: &Connection,
     run_ids: &[&str],
 ) -> Result<HashMap<String, i64>> {
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut stmt = conn.prepare(&plan_estimates_sql(run_ids.len()))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |row| {
-        let run_id: String = row.get(0)?;
-        let json_str: String = row.get(1)?;
-        Ok((run_id, json_str))
-    })?;
+    Ok(plan_estimates_of_steps(&get_steps_for_runs(conn, run_ids)?))
+}
 
-    let mut result: HashMap<String, i64> = HashMap::new();
-    for row in rows {
-        let (run_id, json_str) = row?;
-        // Only keep the first match per run
-        if result.contains_key(&run_id) {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-            if let Some(minutes) = val.get("estimated_minutes").and_then(|v| v.as_f64()) {
-                result.insert(run_id, (minutes * 60_000.0) as i64);
-            }
-        }
+/// The `estimated_minutes` of a step's structured output, in milliseconds.
+fn plan_estimate_ms(structured_output: &str) -> Option<i64> {
+    let val = serde_json::from_str::<serde_json::Value>(structured_output).ok()?;
+    let minutes = val.get("estimated_minutes").and_then(|v| v.as_f64())?;
+    Some((minutes * 60_000.0) as i64)
+}
+
+/// The plan estimate of each run, from its steps in position order, as [`get_steps_for_runs`]
+/// gives them (#4495): the first completed step whose structured output has an
+/// `estimated_minutes`. The one selection rule; the steps must be in position order.
+pub fn plan_estimates_of_steps(
+    steps_by_run: &HashMap<String, Vec<WorkflowRunStep>>,
+) -> HashMap<String, i64> {
+    steps_by_run
+        .iter()
+        .filter_map(|(run_id, steps)| {
+            let ms = steps
+                .iter()
+                .filter(|step| step.status == WorkflowStepStatus::Completed)
+                .filter_map(|step| step.structured_output.as_deref())
+                .find_map(plan_estimate_ms)?;
+            Some((run_id.clone(), ms))
+        })
+        .collect()
+}
+
+/// The slugs a run list shows: of every repo, and of each of the worktrees `worktree_ids`, by
+/// id, in one query (#4495).
+#[derive(Debug, Default)]
+pub struct RunListSlugs {
+    pub repos: HashMap<String, String>,
+    pub worktrees: HashMap<String, String>,
+}
+
+/// [`RunListSlugs`] of the worktrees `worktree_ids`.
+pub fn run_list_slugs(conn: &Connection, worktree_ids: &[&str]) -> Result<RunListSlugs> {
+    let ids = serde_json::json!(worktree_ids).to_string();
+    let rows: Vec<(i64, String, String)> = query_collect(
+        conn,
+        "SELECT 0, id, slug FROM repos
+         UNION ALL
+         SELECT 1, id, slug FROM worktrees WHERE id IN (SELECT value FROM json_each(:ids))",
+        named_params! { ":ids": ids },
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut slugs = RunListSlugs::default();
+    for (kind, id, slug) in rows {
+        match kind {
+            0 => slugs.repos.insert(id, slug),
+            _ => slugs.worktrees.insert(id, slug),
+        };
     }
-    Ok(result)
+    Ok(slugs)
 }
 
 /// Compute the 30-day spike detection baseline for a workflow.
@@ -2600,8 +2778,6 @@ mod tests {
         let conn = setup_db();
         for n in [1, 2, 20] {
             for sql in [
-                super::completed_steps_sql(n),
-                super::plan_estimates_sql(n),
                 super::steps_for_runs_sql(n, Some(super::PROGRESS_STATUSES)),
                 super::steps_for_runs_sql(n, Some(&["running", "waiting"])),
             ] {

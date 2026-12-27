@@ -9,11 +9,11 @@
 //! list, person requests oldest first. [`classify_gate`] is the one mapping from a waiting
 //! gate to its kind. [`GateSource`] reports the gates on runs outside the queue that wait for
 //! a person, [`AgentQuestionSource`] the questions agents asked, and
-//! [`person_request_for_run`] what a person is asked about one run.
+//! `person_request_for_run` (test-only since #4495) what a person is asked about one run.
 //!
 //! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
 //! queue items and runs share, [`run_wait`] puts a person request before a resource, and
-//! `crate::queue::RunWaits` works out what holds one run, from the queue lanes.
+//! `crate::queue::RunPage` works out what holds one run, from the queue lanes.
 //!
 //! The types use plain strings for ids and times. The pieces that read the queue or a run
 //! (`usage_hold`'s two rules, `run_request`, the gate and question sources) depend on other
@@ -27,22 +27,24 @@
 mod agent_question;
 pub(crate) mod gate_kind;
 mod run_gate;
+#[cfg(test)]
 mod run_request;
 mod source;
 mod types;
 mod usage_hold;
 mod who;
 
+pub(crate) use agent_question::first_questions_in_trees;
 pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
 };
 #[cfg(test)]
 pub(crate) use run_gate::test_support;
+pub(crate) use run_gate::tree_gate_request;
 pub use run_gate::GateSource;
 pub(crate) use run_gate::{gate_waits, root_run_id, root_run_ids};
 #[cfg(test)]
-pub(crate) use run_request::live_queue_item_of;
 pub use run_request::{person_request_for_run, person_request_for_run_with};
 pub use source::{collect_waits, try_collect_waits, WaitSource};
 pub(crate) use types::named_pool;

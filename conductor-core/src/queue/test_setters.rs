@@ -538,6 +538,46 @@ pub fn inherit_wait(conn: &Connection, parent: &str, child: &str) {
     .unwrap();
 }
 
+/// The step `step` of the run `run_id` has a place in the pool named `pool` from `now`, for
+/// crates without `runkon-pool`.
+pub fn give_step_a_place_in(
+    conn: &Connection,
+    pool: &str,
+    run_id: &str,
+    step: &str,
+    now: DateTime<Utc>,
+) {
+    fill_pool_at(conn, &PoolKey::new(pool), &Holder::run(run_id, step), now);
+}
+
+/// The queue item `item_id` has a place in the pool named `pool` for its phase `phase` (`run`,
+/// `merge`, …) from `now`, for crates without `runkon-pool`.
+pub fn give_item_a_place_in(
+    conn: &Connection,
+    pool: &str,
+    item_id: &str,
+    phase: &str,
+    now: DateTime<Utc>,
+) {
+    fill_pool_at(
+        conn,
+        &PoolKey::new(pool),
+        &Holder::queue_item(item_id, phase),
+        now,
+    );
+}
+
+/// [`suspend_for_place`] in the line of the pool named `pool`, for crates without
+/// `runkon-pool`.
+pub fn suspend_for_named_place(conn: &Connection, run_id: &str, pool: &str, step: &str) {
+    suspend_for_place(conn, run_id, &PoolKey::new(pool), step);
+}
+
+/// The name of the merge pool of `repo_slug`'s base `base`, for crates without `runkon-pool`.
+pub fn merge_pool_name(repo_slug: &str, base: &str) -> String {
+    super::runkon::item::merge_pool(repo_slug, base).to_string()
+}
+
 /// [`suspend_for_place`] in the line of the `agent` pool, for crates without `runkon-pool`.
 pub fn suspend_for_slot(conn: &Connection, run_id: &str, step: &str) {
     suspend_for_slot_at(conn, run_id, step, t0());

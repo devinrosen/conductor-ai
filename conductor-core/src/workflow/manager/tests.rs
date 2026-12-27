@@ -4520,6 +4520,84 @@ fn test_completed_run_timelines_offsets_and_order() {
     );
 }
 
+/// The histories of several workflows, read together (#4495), are those each workflow's own
+/// lookup gives: one with a dry run and runs that didn't complete, one with more runs than a
+/// history keeps, and one without any. The waits of the runs asked for come with them.
+#[test]
+fn load_workflow_histories_match_each_workflows_own_history() {
+    let conn = setup_db();
+    let (older, _) = seed_estimation_history(&conn);
+    insert_timed_step(
+        &conn,
+        &older,
+        "plan",
+        0,
+        "completed",
+        Some("2024-01-01T00:00:01Z"),
+        Some("2024-01-01T00:02:00Z"),
+    );
+    let limit = crate::workflow::estimation::HISTORY_RUN_LIMIT;
+    for i in 0..limit + 3 {
+        let id = create_named_worktree_run(&conn, "w1", "many-wf").id.clone();
+        let start = format!("2024-02-{:02}T00:00:00Z", i + 1);
+        let end = format!("2024-02-{:02}T00:{:02}:00Z", i + 1, i + 1);
+        set_run_times(&conn, &id, "completed", &start, Some(&end));
+        insert_timed_step(&conn, &id, "plan", 0, "completed", Some(&start), Some(&end));
+    }
+    let live = create_named_worktree_run(&conn, "w1", "many-wf").id.clone();
+    set_run_times(&conn, &live, "running", "2024-03-01T00:00:00Z", None);
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+         VALUES ('w', ?1, 'external', 'ci', '2024-03-01T00:01:00Z', '2024-03-01T00:02:00Z')",
+        [&live],
+    )
+    .unwrap();
+
+    let names = ["est-wf", "many-wf", "no-wf"];
+    let loaded = crate::workflow::load_workflow_histories(&conn, &names, &[live.as_str()]).unwrap();
+    assert_eq!(loaded.histories.len(), names.len());
+    for name in names {
+        let one = crate::workflow::load_workflow_history(&conn, name).unwrap();
+        assert_eq!(
+            loaded.histories[name].timelines(),
+            one.timelines(),
+            "{name}"
+        );
+    }
+    assert_eq!(loaded.histories["many-wf"].timelines().len(), limit);
+    assert!(loaded.histories["no-wf"].timelines().is_empty());
+    let waits =
+        crate::workflow::load_run_waits(&conn, &[live.as_str()], chrono::Utc::now()).unwrap();
+    assert_eq!(loaded.waits, waits);
+    assert_eq!(loaded.waits[&live].len(), 1);
+}
+
+/// The ancestry of runs that share an ancestor (#4495): each chain runs from the run to the
+/// root, the shared ancestor has one row, and a seed that isn't a run has no chain.
+#[test]
+fn run_ancestry_gives_each_chain_and_one_row_per_run() {
+    use crate::test_helpers::insert_test_wf_run;
+    let conn = setup_db();
+    insert_test_wf_run(&conn, "root", "ticket-to-pr", "running", None);
+    for (id, parent) in [("mid", "root"), ("a", "mid"), ("b", "mid")] {
+        insert_test_wf_run(&conn, id, "iterate-pr", "running", None);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?2 WHERE id = ?1",
+            [id, parent],
+        )
+        .unwrap();
+    }
+    let seeds: Vec<String> = ["a", "b", "root", "nope"].map(String::from).to_vec();
+    let ancestry = crate::workflow::RunAncestry::read(&conn, &seeds).unwrap();
+    assert_eq!(ancestry.chains["a"], ["a", "mid", "root"]);
+    assert_eq!(ancestry.chains["b"], ["b", "mid", "root"]);
+    assert_eq!(ancestry.chains["root"], ["root"]);
+    assert!(!ancestry.chains.contains_key("nope"));
+    assert_eq!(ancestry.rows.len(), 4);
+    assert_eq!(ancestry.root_of("a"), "root");
+    assert_eq!(ancestry.root_of("nope"), "nope");
+}
+
 // ---------------------------------------------------------------------------
 // The wake counter (#4130): a run's end wakes the queue runner
 // ---------------------------------------------------------------------------

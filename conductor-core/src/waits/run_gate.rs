@@ -8,14 +8,14 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{named_params, Connection};
+use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::queue::live_run_ids;
 use crate::workflow::manager::wait::preceding_step_outputs;
 use crate::workflow::{person_gates_outside, WorkflowRunStep};
 
-use super::gate_kind::{classify_with_preceding, person_kind_of_gate, GateWait};
+use super::gate_kind::{classify_with_preceding, GateWait};
 use super::source::WaitSource;
 use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
@@ -133,12 +133,14 @@ pub(crate) fn root_run_ids(
 /// The gate's own run is the `asker` when it isn't the subject. `None` for a gate that waits
 /// on a resource. A classification that fails is logged and gives
 /// [`super::PersonRequestKind::Gate`], so one broken gate can't fail the source.
+#[cfg(test)]
 pub(super) fn gate_request(
     conn: &Connection,
     step: &WorkflowRunStep,
     workflow_name: &str,
     subject: Subject,
 ) -> Result<Option<PersonRequest>> {
+    use super::gate_kind::person_kind_of_gate;
     // A person gate is never a resource wait; skip one rather than report it wrongly.
     let kind = person_kind_of_gate(conn, step, workflow_name);
     if kind.is_none() {
@@ -160,15 +162,26 @@ fn request_of_gate(
     run_started: Option<String>,
 ) -> Option<PersonRequest> {
     let kind = kind?;
+    let since = match &step.started_at {
+        Some(at) => at.clone(),
+        None => run_started.unwrap_or_default(),
+    };
+    Some(gate_request_of(step, kind, subject, since))
+}
+
+/// [`gate_request`] of a gate whose kind and time are known: `since` is when the gate started,
+/// else when its run did.
+pub(super) fn gate_request_of(
+    step: &WorkflowRunStep,
+    kind: PersonRequestKind,
+    subject: Subject,
+    since: String,
+) -> PersonRequest {
     let asker = match &subject {
         Subject::Run { id } if *id == step.workflow_run_id => None,
         _ => Some(Subject::Run {
             id: step.workflow_run_id.clone(),
         }),
-    };
-    let since = match &step.started_at {
-        Some(at) => at.clone(),
-        None => run_started.unwrap_or_default(),
     };
     let request = PersonRequest::new(
         kind,
@@ -178,11 +191,31 @@ fn request_of_gate(
         gate_actions(&step.workflow_run_id, &step.id),
         None,
     );
-    Some(request.with_gate(&step.workflow_run_id, &step.id))
+    request.with_gate(&step.workflow_run_id, &step.id)
 }
 
+/// The request for the waiting gate `gate`, read with [`crate::workflow::person_gates_in_trees`],
+/// asked of `subject`, as [`gate_request`] gives it. `None` for a gate that waits on a resource.
+pub(crate) fn tree_gate_request(
+    gate: &crate::workflow::TreeGate,
+    subject: Subject,
+) -> Option<PersonRequest> {
+    use super::gate_kind::{classify_with_preceding, GateWait};
+    let GateWait::Person(kind) =
+        classify_with_preceding(&gate.step, &gate.workflow_name, &gate.preceding)
+    else {
+        return None;
+    };
+    let since = match &gate.step.started_at {
+        Some(at) => at.clone(),
+        None => gate.run_started_at.clone().unwrap_or_default(),
+    };
+    Some(gate_request_of(&gate.step, kind, subject, since))
+}
+
+#[cfg(test)]
 fn run_started_at(conn: &Connection, run_id: &str) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
+    use rusqlite::{named_params, OptionalExtension};
     Ok(conn
         .query_row(
             "SELECT started_at FROM workflow_runs WHERE id = :id",
