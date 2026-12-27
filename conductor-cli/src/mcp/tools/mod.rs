@@ -1030,7 +1030,9 @@ fn all_tools() -> Vec<Tool> {
              release/<version>) even before it exists: they stay pending until the release's PR \
              into the default branch has merged and tag v<version> is on that branch, then the \
              runner creates and pushes the base from the default branch and they start. \
-             `after_release` with `after` is refused.",
+             With `before` or `after` too, the tickets go at that place, and that ticket must \
+             be a queued ticket of the same repo and base, or the add is refused, adding \
+             nothing.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -1084,7 +1086,8 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "Put the new tickets, in order, directly before this queued ticket \
                      (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
-                     at the end; give at most one of before, after, first and last",
+                     at the end; give at most one of before, after, first and last. With \
+                     after_release it must be of the same repo and base",
                     false,
                 ),
                 (
@@ -1092,7 +1095,8 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "Put the new tickets, in order, directly after this queued ticket \
                      (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
-                     at the end; give at most one of before, after, first and last",
+                     at the end; give at most one of before, after, first and last. With \
+                     after_release it must be of the same repo and base",
                     false,
                 ),
                 (
@@ -1114,7 +1118,8 @@ fn all_tools() -> Vec<Tool> {
                     "Wait for this release (X.Y.Z) to ship before the tickets start: its PR into \
                      the default branch merged and tag vX.Y.Z on that branch. The base \
                      (release/<milestone>, or base release/<version>) may not exist yet; the \
-                     runner creates it then. Not with after",
+                     runner creates it then. With before or after, that ticket must be of \
+                     the same repo and base",
                     false,
                 ),
             ]),
