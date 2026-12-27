@@ -28,7 +28,7 @@ use crate::error::{ConductorError, Result};
 use crate::github::{parse_github_remote, run_gh_graphql_within};
 use crate::github_app::{resolve_named_app_token, TokenResolution};
 use crate::github_deps::RepoRef;
-use crate::issue_source::IssueSourceManager;
+use crate::issue_source::{IssueSource, IssueSourceManager};
 use crate::ticket_source::TicketSource;
 use store::{Contents, RepoRow, StoredBlocker, StoredTicket, SyncRow};
 
@@ -199,10 +199,19 @@ pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
     // One read transaction, so that the answer doesn't mix the data of two syncs.
     let tx = conn.unchecked_transaction()?;
     let known = KnownRepos::read(&tx)?;
-    let mut repos = Vec::new();
-    for repo in known.repos.iter().filter(|repo| repo.source.is_some()) {
-        repos.push(known.milestones_of(&tx, repo)?);
-    }
+    // One query for each kind of row, for every repo (#4497).
+    let mut contents = store::all_contents(&tx)?;
+    let mut ids = store::all_ticket_ids(&tx)?;
+    let repos = known
+        .repos
+        .iter()
+        .filter(|repo| repo.source.is_some())
+        .map(|repo| {
+            let contents = contents.remove(&repo.row.id).unwrap_or_default();
+            let ids = ids.remove(&repo.row.id).unwrap_or_default();
+            known.milestones_of(repo, contents, &ids)
+        })
+        .collect();
     Ok(MilestoneList { repos })
 }
 
@@ -228,7 +237,7 @@ pub fn milestone_ticket(
     if row.source.is_none() {
         return Err(not_found());
     }
-    let mut contents = store::contents(&tx, &row.row.id, store::Bodies::Of(number))?;
+    let mut contents = store::contents(&tx, &row.row.id, Some(store::Bodies::Of(number)))?;
     let at = contents.tickets.iter().position(|t| t.number == number);
     let mut stored = contents.tickets.swap_remove(at.ok_or_else(not_found)?);
     let milestone = contents
@@ -280,12 +289,16 @@ struct KnownRepos {
 }
 
 impl KnownRepos {
+    /// The same number of queries for any number of repos.
     fn read(conn: &Connection) -> Result<Self> {
+        let mut sources = IssueSourceManager::new(conn).list_all()?;
+        let mut syncs = store::sync_rows(conn)?;
         let mut repos = Vec::new();
         for row in store::repos(conn)? {
+            let own = sources.remove(&row.id).unwrap_or_default();
             repos.push(KnownRepo {
-                source: github_source(conn, &row)?,
-                sync: store::sync_row(conn, &row.id)?,
+                source: github_source(&row, &own),
+                sync: syncs.remove(&row.id).unwrap_or_default(),
                 row,
             });
         }
@@ -320,13 +333,18 @@ impl KnownRepos {
             .find(|repo| repo.has_name(name))
     }
 
-    fn milestones_of(&self, conn: &Connection, repo: &KnownRepo) -> Result<RepoMilestones> {
+    /// The milestones of `repo`, from its stored `contents` and the IDs of its tickets.
+    fn milestones_of(
+        &self,
+        repo: &KnownRepo,
+        contents: Contents,
+        ids: &HashMap<u64, String>,
+    ) -> RepoMilestones {
         let Contents {
             milestones,
             tickets,
             blockers,
-        } = store::contents(conn, &repo.row.id, store::Bodies::None)?;
-        let ids = store::ticket_ids(conn, &repo.row.id)?;
+        } = contents;
         let mut blockers_of: HashMap<u64, Vec<StoredBlocker>> = HashMap::new();
         for blocker in blockers {
             blockers_of
@@ -340,9 +358,9 @@ impl KnownRepos {
             tickets_of
                 .entry(ticket.milestone_number)
                 .or_default()
-                .push(self.ticket(repo, ticket, blockers, &ids));
+                .push(self.ticket(repo, ticket, blockers, ids));
         }
-        Ok(RepoMilestones {
+        RepoMilestones {
             repo: repo.row.slug.clone(),
             synced_at: repo.sync.synced_at.clone(),
             error: repo.sync.error.clone(),
@@ -356,7 +374,7 @@ impl KnownRepos {
                     url: m.url,
                 })
                 .collect(),
-        })
+        }
     }
 
     fn ticket(
@@ -397,20 +415,24 @@ impl KnownRepos {
 }
 
 /// The GitHub repo that the tickets of `repo` come from, by the rule of the ticket sync: its
-/// `github` issue source, or its remote when it has no issue source at all.
-fn github_source(conn: &Connection, repo: &RepoRow) -> Result<Option<Result<RepoRef>>> {
-    let sources = IssueSourceManager::new(conn).list(&repo.id)?;
+/// `github` issue source, or its remote when it has no issue source at all. `sources` are the
+/// repo's issue sources.
+fn github_source(repo: &RepoRow, sources: &[IssueSource]) -> Option<Result<RepoRef>> {
     if sources.is_empty() {
-        return Ok(parse_github_remote(&repo.remote_url).map(Ok));
+        return parse_github_remote(&repo.remote_url).map(Ok);
     }
-    let Some(source) = sources.iter().find(|s| s.source_type == "github") else {
-        return Ok(None);
-    };
-    Ok(match TicketSource::from_issue_source(source) {
+    let source = sources.iter().find(|s| s.source_type == "github")?;
+    match TicketSource::from_issue_source(source) {
         Ok(TicketSource::GitHub(config)) => Some(Ok((config.owner, config.repo))),
         Ok(TicketSource::Jira(_)) => None,
         Err(e) => Some(Err(e)),
-    })
+    }
+}
+
+/// [`github_source`] of the one repo, read from the database.
+fn github_source_of(conn: &Connection, repo: &RepoRow) -> Result<Option<Result<RepoRef>>> {
+    let sources = IssueSourceManager::new(conn).list(&repo.id)?;
+    Ok(github_source(repo, &sources))
 }
 
 /// Why a repo is to be synced.
@@ -428,10 +450,13 @@ pub fn repos_to_sync(
     reason: SyncReason,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
+    let mut syncs = store::sync_rows(conn)?;
+    let mut sources = IssueSourceManager::new(conn).list_all()?;
     let mut due = Vec::new();
     for repo in store::repos(conn)? {
-        let sync = store::sync_row(conn, &repo.id)?;
-        if sync.is_due(reason, now) && github_source(conn, &repo)?.is_some() {
+        let sync = syncs.remove(&repo.id).unwrap_or_default();
+        let own = sources.remove(&repo.id).unwrap_or_default();
+        if sync.is_due(reason, now) && github_source(&repo, &own).is_some() {
             due.push(repo.id);
         }
     }
@@ -491,7 +516,7 @@ fn sync_repo_with(
     let Some(repo) = repo else {
         return Ok(false);
     };
-    let Some(source) = github_source(conn, &repo)? else {
+    let Some(source) = github_source_of(conn, &repo)? else {
         return Ok(false);
     };
     store::start(conn, repo_id, now)?;

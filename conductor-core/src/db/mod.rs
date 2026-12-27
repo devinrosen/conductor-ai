@@ -369,6 +369,20 @@ where
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+/// Group `(key, value)` rows by key, each key's values in the order the rows came in.
+pub(crate) fn group_by_key<K, V>(
+    rows: impl IntoIterator<Item = (K, V)>,
+) -> std::collections::HashMap<K, Vec<V>>
+where
+    K: std::hash::Hash + Eq,
+{
+    let mut grouped: std::collections::HashMap<K, Vec<V>> = std::collections::HashMap::new();
+    for (key, value) in rows {
+        grouped.entry(key).or_default().push(value);
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,5 +794,13 @@ mod runkon_schema_tests {
             make_newer(&path, table);
             open_database_compat(&path).unwrap_or_else(|e| panic!("{table}: {e}"));
         }
+    }
+
+    #[test]
+    fn group_by_key_keeps_each_keys_rows_in_order() {
+        let grouped = group_by_key([("a", 1), ("b", 2), ("a", 3)]);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped["a"], vec![1, 3]);
+        assert_eq!(grouped["b"], vec![2]);
     }
 }

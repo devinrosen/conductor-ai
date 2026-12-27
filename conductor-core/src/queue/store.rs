@@ -101,7 +101,7 @@ pub(crate) struct Row {
 
 /// runkon's queue store on a borrowed connection, and its pool store when it is asked for.
 pub(crate) struct Stores<'c> {
-    pub(crate) queue: SqliteQueueStore,
+    pub(crate) queue: Arc<SqliteQueueStore>,
     shared: Arc<Mutex<Connection>>,
     /// The connection the stores use, which must outlive them.
     _conn: PhantomData<&'c Connection>,
@@ -117,7 +117,7 @@ impl<'c> Stores<'c> {
         let shared = unsafe { Connection::from_handle(conn.handle()) }?;
         let shared = Arc::new(Mutex::new(shared));
         Ok(Stores {
-            queue: SqliteQueueStore::open_checked(Arc::clone(&shared))?,
+            queue: Arc::new(SqliteQueueStore::open_checked(Arc::clone(&shared))?),
             shared,
             _conn: PhantomData,
         })
@@ -146,12 +146,12 @@ impl<'c> Stores<'c> {
 
     /// Every item, in queue order.
     pub(crate) fn rows(&self, conn: &Connection) -> Result<Vec<Row>> {
-        read_rows(conn, &self.queue, self.queue.list()?)
+        read_rows(conn, &*self.queue, self.queue.list()?)
     }
 
     /// The items that aren't done, in queue order.
     pub(crate) fn open_rows(&self, conn: &Connection) -> Result<Vec<Row>> {
-        read_rows(conn, &self.queue, self.queue.list_open()?)
+        read_rows(conn, &*self.queue, self.queue.list_open()?)
     }
 
     /// The done items last updated at or after `since`, in queue order, read as one batch.
@@ -179,7 +179,7 @@ impl<'c> Stores<'c> {
                 stored.push(item);
             }
         }
-        read_rows(conn, &self.queue, stored)
+        read_rows(conn, &*self.queue, stored)
     }
 
     /// The item `id`; `None` when it isn't queued, or can't be an item's ID.
@@ -195,7 +195,7 @@ impl<'c> Stores<'c> {
             return Ok(None);
         };
         let item = decode(&stored)?;
-        Ok(Some(read_row(conn, &self.queue, item, None, answer)?))
+        Ok(Some(read_row(conn, &*self.queue, item, None, answer)?))
     }
 
     /// The row of `item`, which the caller has read already.
@@ -204,7 +204,7 @@ impl<'c> Stores<'c> {
         conn: &Connection,
         item: RunkonItem,
     ) -> std::result::Result<Row, ReadError> {
-        read_row(conn, &self.queue, item, None, AnswerFrom::Store)
+        read_row(conn, &*self.queue, item, None, AnswerFrom::Store)
     }
 
     /// Every pool at `now`, for the queue's own rules: the holders have no names of their tickets
@@ -275,7 +275,7 @@ impl Stores<'_> {
         self.try_update(id, now, |item| {
             let view = to_view(
                 item,
-                facts(conn, &self.queue, item, None, AnswerFrom::Store)?,
+                facts(conn, &*self.queue, item, None, AnswerFrom::Store)?,
             )?;
             change(item, &view)
         })
@@ -689,7 +689,7 @@ impl<'a> TicketItems<'a> {
         // A `LiveItem` has nothing of the remembered answer.
         let row = read_row(
             self.conn,
-            &self.stores.queue,
+            &*self.stores.queue,
             decode(item)?,
             None,
             AnswerFrom::Unused,

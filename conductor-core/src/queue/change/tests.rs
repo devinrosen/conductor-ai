@@ -78,7 +78,7 @@ fn an_item_that_changed_since_it_was_read_keeps_the_others() {
             let stores = Stores::on(&conn).unwrap();
             let runner = runkon_queue::Claimant::agent("runner");
             let _claimed = runkon_queue::QueueStore::claim(
-                &stores.queue,
+                &*stores.queue,
                 &id.parse().unwrap(),
                 &runner,
                 chrono::Duration::hours(1),
