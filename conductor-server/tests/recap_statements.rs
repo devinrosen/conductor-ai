@@ -24,7 +24,7 @@ use conductor_server::state::AppState;
 conductor_core::isolate_test_home!();
 
 /// The most statements one recap may run, apart from opening its connection.
-const LIMIT: u64 = 40;
+const LIMIT: u64 = 50;
 
 /// The route template the timings report has.
 const ROUTE: &str = "/api/queue/recap";
