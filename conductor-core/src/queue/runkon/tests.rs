@@ -191,6 +191,7 @@ impl Db {
             handed_off: None,
             after_release: None,
             milestone_mismatch: None,
+            finished_run: None,
         };
         change(&mut row);
         row
@@ -259,6 +260,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         handed_off,
         after_release,
         milestone_mismatch,
+        finished_run,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -293,6 +295,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("handed_off", format!("{handed_off:?}")),
         ("after_release", format!("{after_release:?}")),
         ("milestone_mismatch", format!("{milestone_mismatch:?}")),
+        ("finished_run", format!("{finished_run:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(

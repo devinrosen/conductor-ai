@@ -20,7 +20,7 @@ use crate::error::{ApiError, ErrorResponse};
 use crate::pools::WebAccess;
 use crate::state::AppState;
 
-/// The two retries, the recheck and the setting of the watch mode, which need `token` when there is one, by the rule of the queue's other changes.
+/// The three retries, the recheck and the setting of the watch mode, which need `token` when there is one, by the rule of the queue's other changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
     let access = Arc::new(WebAccess::to_queue(token));
     retries().route_layer(middleware::from_fn_with_state(access, check))
@@ -35,6 +35,10 @@ fn retries() -> Router<AppState> {
         .route(
             "/api/queue/{item_id}/fix-from-note",
             post(fix_queue_item_from_note),
+        )
+        .route(
+            "/api/queue/{item_id}/use-finished-run",
+            post(use_queue_item_finished_run),
         )
         .route("/api/queue/{item_id}/recheck", post(recheck_queue_item))
         .route("/api/queue/watch-mode", put(put_watch_mode))
@@ -238,16 +242,16 @@ pub async fn get_queue_recap(
     Ok(Json(recap))
 }
 
-/// What `close-as-fixed` or `fix-from-note` did.
+/// What `close-as-fixed`, `fix-from-note` or `use-finished-run` did.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct QueueRetryResponse {
     /// Always `retrying`.
     pub status: &'static str,
     pub item_id: String,
-    /// What the retry does: `close_as_fixed` or `fix_from_note`.
+    /// What the retry does: `close_as_fixed`, `fix_from_note` or `use_finished_run`.
     pub action: RetryAction,
-    /// The ticket's GitHub issue was closed. False for `fix_from_note`, and for a ticket of another
-    /// tracker, which a person closes there.
+    /// The ticket's GitHub issue was closed. False for `fix_from_note` and `use_finished_run`, and
+    /// for a ticket of another tracker, which a person closes there.
     pub issue_closed: bool,
     /// `<repo>#<n>` of the items that waited behind this one and go back to pending.
     pub unparked: Vec<String>,
@@ -312,6 +316,36 @@ pub async fn fix_queue_item_from_note(
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
     retry(state, item_id, RetryRequest::FixFromNote).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/queue/{item_id}/use-finished-run",
+    params(
+        ("item_id" = String, Path, description = "Queue item ID (`id` in `/api/queue`)"),
+    ),
+    responses(
+        (status = 200, description = "The item is back to `running` on its completed run, and the queue runner reads the run's result. `message` says what happens, also when no runner is running", body = QueueRetryResponse),
+        (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (it wasn't parked in its ticket run, its run didn't complete after the park, or its PR wasn't open when the runner last looked) or `queue_item_changed` (it changed meanwhile: fetch the queue again)", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Take a parked item on from its own ticket run, which completed after the item was parked.
+///
+/// For an item whose `detail.retry` offers `use_finished_run`: it was parked in its ticket run, the
+/// run completed later (for example after a resume outside the queue), and its PR is open. The item
+/// goes back to `running` on that run, and the queue runner reads its result: with an approved or
+/// accepted review it goes on to preparing the merge, with any other it is parked again. No new run
+/// starts. Takes no body. Same as `conductor queue retry --use-finished-run`.
+pub async fn use_queue_item_finished_run(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<QueueRetryResponse>, ApiError> {
+    retry(state, item_id, RetryRequest::UseFinishedRun).await
 }
 
 async fn retry(

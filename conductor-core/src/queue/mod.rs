@@ -541,6 +541,11 @@ pub struct QueueItem {
     /// milestone. The item keeps its base. Not in the JSON when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_mismatch: Option<String>,
+    /// The item's own ticket run that completed after it was parked in it, with its PR open,
+    /// as the runner last found it (#4524): a retry takes the item on from that run's result
+    /// (`use_finished_run`). Not in the JSON: the retry options show it.
+    #[serde(skip_serializing)]
+    pub finished_run: Option<runkon::item::FinishedRun>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -2334,6 +2339,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown as `waiting_for_release` while it waits.
             after_release: _,
             milestone_mismatch,
+            // Shown as the `use_finished_run` retry option.
+            finished_run: _,
         } = item.clone();
         QueueStatusItem {
             id,

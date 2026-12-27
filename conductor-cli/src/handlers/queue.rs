@@ -261,6 +261,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             close_as_fixed,
             start_over,
             fix_from_note,
+            use_finished_run,
             after,
             actor,
         } => {
@@ -270,6 +271,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 Some(queue::RetryAction::StartOver)
             } else if fix_from_note {
                 Some(queue::RetryAction::FixFromNote)
+            } else if use_finished_run {
+                Some(queue::RetryAction::UseFinishedRun)
             } else {
                 None
             };
@@ -1463,6 +1466,7 @@ mod tests {
                 handed_off: None,
                 after_release: None,
                 milestone_mismatch: None,
+                finished_run: None,
             },
             waiting_on: vec![],
             blocker_warnings: vec![],
