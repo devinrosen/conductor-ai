@@ -5,6 +5,8 @@
 //! workflow run tree the agent run works for, when it is a workflow step's agent, else the
 //! agent run itself.
 
+use std::collections::HashMap;
+
 use rusqlite::{named_params, Connection};
 
 use crate::error::Result;
@@ -75,6 +77,79 @@ pub(super) fn pending_questions(
             Ok(question(subject, agent_run_id, created_at))
         })
         .collect()
+}
+
+/// The oldest pending question in the tree of each of the runs `roots`, by root, as
+/// `pending_questions(conn, Some(root))` gives it first, in one query (#4495). A root whose tree
+/// has none isn't in the map.
+pub(crate) fn first_questions_in_trees(
+    conn: &Connection,
+    roots: &[String],
+) -> Result<HashMap<String, PersonRequest>> {
+    let mut out = HashMap::new();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    // The owner as in `pending_questions`, and the root of its tree as `root_run_id` finds it.
+    let sql = "WITH RECURSIVE tree(root, id, depth) AS (
+           SELECT value, value, 0 FROM json_each(:roots)
+           UNION ALL
+           SELECT t.root, r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
+         ),
+         asked(agent_run_id, created_at, request_id, owner) AS (
+           SELECT a.id, f.created_at, f.id,
+                  (SELECT ws.workflow_run_id FROM workflow_run_steps ws
+                   WHERE ws.child_run_id = a.id
+                   ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)
+           FROM feedback_requests f
+           JOIN agent_runs a ON a.id = f.run_id
+           WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'
+         ),
+         up(owner, id, parent, depth) AS (
+           SELECT r.id, r.id, r.parent_workflow_run_id, 0 FROM workflow_runs r
+           WHERE r.id IN (SELECT owner FROM asked)
+           UNION ALL
+           SELECT u.owner, r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
+         ),
+         owner_root(owner, root) AS (
+           SELECT owner, id FROM (
+             SELECT owner, id,
+                    ROW_NUMBER() OVER (PARTITION BY owner ORDER BY depth DESC) AS n
+             FROM up
+           ) WHERE n = 1
+         )
+         SELECT t.root, q.agent_run_id, q.created_at, q.owner, o.root
+         FROM (SELECT DISTINCT root, id FROM tree) t
+         JOIN workflow_run_steps ws ON ws.workflow_run_id = t.id
+         JOIN asked q ON q.agent_run_id = ws.child_run_id
+         LEFT JOIN owner_root o ON o.owner = q.owner
+         GROUP BY t.root, q.request_id
+         ORDER BY datetime(q.created_at), q.request_id";
+    type Row = (String, String, String, Option<String>, Option<String>);
+    let roots_json = serde_json::json!(roots).to_string();
+    let rows: Vec<Row> =
+        crate::db::query_collect(conn, sql, named_params! { ":roots": roots_json }, |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+    for (root, agent_run_id, created_at, owner, owner_root) in rows {
+        if out.contains_key(&root) {
+            continue;
+        }
+        let subject = match owner {
+            Some(owner) => Subject::Run {
+                id: owner_root.unwrap_or(owner),
+            },
+            None => Subject::AgentRun {
+                id: agent_run_id.clone(),
+            },
+        };
+        out.insert(root, question(subject, agent_run_id, created_at));
+    }
+    Ok(out)
 }
 
 fn question(subject: Subject, agent_run_id: String, since: String) -> PersonRequest {

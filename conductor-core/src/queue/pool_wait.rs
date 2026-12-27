@@ -8,6 +8,8 @@
 //! queue runner resumes it once it has a place. The item of such a run isn't told apart in
 //! runkon-queue, so the readers ask here.
 
+use std::collections::HashMap;
+
 use runkon_ops::PoolView;
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection, OptionalExtension};
@@ -91,10 +93,15 @@ pub(crate) fn pool_wait(conn: &Connection, root_run_id: &str) -> Result<Option<P
     let Some(run) = get_workflow_run(conn, root_run_id)? else {
         return Ok(None);
     };
+    Ok(pool_wait_of(&run))
+}
+
+/// What the run `run` (a row in hand) is suspended for, as [`pool_wait`] reads it.
+pub(crate) fn pool_wait_of(run: &crate::workflow::WorkflowRun) -> Option<PoolWait> {
     if run.status != WorkflowRunStatus::Waiting {
-        return Ok(None);
+        return None;
     }
-    Ok(match run.waiting_on.clone() {
+    match run.waiting_on.clone() {
         Some(WaitingOn::Resource {
             run_id,
             pool,
@@ -107,7 +114,22 @@ pub(crate) fn pool_wait(conn: &Connection, root_run_id: &str) -> Result<Option<P
             since,
         }),
         _ => None,
-    })
+    }
+}
+
+/// [`WaitingForSlot`] of the wait `wait`, given the gate a person answered last in its run
+/// ([`last_answer`]).
+pub(crate) fn slot_wait_of(wait: PoolWait, answer: Option<(String, String)>) -> WaitingForSlot {
+    let answered_gate = answer.as_ref().map(|(gate, _)| gate.clone());
+    let (step_name, answered_at) = answer.unwrap_or((wait.step.clone(), wait.since));
+    WaitingForSlot {
+        run_id: wait.run_id,
+        step_name,
+        answered_at,
+        pool: wait.pool.as_str().to_string(),
+        step: wait.step,
+        answered_gate,
+    }
 }
 
 /// Whether the run tree of `root_run_id` is suspended until a pool has a free place.
@@ -115,22 +137,55 @@ pub(crate) fn waits_for_place(conn: &Connection, root_run_id: &str) -> Result<bo
     Ok(pool_wait(conn, root_run_id)?.is_some())
 }
 
-/// [`WaitingForSlot`] of the run `root_run_id`.
+/// [`WaitingForSlot`] of the run `root_run_id`. Only the tests read a run's wait this way; the
+/// queue reads it through [`item_slot_wait`].
+#[cfg(test)]
 pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<WaitingForSlot>> {
     let Some(wait) = pool_wait(conn, root_run_id)? else {
         return Ok(None);
     };
     let answer = last_answer(conn, &wait)?;
-    let answered_gate = answer.as_ref().map(|(gate, _)| gate.clone());
-    let (step_name, answered_at) = answer.unwrap_or((wait.step.clone(), wait.since));
-    Ok(Some(WaitingForSlot {
-        run_id: wait.run_id,
-        step_name,
-        answered_at,
-        pool: wait.pool.as_str().to_string(),
-        step: wait.step,
-        answered_gate,
-    }))
+    Ok(Some(slot_wait_of(wait, answer)))
+}
+
+/// What the rules of a queue item's wait read of its runs: where the data comes from. One source
+/// reads a run at a time from the database ([`DbFacts`]); another has a page of runs in hand
+/// (`run_wait::RunPage`). The rules in [`item_slot_wait_with`] and [`held_merge_ahead`] are the
+/// same for both.
+pub(crate) trait RunWaitFacts {
+    type Err;
+    /// What the run `run_id` is suspended for.
+    fn pool_wait(&mut self, run_id: &str) -> std::result::Result<Option<PoolWait>, Self::Err>;
+    /// Whether the merge run `run_id` has its merge place in `pool` ([`is_own_merge_pool_of`]).
+    fn is_own_merge_pool(
+        &mut self,
+        run_id: &str,
+        pool: &PoolKey,
+    ) -> std::result::Result<bool, Self::Err>;
+    /// The gate a person answered last in the waiting run ([`last_answer`]).
+    fn last_answer(
+        &mut self,
+        wait: &PoolWait,
+    ) -> std::result::Result<Option<(String, String)>, Self::Err>;
+}
+
+/// [`RunWaitFacts`] read from the database, one run at a time.
+pub(crate) struct DbFacts<'c>(pub(crate) &'c Connection);
+
+impl RunWaitFacts for DbFacts<'_> {
+    type Err = crate::error::ConductorError;
+
+    fn pool_wait(&mut self, run_id: &str) -> Result<Option<PoolWait>> {
+        pool_wait(self.0, run_id)
+    }
+
+    fn is_own_merge_pool(&mut self, run_id: &str, pool: &PoolKey) -> Result<bool> {
+        is_own_merge_pool(self.0, run_id, pool)
+    }
+
+    fn last_answer(&mut self, wait: &PoolWait) -> Result<Option<(String, String)>> {
+        last_answer(self.0, wait)
+    }
 }
 
 /// The place that the run of a `running`, `gated`, `preparing` or `merging` `item` waits for. A
@@ -139,26 +194,39 @@ pub(crate) fn item_slot_wait(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Option<WaitingForSlot>> {
+    item_slot_wait_with(&mut DbFacts(conn), item)
+}
+
+/// [`item_slot_wait`] over any source of the facts.
+pub(crate) fn item_slot_wait_with<F: RunWaitFacts>(
+    facts: &mut F,
+    item: &QueueItem,
+) -> std::result::Result<Option<WaitingForSlot>, F::Err> {
     let Some(run_id) = item.own_run_id() else {
         return Ok(None);
     };
-    let wait = slot_wait(conn, run_id)?;
-    let Some(wait) = wait else { return Ok(None) };
-    if item.state == QueueState::Merging
-        && is_own_merge_pool(conn, run_id, &PoolKey::new(&*wait.pool))?
-    {
+    let Some(wait) = facts.pool_wait(run_id)? else {
+        return Ok(None);
+    };
+    if item.state == QueueState::Merging && facts.is_own_merge_pool(run_id, &wait.pool)? {
         return Ok(None);
     }
-    Ok(Some(wait))
+    let answer = facts.last_answer(&wait)?;
+    Ok(Some(slot_wait_of(wait, answer)))
 }
 
 /// Whether the merge run `run_id` has its merge place in `pool`: the pool it started with, or for
 /// one from before that was stored (#4086), a merge pool.
 fn is_own_merge_pool(conn: &Connection, run_id: &str, pool: &PoolKey) -> Result<bool> {
-    Ok(match get_run_place(conn, run_id)?.pool {
-        Some(own) => own == *pool,
+    Ok(is_own_merge_pool_of(&get_run_place(conn, run_id)?, pool))
+}
+
+/// [`is_own_merge_pool`] of a merge run whose place is `place`.
+pub(crate) fn is_own_merge_pool_of(place: &crate::workflow::RunPlace, pool: &PoolKey) -> bool {
+    match &place.pool {
+        Some(own) => own == pool,
         None => pool.name() == MERGE_POOL,
-    })
+    }
 }
 
 /// The step and time of the gate that a person answered last in the waiting run, when no other
@@ -180,6 +248,52 @@ fn last_answer(conn: &Connection, wait: &PoolWait) -> Result<Option<(String, Str
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+/// [`last_answer`] of each of the waits `waits`, by the waiting run and the step that waits, in
+/// one query (#4495). A wait without such an answer isn't in the map.
+pub(crate) fn last_answers(
+    conn: &Connection,
+    waits: &[&PoolWait],
+) -> Result<HashMap<(String, String), (String, String)>> {
+    if waits.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pairs: Vec<[&str; 2]> = waits
+        .iter()
+        .map(|wait| [wait.run_id.as_str(), wait.step.as_str()])
+        .collect();
+    let pairs = serde_json::json!(pairs).to_string();
+    // The same rows and order as `last_answer`, the first of each wait.
+    let sql = format!(
+        "WITH w(run, step) AS (
+           SELECT DISTINCT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+           FROM json_each(:waits)
+         ),
+         ranked AS (
+           SELECT w.run AS wait_run, w.step AS wait_step, s.step_name, s.ended_at,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY w.run, w.step
+                    ORDER BY julianday(s.ended_at) DESC, s.id DESC
+                  ) AS rn
+           FROM w JOIN workflow_run_steps s ON s.workflow_run_id = w.run
+           WHERE {person} AND s.ended_at IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM workflow_run_steps n
+               WHERE n.workflow_run_id = s.workflow_run_id AND n.id != s.id
+                 AND n.step_name != w.step
+                 AND julianday(n.started_at) > julianday(s.ended_at))
+         )
+         SELECT wait_run, wait_step, step_name, ended_at FROM ranked WHERE rn = 1",
+        person = person_gate_sql("+s"),
+    );
+    let rows: Vec<(String, String, String, String)> =
+        crate::db::query_collect(conn, &sql, named_params! { ":waits": pairs }, |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    Ok(rows
+        .into_iter()
+        .map(|(run, step, name, at)| ((run, step), (name, at)))
+        .collect())
 }
 
 /// Whether the `merging` `item`'s run waits for a person and gave its place up meanwhile. Other
@@ -258,26 +372,41 @@ pub(crate) fn held_merge<'a>(
     pools: &[PoolView],
     item: &QueueItem,
 ) -> Result<Option<(String, &'a QueueItem)>> {
+    let mut facts = DbFacts(conn);
+    let Some((wait, ahead)) = held_merge_ahead(&mut facts, items, pools, item)? else {
+        return Ok(None);
+    };
+    let step = match facts.last_answer(&wait)? {
+        Some((step, _)) => step,
+        None => wait.step,
+    };
+    Ok(Some((step, ahead)))
+}
+
+/// The wait of the suspended merge of `item` and the merge it lets go first, over any source of
+/// the facts. `None` when the item isn't merging, doesn't wait for its merge place, or is next.
+pub(crate) fn held_merge_ahead<'a, F: RunWaitFacts>(
+    facts: &mut F,
+    items: &'a [QueueItem],
+    pools: &[PoolView],
+    item: &QueueItem,
+) -> std::result::Result<Option<(PoolWait, &'a QueueItem)>, F::Err> {
     if item.state != QueueState::Merging {
         return Ok(None);
     }
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return Ok(None);
     };
-    let Some(wait) = pool_wait(conn, run_id)? else {
+    let Some(wait) = facts.pool_wait(run_id)? else {
         return Ok(None);
     };
-    if !is_own_merge_pool(conn, run_id, &wait.pool)? {
+    if !facts.is_own_merge_pool(run_id, &wait.pool)? {
         return Ok(None);
     }
     let Some(ahead) = merge_ahead_in_pool(items, pools, &wait.pool, item) else {
         return Ok(None);
     };
-    let step = match last_answer(conn, &wait)? {
-        Some((step, _)) => step,
-        None => wait.step,
-    };
-    Ok(Some((step, ahead)))
+    Ok(Some((wait, ahead)))
 }
 
 #[cfg(test)]

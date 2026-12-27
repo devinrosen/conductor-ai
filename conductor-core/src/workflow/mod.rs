@@ -124,20 +124,22 @@ pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
     find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
     get_active_chain_for_run, get_active_run_for_worktree, get_active_steps_for_runs,
-    get_completed_run_timelines, get_current_step_attempts_for_runs, get_plan_estimates_for_runs,
-    get_progress_steps_for_runs, get_step_by_id, get_step_summaries_and_attempts_for_runs,
-    get_step_summaries_for_runs, get_steps_for_runs, get_workflow_run,
-    get_workflow_run_ids_for_agent_runs, get_workflow_run_status, get_workflow_spike_baseline,
-    get_workflow_spike_baseline_at, get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
-    list_active_non_worktree_workflow_runs, list_active_workflow_runs,
-    list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
-    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
+    get_completed_run_timelines, get_current_step_attempts_for_runs, get_list_steps_for_runs,
+    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_step_by_id,
+    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
+    get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
+    get_workflow_spike_baseline, get_workflow_spike_baseline_at, get_workflow_steps,
+    is_run_cancelled, is_workflow_cancelled, list_active_non_worktree_workflow_runs,
+    list_active_workflow_runs, list_active_workflow_runs_for_repo, list_all_waiting_gate_steps,
+    list_all_workflow_runs, list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
     list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status, list_workflow_runs,
     list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
     list_workflow_runs_filtered, list_workflow_runs_filtered_paginated,
     list_workflow_runs_for_repo, list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
-    list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_history,
-    resolve_run_context, ticket_search_text, RunListFlags, WorkflowRunListFilter,
+    list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_histories,
+    load_workflow_history, plan_estimates_of_steps, resolve_run_context, run_list_slugs,
+    ticket_search_text, HistoriesAndWaits, ListSteps, RunListFlags, RunListSlugs,
+    WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{
     failed_root_runs_since, get_run_tree_unenriched, get_workflow_run_unenriched, queue_root_runs,
@@ -164,6 +166,8 @@ pub use manager::steps::{
     set_step_output_file, set_step_parallel_group, set_step_subprocess_pid,
     supersede_waiting_gates, update_step_child_run_id, update_step_status, update_step_status_full,
 };
+#[cfg(test)]
+pub(crate) use manager::wait::person_gates_in_tree;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
     list_person_waiting_gates, open_gates, wait_for_workflow_run,
@@ -171,8 +175,8 @@ pub use manager::wait::{
     WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
-    person_gates_in_tree, person_gates_outside, waiting_gates_in_tree, ANCESTORS_CTE,
-    DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+    person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, AncestorRow, RunAncestry,
+    TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{

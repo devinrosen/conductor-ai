@@ -109,6 +109,12 @@ impl WorkflowHistory {
         }
     }
 
+    /// The completed runs it was built from, newest first.
+    #[cfg(test)]
+    pub(crate) fn timelines(&self) -> &[CompletedRunTimeline] {
+        &self.timelines
+    }
+
     /// Per-step estimates from these runs.
     pub fn step_estimates(&self) -> &StepEstimates {
         &self.step_estimates

@@ -7,7 +7,7 @@
 //! - [`run_usage_limit`]: a run that failed on a usage limit and can resume later (#3492).
 //!
 //! Both are read where the wait is built: [`crate::queue::QueueItemSource`] for an item and
-//! [`crate::queue::RunWaits`] for a run, so each thing gets one wait.
+//! [`crate::queue::RunPage`] for a run, so each thing gets one wait.
 
 use chrono::{DateTime, Utc};
 
