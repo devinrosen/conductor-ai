@@ -162,8 +162,6 @@ struct AgentRow {
     prompt: String,
     started_at: Option<DateTime<Utc>>,
     usage: Usage,
-    /// Whether the row has a cost. `usage.cost_usd` is 0 without one.
-    has_cost: bool,
 }
 
 fn parse_ts(s: Option<&str>) -> Option<DateTime<Utc>> {
@@ -302,7 +300,6 @@ fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
             cache_creation_input_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
             agent_runs: 1,
         },
-        has_cost: cost_usd.is_some(),
     })
 }
 
