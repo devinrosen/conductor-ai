@@ -39,7 +39,8 @@
 //! The runner checks that each new ticket is ready ([`check`], #3872): one that isn't is parked as
 //! not ready with its questions, until it changes or a person starts it anyway
 //! ([`approve_item`]). `queue recheck` checks any ticket that hasn't started again ([`recheck`],
-//! #4303).
+//! #4303). `queue answer` posts the answer to a held ticket's questions, syncs the ticket and
+//! checks it again in one call ([`answer`], #4519).
 //!
 //! After a merge into a base, the other `approved` items on that base get the new base merged
 //! in and built before their turn ([`base_check`], #3934), and one that conflicts or no longer
@@ -97,6 +98,7 @@ use crate::workflow::{
 
 pub mod actor;
 pub mod after;
+pub mod answer;
 pub mod already_fixed;
 pub mod assignments;
 pub mod base_check;
@@ -149,6 +151,10 @@ pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
+pub use answer::{
+    answer_item, answer_item_at, AnswerGithub, AnswerOutcome, AnswerRefusal, AnswerRefusalReason,
+    AnswerStep, AnswerUnfinished, GhAnswerGithub,
+};
 pub use change::{
     add_items, add_items_at, add_items_checked, add_items_waiting, clear, clear_fixing,
     drop_pause_exceptions, mark_fixing, move_items_to, pause_queue, pause_queue_reporting,

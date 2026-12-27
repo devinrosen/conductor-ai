@@ -715,6 +715,30 @@ pub enum QueueCommands {
         #[command(flatten)]
         actor: ActorArg,
     },
+    /// Answer a ticket its ready check held as not ready, in one command: post the text as a
+    /// comment on its GitHub issue with the `gh` account in use, sync the issue (its comments are
+    /// read live, its "blocked by" links and the state of each blocker are stored, and each blocker
+    /// that is a synced ticket is read again), then check it again as `queue recheck` does.
+    /// Refused, posting nothing, for a ticket that isn't held as not ready, one that isn't a GitHub
+    /// issue, an empty text, a text that names a private registered repo (as `github check-text`
+    /// finds it) and whatever `queue recheck` refuses; an agent needs `answer_holds`. If the sync or
+    /// the check fails after the post, the comment stays: the error says it was posted and which
+    /// command to run next, so don't post it again
+    #[command(group = clap::ArgGroup::new("text")
+        .required(true)
+        .args(["body", "body_file"]))]
+    Answer {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+        /// The answer to post
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the answer from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        actor: ActorArg,
+    },
     /// The device suites on a base branch (`[queue.branch_suites]` in the repo's
     /// `.conductor/pipeline.toml`): the setting, the merges counted since the last good commit,
     /// the run going on, the last run and its result, and the hold of the queue's merges after
@@ -3203,6 +3227,40 @@ mod tests {
         match queue_command(&["recheck", "alpha#7"]) {
             QueueCommands::Recheck { ticket, .. } => assert_eq!(ticket, "alpha#7"),
             _ => panic!("expected recheck"),
+        }
+    }
+
+    #[test]
+    fn test_queue_answer_parses() {
+        match queue_command(&["answer", "alpha#7", "--body", "Use v2."]) {
+            QueueCommands::Answer {
+                ticket,
+                body,
+                body_file,
+                ..
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(body.as_deref(), Some("Use v2."));
+                assert_eq!(body_file, None);
+            }
+            _ => panic!("expected answer"),
+        }
+        match queue_command(&["answer", "alpha#7", "--body-file", "-"]) {
+            QueueCommands::Answer {
+                body, body_file, ..
+            } => {
+                assert_eq!(body, None);
+                assert_eq!(body_file, Some(std::path::PathBuf::from("-")));
+            }
+            _ => panic!("expected answer"),
+        }
+        // Exactly one of the two.
+        for args in [
+            &["queue", "answer", "alpha#7"][..],
+            &["queue", "answer", "alpha#7", "--body", "a", "--body-file", "f"][..],
+        ] {
+            let args = std::iter::once("conductor").chain(args.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err());
         }
     }
 

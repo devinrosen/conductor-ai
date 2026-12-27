@@ -302,6 +302,38 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 crate::queue_host::recheck(conn, config, &ticket, actor)?
             )
         }
+        QueueCommands::Answer {
+            ticket,
+            body,
+            body_file,
+            actor,
+        } => {
+            let text = match (body, body_file) {
+                (Some(body), _) => body,
+                (None, Some(path)) if path.as_os_str() == "-" => {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                        .context("reading the answer from stdin")?;
+                    text
+                }
+                (None, Some(path)) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading the answer from {}", path.display()))?,
+                (None, None) => bail!("give the answer with --body or --body-file"),
+            };
+            let visibility = conductor_core::private_names::GhVisibility::default_cache();
+            println!(
+                "{}",
+                crate::queue_host::answer(
+                    conn,
+                    config,
+                    &ticket,
+                    &text,
+                    actor.caller(config),
+                    &queue::GhAnswerGithub,
+                    &visibility
+                )?
+            )
+        }
         QueueCommands::BranchSuites {
             repo,
             base,

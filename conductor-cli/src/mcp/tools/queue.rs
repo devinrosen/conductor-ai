@@ -544,6 +544,33 @@ pub(super) fn tool_queue_recheck(
     }
 }
 
+/// Answer a ticket its ready check held as not ready (#4519): post the text on its GitHub issue,
+/// sync the issue and its blockers, and check it again. Same path as `conductor queue answer`.
+pub(super) fn tool_queue_answer(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let visibility = conductor_core::private_names::GhVisibility::default_cache();
+    answer_with(conductor, args, &queue::GhAnswerGithub, &visibility)
+}
+
+/// [`tool_queue_answer`] with GitHub and the repos' visibilities from `github` and `visibility`.
+fn answer_with(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    github: &dyn queue::AnswerGithub,
+    visibility: &dyn conductor_core::private_names::VisibilitySource,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    let body = require_arg!(args, "body");
+    let caller = Caller::agent(&conductor.config);
+    let (conn, config) = (&conductor.conn, &conductor.config);
+    match crate::queue_host::answer(conn, config, ticket, body, caller, github, visibility) {
+        Ok(message) => tool_ok(message),
+        Err(e) => anyhow_err(&e),
+    }
+}
+
 /// The device suites on a base branch (#4491): show their state, run them again (`action` run)
 /// or lift the hold (`action` accept, which an agent is refused). Same path as `conductor queue
 /// branch-suites`.
@@ -2219,6 +2246,57 @@ mod tests {
         conductor_core::test_helpers::set_watch_mode(&c.conn, "night");
         assert!(text(&recheck()).contains("Checking alpha#1 again"));
         assert_eq!(check(), Some(CheckState::Due));
+    }
+
+    /// [`queue::AnswerGithub`] that only counts its calls.
+    #[derive(Default)]
+    struct CountingGithub {
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl queue::AnswerGithub for CountingGithub {
+        fn post_comment(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Option<String>> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(None)
+        }
+
+        fn fetch_issue(&self, _: &str, _: &str, number: i64) -> Result<TicketInput> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(make_ticket(&number.to_string(), "ticket"))
+        }
+    }
+
+    #[test]
+    fn an_agents_answer_needs_answer_holds_and_posts_nothing_when_refused() {
+        use conductor_core::private_names::FixedVisibility;
+        use conductor_core::queue::CheckState;
+        use conductor_core::test_helpers::queue_fixture as fx;
+        let (_f, c) = seeded();
+        let item = queue::insert_item(&c.conn, "r1", "1");
+        queue::edit_item(&c.conn, &item, |item| {
+            item.check = Some(fx::check(CheckState::Held));
+        })
+        .unwrap();
+        let github = CountingGithub::default();
+        let call = json!({"ticket": "alpha#1", "body": "Use the v2 API."});
+
+        conductor_core::test_helpers::set_watch_mode(&c.conn, "off");
+        let refused = answer_with(&c, &args(call), &github, &FixedVisibility::default());
+        let refused = agent_refusal(&refused);
+        assert!(refused.contains("`answer_holds`"), "{refused}");
+        assert_eq!(github.calls.get(), 0, "nothing is posted");
+        let check = queue::get_item(&c.conn, &item).unwrap().check_state();
+        assert_eq!(check, Some(CheckState::Held), "a refusal changes nothing");
+
+        // Both arguments are required.
+        let missing = answer_with(
+            &c,
+            &args(json!({"ticket": "alpha#1"})),
+            &github,
+            &FixedVisibility::default(),
+        );
+        assert!(err_text(&missing).contains("body"), "{}", err_text(&missing));
+        assert_eq!(github.calls.get(), 0);
     }
 
     #[test]

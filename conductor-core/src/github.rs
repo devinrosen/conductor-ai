@@ -1349,6 +1349,55 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
     })
 }
 
+/// Post `body` as a comment on a GitHub issue with the `gh` account in use (`queue answer`,
+/// #4519). The body goes on stdin (`--body-file -`), so its length and quoting don't matter.
+/// Returns the comment's URL when `gh` printed one.
+pub fn comment_on_issue(
+    owner: &str,
+    repo: &str,
+    issue_number: &str,
+    body: &str,
+) -> Result<Option<String>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let repo_slug = repo_slug(owner, repo);
+    let args = [
+        "issue",
+        "comment",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--body-file",
+        "-",
+    ];
+    let mut child = build_gh_cmd(&args, None)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(body.as_bytes())
+            .map_err(|e| ConductorError::TicketSync(format!("writing the comment to gh: {e}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
+    if !output.status.success() {
+        return Err(ConductorError::TicketSync(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let url = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://"))
+        .map(str::to_string);
+    Ok(url)
+}
+
 /// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
 pub fn close_issue_with_comment(
     owner: &str,
