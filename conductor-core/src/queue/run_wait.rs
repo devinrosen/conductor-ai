@@ -646,8 +646,7 @@ mod tests {
             run(&conn, &format!("{id}-kid"), "review", "running", Some(id));
         }
         let e = queue_item(&conn, "5", "merging", Some("e1"), Some("me"));
-        crate::queue::edit_item(&conn, &e, |item| item.prepare_run_id = Some("pe".into()))
-            .unwrap();
+        crate::queue::edit_item(&conn, &e, |item| item.prepare_run_id = Some("pe".into())).unwrap();
         // An item whose run has no row yet, and a finished item.
         let ghost = queue_item(&conn, "6", "running", Some("ghost"), None);
         run(&conn, "g1", "ticket-to-pr", "completed", None);
