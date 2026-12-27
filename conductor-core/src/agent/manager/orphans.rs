@@ -650,7 +650,11 @@ mod tests {
                 .with_timezone(&chrono::Utc);
 
             let now = started - Duration::seconds(before);
-            assert_eq!(mgr.reap_orphaned_runs_at(now).unwrap(), 1, "{before}s before");
+            assert_eq!(
+                mgr.reap_orphaned_runs_at(now).unwrap(),
+                1,
+                "{before}s before"
+            );
             let updated = mgr.get_run(&run.id).unwrap().unwrap();
             assert_eq!(updated.status, AgentRunStatus::Failed);
             assert!(updated
