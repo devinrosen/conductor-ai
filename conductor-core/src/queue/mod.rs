@@ -179,6 +179,8 @@ pub use readiness::{
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use reads::QueueReads;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use recap::queue_recap_before;
 pub use recap::{
     format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
     RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
