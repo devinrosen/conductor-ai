@@ -48,7 +48,7 @@ use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
-use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus};
+use crate::workflow::{WaitingOn, WorkflowRunStatus, WorkflowStepStatus, ROOTS_TREE_CTE};
 
 /// What a retry does with a failed item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,31 +784,24 @@ pub fn gate_note_in(conn: &Connection, run_id: &str) -> Result<Option<GateNote>>
 /// [`gate_note_in`] for the trees of many runs, in one query: run ID → its note. A run with
 /// none is absent.
 fn gate_notes_in(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, GateNote>> {
-    let mut roots: Vec<&str> = run_ids.to_vec();
-    roots.sort_unstable();
-    roots.dedup();
+    let roots = crate::db::unique_ids(run_ids.iter().copied());
     if roots.is_empty() {
         return Ok(HashMap::new());
     }
-    let roots =
-        serde_json::to_string(&roots).map_err(|e| ConductorError::Workflow(e.to_string()))?;
+    let roots = crate::db::json_ids(&roots)?;
     // Each tree keeps its root. The steps are looked up by run, the tree's runs first (`CROSS
     // JOIN` keeps that order), not by status, name or gate type (#4339).
     let rows: Vec<(String, Option<String>, Option<String>)> = crate::db::query_collect(
         conn,
-        "WITH RECURSIVE tree(root, id, depth) AS (
-           SELECT value, value, 0 FROM json_each(:roots)
-           UNION ALL
-           SELECT t.root, r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         )
+        &format!(
+            "{ROOTS_TREE_CTE}
          SELECT t.root, s.gate_prompt, s.gate_feedback FROM tree t
          CROSS JOIN workflow_run_steps s
          WHERE s.workflow_run_id = t.id \
            AND +s.step_name = :gate AND +s.gate_type = :gate AND +s.status = 'failed' \
            AND s.gate_approved_by IS NOT NULL \
-         ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC",
+         ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC"
+        ),
         named_params! { ":roots": roots, ":gate": NOTE_GATE },
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -868,14 +861,10 @@ pub(super) fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<
 /// The source of each of the tickets `ids`, in one query: ticket ID → source. A ticket whose
 /// row is gone is absent.
 fn ticket_source_types(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids = serde_json::to_string(ids).map_err(|e| ConductorError::Workflow(e.to_string()))?;
-    let rows: Vec<(String, String)> = crate::db::query_collect(
+    let rows: Vec<(String, String)> = crate::db::query_by_ids(
         conn,
         "SELECT id, source_type FROM tickets WHERE id IN (SELECT value FROM json_each(:ids))",
-        named_params! { ":ids": ids },
+        ids,
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(rows.into_iter().collect())
@@ -1057,14 +1046,10 @@ fn has_worktree(conn: &Connection, item: &QueueItem) -> Result<bool> {
 
 /// Which of the worktrees `ids` are still in the database, in one query.
 fn existing_worktrees(conn: &Connection, ids: &[&str]) -> Result<HashSet<String>> {
-    if ids.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let ids = serde_json::to_string(ids).map_err(|e| ConductorError::Workflow(e.to_string()))?;
-    let rows: Vec<String> = crate::db::query_collect(
+    let rows: Vec<String> = crate::db::query_by_ids(
         conn,
         "SELECT id FROM worktrees WHERE id IN (SELECT value FROM json_each(:ids))",
-        named_params! { ":ids": ids },
+        ids,
         |r| r.get(0),
     )?;
     Ok(rows.into_iter().collect())

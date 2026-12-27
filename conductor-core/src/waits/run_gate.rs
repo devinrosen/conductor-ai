@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use rusqlite::{named_params, Connection};
 
-use crate::error::{ConductorError, Result};
+use crate::error::Result;
 use crate::queue::live_run_ids;
 use crate::workflow::manager::wait::preceding_step_outputs;
 use crate::workflow::{person_gates_outside, WorkflowRunStep};
@@ -105,78 +105,28 @@ pub(crate) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
 }
 
 /// [`root_run_id`] of each of `run_ids`, in one query: run ID → its root. A run that isn't
-/// found is absent, and is its own root.
+/// found is absent, and is its own root. The one walk up a tree: the runs with their ancestors
+/// are read by [`crate::workflow::get_runs_with_ancestors`] and followed by [`root_in`].
 pub(crate) fn roots_of(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, String>> {
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids =
-        serde_json::to_string(run_ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
-    // Each walk keeps the run it started from; the deepest row of a walk is the root (SQLite
-    // takes the bare `id` from the row of `MAX(depth)`).
-    crate::db::query_collect(
-        conn,
-        "WITH RECURSIVE up(start, id, parent, depth) AS (
-           SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs
-           WHERE id IN (SELECT value FROM json_each(:ids))
-           UNION ALL
-           SELECT u.start, r.id, r.parent_workflow_run_id, u.depth + 1
-           FROM workflow_runs r JOIN up u ON r.id = u.parent
-           WHERE u.depth < 64
-         )
-         SELECT start, id, MAX(depth) FROM up GROUP BY start",
-        named_params! { ":ids": ids },
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )
-    .map(|rows| rows.into_iter().collect())
+    let runs = crate::workflow::get_runs_with_ancestors(conn, run_ids)?;
+    Ok(run_ids
+        .iter()
+        .filter(|id| runs.contains_key(**id))
+        .map(|id| (id.to_string(), root_in(&runs, id)))
+        .collect())
 }
 
-/// The root of each of `run_ids`' trees, as [`root_run_id`] has it, by run ID, with one query for
-/// them all. A run that isn't found is its own root.
+/// [`roots_of`] for each of `run_ids`, by run ID, with a run that isn't found as its own root.
 pub(crate) fn root_run_ids(
     conn: &Connection,
     run_ids: &[String],
 ) -> Result<HashMap<String, String>> {
-    let mut roots: HashMap<String, (i64, String)> = run_ids
-        .iter()
-        .map(|id| (id.clone(), (-1, id.clone())))
-        .collect();
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
+    let ids: Vec<&str> = run_ids.iter().map(String::as_str).collect();
+    let mut roots = roots_of(conn, &ids)?;
+    for id in run_ids {
+        roots.entry(id.clone()).or_insert_with(|| id.clone());
     }
-    let ids = serde_json::json!(run_ids).to_string();
-    // `CROSS JOIN` keeps the order of the tables, so each step up is a primary key lookup.
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE up(start, id, parent, depth) AS (
-           SELECT j.value, r.id, r.parent_workflow_run_id, 0
-           FROM json_each(:ids) j CROSS JOIN workflow_runs r ON r.id = j.value
-           UNION ALL
-           SELECT up.start, r.id, r.parent_workflow_run_id, up.depth + 1
-           FROM up CROSS JOIN workflow_runs r ON r.id = up.parent
-           WHERE up.depth < 64
-         )
-         SELECT start, id, depth FROM up",
-    )?;
-    let rows = stmt
-        .query_map(named_params! { ":ids": ids }, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (start, id, depth) in rows {
-        if let Some(root) = roots.get_mut(&start) {
-            if depth > root.0 {
-                *root = (depth, id);
-            }
-        }
-    }
-    Ok(roots
-        .into_iter()
-        .map(|(start, (_, root))| (start, root))
-        .collect())
+    Ok(roots)
 }
 
 /// The person request for the gate `step`, in a run of `workflow_name`, asked of `subject`.

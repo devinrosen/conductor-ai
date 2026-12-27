@@ -582,6 +582,21 @@ pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     Ok(views(Stores::on(conn)?.open_rows(conn)?))
 }
 
+/// `items` by ID.
+pub(crate) fn items_by_id(
+    items: impl IntoIterator<Item = QueueItem>,
+) -> HashMap<String, QueueItem> {
+    items
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect()
+}
+
+/// The live items by ID: [`list_live_items`] as a map.
+pub(crate) fn live_items_by_id(conn: &Connection) -> Result<HashMap<String, QueueItem>> {
+    Ok(items_by_id(list_live_items(conn)?))
+}
+
 /// The done items that were last updated at or after `since`, in queue order: the history is
 /// filtered in SQL, so the read is bounded by `since` and not by the whole history.
 pub(crate) fn list_done_since(

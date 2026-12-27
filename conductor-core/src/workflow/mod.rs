@@ -174,7 +174,7 @@ pub use manager::wait::{
 };
 pub(crate) use manager::wait::{
     person_gates_in_tree, person_gates_outside, waiting_gates_in_tree, waiting_gates_in_trees,
-    ANCESTORS_CTE, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+    ANCESTORS_CTE, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, ROOTS_TREE_CTE, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{

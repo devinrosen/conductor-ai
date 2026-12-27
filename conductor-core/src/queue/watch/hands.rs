@@ -14,14 +14,14 @@
 //! A request outside the queue has no watcher, so it is always the person's. [`decide_handling`]
 //! is the rule over the facts, and [`handling_for`] reads them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::authorize::{decide, repo_policy, AgentAction, RefusedBy};
-use super::modes::{current_mode, WatchModeStatus};
+use super::modes::{current_mode, GateKind, WatchModeStatus};
 use super::watchers::{agent_watches, QueueWatch};
 use crate::config::Config;
 use crate::error::Result;
@@ -213,16 +213,26 @@ pub fn decide_handling(f: &HandlingFacts<'_>, now: DateTime<Utc>) -> AgentHandli
     }
 }
 
+/// The reasons of gates whose source read them with the gate (#4494), by the gate's step ID: what
+/// an agent answering the gate has to give, as `reasons_with_preceding` gives it (`None`: the gate
+/// asks for none). A crate-internal carrier next to the requests, so the public request has no
+/// hidden field.
+pub(crate) type KnownGateReasons = HashMap<String, Option<BTreeSet<GateKind>>>;
+
 /// The agent's action that answers each of `requests`, in their order: a gate's answer with the
 /// reasons it asks for, a sign-off, a retry or a recheck. `None` for one only a person answers.
 /// The gates' steps, runs and the outputs before them are read in three queries for all of them,
 /// for the gates whose requests don't carry their reasons.
-fn actions_for(conn: &Connection, requests: &[&PersonRequest]) -> Result<Vec<Option<AgentAction>>> {
+fn actions_for(
+    conn: &Connection,
+    requests: &[&PersonRequest],
+    known: &KnownGateReasons,
+) -> Result<Vec<Option<AgentAction>>> {
     // A gate whose source read its reasons with it needs no lookup (#4494).
     let gates: Vec<_> = requests
         .iter()
-        .filter(|r| r.known_gate_reasons().is_none())
         .filter_map(|r| r.gate.as_ref())
+        .filter(|g| !known.contains_key(&g.step_id))
         .collect();
     let step_ids: Vec<&str> = gates.iter().map(|g| g.step_id.as_str()).collect();
     let run_ids: Vec<&str> = gates.iter().map(|g| g.run_id.as_str()).collect();
@@ -239,7 +249,7 @@ fn actions_for(conn: &Connection, requests: &[&PersonRequest]) -> Result<Vec<Opt
         .iter()
         .map(|request| {
             if let Some(gate) = &request.gate {
-                if let Some(reasons) = request.known_gate_reasons() {
+                if let Some(reasons) = known.get(&gate.step_id) {
                     return Some(AgentAction::Gate {
                         reasons: reasons.clone(),
                     });
@@ -293,10 +303,21 @@ pub fn handling_in_mode(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<Vec<AgentHandling>> {
-    handling_with_items(conn, config, mode, requests, now, alive, None)
+    handling_with_items(
+        conn,
+        config,
+        mode,
+        requests,
+        now,
+        alive,
+        None,
+        &KnownGateReasons::new(),
+    )
 }
 
-/// [`handling_in_mode`], with the live queue items by ID when the caller read them already.
+/// [`handling_in_mode`], with the live queue items by ID and the reasons of the gates when the
+/// caller read them already.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handling_with_items(
     conn: &Connection,
     config: &Config,
@@ -305,6 +326,7 @@ pub(crate) fn handling_with_items(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
     live: Option<&HashMap<String, QueueItem>>,
+    known: &KnownGateReasons,
 ) -> Result<Vec<AgentHandling>> {
     let watches = agent_watches(conn, now, alive)?;
     let in_queue: Vec<&PersonRequest> = requests
@@ -320,14 +342,11 @@ pub(crate) fn handling_with_items(
             &read
         }
         None => {
-            read = crate::queue::store::list_live_items(conn)?
-                .into_iter()
-                .map(|item| (item.id.clone(), item))
-                .collect();
+            read = crate::queue::store::live_items_by_id(conn)?;
             &read
         }
     };
-    let mut actions = actions_for(conn, &in_queue)?.into_iter();
+    let mut actions = actions_for(conn, &in_queue, known)?.into_iter();
     let mut policies: HashMap<String, (Option<String>, AgentPolicy)> = HashMap::new();
     let mut out = Vec::with_capacity(requests.len());
     for request in requests {

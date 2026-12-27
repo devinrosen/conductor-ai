@@ -5,13 +5,13 @@ use runkon_stats::Interval;
 use rusqlite::{named_params, OptionalExtension};
 
 use crate::config::Config;
-use crate::db::{query_collect, sql_placeholders};
+use crate::db::{query_by_ids, query_collect, sql_placeholders};
 use crate::error::{ConductorError, Result};
 
 use super::helpers::{
     row_to_conductor_run, row_to_workflow_run, row_to_workflow_step, waiting_gate_step_row_mapper,
 };
-use super::wait::RUN_TREE_CTE;
+use super::wait::{ANCESTORS_OF_CTE, RUN_TREE_CTE};
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, FAILED_OR_STOPPED_SQL, RUN_COLUMNS,
     STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL,
@@ -238,18 +238,13 @@ pub(crate) fn get_workflow_runs_unenriched(
     conn: &Connection,
     ids: &[&str],
 ) -> Result<HashMap<String, ConductorWorkflowRun>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids =
-        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
-    let runs = query_collect(
+    let runs = query_by_ids(
         conn,
         &format!(
             "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
              WHERE id IN (SELECT value FROM json_each(:ids))"
         ),
-        named_params! { ":ids": ids },
+        ids,
         row_to_conductor_run,
     )?;
     Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
@@ -262,26 +257,14 @@ pub(crate) fn get_runs_with_ancestors(
     conn: &Connection,
     ids: &[&str],
 ) -> Result<HashMap<String, ConductorWorkflowRun>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids =
-        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
-    let runs = query_collect(
+    let runs = query_by_ids(
         conn,
         &format!(
-            "WITH RECURSIVE up(id, parent, depth) AS (
-               SELECT id, parent_workflow_run_id, 0 FROM workflow_runs
-               WHERE id IN (SELECT value FROM json_each(:ids))
-               UNION
-               SELECT r.id, r.parent_workflow_run_id, u.depth + 1
-               FROM workflow_runs r JOIN up u ON r.id = u.parent
-               WHERE u.depth < 64
-             )
+            "{ANCESTORS_OF_CTE}
              SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
              WHERE id IN (SELECT id FROM up)"
         ),
-        named_params! { ":ids": ids },
+        ids,
         row_to_conductor_run,
     )?;
     Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
@@ -688,19 +671,14 @@ pub(crate) fn get_steps_by_ids(
     conn: &Connection,
     ids: &[&str],
 ) -> Result<HashMap<String, WorkflowRunStep>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let ids =
-        serde_json::to_string(ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
-    let steps = query_collect(
+    let steps = query_by_ids(
         conn,
         &format!(
             "{} \
                  WHERE s.id IN (SELECT value FROM json_each(:ids))",
             *STEP_SELECT_EXPANDED
         ),
-        named_params! { ":ids": ids },
+        ids,
         row_to_workflow_step,
     )?;
     Ok(steps

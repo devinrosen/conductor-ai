@@ -30,6 +30,7 @@ use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{item_slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
+use super::watch::{GateKind, KnownGateReasons};
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
 };
@@ -1180,6 +1181,9 @@ pub(super) struct ItemFacts {
     pub(super) waiting_for_slot: Option<WaitingForSlot>,
     pub(super) retry: Option<RetryPlan>,
     pub(super) person_request: Option<PersonRequest>,
+    /// The reasons of the person request's gate, by the gate's step ID, when the lookup of the
+    /// gate read them with it (#4494).
+    pub(super) gate_reasons: Option<(String, Option<std::collections::BTreeSet<GateKind>>)>,
     pub(super) run_status: Option<WorkflowRunStatus>,
 }
 
@@ -1203,6 +1207,7 @@ pub(super) fn item_facts(
         waiting_for_slot: waiting_for_slot(conn, item),
         retry,
         person_request,
+        gate_reasons: None,
         run_status: own_run_status(conn, item),
     })
 }
@@ -1245,24 +1250,25 @@ pub(super) fn request_facts(
             let waiting_gate = gate.map(|g| g.summary.clone());
             let retry = plans.remove(&item.id).flatten();
             let person_request =
-                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now).map(
-                    |request| match (gate, &request.gate) {
-                        // What an agent answering the gate has to give, read here with the
-                        // gate, so the handling of the request needn't read it again (#4494).
-                        (Some(g), Some(_)) => request.with_gate_reasons(
-                            crate::waits::gate_kind::reasons_with_preceding(
-                                &g.step,
-                                &g.summary.workflow_name,
-                                &g.preceding,
-                            ),
-                        ),
-                        _ => request,
-                    },
-                );
+                person_request(item, waiting_gate.as_ref(), kind, retry.as_ref(), now);
+            // What an agent answering the gate has to give, read here with the gate, so the
+            // handling of the request needn't read it again (#4494).
+            let gate_reasons = match (gate, person_request.as_ref().and_then(|r| r.gate.as_ref())) {
+                (Some(g), Some(_)) => Some((
+                    g.step.id.clone(),
+                    crate::waits::gate_kind::reasons_with_preceding(
+                        &g.step,
+                        &g.summary.workflow_name,
+                        &g.preceding,
+                    ),
+                )),
+                _ => None,
+            };
             let facts = ItemFacts {
                 waiting_gate,
                 retry,
                 person_request,
+                gate_reasons,
                 ..ItemFacts::default()
             };
             (item.id.clone(), facts)
@@ -1275,21 +1281,27 @@ pub(super) fn request_facts(
 /// however many items there are. An item whose run is paused (#3911) asks nobody, by runkon's
 /// own rule ([`runkon_queue::wait_for`]); one whose runs can't be read is shown as not paused,
 /// as runkon shows it.
+///
+/// The reasons of the requests' gates are given too, as far as the lookup read them with the gates.
 pub(crate) fn open_requests(
     conn: &Connection,
     rows: &[Row],
     now: DateTime<Utc>,
-) -> Vec<(String, PersonRequest)> {
+) -> (Vec<(String, PersonRequest)>, KnownGateReasons) {
     let (paused, runs) = paused_items(conn, rows, now);
     let items: Vec<&QueueItem> = rows.iter().map(|row| &row.view).collect();
     let mut facts = request_facts(conn, &items, now, runs.as_ref());
-    rows.iter()
+    let mut reasons = KnownGateReasons::new();
+    let requests = rows
+        .iter()
         .filter(|row| !paused.contains(row.view.id.as_str()))
         .filter_map(|row| {
-            let request = facts.remove(&row.view.id)?.person_request?;
-            Some((row.view.id.clone(), request))
+            let facts = facts.remove(&row.view.id)?;
+            reasons.extend(facts.gate_reasons);
+            Some((row.view.id.clone(), facts.person_request?))
         })
-        .collect()
+        .collect();
+    (requests, reasons)
 }
 
 /// The items of `rows` whose run of their current phase is paused at `now`, as runkon's list
@@ -1311,13 +1323,11 @@ fn paused_items<'r>(
         } => Some(run_id.as_str()),
         _ => None,
     };
-    let mut run_ids: Vec<&str> = rows
-        .iter()
-        .flat_map(|row| [phase_run(row), row.view.workflow_run_id.as_deref()])
-        .flatten()
-        .collect();
-    run_ids.sort_unstable();
-    run_ids.dedup();
+    let run_ids = crate::db::unique_ids(
+        rows.iter()
+            .flat_map(|row| [phase_run(row), row.view.workflow_run_id.as_deref()])
+            .flatten(),
+    );
     if run_ids.is_empty() {
         return (Default::default(), None);
     }

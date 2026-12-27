@@ -16,6 +16,8 @@
 //! [`NeedsPerson`](super::NeedsPerson), [`QueueWaitCause`](super::QueueWaitCause) and the colours
 //! of `queue status` derive from the person request, so they agree with this source.
 
+use std::cell::RefCell;
+
 use chrono::{DateTime, Utc};
 use runkon_queue::Wait as RunkonWait;
 use rusqlite::Connection;
@@ -26,6 +28,7 @@ use super::pause::QueuePause;
 use super::readiness::{open_requests, snapshot, StatusEntry, WaitingOn};
 use super::runner::RunnerStatus;
 use super::store::{Row, Stores};
+use super::watch::KnownGateReasons;
 use super::{QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::Result;
@@ -326,6 +329,8 @@ pub(crate) fn item_waits(
 pub struct QueueItemSource<'a> {
     config: &'a Config,
     read: Read<'a>,
+    /// Where a [`Read::Requests`] source leaves the reasons of the requests' gates.
+    reasons: Option<&'a RefCell<KnownGateReasons>>,
 }
 
 /// What a [`QueueItemSource`] reads.
@@ -343,16 +348,23 @@ impl<'a> QueueItemSource<'a> {
         Self {
             config,
             read: Read::Full,
+            reasons: None,
         }
     }
 
     /// A source of the person requests only, the same ones [`Self::new`]'s gives, without what
     /// only a resource wait needs (#4494): the read a person's list makes. `rows` are the open
-    /// rows, when the caller read them already.
-    pub(crate) fn requests_only(config: &'a Config, rows: Option<&'a [Row]>) -> Self {
+    /// rows, when the caller read them already. The reasons of the requests' gates, as far as
+    /// they are read with the gates, are added to `reasons`.
+    pub(crate) fn requests_only(
+        config: &'a Config,
+        rows: Option<&'a [Row]>,
+        reasons: &'a RefCell<KnownGateReasons>,
+    ) -> Self {
         Self {
             config,
             read: Read::Requests(rows),
+            reasons: Some(reasons),
         }
     }
 }
@@ -379,7 +391,11 @@ impl WaitSource for QueueItemSource<'_> {
                 &read
             }
         };
-        Ok(open_requests(conn, rows, Utc::now())
+        let (requests, reasons) = open_requests(conn, rows, Utc::now());
+        if let Some(sink) = self.reasons {
+            sink.borrow_mut().extend(reasons);
+        }
+        Ok(requests
             .into_iter()
             .map(|(id, request)| (Subject::QueueItem { id }, Wait::Person(request)))
             .collect())

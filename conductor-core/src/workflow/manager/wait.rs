@@ -284,6 +284,28 @@ pub(crate) const ANCESTORS_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS 
            WHERE u.depth < 64
          )";
 
+/// Recursive CTE yielding `tree(root, id, depth)` for each run of the JSON array `:roots` and all
+/// its descendant runs, each row with the root it came from (depth 0 is the root itself).
+/// Depth-guarded against a cyclic parent chain: [`RUN_TREE_CTE`] for many roots.
+pub(crate) const ROOTS_TREE_CTE: &str = "WITH RECURSIVE tree(root, id, depth) AS (
+           SELECT value, value, 0 FROM json_each(:roots)
+           UNION ALL
+           SELECT t.root, r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
+         )";
+
+/// Recursive CTE yielding `up(id, parent, depth)` for each run of the JSON array `:ids` and each
+/// of its ancestor runs (depth 0 is the run itself): [`ANCESTORS_CTE`] for many runs.
+pub(crate) const ANCESTORS_OF_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
+           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs
+           WHERE id IN (SELECT value FROM json_each(:ids))
+           UNION
+           SELECT r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
+         )";
+
 /// Signs of life in a run tree, from one query so every age shares one `now`.
 #[derive(Debug, Clone, Default)]
 struct Liveness {
@@ -656,27 +678,16 @@ pub(crate) fn person_gates_in_trees(
     conn: &Connection,
     roots: &[&str],
 ) -> Result<std::collections::HashMap<String, Vec<(crate::workflow::WorkflowRunStep, String)>>> {
-    let mut unique: Vec<&str> = Vec::with_capacity(roots.len());
-    for root in roots {
-        if !unique.contains(root) {
-            unique.push(root);
-        }
-    }
+    let unique = crate::db::unique_ids(roots.iter().copied());
     let mut out: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
     if unique.is_empty() {
         return Ok(out);
     }
-    let roots = serde_json::json!(unique).to_string();
+    let roots = crate::db::json_ids(&unique)?;
     // Each tree keeps its root, so one query serves them all. The steps are looked up by run,
     // the tree's runs first (`CROSS JOIN` keeps that order), and not by status (#4339).
     let sql = format!(
-        "WITH RECURSIVE tree(root, id, depth) AS (
-           SELECT value, value, 0 FROM json_each(:roots)
-           UNION ALL
-           SELECT t.root, r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         )
+        "{ROOTS_TREE_CTE}
          SELECT {cols}, r.workflow_name, r.target_label, t.root AS tree_root
          FROM tree t
          CROSS JOIN workflow_run_steps s
