@@ -14,6 +14,7 @@ mod commands;
 mod cost_cap;
 mod disk_hold;
 mod failures;
+mod finished_run;
 mod handoffs;
 mod holds;
 mod merged_cleanup;
@@ -1528,6 +1529,29 @@ impl Fixture {
     fn fail_step(&self, run_id: &str, step: &str, text: &str, ago_secs: i64) {
         self.end_run(run_id, "failed", "Step failed", ago_secs);
         self.ended_step(run_id, step, "failed", text);
+    }
+
+    /// End `run_id` as the verify workflow does when it is out of fixes (#4513): a completed
+    /// `verify` step that recorded `output`, then `fail-verify` failing with its context.
+    fn fail_verify(&self, run_id: &str, output: &serde_json::Value) {
+        crate::test_helpers::insert_test_step_output(
+            &self.conn,
+            &format!("{run_id}-verify"),
+            run_id,
+            "verify",
+            "script",
+            0,
+            "2026-01-01T00:00:00Z",
+            "[\"has_failures\"]",
+            &output.to_string(),
+        );
+        let context = output["context"].as_str().unwrap();
+        self.fail_step(
+            run_id,
+            "fail-verify",
+            &format!("Script 'fail-verify' exited with code 1\n{context}"),
+            0,
+        );
     }
 
     /// Give `run_id` a failed agent run whose text says that a usage limit was hit, with a reset an

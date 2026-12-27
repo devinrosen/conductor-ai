@@ -53,10 +53,10 @@ framework, before a route's own code runs: a malformed path, query string or JSO
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
 those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
-decide by its `code`, show its `message`, and find what it is about in `ids`. Seven queue routes \
+decide by its `code`, show its `message`, and find what it is about in `ids`. Eight queue routes \
 are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path \
 `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, and `close-as-fixed`, \
-`fix-from-note` and `recheck` of an item.";
+`fix-from-note`, `use-finished-run` and `recheck` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -92,6 +92,7 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         crate::routes::queue::get_queue_recap,
         crate::routes::queue::close_queue_item_as_fixed,
         crate::routes::queue::fix_queue_item_from_note,
+        crate::routes::queue::use_queue_item_finished_run,
         crate::routes::queue::recheck_queue_item,
         crate::routes::queue::put_watch_mode,
         // Which workflows use which pool; the pools themselves are runkon's, added below
@@ -353,13 +354,14 @@ each item as it was. Same as `conductor queue remove`."
         ("post", "/queue/{item}/retry") => {
             "\
 Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of \
-`park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or \
-`fix-from-note`. The queue runner picks the retry up; `runner_live` says \
+`park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed`, \
+`fix-from-note` or `use-finished-run`. The queue runner picks the retry up; `runner_live` says \
 whether one is there. `message` says for a person what the retry does and when the ticket starts, \
 as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Without an \
 option, a failed ticket run resumes from the recommended step, as `conductor queue retry` does; one \
 that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason, and nothing \
-changes: send the `start_over` entry's option to start it over."
+changes: send the `start_over` entry's option to start it over. So is one whose run completed \
+after the item was parked: `use-finished-run` takes it on from that run's result."
         }
         ("post", "/queue/{item}/after") => {
             "\
@@ -655,13 +657,14 @@ mod tests {
     }
 
     /// The queue's routes that are conductor's own.
-    const OWN_QUEUE_PATHS: [&str; 8] = [
+    const OWN_QUEUE_PATHS: [&str; 9] = [
         "/api/queue/milestone-report",
         "/api/queue/report",
         "/api/queue/trends",
         "/api/queue/recap",
         "/api/queue/{item_id}/close-as-fixed",
         "/api/queue/{item_id}/fix-from-note",
+        "/api/queue/{item_id}/use-finished-run",
         "/api/queue/{item_id}/recheck",
         "/api/queue/watch-mode",
     ];
@@ -930,7 +933,7 @@ mod tests {
             );
             changes += usize::from(op.method != "get");
         }
-        assert_eq!(changes, 17);
+        assert_eq!(changes, 18);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).
