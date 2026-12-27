@@ -1429,7 +1429,7 @@ both fields around its body before returning.
 | `gate_type` | TEXT | Gate variant |
 | `gate_prompt` | TEXT | Human-visible gate message |
 | `gate_timeout` | TEXT | Timeout duration string |
-| `gate_approved_by` | TEXT | Who approved the gate |
+| `gate_approved_by` | TEXT | Who approved the gate: a person's name, `agent for <user>` for an agent's CLI answer, `mcp` for the MCP tool's |
 | `gate_approved_at` | TEXT | ISO 8601 approval timestamp |
 | `gate_feedback` | TEXT | Human feedback text |
 | `fan_out_total` | INTEGER | Total items in the fan-out set (set at item collection) |
