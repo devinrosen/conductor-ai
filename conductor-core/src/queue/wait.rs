@@ -3442,7 +3442,7 @@ mod tests {
 
         let s = wait_since(&f, &first.cursor);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
-        assert_eq!(seen_listed(&s), [a.clone()]);
+        assert_eq!(seen_listed(&s), std::slice::from_ref(&a));
         assert_eq!(s.remaining, 3, "the seen item isn't left to run");
 
         let (s, polls) = wait_through(&f, since(&first.cursor), || {
