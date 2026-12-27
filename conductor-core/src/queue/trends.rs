@@ -396,10 +396,9 @@ fn compute(
 
     // One history for the report and the tickets' times, so each run is read once.
     let history = report::history(stores)?;
-    let report =
-        report_of(conn, &history, repo, milestone, found, now)?.ok_or_else(|| {
-            ConductorError::InvalidInput(report::nothing_to_report(&repo.slug, milestone))
-        })?;
+    let report = report_of(conn, &history, repo, milestone, found, now)?.ok_or_else(|| {
+        ConductorError::InvalidInput(report::nothing_to_report(&repo.slug, milestone))
+    })?;
     let merged: Vec<String> = found
         .tickets
         .iter()
