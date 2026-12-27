@@ -641,28 +641,22 @@ fn evaluate(
             cause,
             Some(QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady)
         );
-        let ignored = match ignores.check(conn, &item, waiting_gate.as_ref(), now)? {
-            Noted::No => false,
-            // An ignored failure that is being fixed needs nobody: it is as any other.
-            Noted::Yes => needs_person,
-            Noted::ButGate(gate) if on(QueueWaitEvent::Gate) => {
-                waiting_gate = Some(*gate);
-                false
-            }
-            Noted::ButGate(_) => true,
-        };
+        let ignored = set_aside(
+            ignores.check(conn, &item, waiting_gate.as_ref(), now)?,
+            needs_person,
+            false,
+            on(QueueWaitEvent::Gate),
+            &mut waiting_gate,
+        );
         // What the cursor reported is set aside the same way (#4517). An ignored item is handled
         // as ignored, and shown as seen too when the cursor reported it.
-        let seen_item = match seen.check(conn, &item, waiting_gate.as_ref(), now)? {
-            Noted::No => false,
-            Noted::Yes => needs_person,
-            Noted::ButGate(_) if ignored => needs_person,
-            Noted::ButGate(gate) if on(QueueWaitEvent::Gate) => {
-                waiting_gate = Some(*gate);
-                false
-            }
-            Noted::ButGate(_) => true,
-        };
+        let seen_item = set_aside(
+            seen.check(conn, &item, waiting_gate.as_ref(), now)?,
+            needs_person,
+            ignored,
+            on(QueueWaitEvent::Gate),
+            &mut waiting_gate,
+        );
         if !ignored && !seen_item && !held(&item) {
             remaining += usize::from(item_left_to_run(&item, now));
             // An item being fixed is left to run, but not for the runner (#3877). A settling one
@@ -1070,7 +1064,11 @@ fn wait_with(
         }
         if let Some(outcome) = outcome {
             let mut cursor = CursorBuilder::default();
-            for w in &items {
+            for w in items
+                .iter()
+                .chain(&evaluation.seen)
+                .chain(&evaluation.ignored)
+            {
                 match w.cause {
                     QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
                         cursor.note_item(conn, &seen, w, now)?
@@ -1082,12 +1080,6 @@ fn wait_with(
                     }
                     _ => {}
                 }
-            }
-            for w in evaluation.seen.iter().chain(&evaluation.ignored) {
-                if w.cause == QueueWaitCause::OverCost {
-                    continue;
-                }
-                cursor.note_item(conn, &seen, w, now)?;
             }
             for note in evaluation.cost_notes {
                 cursor.add_cost(note);
@@ -1142,6 +1134,30 @@ fn wait_with(
             None => opts.poll_interval,
         };
         std::thread::sleep(nap);
+    }
+}
+
+/// Whether a list of notes sets an item aside, given how its present need compares with the one
+/// noted (`noted`). A second open gate beside the noted one, `on_gate` when a wait ends for
+/// gates, becomes the item's `waiting_gate`; `other_list` is whether another list already set the
+/// item aside, which makes it count only when it needs a person.
+fn set_aside(
+    noted: Noted,
+    needs_person: bool,
+    other_list: bool,
+    on_gate: bool,
+    waiting_gate: &mut Option<WaitGateSummary>,
+) -> bool {
+    match noted {
+        Noted::No => false,
+        // A noted failure that is being fixed needs nobody: it is as any other.
+        Noted::Yes => needs_person,
+        Noted::ButGate(_) if other_list => needs_person,
+        Noted::ButGate(gate) if on_gate => {
+            *waiting_gate = Some(*gate);
+            false
+        }
+        Noted::ButGate(_) => true,
     }
 }
 

@@ -16,10 +16,10 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::need::{Need, Noted};
+use super::need::{check_note, Need, Note, Noted};
 use crate::error::{ConductorError, Result};
 use crate::queue::parking::{park_kind_at, ParkKind};
-use crate::queue::readiness::{try_waiting_gate, waiting_person_gates};
+use crate::queue::readiness::try_waiting_gate;
 use crate::queue::{list_items, pick_item, QueueItem};
 use crate::tickets::TicketSyncer;
 use crate::workflow::WaitGateSummary;
@@ -64,7 +64,7 @@ fn known_ticket(conn: &Connection, spec: &str) -> Result<Option<(String, String,
 #[derive(Debug, Default)]
 pub(super) struct Ignores {
     /// The noted need of each ignored item, by item ID.
-    noted: HashMap<String, Need>,
+    noted: HashMap<String, Note>,
     /// The labels of the named items that needed nobody when the wait started.
     pub(super) nothing_to_ignore: Vec<String>,
 }
@@ -135,7 +135,7 @@ impl Ignores {
             };
             match need {
                 Some(need) => {
-                    ignores.noted.insert(item.id, need);
+                    ignores.noted.insert(item.id, Note::of(&need));
                 }
                 None => ignores.nothing_to_ignore.push(item.label()),
             }
@@ -150,8 +150,8 @@ impl Ignores {
         ids
     }
 
-    /// Compare what `item`, with the oldest open gate `gate`, needs a person for at `now` with
-    /// what was noted for it, and drop the note when that is over.
+    /// What was noted for `item`, compared with what it needs a person for now: see
+    /// [`check_note`].
     pub(super) fn check(
         &mut self,
         conn: &Connection,
@@ -159,22 +159,6 @@ impl Ignores {
         gate: Option<&WaitGateSummary>,
         now: DateTime<Utc>,
     ) -> Result<Noted> {
-        let Some(noted) = self.noted.get(&item.id) else {
-            return Ok(Noted::No);
-        };
-        let need = Need::of(conn, item, gate, now)?;
-        if !need.is_some_and(|need| need.is_still(noted)) {
-            self.noted.remove(&item.id);
-            return Ok(Noted::No);
-        }
-        if let Need::Gate { step_id } = noted {
-            let other = waiting_person_gates(conn, item)?
-                .into_iter()
-                .find(|g| g.step_id != *step_id);
-            if let Some(other) = other {
-                return Ok(Noted::ButGate(Box::new(other)));
-            }
-        }
-        Ok(Noted::Yes)
+        check_note(&mut self.noted, conn, item, gate, now)
     }
 }

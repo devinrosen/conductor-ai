@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::need::{digest, Need, Note, Noted};
+use super::need::{check_note, digest, Need, Note, Noted};
 use super::QueueWaitItem;
 use crate::error::{ConductorError, Result};
 use crate::queue::branch_suites::BranchSuitesStatus;
@@ -115,10 +115,8 @@ impl Seen {
         })
     }
 
-    /// Compare what `item`, with the oldest open gate `gate`, needs a person for at `now` with
-    /// what the cursor reported of it, and drop the note when that is over, as
-    /// [`Ignores::check`](super::ignore::Ignores::check) does. An open gate whose step the cursor
-    /// didn't report, beside a reported one, is [`Noted::ButGate`].
+    /// What the cursor reported of `item`, compared with what it needs a person for now: see
+    /// [`check_note`].
     pub(super) fn check(
         &mut self,
         conn: &Connection,
@@ -126,23 +124,7 @@ impl Seen {
         gate: Option<&WaitGateSummary>,
         now: DateTime<Utc>,
     ) -> Result<Noted> {
-        let Some(note) = self.items.get(&item.id) else {
-            return Ok(Noted::No);
-        };
-        let need = Need::of(conn, item, gate, now)?;
-        if !need.is_some_and(|need| note.matches(&need)) {
-            self.items.remove(&item.id);
-            return Ok(Noted::No);
-        }
-        if let Note::Gate(steps) = note {
-            let other = waiting_person_gates(conn, item)?
-                .into_iter()
-                .find(|g| !steps.contains(&g.step_id));
-            if let Some(other) = other {
-                return Ok(Noted::ButGate(Box::new(other)));
-            }
-        }
-        Ok(Noted::Yes)
+        check_note(&mut self.items, conn, item, gate, now)
     }
 
     /// Whether the cursor reported `item` over `cap`, with the runs it has now.

@@ -2,7 +2,7 @@
 //! one need from another: a gate by its step, a ready-check hold by its check, a park by its kind,
 //! reason and runs, and by when its run ended.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use super::parked_run_id;
 use crate::error::Result;
 use crate::queue::parking::{park_kind_at, ParkKind};
+use crate::queue::readiness::waiting_person_gates;
 use crate::queue::QueueItem;
 use crate::workflow::WaitGateSummary;
 
@@ -78,32 +79,6 @@ impl Need {
             ended_at: run.and_then(|r| r.run.ended_at),
         }))
     }
-
-    /// Whether this is still the need `noted`. A run with no end time on one side counts as the
-    /// same: one resumed outside the queue is news only once it fails again.
-    pub(super) fn is_still(&self, noted: &Self) -> bool {
-        match (self, noted) {
-            (
-                Need::Park {
-                    kind,
-                    reason,
-                    run_ids,
-                    ended_at,
-                },
-                Need::Park {
-                    kind: noted_kind,
-                    reason: noted_reason,
-                    run_ids: noted_run_ids,
-                    ended_at: noted_ended_at,
-                },
-            ) => {
-                let ended_again =
-                    ended_at.is_some() && noted_ended_at.is_some() && ended_at != noted_ended_at;
-                (kind, reason, run_ids) == (noted_kind, noted_reason, noted_run_ids) && !ended_again
-            }
-            _ => self == noted,
-        }
-    }
 }
 
 /// How an item's present need compares with the one noted for it.
@@ -114,6 +89,36 @@ pub(super) enum Noted {
     Yes,
     /// The noted gate is open, and so is this one.
     ButGate(Box<WaitGateSummary>),
+}
+
+/// Compare what `item`, with the oldest open gate `gate`, needs a person for at `now` with the
+/// note in `notes` for it, and drop the note when that is over. Both `--ignore` and `--since`
+/// check this way, so they can't disagree about an item. An open gate whose step isn't noted,
+/// beside a noted one, is [`Noted::ButGate`].
+pub(super) fn check_note(
+    notes: &mut HashMap<String, Note>,
+    conn: &Connection,
+    item: &QueueItem,
+    gate: Option<&WaitGateSummary>,
+    now: DateTime<Utc>,
+) -> Result<Noted> {
+    let Some(note) = notes.get(&item.id) else {
+        return Ok(Noted::No);
+    };
+    let need = Need::of(conn, item, gate, now)?;
+    if !need.is_some_and(|need| note.matches(&need)) {
+        notes.remove(&item.id);
+        return Ok(Noted::No);
+    }
+    if let Note::Gate(steps) = note {
+        let other = waiting_person_gates(conn, item)?
+            .into_iter()
+            .find(|g| !steps.contains(&g.step_id));
+        if let Some(other) = other {
+            return Ok(Noted::ButGate(Box::new(other)));
+        }
+    }
+    Ok(Noted::Yes)
 }
 
 /// The first 16 hex digits of the SHA-256 of `parts`, each ended by a NUL so that no two lists
@@ -187,8 +192,10 @@ impl Note {
         }
     }
 
-    /// Whether `need` is still what this notes, by the rule of [`Need::is_still`]. A gate is
-    /// still noted when its step is one of the noted ones.
+    /// Whether `need` is still what this notes, A gate is still noted when its
+    /// step is one of the noted ones, and a park when its digest is the same and its run didn't end
+    /// again: a run with no end time on one side counts as the same, since one resumed outside the
+    /// queue is news only once it fails again.
     pub(super) fn matches(&self, need: &Need) -> bool {
         match (self, need) {
             (Note::Gate(steps), Need::Gate { step_id }) => steps.contains(step_id),
