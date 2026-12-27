@@ -632,14 +632,24 @@ fn run_failure(
         Some(w) => (format!("{w} "), format!("the {w} run")),
         None => (String::new(), "the run".to_string()),
     };
-    let with_step = |what: &str, why: &str| {
+    // `checks` is a worded check failure (#4513): it replaces the `failed at <step>: <why>` wording
+    // unless `why` is a full disk, which keeps its own.
+    let with_step = |what: &str, why: &str, checks: Option<String>| {
         let step = find_failed_step(conn, run_id, 0);
-        let reason = match &step {
-            Some(step) => format!("{at}{what} at {step}: {why}"),
-            None => format!("{run} {what}: {why}"),
+        let full_disk = crate::disk::mentions_full_disk(why);
+        let reason = match (checks, &step) {
+            (Some(checks), _) if !full_disk => {
+                let reason = match workflow {
+                    Some(w) => format!("{w}: {checks}"),
+                    None => checks,
+                };
+                crate::text_util::truncate_str(&reason, check_reason::REASON_MAX).to_string()
+            }
+            (_, Some(step)) => format!("{at}{what} at {step}: {why}"),
+            (_, None) => format!("{run} {what}: {why}"),
         };
         // The failure isn't the ticket's own (#4449).
-        let reason = if crate::disk::mentions_full_disk(why) {
+        let reason = if full_disk {
             format!("{FULL_DISK}: {reason}; {FULL_DISK_RETRY}")
         } else {
             reason
@@ -654,20 +664,10 @@ fn run_failure(
             let why = failed_step_message(conn, run_id).unwrap_or(reason);
             let checks = check_reason::verify_output_of_failed_run(conn, run_id)
                 .and_then(|output| check_reason::check_failure_reason(&output));
-            match checks {
-                Some(checks) if !crate::disk::mentions_full_disk(&why) => {
-                    let reason = match workflow {
-                        Some(w) => format!("{w}: {checks}"),
-                        None => checks,
-                    };
-                    let reason = crate::text_util::truncate_str(&reason, check_reason::REASON_MAX);
-                    Some((reason.to_string(), find_failed_step(conn, run_id, 0)))
-                }
-                _ => with_step("failed", &why),
-            }
+            with_step("failed", &why, checks)
         }
         // It is never a usage-limit wait, so nothing resumes it on its own.
-        RunClass::Stopped { reason } => with_step("stopped", &reason),
+        RunClass::Stopped { reason } => with_step("stopped", &reason, None),
         RunClass::Cancelled => Some((format!("{run} was cancelled"), None)),
         RunClass::Missing => Some((format!("{run} no longer exists"), None)),
         _ => None,
