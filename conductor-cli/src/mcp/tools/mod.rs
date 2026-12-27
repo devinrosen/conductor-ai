@@ -577,7 +577,11 @@ fn all_tools() -> Vec<Tool> {
              Approve it (conductor_approve_gate with the gate's run_id and step_id), then call again. Pass \
              through_gates to keep waiting instead. Prefer this over polling conductor_get_run. Timeout and stalled do not mean the run ended: call conductor_wait_run again, or check \
              conductor_list_runs / `conductor workflow active`, before resuming or starting conflicting work. \
-             A stalled result includes stall_reason, the lease age and the newest step activity. Without a progress token the wait is \
+             A stalled result includes stall_reason, the lease age and the newest step activity. \
+             A finished review-pr run, or the newest review-pr run below the run once it has finished, adds a `review:` line and a \
+             `review_json:` line with the object `workflow wait --json` gives: run_id, pr_number, commit, approved, event \
+             (APPROVE, COMMENT or REQUEST_CHANGES; null when nothing was posted) and the blocking findings (file, line, reviewer, text); \
+             the outcome is still completed when the review asks for changes. Without a progress token the wait is \
              capped at 1500s so clients that abort silent calls after 30 minutes don't cut it off.",
             Arc::new({
                 let mut m = serde_json::Map::new();

@@ -1817,6 +1817,99 @@ fn workflow_wait_json_output() {
 }
 
 #[test]
+fn workflow_wait_json_gives_a_review_that_asks_for_changes_with_exit_0() {
+    let home = tempfile::tempdir().unwrap();
+    let id = insert_wait_run(home.path(), "completed", "-1 hours", "NULL");
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET workflow_name = 'review-pr', \
+         inputs = '{\"pr_number\":\"5\"}' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    for (pos, (name, out)) in [
+        (
+            "review-aggregator",
+            r#"{"overall_approved":false,"blocking_findings":[{"file":"a.rs","line":3,"reviewer":"Security","message":"bad"},{"file":"b.rs","line":0,"reviewer":"DB","title":"no index"}]}"#,
+        ),
+        (
+            "submit-review",
+            r#"{"event":"REQUEST_CHANGES","overall_approved":false,"reviewed_sha":"abc"}"#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, ended_at, \
+              structured_output) \
+             VALUES (?1, ?2, ?3, 'script', ?4, 'completed', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-50 minutes'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-49 minutes'), ?5)",
+            rusqlite::params![conductor_core::new_id(), id, name, pos as i64, out],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let out = conductor_cmd(home.path())
+        .args(["workflow", "wait", &id, "--json"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["outcome"], "completed");
+    let review = &json["review"];
+    assert_eq!(review["run_id"], id.as_str());
+    assert_eq!(review["pr_number"], 5);
+    assert_eq!(review["commit"], "abc");
+    assert_eq!(review["approved"], false);
+    assert_eq!(review["event"], "REQUEST_CHANGES");
+    assert_eq!(
+        review["blocking"],
+        serde_json::json!([
+            {"file": "a.rs", "line": 3, "reviewer": "Security", "text": "bad"},
+            {"file": "b.rs", "line": null, "reviewer": "DB", "text": "no index"},
+        ])
+    );
+
+    conductor_cmd(home.path())
+        .args(["workflow", "wait", &id])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(
+            "review: changes requested, 2 blocking findings",
+        ));
+}
+
+#[test]
+fn workflow_wait_json_has_no_review_for_a_run_without_one() {
+    let home = tempfile::tempdir().unwrap();
+    let id = insert_wait_run(home.path(), "completed", "-1 hours", "NULL");
+    let out = conductor_cmd(home.path())
+        .args(["workflow", "wait", &id, "--json"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["outcome"], "completed");
+    assert!(
+        !json.as_object().unwrap().contains_key("review"),
+        "got: {json}"
+    );
+    conductor_cmd(home.path())
+        .args(["workflow", "wait", &id])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("review:").not());
+}
+
+#[test]
 fn workflow_wait_unknown_run_fails() {
     let home = tempfile::tempdir().unwrap();
     conductor_cmd(home.path())
