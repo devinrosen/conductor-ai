@@ -51,7 +51,9 @@ use runkon_queue::{
 use rusqlite::Connection;
 
 use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
-use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
+use super::item::{
+    ConductorItem, FinishedRun, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+};
 use super::mapping::{
     add_handoff, add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park,
     is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
@@ -72,7 +74,8 @@ use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::readiness::{
-    evaluate_with, prefetch_states_of, stored_done_after, waits_to_start,
+    evaluate_with, merged_own_pr, own_pr_of, prefetch_states_of, stored_done_after,
+    waits_to_start,
 };
 use crate::queue::release_wait::{
     is_ready, lacks_reason, needs_newer, read_shipped_releases, ready_key, release_version,
@@ -89,11 +92,12 @@ use crate::queue::runner::{
 use crate::queue::transient_retry;
 use crate::queue::watch::cost_cap::{self, CapPause, COST_CAP_BY};
 use crate::queue::{
-    item_left_to_run, item_worktree, park_kind_at, IssueCloser, ParkKind, ParkedFrom, QueueItem,
-    QueueState,
+    item_left_to_run, item_worktree, park_kind_at, IssueCloser, MergeLookup, ParkKind, ParkedFrom,
+    QueueItem, QueueState,
 };
 use crate::repo::Repo;
-use crate::workflow::{classify_run, get_workflow_run, RunClass};
+use crate::usage::parse_time;
+use crate::workflow::{classify_run, get_workflow_run, RunClass, WorkflowRunStatus};
 
 type HostResult<T> = std::result::Result<T, QueueError>;
 
@@ -278,6 +282,40 @@ impl DriverReport {
     }
 }
 
+/// The item's own ticket run, when it completed after the item was parked in it (#4524): the item
+/// is parked as failed in its `run` phase (not a hand-off's or the merge lane's), and its recorded
+/// run is completed, with an end after the park. `None` otherwise.
+fn finished_run_of(
+    conn: &Connection,
+    item: &RunkonItem,
+    view: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let Some(park) = item.park.as_ref() else {
+        return Ok(None);
+    };
+    let in_run =
+        matches!(&item.phase, PhaseState::InPhase { name, .. } if name.as_str() == RUN_PHASE);
+    if !in_run
+        || view.parked_from == Some(ParkedFrom::Merge)
+        || !matches!(
+            park_kind_at(view, now),
+            Some(ParkKind::Failed | ParkKind::BeingFixed)
+        )
+    {
+        return Ok(None);
+    }
+    let Some(run_id) = view.workflow_run_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(run) = get_workflow_run(conn, run_id)? else {
+        return Ok(None);
+    };
+    let ended = run.ended_at.as_deref().and_then(parse_time);
+    let after_park = ended.is_some_and(|ended| ended > park.since);
+    Ok((run.status == WorkflowRunStatus::Completed && after_park).then(|| run_id.to_string()))
+}
+
 /// One pass around a poll.
 type Pass = fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
 
@@ -291,6 +329,9 @@ pub struct QueueDriver {
     runner: ConductorRunner,
     follow_ups: FollowUps,
     last_outside_merge: Option<DateTime<Utc>>,
+    /// When the PRs of the items whose run completed after their park were last looked at
+    /// (#4524): at most once every [`READINESS_EVERY`].
+    last_finished_run_look: Option<DateTime<Utc>>,
     /// The waiting retries whose worktree has the base of the item they wait for.
     base_merged: HashSet<(ItemId, ItemId)>,
     not_ready_announced: Option<String>,
@@ -341,6 +382,7 @@ impl QueueDriver {
             runner,
             follow_ups: FollowUps::default(),
             last_outside_merge: None,
+            last_finished_run_look: None,
             base_merged: HashSet::new(),
             not_ready_announced: None,
             was_busy: None,
@@ -413,11 +455,15 @@ impl QueueDriver {
         }
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 14] = [
+        let before: [(&str, Pass); 15] = [
             ("checking the free disk space", Self::check_disk),
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
+            ),
+            (
+                "looking for parked items whose run completed",
+                Self::note_finished_runs,
             ),
             (
                 "updating the items that wait behind another",
@@ -709,6 +755,93 @@ impl QueueDriver {
                 // Queued now, so that its base's next merge waits for them in this poll.
                 self.queue_merged(conn)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Note on each item parked in its ticket run whose own run completed after the park, and whose
+    /// PR is open, that a retry can take it on from that run (#4524): [`FinishedRun`]. A retry
+    /// reads the mark, so `queue status`, `queue wait` and the API ask GitHub nothing. The mark is
+    /// cleared from an item it no longer fits. GitHub is asked at most once every
+    /// [`READINESS_EVERY`]; nothing else is changed, and the item stays parked.
+    fn note_finished_runs(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        let due = self.last_finished_run_look.is_none_or(|t| now - t >= every);
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        let mut to_look = Vec::new();
+        for (item, view) in snapshot.pairs() {
+            match finished_run_of(conn, item, view, now) {
+                Ok(Some(run)) if due => to_look.push((item, view, run)),
+                Ok(Some(_)) => {}
+                Ok(None) if item.payload.finished_run.is_some() => {
+                    host.edit(&item.id, |p| p.finished_run = None)?;
+                }
+                Ok(None) => {}
+                Err(e) => report.note(format!(
+                    "checking whether {}'s run completed: {e}",
+                    view.label()
+                )),
+            }
+        }
+        if to_look.is_empty() {
+            return Ok(());
+        }
+        self.last_finished_run_look = Some(now);
+        for (item, view, run) in to_look {
+            if let Err(e) = self.note_finished_run(conn, item, view, run) {
+                report.note(format!("checking whether {}'s PR is open: {e}", view.label()));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::note_finished_runs`] for one item whose run `run_id` completed after its park: the
+    /// mark when its PR is open, none when it has no PR or the PR merged or closed.
+    fn note_finished_run(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+        run_id: String,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let pr = match (view.pr_number, view.worktree_id.as_deref()) {
+            (Some(pr), _) => Some(pr),
+            (None, Some(worktree)) => host
+                .find_pr(conn, &view.repo_id, worktree)
+                .map_err(host_error)?,
+            (None, None) => None,
+        };
+        let mark = match pr {
+            None => None,
+            Some(pr) => {
+                let repo = host.repo(conn, &view.repo_id).map_err(host_error)?;
+                let open = host
+                    .with_lookup(|lookup| -> Result<bool> {
+                        let own = own_pr_of(conn, Some(pr), view.worktree_id.as_deref())?;
+                        if merged_own_pr(lookup, &repo, &own, &view.base_branch)?.is_some() {
+                            return Ok(false);
+                        }
+                        Ok(!MergeLookup::closed_unmerged_pr(lookup, &repo, pr)?)
+                    })
+                    .map_err(host_error)?;
+                open.then_some(FinishedRun { run_id, pr })
+            }
+        };
+        let records_pr = mark.is_some() && view.pr_number.is_none();
+        if item.payload.finished_run != mark || records_pr {
+            host.edit(&item.id, |p| {
+                p.finished_run = mark.clone();
+                if let Some(found) = &mark {
+                    p.pr_number = p.pr_number.or(Some(found.pr));
+                }
+            })?;
         }
         Ok(())
     }

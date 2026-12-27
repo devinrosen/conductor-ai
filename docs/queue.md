@@ -253,10 +253,11 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   its check held (see [Checking tickets before they start](#checking-tickets-before-they-start)),
   and a `pending` one that waits only for blockers that aren't synced tickets (see
   [When a blocker counts as done](#when-a-blocker-counts-as-done)).
-- `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]
-  [--after <ticket>]` re-queues a failed item, or closes one whose run found it already fixed (see
-  [Failures and retry](#failures-and-retry)). A failed ticket run resumes from the recommended
-  step by default, and starts over only with `--start-over`. For a failed or already-fixed item,
+- `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over |
+  --use-finished-run] [--after <ticket>]` re-queues a failed item, or closes one whose run found it
+  already fixed (see [Failures and retry](#failures-and-retry)). A failed ticket run resumes from
+  the recommended step by default, and starts over only with `--start-over`. One whose run
+  completed after it was parked is taken on from that run's result (`--use-finished-run`). For a failed or already-fixed item,
   WAITS ON in `queue status` shows the reason and the recommended retry command. With `--after` the retry
   waits for another queued ticket to merge first (see
   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
@@ -1091,7 +1092,7 @@ agent did them, their time and their note:
 |---|---|
 | `gate_approve`, `gate_reject` | A gate answered: `workflow gate-approve`, `gate-reject` or `gate-feedback`, the MCP tool, the web route or the TUI. The feedback is the note |
 | `approve` | `queue approve`; `detail` says what it did (`start_anyway`, `pass_over` or `sign_off`) |
-| `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, ...) and its `after:` ticket |
+| `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, `use_finished_run`, ...) and its `after:` ticket |
 | `fixing`, `fixing_clear` | `queue fixing` setting the mark (its note is the note) and clearing it |
 | `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking` |
 
@@ -2628,6 +2629,19 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   and `max_concurrent`, like any start. One that can't be started fails the item again with the
   reason, after the same 3 attempts.
 - `--from-step <step>` resumes the failed run from that step instead of the recommended one.
+- An item parked in its ticket run whose own run **completed after the park**, for example after
+  `conductor workflow resume` outside the queue, while its PR is open, is taken on from that
+  run's result (#4524): `--use-finished-run` (`action` `use_finished_run` in MCP, `POST
+  /api/queue/{item_id}/use-finished-run` on the web), and `queue retry` without options. The item
+  goes back to `running` on the completed run, and the runner reads the run's result at its next
+  poll as if the run had ended while the item was running: an approved or accepted review goes on
+  to preparing the merge, and any other review parks the item again (`the run completed without
+  an approved review`), so it isn't merged. No new run starts. Nothing happens by itself: the item
+  stays parked until someone retries it, because the reason it was parked may still matter. The
+  runner notes such a run and checks that the PR is open at most once a minute, so the option
+  shows up at its next look; a PR closed since is caught by `prepare-merge`. `--start-over` stays
+  available. A run that failed, stopped or was cancelled, a closed or merged PR, and a park in the
+  merge lane keep the options below. `--after` doesn't go with it.
 - A run that can't be resumed (it completed, was cancelled or is gone, its worktree is gone, or it
   has no unfinished step) is refused with the reason and the command that starts it over,
   `conductor queue retry <ticket> --start-over`. Nothing changes.
@@ -2645,7 +2659,7 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   so is one waiting for a sign-off (`queue approve`) and one that didn't fail. A refusal changes
   nothing, and of two retries at once only the first takes effect.
 - A retry of an item marked as being fixed ends the mark. `--after <ticket>` makes any of these
-  retries but `--close-as-fixed` and `--fix-from-note` wait for another item to merge first
+  retries but `--close-as-fixed`, `--fix-from-note` and `--use-finished-run` wait for another item to merge first
   (next section).
 
 The retried item's dependents go back to `pending` and become `ready` once it merges.
@@ -2653,22 +2667,25 @@ The retried item's dependents go back to `pending` and become `ready` once it me
 **What a retry can do.** Each failed item in `queue status --json`, `queue wait --json`, their MCP
 tools and `GET /api/queue` has a `retry` object (`null` for any other item). Its `options` each
 have an `action`, a `from_step`, a `description` for a person and the `option` that the API's retry
-route takes for it (`null` for `close_as_fixed` and `fix_from_note`, which have a route each). The
-recommended one is first:
+route takes for it (`null` for `close_as_fixed`, `fix_from_note` and `use_finished_run`, which have
+a route each). The recommended one is first:
 
 | The item | `options` |
 |---|---|
 | failed in the merge (`merge`) at the `human_review` gate a person rejected with a note | `fix_from_note`, then `merge_again` |
 | failed in the merge (`merge`), otherwise | `merge_again`: run the merge checks again |
+| failed in its run, whose own run completed after the park, with its PR open | `use_finished_run`: take it on from the run's result, then `start_over` |
 | failed in its run, which can be resumed | `resume` from the step it stopped at, then `start_over` |
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
 | already fixed | `close_as_fixed`, then `start_over` |
 
 `queue status` and `queue wait` print the command for the recommended option:
-`--from-step <step>` for a resume, `--start-over` for a start over. `queue retry` without options
-does the same as the recommended option, except for an already-fixed item, which it starts over.
-CLI, MCP and the web route have this default: `POST /api/queue/{item_id}/retry` without an
-`option` refuses a run that can't be resumed with 409 `queue_retry_unavailable`. A resume at a `workflow:<name>` step starts that child workflow
+`--from-step <step>` for a resume, `--start-over` for a start over, and no option for
+`use_finished_run`. `queue retry` without options does the same as the recommended option, except
+for an already-fixed item, which it starts over. CLI, MCP and the web route have this default:
+`POST /api/queue/{item_id}/retry` without an `option` refuses a run that can't be resumed with 409
+`queue_retry_unavailable`; for a run that completed after the park it names `POST
+/api/queue/{item_id}/use-finished-run`, which takes the item on. A resume at a `workflow:<name>` step starts that child workflow
 afresh, so one at `workflow:iterate-pr` repeats the review rounds, but keeps the plan and the
 implementation.
 
@@ -2710,7 +2727,9 @@ an entry's `option`, or without one does the recommended retry, and refuses one 
 applies ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only
 records the retry: the runner, which has to be running on the Mac, starts it. The answer's `message`
 says what happens, in the words of `conductor queue retry`. `POST
-/api/queue/{item_id}/close-as-fixed` closes the issue and the item at once.
+/api/queue/{item_id}/close-as-fixed` closes the issue and the item at once, and `POST
+/api/queue/{item_id}/use-finished-run` takes an item on from its run that completed after the
+park.
 
 ### A transient GitHub error
 

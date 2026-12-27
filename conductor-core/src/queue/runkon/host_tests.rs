@@ -14,6 +14,7 @@ mod commands;
 mod cost_cap;
 mod disk_hold;
 mod failures;
+mod finished_run;
 mod handoffs;
 mod holds;
 mod merged_cleanup;

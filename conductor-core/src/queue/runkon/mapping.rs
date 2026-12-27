@@ -175,6 +175,8 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         milestone_mismatch: item.milestone_mismatch.clone(),
         // The view doesn't show it; a command keeps it ([`super::super::store::remap`]).
         cost_capped_cents: None,
+        // A command that takes the item out of its park drops it ([`super::super::store::remap`]).
+        finished_run: item.finished_run.clone(),
     };
     let mut mapped = RunkonItem {
         id,
@@ -575,7 +577,10 @@ fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
         RetryAction::CheckAgain => CHECK_PHASE,
         // Handled above; listed so a new action must choose a phase.
         RetryAction::MergeAgain | RetryAction::FixFromNote => MERGE_PHASE,
-        RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
+        RetryAction::Resume
+        | RetryAction::StartOver
+        | RetryAction::CloseAsFixed
+        | RetryAction::UseFinishedRun => RUN_PHASE,
     }
 }
 
@@ -593,6 +598,12 @@ pub(crate) fn runkon_option(
         (RetryAction::Resume, Some(run_id)) => runkon_queue::RetryOption::ResumeFrom {
             run_id: run_id.to_string(),
             step: step.map(str::to_string),
+        },
+        // runkon's only option that names the run (#4524). Conductor tells it from a resume by
+        // its plan ([`super::super::ops`]), and puts the item back to `running` on the run.
+        (RetryAction::UseFinishedRun, Some(run_id)) => runkon_queue::RetryOption::ResumeFrom {
+            run_id: run_id.to_string(),
+            step: None,
         },
         (RetryAction::CloseAsFixed, _) => runkon_queue::RetryOption::CloseAsDone,
         _ => runkon_queue::RetryOption::RunPhaseAgain,
@@ -883,6 +894,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             .map(|h| h.reason.clone()),
         after_release: payload.after_release.clone(),
         milestone_mismatch: payload.milestone_mismatch.clone(),
+        finished_run: payload.finished_run.clone(),
     })
 }
 

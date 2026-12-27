@@ -2268,6 +2268,37 @@ async fn contract_queue_retry_without_an_option_refuses_a_run_that_cannot_be_res
     assert_eq!(item.state, QueueState::Pending);
 }
 
+/// `use-finished-run` (#4524) is refused for an item whose run failed, as
+/// `conductor queue retry --use-finished-run` refuses it, and nothing changes.
+#[tokio::test]
+async fn contract_queue_use_finished_run_refuses_an_item_whose_run_failed() {
+    let server = TestServer::spawn(|conn| {
+        seed_failed_item(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let id = queue::list_items(&conn).unwrap()[0].id.clone();
+    let before = whole_row(&conn, &id);
+    let what = format!("{id}/use-finished-run");
+    let (status, reply) = send_to_queue(&server.base, reqwest::Method::POST, &what, "").await;
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(reply["code"], "queue_retry_unavailable", "{reply}");
+    assert_eq!(whole_row(&conn, &id), before);
+    let cli = queue::retry_item(
+        &conn,
+        "test-repo#1",
+        &queue::RetryRequest::UseFinishedRun,
+        &queue::GhIssueCloser,
+        queue::Actor::Person,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        cli.contains("no finished run to take on"),
+        "{cli}"
+    );
+}
+
 #[tokio::test]
 async fn contract_two_queue_retries_at_once_take_effect_once() {
     let server = TestServer::spawn(|conn| {
@@ -2420,6 +2451,7 @@ async fn contract_queue_retry_from_another_machine_changes_nothing() {
         (format!("/api/queue/{item}/retry"), 403),
         (format!("/api/queue/{item}/fix-from-note"), 403),
         (format!("/api/queue/{item}/close-as-fixed"), 403),
+        (format!("/api/queue/{item}/use-finished-run"), 403),
         (format!("/api/queue/{item}/recheck"), 403),
         ("/api/workflows/runs/nope/gate/reject".to_string(), 400),
     ] {
@@ -2941,6 +2973,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/queue/{item_id}/retry"),
     ("post", "/api/queue/{item_id}/close-as-fixed"),
     ("post", "/api/queue/{item_id}/fix-from-note"),
+    ("post", "/api/queue/{item_id}/use-finished-run"),
     ("post", "/api/queue/{item_id}/recheck"),
     ("put", "/api/queue/watch-mode"),
     ("post", "/api/queue/{item_id}/after"),
@@ -3307,6 +3340,7 @@ async fn documented_errors_match_the_server() {
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
     const CLOSE_ITEM: &str = "/api/queue/{item_id}/close-as-fixed";
     const FIX_ITEM: &str = "/api/queue/{item_id}/fix-from-note";
+    const USE_RUN_ITEM: &str = "/api/queue/{item_id}/use-finished-run";
     const RECHECK_ITEM: &str = "/api/queue/{item_id}/recheck";
     const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
@@ -3359,6 +3393,7 @@ async fn documented_errors_match_the_server() {
         (REJECT, &[run], JSON, "{", 422, JSON),
         (CLOSE_ITEM, &["nope"], JSON, "", 404, JSON),
         (FIX_ITEM, &["nope"], JSON, "", 404, JSON),
+        (USE_RUN_ITEM, &["nope"], JSON, "", 404, JSON),
         (RECHECK_ITEM, &["nope"], JSON, "", 404, JSON),
     ];
 
@@ -3411,6 +3446,7 @@ async fn documented_errors_match_the_server() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
             } else if path == CLOSE_ITEM
                 || path == FIX_ITEM
+                || path == USE_RUN_ITEM
                 || path == RECHECK_ITEM
                 || (path == RESUME && status == 409)
             {

@@ -592,6 +592,7 @@ mod tests {
             handed_off: None,
             after_release: None,
             milestone_mismatch: None,
+            finished_run: None,
         }
     }
 

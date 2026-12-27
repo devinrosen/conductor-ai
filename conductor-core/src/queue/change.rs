@@ -432,6 +432,9 @@ pub fn clear_at(
 /// - An item its run parked resumes its run (`ready`, the runner does the resume through its
 ///   admission check and cap): from the recommended step without options (#4450), or from
 ///   `from_step`. A run that can't be resumed is refused with the reason and `--start-over`.
+///   One whose own run completed after the park, with its PR open, is taken on from that run's
+///   result instead ([`RetryRequest::UseFinishedRun`], the default then, #4524): it goes back to
+///   `running` on the run, and no new run starts.
 ///   [`RetryRequest::StartOver`] starts a fresh run instead (`pending`; readiness makes it
 ///   `ready`).
 /// - An item the merge lane parked goes back to `approved`: it prepares its PR again with
@@ -618,6 +621,16 @@ fn not_retried(
         Some(r) if r.code == RefusalCode::OptionNotOffered && action == RetryAction::Resume => {
             unavailable(format!(
                 "{label}'s run has no unfinished step to resume from; {}",
+                start_over_hint(&label)
+            ))
+        }
+        Some(r)
+            if r.code == RefusalCode::OptionNotOffered
+                && action == RetryAction::UseFinishedRun =>
+        {
+            unavailable(format!(
+                "{label}'s run is no longer a finished run to take on; check the queue again, \
+                 or {}",
                 start_over_hint(&label)
             ))
         }
