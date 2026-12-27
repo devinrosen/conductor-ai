@@ -292,7 +292,9 @@ pub fn status_brief_json(
     let in_flight = entries
         .iter()
         .any(|e| super::item_wait::under_way_entry(e, runner.pause.as_ref()));
-    let value = |v: std::result::Result<Value, serde_json::Error>| v.expect("the status has only string keys");
+    let value = |v: std::result::Result<Value, serde_json::Error>| {
+        v.expect("the status has only string keys")
+    };
     serde_json::json!({
         "runner": value(serde_json::to_value(runner)),
         "watch_mode": value(serde_json::to_value(watch_mode)),
