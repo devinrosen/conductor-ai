@@ -225,13 +225,12 @@ pub(crate) mod tests {
         );
 
         let claude_dir = tempfile::tempdir().unwrap();
-        let project = claude_dir.path().join("projects").join("-work-feat-1");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(
-            project.join(format!("{sid}.jsonl")),
+        crate::session::stopped_cost::write_test_transcript(
+            claude_dir.path(),
+            Path::new("/work/feat-1"),
+            sid,
             include_str!("../session/testdata/stopped-max-turns.jsonl"),
-        )
-        .unwrap();
+        );
         let conn = std::sync::Mutex::new(conn);
         assert_eq!(
             fill_stopped_run_cost(

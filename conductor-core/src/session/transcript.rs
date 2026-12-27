@@ -29,7 +29,6 @@ const SKIP_BLOCK: usize = 64 * 1024;
 pub(crate) struct Chunk {
     pub bytes: Vec<u8>,
     /// Offset the read began at (after a truncation reset this may be 0).
-    #[cfg_attr(not(test), allow(dead_code))] // asserted in tests; callers only need `end`
     pub start: u64,
     /// Offset just past the last consumed byte. Equals `start` when there is nothing to
     /// consume yet (no new data, or only a partial last line).
@@ -246,51 +245,71 @@ pub(crate) enum RunCostPart {
 /// clamped at 0. A cost is never estimated from tokens: a `cost-state` without
 /// `totalCostUSD` counts as none.
 pub(crate) fn run_cost_part(bytes: &[u8], since: DateTime<Utc>) -> RunCostPart {
-    let mut in_run = false;
-    let mut baseline: Option<CostState> = None;
-    let mut latest: Option<CostState> = None;
-    for line in bytes.split(|b| *b == b'\n') {
-        let Some(first) = line.iter().find(|b| !b.is_ascii_whitespace()) else {
-            continue;
-        };
-        if *first != b'{' {
-            continue;
+    let mut scan = RunCostScan::new(since);
+    scan.feed(bytes);
+    scan.finish()
+}
+
+/// [`run_cost_part`] over a transcript that arrives in chunks: each [`feed`](Self::feed) takes
+/// the complete lines appended since the last, so a reader that waits for the entry costs
+/// the new bytes each time, not the whole file.
+pub(crate) struct RunCostScan {
+    since: DateTime<Utc>,
+    in_run: bool,
+    baseline: Option<CostState>,
+    latest: Option<CostState>,
+}
+
+impl RunCostScan {
+    pub(crate) fn new(since: DateTime<Utc>) -> Self {
+        Self {
+            since,
+            in_run: false,
+            baseline: None,
+            latest: None,
         }
-        let Ok(e) = serde_json::from_slice::<Entry>(line) else {
-            continue;
-        };
-        if !in_run
-            && raw_string(e.timestamp)
-                .as_deref()
-                .and_then(parse_utc)
-                .is_some_and(|t| t >= since)
-        {
-            in_run = true;
-        }
-        if raw_string(e.kind).as_deref() == Some("cost-state") {
-            let cs = cost_state(&e);
-            if in_run {
-                latest = Some(cs);
-            } else {
-                baseline = Some(cs);
+    }
+
+    /// Start over, for a transcript that was replaced by a shorter one.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.since);
+    }
+
+    /// Take complete transcript lines.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for e in entries(bytes).filter_map(|(_, e)| e) {
+            if !self.in_run && entry_time(&e).is_some_and(|t| t >= self.since) {
+                self.in_run = true;
+            }
+            if raw_string(e.kind).as_deref() == Some("cost-state") {
+                let cs = cost_state(&e);
+                if self.in_run {
+                    self.latest = Some(cs);
+                } else {
+                    self.baseline = Some(cs);
+                }
             }
         }
     }
-    let Some(latest) = latest.filter(|l| l.cost_usd.is_some()) else {
-        return RunCostPart::NoEntry;
-    };
-    let Some(baseline) = baseline else {
-        return RunCostPart::Found(latest);
-    };
-    let (part, clamped) = latest.minus(&baseline);
-    if clamped {
-        tracing::warn!(
-            ?latest,
-            ?baseline,
-            "a session's cost-state total went down across a resume; counting 0 for what fell"
-        );
+
+    /// The run's part of the cost from what was fed so far.
+    pub(crate) fn finish(&self) -> RunCostPart {
+        let Some(latest) = self.latest.clone().filter(|l| l.cost_usd.is_some()) else {
+            return RunCostPart::NoEntry;
+        };
+        let Some(baseline) = &self.baseline else {
+            return RunCostPart::Found(latest);
+        };
+        let (part, clamped) = latest.minus(baseline);
+        if clamped {
+            tracing::warn!(
+                ?latest,
+                ?baseline,
+                "a session's cost-state total went down across a resume; counting 0 for what fell"
+            );
+        }
+        RunCostPart::Found(part)
     }
-    RunCostPart::Found(part)
 }
 
 fn cost_state(e: &Entry) -> CostState {
@@ -377,25 +396,37 @@ fn raw_string(r: Option<&RawValue>) -> Option<String> {
     serde_json::from_str(r?.get()).ok()
 }
 
+/// The lines of a transcript that hold something, with their index: `Some(entry)` for a JSON
+/// object that decodes, `None` for a line to skip (a struct would also deserialize from a JSON
+/// array, so only objects are entries). Blank lines are left out.
+fn entries(bytes: &[u8]) -> impl Iterator<Item = (usize, Option<Entry<'_>>)> {
+    bytes
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let first = line.iter().find(|b| !b.is_ascii_whitespace())?;
+            if *first != b'{' {
+                return Some((idx, None));
+            }
+            Some((idx, serde_json::from_slice::<Entry>(line).ok()))
+        })
+}
+
+fn entry_time(e: &Entry) -> Option<DateTime<Utc>> {
+    raw_string(e.timestamp).as_deref().and_then(parse_utc)
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     let mut p = Parsed::default();
-    for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
-        let Some(first) = line.iter().find(|b| !b.is_ascii_whitespace()) else {
-            continue;
-        };
-        // A struct would also deserialize from a JSON array; only objects are entries.
-        if *first != b'{' {
-            p.skipped += 1;
-            continue;
-        }
-        let Ok(e) = serde_json::from_slice::<Entry>(line) else {
+    for (idx, e) in entries(bytes) {
+        let Some(e) = e else {
             p.skipped += 1;
             continue;
         };
         let uuid = raw_string(e.uuid);
         let parent = raw_string(e.parent_uuid);
         let prompt_id = raw_string(e.prompt_id);
-        let timestamp = raw_string(e.timestamp).as_deref().and_then(parse_utc);
+        let timestamp = entry_time(&e);
         if let Some(u) = &uuid {
             p.parents.insert(u.clone(), parent.clone());
             if let Some(pid) = &prompt_id {

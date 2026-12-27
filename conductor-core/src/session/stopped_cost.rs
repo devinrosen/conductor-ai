@@ -12,14 +12,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::Connection;
 
-use super::transcript::{parse_utc, run_cost_part, RunCostPart};
-use crate::agent::{AgentManager, RunMetrics};
+use super::transcript::{parse_utc, read_chunk, RunCostPart, RunCostScan};
+use crate::agent::{AgentManager, AgentRunStatus, RunMetrics};
 
 /// The longest one attempt waits for its `cost-state`, which Claude Code may write a moment
 /// after the run is marked ended. When the entry is already there nothing waits.
 pub(crate) const STOPPED_COST_WAIT: Duration = Duration::from_secs(3);
+/// The most one read of the transcript takes; the rest comes with the next read.
+const READ_CHUNK_BYTES: usize = 8 << 20;
 /// How often the transcript is read again while waiting.
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -36,6 +38,34 @@ pub(crate) enum StoppedCost {
     ReadError,
     /// This run's cost and tokens were stored.
     Stored,
+}
+
+/// The name of the directory under `projects/` that Claude Code keeps `working_dir`'s
+/// transcripts in: every character but `[A-Za-z0-9]` made `-`.
+fn encoded_project_dir(working_dir: &Path) -> String {
+    working_dir
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Write `data` as the transcript of `session_id` in a Claude directory, where Claude Code
+/// keeps one for a run in `working_dir`. Returns the file's path.
+#[cfg(test)]
+pub(crate) fn write_test_transcript(
+    claude_dir: &Path,
+    working_dir: &Path,
+    session_id: &str,
+    data: &str,
+) -> PathBuf {
+    let project = claude_dir
+        .join("projects")
+        .join(encoded_project_dir(working_dir));
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{session_id}.jsonl"));
+    std::fs::write(&path, data).unwrap();
+    path
 }
 
 /// The transcript of `session_id`: Claude Code keeps it at
@@ -57,12 +87,7 @@ pub(crate) fn locate_transcript(
     }
     let file = format!("{session_id}.jsonl");
     let projects = claude_dir.join("projects");
-    let encoded: String = working_dir
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let direct = projects.join(encoded).join(&file);
+    let direct = projects.join(encoded_project_dir(working_dir)).join(&file);
     if direct.exists() {
         return Some(direct);
     }
@@ -71,32 +96,6 @@ pub(crate) fn locate_transcript(
         .filter_map(|e| e.ok())
         .map(|e| e.path().join(&file))
         .find(|p| p.exists())
-}
-
-/// The columns of the run that decide whether, and from where, to fill its cost.
-struct StoppedRun {
-    status: String,
-    runtime: Option<String>,
-    cost_usd: Option<f64>,
-    session_id: Option<String>,
-    started_at: String,
-}
-
-fn load_run(conn: &Connection, run_id: &str) -> rusqlite::Result<Option<StoppedRun>> {
-    conn.query_row(
-        "SELECT status, runtime, cost_usd, session_id, started_at FROM agent_runs WHERE id = :id",
-        named_params! { ":id": run_id },
-        |r| {
-            Ok(StoppedRun {
-                status: r.get(0)?,
-                runtime: r.get(1)?,
-                cost_usd: r.get(2)?,
-                session_id: r.get(3)?,
-                started_at: r.get(4)?,
-            })
-        },
-    )
-    .optional()
 }
 
 /// Store the cost and tokens of `run_id`'s own part of its session's last `cost-state`, when
@@ -115,7 +114,7 @@ pub(crate) fn fill_stopped_run_cost(
     wait: Duration,
 ) -> StoppedCost {
     let run = match conn.lock() {
-        Ok(c) => load_run(&c, run_id),
+        Ok(c) => AgentManager::new(&c).get_run(run_id),
         Err(_) => {
             tracing::warn!("step '{step_name}': lock poisoned; cost of run {run_id} left empty");
             return StoppedCost::ReadError;
@@ -129,8 +128,8 @@ pub(crate) fn fill_stopped_run_cost(
             return StoppedCost::ReadError;
         }
     };
-    let claude_runtime = run.runtime.as_deref().is_none_or(|r| r == "claude");
-    if run.cost_usd.is_some() || run.status == "completed" || !claude_runtime {
+    if run.cost_usd.is_some() || run.status == AgentRunStatus::Completed || run.runtime != "claude"
+    {
         return StoppedCost::Skipped;
     }
     let Some(since) = parse_utc(&run.started_at) else {
@@ -152,19 +151,32 @@ pub(crate) fn fill_stopped_run_cost(
         return StoppedCost::NoTranscript;
     };
 
+    // Each read takes only what was appended since the last, so waiting costs the new bytes.
     let deadline = Instant::now() + wait;
+    let mut scan = RunCostScan::new(since);
+    let mut offset = 0;
     let part = loop {
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "step '{step_name}': cannot read transcript {} of run {run_id}: {e}; cost left empty",
-                    path.display()
-                );
-                return StoppedCost::ReadError;
+        loop {
+            let chunk = match read_chunk(&path, offset, READ_CHUNK_BYTES) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        "step '{step_name}': cannot read transcript {} of run {run_id}: {e}; cost left empty",
+                        path.display()
+                    );
+                    return StoppedCost::ReadError;
+                }
+            };
+            if chunk.start < offset {
+                scan.reset();
             }
-        };
-        match run_cost_part(&bytes, since) {
+            scan.feed(&chunk.bytes);
+            offset = chunk.end;
+            if chunk.end == chunk.start {
+                break;
+            }
+        }
+        match scan.finish() {
             RunCostPart::Found(cs) => break cs,
             RunCostPart::NoEntry => {
                 let now = Instant::now();
@@ -220,7 +232,6 @@ mod tests {
     const RESUMED: &str = include_str!("testdata/stopped-resumed.jsonl");
 
     const WORK_DIR: &str = "/work/conductor-ai/feat-1";
-    const ENCODED: &str = "-work-conductor-ai-feat-1";
 
     /// `(cost, input, output, cache_read, cache_creation)` of a row.
     type Usage = (
@@ -264,9 +275,7 @@ mod tests {
     /// A Claude directory holding `data` as the transcript of `sid` under the encoded cwd.
     fn claude_dir_with(sid: &str, data: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("projects").join(ENCODED);
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join(format!("{sid}.jsonl")), data).unwrap();
+        write_test_transcript(dir.path(), Path::new(WORK_DIR), sid, data);
         dir
     }
 
@@ -483,14 +492,35 @@ mod tests {
             .collect();
         let conn = db("failed", Some("claude"), Some(sid), "2026-12-02T10:00:00Z");
         let dir = claude_dir_with(sid, &without);
-        let path = dir
-            .path()
-            .join("projects")
-            .join(ENCODED)
-            .join(format!("{sid}.jsonl"));
+        let path = locate_transcript(dir.path(), Path::new(WORK_DIR), sid).unwrap();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             std::fs::write(&path, MAX_TURNS).unwrap();
+        });
+        assert_eq!(
+            fill(&conn, dir.path(), Duration::from_secs(5)),
+            StoppedCost::Stored
+        );
+        writer.join().unwrap();
+        assert_eq!(usage(&conn, "agent_runs", "ar1").0, Some(12.3456));
+    }
+
+    #[test]
+    fn a_transcript_that_grows_and_then_shrinks_while_waiting_is_read_from_its_new_bytes() {
+        let sid = "11111111-2222-3333-4444-555555555501";
+        let (head, cost) = MAX_TURNS.split_at(MAX_TURNS.find("{\"type\":\"cost-state\"").unwrap());
+        let conn = db("failed", Some("claude"), Some(sid), "2026-12-02T10:00:00Z");
+        let dir = claude_dir_with(sid, head);
+        let path = locate_transcript(dir.path(), Path::new(WORK_DIR), sid).unwrap();
+        let cost = cost.to_string();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(cost.as_bytes()).unwrap();
         });
         assert_eq!(
             fill(&conn, dir.path(), Duration::from_secs(5)),
@@ -509,7 +539,7 @@ mod tests {
         std::fs::create_dir_all(
             dir.path()
                 .join("projects")
-                .join(ENCODED)
+                .join(encoded_project_dir(Path::new(WORK_DIR)))
                 .join(format!("{sid}.jsonl")),
         )
         .unwrap();
@@ -598,25 +628,16 @@ mod tests {
     #[test]
     fn locate_transcript_looks_in_the_cwd_dir_then_every_project() {
         let sid = "abc-123";
-        let dir = claude_dir_with(sid, "{}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_test_transcript(dir.path(), Path::new(WORK_DIR), sid, "{}\n");
         assert_eq!(
             locate_transcript(dir.path(), Path::new(WORK_DIR), sid),
-            Some(
-                dir.path()
-                    .join("projects")
-                    .join(ENCODED)
-                    .join("abc-123.jsonl")
-            )
+            Some(file.clone())
         );
         // Another cwd: found by the scan.
         assert_eq!(
             locate_transcript(dir.path(), Path::new("/elsewhere/x"), sid),
-            Some(
-                dir.path()
-                    .join("projects")
-                    .join(ENCODED)
-                    .join("abc-123.jsonl")
-            )
+            Some(file)
         );
         assert_eq!(
             locate_transcript(dir.path(), Path::new(WORK_DIR), "abc-999"),
