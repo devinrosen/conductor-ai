@@ -16,7 +16,7 @@ use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
 use super::actor::{actions_between, recorded_since, Actor, QueueActionKind, StoredAction};
-use super::cost::run_cost;
+use super::cost::run_costs;
 use super::readiness::{item_facts, GateLookup, ItemFacts};
 use super::report::history;
 use super::runkon::item::AGENT_POOL;
@@ -238,6 +238,36 @@ pub fn queue_recap(
     repo_slug: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<QueueRecap> {
+    let reading = Reading {
+        merged: merged_items,
+        roots: crate::waits::root_run_ids,
+    };
+    recap_with(conn, config, since, repo_slug, now, reading)
+}
+
+/// The items of the rows whose merge ended in the window (the times the function takes), oldest
+/// first.
+type ReadMerged =
+    fn(&Connection, &[Row], &dyn Fn(DateTime<Utc>) -> bool) -> Result<Vec<RecapMerge>>;
+
+/// The root run of each run ID, by run ID.
+type ReadRoots = fn(&Connection, &[String]) -> Result<HashMap<String, String>>;
+
+/// How [`recap_with`] reads the merged items and the roots of the gate answers' runs.
+struct Reading {
+    merged: ReadMerged,
+    roots: ReadRoots,
+}
+
+/// [`queue_recap`], with the merged items and the gate answers' roots read as `reading` says.
+fn recap_with(
+    conn: &Connection,
+    config: &Config,
+    since: DateTime<Utc>,
+    repo_slug: Option<&str>,
+    now: DateTime<Utc>,
+    reading: Reading,
+) -> Result<QueueRecap> {
     let repo = repo_slug
         .map(str::trim)
         .filter(|slug| !slug.is_empty())
@@ -255,10 +285,19 @@ pub fn queue_recap(
         .filter(|row| repo_id.is_none_or(|id| row.view.repo_id == id))
         .collect();
 
-    let merged = merged_items(conn, &rows, in_window)?;
+    let merged = (reading.merged)(conn, &rows, &in_window)?;
     let waiting = waiting_items(conn, &rows, now)?;
     let (agent_actions, recorded) = agent_actions(conn, since, now, repo_id, &slugs)?;
-    let not_recorded = not_recorded(conn, since, now, repo_id, &rows, &recorded, &slugs)?;
+    let not_recorded = not_recorded(
+        conn,
+        since,
+        now,
+        repo_id,
+        &rows,
+        &recorded,
+        &slugs,
+        reading.roots,
+    )?;
     let events = events(&stores, &rows, window, in_window)?;
 
     let run_ms = run_time(&stores, &rows, window, now)?;
@@ -295,74 +334,117 @@ fn repo_slugs(conn: &Connection) -> Result<HashMap<String, String>> {
     Ok(pairs.into_iter().collect())
 }
 
-/// The items of `rows` whose merge ended in the window, oldest first.
+/// The items of `rows` whose merge ended in the window, oldest first. The ends of the merge runs
+/// are read with one query, and the costs of the window's items' runs with another.
 fn merged_items(
     conn: &Connection,
     rows: &[Row],
-    in_window: impl Fn(DateTime<Utc>) -> bool,
+    in_window: &dyn Fn(DateTime<Utc>) -> bool,
 ) -> Result<Vec<RecapMerge>> {
-    let mut merged = Vec::new();
-    for row in rows {
-        let item = &row.view;
-        if item.state != QueueState::Merged {
-            continue;
-        }
-        let Some(at) = merged_at(conn, item)? else {
+    let items: Vec<&QueueItem> = rows
+        .iter()
+        .map(|row| &row.view)
+        .filter(|item| item.state == QueueState::Merged)
+        .collect();
+    let merge_runs: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.merge_run_id.clone())
+        .collect();
+    let ends = merge_run_ends(conn, &merge_runs)?;
+    let mut kept: Vec<(DateTime<Utc>, &QueueItem)> = Vec::new();
+    for item in items {
+        let Some(at) = merged_at(item, &ends) else {
             continue; // logged by `merged_at`
         };
-        if !in_window(at) {
-            continue;
+        if in_window(at) {
+            kept.push((at, item));
         }
-        let cost = |run: &Option<String>| run.as_deref().map(|id| run_cost(conn, id)).transpose();
-        let ticket_run = cost(&item.workflow_run_id)?;
-        let prepare_run = cost(&item.prepare_run_id)?;
-        let merge_run = cost(&item.merge_run_id)?;
-        let total = crate::workflow::run_stats::round_cost(
-            [ticket_run, prepare_run, merge_run]
-                .into_iter()
-                .flatten()
-                .sum(),
-        );
-        merged.push((
-            at,
-            RecapMerge {
-                item_id: item.id.clone(),
-                repo: item.repo_slug.clone(),
-                ticket: item.ticket_source_id.clone(),
-                title: item.ticket_title.clone(),
-                pr_number: item.pr_number,
-                merged_at: at.to_rfc3339(),
-                ticket_run_cost_usd: ticket_run.map(round_cents),
-                prepare_run_cost_usd: prepare_run.map(round_cents),
-                merge_run_cost_usd: merge_run.map(round_cents),
-                cost_usd: round_cents(total),
-            },
-        ));
     }
+    let runs: Vec<String> = kept
+        .iter()
+        .flat_map(|(_, item)| {
+            [
+                item.workflow_run_id.clone(),
+                item.prepare_run_id.clone(),
+                item.merge_run_id.clone(),
+            ]
+        })
+        .flatten()
+        .collect();
+    let costs = run_costs(conn, &runs)?;
+    let mut merged: Vec<(DateTime<Utc>, RecapMerge)> = kept
+        .into_iter()
+        .map(|(at, item)| {
+            let cost = |run: &Option<String>| {
+                run.as_deref()
+                    .map(|id| costs.get(id).copied().unwrap_or(0.0))
+            };
+            let ticket_run = cost(&item.workflow_run_id);
+            let prepare_run = cost(&item.prepare_run_id);
+            let merge_run = cost(&item.merge_run_id);
+            let total = crate::workflow::run_stats::round_cost(
+                [ticket_run, prepare_run, merge_run]
+                    .into_iter()
+                    .flatten()
+                    .sum(),
+            );
+            (
+                at,
+                RecapMerge {
+                    item_id: item.id.clone(),
+                    repo: item.repo_slug.clone(),
+                    ticket: item.ticket_source_id.clone(),
+                    title: item.ticket_title.clone(),
+                    pr_number: item.pr_number,
+                    merged_at: at.to_rfc3339(),
+                    ticket_run_cost_usd: ticket_run.map(round_cents),
+                    prepare_run_cost_usd: prepare_run.map(round_cents),
+                    merge_run_cost_usd: merge_run.map(round_cents),
+                    cost_usd: round_cents(total),
+                },
+            )
+        })
+        .collect();
     merged.sort_by(|a, b| (a.0, &a.1.item_id).cmp(&(b.0, &b.1.item_id)));
     Ok(merged.into_iter().map(|(_, m)| m).collect())
 }
 
-/// When the merged `item` merged: the end of its merge run when that completed, as `queue
-/// milestone-report` has it; else the item's last change.
-fn merged_at(conn: &Connection, item: &QueueItem) -> Result<Option<DateTime<Utc>>> {
-    if let Some(run_id) = item.merge_run_id.as_deref() {
-        let ended: Vec<(String, Option<String>)> = query_collect(
-            conn,
-            "SELECT status, ended_at FROM workflow_runs WHERE id = :id",
-            named_params! { ":id": run_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let completed = ended.into_iter().find(|(status, _)| status == "completed");
-        if let Some(at) = completed.and_then(|(_, ended)| ended.as_deref().and_then(parse_time)) {
-            return Ok(Some(at));
-        }
+/// The status and end of each of the runs `ids` that exists, by run ID, with one query.
+fn merge_run_ends(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<HashMap<String, (String, Option<String>)>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(parse_time_or_warn(
-        &item.updated_at,
-        "the merge time of queue item",
-        &item.id,
-    ))
+    let rows: Vec<(String, String, Option<String>)> = query_collect(
+        conn,
+        "SELECT id, status, ended_at FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(:ids))",
+        named_params! { ":ids": serde_json::json!(ids).to_string() },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, status, ended)| (id, (status, ended)))
+        .collect())
+}
+
+/// When the merged `item` merged: the end of its merge run, from `ends`, when that completed, as
+/// `queue milestone-report` has it; else the item's last change.
+fn merged_at(
+    item: &QueueItem,
+    ends: &HashMap<String, (String, Option<String>)>,
+) -> Option<DateTime<Utc>> {
+    let completed = item
+        .merge_run_id
+        .as_deref()
+        .and_then(|run_id| ends.get(run_id))
+        .filter(|(status, _)| status == "completed");
+    if let Some(at) = completed.and_then(|(_, ended)| ended.as_deref().and_then(parse_time)) {
+        return Some(at);
+    }
+    parse_time_or_warn(&item.updated_at, "the merge time of queue item", &item.id)
 }
 
 /// `value` as a time. One that can't be read is logged with what it was and `id`, since the entry
@@ -467,7 +549,9 @@ fn agent_actions(
 }
 
 /// The gate answers in the window from before `queue_actions` was made, oldest first. One made
-/// since without a row was the runner's or a workflow's own, and isn't listed.
+/// since without a row was the runner's or a workflow's own, and isn't listed. The roots of the
+/// answers' runs come from `roots`, called once.
+#[allow(clippy::too_many_arguments)]
 fn not_recorded(
     conn: &Connection,
     since: DateTime<Utc>,
@@ -476,6 +560,7 @@ fn not_recorded(
     rows: &[Row],
     recorded: &[(String, String)],
     slugs: &HashMap<String, String>,
+    roots: ReadRoots,
 ) -> Result<Vec<RecapAction>> {
     let Some(made) = recorded_since(conn)? else {
         return Ok(Vec::new());
@@ -516,7 +601,7 @@ fn not_recorded(
             items.insert(run, &row.view);
         }
     }
-    let mut listed_answers = Vec::new();
+    let mut kept: Vec<(DateTime<Utc>, GateRow)> = Vec::new();
     for answer in answers {
         let Some(at) = parse_time_or_warn(
             &answer.at,
@@ -531,7 +616,24 @@ fn not_recorded(
         if at < since || at > to || is_recorded {
             continue;
         }
-        let root = crate::waits::root_run_id(conn, &answer.run_id)?;
+        kept.push((at, answer));
+    }
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let runs: Vec<String> = kept
+        .iter()
+        .map(|(_, answer)| answer.run_id.clone())
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let roots = roots(conn, &runs)?;
+    let mut listed_answers = Vec::new();
+    for (at, answer) in kept {
+        let root = roots
+            .get(&answer.run_id)
+            .cloned()
+            .unwrap_or_else(|| answer.run_id.clone());
         let item = items.get(&root).copied();
         // The item's repo, or else the run's.
         let answer_repo = item
@@ -873,6 +975,11 @@ fn local(at: &str) -> String {
         })
         .unwrap_or_else(|| at.to_string())
 }
+
+#[cfg(any(test, feature = "test-helpers"))]
+mod before;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use before::queue_recap_before;
 
 #[cfg(test)]
 mod tests;

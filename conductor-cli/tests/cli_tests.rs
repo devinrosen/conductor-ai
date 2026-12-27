@@ -6503,6 +6503,51 @@ fn queue_recap_prints_cores_recap() {
         .stderr(predicate::str::contains("soon"));
 }
 
+/// `queue recap --json` prints what the per-item reading from before #4493 gave, of every repo
+/// and of one, on a home with an item in every queue state and merged items in every shape the
+/// recap reads.
+#[test]
+fn queue_recap_json_is_the_recap_of_the_one_by_one_reading() {
+    use conductor_core::queue;
+    use conductor_core::test_helpers::{insert_test_repo, open_test_db_file, queue_fixture as fx};
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    // The binary reads the real clock, so the home is seeded at it.
+    let seeded = chrono::Utc::now();
+    fx::seed_at(&conn, seeded);
+    insert_test_repo(&conn, "r-zeta", "zeta", "/nonexistent/zeta");
+    queue::insert_recap_history(&conn, "r-zeta", seeded);
+    let since = (seeded - chrono::Duration::hours(12))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let config = conductor_core::config::Config::default();
+
+    for repo in [None, Some("zeta")] {
+        let mut args = vec!["queue", "recap", "--since", since.as_str(), "--json"];
+        if let Some(repo) = repo {
+            args.extend(["--repo", repo]);
+        }
+        let out = conductor_cmd(home.path())
+            .args(&args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let until = shown["until"].as_str().unwrap().to_string();
+        let now = chrono::DateTime::parse_from_rfc3339(&until)
+            .unwrap()
+            .to_utc();
+        let before = queue::queue_recap_before(&conn, &config, since.parse().unwrap(), repo, now);
+        let before = serde_json::to_value(before.unwrap()).unwrap();
+        assert_eq!(shown, before, "repo {repo:?}");
+        let merged = shown["merged"].as_array().unwrap();
+        assert!(merged.len() >= 8, "the seeded merges: {shown:#}");
+        assert!(!shown["not_recorded"].as_array().unwrap().is_empty(), "{shown:#}");
+    }
+}
+
 /// `conductor <args>` in `home`, from an agent's shell (`CLAUDECODE=1`) when `agent` (#3999).
 fn conductor_as(home: &std::path::Path, agent: bool, args: &[&str]) -> assert_cmd::assert::Assert {
     let mut cmd = conductor_cmd(home);
