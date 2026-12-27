@@ -761,7 +761,7 @@ fn the_report_from_the_kept_history_is_that_of_a_fresh_read_for_each_ticket() {
     let stores = Stores::on(&conn).unwrap();
     let found = read_milestone(&conn, &stores, &repo.id, BASE).unwrap();
     let report = |history: &dyn HistorySource| {
-        report_of(&conn, &stores, history, &repo, "1.2.0", &found, now)
+        report_of(&conn, history, &repo, "1.2.0", &found, now)
             .unwrap()
             .unwrap()
     };
@@ -847,7 +847,7 @@ fn a_ticket_s_times_come_from_what_the_milestone_s_read() {
     let count = |history: &dyn HistorySource| {
         let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
         crate::db::with_statement_sink(&sink, || {
-            report_of(&conn, &stores, history, &repo, "1.2.0", &found, now).unwrap()
+            report_of(&conn, history, &repo, "1.2.0", &found, now).unwrap()
         });
         sink.load(std::sync::atomic::Ordering::Relaxed)
     };

@@ -135,6 +135,9 @@ struct Memo {
     costs: HashMap<String, Option<f64>>,
     /// For each pool, the widest span read and the holds it gave.
     holds: HashMap<String, (Interval, Vec<Interval>)>,
+    /// Whether the store records waits and usage holds, which it checks in the database each time.
+    records_waits: Option<bool>,
+    records_usage_holds: Option<bool>,
 }
 
 /// The IDs of `ids` that `known` has no entry for, each once, in order.
@@ -289,7 +292,12 @@ impl HistorySource for MemoHistory {
     }
 
     fn records_waits(&self) -> bool {
-        self.inner.records_waits()
+        if let Some(known) = self.memo().records_waits {
+            return known;
+        }
+        let known = self.inner.records_waits();
+        self.memo().records_waits = Some(known);
+        known
     }
 
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>> {
@@ -323,6 +331,11 @@ impl HistorySource for MemoHistory {
     }
 
     fn records_usage_holds(&self) -> bool {
-        self.inner.records_usage_holds()
+        if let Some(known) = self.memo().records_usage_holds {
+            return known;
+        }
+        let known = self.inner.records_usage_holds();
+        self.memo().records_usage_holds = Some(known);
+        known
     }
 }

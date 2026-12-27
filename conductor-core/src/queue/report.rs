@@ -201,7 +201,7 @@ pub fn milestone_report(
     let stores = Stores::on(conn)?;
     let found = read_milestone(conn, &stores, &repo.id, &super::release_branch(milestone))?;
     let history = history(&stores)?;
-    report_of(conn, &stores, &history, &repo, milestone, &found, now)
+    report_of(conn, &history, &repo, milestone, &found, now)
 }
 
 /// The report of `milestone`, whose items and runs `found` has read already, from `history`.
@@ -209,7 +209,6 @@ pub fn milestone_report(
 /// [`MemoHistory`] answers them without reading again.
 pub(super) fn report_of(
     conn: &Connection,
-    stores: &Stores<'_>,
     history: &dyn HistorySource,
     repo: &crate::repo::Repo,
     milestone: &str,
@@ -223,13 +222,18 @@ pub(super) fn report_of(
     let opts = StatsOptions::default();
     let times = |runs: &[String]| run_set_times(history, runs, &opts, now);
     let all_runs: Vec<String> = found.tickets.iter().flat_map(|t| t.runs.clone()).collect();
+    let window = window(&found.tickets, now);
+    // The holds of the whole window first: the memo answers the times below from them.
+    let window_holds = match window {
+        Some(window) => Some(history.usage_holds(&PoolKey::new(AGENT_POOL), window)?),
+        None => None,
+    };
     let set = times(&all_runs)?;
 
-    let window = window(&found.tickets, now);
     let idle = match window {
         Some(window) => {
             let stretches = interval::subtract(&[window], &set.running);
-            let holds = usage_holds(&stores.queue, &PoolKey::new(AGENT_POOL), window)?;
+            let holds = window_holds.unwrap_or_default();
             label_stretches(conn, &stretches, &holds, found)?
         }
         None => Vec::new(),
@@ -372,7 +376,8 @@ fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
 /// The run history on the connection of `stores`, which it must not outlive. It keeps what it
 /// reads, so one answer that reads the same runs more than once reads them once.
 pub(super) fn history(stores: &Stores<'_>) -> Result<MemoHistory> {
-    let runner = SqliteQueueStore::open_checked(stores.shared())?;
+    // The store the stores opened already, so the history opens none of its own.
+    let runner = Arc::clone(&stores.queue);
     let holds = move |pool: &PoolKey, span: Interval| {
         usage_holds(&runner, pool, span).map_err(|e| StatsError::Source(e.to_string()))
     };
