@@ -574,6 +574,28 @@ fn bare() -> Connection {
 }
 
 #[test]
+fn a_run_that_no_longer_exists_has_no_run_time() {
+    let conn = bare();
+    queued_run(
+        &conn,
+        "real",
+        at("2026-12-24T21:00:00Z"),
+        Some(at("2026-12-24T22:00:00Z")),
+    );
+    queued_run(
+        &conn,
+        "gone",
+        at("2026-12-24T22:00:00Z"),
+        Some(at("2026-12-24T23:00:00Z")),
+    );
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute("DELETE FROM workflow_runs WHERE id = 'run-gone'", [])
+        .unwrap();
+    let recap = recap_of(&conn, None);
+    assert_eq!(recap.totals.run_ms, 60 * 60_000, "only the run that exists");
+}
+
+#[test]
 fn old_runs_outside_the_window_are_not_read() {
     let conn = bare();
     let long_ago = at("2026-12-23T00:00:00Z");
@@ -661,4 +683,77 @@ fn under_the_limit_the_recap_is_unchanged() {
         .sum();
     assert_eq!(recap.totals.run_ms, before);
     assert_eq!(recap.totals.run_ms, 210 * 60_000);
+}
+
+/// A database with an item in every queue state (`queue_fixture::seed_at`) and merged items of
+/// `zeta` in every shape the recap reads ([`crate::queue::insert_recap_history`]), at [`NOW`].
+fn every_state() -> Connection {
+    let conn = create_test_conn();
+    crate::test_helpers::queue_fixture::seed_at(&conn, at(NOW));
+    insert_test_repo(&conn, "r-zeta", "zeta", "/nonexistent/zeta");
+    crate::queue::insert_recap_history(&conn, "r-zeta", at(NOW));
+    conn
+}
+
+#[test]
+fn the_batched_reading_gives_the_recap_of_the_one_by_one_reading() {
+    let conn = every_state();
+    let config = Config::default();
+    let now = at(NOW);
+    for since in [at(SINCE), now - Duration::hours(4)] {
+        for repo in [None, Some("zeta"), Some("alpha")] {
+            let recap = queue_recap(&conn, &config, since, repo, now).unwrap();
+            let before = queue_recap_before(&conn, &config, since, repo, now).unwrap();
+            assert_eq!(recap, before, "since {since}, repo {repo:?}");
+            assert_eq!(
+                serde_json::to_value(&recap).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "since {since}, repo {repo:?}"
+            );
+        }
+    }
+    // The comparison covers what it should: every shape of merged item and of old answer.
+    let recap = queue_recap(&conn, &config, at(SINCE), Some("zeta"), now).unwrap();
+    let tickets: Vec<&str> = recap.merged.iter().map(|m| m.ticket.as_str()).collect();
+    assert_eq!(
+        tickets.len(),
+        8,
+        "rc-1 to rc-9 but rc-7, before the window: {tickets:?}"
+    );
+    assert!(!tickets.contains(&"rc-7"), "{tickets:?}");
+    let rc = |ticket: &str| recap.merged.iter().find(|m| m.ticket == ticket).unwrap();
+    assert_eq!(rc("rc-1").prepare_run_cost_usd, Some(0.5));
+    assert_eq!(rc("rc-2").merge_run_cost_usd, None);
+    assert_eq!(
+        rc("rc-4").merge_run_cost_usd,
+        Some(0.0),
+        "a gone run costs 0"
+    );
+    assert_eq!(rc("rc-5").ticket_run_cost_usd, Some(1.3), "live-summed");
+    assert_eq!(rc("rc-6").cost_usd, 0.0);
+    let old: Vec<&str> = recap
+        .not_recorded
+        .iter()
+        .filter_map(|a| a.run_id.as_deref())
+        .collect();
+    assert_eq!(
+        old,
+        ["grand-rc-1", "child-rc-5"],
+        "{:?}",
+        recap.not_recorded
+    );
+    assert!(recap
+        .not_recorded
+        .iter()
+        .all(|a| a.item_id.is_some() && a.repo.as_deref() == Some("zeta")));
+    let every = queue_recap(&conn, &config, at(SINCE), None, now).unwrap();
+    assert!(
+        every
+            .not_recorded
+            .iter()
+            .any(|a| a.run_id.as_deref() == Some("lone-run") && a.item_id.is_none()),
+        "{:?}",
+        every.not_recorded
+    );
+    assert!(!every.waiting.is_empty(), "the fixture's items wait");
 }

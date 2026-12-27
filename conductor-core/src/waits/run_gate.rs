@@ -6,6 +6,8 @@
 //! ticket run or its merge run) belongs to the queue item, whose own source reports it
 //! (#3924), so this source skips it.
 
+use std::collections::HashMap;
+
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
@@ -57,6 +59,54 @@ pub(crate) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
         )
         .optional()?;
     Ok(root.unwrap_or_else(|| run_id.to_string()))
+}
+
+/// The root of each of `run_ids`' trees, as [`root_run_id`] has it, by run ID, with one query for
+/// them all. A run that isn't found is its own root.
+pub(crate) fn root_run_ids(
+    conn: &Connection,
+    run_ids: &[String],
+) -> Result<HashMap<String, String>> {
+    let mut roots: HashMap<String, (i64, String)> = run_ids
+        .iter()
+        .map(|id| (id.clone(), (-1, id.clone())))
+        .collect();
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::json!(run_ids).to_string();
+    // `CROSS JOIN` keeps the order of the tables, so each step up is a primary key lookup.
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE up(start, id, parent, depth) AS (
+           SELECT j.value, r.id, r.parent_workflow_run_id, 0
+           FROM json_each(:ids) j CROSS JOIN workflow_runs r ON r.id = j.value
+           UNION ALL
+           SELECT up.start, r.id, r.parent_workflow_run_id, up.depth + 1
+           FROM up CROSS JOIN workflow_runs r ON r.id = up.parent
+           WHERE up.depth < 64
+         )
+         SELECT start, id, depth FROM up",
+    )?;
+    let rows = stmt
+        .query_map(named_params! { ":ids": ids }, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (start, id, depth) in rows {
+        if let Some(root) = roots.get_mut(&start) {
+            if depth > root.0 {
+                *root = (depth, id);
+            }
+        }
+    }
+    Ok(roots
+        .into_iter()
+        .map(|(start, (_, root))| (start, root))
+        .collect())
 }
 
 /// The person request for the gate `step`, in a run of `workflow_name`, asked of `subject`.
@@ -463,5 +513,27 @@ mod tests {
         assert_eq!(root_run_id(&conn, "c").unwrap(), "a");
         assert_eq!(root_run_id(&conn, "a").unwrap(), "a");
         assert_eq!(root_run_id(&conn, "missing").unwrap(), "missing");
+    }
+
+    #[test]
+    fn the_roots_of_several_runs_read_together_are_each_runs_root() {
+        let conn = create_test_conn();
+        run(&conn, "a", "wf", "running", None);
+        run(&conn, "b", "wf", "running", Some("a"));
+        run(&conn, "c", "wf", "running", Some("b"));
+        run(&conn, "d", "wf", "running", Some("a"));
+        run(&conn, "lone", "wf", "running", None);
+        let ids: Vec<String> = ["c", "a", "missing", "d", "lone", "c"]
+            .map(String::from)
+            .to_vec();
+        let roots = root_run_ids(&conn, &ids).unwrap();
+        assert_eq!(roots.len(), 5, "{roots:?}");
+        for id in &ids {
+            assert_eq!(roots[id], root_run_id(&conn, id).unwrap(), "{id}");
+        }
+        assert_eq!(roots["c"], "a");
+        assert_eq!(roots["d"], "a");
+        assert_eq!(roots["missing"], "missing");
+        assert!(root_run_ids(&conn, &[]).unwrap().is_empty());
     }
 }
