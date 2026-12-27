@@ -847,7 +847,10 @@ fn all_tools() -> Vec<Tool> {
              refuse it. The item failed (`parked_from` `run`, or `merge` without the hold \
              prefix): call it failed, and `retry.options` lists what conductor_queue_retry can \
              do, the recommended one first, each with `action` (`merge_again`, `resume`, \
-             `start_over` or `close_as_fixed`), `from_step` to pass on and `description`. It needs a sign-off \
+             `start_over`, `close_as_fixed` or `use_finished_run`), `from_step` to pass on and \
+             `description`. `use_finished_run` comes first for an item parked in its run whose own \
+             run completed after the park, with its PR open: a retry takes it on from that run's \
+             result. It needs a sign-off \
              (`sign_off` `needed`). Or it only waits on another item (`parked_from` \
              `dependency`), named in `parked_on`. A failed item that a person marked as being \
              fixed (conductor_queue_fixing) has `being_fixed` set (`note`, `since`, `until`): \
@@ -1273,7 +1276,12 @@ fn all_tools() -> Vec<Tool> {
              `human_review` gate a person rejected with a note (`retry` offers `fix_from_note` \
              first) is fixed from that note with `action` `fix_from_note`: the merge runs again \
              and first has an agent make the change the note asks for; refused when the \
-             rejection has no note, and with `after`. Same as `conductor queue retry`.",
+             rejection has no note, and with `after`. An item parked in its ticket run whose own \
+             run completed after the park, with its PR open (`retry` offers `use_finished_run` \
+             first), is taken on from that run's result with `action` `use_finished_run`, or \
+             without an action: the queue reads the run's review and, approved or accepted, goes \
+             on to preparing the merge, else parks it again; no new run starts. Refused with \
+             `after`, and where it isn't offered. Same as `conductor queue retry`.",
             schema_typed(&[
                 (
                     "ticket",
@@ -1292,10 +1300,11 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "What to do, from the item's `retry.options`: `close_as_fixed`, `start_over`, \
                      `resume` (with `from_step`, or the recommended step), `merge_again`, \
-                     `fix_from_note` or `check_again`. \
+                     `fix_from_note`, `check_again` or `use_finished_run`. \
                      Without it: run the merge checks again for an item the merge lane parked, \
                      check again one its check held, start over one whose run found it already \
-                     fixed, else resume from `from_step` or the recommended step (refused when \
+                     fixed, take on one whose run completed after its park (`use_finished_run`), \
+                     else resume from `from_step` or the recommended step (refused when \
                      the run can't be resumed)",
                     false,
                 ),

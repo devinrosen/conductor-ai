@@ -57,8 +57,8 @@ use super::readiness::{
 };
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
-    apply_action, check_resumable, resume_step, retry_plan, unparked_labels, RetryAction,
-    RetryOutcome,
+    apply_action, check_resumable, finished_run_offered, resume_step, retry_plan, unparked_labels,
+    RetryAction, RetryOutcome,
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{
@@ -473,6 +473,23 @@ fn retry_made(
     }
 }
 
+/// `action`, or [`RetryAction::UseFinishedRun`] for runkon's resume without a step of the parked
+/// `view` when that is offered (#4524): runkon has no option of its own for it.
+fn taken_on(
+    conn: &Connection,
+    view: &QueueItem,
+    action: RetryAction,
+    step: Option<&str>,
+) -> Result<RetryAction> {
+    if action == RetryAction::Resume
+        && step.is_none()
+        && finished_run_offered(conn, view)?.is_some()
+    {
+        return Ok(RetryAction::UseFinishedRun);
+    }
+    Ok(action)
+}
+
 /// What to store for `changed`, which is the parked `stored` after runkon's retry: the item as
 /// conductor's own retry leaves it, and what the retry does. It writes nothing: the caller
 /// finishes the retry once it is stored ([`super::retry::after_retried`]).
@@ -486,6 +503,7 @@ fn retried(
     let row = Stores::on(conn)?.read(conn, stored.clone())?;
     let mut view = row.view;
     let (action, mut step) = retry_made(&stored.phase, changed, fix_from_note);
+    let action = taken_on(conn, &view, action, step.as_deref())?;
     if action == RetryAction::Resume && step.is_none() {
         step = resume_step(conn, &view)?;
     }
@@ -1322,7 +1340,7 @@ fn check_change(
             ..
         } => {
             let (action, step) = retry_action(option, &item.phase);
-            check_action(&view, action)?;
+            check_action(&view, taken_on(conn, &view, action, step.as_deref())?)?;
             check_retry(conn, &view, action, step.as_deref())?;
             check_target(conn, &view, &get_item(conn, &other.to_string())?, now)
         }

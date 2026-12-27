@@ -23,6 +23,15 @@
 //! ([`RetryRequest::StartOver`]). An item that failed in its merge runs its merge again, one held
 //! as not ready is checked again and one found already fixed starts over, as before.
 //!
+//! An item parked in its ticket run whose own run completed after the park (#4524), for example
+//! after `workflow resume` outside the queue, with its PR open, is taken on from that run's result
+//! ([`RetryAction::UseFinishedRun`], the default then): the item goes back to `running` on the
+//! completed run, and the runner reads the run's result at its next poll as if the run had ended
+//! while the item was running. An approved or accepted review goes on to preparing the merge, any
+//! other parks it again. No new run starts. The runner finds such a run and notes it with the PR
+//! ([`super::runkon::item::FinishedRun`]), so reading the options asks GitHub nothing; the item
+//! stays parked until someone retries it.
+//!
 //! A retry can also wait for another item to merge first
 //! ([`retry_item_after`](super::retry_item_after), #3877): the rules are in [`super::after`]. A
 //! retry ends a being-fixed mark.
@@ -60,6 +69,10 @@ pub enum RetryAction {
     /// the merge again as [`RetryAction::MergeAgain`] does. Offered only when the rejection has
     /// a note.
     FixFromNote,
+    /// Take the item on from its own ticket run, which completed after the item was parked in
+    /// it, with its PR open (#4524): the queue reads the run's result and, with an approved or
+    /// accepted review, goes on to preparing the merge. Starts no new run.
+    UseFinishedRun,
 }
 
 impl RetryAction {
@@ -77,6 +90,7 @@ impl RetryAction {
             RetryAction::CloseAsFixed => "close_as_fixed",
             RetryAction::CheckAgain => "check_again",
             RetryAction::FixFromNote => "fix_from_note",
+            RetryAction::UseFinishedRun => "use_finished_run",
         }
     }
 }
@@ -92,6 +106,7 @@ impl std::str::FromStr for RetryAction {
             RetryAction::CloseAsFixed,
             RetryAction::CheckAgain,
             RetryAction::FixFromNote,
+            RetryAction::UseFinishedRun,
         ]
         .into_iter()
         .find(|a| a.as_str() == s)
@@ -109,7 +124,7 @@ pub struct RetryOption {
     /// What it does, in a sentence for a person.
     pub description: String,
     /// The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for
-    /// `close_as_fixed` and `fix_from_note`, which have a route each.
+    /// `close_as_fixed`, `fix_from_note` and `use_finished_run`, which have a route each.
     #[cfg_attr(feature = "openapi", schema(schema_with = sent_option_schema))]
     pub option: Option<runkon_queue::RetryOption>,
 }
@@ -124,7 +139,7 @@ fn sent_option_schema() -> utoipa::openapi::schema::Schema {
         .item(utoipa::openapi::Ref::from_schema_name("RunkonRetryOption"))
         .description(Some(
             "The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for \
-             `close_as_fixed` and `fix_from_note`, which have a route each.",
+             `close_as_fixed`, `fix_from_note` and `use_finished_run`, which have a route each.",
         ));
     option.build().into()
 }
@@ -165,6 +180,11 @@ impl RetryPlan {
                 action: RetryAction::FixFromNote,
                 ..
             }) => " --fix-from-note".to_string(),
+            // The default when it is offered (#4524).
+            Some(RetryOption {
+                action: RetryAction::UseFinishedRun,
+                ..
+            }) => String::new(),
             // A retry without options resumes a run that failed (#4450), so starting over is
             // asked for.
             Some(RetryOption {
@@ -199,6 +219,8 @@ pub enum RetryRequest {
     CheckAgain,
     /// Fix the PR from a rejected person gate's note, then merge again (#4251).
     FixFromNote,
+    /// Take the item on from its own ticket run, which completed after it was parked (#4524).
+    UseFinishedRun,
 }
 
 impl RetryRequest {
@@ -219,6 +241,7 @@ impl RetryRequest {
             (Some(RetryAction::CloseAsFixed), None) => Ok(RetryRequest::CloseAsFixed),
             (Some(RetryAction::CheckAgain), None) => Ok(RetryRequest::CheckAgain),
             (Some(RetryAction::FixFromNote), None) => Ok(RetryRequest::FixFromNote),
+            (Some(RetryAction::UseFinishedRun), None) => Ok(RetryRequest::UseFinishedRun),
             (Some(other), Some(_)) => Err(format!(
                 "from_step applies only to the action resume, not to {}",
                 other.as_str()
@@ -362,6 +385,17 @@ impl RetryOutcome {
             (RetryAction::CheckAgain, _) => {
                 "its ticket is checked again before it starts".to_string()
             }
+            (RetryAction::UseFinishedRun, _) => {
+                let run = match self.item.workflow_run_id.as_deref() {
+                    Some(run) => format!("its run {run}"),
+                    None => "its run".to_string(),
+                };
+                format!(
+                    "the queue takes on {run}, which completed, and reads its result: with an \
+                     approved or accepted review it goes on to preparing the merge. No new run \
+                     starts"
+                )
+            }
         };
         let label = self.item.label();
         if self.run_was_live && self.after.is_none() {
@@ -456,7 +490,9 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
     let run = item.workflow_run_id.as_deref();
     for o in plan.iter_mut().flat_map(|plan| &mut plan.options) {
         o.option = match o.action {
-            RetryAction::CloseAsFixed | RetryAction::FixFromNote => None,
+            RetryAction::CloseAsFixed | RetryAction::FixFromNote | RetryAction::UseFinishedRun => {
+                None
+            }
             action => Some(runkon_option(action, o.from_step.as_deref(), run)),
         };
     }
@@ -502,6 +538,16 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
         return Ok(Some(RetryPlan { options }));
     }
     let mut options = Vec::new();
+    // A run that completed after the park is taken on first (#4524).
+    if finished_run_offered(conn, item)?.is_some() {
+        options.push(RetryOption::new(
+            RetryAction::UseFinishedRun,
+            None,
+            "Takes on its run, which completed after the item was parked: reads its result and, \
+             with an approved or accepted review, goes on to preparing the merge. Starts no new \
+             run.",
+        ));
+    }
     if item.state == QueueState::Parked {
         if let Some(step) = resume_step(conn, item)? {
             let what =
@@ -519,6 +565,39 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
         },
     ));
     Ok(Some(RetryPlan { options }))
+}
+
+/// Whether `item` is parked as failed (or being fixed) in its own ticket run, not a hand-off's,
+/// the merge lane's or a dependency's (#4524). The one rule both the runner, which looks for a
+/// completed run, and [`finished_run_offered`] build on.
+pub(crate) fn parked_in_own_run(item: &QueueItem, now: chrono::DateTime<chrono::Utc>) -> bool {
+    item.state == QueueState::Parked
+        && lane(item) == ParkedFrom::Run
+        && matches!(
+            super::parking::park_kind_at(item, now),
+            Some(ParkKind::Failed | ParkKind::BeingFixed)
+        )
+}
+
+/// The run [`RetryAction::UseFinishedRun`] takes `item` on from (#4524), when it applies: the item
+/// is parked as failed in its ticket run, the runner found its own run completed after the park
+/// with its PR open ([`QueueItem::finished_run`]), and that run is still the item's recorded run
+/// and still completed. Only reads, and asks GitHub nothing.
+pub(super) fn finished_run_offered(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
+    if !parked_in_own_run(item, chrono::Utc::now()) {
+        return Ok(None);
+    }
+    let Some(found) = item.finished_run.as_ref() else {
+        return Ok(None);
+    };
+    let run_id = found.run_id.as_str();
+    // The runner notes only a run of the `run` phase, so a hand-off's run is never one.
+    if item.workflow_run_id.as_deref() != Some(run_id) {
+        return Ok(None);
+    }
+    let completed = crate::workflow::get_workflow_run(conn, run_id)?
+        .is_some_and(|run| run.status == WorkflowRunStatus::Completed);
+    Ok(completed.then(|| run_id.to_string()))
 }
 
 /// The gate whose rejection [`RetryAction::FixFromNote`] fixes from (#4251).
@@ -882,6 +961,19 @@ pub(super) fn choose_action(
         ))),
         RetryRequest::Default if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::Default if already_fixed => Ok((RetryAction::StartOver, None)),
+        // A run that completed after the park is taken on (#4524).
+        RetryRequest::Default if finished_run_offered(conn, item)?.is_some() => {
+            Ok((RetryAction::UseFinishedRun, None))
+        }
+        RetryRequest::UseFinishedRun => match finished_run_offered(conn, item)? {
+            Some(_) => Ok((RetryAction::UseFinishedRun, None)),
+            None => Err(unavailable(format!(
+                "{label} has no finished run to take on: that needs it parked as failed in its \
+                 ticket run, its own run completed after the park, and its PR open when the \
+                 queue runner last looked; {}",
+                start_over_hint(&label)
+            ))),
+        },
         // A failed run resumes, keeping its finished steps (#4450): starting over is asked for.
         RetryRequest::Default => Ok((RetryAction::Resume, Some(recommended_resume(conn, item)?))),
         RetryRequest::MergeAgain if in_merge => Ok((RetryAction::MergeAgain, None)),
@@ -956,6 +1048,21 @@ pub fn default_retry_refusal(conn: &Connection, item_id: &str) -> Result<Option<
     {
         return Ok(None);
     }
+    // The web's plain retry keeps its answer for a run that completed (#4524): it can't be
+    // resumed, and the item's own route takes it on.
+    if finished_run_offered(conn, &item)?.is_some() {
+        let label = item.label();
+        let run = item.workflow_run_id.as_deref().unwrap_or_default();
+        return Ok(Some(RetryRefusal {
+            reason: RetryRefusalReason::Unavailable,
+            message: format!(
+                "{label}'s run {run} is completed and can't be resumed; take the item on from \
+                 its result with `POST /api/queue/{}/use-finished-run`, or {}",
+                item.id,
+                start_over_hint(&label)
+            ),
+        }));
+    }
     match choose_action(conn, &item, &RetryRequest::Default) {
         Ok(_) => Ok(None),
         Err(ConductorError::QueueRetryRefused(r))
@@ -995,6 +1102,13 @@ pub(super) fn apply_action(item: &mut QueueItem, action: RetryAction, step: Opti
         RetryAction::Resume => {
             item.state = QueueState::Ready;
             item.resume_from_step = step.map(str::to_string);
+            item.already_fixed = None;
+        }
+        // Back to `running` on its completed run, which the runner then finds over and reads
+        // as for any run that ends (#4524).
+        RetryAction::UseFinishedRun => {
+            item.state = QueueState::Running;
+            item.resume_from_step = None;
             item.already_fixed = None;
         }
         // `already_fixed` stays: it is the closed item's record of why.

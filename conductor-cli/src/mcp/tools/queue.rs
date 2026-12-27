@@ -558,7 +558,7 @@ pub(super) fn tool_queue_retry(
             Err(_) => {
                 return tool_err(format!(
                     "unknown action '{a}': use close_as_fixed, start_over, resume, merge_again, \
-                     fix_from_note or check_again"
+                     fix_from_note, check_again or use_finished_run"
                 ))
             }
         },

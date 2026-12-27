@@ -349,6 +349,11 @@ pub(super) fn remap(
         mapped.payload.transient_retries = item.payload.transient_retries;
         mapped.payload.transient_retry_at = item.payload.transient_retry_at.clone();
     }
+    // What the runner found of a run that completed after the park (#4524) is about that park:
+    // a command that takes the item out of it forgets it.
+    if item.park.is_some() && mapped.park.is_none() {
+        mapped.payload.finished_run = None;
+    }
     // The cost cap that parked it (#3999) holds for its run: a retry that starts over, which
     // forgets the run, forgets it too.
     mapped.payload.cost_capped_cents = item
