@@ -438,7 +438,11 @@ fn api_retry(f: &Fixture, option: runkon_queue::RetryOption) {
         .unwrap()
         .at(f.now.get());
     let id = f.item(1).id;
-    queue.ops().unwrap().retry(&id, Some(option), f.now.get()).unwrap();
+    queue
+        .ops()
+        .unwrap()
+        .retry(&id, Some(option), f.now.get())
+        .unwrap();
     queue.finish_retry();
 }
 

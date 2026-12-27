@@ -996,7 +996,10 @@ fn resume_steps_with(
             continue;
         }
         if let Some(step) = failed.get(run_id) {
-            out.insert(item.id.clone(), Some(ResumePoint::Step(step.step_name.clone())));
+            out.insert(
+                item.id.clone(),
+                Some(ResumePoint::Step(step.step_name.clone())),
+            );
             continue;
         }
         rest.push((item, run_id));

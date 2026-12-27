@@ -565,7 +565,8 @@ struct PausedRun {
     ran: std::path::PathBuf,
 }
 
-pub(super) type Engine = std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>;
+pub(super) type Engine =
+    std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>;
 
 /// Start the run, and return once `slow` runs.
 fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {

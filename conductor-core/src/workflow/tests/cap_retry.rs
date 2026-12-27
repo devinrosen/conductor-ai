@@ -145,7 +145,10 @@ fn parked_item(e: &Env, run: &CapRun) -> QueueItem {
 fn recommends_going_on(e: &Env, item: &QueueItem, description: &str) {
     let plan = retry_plan(&conn(e), item).unwrap().expect("a retry plan");
     let label = item.label();
-    assert_eq!(plan.command(&label), format!("conductor queue retry {label}"));
+    assert_eq!(
+        plan.command(&label),
+        format!("conductor queue retry {label}")
+    );
     let option = plan.recommended().unwrap();
     assert_eq!(option.action, RetryAction::Resume);
     assert_eq!(option.from_step, None);
@@ -302,7 +305,10 @@ fn a_child_run_the_cap_paused_is_resumed_in_place_by_a_retry_without_options() {
     assert_eq!(children.len(), 1, "{children:?}");
     let child = children[0].clone();
     assert_eq!(stored_status(&e, &child), WorkflowRunStatus::Waiting);
-    assert!(steps_named(&e, &child, "two").is_empty(), "paused before `two`");
+    assert!(
+        steps_named(&e, &child, "two").is_empty(),
+        "paused before `two`"
+    );
     assert_eq!(run.ran(), ["one"]);
 
     let item = parked_item(&e, &run);
@@ -346,5 +352,9 @@ fn a_from_step_that_isnt_in_the_run_the_cap_paused_is_still_refused() {
         refused.to_string().contains("step 'nope' not found"),
         "{refused}"
     );
-    assert_eq!(get_item(&conn(&e), &item.id).unwrap(), item, "nothing changed");
+    assert_eq!(
+        get_item(&conn(&e), &item.id).unwrap(),
+        item,
+        "nothing changed"
+    );
 }
