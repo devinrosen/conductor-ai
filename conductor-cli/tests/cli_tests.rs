@@ -6518,8 +6518,8 @@ fn queue_recap_json_is_the_recap_of_the_one_by_one_reading() {
     fx::seed_at(&conn, seeded);
     insert_test_repo(&conn, "r-zeta", "zeta", "/nonexistent/zeta");
     queue::insert_recap_history(&conn, "r-zeta", seeded);
-    let since = (seeded - chrono::Duration::hours(12))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since =
+        (seeded - chrono::Duration::hours(12)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let config = conductor_core::config::Config::default();
 
     for repo in [None, Some("zeta")] {
@@ -6544,7 +6544,10 @@ fn queue_recap_json_is_the_recap_of_the_one_by_one_reading() {
         assert_eq!(shown, before, "repo {repo:?}");
         let merged = shown["merged"].as_array().unwrap();
         assert!(merged.len() >= 8, "the seeded merges: {shown:#}");
-        assert!(!shown["not_recorded"].as_array().unwrap().is_empty(), "{shown:#}");
+        assert!(
+            !shown["not_recorded"].as_array().unwrap().is_empty(),
+            "{shown:#}"
+        );
     }
 }
 

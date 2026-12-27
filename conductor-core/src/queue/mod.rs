@@ -176,12 +176,12 @@ pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
+#[cfg(any(test, feature = "test-helpers"))]
+pub use recap::queue_recap_before;
 pub use recap::{
     format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
     RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
 };
-#[cfg(any(test, feature = "test-helpers"))]
-pub use recap::queue_recap_before;
 pub use recheck::{
     recheck_item, recheck_item_at, recheck_item_by_id, RecheckOutcome, RecheckRefusal,
     RecheckRefusalReason, RecheckStatus,

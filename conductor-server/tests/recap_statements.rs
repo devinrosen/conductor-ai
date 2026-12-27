@@ -76,7 +76,16 @@ fn seed(conn: &Connection, merged: usize, now: DateTime<Utc>) {
     .unwrap();
 
     let (failed, _) = queue::insert_item_on_base(conn, "r1", "failed", "main", hours_ago(3));
-    queue::park_item(conn, &failed, "tests failed", ParkedFrom::Run, None, None, None).unwrap();
+    queue::park_item(
+        conn,
+        &failed,
+        "tests failed",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     queue::insert_item_on_base(conn, "r1", "added", "main", hours_ago(1));
     queue::insert_hold_log(conn, hours_ago(4), hours_ago(3));
@@ -113,12 +122,21 @@ async fn statements_of_recap(merged: usize) -> u64 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = pools::http_config([127, 0, 0, 1].into(), addr.port(), &[]).unwrap();
-    let app = with_checks(app_router(), &config, None, addr.port(), state.timings.clone())
-        .with_state(state);
+    let app = with_checks(
+        app_router(),
+        &config,
+        None,
+        addr.port(),
+        state.timings.clone(),
+    )
+    .with_state(state);
     tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-            .unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     let base = format!("http://{addr}");
 
@@ -160,6 +178,9 @@ async fn statements_of_recap(merged: usize) -> u64 {
 async fn the_recap_runs_the_same_few_statements_for_any_number_of_merged_items() {
     let few = statements_of_recap(5).await;
     let many = statements_of_recap(50).await;
-    assert!(few <= LIMIT, "{few} statements with 5 merged items, at most {LIMIT}");
+    assert!(
+        few <= LIMIT,
+        "{few} statements with 5 merged items, at most {LIMIT}"
+    );
     assert_eq!(few, many, "5 merged items: {few} statements, 50: {many}");
 }

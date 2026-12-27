@@ -844,16 +844,7 @@ pub fn insert_answered_gate(
     let answered = answered.to_rfc3339();
     let status = if rejected { "failed" } else { "completed" };
     crate::test_helpers::insert_test_wf_step(
-        conn,
-        id,
-        run_id,
-        id,
-        "gate",
-        status,
-        5,
-        &answered,
-        None,
-        None,
+        conn, id, run_id, id, "gate", status, 5, &answered, None, None,
     );
     conn.execute(
         "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \

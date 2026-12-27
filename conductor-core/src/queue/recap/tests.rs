@@ -702,7 +702,11 @@ fn the_batched_reading_gives_the_recap_of_the_one_by_one_reading() {
     let rc = |ticket: &str| recap.merged.iter().find(|m| m.ticket == ticket).unwrap();
     assert_eq!(rc("rc-1").prepare_run_cost_usd, Some(0.5));
     assert_eq!(rc("rc-2").merge_run_cost_usd, None);
-    assert_eq!(rc("rc-4").merge_run_cost_usd, Some(0.0), "a gone run costs 0");
+    assert_eq!(
+        rc("rc-4").merge_run_cost_usd,
+        Some(0.0),
+        "a gone run costs 0"
+    );
     assert_eq!(rc("rc-5").ticket_run_cost_usd, Some(1.3), "live-summed");
     assert_eq!(rc("rc-6").cost_usd, 0.0);
     let old: Vec<&str> = recap
@@ -710,7 +714,12 @@ fn the_batched_reading_gives_the_recap_of_the_one_by_one_reading() {
         .iter()
         .filter_map(|a| a.run_id.as_deref())
         .collect();
-    assert_eq!(old, ["grand-rc-1", "child-rc-5"], "{:?}", recap.not_recorded);
+    assert_eq!(
+        old,
+        ["grand-rc-1", "child-rc-5"],
+        "{:?}",
+        recap.not_recorded
+    );
     assert!(recap
         .not_recorded
         .iter()
