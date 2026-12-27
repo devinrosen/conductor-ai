@@ -103,6 +103,7 @@ pub mod base_check;
 pub mod branch_suites;
 mod change;
 pub mod check;
+mod check_reason;
 mod commands;
 pub(crate) mod cost;
 pub mod display;
@@ -120,6 +121,7 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod reads;
 pub mod recap;
 pub mod recheck;
 pub mod release_wait;
@@ -176,6 +178,9 @@ pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
+pub use reads::QueueReads;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use recap::queue_recap_before;
 pub use recap::{
     format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
     RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
@@ -197,7 +202,7 @@ pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
     ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
 };
-pub use run_wait::{paused_wait, run_wait_for, RunWaits};
+pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunWaits};
 pub use runner::{DiskHold, RunnerStatus};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_done_since, list_live_items, live_item_for_ticket,

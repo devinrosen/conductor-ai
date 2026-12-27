@@ -1521,7 +1521,7 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
    | completed after its plan found the ticket already fixed (`report-already-fixed`) | already-fixed, with the reason, with a notification (see [Already fixed](#already-fixed)) |
    | completed without an approved review | failed, with the reason, with a notification |
-   | failed | failed with `failed at <step>: <its error>`, with a notification |
+   | failed | failed with `failed at <step>: <its error>`, with a notification. When verify's checks failed, the reason is `<check> failed[ (+N more)]: <its first error line>` instead, one line of at most 300 bytes (#4513) |
    | cancelled, or deleted | failed with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
    | failed on a usage limit, and a person cancelled its wait (#4361) | failed with `failed at <step>: <its error>`, with a notification; `queue retry --from-step` [resumes it](#resuming-a-queue-items-run) |
@@ -2586,7 +2586,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), or its engine died too often (`run <id> died after <n> resumes`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), or its engine died too often (`run <id> died after <n> resumes`) |
 | `merge` | `verify-and-merge` refused (except a refusal by the verify recipe in `prepare-merge`, which hands the item off instead: [A merge the recipe refuses](#a-merge-the-recipe-refuses)), a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
