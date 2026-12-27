@@ -232,7 +232,13 @@ fn refuse_or_target(
     now: DateTime<Utc>,
 ) -> Result<(String, String)> {
     let label = item.label();
-    authorize(conn, caller, Some(&item.repo_id), &AgentAction::Recheck, now)?;
+    authorize(
+        conn,
+        caller,
+        Some(&item.repo_id),
+        &AgentAction::Recheck,
+        now,
+    )?;
     if !matches!(
         park_kind(item),
         Some(ParkKind::NotReady | ParkKind::Settling)
@@ -340,7 +346,10 @@ fn unfinished(
     let label = item.label();
     let recheck = format!("conductor queue recheck {label}");
     let commands = match failed {
-        AnswerStep::Sync => vec![format!("conductor tickets sync {}", item.repo_slug), recheck],
+        AnswerStep::Sync => vec![
+            format!("conductor tickets sync {}", item.repo_slug),
+            recheck,
+        ],
         AnswerStep::Recheck => vec![recheck],
     };
     let quoted: Vec<String> = commands.iter().map(|c| format!("`{c}`")).collect();

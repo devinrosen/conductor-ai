@@ -2295,7 +2295,11 @@ mod tests {
             &github,
             &FixedVisibility::default(),
         );
-        assert!(err_text(&missing).contains("body"), "{}", err_text(&missing));
+        assert!(
+            err_text(&missing).contains("body"),
+            "{}",
+            err_text(&missing)
+        );
         assert_eq!(github.calls.get(), 0);
     }
 

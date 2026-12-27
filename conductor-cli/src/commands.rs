@@ -3257,7 +3257,15 @@ mod tests {
         // Exactly one of the two.
         for args in [
             &["queue", "answer", "alpha#7"][..],
-            &["queue", "answer", "alpha#7", "--body", "a", "--body-file", "f"][..],
+            &[
+                "queue",
+                "answer",
+                "alpha#7",
+                "--body",
+                "a",
+                "--body-file",
+                "f",
+            ][..],
         ] {
             let args = std::iter::once("conductor").chain(args.iter().copied());
             assert!(Cli::try_parse_from(args).is_err());

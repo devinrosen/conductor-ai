@@ -208,7 +208,9 @@ fn a_blocked_by_link_added_just_before_the_call_is_known_to_the_new_check() {
         ]
     );
     assert_eq!(outcome.blockers_synced, 1);
-    assert!(outcome.message(true).contains("synced its ticket and its blocker."));
+    assert!(outcome
+        .message(true)
+        .contains("synced its ticket and its blocker."));
 
     f.settle();
     let told = told_blockers(&f);
@@ -230,7 +232,12 @@ fn a_private_name_in_the_text_is_refused_and_nothing_is_posted() {
         )
         .unwrap();
     let github = FakeGithub::new(&f.conn);
-    let refused = answer(&f, "Done the way secret-ios does it.", Actor::Person, &github);
+    let refused = answer(
+        &f,
+        "Done the way secret-ios does it.",
+        Actor::Person,
+        &github,
+    );
     assert!(
         matches!(refused, Err(ConductorError::PrivateNamesInText(_))),
         "{refused:?}"
@@ -249,7 +256,10 @@ fn an_item_that_isnt_held_is_refused_and_nothing_is_posted() {
         Err(ConductorError::QueueAnswerRefused(refused)) => {
             assert_eq!(refused.reason, AnswerRefusalReason::NotHeld);
             assert_eq!(refused.reason.code(), "queue_item_not_held");
-            assert!(refused.message.contains("isn't held as not ready"), "{refused:?}");
+            assert!(
+                refused.message.contains("isn't held as not ready"),
+                "{refused:?}"
+            );
         }
         other => panic!("not an answer refusal: {other:?}"),
     }
@@ -294,7 +304,9 @@ fn a_ticket_of_another_source_is_refused_and_nothing_is_posted() {
             assert_eq!(refused.reason, AnswerRefusalReason::NotGithub);
             assert!(
                 refused.message.contains("posts only to GitHub issues")
-                    && refused.message.contains("`conductor queue recheck alpha#1`"),
+                    && refused
+                        .message
+                        .contains("`conductor queue recheck alpha#1`"),
                 "{refused:?}"
             );
         }
@@ -329,7 +341,11 @@ fn a_failed_sync_after_the_post_says_the_comment_was_posted_and_names_the_next_c
     assert_eq!(err.exit_code(), 76);
 
     // The one post stays; nothing after it happened.
-    let posts = github.calls().iter().filter(|c| c.starts_with("post ")).count();
+    let posts = github
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("post "))
+        .count();
     assert_eq!(posts, 1);
     assert_eq!(f.check_state(1), Some(CheckState::Held));
     assert!(rechecks(&f).is_empty(), "{:?}", rechecks(&f));
