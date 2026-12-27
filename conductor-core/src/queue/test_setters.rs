@@ -434,6 +434,25 @@ pub fn fill_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: Dat
     assert!(place.is_some(), "the pool {pool} is full");
 }
 
+/// Places in a pool of [`take_place_at`] and [`join_pool_at`]: more than a test takes.
+const MANY_PLACES: u32 = 1000;
+
+/// `holder` has a place in `pool`, which has room for many, taken at `now` (for four hours).
+pub fn take_place_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
+    let place = pool_store(conn, &[(pool.as_str(), MANY_PLACES)])
+        .acquire(pool, holder, 0, Duration::hours(4), now)
+        .unwrap();
+    assert!(place.is_some(), "the pool {pool} is full");
+}
+
+/// `holder` stands in the line of `pool` since `now`.
+pub fn join_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
+    let joined = pool_store(conn, &[(pool.as_str(), MANY_PLACES)])
+        .join(pool, holder, 0, None, now)
+        .unwrap();
+    assert!(joined, "{holder:?} didn't join the line of {pool}");
+}
+
 /// The step `step` of the run `run_id` has a place in the pool `pool`, which has room for one.
 pub fn give_step_a_place(conn: &Connection, pool: &str, run_id: &str, step: &str) {
     give_step_a_place_at(conn, pool, run_id, step, t0());

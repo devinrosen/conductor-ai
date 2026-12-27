@@ -30,7 +30,7 @@ use super::priority::{decode, stage_of, WaiterKey};
 use super::runkon::item::{ConductorItem, AGENT_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
 use super::runkon::pool_store::pool_store_on;
-use super::step_pools::{unpooled_steps, UnpooledStep};
+use super::step_pools::{ancestors_of_many, root_of_ancestry, unpooled_steps, UnpooledStep};
 use super::store::{list_live_items, Stores};
 use super::QueueItem;
 use crate::config::{Config, QueueConfig};
@@ -522,23 +522,32 @@ pub fn item_of_holder(
     seen: &mut HashMap<String, Option<String>>,
     holder: &Holder,
 ) -> Option<String> {
+    item_of_holder_by(runs, holder, |run_id| {
+        seen.entry(run_id.to_string())
+            .or_insert_with(|| {
+                root_run_id(conn, run_id)
+                    .inspect_err(|e| {
+                        tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
+                    })
+                    .ok()
+            })
+            .clone()
+    })
+}
+
+/// The one holder-to-item mapping, given `root_of`, which finds the root of a run that isn't one
+/// of `runs` (`None` when it can't).
+fn item_of_holder_by(
+    runs: &HashMap<String, String>,
+    holder: &Holder,
+    mut root_of: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     match holder {
         Holder::QueueItem { item_id, .. } => Some(item_id.clone()),
-        Holder::Run { run_id, .. } => {
-            if let Some(item) = runs.get(run_id) {
-                return Some(item.clone());
-            }
-            seen.entry(run_id.clone())
-                .or_insert_with(|| {
-                    let root = root_run_id(conn, run_id)
-                        .inspect_err(|e| {
-                            tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
-                        })
-                        .ok()?;
-                    runs.get(&root).cloned()
-                })
-                .clone()
-        }
+        Holder::Run { run_id, .. } => runs
+            .get(run_id)
+            .or_else(|| root_of(run_id).and_then(|root| runs.get(&root)))
+            .cloned(),
         // One started in a run names the ticket in its label only.
         Holder::Process { .. } => None,
     }
@@ -548,19 +557,26 @@ pub fn item_of_holder(
 /// that belongs to a queue item ([`item_of_holder`]), so a client needs no matching of its own.
 /// An entry that belongs to none gets no `item_id`.
 pub fn add_item_ids(conn: &Connection, list: &mut Value) -> Result<()> {
-    let runs = queue_items_of_runs(conn)?;
-    let mut seen = HashMap::new();
+    add_item_ids_with(conn, &list_live_items(conn)?, list)
+}
+
+/// [`add_item_ids`] given the live queue `items`. The roots of the runs among the holders and
+/// waiters are read in one query.
+pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Value) -> Result<()> {
+    let runs = runs_of_items(items);
     let Some(pools) = list.get_mut("pools").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    for pool in pools {
+    // Each entry's holder, read once, in the order of the list.
+    let mut holders: Vec<Option<Holder>> = Vec::new();
+    for pool in pools.iter() {
         let key = pool.get("key").cloned().unwrap_or(Value::Null);
         for side in ["holders", "waiters"] {
-            let Some(entries) = pool.get_mut(side).and_then(Value::as_array_mut) else {
+            let Some(entries) = pool.get(side).and_then(Value::as_array) else {
                 continue;
             };
             for entry in entries {
-                let holder = entry.get("holder").and_then(|h| {
+                holders.push(entry.get("holder").and_then(|h| {
                     serde_json::from_value::<Holder>(h.clone())
                         .inspect_err(|e| {
                             tracing::warn!(
@@ -568,8 +584,36 @@ pub fn add_item_ids(conn: &Connection, list: &mut Value) -> Result<()> {
                             )
                         })
                         .ok()
+                }));
+            }
+        }
+    }
+    let outside: Vec<&str> = holders
+        .iter()
+        .flatten()
+        .filter_map(|holder| match holder {
+            Holder::Run { run_id, .. } if !runs.contains_key(run_id) => Some(run_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let roots: HashMap<String, String> = ancestors_of_many(conn, &outside)?
+        .into_iter()
+        .map(|(run_id, up)| {
+            let root = root_of_ancestry(&run_id, Some(&up));
+            (run_id, root)
+        })
+        .collect();
+    let mut holders = holders.into_iter();
+    for pool in pools {
+        for side in ["holders", "waiters"] {
+            let Some(entries) = pool.get_mut(side).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries {
+                let holder = holders.next().flatten();
+                let item = holder.and_then(|h| {
+                    item_of_holder_by(&runs, &h, |run_id| roots.get(run_id).cloned())
                 });
-                let item = holder.and_then(|h| item_of_holder(conn, &runs, &mut seen, &h));
                 if let (Some(item), Some(fields)) = (item, entry.as_object_mut()) {
                     fields.insert("item_id".to_string(), Value::String(item));
                 }
@@ -727,6 +771,106 @@ mod tests {
         add_item_ids(&db.conn, &mut list).unwrap();
         assert_eq!(list["pools"][0]["holders"][0]["item_id"], item.as_str());
         assert!(list["pools"][0]["waiters"][0].get("item_id").is_none());
+    }
+
+    /// The item ids put on a pool list, with every run's root read in one query, are those found
+    /// by asking for each holder on its own.
+    #[test]
+    fn item_ids_found_together_are_those_found_one_by_one() {
+        use crate::queue::{set_merge_run, set_prepare_run, set_run, set_state, QueueState};
+
+        let db = sized();
+        let [first, second, done] = ["41", "42", "43"].map(|n| insert_item(&db.conn, "r1", n));
+        let parents = [
+            ("root", None),
+            ("child", Some("root")),
+            ("grandchild", Some("child")),
+            ("prep", None),
+            ("merge", None),
+            ("merge-child", Some("merge")),
+            ("root2", None),
+            ("root2-child", Some("root2")),
+            ("old", None),
+            ("old-child", Some("old")),
+            ("outside", None),
+            ("outside-child", Some("outside")),
+            ("orphan", Some("gone")),
+        ];
+        for (run, parent) in parents {
+            insert_test_wf_run(&db.conn, run, "ticket-to-pr", "running", None);
+            db.conn
+                .execute(
+                    "UPDATE workflow_runs SET parent_workflow_run_id = ?2 WHERE id = ?1",
+                    rusqlite::params![run, parent],
+                )
+                .unwrap();
+        }
+        set_run(&db.conn, &first, "root").unwrap();
+        set_prepare_run(&db.conn, &first, Some("prep")).unwrap();
+        set_merge_run(&db.conn, &first, Some("merge")).unwrap();
+        set_run(&db.conn, &second, "root2").unwrap();
+        set_run(&db.conn, &done, "old").unwrap();
+        set_state(&db.conn, &done, QueueState::Merged, None).unwrap();
+
+        let holder = |run: &str| {
+            let holder = serde_json::json!({"kind": "run", "run_id": run, "step": "s"});
+            serde_json::json!({ "holder": holder })
+        };
+        let item = |id: &str| {
+            let holder = serde_json::json!({"kind": "queue_item", "item_id": id, "phase": "run"});
+            serde_json::json!({ "holder": holder })
+        };
+        let list = serde_json::json!({
+            "pools": [
+                {
+                    "key": "agent",
+                    "holders": [holder("grandchild"), item(second.as_str()), holder("outside-child")],
+                    "waiters": [
+                        holder("child"),
+                        holder("prep"),
+                        holder("old-child"),
+                        holder("missing"),
+                    ],
+                },
+                {
+                    "key": "compute",
+                    "holders": [holder("merge-child"), holder("root2-child"), holder("orphan")],
+                    "waiters": [{"holder": {"kind": "bogus"}}, {"no": "holder"}, holder("child")],
+                },
+                {"key": "empty"},
+            ]
+        });
+
+        let runs = queue_items_of_runs(&db.conn).unwrap();
+        let mut seen = HashMap::new();
+        let mut want = list.clone();
+        for pool in want["pools"].as_array_mut().unwrap() {
+            for side in ["holders", "waiters"] {
+                let Some(entries) = pool.get_mut(side).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for entry in entries {
+                    let holder = entry
+                        .get("holder")
+                        .and_then(|h| serde_json::from_value::<Holder>(h.clone()).ok());
+                    let found = holder.and_then(|h| item_of_holder(&db.conn, &runs, &mut seen, &h));
+                    if let Some(found) = found {
+                        entry["item_id"] = Value::String(found);
+                    }
+                }
+            }
+        }
+
+        let mut got = list.clone();
+        add_item_ids(&db.conn, &mut got).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got["pools"][0]["holders"][0]["item_id"], first.as_str());
+        assert_eq!(got["pools"][1]["holders"][1]["item_id"], second.as_str());
+        assert!(got["pools"][0]["waiters"][2].get("item_id").is_none());
+        let mut with_items = list.clone();
+        let items = list_live_items(&db.conn).unwrap();
+        add_item_ids_with(&db.conn, &items, &mut with_items).unwrap();
+        assert_eq!(with_items, want);
     }
 
     /// An item says what its run, or a run below that, waits on outside (#4274), but only while its

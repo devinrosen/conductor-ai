@@ -3,7 +3,7 @@
 use rusqlite::{named_params, Connection};
 
 use crate::error::Result;
-use crate::queue::list_live_items;
+use crate::queue::{list_live_items, QueueItem, QueueReads};
 use crate::workflow::{person_gates_in_tree, ANCESTORS_CTE};
 
 use super::agent_question::pending_questions;
@@ -20,7 +20,27 @@ use super::types::{PersonRequest, Subject};
 ///   the tree.
 /// - `None` when nobody has to answer anything.
 pub fn person_request_for_run(conn: &Connection, run_id: &str) -> Result<Option<PersonRequest>> {
-    if let Some((item_id, item_run)) = live_queue_item_of(conn, run_id)? {
+    let items = list_live_items(conn)?;
+    person_request_among(conn, &items, run_id)
+}
+
+/// [`person_request_for_run`] with the live items of `reads`, shared with the other readers of
+/// one request.
+pub fn person_request_for_run_with(
+    conn: &Connection,
+    reads: &QueueReads<'_>,
+    run_id: &str,
+) -> Result<Option<PersonRequest>> {
+    person_request_among(conn, reads.items()?, run_id)
+}
+
+/// [`person_request_for_run`], given the live queue items.
+fn person_request_among(
+    conn: &Connection,
+    items: &[QueueItem],
+    run_id: &str,
+) -> Result<Option<PersonRequest>> {
+    if let Some((item_id, item_run)) = live_queue_item_among(conn, items, run_id)? {
         // TODO(#3924): defer to the queue item's own request, so a parked item's request
         // (failed, sign-off) comes back here too.
         let subject = Subject::QueueItem { id: item_id };
@@ -51,11 +71,20 @@ fn oldest_gate_request(
 
 /// The live queue item whose ticket run or merge run is `run_id` or one of its ancestors, with
 /// that run. The nearest ancestor wins.
+#[cfg(test)]
 pub(crate) fn live_queue_item_of(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Option<(String, String)>> {
-    let items = list_live_items(conn)?;
+    live_queue_item_among(conn, &list_live_items(conn)?, run_id)
+}
+
+/// [`live_queue_item_of`], given the live queue items.
+fn live_queue_item_among(
+    conn: &Connection,
+    items: &[QueueItem],
+    run_id: &str,
+) -> Result<Option<(String, String)>> {
     let mut up = conn.prepare(&format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"))?;
     let ancestors = up.query_map(named_params! { ":id": run_id }, |r| r.get::<_, String>(0))?;
     for ancestor in ancestors {
