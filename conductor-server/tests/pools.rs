@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+mod common;
+use common::{get_raw, gunzip, raw_client};
+
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
@@ -576,6 +579,46 @@ async fn the_pool_list_has_the_running_steps_in_no_pool() {
         .await
         .unwrap();
     assert!(one.get("unpooled").is_none(), "{one}");
+}
+
+/// runkon-http's answers pass through the server's gzip too (#4505): a pool list of 1 KB or more
+/// comes gzipped to a client that asks, and unpacked it is the answer a client without the header
+/// gets, which has no `Content-Encoding`.
+#[tokio::test]
+async fn a_large_pool_list_is_gzipped_for_a_client_that_asks() {
+    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    let db = Db::new();
+    {
+        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+        for i in 0..20 {
+            let run = format!("01RUNGZIP{i:02}");
+            insert_test_wf_run(&conn, &run, "lint-only", "running", None);
+            insert_test_wf_step(
+                &conn,
+                &format!("01STEPGZIP{i:02}"),
+                &run,
+                "lint",
+                "script",
+                "running",
+                0,
+                "2026-12-21T10:00:00Z",
+                None,
+                None,
+            );
+        }
+    }
+    let addr = db.serve(&[], None).await;
+    let client = raw_client();
+    let url = format!("http://{addr}/api/pools");
+
+    let (plain_encoding, plain) = get_raw(&client, &url, false).await;
+    assert!(plain_encoding.is_none());
+    assert!(plain.len() >= 1024, "a large list: {} bytes", plain.len());
+
+    let (encoding, gzipped) = get_raw(&client, &url, true).await;
+    assert_eq!(encoding.as_deref(), Some("gzip"));
+    let unpacked = gunzip(&gzipped);
+    assert_eq!(unpacked, plain.to_vec());
 }
 
 /// A holder or waiter of `GET /api/pools` whose run belongs to a queue item carries the item's

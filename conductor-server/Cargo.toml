@@ -25,7 +25,8 @@ serde_json = "1"
 # The pool routes (`pools`).
 runkon-http = { version = "0.27.0-alpha", features = ["utoipa"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+# `compression-gzip`: answers of 1 KB or more are gzipped for a client that asks (`checks`).
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -45,7 +46,11 @@ libc = "0.2"
 
 [dev-dependencies]
 conductor-core = { path = "../conductor-core", features = ["test-helpers"] }
+# Without the `gzip` feature: with it reqwest would ask for gzip on every request and unpack the
+# answer unseen, so the tests couldn't see the encoding. They set `Accept-Encoding` themselves.
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 http-body-util = "0.1"
+# Unpacks the gzipped answers in the compression tests.
+flate2 = "1"

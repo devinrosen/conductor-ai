@@ -947,25 +947,90 @@ mod tests {
         assert_eq!(items[0].after_release.as_ref().unwrap().version, "9.9.8");
     }
 
-    #[test]
-    fn after_release_together_with_after_is_refused() {
-        let (_f, c) = seeded();
-        let both = queue_add_with(
-            &c,
-            &args(
-                json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.9",
-                         "after_release": "9.9.8", "after": "alpha#2", "check": false}),
-            ),
+    /// Queue `repo`'s ticket `n` on `base`, at the end.
+    fn queue_on(c: &Conductor, repo: &str, n: &str, base: &str) {
+        let added = queue_add_with(
+            c,
+            &args(json!({"repo": repo, "tickets": [n], "base": base, "check": false})),
             &NothingMerged,
             &no_fetch(),
         );
-        assert_eq!(both.is_error, Some(true));
-        assert!(
-            err_text(&both).contains("--after-release"),
-            "{}",
-            err_text(&both)
+        assert_ne!(added.is_error, Some(true), "{}", text(&added));
+    }
+
+    /// Add alpha#1 on release/9.9.9, waiting for 9.9.8, placed with `place` (`before` or
+    /// `after`) `anchor`.
+    fn add_placed_after_release(c: &Conductor, place: &str, anchor: &str) -> CallToolResult {
+        let mut v = json!({"repo": "alpha", "tickets": ["1"], "base": "release/9.9.9",
+                           "after_release": "9.9.8", "check": false});
+        v[place] = json!(anchor);
+        queue_add_with(c, &args(v), &NothingMerged, &no_fetch())
+    }
+
+    /// The release the queue item `spec` waits for.
+    fn waits_for(c: &Conductor, spec: &str) -> Option<String> {
+        queue::resolve_item(&c.conn, spec)
+            .unwrap()
+            .after_release
+            .map(|w| w.version)
+    }
+
+    #[test]
+    fn after_release_together_with_after_places_the_item_after_the_anchor() {
+        let (_f, c) = seeded();
+        queue_on(&c, "alpha", "2", "release/9.9.9");
+        let added = add_placed_after_release(&c, "after", "alpha#2");
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(
+            report["placed"],
+            json!({"placement": "after", "anchor": "alpha#2"})
         );
-        assert!(queue::list_items(&c.conn).unwrap().is_empty());
+        assert_eq!(report["after_release"], "9.9.8");
+        assert_eq!(queued(&c.conn), ["alpha#2", "alpha#1"]);
+        assert_eq!(waits_for(&c, "alpha#1").as_deref(), Some("9.9.8"));
+    }
+
+    #[test]
+    fn after_release_together_with_before_places_the_item_before_the_anchor() {
+        let (_f, c) = seeded();
+        queue_on(&c, "alpha", "2", "release/9.9.9");
+        let added = add_placed_after_release(&c, "before", "alpha#2");
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(
+            report["placed"],
+            json!({"placement": "before", "anchor": "alpha#2"})
+        );
+        assert_eq!(report["after_release"], "9.9.8");
+        assert_eq!(queued(&c.conn), ["alpha#1", "alpha#2"]);
+        assert_eq!(waits_for(&c, "alpha#1").as_deref(), Some("9.9.8"));
+    }
+
+    #[test]
+    fn after_release_with_an_anchor_of_another_base_or_repo_is_refused() {
+        let (_f, c) = seeded();
+        queue_on(&c, "alpha", "2", "main");
+        insert_test_repo(&c.conn, "r2", "beta", "/tmp/mcp-queue-beta");
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r2", &[make_ticket("5", "five")])
+            .unwrap();
+        queue_on(&c, "beta", "5", "release/9.9.9");
+        let other_base = add_placed_after_release(&c, "after", "alpha#2");
+        assert_eq!(other_base.is_error, Some(true));
+        let msg = err_text(&other_base);
+        assert!(
+            msg.contains("queued on main") && msg.contains("nothing was added"),
+            "{msg}"
+        );
+        let other_repo = add_placed_after_release(&c, "before", "beta#5");
+        assert_eq!(other_repo.is_error, Some(true));
+        let msg = err_text(&other_repo);
+        assert!(
+            msg.contains("is a ticket of beta") && msg.contains("nothing was added"),
+            "{msg}"
+        );
+        let mut left = queued(&c.conn);
+        left.sort();
+        assert_eq!(left, ["alpha#2", "beta#5"]);
     }
 
     #[test]
@@ -1972,6 +2037,41 @@ mod tests {
         let refused = tool_queue_wait(&c, &args(json!({"ignore": ["alpha#99"]})), None);
         let msg = err_text(&refused);
         assert!(msg.contains("no queue item matches 'alpha#99'"), "{msg}");
+    }
+
+    /// A known ticket with no queue item is named in `nothing_to_ignore`, as `--ignore` does
+    /// (#4510). An unknown ticket and a bare number with no queue item are still errors.
+    #[test]
+    fn wait_names_an_ignored_ticket_that_isnt_queued() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        // alpha#2 stays queued; alpha#3 is synced but has no queue item.
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r1", &[make_ticket("3", "three")])
+            .unwrap();
+
+        let events = ["gate", "parked", "done"];
+        let call = json!({"timeout_secs": 0, "exit_on": events, "ignore": ["alpha#1", "alpha#3"]});
+        let result = tool_queue_wait(&c, &args(call), None);
+        let json: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(json["outcome"], "timeout");
+        assert_eq!(json["items"][0]["ticket"], "1");
+        assert_eq!(json["items"][0]["ignored"], true);
+        assert_eq!(json["nothing_to_ignore"], json!(["alpha#3"]));
+
+        for spec in ["alpha#99", "3"] {
+            let refused = tool_queue_wait(&c, &args(json!({"ignore": [spec]})), None);
+            let msg = err_text(&refused);
+            assert!(
+                msg.contains(&format!("no queue item matches '{spec}'")),
+                "{msg}"
+            );
+        }
     }
 
     #[test]

@@ -6,12 +6,12 @@
 //! `conductor_queue_recap` and `GET /api/queue/recap` all return [`QueueRecap`]. Which events are
 //! shown, and which have no stored source, is in docs/queue.md, "What happened since".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, RunnerStore};
-use runkon_stats::{interval, run_set_times, Interval, StatsOptions};
+use runkon_stats::{interval, run_set_times, HistorySource, Interval, StatsOptions};
 use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
@@ -649,19 +649,54 @@ fn events(
 
 /// The time any of the runs of the items of `rows` was going within `window`. Runs that overlap
 /// count once.
+///
+/// Only the runs going at some time in the window are read: started before its end, and ended
+/// after its start or not ended. A run whose times can't be read is kept, so `run_set_times`
+/// handles it as it would without the filter. The kept runs go to `run_set_times` in parts of
+/// its limit of roots, and the parts' running spans are joined before they are cut to the
+/// window, so a queue with a long history, or a window with more runs than the limit, works.
 fn run_time(
     stores: &Stores<'_>,
     rows: &[Row],
     window: Interval,
     now: DateTime<Utc>,
 ) -> Result<i64> {
-    let runs: Vec<String> = rows.iter().flat_map(|row| row.view.run_ids()).collect();
+    let mut seen = HashSet::new();
+    let runs: Vec<String> = rows
+        .iter()
+        .flat_map(|row| row.view.run_ids())
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
     if runs.is_empty() {
         return Ok(0);
     }
     let history = history(stores)?;
-    let set = run_set_times(&history, &runs, &StatsOptions::default(), now)?;
-    Ok(interval::clip(&set.running, window)
+    let summaries = history.runs(&runs)?;
+    let in_window: Vec<String> = runs
+        .into_iter()
+        .filter(|id| {
+            let Some(started) = summaries
+                .get(id)
+                .and_then(|run| parse_time(&run.started_at))
+            else {
+                return true;
+            };
+            let ended = summaries
+                .get(id)
+                .and_then(|run| run.ended_at.as_deref())
+                .and_then(parse_time);
+            started < window.end && ended.is_none_or(|ended| ended > window.start)
+        })
+        .collect();
+    if in_window.is_empty() {
+        return Ok(0);
+    }
+    let opts = StatsOptions::default();
+    let mut running: Vec<Interval> = Vec::new();
+    for part in in_window.chunks(opts.max_set_roots) {
+        running.extend(run_set_times(&history, part, &opts, now)?.running);
+    }
+    Ok(interval::clip(&interval::union(running), window)
         .iter()
         .map(|span| span.duration().num_milliseconds())
         .sum())

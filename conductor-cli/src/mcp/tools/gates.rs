@@ -341,6 +341,23 @@ mod tests {
         assert_eq!(steps[0].gate_approved_by.as_deref(), Some("mcp"));
     }
 
+    /// The MCP tool's answer is stored as `mcp`, without feedback too, never as
+    /// `agent for <user>`, which only the CLI's agent answers are (#4512).
+    #[test]
+    fn test_dispatch_approve_gate_stores_mcp() {
+        let (_f, conductor) = make_test_conductor();
+        let (run_id, step_id) = make_waiting_gate(&conductor);
+
+        let result = tool_approve_gate(&conductor, &answer_args(&run_id, &step_id));
+        assert_ne!(result.is_error, Some(true));
+
+        let steps = conductor_core::workflow::get_workflow_steps(&conductor.conn, &run_id)
+            .expect("get steps");
+        assert_eq!(steps[0].gate_approved_by.as_deref(), Some("mcp"));
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(!text.contains("agent for"), "got: {text}");
+    }
+
     #[test]
     fn test_dispatch_reject_gate_with_feedback() {
         let (_f, conductor) = make_test_conductor();
