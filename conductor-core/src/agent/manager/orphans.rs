@@ -11,6 +11,29 @@ use super::AgentManager;
 /// How long a `pending` run may wait for its process before it counts as never started.
 const NEVER_STARTED_AFTER_MINS: i64 = 10;
 
+/// How old an active agent run without a process id must be before it counts as an orphan.
+///
+/// Covers the gap between a child run's agent-run insert and its workflow-run insert (#4568),
+/// and the gap before the run's process id is stored. A later sweep reaps the run if it is still
+/// without a process id and an active workflow.
+const ORPHAN_MIN_AGE_SECS: i64 = 60;
+
+/// Whether a run that started at `started_at` is younger than [`ORPHAN_MIN_AGE_SECS`] at `now`.
+/// A start after `now` counts as young. A start time that doesn't parse doesn't, so a malformed
+/// row is reaped as before instead of staying active forever.
+fn too_young_to_reap(started_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(started_at) {
+        Ok(started) => {
+            now.signed_duration_since(started.with_timezone(&chrono::Utc))
+                < chrono::Duration::seconds(ORPHAN_MIN_AGE_SECS)
+        }
+        Err(e) => {
+            tracing::debug!("reap_orphaned_runs: started_at {started_at:?} doesn't parse: {e}");
+            false
+        }
+    }
+}
+
 /// `error` of a `pending` run whose process never took it.
 const NEVER_STARTED_MSG: &str = "the run's process never started it";
 
@@ -325,6 +348,12 @@ impl<'a> AgentManager<'a> {
             // We detect this by checking whether the run is a child of an active workflow
             // (i.e. its parent_run_id is a current workflow parent run).  If so, skip it —
             // the PID will be written momentarily by the executor.
+            //
+            // A second race: a new run inserts its agent run before its workflow run (#4568).
+            // A sweep that reads between the two inserts sees an agent run with no PID and no
+            // active workflow, and reaping it would cascade to the workflow run inserted just
+            // after. So a run without a PID younger than ORPHAN_MIN_AGE_SECS is left for a
+            // later sweep.
             if let Some(ref parent_id) = run.parent_run_id {
                 if active_wf_parent_ids.contains(parent_id) {
                     tracing::debug!(
@@ -333,6 +362,14 @@ impl<'a> AgentManager<'a> {
                     );
                     continue;
                 }
+            }
+            if run.subprocess_pid.is_none() && too_young_to_reap(&run.started_at, now) {
+                tracing::debug!(
+                    "reap_orphaned_runs: skipping run {} — no PID yet, started_at={} is under {ORPHAN_MIN_AGE_SECS}s old",
+                    run.id,
+                    run.started_at,
+                );
+                continue;
             }
 
             tracing::warn!(
@@ -372,7 +409,25 @@ mod tests {
         assert_reaps_only_what_is_its_own_at, get_run_status, just_woke, long_awake, set_lease,
         SLEPT_LEASE,
     };
+    use chrono::Duration;
     use rusqlite::named_params;
+
+    /// A `now` at which a run created just before is old enough to be reaped without a PID.
+    fn past_min_age() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + Duration::seconds(super::ORPHAN_MIN_AGE_SECS)
+    }
+
+    /// Sets the `started_at` of agent run `id` to `at`.
+    fn set_started_at(conn: &rusqlite::Connection, id: &str, at: chrono::DateTime<chrono::Utc>) {
+        conn.execute(
+            "UPDATE agent_runs SET started_at = :at WHERE id = :id",
+            named_params! {
+                ":at": at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                ":id": id,
+            },
+        )
+        .unwrap();
+    }
 
     #[test]
     fn test_reap_orphaned_runs_no_subprocess_pid() {
@@ -382,7 +437,7 @@ mod tests {
         let run = mgr.create_run(Some("w1"), "test prompt", None).unwrap();
         assert_eq!(run.status, AgentRunStatus::Running);
 
-        let reaped = mgr.reap_orphaned_runs().unwrap();
+        let reaped = mgr.reap_orphaned_runs_at(past_min_age()).unwrap();
         assert_eq!(reaped, 1);
 
         let updated = mgr.get_run(&run.id).unwrap().unwrap();
@@ -475,7 +530,7 @@ mod tests {
         )
         .unwrap();
 
-        let reaped = mgr.reap_orphaned_runs().unwrap();
+        let reaped = mgr.reap_orphaned_runs_at(past_min_age()).unwrap();
         assert_eq!(reaped, 2);
 
         assert_eq!(
@@ -490,6 +545,125 @@ mod tests {
             mgr.get_run(&r3.id).unwrap().unwrap().status,
             AgentRunStatus::Completed
         );
+    }
+
+    /// A run without a PID or a workflow run is left alone until it is ORPHAN_MIN_AGE_SECS old.
+    #[test]
+    fn a_young_run_without_a_process_is_left_for_a_later_sweep() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let run = mgr.create_run(Some("w1"), "test prompt", None).unwrap();
+        set_started_at(&conn, &run.id, t0() - Duration::seconds(59));
+
+        assert_eq!(mgr.reap_orphaned_runs_at(t0()).unwrap(), 0);
+        assert_eq!(
+            mgr.get_run(&run.id).unwrap().unwrap().status,
+            AgentRunStatus::Running
+        );
+
+        assert_eq!(
+            mgr.reap_orphaned_runs_at(t0() + Duration::seconds(1))
+                .unwrap(),
+            1
+        );
+        let updated = mgr.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(updated.status, AgentRunStatus::Failed);
+        assert!(updated
+            .result_text
+            .as_deref()
+            .unwrap()
+            .contains("agent process gone"));
+    }
+
+    /// A child run being created: its agent run is inserted, a sweep looks before the workflow
+    /// run is, and the workflow run, without a lease, comes right after. As seen in a smoke:
+    /// agent run inserted at .952913, the sweep's `now` .953027, the workflow run's start
+    /// .953198. Neither run may be failed.
+    #[test]
+    fn a_child_run_being_created_is_not_reaped_with_its_workflow_run() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let run = mgr.create_run(Some("w1"), "review-pr", None).unwrap();
+        set_started_at(&conn, &run.id, t0() + Duration::milliseconds(1));
+
+        // The sweep sees the agent run and no workflow run yet.
+        assert_eq!(mgr.reap_orphaned_runs_at(t0()).unwrap(), 0);
+
+        let wf_run_id = crate::new_id();
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, started_at) \
+             VALUES (:id, 'review-pr', NULL, :parent_run_id, 'running', 0, 'manual', :started_at)",
+            named_params! {
+                ":id": wf_run_id,
+                ":parent_run_id": run.id,
+                ":started_at": (t0() + Duration::milliseconds(2))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            },
+        )
+        .unwrap();
+
+        let check = || {
+            assert_eq!(
+                mgr.get_run(&run.id).unwrap().unwrap().status,
+                AgentRunStatus::Running
+            );
+            let (status, error, lease): (String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, error, lease_until FROM workflow_runs WHERE id = :id",
+                    named_params! { ":id": wf_run_id },
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "running");
+            assert_eq!(error, None);
+            assert_eq!(lease, None);
+        };
+        check();
+
+        assert_eq!(mgr.reap_orphaned_runs_at(t0()).unwrap(), 0);
+        check();
+    }
+
+    /// The minimum age is only for runs without a PID: one whose process is gone is reaped at
+    /// once, at age 0 or with a start after `now`.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_process_is_gone_is_reaped_however_young() {
+        for before in [0, 30] {
+            let conn = setup_db();
+            let mgr = AgentManager::new(&conn);
+
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let dead_pid = child.id();
+            child.wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            let run = mgr.create_run(Some("w1"), "headless task", None).unwrap();
+            conn.execute(
+                "UPDATE agent_runs SET subprocess_pid = :pid WHERE id = :id",
+                named_params! { ":pid": dead_pid as i64, ":id": run.id },
+            )
+            .unwrap();
+            let started = chrono::DateTime::parse_from_rfc3339(&run.started_at)
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+
+            let now = started - Duration::seconds(before);
+            assert_eq!(
+                mgr.reap_orphaned_runs_at(now).unwrap(),
+                1,
+                "{before}s before"
+            );
+            let updated = mgr.get_run(&run.id).unwrap().unwrap();
+            assert_eq!(updated.status, AgentRunStatus::Failed);
+            assert!(updated
+                .result_text
+                .as_deref()
+                .unwrap()
+                .contains("subprocess exited unexpectedly"));
+            assert_eq!(mgr.reap_orphaned_runs_at(now).unwrap(), 0);
+        }
     }
 
     /// A run with a subprocess_pid pointing to a dead process should be reaped.
@@ -635,7 +809,8 @@ mod tests {
     ) -> String {
         let run = mgr.create_run(Some("w1"), "test prompt", None).unwrap();
         conn.execute(
-            "UPDATE agent_runs SET status = :status, ended_at = '2025-01-01T00:01:00Z' WHERE id = :id",
+            "UPDATE agent_runs SET status = :status, started_at = '2025-01-01T00:00:00Z', \
+             ended_at = '2025-01-01T00:01:00Z' WHERE id = :id",
             rusqlite::named_params! { ":status": parent_status, ":id": run.id },
         )
         .unwrap();
@@ -1376,7 +1551,7 @@ mod tests {
         let run = mgr.create_run(Some("w1"), "needs input", None).unwrap();
         let fb = mgr.request_feedback(&run.id, "proceed?", None).unwrap();
 
-        assert_eq!(mgr.reap_orphaned_runs().unwrap(), 1);
+        assert_eq!(mgr.reap_orphaned_runs_at(past_min_age()).unwrap(), 1);
 
         let updated = mgr.get_run(&run.id).unwrap().unwrap();
         assert_eq!(updated.status, AgentRunStatus::Failed);
