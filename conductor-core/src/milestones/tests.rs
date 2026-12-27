@@ -593,3 +593,120 @@ fn only_the_bodies_that_are_asked_for_are_read() {
     assert_eq!(bodies(store::Bodies::Of(2)), ["", "two"]);
     assert_eq!(bodies(store::Bodies::None), ["", ""]);
 }
+
+/// Rows of the milestone tables for `repo`, as a sync stores them, with `tickets` numbered from
+/// `first`: each in milestone 1 or 2, with two labels, a blocker in another repo and one with an
+/// error, and every third one a part of the umbrella `o/beta#1`.
+fn store_rows(conn: &Connection, repo: &str, first: u64, tickets: u64) {
+    for number in [1u64, 2] {
+        conn.execute(
+            "INSERT INTO milestones (repo_id, number, title, description, url) \
+             VALUES (?1, ?2, ?3, 'About it', ?4)",
+            rusqlite::params![
+                repo,
+                number,
+                format!("1.{number}.0"),
+                format!("https://github.com/{repo}/milestone/{number}")
+            ],
+        )
+        .unwrap();
+    }
+    for number in first..first + tickets {
+        let labels = r#"[{"name":"bug","color":"d73a4a"},{"name":"umbrella","color":null}]"#;
+        let part_of = (number % 3 == 0).then_some("o/beta#1");
+        conn.execute(
+            "INSERT INTO milestone_tickets (repo_id, number, milestone_number, title, body, url, \
+             state, labels, umbrella, part_of) \
+             VALUES (?1, ?2, ?3, ?4, 'The body', ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                repo,
+                number,
+                1 + number % 2,
+                format!("Ticket {number}"),
+                format!("https://github.com/{repo}/issues/{number}"),
+                ["open", "done", "not_planned"][(number % 3) as usize],
+                labels,
+                number % 5 == 0,
+                part_of,
+            ],
+        )
+        .unwrap();
+        let blockers = [
+            (format!("o/beta#{}", number + 1), "open", None),
+            ("unreadable link".to_string(), "unknown", Some("no access")),
+        ];
+        for (position, (reference, state, error)) in blockers.into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO milestone_ticket_blockers (repo_id, ticket_number, reference, \
+                 position, github_repo, number, title, state, milestone, error) \
+                 VALUES (?1, ?2, ?3, ?4, 'o/beta', ?5, 'A blocker', ?6, '1.1.0', ?7)",
+                rusqlite::params![repo, number, reference, position, number + 1, state, error],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn what_is_read_for_every_repo_at_once_is_what_is_read_for_each_repo() {
+    let conn = db();
+    add_repo(&conn, "r3", "gamma", "https://github.com/o/gamma.git");
+    add_repo(&conn, "r4", "jira", "https://example.com/x.git");
+    let sources = IssueSourceManager::new(&conn);
+    let jira = r#"{"jql": "project = X", "url": "https://x.example"}"#;
+    // Two sources of one repo, added between those of others, keep their order.
+    sources.add("r4", "jira", jira, "jira").unwrap();
+    sources.add("r2", "jira", jira, "beta").unwrap();
+    sources
+        .add("r3", "github", r#"{"owner": "o", "repo": "gamma"}"#, "gamma")
+        .unwrap();
+    sources
+        .add("r2", "github", r#"{"owner": "o", "repo": "beta"}"#, "beta")
+        .unwrap();
+    // Rows of two repos added in turns, and tickets the ticket sync knows.
+    store_rows(&conn, "r2", 1, 4);
+    store_rows(&conn, "r1", 10, 3);
+    store_rows(&conn, "r3", 20, 2);
+    for (repo, number) in [("r1", "10"), ("r1", "12"), ("r2", "3"), ("r3", "21")] {
+        sync_ticket(&conn, repo, number, "");
+    }
+    store::start(&conn, "r1", at(0, 0)).unwrap();
+    store::request(&conn, "r2", at(1, 0)).unwrap();
+    store::fail(&conn, "r2", "HTTP 502").unwrap();
+
+    let mut contents = store::all_contents(&conn).unwrap();
+    let mut ids = store::all_ticket_ids(&conn).unwrap();
+    let mut syncs = store::sync_rows(&conn).unwrap();
+    let mut by_repo = sources.list_all().unwrap();
+    for repo in ["r1", "r2", "r3", "r4"] {
+        let one = store::contents(&conn, repo, store::Bodies::None).unwrap();
+        assert_eq!(contents.remove(repo).unwrap_or_default(), one, "{repo}");
+        let one = store::ticket_ids(&conn, repo).unwrap();
+        assert_eq!(ids.remove(repo).unwrap_or_default(), one, "{repo}");
+        let one = store::sync_row(&conn, repo).unwrap();
+        let all = syncs.remove(repo).unwrap_or_default();
+        assert_eq!(format!("{all:?}"), format!("{one:?}"), "{repo}");
+        let one: Vec<String> = sources
+            .list(repo)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let all: Vec<String> = by_repo
+            .remove(repo)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(all, one, "{repo}");
+    }
+    assert!(contents.is_empty() && ids.is_empty() && syncs.is_empty() && by_repo.is_empty());
+
+    let repos = list_milestones(&conn).unwrap().repos;
+    let slugs: Vec<&str> = repos.iter().map(|r| r.repo.as_str()).collect();
+    assert_eq!(slugs, ["alpha", "beta", "gamma"]);
+    let beta = &repos[1];
+    assert_eq!(beta.milestones.len(), 2);
+    let tickets: usize = beta.milestones.iter().map(|m| m.tickets.len()).sum();
+    assert_eq!(tickets, 4);
+}

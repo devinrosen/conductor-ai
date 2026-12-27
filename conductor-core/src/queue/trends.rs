@@ -25,7 +25,7 @@ use runkon_stats::{interval, HistorySource, Interval, StatsError, StatsOptions, 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::cost::run_cost;
+use super::cost::run_costs;
 use super::report::{self, read_milestone_from, report_of, window, Milestone, PoolWaitsRecorded};
 use super::store::{Row, Stores};
 use super::QueueState;
@@ -394,10 +394,18 @@ fn compute(
     #[cfg(test)]
     COMPUTED.with(|c| c.set(c.get() + 1));
 
-    let report = report_of(conn, stores, repo, milestone, found, now)?.ok_or_else(|| {
-        ConductorError::InvalidInput(report::nothing_to_report(&repo.slug, milestone))
-    })?;
+    // One history for the report and the tickets' times, so each run is read once.
     let history = report::history(stores)?;
+    let report = report_of(conn, stores, &history, repo, milestone, found, now)?.ok_or_else(
+        || ConductorError::InvalidInput(report::nothing_to_report(&repo.slug, milestone)),
+    )?;
+    let merged: Vec<String> = found
+        .tickets
+        .iter()
+        .filter(|t| t.merged.is_some())
+        .flat_map(|t| t.runs.iter().cloned())
+        .collect();
+    let costs = run_costs(conn, &merged)?;
 
     let mut totals = MilestoneTotals {
         cost_usd: 0.0,
@@ -409,7 +417,7 @@ fn compute(
         let times = ticket_times(&history, &ticket.runs, now)?;
         let mut cost = 0.0;
         for run in &ticket.runs {
-            cost += run_cost(conn, run)?;
+            cost += costs.get(run).copied().unwrap_or(0.0);
         }
         let cost = round_cost(cost);
         totals.cost_usd += cost;

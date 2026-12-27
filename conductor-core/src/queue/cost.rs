@@ -7,7 +7,9 @@
 //! figure stored (`workflow_runs.tree_cost_usd`, [`crate::workflow::run_figures`]), which is read
 //! instead, so that listing every merged item stays cheap.
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use std::collections::HashMap;
+
+use rusqlite::{named_params, Connection};
 
 use super::{QueueItem, QueueState};
 use crate::error::Result;
@@ -52,21 +54,44 @@ pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f6
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
 pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
-    let stored: Option<(bool, Option<f64>)> = conn
-        .query_row(
-            &format!(
-                "SELECT {current}, tree_cost_usd FROM workflow_runs WHERE id = :id",
-                current = current_figures_sql()
-            ),
-            named_params! { ":id": run_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    match stored {
-        None => Ok(0.0),
-        Some((true, Some(cost))) => Ok(cost),
-        Some(_) => Ok(run_stats::tree_cost(conn, run_id)?.unwrap_or(0.0)),
+    let id = run_id.to_string();
+    Ok(run_costs(conn, std::slice::from_ref(&id))?
+        .get(run_id)
+        .copied()
+        .unwrap_or(0.0))
+}
+
+/// The run-tree cost of each of `run_ids`, as [`run_cost`] has it, by run ID: the stored figures
+/// with one query for them all, and the live sum only of a run whose stored figure isn't current.
+/// A run that no longer exists costs 0.
+pub(crate) fn run_costs(conn: &Connection, run_ids: &[String]) -> Result<HashMap<String, f64>> {
+    let mut costs: HashMap<String, f64> = run_ids.iter().map(|id| (id.clone(), 0.0)).collect();
+    if run_ids.is_empty() {
+        return Ok(costs);
     }
+    let ids = serde_json::json!(run_ids).to_string();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {current}, tree_cost_usd FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(:ids))",
+        current = current_figures_sql()
+    ))?;
+    let stored = stmt
+        .query_map(named_params! { ":ids": ids }, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, current, cost) in stored {
+        let cost = match (current, cost) {
+            (true, Some(cost)) => cost,
+            _ => run_stats::tree_cost(conn, &id)?.unwrap_or(0.0),
+        };
+        costs.insert(id, cost);
+    }
+    Ok(costs)
 }
 
 #[cfg(test)]
@@ -218,5 +243,36 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(item_cost(&conn, &item).unwrap(), Some(4.0));
+    }
+
+    #[test]
+    fn the_costs_of_several_runs_read_together_are_each_runs_cost() {
+        let conn = create_test_conn();
+        insert_test_wf_run(&conn, "ended", "ticket-to-pr", "completed", None);
+        spend(&conn, "ended", 4.0);
+        conn.execute(
+            "UPDATE workflow_runs SET ended_at = '2026-01-01T01:00:00Z', \
+             figures_ended_at = '2026-01-01T01:00:00Z', tree_cost_usd = 7.0 WHERE id = 'ended'",
+            [],
+        )
+        .unwrap();
+        insert_test_wf_run(&conn, "live", "ticket-to-pr", "running", None);
+        insert_test_wf_run(&conn, "child", "iterate-pr", "running", None);
+        link_child(&conn, "live", "child");
+        spend(&conn, "live", 1.5);
+        spend(&conn, "child", 2.0);
+        insert_test_wf_run(&conn, "nothing", "ticket-to-pr", "running", None);
+
+        let ids: Vec<String> = ["ended", "live", "nothing", "gone", "ended"]
+            .map(String::from)
+            .to_vec();
+        let costs = run_costs(&conn, &ids).unwrap();
+        let expected = [("ended", 7.0), ("live", 3.5), ("nothing", 0.0), ("gone", 0.0)];
+        assert_eq!(costs.len(), expected.len(), "{costs:?}");
+        for (id, cost) in expected {
+            assert_eq!(costs[id], cost, "{id}");
+            assert_eq!(run_cost(&conn, id).unwrap(), cost, "{id}");
+        }
+        assert!(run_costs(&conn, &[]).unwrap().is_empty());
     }
 }

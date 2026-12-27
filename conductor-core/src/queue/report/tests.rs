@@ -649,3 +649,210 @@ fn a_cycle_of_blockers_ends_the_chain() {
     let blocks = [edge("1", "2"), edge("2", "1")];
     assert_eq!(chain(&tickets, &blocks), ["1", "2"]);
 }
+
+/// [`milestone`] with a run in each broken state after the last merge of #2, in minutes:
+///
+/// ```text
+/// 100 101 102  104 105  107 108  110
+///     |#3 f|   |#3 s|   |#3 c|
+/// ```
+///
+/// `nest-3` failed at its `call workflow` step `review`, whose child run failed at `lint`;
+/// `stop-3` was stopped at `pr_checks`; and `cancel-3` was cancelled with no failed step,
+/// while `plan` ran.
+fn every_state() -> Connection {
+    let conn = milestone();
+    let t3 = TicketSyncer::new(&conn)
+        .get_by_source_id("r1", "3")
+        .unwrap()
+        .id;
+    run(
+        &conn,
+        "nest-3",
+        "3",
+        &t3,
+        "ticket-to-pr",
+        "failed",
+        101,
+        102,
+    );
+    step(&conn, "nest-3", "review", "workflow", "failed", 101, 102);
+    insert_test_wf_run(&conn, "nest-3-child", "review-pr", "failed", None);
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'nest-3', started_at = ?1, \
+         ended_at = ?2 WHERE id = 'nest-3-child'",
+        [at(101).to_rfc3339(), at(102).to_rfc3339()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE workflow_run_steps SET child_run_id = 'nest-3-child' \
+         WHERE id = 'nest-3-review'",
+        [],
+    )
+    .unwrap();
+    works(&conn, "nest-3-child", "review-security", 101, 101);
+    step(&conn, "nest-3-child", "lint", "actor", "failed", 101, 102);
+
+    run(
+        &conn,
+        "stop-3",
+        "3",
+        &t3,
+        "ticket-to-pr",
+        "stopped",
+        104,
+        105,
+    );
+    works(&conn, "stop-3", "implement", 104, 104);
+    step(&conn, "stop-3", "pr_checks", "actor", "stopped", 104, 105);
+
+    run(
+        &conn,
+        "cancel-3",
+        "3",
+        &t3,
+        "ticket-to-pr",
+        "cancelled",
+        107,
+        108,
+    );
+    step(&conn, "cancel-3", "skipped", "actor", "skipped", 108, 108);
+    step(&conn, "cancel-3", "plan", "actor", "running", 107, 108);
+    conn
+}
+
+/// The history as it was before #4497, which reads again on every call.
+fn fresh_history(stores: &Stores<'_>) -> ConductorHistory {
+    let runner = SqliteQueueStore::open_checked(stores.shared()).unwrap();
+    let holds = move |pool: &PoolKey, span: Interval| {
+        usage_holds(&runner, pool, span).map_err(|e| StatsError::Source(e.to_string()))
+    };
+    ConductorHistory::new(stores.shared(), Arc::new(holds))
+}
+
+/// The step at which `run` broke, as the report found it before #4497: one run at a time.
+fn broken_step_alone(conn: &Connection, run: &BrokenRun) -> Option<String> {
+    use crate::workflow::manager::failure_chain::NO_STEP;
+    let failed = crate::workflow::run_failure_chain(conn, &run.id)
+        .unwrap()
+        .into_iter()
+        .rfind(|link| link.step_name != NO_STEP)
+        .map(|link| link.step_name);
+    if failed.is_some() || run.status != WorkflowRunStatus::Cancelled {
+        return failed;
+    }
+    crate::workflow::get_workflow_steps(conn, &run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|step| step.status != WorkflowStepStatus::Skipped)
+        .filter_map(|step| {
+            let started = WorkflowRun::parse_stored_time(step.started_at.as_deref()?)?;
+            Some((started, step.position, step.step_name))
+        })
+        .max()
+        .map(|(_, _, name)| name)
+}
+
+#[test]
+fn the_report_from_the_kept_history_is_that_of_a_fresh_read_for_each_ticket() {
+    let conn = every_state();
+    let now = at(500);
+    let repo = super::super::find_repo(&conn, &Config::default(), "alpha").unwrap();
+    let stores = Stores::on(&conn).unwrap();
+    let found = read_milestone(&conn, &stores, &repo.id, BASE).unwrap();
+    let report = |history: &dyn HistorySource| {
+        report_of(&conn, &stores, history, &repo, "1.2.0", &found, now)
+            .unwrap()
+            .unwrap()
+    };
+    let kept = report(&history(&stores).unwrap());
+    let fresh = report(&fresh_history(&stores));
+    assert_eq!(kept, fresh);
+    assert_eq!(report_at(&conn, now).unwrap(), kept);
+
+    let time = |min| at(min).to_rfc3339();
+    let after: Vec<(String, String, &str)> = kept
+        .idle
+        .iter()
+        .filter(|s| s.from >= time(100))
+        .map(|s| (s.from.clone(), s.to.clone(), s.label.as_str()))
+        .collect();
+    assert_eq!(
+        after,
+        [
+            (time(100), time(101), "unknown"),
+            (time(102), time(104), "after #3 failed at lint"),
+            (time(105), time(107), "after #3 stopped at pr_checks"),
+            (time(108), time(110), "after #3 cancelled at plan"),
+        ]
+    );
+}
+
+#[test]
+fn the_steps_of_the_broken_runs_read_together_are_those_read_one_at_a_time() {
+    let conn = every_state();
+    // A cancelled run that never started a step, and one that stopped at a failed step.
+    let t1 = TicketSyncer::new(&conn)
+        .get_by_source_id("r1", "1")
+        .unwrap()
+        .id;
+    run(
+        &conn,
+        "bare-1",
+        "1",
+        &t1,
+        "ticket-to-pr",
+        "cancelled",
+        36,
+        37,
+    );
+    run(
+        &conn,
+        "cancel-1",
+        "1",
+        &t1,
+        "ticket-to-pr",
+        "cancelled",
+        38,
+        39,
+    );
+    step(&conn, "cancel-1", "verify", "actor", "failed", 38, 39);
+    step(&conn, "cancel-1", "push", "actor", "running", 39, 39);
+
+    let repo = super::super::find_repo(&conn, &Config::default(), "alpha").unwrap();
+    let stores = Stores::on(&conn).unwrap();
+    let found = read_milestone(&conn, &stores, &repo.id, BASE).unwrap();
+    let runs: Vec<&BrokenRun> = found.broken.iter().collect();
+    let ids: HashSet<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let broken = ["prepare-1a", "nest-3", "stop-3"];
+    for id in broken.iter().chain(&["cancel-3", "bare-1", "cancel-1"]) {
+        assert!(ids.contains(id), "{id} in {ids:?}");
+    }
+    let alone: HashMap<String, String> = runs
+        .iter()
+        .filter_map(|run| Some((run.id.clone(), broken_step_alone(&conn, run)?)))
+        .collect();
+    assert_eq!(broken_steps(&conn, &runs).unwrap(), alone);
+    assert_eq!(alone.get("cancel-1").map(String::as_str), Some("verify"));
+    assert_eq!(alone.get("bare-1"), None);
+}
+
+#[test]
+fn a_ticket_s_times_come_from_what_the_milestone_s_read() {
+    let conn = every_state();
+    let now = at(500);
+    let repo = super::super::find_repo(&conn, &Config::default(), "alpha").unwrap();
+    let stores = Stores::on(&conn).unwrap();
+    let found = read_milestone(&conn, &stores, &repo.id, BASE).unwrap();
+    let count = |history: &dyn HistorySource| {
+        let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        crate::db::with_statement_sink(&sink, || {
+            report_of(&conn, &stores, history, &repo, "1.2.0", &found, now).unwrap()
+        });
+        sink.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let kept = count(&history(&stores).unwrap());
+    let fresh = count(&fresh_history(&stores));
+    // A fresh read reads the runs again for each of the four tickets.
+    assert!(kept + 4 <= fresh, "kept {kept}, fresh {fresh}");
+}

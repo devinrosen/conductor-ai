@@ -11,7 +11,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, QueueError, RunnerStore, SqliteQueueStore};
-use runkon_stats::{interval, run_set_times, Interval, StatsError, StatsOptions, WaitKind};
+use runkon_stats::{
+    interval, run_set_times, HistorySource, Interval, StatsError, StatsOptions, WaitKind,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -23,12 +25,11 @@ use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::tickets::TicketSyncer;
 use crate::usage::{fmt_duration, parse_time};
-use crate::workflow::manager::failure_chain::NO_STEP;
+use crate::workflow::manager::failure_chain::run_failure_deepest_steps;
 use crate::workflow::run_figures::pool_waits_recorded_since;
-use crate::workflow::stats_history::ConductorHistory;
+use crate::workflow::stats_history::{ConductorHistory, MemoHistory};
 use crate::workflow::{
-    get_workflow_steps, queue_root_runs, run_failure_chain, WorkflowRun, WorkflowRunStatus,
-    WorkflowStepStatus,
+    get_steps_for_runs, queue_root_runs, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
 };
 
 /// How far a usage hold may start after a stretch with nothing running, or end before it, and
@@ -199,13 +200,17 @@ pub fn milestone_report(
     let repo = super::find_repo(conn, config, repo_slug)?;
     let stores = Stores::on(conn)?;
     let found = read_milestone(conn, &stores, &repo.id, &super::release_branch(milestone))?;
-    report_of(conn, &stores, &repo, milestone, &found, now)
+    let history = history(&stores)?;
+    report_of(conn, &stores, &history, &repo, milestone, &found, now)
 }
 
-/// The report of `milestone`, whose items and runs `found` has read already.
+/// The report of `milestone`, whose items and runs `found` has read already, from `history`.
+/// The times of each ticket come from runs the times of all of them read already, so a
+/// [`MemoHistory`] answers them without reading again.
 pub(super) fn report_of(
     conn: &Connection,
     stores: &Stores<'_>,
+    history: &dyn HistorySource,
     repo: &crate::repo::Repo,
     milestone: &str,
     found: &Milestone,
@@ -215,9 +220,8 @@ pub(super) fn report_of(
         return Ok(None);
     }
 
-    let history = history(stores)?;
     let opts = StatsOptions::default();
-    let times = |runs: &[String]| run_set_times(&history, runs, &opts, now);
+    let times = |runs: &[String]| run_set_times(history, runs, &opts, now);
     let all_runs: Vec<String> = found.tickets.iter().flat_map(|t| t.runs.clone()).collect();
     let set = times(&all_runs)?;
 
@@ -365,13 +369,17 @@ fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
     a.into_iter().chain(b).min()
 }
 
-/// The run history on the connection of `stores`, which it must not outlive.
-pub(super) fn history(stores: &Stores<'_>) -> Result<ConductorHistory> {
+/// The run history on the connection of `stores`, which it must not outlive. It keeps what it
+/// reads, so one answer that reads the same runs more than once reads them once.
+pub(super) fn history(stores: &Stores<'_>) -> Result<MemoHistory> {
     let runner = SqliteQueueStore::open_checked(stores.shared())?;
     let holds = move |pool: &PoolKey, span: Interval| {
         usage_holds(&runner, pool, span).map_err(|e| StatsError::Source(e.to_string()))
     };
-    Ok(ConductorHistory::new(stores.shared(), Arc::new(holds)))
+    Ok(MemoHistory::new(ConductorHistory::new(
+        stores.shared(),
+        Arc::new(holds),
+    )))
 }
 
 /// When the runner held `pool` for a usage limit within `span`.
@@ -467,13 +475,28 @@ fn label_stretches(
     holds: &[Interval],
     found: &Milestone,
 ) -> Result<Vec<IdleStretch>> {
-    stretches
+    let causes: Vec<IdleCause<'_>> = stretches
         .iter()
-        .map(|stretch| {
-            let (label, item) = match idle_cause(*stretch, holds, &found.broken, &found.attempts) {
+        .map(|stretch| idle_cause(*stretch, holds, &found.broken, &found.attempts))
+        .collect();
+    let mut broken: Vec<&BrokenRun> = Vec::new();
+    for cause in &causes {
+        if let IdleCause::Run(run) = cause {
+            if !broken.iter().any(|seen| seen.id == run.id) {
+                broken.push(run);
+            }
+        }
+    }
+    let steps = broken_steps(conn, &broken)?;
+    Ok(stretches
+        .iter()
+        .zip(causes)
+        .map(|(stretch, cause)| {
+            let (label, item) = match cause {
                 IdleCause::UsageLimit => ("usage limit".to_string(), None),
                 IdleCause::Run(run) => {
-                    let step = broken_step(conn, run)?
+                    let step = steps
+                        .get(&run.id)
                         .map(|step| format!(" at {step}"))
                         .unwrap_or_default();
                     let label = format!("after #{} {}{step}", run.ticket, run.status);
@@ -492,35 +515,51 @@ fn label_stretches(
                 }
                 IdleCause::Unknown => ("unknown".to_string(), None),
             };
-            Ok(IdleStretch {
+            IdleStretch {
                 from: stretch.start.to_rfc3339(),
                 to: stretch.end.to_rfc3339(),
                 label,
                 item,
-            })
+            }
         })
-        .collect()
+        .collect())
 }
 
-/// The step at which `run` broke: the deepest failed or stopped one, or, for a cancelled run
-/// without one, the step that started last.
-fn broken_step(conn: &Connection, run: &BrokenRun) -> Result<Option<String>> {
-    let failed = run_failure_chain(conn, &run.id)?
-        .into_iter()
-        .rfind(|link| link.step_name != NO_STEP)
-        .map(|link| link.step_name);
-    if failed.is_some() || run.status != WorkflowRunStatus::Cancelled {
-        return Ok(failed);
+/// The step at which each of `runs` broke, by run ID: the deepest failed or stopped one, or, for
+/// a cancelled run without one, the step that started last. A run with neither has none. One
+/// query for each level of the failure chains, and one for the steps of the cancelled runs.
+fn broken_steps(conn: &Connection, runs: &[&BrokenRun]) -> Result<HashMap<String, String>> {
+    if runs.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(get_workflow_steps(conn, &run.id)?
-        .into_iter()
-        .filter(|step| step.status != WorkflowStepStatus::Skipped)
-        .filter_map(|step| {
-            let started = WorkflowRun::parse_stored_time(step.started_at.as_deref()?)?;
-            Some((started, step.position, step.step_name))
-        })
-        .max()
-        .map(|(_, _, name)| name))
+    let ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+    let mut found = run_failure_deepest_steps(conn, &ids)?;
+    let cancelled: Vec<&str> = runs
+        .iter()
+        .filter(|run| run.status == WorkflowRunStatus::Cancelled && !found.contains_key(&run.id))
+        .map(|run| run.id.as_str())
+        .collect();
+    if cancelled.is_empty() {
+        return Ok(found);
+    }
+    let mut steps = get_steps_for_runs(conn, &cancelled)?;
+    for id in cancelled {
+        let last = steps
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|step| step.status != WorkflowStepStatus::Skipped)
+            .filter_map(|step| {
+                let started = WorkflowRun::parse_stored_time(step.started_at.as_deref()?)?;
+                Some((started, step.position, step.step_name))
+            })
+            .max()
+            .map(|(_, _, name)| name);
+        if let Some(name) = last {
+            found.insert(id.to_string(), name);
+        }
+    }
+    Ok(found)
 }
 
 /// The tickets that set the end, first to last, as source IDs. From the ticket merged last, each

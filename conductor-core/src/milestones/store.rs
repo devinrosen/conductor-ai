@@ -90,17 +90,32 @@ pub(super) fn sync_row(conn: &Connection, repo_id: &str) -> Result<SyncRow> {
             "SELECT github_repo, synced_at, attempted_at, requested_at, error \
              FROM milestone_syncs WHERE repo_id = :repo_id",
         )?
-        .query_row(named_params! { ":repo_id": repo_id }, |row| {
-            Ok(SyncRow {
-                github_repo: row.get("github_repo")?,
-                synced_at: row.get("synced_at")?,
-                attempted_at: row.get("attempted_at")?,
-                requested_at: row.get("requested_at")?,
-                error: row.get("error")?,
-            })
-        })
+        .query_row(named_params! { ":repo_id": repo_id }, sync_of)
         .optional()?;
     Ok(row.unwrap_or_default())
+}
+
+/// The `milestone_syncs` row of every repo that has one, by repo ID: [`sync_row`] of them all
+/// with one query.
+pub(super) fn sync_rows(conn: &Connection) -> Result<HashMap<String, SyncRow>> {
+    let rows: Vec<(String, SyncRow)> = query_collect(
+        conn,
+        "SELECT repo_id, github_repo, synced_at, attempted_at, requested_at, error \
+         FROM milestone_syncs",
+        [],
+        |row| Ok((row.get("repo_id")?, sync_of(row)?)),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
+fn sync_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncRow> {
+    Ok(SyncRow {
+        github_repo: row.get("github_repo")?,
+        synced_at: row.get("synced_at")?,
+        attempted_at: row.get("attempted_at")?,
+        requested_at: row.get("requested_at")?,
+        error: row.get("error")?,
+    })
 }
 
 /// Whose body `contents` reads. Any other ticket has an empty one.
@@ -123,14 +138,7 @@ pub(super) fn contents(conn: &Connection, repo_id: &str, bodies: Bodies) -> Resu
         "SELECT number, title, description, url FROM milestones \
          WHERE repo_id = :repo_id ORDER BY number",
         named_params! { ":repo_id": repo_id },
-        |row| {
-            Ok(StoredMilestone {
-                number: row.get("number")?,
-                title: row.get("title")?,
-                description: row.get("description")?,
-                url: row.get("url")?,
-            })
-        },
+        milestone_of,
     )?;
     let tickets = query_collect(
         conn,
@@ -138,43 +146,96 @@ pub(super) fn contents(conn: &Connection, repo_id: &str, bodies: Bodies) -> Resu
                 CASE WHEN :all OR number = :only THEN body ELSE '' END AS body \
          FROM milestone_tickets WHERE repo_id = :repo_id ORDER BY number",
         named_params! { ":repo_id": repo_id, ":all": all, ":only": only },
-        |row| {
-            let labels: String = row.get("labels")?;
-            Ok(StoredTicket {
-                number: row.get("number")?,
-                milestone_number: row.get("milestone_number")?,
-                title: row.get("title")?,
-                body: row.get("body")?,
-                url: row.get("url")?,
-                state: row.get("state")?,
-                labels: serde_json::from_str(&labels).unwrap_or_default(),
-                umbrella: row.get("umbrella")?,
-                part_of: row.get("part_of")?,
-            })
-        },
+        ticket_of,
     )?;
     let blockers = query_collect(
         conn,
         "SELECT ticket_number, reference, github_repo, number, title, state, milestone, error \
          FROM milestone_ticket_blockers WHERE repo_id = :repo_id ORDER BY ticket_number, position",
         named_params! { ":repo_id": repo_id },
-        |row| {
-            Ok(StoredBlocker {
-                ticket_number: row.get("ticket_number")?,
-                reference: row.get("reference")?,
-                github_repo: row.get("github_repo")?,
-                number: row.get("number")?,
-                title: row.get("title")?,
-                state: row.get("state")?,
-                milestone: row.get("milestone")?,
-                error: row.get("error")?,
-            })
-        },
+        blocker_of,
     )?;
     Ok(Contents {
         milestones,
         tickets,
         blockers,
+    })
+}
+
+/// The stored milestones, tickets and blockers of every repo, by repo ID: [`contents`] of each
+/// repo with [`Bodies::None`], with three queries for them all. A repo with nothing stored has no
+/// entry.
+pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents>> {
+    let mut all: HashMap<String, Contents> = HashMap::new();
+    let milestones: Vec<(String, StoredMilestone)> = query_collect(
+        conn,
+        "SELECT repo_id, number, title, description, url FROM milestones \
+         ORDER BY repo_id, number",
+        [],
+        |row| Ok((row.get("repo_id")?, milestone_of(row)?)),
+    )?;
+    for (repo_id, milestone) in milestones {
+        all.entry(repo_id).or_default().milestones.push(milestone);
+    }
+    let tickets: Vec<(String, StoredTicket)> = query_collect(
+        conn,
+        "SELECT repo_id, number, milestone_number, title, url, state, labels, umbrella, part_of, \
+                '' AS body \
+         FROM milestone_tickets ORDER BY repo_id, number",
+        [],
+        |row| Ok((row.get("repo_id")?, ticket_of(row)?)),
+    )?;
+    for (repo_id, ticket) in tickets {
+        all.entry(repo_id).or_default().tickets.push(ticket);
+    }
+    let blockers: Vec<(String, StoredBlocker)> = query_collect(
+        conn,
+        "SELECT repo_id, ticket_number, reference, github_repo, number, title, state, milestone, \
+                error \
+         FROM milestone_ticket_blockers ORDER BY repo_id, ticket_number, position",
+        [],
+        |row| Ok((row.get("repo_id")?, blocker_of(row)?)),
+    )?;
+    for (repo_id, blocker) in blockers {
+        all.entry(repo_id).or_default().blockers.push(blocker);
+    }
+    Ok(all)
+}
+
+fn milestone_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMilestone> {
+    Ok(StoredMilestone {
+        number: row.get("number")?,
+        title: row.get("title")?,
+        description: row.get("description")?,
+        url: row.get("url")?,
+    })
+}
+
+fn ticket_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTicket> {
+    let labels: String = row.get("labels")?;
+    Ok(StoredTicket {
+        number: row.get("number")?,
+        milestone_number: row.get("milestone_number")?,
+        title: row.get("title")?,
+        body: row.get("body")?,
+        url: row.get("url")?,
+        state: row.get("state")?,
+        labels: serde_json::from_str(&labels).unwrap_or_default(),
+        umbrella: row.get("umbrella")?,
+        part_of: row.get("part_of")?,
+    })
+}
+
+fn blocker_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBlocker> {
+    Ok(StoredBlocker {
+        ticket_number: row.get("ticket_number")?,
+        reference: row.get("reference")?,
+        github_repo: row.get("github_repo")?,
+        number: row.get("number")?,
+        title: row.get("title")?,
+        state: row.get("state")?,
+        milestone: row.get("milestone")?,
+        error: row.get("error")?,
     })
 }
 
@@ -191,6 +252,24 @@ pub(super) fn ticket_ids(conn: &Connection, repo_id: &str) -> Result<HashMap<u64
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(ids.into_iter().collect())
+}
+
+/// Conductor's IDs of the stored tickets of every repo, by repo ID and number: [`ticket_ids`] of
+/// each repo with one query.
+pub(super) fn all_ticket_ids(conn: &Connection) -> Result<HashMap<String, HashMap<u64, String>>> {
+    let ids: Vec<(String, u64, String)> = query_collect(
+        conn,
+        "SELECT m.repo_id, m.number, t.id FROM milestone_tickets m \
+         JOIN tickets t ON t.repo_id = m.repo_id AND t.source_type = 'github' \
+             AND t.source_id = CAST(m.number AS TEXT)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut all: HashMap<String, HashMap<u64, String>> = HashMap::new();
+    for (repo_id, number, id) in ids {
+        all.entry(repo_id).or_default().insert(number, id);
+    }
+    Ok(all)
 }
 
 /// `(repo ID, number, part_of)` of every stored ticket that is a part of an umbrella.

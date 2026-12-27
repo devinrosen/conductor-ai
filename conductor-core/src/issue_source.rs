@@ -91,6 +91,33 @@ impl<'a> IssueSourceManager<'a> {
         )
     }
 
+    /// The issue sources of every repo, by repo ID, with one query. Each repo's are in the order
+    /// [`Self::list`] gives them: the table has no index on `repo_id`, so `list` reads it in
+    /// `rowid` order.
+    pub fn list_all(&self) -> Result<HashMap<String, Vec<IssueSource>>> {
+        let sources = query_collect(
+            self.conn,
+            "SELECT id, repo_id, source_type, config_json FROM repo_issue_sources ORDER BY rowid",
+            [],
+            |row| {
+                Ok(IssueSource {
+                    id: row.get("id")?,
+                    repo_id: row.get("repo_id")?,
+                    source_type: row.get("source_type")?,
+                    config_json: row.get("config_json")?,
+                })
+            },
+        )?;
+        let mut by_repo: HashMap<String, Vec<IssueSource>> = HashMap::new();
+        for source in sources {
+            by_repo
+                .entry(source.repo_id.clone())
+                .or_default()
+                .push(source);
+        }
+        Ok(by_repo)
+    }
+
     /// Replace the config of the issue source with this ID.
     pub fn update_config(&self, id: &str, config_json: &str) -> Result<()> {
         self.conn.execute(
