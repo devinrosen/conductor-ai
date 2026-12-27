@@ -269,6 +269,11 @@ impl QueueWatcher {
         if let Some(server) = &mut status.runner.outside_runner {
             server.heartbeat_at = String::new();
         }
+        // The runner's renewal of its claim on a running item moves the item's `updated_at`
+        // every 10 s, and nothing else in it (#4569). A real change moves another field too.
+        for item in &mut status.items {
+            item.updated_at = String::new();
+        }
         let changed = self.last.as_ref().is_some_and(|last| *last != status);
         self.last = Some(status);
         Ok(changed.then_some(ConductorEvent::QueueChanged {}))
@@ -920,6 +925,104 @@ mod tests {
 
         record(&[("child1-agent", 0.05)]);
         assert!(changed(), "an agent run added a cost");
+        assert!(!changed());
+    }
+
+    #[test]
+    fn queue_watcher_ignores_a_renewed_claim() {
+        use conductor_core::test_helpers::insert_test_wf_run;
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        queue::set_run(&conn, &item, "run1").unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Running, None).unwrap();
+        let lease = Duration::seconds(30);
+        let mut claim = queue::claim_item_at(&conn, &item, lease, t0());
+
+        let cfg = Config::default();
+        let now = t0();
+        let updated_at = || {
+            let entries = queue::snapshot_at(&conn, &cfg, now).unwrap();
+            entries[0].item.updated_at.clone()
+        };
+        let before = updated_at();
+        let mut watcher = QueueWatcher::default();
+        let mut poll = || match watcher.poll_at(&conn, &cfg, now).unwrap() {
+            Some(ConductorEvent::QueueChanged {}) => true,
+            None => false,
+            Some(other) => panic!("unexpected event {other:?}"),
+        };
+        assert!(!poll(), "the first poll is the baseline");
+        for secs in [10, 20, 30] {
+            claim = queue::renew_claim_at(&conn, &claim, lease, t0() + Duration::seconds(secs));
+            assert!(!poll(), "a renewal alone, at +{secs} s");
+        }
+        assert_ne!(
+            before,
+            updated_at(),
+            "the renewals moved the item's updated_at"
+        );
+    }
+
+    #[test]
+    fn queue_watcher_reports_a_renewed_claim_with_a_real_change() {
+        use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        conn.execute_batch(
+            "INSERT INTO agent_runs (id, prompt, status, started_at) VALUES \
+               ('run1-agent', 'p', 'running', '2026-01-01T00:00:00Z'); \
+             UPDATE workflow_runs SET parent_run_id = 'run1-agent' WHERE id = 'run1';",
+        )
+        .unwrap();
+        queue::set_run(&conn, &item, "run1").unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Running, None).unwrap();
+        let lease = Duration::seconds(30);
+        let mut claim = queue::claim_item_at(&conn, &item, lease, t0());
+
+        let cfg = Config::default();
+        let now = t0();
+        let mut watcher = QueueWatcher::default();
+        let mut changed = || match watcher.poll_at(&conn, &cfg, now).unwrap() {
+            Some(ConductorEvent::QueueChanged {}) => true,
+            None => false,
+            Some(other) => panic!("unexpected event {other:?}"),
+        };
+        assert!(!changed(), "the first poll is the baseline");
+        let mut renew = |secs: i64| {
+            claim = queue::renew_claim_at(&conn, &claim, lease, t0() + Duration::seconds(secs));
+        };
+
+        renew(10);
+        conductor_core::test_helpers::insert_test_costed_agent_run(
+            &conn,
+            &conductor_core::new_id(),
+            "run1-agent",
+            0.25,
+        );
+        assert!(changed(), "a renewal and a new cost");
+        assert!(!changed());
+
+        renew(20);
+        insert_test_wf_step(
+            &conn,
+            "step1",
+            "run1",
+            "implement",
+            "actor",
+            "running",
+            0,
+            &now.to_rfc3339(),
+            None,
+            None,
+        );
+        assert!(changed(), "a renewal and a new running step");
+        assert!(!changed());
+
+        renew(30);
+        queue::set_state(&conn, &item, queue::QueueState::Parked, Some("why")).unwrap();
+        assert!(changed(), "a renewal and a new state");
         assert!(!changed());
     }
 
