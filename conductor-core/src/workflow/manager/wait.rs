@@ -44,6 +44,7 @@ use crate::workflow::{ConductorWorkflowRun, OpenGate, WorkflowRunStatus, Workflo
 
 use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
 use crate::workflow::helpers::{gate_type_or_name, parse_gate_options, waits_for_person_sql};
+use crate::workflow::review_report::{review_for_wait, WaitReview};
 use crate::workflow::run_figures::usage_wait_is_over;
 
 use super::failure_chain::{
@@ -246,6 +247,11 @@ pub struct WaitSummary {
     /// goes on with. A wait goes on through a pause, so only a `Timeout` has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<crate::waits::ResourceWait>,
+    /// The verdict and blocking findings of the run's review, when the run is a finished
+    /// `review-pr` run or the newest `review-pr` run below it has finished (#4518). The
+    /// outcome stays `completed` when the review asks for changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<WaitReview>,
 }
 
 /// Snapshot passed to the progress callback while a wait is in flight.
@@ -490,7 +496,38 @@ fn build_summary(
         last_step: last_step_summary(conn, run_id)?,
         gates: Vec::new(),
         paused: crate::queue::paused_wait(run),
+        review: wait_review(conn, run_id),
     })
+}
+
+/// [`review_for_wait`] for a wait result. The review is extra information: a lookup that
+/// fails is logged and leaves it out, so it never fails a wait or changes its exit code.
+fn wait_review(conn: &Connection, run_id: &str) -> Option<WaitReview> {
+    review_for_wait(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!("wait {run_id}: could not read the review: {e}");
+        None
+    })
+}
+
+/// The one text line for a review in a wait result, e.g.
+/// `review: changes requested, 2 blocking findings`.
+pub fn review_line(r: &WaitReview) -> String {
+    let verdict = match r.event.as_deref() {
+        Some("APPROVE") => "approved".to_string(),
+        Some("REQUEST_CHANGES") => "changes requested".to_string(),
+        Some("COMMENT") => "commented".to_string(),
+        Some(other) => format!("posted {other}"),
+        None => match r.approved {
+            Some(true) => "not posted, approved".to_string(),
+            Some(false) => "not posted, changes requested".to_string(),
+            None => "not posted".to_string(),
+        },
+    };
+    let n = r.blocking.len();
+    format!(
+        "review: {verdict}, {n} blocking finding{}",
+        if n == 1 { "" } else { "s" }
+    )
 }
 
 /// What the step just before a gate emitted.
@@ -1414,6 +1451,10 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
             out.push_str(&format!("  context: {c}\n"));
         }
     }
+    if let Some(r) = &s.review {
+        out.push_str(&review_line(r));
+        out.push('\n');
+    }
     match s.outcome {
         WaitOutcome::Stalled => {
             if let Some(r) = &s.stall_reason {
@@ -2062,6 +2103,7 @@ mod tests {
             last_step: None,
             gates: Vec::new(),
             paused: None,
+            review: None,
         }
     }
 
@@ -2954,5 +2996,260 @@ mod tests {
         let json = serde_json::to_value(s).unwrap();
         assert_eq!(json["outcome"], "gate_waiting");
         assert_eq!(json["gates"][0]["step_name"], "g");
+    }
+
+    // ---- the review in a wait result (#4518) ----
+
+    /// A `review-pr` run `id` (status `status`, started `started` ago) under `parent`, whose
+    /// aggregator wrote `agg` and whose submit-review step wrote `submit` (skipped when `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_review(
+        conn: &Connection,
+        id: &str,
+        parent: Option<&str>,
+        status: &str,
+        started: &str,
+        dry_run: bool,
+        agg: &str,
+        submit: Option<&str>,
+    ) {
+        insert_run(conn, id, parent, status, None, started);
+        conn.execute(
+            "UPDATE workflow_runs SET workflow_name = 'review-pr', dry_run = :d, \
+             inputs = '{\"pr_number\":\"7\"}' WHERE id = :id",
+            named_params![":d": dry_run, ":id": id],
+        )
+        .unwrap();
+        let review_step = |name: &str, status: &str, out: Option<&str>| {
+            let step_id = format!("{id}-{name}");
+            insert_step(conn, &step_id, id, name, started, Some(started));
+            conn.execute(
+                "UPDATE workflow_run_steps SET status = :s, structured_output = :o WHERE id = :id",
+                named_params![":s": status, ":o": out, ":id": step_id],
+            )
+            .unwrap();
+        };
+        review_step(
+            "resolve-scope",
+            "completed",
+            Some(r#"{"scope":"full","since":"","review_head":"abc123"}"#),
+        );
+        review_step("review-aggregator", "completed", Some(agg));
+        match submit {
+            Some(out) => review_step("submit-review", "completed", Some(out)),
+            None => review_step("submit-review", "skipped", None),
+        }
+    }
+
+    const AGG_TWO_BLOCKING: &str = r#"{"markers":[],"context":"c","overall_approved":false,"blocking_findings":[{"severity":"high","file":"a.rs","line":3,"reviewer":"Security","message":"bad"},{"severity":"high","file":"b.rs","line":0,"reviewer":"DB","message":"","title":"no index"}]}"#;
+    const AGG_ONE_BLOCKING: &str = r#"{"markers":[],"context":"c","overall_approved":true,"blocking_findings":[{"severity":"medium","file":"c.rs","line":"9","reviewer":"Style","message":"rename"}]}"#;
+    const AGG_APPROVED: &str =
+        r#"{"markers":[],"context":"c","overall_approved":true,"blocking_findings":[]}"#;
+
+    fn blocking_of(r: &WaitReview) -> Vec<Finding> {
+        r.blocking
+            .iter()
+            .map(|f| (f.file.clone(), f.line, f.reviewer.clone(), f.text.clone()))
+            .collect()
+    }
+
+    type Finding = (String, Option<u64>, String, String);
+
+    fn b(file: &str, line: Option<u64>, reviewer: &str, text: &str) -> Finding {
+        (file.into(), line, reviewer.into(), text.into())
+    }
+
+    #[test]
+    fn approve_comment_and_request_changes_give_event_approved_and_blocking_with_exit_0() {
+        let cases = [
+            (
+                AGG_APPROVED,
+                r#"{"event":"APPROVE","overall_approved":true,"reviewed_sha":"sha1"}"#,
+                "APPROVE",
+                Some(true),
+                vec![],
+                "review: approved, 0 blocking findings",
+            ),
+            (
+                AGG_ONE_BLOCKING,
+                r#"{"event":"COMMENT","overall_approved":true,"reviewed_sha":"sha1"}"#,
+                "COMMENT",
+                Some(true),
+                vec![b("c.rs", Some(9), "Style", "rename")],
+                "review: commented, 1 blocking finding",
+            ),
+            (
+                AGG_TWO_BLOCKING,
+                r#"{"event":"REQUEST_CHANGES","overall_approved":false,"reviewed_sha":"sha1"}"#,
+                "REQUEST_CHANGES",
+                Some(false),
+                vec![
+                    b("a.rs", Some(3), "Security", "bad"),
+                    b("b.rs", None, "DB", "no index"),
+                ],
+                "review: changes requested, 2 blocking findings",
+            ),
+        ];
+        for (agg, submit, event, approved, blocking, line) in cases {
+            let conn = setup();
+            insert_review(&conn, "rv", None, "completed", "-1 hours", false, agg, Some(submit));
+            let s = eval(&conn, "rv").unwrap();
+            assert_eq!(s.outcome, WaitOutcome::Completed, "{event}");
+            assert_eq!(s.outcome.exit_code(), 0, "{event}");
+            let r = s.review.as_ref().expect(event);
+            assert_eq!(r.run_id, "rv");
+            assert_eq!(r.pr_number, Some(7));
+            assert_eq!(r.commit.as_deref(), Some("sha1"));
+            assert_eq!(r.event.as_deref(), Some(event));
+            assert_eq!(r.approved, approved, "{event}");
+            assert_eq!(blocking_of(r), blocking, "{event}");
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["review"]["event"], event);
+            assert_eq!(json["review"]["approved"], serde_json::json!(approved));
+            assert_eq!(
+                json["review"]["blocking"].as_array().unwrap().len(),
+                blocking.len()
+            );
+            let text = format_wait_summary(&s);
+            assert!(text.lines().any(|l| l == line), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_two_reviews_below_it_gives_the_newest() {
+        let conn = setup();
+        insert_run(&conn, "t", None, "completed", None, "-3 hours");
+        insert_run(&conn, "i", Some("t"), "completed", None, "-2 hours");
+        insert_review(
+            &conn,
+            "old",
+            Some("t"),
+            "completed",
+            "-150 minutes",
+            false,
+            AGG_TWO_BLOCKING,
+            Some(r#"{"event":"REQUEST_CHANGES","overall_approved":false}"#),
+        );
+        insert_review(
+            &conn,
+            "new",
+            Some("i"),
+            "completed",
+            "-1 hours",
+            false,
+            AGG_APPROVED,
+            Some(r#"{"event":"APPROVE","overall_approved":true}"#),
+        );
+        let s = eval(&conn, "t").unwrap();
+        let r = s.review.unwrap();
+        assert_eq!(r.run_id, "new");
+        assert_eq!(r.event.as_deref(), Some("APPROVE"));
+        assert!(r.blocking.is_empty());
+    }
+
+    #[test]
+    fn a_run_without_a_review_has_no_review_field_and_the_same_output() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "completed", None, "-1 hours");
+        insert_step(&conn, "s", "r", "build", "-50 minutes", Some("-49 minutes"));
+        let s = eval(&conn, "r").unwrap();
+        assert!(s.review.is_none());
+        let json = serde_json::to_value(&s).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "elapsed_secs",
+                "error",
+                "last_signal_age_secs",
+                "last_signal_at",
+                "last_step",
+                "lease_age_secs",
+                "outcome",
+                "run_id",
+                "stall_after_secs",
+                "stall_reason",
+                "status",
+                "step_activity_age_secs",
+                "step_activity_at",
+                "workflow_name",
+            ]
+        );
+        let text = format_wait_summary(&s);
+        assert!(!text.lines().any(|l| l.starts_with("review:")), "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "outcome: completed\nrun: r (test-wf)\nstatus: completed\nwaited: {}s\n\
+                 last step: build [completed] (iteration 0)\n  context: ctx\n",
+                s.elapsed_secs
+            )
+        );
+    }
+
+    #[test]
+    fn a_dry_run_review_gives_a_null_event_and_the_findings() {
+        let conn = setup();
+        insert_review(
+            &conn,
+            "rv",
+            None,
+            "completed",
+            "-1 hours",
+            true,
+            AGG_TWO_BLOCKING,
+            None,
+        );
+        let s = eval(&conn, "rv").unwrap();
+        assert_eq!(s.outcome.exit_code(), 0);
+        let r = s.review.as_ref().unwrap();
+        assert_eq!(r.event, None);
+        assert_eq!(r.approved, Some(false));
+        assert_eq!(r.commit.as_deref(), Some("abc123"));
+        assert_eq!(
+            blocking_of(r),
+            vec![
+                b("a.rs", Some(3), "Security", "bad"),
+                b("b.rs", None, "DB", "no index"),
+            ]
+        );
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json["review"].as_object().unwrap().contains_key("event"));
+        assert_eq!(json["review"]["event"], serde_json::Value::Null);
+        let text = format_wait_summary(&s);
+        assert!(
+            text.lines()
+                .any(|l| l == "review: not posted, changes requested, 2 blocking findings"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_newest_review_still_running_gives_no_review() {
+        let conn = setup();
+        insert_run(&conn, "t", None, "completed", None, "-3 hours");
+        insert_review(
+            &conn,
+            "old",
+            Some("t"),
+            "completed",
+            "-2 hours",
+            false,
+            AGG_APPROVED,
+            Some(r#"{"event":"APPROVE","overall_approved":true}"#),
+        );
+        insert_review(
+            &conn,
+            "new",
+            Some("t"),
+            "running",
+            "-1 hours",
+            false,
+            AGG_APPROVED,
+            None,
+        );
+        let s = eval(&conn, "t").unwrap();
+        assert!(s.review.is_none(), "{:?}", s.review);
     }
 }

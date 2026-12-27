@@ -64,6 +64,9 @@ pub struct ReviewReport {
     pub ended_at: Option<String>,
     pub repo_id: Option<String>,
     pub pr_number: Option<u64>,
+    /// The commit the review is of: the `submit-review` step's `reviewed_sha`, else the
+    /// `resolve-scope` step's `review_head`. `None` when neither recorded one.
+    pub commit: Option<String>,
     pub parent_workflow_run_id: Option<String>,
     pub scope: ReviewScope,
     pub reviewers: Vec<ReviewerStatus>,
@@ -85,6 +88,25 @@ fn not_found(msg: String) -> ConductorError {
 /// Resolve `run_id` to a `review-pr` run: the run itself, or, for any other workflow
 /// (a ticket-to-pr or iterate-pr id), the most recent `review-pr` descendant.
 pub fn resolve_review_run(conn: &Connection, run_id: &str) -> Result<String> {
+    match newest_review_run(conn, run_id)? {
+        NewestReview::Found(id) => Ok(id),
+        NewestReview::Missing(name) => Err(not_found(format!(
+            "run {run_id} is a '{name}' run with no review-pr run under it"
+        ))),
+    }
+}
+
+/// What [`newest_review_run`] found below a run.
+pub enum NewestReview {
+    /// The `review-pr` run: the run itself, or its newest `review-pr` descendant.
+    Found(String),
+    /// No `review-pr` run: the run's own workflow name.
+    Missing(String),
+}
+
+/// The run itself when it is a `review-pr` run, else its newest `review-pr` descendant
+/// (by `started_at`, then id). An unknown run is [`ConductorError::WorkflowRunNotFound`].
+pub fn newest_review_run(conn: &Connection, run_id: &str) -> Result<NewestReview> {
     let name: Option<String> = conn
         .query_row(
             "SELECT workflow_name FROM workflow_runs WHERE id = ?1",
@@ -96,7 +118,7 @@ pub fn resolve_review_run(conn: &Connection, run_id: &str) -> Result<String> {
         id: run_id.to_string(),
     })?;
     if name == REVIEW_WORKFLOW {
-        return Ok(run_id.to_string());
+        return Ok(NewestReview::Found(run_id.to_string()));
     }
     let found: Option<String> = conn
         .query_row(
@@ -111,10 +133,9 @@ pub fn resolve_review_run(conn: &Connection, run_id: &str) -> Result<String> {
             |r| r.get(0),
         )
         .optional()?;
-    found.ok_or_else(|| {
-        not_found(format!(
-            "run {run_id} is a '{name}' run with no review-pr run under it"
-        ))
+    Ok(match found {
+        Some(id) => NewestReview::Found(id),
+        None => NewestReview::Missing(name),
     })
 }
 
@@ -415,6 +436,19 @@ pub fn load_review_report(conn: &Connection, run_id: &str) -> Result<ReviewRepor
         });
     }
 
+    let nonempty_str = |step: &str, key: &str| {
+        steps
+            .get(step)
+            .filter(|s| step != SUBMIT_STEP || s.status == "completed")
+            .and_then(|s| s.output.as_ref())
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    };
+    let commit = nonempty_str(SUBMIT_STEP, "reviewed_sha")
+        .or_else(|| nonempty_str(RESOLVE_SCOPE_STEP, "review_head"));
+
     let posted = steps.get(SUBMIT_STEP).and_then(|s| {
         if s.status == "completed" {
             s.output.as_ref().and_then(posted_review)
@@ -461,6 +495,7 @@ pub fn load_review_report(conn: &Connection, run_id: &str) -> Result<ReviewRepor
         ended_at,
         repo_id,
         pr_number,
+        commit,
         parent_workflow_run_id: parent,
         scope,
         reviewers,
@@ -480,6 +515,97 @@ fn finding_list(review: &Value, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// A finding's text: its `message`, or its `title` when the message is empty.
+fn finding_text(f: &Value) -> &str {
+    let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("message").is_empty() {
+        s("title")
+    } else {
+        s("message")
+    }
+}
+
+/// One blocking finding, as a wait result gives it (#4518).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BlockingFinding {
+    pub file: String,
+    /// `None` when the finding has no line (the aggregator writes `0` for that).
+    pub line: Option<u64>,
+    pub reviewer: String,
+    pub text: String,
+}
+
+impl BlockingFinding {
+    fn from_value(f: &Value) -> Self {
+        let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let line = match f.get("line") {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(l)) => l.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+        .filter(|&l| l != 0);
+        Self {
+            file: s("file"),
+            line,
+            reviewer: s("reviewer"),
+            text: finding_text(f).to_string(),
+        }
+    }
+}
+
+/// A finished review's verdict and blocking findings, as `workflow wait` and
+/// `conductor_wait_run` give it (#4518). Built from the [`ReviewReport`] `review-show`
+/// prints, so the two can't disagree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaitReview {
+    /// The `review-pr` run.
+    pub run_id: String,
+    pub pr_number: Option<u64>,
+    pub commit: Option<String>,
+    /// The final verdict (the posted review's, else the aggregator's).
+    pub approved: Option<bool>,
+    /// `APPROVE`, `COMMENT` or `REQUEST_CHANGES`; `None` when nothing was posted (a dry run).
+    pub event: Option<String>,
+    pub blocking: Vec<BlockingFinding>,
+}
+
+impl From<&ReviewReport> for WaitReview {
+    fn from(r: &ReviewReport) -> Self {
+        let blocking = r
+            .review
+            .as_ref()
+            .map(|v| finding_list(v, "blocking_findings"))
+            .unwrap_or_default()
+            .iter()
+            .map(BlockingFinding::from_value)
+            .collect();
+        Self {
+            run_id: r.run_id.clone(),
+            pr_number: r.pr_number,
+            commit: r.commit.clone(),
+            approved: r.approved,
+            event: r.posted_review.as_ref().and_then(|p| p.event.clone()),
+            blocking,
+        }
+    }
+}
+
+/// The review a wait on `run_id` reports: the newest `review-pr` run, as
+/// [`resolve_review_run`] finds it, once that run has finished. `None` when there is no
+/// review below the run, or the newest one hasn't finished (an older, superseded review is
+/// not reported).
+pub fn review_for_wait(conn: &Connection, run_id: &str) -> Result<Option<WaitReview>> {
+    let NewestReview::Found(review_id) = newest_review_run(conn, run_id)? else {
+        return Ok(None);
+    };
+    let report = load_review_report(conn, &review_id)?;
+    let finished = report
+        .status
+        .parse::<crate::workflow::WorkflowRunStatus>()
+        .is_ok_and(|s| s.is_terminal());
+    Ok(finished.then(|| WaitReview::from(&report)))
+}
+
 fn format_finding(f: &Value) -> String {
     let s = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("");
     let line = match f.get("line") {
@@ -492,11 +618,7 @@ fn format_finding(f: &Value) -> String {
     } else {
         format!("{}:{}", s("file"), line)
     };
-    let msg = if s("message").is_empty() {
-        s("title")
-    } else {
-        s("message")
-    };
+    let msg = finding_text(f);
     format!(
         "  - {} {} ({}) — {}",
         s("severity"),
@@ -1153,5 +1275,100 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("b.rs:9 (Test Coverage)"), "{text}");
+    }
+
+    #[test]
+    fn commit_is_the_reviewed_sha_else_the_review_head() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7"}"#);
+        assert_eq!(load_review_report(&conn, "R").unwrap().commit, None);
+
+        step(
+            &conn,
+            "R",
+            "resolve-scope",
+            "completed",
+            0,
+            Some(r#"{"scope":"full","since":"","review_head":"head111"}"#),
+        );
+        assert_eq!(
+            load_review_report(&conn, "R").unwrap().commit.as_deref(),
+            Some("head111")
+        );
+
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = ?1 WHERE step_name = 'submit-review'",
+            [r#"{"event":"APPROVE","overall_approved":true,"reviewed_sha":"sha222"}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            load_review_report(&conn, "R").unwrap().commit.as_deref(),
+            Some("sha222")
+        );
+
+        // An empty reviewed_sha falls back to the review head.
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = ?1 WHERE step_name = 'submit-review'",
+            [r#"{"event":"APPROVE","reviewed_sha":""}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            load_review_report(&conn, "R").unwrap().commit.as_deref(),
+            Some("head111")
+        );
+    }
+
+    #[test]
+    fn blocking_finding_maps_text_and_line() {
+        let f = |v: Value| BlockingFinding::from_value(&v);
+        assert_eq!(
+            f(serde_json::json!({"file":"a.rs","line":3,"reviewer":"Security","message":"bad","title":"t"})),
+            BlockingFinding {
+                file: "a.rs".into(),
+                line: Some(3),
+                reviewer: "Security".into(),
+                text: "bad".into(),
+            }
+        );
+        let b = f(serde_json::json!({"file":"b.rs","line":0,"reviewer":"DB","message":"","title":"the title"}));
+        assert_eq!((b.line, b.text.as_str()), (None, "the title"));
+        assert_eq!(f(serde_json::json!({"line":"12"})).line, Some(12));
+        assert_eq!(f(serde_json::json!({"line":"n/a"})).line, None);
+        let empty = f(serde_json::json!({}));
+        assert_eq!(
+            (empty.file.as_str(), empty.line, empty.reviewer.as_str()),
+            ("", None, "")
+        );
+    }
+
+    #[test]
+    fn review_for_wait_reports_the_finished_newest_review() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7"}"#);
+        let r = review_for_wait(&conn, "R").unwrap().unwrap();
+        assert_eq!(r.run_id, "R");
+        assert_eq!(r.pr_number, Some(7));
+        assert_eq!(r.event.as_deref(), Some("REQUEST_CHANGES"));
+        assert_eq!(r.approved, Some(false));
+        assert_eq!(r.blocking.len(), 1);
+        assert_eq!(r.blocking[0].text, "bad");
+
+        conn.execute("UPDATE workflow_runs SET status = 'running' WHERE id = 'R'", [])
+            .unwrap();
+        assert_eq!(review_for_wait(&conn, "R").unwrap(), None);
+
+        run(
+            &conn,
+            "T",
+            "ticket-to-pr",
+            "completed",
+            None,
+            None,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        assert_eq!(review_for_wait(&conn, "T").unwrap(), None);
+        assert!(review_for_wait(&conn, "nope").is_err());
     }
 }
