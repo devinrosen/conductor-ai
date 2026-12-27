@@ -609,7 +609,11 @@ pub(crate) fn render_status(
         let status = view.json(conn, entries, &parts, now)?;
         return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
     }
-    let mut out = format!("{}\nWatch mode: {}\n", render_runner(runner, now), mode.line());
+    let mut out = format!(
+        "{}\nWatch mode: {}\n",
+        render_runner(runner, now),
+        mode.line()
+    );
     if request.brief {
         let hidden = view.keep(&mut entries);
         out.push_str(&render_brief_text(&entries, hidden, painter, now));
@@ -2351,7 +2355,11 @@ mod tests {
         failed.item.ticket_source_id = "9".into();
         failed.item.base_branch = "release/1.0".into();
         failed.item.position = 2;
-        (conn, Config::default(), vec![pending, merged, settle(failed)])
+        (
+            conn,
+            Config::default(),
+            vec![pending, merged, settle(failed)],
+        )
     }
 
     /// `queue status` with `request` over `entries`, without color.

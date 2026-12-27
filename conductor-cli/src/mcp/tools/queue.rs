@@ -2410,14 +2410,12 @@ mod tests {
     #[test]
     fn the_status_tool_takes_the_cli_options_and_returns_the_same() {
         let (_f, c) = two_repos_queued();
-        let options = |repos: &[&str], base: Option<&str>, open: bool, brief: bool| {
-            StatusOptions {
-                all: false,
-                open,
-                brief,
-                repos: repos.iter().map(|r| r.to_string()).collect(),
-                base: base.map(str::to_string),
-            }
+        let options = |repos: &[&str], base: Option<&str>, open: bool, brief: bool| StatusOptions {
+            all: false,
+            open,
+            brief,
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            base: base.map(str::to_string),
         };
         let cases: [(&[&str], Option<&str>, &[&str]); 5] = [
             (&[], None, &["alpha#1", "alpha#2", "beta#3"]),
@@ -2434,8 +2432,8 @@ mod tests {
                     let what = format!("{asked:?}");
                     assert_eq!(tickets(&tool), expected, "{what}");
                     // The merged alpha#7 is counted when its repo and base are in scope.
-                    let in_scope = repos.iter().all(|r| *r == "alpha")
-                        && base.is_none_or(|b| b == "main");
+                    let in_scope =
+                        repos.iter().all(|r| *r == "alpha") && base.is_none_or(|b| b == "main");
                     assert_eq!(tool["finished_hidden"], usize::from(in_scope), "{what}");
                     tool.as_object_mut().unwrap().remove("finished_hidden");
                     assert_eq!(tool, cli_status_json(&c, &asked), "{what}");

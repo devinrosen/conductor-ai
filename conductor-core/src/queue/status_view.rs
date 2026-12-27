@@ -15,10 +15,7 @@ use serde_json::Value;
 
 use super::branch_suites::{self, BranchSuitesStatus};
 use super::watch::{AgentHandling, WatchModeStatus};
-use super::{
-    find_repo, status_json_with, QueueState, QueueStatusItem, RunnerStatus,
-    StatusEntry,
-};
+use super::{find_repo, status_json_with, QueueState, QueueStatusItem, RunnerStatus, StatusEntry};
 use crate::config::Config;
 use crate::error::Result;
 

@@ -149,7 +149,10 @@ fn repo_keeps_only_that_repos_items_and_two_repos_keep_both() {
     let (conn, config) = repos();
     let alpha = kept(&conn, &config, filter(&["alpha"], None, false));
     assert_eq!(alpha.len(), 10);
-    assert!(alpha.iter().all(|(repo, _, _)| repo == "alpha"), "{alpha:?}");
+    assert!(
+        alpha.iter().all(|(repo, _, _)| repo == "alpha"),
+        "{alpha:?}"
+    );
 
     let both = kept(&conn, &config, filter(&["alpha", "beta"], None, false));
     assert_eq!(both.len(), 20);
@@ -240,12 +243,7 @@ fn without_options_the_json_is_the_full_status_with_every_item() {
     let (conn, _) = repos();
     let runner = RunnerStatus::default();
     let json = parts_json(&conn, &StatusView::default(), mixed(), &runner);
-    let mut before = status_json_with(
-        &mixed(),
-        &runner,
-        &WatchModeStatus::off(),
-        &HashMap::new(),
-    );
+    let mut before = status_json_with(&mixed(), &runner, &WatchModeStatus::off(), &HashMap::new());
     branch_suites::add_to_status_json(&conn, &mut before).unwrap();
     assert_eq!(json, before);
     assert_eq!(json["items"].as_array().unwrap().len(), 20);
@@ -333,7 +331,12 @@ fn three_hundred_finished_and_five_open_give_five_brief_items_under_ten_kb() {
     assert_eq!(items[0]["state"], "failed");
     assert_eq!(items[0]["needs_person"], true);
     assert_eq!(items[0]["pr"], 300);
-    let mut top: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut top: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     top.sort_unstable();
     assert_eq!(top, ["in_flight", "items", "runner", "watch_mode"]);
 }
