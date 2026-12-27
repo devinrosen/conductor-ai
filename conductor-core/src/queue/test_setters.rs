@@ -428,10 +428,7 @@ pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
 
 /// [`fill_pool`], with the place taken at `now` (for four hours).
 pub fn fill_pool_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
-    let place = pool_store(conn, &[(pool.as_str(), 1)])
-        .acquire(pool, holder, 0, Duration::hours(4), now)
-        .unwrap();
-    assert!(place.is_some(), "the pool {pool} is full");
+    take_place_in(conn, pool, 1, holder, now);
 }
 
 /// Places in a pool of [`take_place_at`] and [`join_pool_at`]: more than a test takes.
@@ -439,7 +436,18 @@ const MANY_PLACES: u32 = 1000;
 
 /// `holder` has a place in `pool`, which has room for many, taken at `now` (for four hours).
 pub fn take_place_at(conn: &Connection, pool: &PoolKey, holder: &Holder, now: DateTime<Utc>) {
-    let place = pool_store(conn, &[(pool.as_str(), MANY_PLACES)])
+    take_place_in(conn, pool, MANY_PLACES, holder, now);
+}
+
+/// `holder` has a place in `pool`, which has room for `capacity`, taken at `now` (for four hours).
+fn take_place_in(
+    conn: &Connection,
+    pool: &PoolKey,
+    capacity: u32,
+    holder: &Holder,
+    now: DateTime<Utc>,
+) {
+    let place = pool_store(conn, &[(pool.as_str(), capacity)])
         .acquire(pool, holder, 0, Duration::hours(4), now)
         .unwrap();
     assert!(place.is_some(), "the pool {pool} is full");
@@ -813,4 +821,322 @@ pub fn set_run_dry_run(conn: &Connection, run: &str) {
         .execute("UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1", [run])
         .unwrap();
     assert_eq!(changed, 1, "no run {run}");
+}
+
+/// Record an agent run of `usd` in the workflow run `run`, under an agent parent of its own.
+pub fn spend_in_run(conn: &Connection, run: &str, usd: f64) {
+    let parent = format!("{run}-agent");
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_runs (id, worktree_id, prompt, status, started_at) \
+         VALUES (?1, NULL, 'p', 'completed', '2026-01-01T00:00:00Z')",
+        [&parent],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET parent_run_id = ?1 WHERE id = ?2",
+        [&parent, run],
+    )
+    .unwrap();
+    crate::test_helpers::insert_test_costed_agent_run(conn, &crate::new_id(), &parent, usd);
+}
+
+/// Give the ended run `id` its stored run-tree cost `usd`, current for its end.
+pub fn store_run_figure(conn: &Connection, id: &str, usd: f64) {
+    conn.execute(
+        "UPDATE workflow_runs SET figures_ended_at = ended_at, tree_cost_usd = ?2 WHERE id = ?1",
+        params![id, usd],
+    )
+    .unwrap();
+}
+
+/// A run `child` with `status` under the run `parent`.
+fn insert_child_run(conn: &Connection, child: &str, parent: &str, status: &str) {
+    crate::test_helpers::insert_test_wf_run(conn, child, "iterate-pr", status, None);
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+        [parent, child],
+    )
+    .unwrap();
+}
+
+/// A gate step `id` of the run `run_id`, answered by `by` at `answered`; `rejected` fails it.
+pub fn insert_answered_gate(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    by: &str,
+    answered: DateTime<Utc>,
+    rejected: bool,
+) {
+    let answered = answered.to_rfc3339();
+    let status = if rejected { "failed" } else { "completed" };
+    crate::test_helpers::insert_test_wf_step(
+        conn, id, run_id, id, "gate", status, 5, &answered, None, None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \
+         gate_approved_at = ?3, gate_feedback = ?4, ended_at = ?3 WHERE id = ?1",
+        params![id, by, answered, format!("feedback on {id}")],
+    )
+    .unwrap();
+}
+
+/// A ticket `label` of `repo_id` that the queue merged at `merged`, as a queue with figures has
+/// it: its ticket run (with a child run and an agent's cost), its `prepare-merge` run and its merge
+/// run all ended, each with a current stored figure, and a failed start before.
+pub fn insert_costed_merge(conn: &Connection, repo_id: &str, label: &str, merged: DateTime<Utc>) {
+    let queued = merged - Duration::minutes(60);
+    let (item, ticket) = insert_item_on_base(conn, repo_id, label, "main", queued);
+    let worktree = format!("wt-{label}");
+    let run = format!("run-{label}");
+    let prepare = format!("prep-{label}");
+    let merge = format!("merge-{label}");
+    for (id, workflow, from, to) in [
+        (&run, DEFAULT_WORKFLOW, 50, 30),
+        (&prepare, "prepare-merge", 30, 20),
+        (&merge, "verify-and-merge", 20, 0),
+    ] {
+        let ago = |min| merged - Duration::minutes(min);
+        insert_queue_run(
+            conn,
+            id,
+            &worktree,
+            &ticket,
+            workflow,
+            "completed",
+            ago(from),
+            Some(ago(to)),
+        );
+    }
+    let child = format!("child-{label}");
+    insert_child_run(conn, &child, &run, "completed");
+    spend_in_run(conn, &child, 0.25);
+    spend_in_run(conn, &run, 1.0);
+    store_run_figure(conn, &run, 1.25);
+    store_run_figure(conn, &prepare, 0.5);
+    store_run_figure(conn, &merge, 0.125);
+    edit_item_at(conn, &item, merged, |item| {
+        item.state = QueueState::Merged;
+        item.pr_number = Some(7);
+        item.workflow_run_id = Some(run.clone());
+        item.prepare_run_id = Some(prepare.clone());
+        item.merge_run_id = Some(merge.clone());
+    })
+    .unwrap();
+    insert_attempt(conn, &item, queued, Some("no worktree"));
+}
+
+/// Merged items of `repo_id` in every shape `queue recap` reads, for the 12 hours before `now`,
+/// and gate answers from before who answered was recorded, which is from an hour before `now`:
+///
+/// - `rc-1`: all three runs with current figures, a child run and a grandchild with an old answer;
+/// - `rc-2`: no merge run, so its last change is when it merged;
+/// - `rc-3`: a merge run that didn't complete; `rc-4`: one that is gone;
+/// - `rc-5`: a ticket run whose figure isn't current, live-summed, with an old answer in its child;
+/// - `rc-6`: runs of no cost; `rc-7`: merged before the window;
+/// - `rc-8` and `rc-9`: merged at the same time, so the item IDs order them.
+///
+/// Also old answers in a run of no item, before the window and since the recording began.
+pub fn insert_recap_history(conn: &Connection, repo_id: &str, now: DateTime<Utc>) {
+    let ago = |min: i64| now - Duration::minutes(min);
+    conn.execute(
+        "UPDATE _conductor_meta SET value = ?1 WHERE key = 'queue_actions_since'",
+        [stored_time(ago(60))],
+    )
+    .unwrap();
+    let set = |id: &str| Some(id.to_string());
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-1",
+        &[
+            ("run-rc-1", "completed", 600, 500),
+            ("prep-rc-1", "completed", 500, 490),
+            ("merge-rc-1", "completed", 490, 480),
+        ],
+        470,
+        &|item| {
+            item.pr_number = Some(101);
+            item.workflow_run_id = set("run-rc-1");
+            item.prepare_run_id = set("prep-rc-1");
+            item.merge_run_id = set("merge-rc-1");
+        },
+    );
+    insert_child_run(conn, "child-rc-1", "run-rc-1", "completed");
+    insert_child_run(conn, "grand-rc-1", "child-rc-1", "completed");
+    spend_in_run(conn, "child-rc-1", 0.75);
+    store_run_figure(conn, "run-rc-1", 3.25);
+    store_run_figure(conn, "prep-rc-1", 0.5);
+    store_run_figure(conn, "merge-rc-1", 0.0001);
+    insert_answered_gate(conn, "old-rc-1", "grand-rc-1", "devin", ago(550), false);
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-2",
+        &[("run-rc-2", "completed", 400, 320)],
+        300,
+        &|item| item.workflow_run_id = set("run-rc-2"),
+    );
+    store_run_figure(conn, "run-rc-2", 2.0);
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-3",
+        &[
+            ("run-rc-3", "completed", 400, 300),
+            ("merge-rc-3", "failed", 300, 280),
+        ],
+        250,
+        &|item| {
+            item.workflow_run_id = set("run-rc-3");
+            item.merge_run_id = set("merge-rc-3");
+        },
+    );
+    store_run_figure(conn, "run-rc-3", 1.5);
+    store_run_figure(conn, "merge-rc-3", 0.33333);
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-4",
+        &[("run-rc-4", "completed", 300, 220)],
+        200,
+        &|item| {
+            item.workflow_run_id = set("run-rc-4");
+            item.merge_run_id = set("merge-rc-4-gone");
+        },
+    );
+    store_run_figure(conn, "run-rc-4", 0.7);
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-5",
+        &[
+            ("run-rc-5", "completed", 300, 200),
+            ("merge-rc-5", "completed", 200, 180),
+        ],
+        170,
+        &|item| {
+            item.workflow_run_id = set("run-rc-5");
+            item.merge_run_id = set("merge-rc-5");
+        },
+    );
+    insert_child_run(conn, "child-rc-5", "run-rc-5", "completed");
+    spend_in_run(conn, "run-rc-5", 1.1);
+    spend_in_run(conn, "child-rc-5", 0.2);
+    spend_in_run(conn, "merge-rc-5", 0.3);
+    store_run_figure(conn, "merge-rc-5", 0.3);
+    // A figure stored for another end: not current, so the live sum counts.
+    conn.execute(
+        "UPDATE workflow_runs SET figures_ended_at = '2026-01-01T00:00:00Z', \
+         tree_cost_usd = 99.0 WHERE id = 'run-rc-5'",
+        [],
+    )
+    .unwrap();
+    insert_answered_gate(conn, "old-rc-5", "child-rc-5", "devin", ago(190), true);
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-6",
+        &[
+            ("run-rc-6", "completed", 200, 120),
+            ("merge-rc-6", "completed", 120, 100),
+        ],
+        90,
+        &|item| {
+            item.workflow_run_id = set("run-rc-6");
+            item.merge_run_id = set("merge-rc-6");
+        },
+    );
+
+    insert_recap_merged(
+        conn,
+        repo_id,
+        now,
+        "rc-7",
+        &[
+            ("run-rc-7", "completed", 1000, 950),
+            ("merge-rc-7", "completed", 950, 900),
+        ],
+        890,
+        &|item| {
+            item.workflow_run_id = set("run-rc-7");
+            item.merge_run_id = set("merge-rc-7");
+        },
+    );
+    store_run_figure(conn, "run-rc-7", 5.0);
+    store_run_figure(conn, "merge-rc-7", 1.0);
+
+    for label in ["rc-8", "rc-9"] {
+        let run = format!("run-{label}");
+        let merge = format!("merge-{label}");
+        insert_recap_merged(
+            conn,
+            repo_id,
+            now,
+            label,
+            &[
+                (run.as_str(), "completed", 200, 160),
+                (merge.as_str(), "completed", 160, 150),
+            ],
+            140,
+            &|item| {
+                item.workflow_run_id = Some(run.clone());
+                item.merge_run_id = Some(merge.clone());
+            },
+        );
+        store_run_figure(conn, &run, 0.4);
+        store_run_figure(conn, &merge, 0.1);
+    }
+
+    // Old answers outside any item, before the window, and one since the recording began, which
+    // was the runner's own.
+    crate::test_helpers::insert_test_wf_run(conn, "lone-run", "wf", "completed", None);
+    insert_answered_gate(conn, "old-lone", "lone-run", "devin", ago(100), false);
+    insert_answered_gate(conn, "old-before", "run-rc-7", "devin", ago(800), false);
+    insert_answered_gate(conn, "auto-rc-6", "run-rc-6", "pr_checks", ago(30), false);
+}
+
+/// A merged item `label` of `repo_id`, last changed `changed` minutes before `now`, with the runs
+/// `runs` of `(id, status, from, to)`, in minutes before `now`, and `edit` made to it.
+fn insert_recap_merged(
+    conn: &Connection,
+    repo_id: &str,
+    now: DateTime<Utc>,
+    label: &str,
+    runs: &[(&str, &str, i64, i64)],
+    changed: i64,
+    edit: &dyn Fn(&mut QueueItem),
+) {
+    let ago = |min: i64| now - Duration::minutes(min);
+    let (item, ticket) = insert_item_on_base(conn, repo_id, label, "main", ago(changed + 120));
+    let worktree = format!("wt-{label}");
+    for (id, status, from, to) in runs {
+        insert_queue_run(
+            conn,
+            id,
+            &worktree,
+            &ticket,
+            DEFAULT_WORKFLOW,
+            status,
+            ago(*from),
+            Some(ago(*to)),
+        );
+    }
+    edit_item_at(conn, &item, ago(changed), |item| {
+        item.state = QueueState::Merged;
+        edit(item);
+    })
+    .unwrap();
 }
