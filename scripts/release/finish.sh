@@ -35,8 +35,14 @@
 #      about live top-level runs the queue doesn't count (`conductor workflow active --json`:
 #      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
-#      exit. Then `./install-cli.sh`, which installs the CLI with the MCP and API servers and
-#      uninstalls conductor-web, the separate server of 0.42 and older. Then the launchd agent
+#      exit. Then `./install-cli.sh` (the installed `conductor --version` is read first), which
+#      installs the CLI with the MCP and API servers and uninstalls conductor-web, the separate
+#      server of 0.42 and older. Right after it, `conductor queue status --json` opens the
+#      database with the new build, which migrates it. When that fails with a migration or
+#      schema error, it stops: the migration rolled back, so the database is unchanged, and it
+#      prints how to go back to the version installed before (`git checkout v<prev> &&
+#      ./install-cli.sh && git checkout main`), with the queue and runner lines of any exit
+#      after the pause. Another failure of it is only a warning. Then the launchd agent
 #      com.devinrosen.conductor-server, when `conductor server status --json` says it is
 #      installed: `conductor server restart`, or `conductor server install` with the host, port
 #      and --allow-plain-http it had when it still runs conductor-web. Its server must then run
@@ -370,6 +376,35 @@ warn_live_runs() {
   done <<<"$lines"
 }
 
+# migration_failed_message ERR PREV — what to print when the new conductor can't migrate the
+# database (ERR, its first error line): the migration rolled back, so the database is
+# unchanged, and how to go back to PREV, the version installed before (empty: unknown).
+migration_failed_message() {
+  echo "error: conductor $v could not migrate the database: $1"
+  echo "the migration rolled back: the database is unchanged"
+  if [[ -n $2 ]]; then
+    echo "to go back to $2: git checkout v$2 && ./install-cli.sh && git checkout main"
+  else
+    echo "to go back, reinstall the conductor that was installed before"
+  fi
+}
+
+# check_migration PREV — open the database with the new build (`conductor queue status
+# --json`, read-only), which migrates it. A migration or schema error stops the script with
+# migration_failed_message; another failure is a warning.
+check_migration() {
+  local err first
+  if err=$(conductor queue status --json 2>&1 >/dev/null); then
+    return 0
+  fi
+  first=$(grep -m1 -i -E 'migration|schema error' <<<"$err") || first=
+  if [[ -n $first ]]; then
+    migration_failed_message "$first" "$1" >&2
+    exit 1
+  fi
+  echo "warning: could not open the database with the new build (conductor queue status --json): ${err%%$'\n'*}"
+}
+
 # State of the hold, for the exit trap and the resume.
 we_paused=0
 runner_stopped=0
@@ -597,6 +632,7 @@ if [[ $dry == 1 ]]; then
     echo "[dry-run] could not read the queue status; would pause the queue ($pause_cmd) and wait for nothing in flight"
   fi
   echo "[dry-run] would run: ./install-cli.sh"
+  echo "[dry-run] would open the database with the new build (conductor queue status --json)"
   dry_run_agent
   dry_run_stale_servers
   [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue run"
@@ -669,7 +705,9 @@ else
     echo "stopped the queue runner"
   fi
 
+  prev_version=$(conductor --version 2>/dev/null | awk '{print $2}') || prev_version=
   ./install-cli.sh
+  check_migration "$prev_version"
   update_agent
   report_stale_servers
   if [[ $runner_stopped == 1 ]]; then
