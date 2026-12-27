@@ -7,7 +7,9 @@
 //! figure stored (`workflow_runs.tree_cost_usd`, [`crate::workflow::run_figures`]), which is read
 //! instead, so that listing every merged item stays cheap.
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use std::collections::HashMap;
+
+use rusqlite::{named_params, Connection};
 
 use super::{QueueItem, QueueState};
 use crate::error::Result;
@@ -52,21 +54,51 @@ pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f6
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
 pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
-    let stored: Option<(bool, Option<f64>)> = conn
-        .query_row(
-            &format!(
-                "SELECT {current}, tree_cost_usd FROM workflow_runs WHERE id = :id",
-                current = current_figures_sql()
-            ),
-            named_params! { ":id": run_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    match stored {
-        None => Ok(0.0),
-        Some((true, Some(cost))) => Ok(cost),
-        Some(_) => Ok(run_stats::tree_cost(conn, run_id)?.unwrap_or(0.0)),
+    let id = run_id.to_string();
+    Ok(run_costs(conn, std::slice::from_ref(&id))?
+        .get(run_id)
+        .copied()
+        .unwrap_or(0.0))
+}
+
+/// The run-tree cost of each of `run_ids`, as [`run_cost`] has it, by run ID: the stored figures
+/// with one query for them all, and the live sums of the runs whose stored figure isn't current
+/// with a fixed number of queries ([`run_stats::tree_costs`]).
+/// A run that no longer exists costs 0.
+pub(crate) fn run_costs(conn: &Connection, run_ids: &[String]) -> Result<HashMap<String, f64>> {
+    let mut costs: HashMap<String, f64> = run_ids.iter().map(|id| (id.clone(), 0.0)).collect();
+    if run_ids.is_empty() {
+        return Ok(costs);
     }
+    let ids = serde_json::json!(run_ids).to_string();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {current}, tree_cost_usd FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(:ids))",
+        current = current_figures_sql()
+    ))?;
+    let stored = stmt
+        .query_map(named_params! { ":ids": ids }, |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The runs whose stored figure isn't current have their live sums read together.
+    let mut live: Vec<String> = Vec::new();
+    for (id, current, cost) in stored {
+        match (current, cost) {
+            (true, Some(cost)) => {
+                costs.insert(id, cost);
+            }
+            _ => live.push(id),
+        }
+    }
+    for (id, cost) in run_stats::tree_costs(conn, &live)? {
+        costs.insert(id, cost.unwrap_or(0.0));
+    }
+    Ok(costs)
 }
 
 #[cfg(test)]
@@ -196,6 +228,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stopped_attempt_counts_with_the_attempt_after_it_in_the_cost_and_the_cap() {
+        use crate::session::stopped_cost::{fill_stopped_run_cost, StoppedCost};
+        use std::path::Path;
+
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        item.workflow_run_id = Some("run1".into());
+        item.state = QueueState::Running;
+        // The attempt after the stopped one completed, with a result cost of $5.
+        spend(&conn, "run1", 5.0);
+        // The first attempt stopped at its turn limit: no result, so no cost yet.
+        let sid = "11111111-2222-3333-4444-555555555501";
+        conn.execute(
+            "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, runtime, \
+             session_id, parent_run_id) VALUES ('stopped', NULL, 'p', 'failed', \
+             '2026-12-02T10:00:00Z', 'claude', ?1, 'run1-agent')",
+            [sid],
+        )
+        .unwrap();
+        let cap = 10.0;
+        let before = item_cost(&conn, &item).unwrap().unwrap();
+        assert_eq!(before, 5.0);
+        assert!(
+            before <= cap,
+            "the completed attempt alone is under the cap"
+        );
+
+        let claude_dir = tempfile::tempdir().unwrap();
+        crate::session::stopped_cost::write_test_transcript(
+            claude_dir.path(),
+            Path::new("/work/feat-1"),
+            sid,
+            include_str!("../session/testdata/stopped-max-turns.jsonl"),
+        );
+        let conn = std::sync::Mutex::new(conn);
+        assert_eq!(
+            fill_stopped_run_cost(
+                &conn,
+                "stopped",
+                "implement",
+                Path::new("/work/feat-1"),
+                Some(claude_dir.path()),
+                std::time::Duration::ZERO,
+            ),
+            StoppedCost::Stored
+        );
+        let conn = conn.into_inner().unwrap();
+
+        // $12.3456 from the transcript's cost-state, and the $5 after it.
+        let after = item_cost(&conn, &item).unwrap().unwrap();
+        assert_eq!(after, 17.3456);
+        assert!(
+            after > cap,
+            "over the cap only because the stopped attempt counts"
+        );
+        assert_eq!(run_stats::tree_cost(&conn, "run1").unwrap(), Some(17.3456));
+    }
+
+    #[test]
     fn an_ended_run_uses_its_stored_figure() {
         let conn = create_test_conn();
         let mut item = queued_item(&conn);
@@ -218,5 +310,41 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(item_cost(&conn, &item).unwrap(), Some(4.0));
+    }
+
+    #[test]
+    fn the_costs_of_several_runs_read_together_are_each_runs_cost() {
+        let conn = create_test_conn();
+        insert_test_wf_run(&conn, "ended", "ticket-to-pr", "completed", None);
+        spend(&conn, "ended", 4.0);
+        conn.execute(
+            "UPDATE workflow_runs SET ended_at = '2026-01-01T01:00:00Z', \
+             figures_ended_at = '2026-01-01T01:00:00Z', tree_cost_usd = 7.0 WHERE id = 'ended'",
+            [],
+        )
+        .unwrap();
+        insert_test_wf_run(&conn, "live", "ticket-to-pr", "running", None);
+        insert_test_wf_run(&conn, "child", "iterate-pr", "running", None);
+        link_child(&conn, "live", "child");
+        spend(&conn, "live", 1.5);
+        spend(&conn, "child", 2.0);
+        insert_test_wf_run(&conn, "nothing", "ticket-to-pr", "running", None);
+
+        let ids: Vec<String> = ["ended", "live", "nothing", "gone", "ended"]
+            .map(String::from)
+            .to_vec();
+        let costs = run_costs(&conn, &ids).unwrap();
+        let expected = [
+            ("ended", 7.0),
+            ("live", 3.5),
+            ("nothing", 0.0),
+            ("gone", 0.0),
+        ];
+        assert_eq!(costs.len(), expected.len(), "{costs:?}");
+        for (id, cost) in expected {
+            assert_eq!(costs[id], cost, "{id}");
+            assert_eq!(run_cost(&conn, id).unwrap(), cost, "{id}");
+        }
+        assert!(run_costs(&conn, &[]).unwrap().is_empty());
     }
 }

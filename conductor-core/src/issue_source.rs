@@ -33,6 +33,15 @@ pub struct IssueSourceManager<'a> {
     conn: &'a Connection,
 }
 
+fn issue_source_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<IssueSource> {
+    Ok(IssueSource {
+        id: row.get("id")?,
+        repo_id: row.get("repo_id")?,
+        source_type: row.get("source_type")?,
+        config_json: row.get("config_json")?,
+    })
+}
+
 impl<'a> IssueSourceManager<'a> {
     pub fn new(conn: &'a Connection) -> Self {
         Self { conn }
@@ -80,15 +89,25 @@ impl<'a> IssueSourceManager<'a> {
             self.conn,
             "SELECT id, repo_id, source_type, config_json FROM repo_issue_sources WHERE repo_id = :repo_id",
             named_params! { ":repo_id": repo_id },
-            |row| {
-                Ok(IssueSource {
-                    id: row.get("id")?,
-                    repo_id: row.get("repo_id")?,
-                    source_type: row.get("source_type")?,
-                    config_json: row.get("config_json")?,
-                })
-            },
+            issue_source_of,
         )
+    }
+
+    /// The issue sources of every repo, by repo ID, with one query. Each repo's are in the order
+    /// [`Self::list`] gives them: the table has no index on `repo_id`, so `list` reads it in
+    /// `rowid` order.
+    pub fn list_all(&self) -> Result<HashMap<String, Vec<IssueSource>>> {
+        let sources = query_collect(
+            self.conn,
+            "SELECT id, repo_id, source_type, config_json FROM repo_issue_sources ORDER BY rowid",
+            [],
+            issue_source_of,
+        )?;
+        Ok(crate::db::group_by_key(
+            sources
+                .into_iter()
+                .map(|source| (source.repo_id.clone(), source)),
+        ))
     }
 
     /// Replace the config of the issue source with this ID.

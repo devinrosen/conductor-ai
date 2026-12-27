@@ -123,3 +123,263 @@ impl HistorySource for ConductorHistory {
         self.flow.records_usage_holds()
     }
 }
+
+/// What [`MemoHistory`] has read so far, by run ID. An ID that got nothing back is stored with an
+/// empty (or `None`) entry, so it is never asked for again.
+#[derive(Default)]
+struct Memo {
+    runs: HashMap<String, Option<RunSummary>>,
+    children: HashMap<String, Vec<RunSummary>>,
+    steps: HashMap<String, Vec<WorkflowRunStep>>,
+    waits: HashMap<String, Vec<WaitRecord>>,
+    costs: HashMap<String, Option<f64>>,
+    /// For each pool, the widest span read and the holds it gave.
+    holds: HashMap<String, (Interval, Vec<Interval>)>,
+    /// Whether the store records waits and usage holds, which it checks in the database each time.
+    records_waits: Option<bool>,
+    records_usage_holds: Option<bool>,
+}
+
+/// The IDs of `ids` that `known` has no entry for, each once, in order.
+fn missing<V>(known: &HashMap<String, V>, ids: &[String]) -> Vec<String> {
+    distinct(ids)
+        .into_iter()
+        .filter(|id| !known.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
+/// Each of `ids` once, in order.
+fn distinct(ids: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter().filter(|id| seen.insert(id.as_str())).collect()
+}
+
+/// Make sure `memo(self)` has an entry for each of `ids`: read the ones it lacks with one call of
+/// `read`, and store each one's part of the answer, or `default()` when it got none.
+fn fill<V>(
+    memo: &Mutex<Memo>,
+    map: impl Fn(&mut Memo) -> &mut HashMap<String, V>,
+    ids: &[String],
+    read: impl FnOnce(&[String]) -> Result<HashMap<String, V>>,
+    default: impl Fn() -> V,
+) -> Result<()> {
+    let wanted = missing(
+        map(&mut memo.lock().unwrap_or_else(|e| e.into_inner())),
+        ids,
+    );
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let mut got = read(&wanted)?;
+    let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+    let known = map(&mut guard);
+    for id in wanted {
+        let value = got.remove(&id).unwrap_or_else(&default);
+        known.insert(id, value);
+    }
+    Ok(())
+}
+
+/// What `cache` holds, read with `read` and kept when it holds nothing yet.
+fn cached(
+    cache: &Mutex<Memo>,
+    field: fn(&mut Memo) -> &mut Option<bool>,
+    read: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(known) = *field(&mut cache.lock().unwrap_or_else(|e| e.into_inner())) {
+        return known;
+    }
+    let known = read();
+    *field(&mut cache.lock().unwrap_or_else(|e| e.into_inner())) = Some(known);
+    known
+}
+
+/// [`ConductorHistory`] that keeps what it has read (#4497). Several answers over the same runs,
+/// such as a milestone's report over all of its runs and then over each ticket's, read each run's
+/// row, children, steps, waits and cost once: a call reads only the IDs it hasn't read yet, with
+/// one call of the history below, and answers from what it keeps.
+///
+/// Usage holds are kept for each pool with the widest span read. A span inside it is answered by
+/// cutting the kept holds down to it, which is what runkon-stats does with them anyway: it asks
+/// once over the hull of a pool's waits and cuts the answer down to each wait. A hold that hadn't
+/// ended is kept ending at the wider span's end, and the cut makes it end where the narrower span
+/// does, as a read of the narrower span would. A span outside it is read again and kept instead.
+///
+/// It keeps everything it read until it is dropped, so it lives for one answer, never longer.
+pub(crate) struct MemoHistory {
+    inner: ConductorHistory,
+    memo: Mutex<Memo>,
+}
+
+impl MemoHistory {
+    pub(crate) fn new(inner: ConductorHistory) -> Self {
+        MemoHistory {
+            inner,
+            memo: Mutex::new(Memo::default()),
+        }
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, Memo> {
+        self.memo.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl HistorySource for MemoHistory {
+    fn ended_runs(&self, q: &HistoryQuery) -> Result<EndedRuns> {
+        self.inner.ended_runs(q)
+    }
+
+    fn run(&self, run_id: &str) -> Result<Option<RunSummary>> {
+        Ok(self.runs(&[run_id.to_string()])?.remove(run_id))
+    }
+
+    fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>> {
+        fill(
+            &self.memo,
+            |m| &mut m.runs,
+            run_ids,
+            |ids| {
+                Ok(self
+                    .inner
+                    .runs(ids)?
+                    .into_iter()
+                    .map(|(id, run)| (id, Some(run)))
+                    .collect())
+            },
+            || None,
+        )?;
+        let memo = self.memo();
+        Ok(distinct(run_ids)
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), memo.runs.get(id)?.clone()?)))
+            .collect())
+    }
+
+    fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>> {
+        Ok(self
+            .steps_of(&[run_id.to_string()])?
+            .remove(run_id)
+            .unwrap_or_default())
+    }
+
+    fn children(&self, run_id: &str) -> Result<Vec<RunSummary>> {
+        Ok(self
+            .children_of(&[run_id.to_string()])?
+            .remove(run_id)
+            .unwrap_or_default())
+    }
+
+    fn children_of(&self, run_ids: &[String]) -> Result<HashMap<String, Vec<RunSummary>>> {
+        fill(
+            &self.memo,
+            |m| &mut m.children,
+            run_ids,
+            |ids| self.inner.children_of(ids),
+            Vec::new,
+        )?;
+        let memo = self.memo();
+        Ok(distinct(run_ids)
+            .into_iter()
+            .filter_map(|id| {
+                let children = memo.children.get(id)?;
+                (!children.is_empty()).then(|| (id.clone(), children.clone()))
+            })
+            .collect())
+    }
+
+    fn steps_of(&self, run_ids: &[String]) -> Result<HashMap<String, Vec<WorkflowRunStep>>> {
+        fill(
+            &self.memo,
+            |m| &mut m.steps,
+            run_ids,
+            |ids| self.inner.steps_of(ids),
+            Vec::new,
+        )?;
+        let memo = self.memo();
+        Ok(distinct(run_ids)
+            .into_iter()
+            .filter_map(|id| {
+                let steps = memo.steps.get(id)?;
+                (!steps.is_empty()).then(|| (id.clone(), steps.clone()))
+            })
+            .collect())
+    }
+
+    /// The waits of the runs, by start as [`ConductorHistory::waits`] has them. Waits that start
+    /// at the same moment keep the order of the runs asked for.
+    fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>> {
+        fill(
+            &self.memo,
+            |m| &mut m.waits,
+            run_ids,
+            |ids| {
+                Ok(crate::db::group_by_key(
+                    self.inner
+                        .waits(ids)?
+                        .into_iter()
+                        .map(|wait| (wait.run_id.clone(), wait)),
+                ))
+            },
+            Vec::new,
+        )?;
+        let memo = self.memo();
+        let mut waits: Vec<WaitRecord> = distinct(run_ids)
+            .into_iter()
+            .flat_map(|id| memo.waits.get(id).into_iter().flatten().cloned())
+            .collect();
+        waits.sort_by_key(|wait| wait.started_at);
+        Ok(waits)
+    }
+
+    fn records_waits(&self) -> bool {
+        cached(
+            &self.memo,
+            |m| &mut m.records_waits,
+            || self.inner.records_waits(),
+        )
+    }
+
+    fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>> {
+        fill(
+            &self.memo,
+            |m| &mut m.costs,
+            run_ids,
+            |ids| {
+                Ok(self
+                    .inner
+                    .costs(ids)?
+                    .into_iter()
+                    .map(|(id, cost)| (id, Some(cost)))
+                    .collect())
+            },
+            || None,
+        )?;
+        let memo = self.memo();
+        Ok(distinct(run_ids)
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), (*memo.costs.get(id)?)?)))
+            .collect())
+    }
+
+    fn usage_holds(&self, pool: &PoolKey, span: Interval) -> Result<Vec<Interval>> {
+        if let Some((read, holds)) = self.memo().holds.get(pool.as_str()) {
+            if read.start <= span.start && span.end <= read.end {
+                return Ok(runkon_stats::interval::clip(holds, span));
+            }
+        }
+        let holds = self.inner.usage_holds(pool, span)?;
+        self.memo()
+            .holds
+            .insert(pool.as_str().to_string(), (span, holds.clone()));
+        Ok(holds)
+    }
+
+    fn records_usage_holds(&self) -> bool {
+        cached(
+            &self.memo,
+            |m| &mut m.records_usage_holds,
+            || self.inner.records_usage_holds(),
+        )
+    }
+}

@@ -162,6 +162,29 @@ pub(crate) fn run_failure_leaves(
         .collect())
 }
 
+/// The name of the deepest failed or stopped step in the failure chain of each of the runs
+/// `roots`, by run ID: the last link of [`run_failure_chain`] that names a step, for many runs
+/// with one query for each level. A run whose chain names no step has none.
+pub(crate) fn run_failure_deepest_steps(
+    conn: &Connection,
+    roots: &[String],
+) -> Result<HashMap<String, String>> {
+    let mut deepest: Vec<Option<String>> = vec![None; roots.len()];
+    let mut seen = vec![HashSet::new(); roots.len()];
+    descend_many(conn, roots.to_vec(), &mut seen, |i, _, step| {
+        if let Some(step) = step.filter(|step| step.step_name != NO_STEP) {
+            deepest[i] = Some(step.step_name.clone());
+        }
+        Ok(())
+    })?;
+    Ok(roots
+        .iter()
+        .cloned()
+        .zip(deepest)
+        .filter_map(|(id, step)| Some((id, step?)))
+        .collect())
+}
+
 fn walk(
     conn: &Connection,
     run_id: String,

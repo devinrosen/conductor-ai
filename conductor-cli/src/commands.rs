@@ -435,11 +435,13 @@ pub enum QueueCommands {
         #[arg(long)]
         no_check: bool,
         /// Put the new tickets, in order, directly before this queued ticket instead of at the
-        /// end; refused, adding nothing, when it isn't queued
+        /// end; refused, adding nothing, when it isn't queued, or, with --after-release, when it
+        /// isn't of the same repo and base as the new tickets
         #[arg(long, value_name = "TICKET", conflicts_with = "after")]
         before: Option<String>,
         /// Put the new tickets, in order, directly after this queued ticket instead of at the
-        /// end; refused, adding nothing, when it isn't queued
+        /// end; refused, adding nothing, when it isn't queued, or, with --after-release, when it
+        /// isn't of the same repo and base as the new tickets
         #[arg(long, value_name = "TICKET")]
         after: Option<String>,
         /// Put the new tickets, in order, ahead of every ticket not yet started (pending or
@@ -454,8 +456,9 @@ pub enum QueueCommands {
         /// branch has merged and tag v<VERSION> is on that branch. The base (release/<milestone>
         /// with --milestone, or --base release/<version>) may not exist yet: the runner creates
         /// it from the default branch once the release ships, and the tickets start from it.
-        /// Until then they are pending, and `queue status` names the release
-        #[arg(long, value_name = "VERSION", conflicts_with = "after")]
+        /// Until then they are pending, and `queue status` names the release. With --before or
+        /// --after, the tickets go at that place; that ticket must be of the same repo and base
+        #[arg(long, value_name = "VERSION")]
         after_release: Option<String>,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
@@ -481,7 +484,7 @@ pub enum QueueCommands {
     /// stalled steps and which usage hold it has reported, and the wait itself: who started it,
     /// what it covers and ignores, and when it returned
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n  8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap\n  9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing\n  10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself\n  11 branch_suites_failed: the device suites of `[queue.branch_suites]` failed twice on a base branch, so the queue merges nothing more into it; `conductor queue branch-suites <repo> --base <branch>` runs them again (`--run`) or accepts the failure (`--accept`)\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`). A wait an agent started (the MCP tool, or the CLI under `CLAUDECODE=1`) watches the queue for the notices: a request it covers that the watch mode and the repo's `[queue.agent]` let an agent act on is in an agent's hands while the wait runs and for `[queue] agent_minutes` (default 15) after it returned, but no longer than that from when the request began to wait unless a `queue fixing` mark lasts. Then its owner is told (`needs_you.waiting`), and at once for a ticket given to `--ignore`. A wait a person started never counts. Any other exit code is an error, such as an unknown repo or a ticket to ignore that isn't queued.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n  8  over_cost: with --cost-cap, a running, gated, preparing or merging item has cost more than the cap\n  9  usage_hold: the runner holds new starts until the usage window resets; nothing needs doing\n  10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself\n  11 branch_suites_failed: the device suites of `[queue.branch_suites]` failed twice on a base branch, so the queue merges nothing more into it; `conductor queue branch-suites <repo> --base <branch>` runs them again (`--run`) or accepts the failure (`--accept`)\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`), such as a known ticket with no queue item any more (removed, or merged outside the queue). A wait an agent started (the MCP tool, or the CLI under `CLAUDECODE=1`) watches the queue for the notices: a request it covers that the watch mode and the repo's `[queue.agent]` let an agent act on is in an agent's hands while the wait runs and for `[queue] agent_minutes` (default 15) after it returned, but no longer than that from when the request began to wait unless a `queue fixing` mark lasts. Then its owner is told (`needs_you.waiting`), and at once for a ticket given to `--ignore`. A wait a person started never counts. Any other exit code is an error, such as an unknown repo, or a ticket to ignore that conductor doesn't know, a bare number that matches no queue item or a ticket outside `--repo`.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -2871,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_add_refuses_after_release_together_with_after() {
+    fn queue_add_takes_after_release_together_with_after_or_before() {
         let base = [
             "conductor",
             "queue",
@@ -2887,10 +2890,8 @@ mod tests {
         };
         assert_eq!(with(&["--after-release", "0.30.0"]), None);
         assert_eq!(with(&["--after", "12"]), None);
-        assert_eq!(
-            with(&["--after-release", "0.30.0", "--after", "12"]),
-            Some(clap::error::ErrorKind::ArgumentConflict)
-        );
+        assert_eq!(with(&["--after-release", "0.30.0", "--after", "12"]), None);
+        assert_eq!(with(&["--after-release", "0.30.0", "--before", "12"]), None);
     }
 
     #[test]

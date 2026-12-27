@@ -1283,7 +1283,8 @@ pub struct AddRequest<'a> {
     pub first: bool,
     pub last: bool,
     /// `--after-release X.Y.Z` (#3819): the items wait for release `X.Y.Z` to ship, on a base
-    /// `release/<version>` that needn't exist yet. Refused together with `after`.
+    /// `release/<version>` that needn't exist yet. With `before` or `after` the items go at that
+    /// place, and the anchor must be a ticket of the same repo and base (#4511).
     pub after_release: Option<&'a str>,
 }
 
@@ -1302,10 +1303,13 @@ pub fn add_to_queue(
         .after_release
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    match after_release {
-        Some(after) => check_after_release(&repo, request, after, io)?,
-        None => check_base_exists(&repo, request.base, io)?,
-    }
+    let release_base = match after_release {
+        Some(after) => Some(check_after_release(&repo, request, after, io)?),
+        None => {
+            check_base_exists(&repo, request.base, io)?;
+            None
+        }
+    };
     // A bad anchor, or two placements, refuses before any milestone or GitHub work.
     let at = resolve_place(
         conn,
@@ -1314,6 +1318,11 @@ pub fn add_to_queue(
         request.first,
         request.last,
     )?;
+    if let (Some(after), Some(base), Some(QueuePlace::Anchor(anchor))) =
+        (after_release, release_base.as_deref(), at.as_ref())
+    {
+        check_anchor_fits(conn, &repo, base, anchor, after)?;
+    }
     let listing = Listing {
         source: request.source,
         base: request.base,
@@ -1330,34 +1339,28 @@ pub fn add_to_queue(
     Ok(report)
 }
 
-/// Refuse an `--after-release` add that can't wait for that release (#3819): one that also
-/// places its items `--after` a ticket, an unsafe or unknown version, and a base that isn't the
-/// branch of a later release, `release/<version>`: `--milestone <version>` without `--base`, or
-/// `--base release/<version>`.
+/// Refuse an `--after-release` add that can't wait for that release (#3819): an unsafe or
+/// unknown version, and a base that isn't the branch of a later release, `release/<version>`:
+/// `--milestone <version>` without `--base`, or `--base release/<version>`. Returns the new
+/// items' base, which an anchor must share ([`check_anchor_fits`]).
 fn check_after_release(
     repo: &Repo,
     request: &AddRequest<'_>,
     after: &str,
     io: &AddIo<'_>,
-) -> Result<()> {
+) -> Result<String> {
     let refuse = |why: String| {
         Err(ConductorError::InvalidInput(format!(
             "{why}; nothing was added"
         )))
     };
-    if request.after.is_some() {
-        return refuse(
-            "--after-release (MCP: after_release) waits for a release and --after (MCP: after) \
-             places the tickets after a queued one; give one of them"
-                .to_string(),
-        );
-    }
     if !release_wait::version_is_safe(after) {
         return refuse(format!(
             "--after-release '{after}' can't name a release: use its version, such as 0.30.0"
         ));
     }
-    let target = match (request.base.map(str::trim), request.source) {
+    let base = request.base.map(str::trim);
+    let target = match (base, request.source) {
         (Some(base), _) => match release_wait::release_version(base) {
             Some(version) => version.to_string(),
             None => {
@@ -1399,7 +1402,41 @@ fn check_after_release(
             repo.slug
         ));
     }
-    Ok(())
+    Ok(base
+        .map(str::to_string)
+        .unwrap_or_else(|| release_branch(&target)))
+}
+
+/// Refuse an `--after-release` add placed before or after an anchor that isn't a ticket of the
+/// same repo and base as the new items, `base` (#4511): the items would be placed among work
+/// they don't wait with.
+fn check_anchor_fits(
+    conn: &Connection,
+    repo: &Repo,
+    base: &str,
+    anchor: &QueueAnchor,
+    after: &str,
+) -> Result<()> {
+    let item = get_item(conn, &anchor.item_id)?;
+    let option = anchor.placement.as_str();
+    let why = if item.repo_id != repo.id {
+        format!(
+            "--{option} {} is a ticket of {}, and the new tickets are {}'s",
+            anchor.label, item.repo_slug, repo.slug
+        )
+    } else if item.base_branch.trim() != base {
+        format!(
+            "--{option} {} is queued on {}, and the new tickets go into {base} after release \
+             {after}",
+            anchor.label, item.base_branch
+        )
+    } else {
+        return Ok(());
+    };
+    Err(ConductorError::InvalidInput(format!(
+        "{why}; place them before or after a ticket of {} on {base}; nothing was added",
+        repo.slug
+    )))
 }
 
 /// Refuse a `--base` that origin doesn't have (#3819): the item would fail at its start. The

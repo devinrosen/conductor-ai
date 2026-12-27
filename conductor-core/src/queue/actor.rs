@@ -23,6 +23,10 @@ use crate::error::{ConductorError, Result};
 /// The environment variable that Claude Code sets to `1` in the shells it starts.
 pub const AGENT_ENV: &str = "CLAUDECODE";
 
+/// What comes before the person's name in a gate answer given by an agent (#4512):
+/// `agent for <user>`, as [`Caller::answerer`] builds it.
+pub const AGENT_FOR_PREFIX: &str = "agent for ";
+
 /// Who took an action: a person or an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -134,6 +138,17 @@ impl Caller {
     /// The watch modes that limit the caller; `None` for one who isn't limited.
     pub fn modes(&self) -> Option<&super::watch::WatchModes> {
         self.modes.as_ref()
+    }
+
+    /// Who answered a gate, as the step's `gate_approved_by` stores it and the CLI prints it
+    /// (#4512): `agent for <user>` when the caller counts as an agent (limited: `CLAUDECODE=1`
+    /// or `--actor agent`), else `user` itself.
+    pub fn answerer(&self, user: &str) -> String {
+        if self.is_limited() {
+            format!("{AGENT_FOR_PREFIX}{user}")
+        } else {
+            user.to_string()
+        }
     }
 }
 
@@ -511,6 +526,22 @@ mod tests {
         assert!(Caller::agent(&config).is_limited());
         assert!(!Caller::person().is_limited());
         assert!(!Caller::from(Actor::Agent).is_limited());
+    }
+
+    #[test]
+    fn an_agents_answer_names_the_agent_for_the_person() {
+        let config = crate::config::Config::default();
+        let answerer = |flag, env| Caller::from_cli_env(flag, env, &config).answerer("devin");
+        assert_eq!(answerer(None, Some("1")), "agent for devin");
+        assert_eq!(answerer(Some(Actor::Agent), None), "agent for devin");
+        assert_eq!(
+            answerer(Some(Actor::Person), Some("1")),
+            "agent for devin",
+            "--actor person in an agent's shell is still an agent's answer"
+        );
+        assert_eq!(answerer(None, None), "devin");
+        assert_eq!(answerer(Some(Actor::Person), None), "devin");
+        assert_eq!(Caller::agent(&config).answerer("devin"), "agent for devin");
     }
 
     #[test]
