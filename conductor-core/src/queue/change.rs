@@ -549,7 +549,8 @@ pub(super) fn retry_loaded_at(
         .transpose()?;
     let issue_closed = action == RetryAction::CloseAsFixed && close_issue(conn, item, closer)?;
     let unparked = unparked_labels(conn, item)?;
-    // A resume of a run that still goes on starts nothing: the runner finds it held (#4501).
+    // A resume of a run that still goes on starts nothing: the runner finds it held (#4501). Only
+    // a run that hasn't ended, held by a live engine, counts; an ended run doesn't (#4570).
     let run_was_live = match (action, target.as_ref(), item.workflow_run_id.as_deref()) {
         (RetryAction::Resume, None, Some(run)) => tree_is_held(conn, run, now)?,
         _ => false,
