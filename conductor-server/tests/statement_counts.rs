@@ -22,6 +22,7 @@ use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::queue_fixture as fx;
 use conductor_core::test_helpers::{
     insert_test_wf_run, insert_test_wf_step, insert_test_worktree, open_test_db_file,
+    place_test_wf_run, test_wf_run_ids,
 };
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
@@ -154,11 +155,7 @@ fn join(conn: &Connection, pool: &str, holder: Value, now: DateTime<Utc>) {
 /// A run of `workflow` with `status`, under `parent` if given, in the worktree `w1`.
 fn run(conn: &Connection, id: &str, workflow: &str, status: &str, parent: Option<&str>) {
     insert_test_wf_run(conn, id, workflow, status, None);
-    conn.execute(
-        "UPDATE workflow_runs SET parent_workflow_run_id = ?2, worktree_id = 'w1' WHERE id = ?1",
-        rusqlite::params![id, parent],
-    )
-    .unwrap();
+    place_test_wf_run(conn, id, parent, "w1");
 }
 
 fn step(conn: &Connection, run_id: &str, name: &str, status: &str, position: i64) {
@@ -252,8 +249,11 @@ fn run_with_steps(conn: &Connection, n: usize, now: DateTime<Utc>) {
                 step(conn, "main-run", &name, "running", position);
                 if j % 2 == 0 {
                     take(conn, "compute", run_holder("main-run", &name), now);
-                } else {
+                } else if j == 3 {
+                    // A run waits in a pool with one step only: the line keys it by the run.
                     join(conn, "agent", run_holder("main-run", &name), now);
+                } else {
+                    take(conn, "simulator", run_holder("main-run", &name), now);
                 }
             }
             1 => step(conn, "main-run", &name, "completed", position),
@@ -421,14 +421,7 @@ async fn the_run_detail_of_every_fixture_run_is_the_one_by_one_answer() {
         fx::pools_at(conn, &fixture, now);
         fx::prepare_waiter_at(conn, &fixture, now);
     });
-    let ids: Vec<String> = {
-        let conn = open_database(&db.path).unwrap();
-        let mut stmt = conn
-            .prepare("SELECT id FROM workflow_runs ORDER BY id")
-            .unwrap();
-        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
-        rows.collect::<rusqlite::Result<_>>().unwrap()
-    };
+    let ids: Vec<String> = test_wf_run_ids(&open_database(&db.path).unwrap());
     assert!(ids.len() > 5, "the fixture has runs in several states");
     let mut with_steps = 0;
     let mut with_wait = 0;

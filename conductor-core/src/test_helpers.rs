@@ -588,6 +588,24 @@ pub fn insert_test_wf_run(
     .unwrap();
 }
 
+/// Put the run `id` under the run `parent` (if any) and in the worktree `worktree_id`.
+pub fn place_test_wf_run(conn: &Connection, id: &str, parent: Option<&str>, worktree_id: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?2, worktree_id = ?3 WHERE id = ?1",
+        rusqlite::params![id, parent, worktree_id],
+    )
+    .unwrap();
+}
+
+/// The IDs of all `workflow_runs` rows, in order.
+pub fn test_wf_run_ids(conn: &Connection) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM workflow_runs ORDER BY id")
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
 /// Insert a `workflow_run_steps` row; `error` fills both `step_error` and `result_text`.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_test_wf_step(
