@@ -237,7 +237,7 @@ pub fn milestone_ticket(
     if row.source.is_none() {
         return Err(not_found());
     }
-    let mut contents = store::contents(&tx, &row.row.id, store::Bodies::Of(number))?;
+    let mut contents = store::contents(&tx, &row.row.id, Some(store::Bodies::Of(number)))?;
     let at = contents.tickets.iter().position(|t| t.number == number);
     let mut stored = contents.tickets.swap_remove(at.ok_or_else(not_found)?);
     let milestone = contents

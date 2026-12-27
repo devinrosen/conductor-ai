@@ -123,15 +123,18 @@ fn sync_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncRow> {
 pub(super) enum Bodies {
     All,
     Of(u64),
-    None,
 }
 
-/// The stored milestones, tickets and blockers of a repo.
-pub(super) fn contents(conn: &Connection, repo_id: &str, bodies: Bodies) -> Result<Contents> {
+/// The stored milestones, tickets and blockers of a repo. `None` reads no bodies at all.
+pub(super) fn contents(
+    conn: &Connection,
+    repo_id: &str,
+    bodies: Option<Bodies>,
+) -> Result<Contents> {
     let (all, only) = match bodies {
-        Bodies::All => (true, None),
-        Bodies::Of(number) => (false, Some(number)),
-        Bodies::None => (false, None),
+        Some(Bodies::All) => (true, None),
+        Some(Bodies::Of(number)) => (false, Some(number)),
+        None => (false, None),
     };
     let milestones = query_collect(
         conn,
@@ -163,8 +166,8 @@ pub(super) fn contents(conn: &Connection, repo_id: &str, bodies: Bodies) -> Resu
 }
 
 /// The stored milestones, tickets and blockers of every repo, by repo ID: [`contents`] of each
-/// repo with [`Bodies::None`], with three queries for them all. A repo with nothing stored has no
-/// entry.
+/// repo with no bodies (`None`), with three queries for them all. A repo with nothing stored has
+/// no entry.
 pub(super) fn all_contents(conn: &Connection) -> Result<HashMap<String, Contents>> {
     let mut all: HashMap<String, Contents> = HashMap::new();
     let milestones: Vec<(String, StoredMilestone)> = query_collect(
@@ -342,7 +345,7 @@ pub(super) fn save(
 ) -> Result<bool> {
     let tx = immediate(conn)?;
     let before = sync_row(&tx, repo_id)?;
-    let differs = contents(&tx, repo_id, Bodies::All)? != *found;
+    let differs = contents(&tx, repo_id, Some(Bodies::All))? != *found;
     if differs {
         replace(&tx, repo_id, found)?;
     }

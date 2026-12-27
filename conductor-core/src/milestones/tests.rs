@@ -589,9 +589,9 @@ fn only_the_bodies_that_are_asked_for_are_read() {
         let read = store::contents(&conn, "r1", which).unwrap();
         read.tickets.into_iter().map(|t| t.body).collect::<Vec<_>>()
     };
-    assert_eq!(bodies(store::Bodies::All), ["one", "two"]);
-    assert_eq!(bodies(store::Bodies::Of(2)), ["", "two"]);
-    assert_eq!(bodies(store::Bodies::None), ["", ""]);
+    assert_eq!(bodies(Some(store::Bodies::All)), ["one", "two"]);
+    assert_eq!(bodies(Some(store::Bodies::Of(2))), ["", "two"]);
+    assert_eq!(bodies(None), ["", ""]);
 }
 
 /// Rows of the milestone tables for `repo`, as a sync stores them, with `tickets` numbered from
@@ -684,7 +684,7 @@ fn what_is_read_for_every_repo_at_once_is_what_is_read_for_each_repo() {
     let mut syncs = store::sync_rows(&conn).unwrap();
     let mut by_repo = sources.list_all().unwrap();
     for repo in ["r1", "r2", "r3", "r4"] {
-        let one = store::contents(&conn, repo, store::Bodies::None).unwrap();
+        let one = store::contents(&conn, repo, None).unwrap();
         assert_eq!(contents.remove(repo).unwrap_or_default(), one, "{repo}");
         let one = store::ticket_ids(&conn, repo).unwrap();
         assert_eq!(ids.remove(repo).unwrap_or_default(), one, "{repo}");
