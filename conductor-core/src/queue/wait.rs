@@ -855,10 +855,11 @@ fn report_disk_hold(conn: &Connection, runner: &RunnerStatus) -> Option<DiskHold
 ///
 /// What the items of `opts.ignore` need a person for when the wait starts doesn't end it (#4302);
 /// anything else they need later does. The summary lists the ones that still wait, and names the
-/// ones that needed nobody.
+/// ones that needed nobody, a known ticket with no queue item among them (#4510).
 ///
-/// Returns `RepoNotFound` for an unknown slug, an error for a ticket to ignore that isn't queued
-/// in `opts.repos`, and an error when an item's gate can't be read:
+/// Returns `RepoNotFound` for an unknown slug, an error for a ticket to ignore that conductor
+/// doesn't know, a bare number that matches no queue item or a ticket outside `opts.repos`, and
+/// an error when an item's gate can't be read:
 /// the wait must not pass over a gate that may need a person.
 pub fn wait_for_queue(
     conn: &Connection,
@@ -3091,6 +3092,53 @@ mod tests {
         );
     }
 
+    /// Delete the queue item of `spec`, as `queue remove` does: its ticket stays synced.
+    fn remove(f: &Fixture, spec: &str) {
+        crate::queue::remove_item(&f.conn, &f.id(spec)).unwrap();
+    }
+
+    #[test]
+    fn an_ignored_ticket_that_left_the_queue_is_accepted_and_named() {
+        let f = Fixture::new();
+        let ticket_id = f
+            .conn
+            .query_row(
+                "SELECT ticket_id FROM queue_items WHERE id = ?1",
+                [f.id("alpha#1")],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        remove(&f, "alpha#1");
+
+        // Its label, its ticket ULID, and the same ticket named twice: named once.
+        let s = wait_ignoring(&f, &["alpha#1", ticket_id.as_str(), "alpha#1"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.items.is_empty());
+        assert_eq!(s.nothing_to_ignore, ["alpha#1"]);
+        assert_eq!(wait_json(&s)["nothing_to_ignore"], json!(["alpha#1"]));
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains("nothing to ignore: alpha#1 needed nobody when the wait started\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gate_of_another_item_ends_a_wait_that_ignores_a_ticket_that_left_the_queue() {
+        let f = Fixture::new();
+        remove(&f, "alpha#1");
+
+        let s = wait_ignoring_through(&f, &["alpha#1"], || {
+            f.gate("alpha#2", "run2", "human_approval", false);
+        });
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            listed(&s),
+            [("alpha#2".to_string(), QueueWaitCause::Gate, false)]
+        );
+        assert_eq!(s.nothing_to_ignore, ["alpha#1"]);
+    }
+
     #[test]
     fn ignoring_an_unknown_ticket_or_one_of_another_repo_is_an_error() {
         let f = Fixture::new();
@@ -3112,6 +3160,31 @@ mod tests {
                 "{err}"
             );
         }
+
+        // A repo conductor doesn't know.
+        let err = refused(ignoring(&["gamma#1"]));
+        assert!(err.contains("no queue item matches 'gamma#1'"), "{err}");
+
+        // A bare number names no repo, so a known ticket with no queue item is still an error.
+        remove(&f, "alpha#1");
+        for spec in ["1", "#1"] {
+            let err = refused(ignoring(&[spec]));
+            assert!(
+                err.contains(&format!("no queue item matches '{spec}'")),
+                "{err}"
+            );
+        }
+
+        // A known ticket with no queue item, outside the repos of the wait.
+        remove(&f, "beta#9");
+        let err = refused(QueueWaitOptions {
+            repos: vec!["alpha".into()],
+            ..ignoring(&["beta#9"])
+        });
+        assert!(
+            err.contains("can't ignore 'beta#9': beta#9 isn't in a repo"),
+            "{err}"
+        );
     }
 
     #[test]

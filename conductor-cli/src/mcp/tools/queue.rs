@@ -1974,6 +1974,37 @@ mod tests {
         assert!(msg.contains("no queue item matches 'alpha#99'"), "{msg}");
     }
 
+    /// A known ticket with no queue item is named in `nothing_to_ignore`, as `--ignore` does
+    /// (#4510). An unknown ticket and a bare number with no queue item are still errors.
+    #[test]
+    fn wait_names_an_ignored_ticket_that_isnt_queued() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let events = ["gate", "parked", "done"];
+        let call = json!({"timeout_secs": 0, "exit_on": events, "ignore": ["alpha#1", "alpha#2"]});
+        let result = tool_queue_wait(&c, &args(call), None);
+        let json: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(json["outcome"], "timeout");
+        assert_eq!(json["items"][0]["ticket"], "1");
+        assert_eq!(json["items"][0]["ignored"], true);
+        assert_eq!(json["nothing_to_ignore"], json!(["alpha#2"]));
+
+        for spec in ["alpha#99", "2"] {
+            let refused = tool_queue_wait(&c, &args(json!({"ignore": [spec]})), None);
+            let msg = err_text(&refused);
+            assert!(
+                msg.contains(&format!("no queue item matches '{spec}'")),
+                "{msg}"
+            );
+        }
+    }
+
     #[test]
     fn wait_refuses_an_unknown_repo() {
         let (_f, c) = seeded();
