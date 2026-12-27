@@ -1,13 +1,16 @@
 //! The watch mode's cost cap (#3999): the runner asks the run of an item that costs more than the
 //! cap to pause, which lets the running step finish; once the pause took effect it parks the item
-//! with the cost and the cap, and a person's retry resumes it from the step it stopped before,
-//! without stopping it again at the same cap.
+//! with the cost and the cap, and a person's retry resumes it where it paused, without a step
+//! (#4561), and without stopping it again at the same cap.
 
 use super::*;
 use crate::queue::cost::tests::spend;
+use crate::queue::ops::{ItemFilter, SettledQueue};
 use crate::queue::watch::cost_cap::COST_CAP_BY;
-use crate::queue::{retry_item, retry_item_after_at, Actor, IssueCloser, RetryRequest};
-use crate::workflow::{get_workflow_run, WaitingOn};
+use crate::queue::{
+    retry_item, retry_item_after_at, Actor, IssueCloser, RetryAction, RetryPlan, RetryRequest,
+};
+use crate::workflow::{get_workflow_run, StepLimits, WaitingOn};
 
 /// An [`IssueCloser`] for retries that never close an issue.
 struct NoClose;
@@ -98,11 +101,12 @@ fn an_item_over_the_cap_is_parked_after_its_step_and_a_retry_resumes_it_without_
     assert_eq!(f.raw(1).payload.cost_capped_cents, Some(2000));
     assert_eq!(pause_by(&f), None, "parked, the cap's request is cleared");
 
-    // A person's retry resumes the run from that step.
+    // A person's retry resumes the run where it paused, with no step (#4561): `review` has no
+    // row yet, which a resume from it would refuse.
     retry(&f, &RetryRequest::new(None, None).unwrap());
-    assert_eq!(f.item(1).resume_from_step.as_deref(), Some("review"));
+    assert_eq!(f.item(1).resume_from_step, None);
     f.settle();
-    assert_eq!(f.fake().resumes, [(run.clone(), Some("review".into()))]);
+    assert_eq!(f.fake().resumes, [(run.clone(), None)]);
     assert_eq!(f.run_of(1), run, "the same run goes on");
     assert_eq!(f.state(1), QueueState::Running);
 
@@ -384,4 +388,213 @@ fn a_retry_of_a_parked_item_whose_run_is_alive_starts_no_second_run() {
     assert!(!outcome.run_was_live);
     f.settle();
     assert_eq!(f.fake().resumes.len(), 1, "resumed this time");
+}
+
+/// alpha#1 over the cap of `night`, parked once the cap's pause took effect in its root run,
+/// before `review`, after `implement` finished.
+fn parked_in_root() -> Fixture {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    assert_eq!(pause_by(&f).as_deref(), Some(COST_CAP_BY));
+    insert_test_wf_step(
+        &f.conn,
+        &crate::new_id(),
+        &f.run_of(1),
+        "implement",
+        "actor",
+        "completed",
+        1,
+        &f.now.get().to_rfc3339(),
+        None,
+        None,
+    );
+    pause_takes_effect(&f, "review");
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    f
+}
+
+/// What `queue status` shows a retry of alpha#1 can do.
+fn status_retry(f: &Fixture) -> RetryPlan {
+    let read = crate::queue::read_queue(
+        &f.conn,
+        &f.config,
+        ItemFilter::All,
+        &mut StepLimits::default(),
+    )
+    .unwrap();
+    read.entries
+        .into_iter()
+        .find(|e| e.item.label() == "alpha#1")
+        .and_then(|e| e.retry)
+        .expect("alpha#1 has a retry plan")
+}
+
+/// Retry alpha#1 with `option` as `POST /api/queue/{item_id}/retry` does, and finish the retry
+/// as the route does.
+fn api_retry(f: &Fixture, option: runkon_queue::RetryOption) {
+    let queue = SettledQueue::open(&f.db(), f.config.clone(), ItemFilter::Open)
+        .unwrap()
+        .at(f.now.get());
+    let id = f.item(1).id;
+    queue.ops().unwrap().retry(&id, Some(option), f.now.get()).unwrap();
+    queue.finish_retry();
+}
+
+/// The recommended retry of a paused alpha#1, as `queue status` prints it and the API offers it:
+/// a resume of the root with no step, which `description` says. Returns the API's option.
+fn recommends_going_on(f: &Fixture, description: &str) -> runkon_queue::RetryOption {
+    let plan = status_retry(f);
+    assert_eq!(plan.command("alpha#1"), "conductor queue retry alpha#1");
+    let option = plan.recommended().unwrap();
+    assert_eq!(option.action, RetryAction::Resume);
+    assert_eq!(option.from_step, None);
+    assert_eq!(option.description, description);
+    let sent = option.option.clone().unwrap();
+    assert_eq!(
+        sent,
+        runkon_queue::RetryOption::ResumeFrom {
+            run_id: f.run_of(1),
+            step: None,
+        }
+    );
+    sent
+}
+
+/// The retry went on where alpha#1's run paused: the same run resumed with no step.
+fn went_on(f: &Fixture, run: &str) {
+    assert_eq!(f.item(1).resume_from_step, None);
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.to_string(), None)]);
+    assert_eq!(f.run_of(1), run, "the same run goes on");
+    assert_eq!(f.state(1), QueueState::Running);
+}
+
+#[test]
+fn the_command_queue_status_prints_for_a_pause_in_the_root_has_no_step_and_is_accepted() {
+    let f = parked_in_root();
+    let run = f.run_of(1);
+    recommends_going_on(&f, "Goes on where it paused, after step implement.");
+    assert!(
+        f.reason(1).contains("`conductor queue retry`"),
+        "{}",
+        f.reason(1)
+    );
+
+    // `conductor queue retry alpha#1`.
+    retry(&f, &RetryRequest::Default);
+    went_on(&f, &run);
+}
+
+#[test]
+fn the_option_the_api_gives_for_a_pause_in_the_root_is_accepted() {
+    let f = parked_in_root();
+    let run = f.run_of(1);
+    let option = recommends_going_on(&f, "Goes on where it paused, after step implement.");
+    api_retry(&f, option);
+    went_on(&f, &run);
+}
+
+#[test]
+fn the_command_queue_status_prints_for_a_pause_in_a_child_has_no_step_and_is_accepted() {
+    let (f, _) = parked_in_child();
+    let run = f.run_of(1);
+    // Not the root's `workflow:iterate-pr`, which would end the paused child for a fresh one.
+    recommends_going_on(&f, "Goes on where it paused.");
+    retry(&f, &RetryRequest::Default);
+    went_on(&f, &run);
+}
+
+#[test]
+fn the_option_the_api_gives_for_a_pause_in_a_child_is_accepted() {
+    let (f, _) = parked_in_child();
+    let run = f.run_of(1);
+    let option = recommends_going_on(&f, "Goes on where it paused.");
+    api_retry(&f, option);
+    went_on(&f, &run);
+}
+
+#[test]
+fn a_pause_in_a_child_names_the_last_step_the_child_finished() {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    let child = pause_takes_effect_in_child(&f);
+    insert_test_wf_step(
+        &f.conn,
+        &crate::new_id(),
+        &child,
+        "address-reviews",
+        "actor",
+        "completed",
+        1,
+        &f.now.get().to_rfc3339(),
+        None,
+        None,
+    );
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    recommends_going_on(&f, "Goes on where it paused, after step address-reviews.");
+}
+
+#[test]
+fn a_pause_before_the_first_step_goes_on_with_no_step_named() {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    // No step of the run has finished.
+    pause_takes_effect(&f, "plan");
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    let run = f.run_of(1);
+    recommends_going_on(&f, "Goes on where it paused.");
+    retry(&f, &RetryRequest::Default);
+    went_on(&f, &run);
+}
+
+#[test]
+fn a_paused_run_goes_on_where_it_paused_even_with_a_failed_step_of_an_earlier_attempt() {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    insert_test_wf_step(
+        &f.conn,
+        &crate::new_id(),
+        &f.run_of(1),
+        "implement",
+        "actor",
+        "failed",
+        1,
+        &f.now.get().to_rfc3339(),
+        None,
+        Some("boom"),
+    );
+    pause_takes_effect(&f, "review");
+    f.poll();
+    assert_eq!(f.state(1), QueueState::Parked);
+    recommends_going_on(&f, "Goes on where it paused.");
+}
+
+#[test]
+fn a_from_step_that_isnt_in_the_paused_run_is_refused() {
+    let f = parked_in_root();
+    let before = f.item(1);
+    let refused = retry_item(
+        &f.conn,
+        "alpha#1",
+        &RetryRequest::Resume(Some("nope".into())),
+        &NoClose,
+        Actor::Person,
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("step 'nope' not found"),
+        "{refused}"
+    );
+    assert_eq!(f.item(1), before, "nothing changed");
+
+    // An explicit step that is in the run is taken, and runs again.
+    retry(&f, &RetryRequest::Resume(Some("implement".into())));
+    assert_eq!(f.item(1).resume_from_step.as_deref(), Some("implement"));
 }

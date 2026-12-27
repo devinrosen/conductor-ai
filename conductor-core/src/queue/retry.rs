@@ -18,8 +18,9 @@
 //! note is read from the gate step ([`rejected_gate_note`]), so it is stored nowhere new.
 //!
 //! A retry without options (#4450) resumes a failed ticket run from the step [`retry_plan`]
-//! recommends, keeping its finished steps, and is refused with the reason and the
-//! `--start-over` command when the run can't be resumed. Starting over is asked for
+//! recommends, keeping its finished steps; a run paused at a step boundary (the cost cap) goes on
+//! where it paused, with no step (#4561). It is refused with the reason and the `--start-over`
+//! command when the run can't be resumed. Starting over is asked for
 //! ([`RetryRequest::StartOver`]). An item that failed in its merge runs its merge again, one held
 //! as not ready is checked again and one found already fixed starts over, as before.
 //!
@@ -121,7 +122,8 @@ impl std::str::FromStr for RetryAction {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RetryOption {
     pub action: RetryAction,
-    /// The step `resume` resumes the run from.
+    /// The step `resume` resumes the run from. `null` for a resume of a run paused at a step
+    /// boundary, which goes on where it paused (#4561), a paused child run included.
     pub from_step: Option<String>,
     /// What it does, in a sentence for a person.
     pub description: String,
@@ -529,8 +531,8 @@ struct RetryFacts {
     ticket_source_type: Option<String>,
     /// Whether the merge lane parked it for a rejection at [`NOTE_GATE`] with a note.
     gate_note: bool,
-    /// The step a resume of its run resumes from ([`resume_step`]).
-    resume_step: Option<String>,
+    /// Where a resume of its run goes on from ([`resume_step`]).
+    resume_step: Option<ResumePoint>,
     /// Whether its recorded worktree is still in the database.
     has_worktree: bool,
     /// Whether [`finished_run_offered`] offers its finished run.
@@ -670,14 +672,25 @@ fn plan_of(item: &QueueItem, facts: &RetryFacts) -> Option<RetryPlan> {
         ));
     }
     if item.state == QueueState::Parked {
-        if let Some(step) = &facts.resume_step {
-            let what =
-                format!("Resumes the run from step {step}. Earlier finished steps are kept.");
-            options.push(RetryOption::new(
-                RetryAction::Resume,
-                Some(step.clone()),
-                what,
-            ));
+        match &facts.resume_step {
+            Some(ResumePoint::Step(step)) => {
+                let what =
+                    format!("Resumes the run from step {step}. Earlier finished steps are kept.");
+                options.push(RetryOption::new(
+                    RetryAction::Resume,
+                    Some(step.clone()),
+                    what,
+                ));
+            }
+            // A paused run goes on where it paused, with no step (#4561).
+            Some(ResumePoint::Paused { after }) => {
+                let what = match after {
+                    Some(step) => format!("Goes on where it paused, after step {step}."),
+                    None => "Goes on where it paused.".to_string(),
+                };
+                options.push(RetryOption::new(RetryAction::Resume, None, what));
+            }
+            None => {}
         }
     }
     options.push(RetryOption::new(
@@ -888,12 +901,35 @@ pub(super) fn retry_plan_or_none(conn: &Connection, item: &QueueItem) -> Option<
     })
 }
 
-/// The step to resume the item's run from: the one it failed at, or the newest unfinished one
-/// when the process died before it could mark its step. `None` when the run can't be resumed.
+/// Where a resume of an item's run goes on from (#4561).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResumePoint {
+    /// From this step of the item's own run, which runs again.
+    Step(String),
+    /// Where the run tree paused at a step boundary (the cost cap, or any pause), with no step:
+    /// the root resumes, and a paused child run is resumed in place. `after` is the last step
+    /// the run that paused finished, `None` when it finished none.
+    Paused { after: Option<String> },
+}
+
+impl ResumePoint {
+    /// The step a resume names: `None` for a paused run, which goes on where it paused.
+    pub(super) fn into_step(self) -> Option<String> {
+        match self {
+            ResumePoint::Step(step) => Some(step),
+            ResumePoint::Paused { .. } => None,
+        }
+    }
+}
+
+/// Where a resume of the item's run goes on from: where it paused, for a run paused at a step
+/// boundary (#4561); else the step it failed at, or the newest unfinished one when the process
+/// died before it could mark its step. `None` when the run can't be resumed.
 ///
-/// Always a step of the item's own run, because a resume takes no other: for a failure in a
-/// child run it is the `workflow:<name>` step that called it.
-pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
+/// A step is always one of the item's own run, because a resume takes no other: for a failure
+/// in a child run it is the `workflow:<name>` step that called it. A run paused in a child goes
+/// on without a step, so that the paused child is resumed in place, not ended for a fresh one.
+pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<ResumePoint>> {
     let worktrees = existing_worktrees(
         conn,
         &item.worktree_id.as_deref().into_iter().collect::<Vec<_>>(),
@@ -904,14 +940,14 @@ pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<
 }
 
 /// [`resume_step`] of each of `items`, whose existing worktrees are `worktrees`, in a fixed
-/// number of queries: item ID → step.
+/// number of queries: item ID → where it resumes.
 fn resume_steps_with(
     conn: &Connection,
     items: &[&QueueItem],
     worktrees: &HashSet<String>,
     known_runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
-) -> Result<HashMap<String, Option<String>>> {
-    let mut out: HashMap<String, Option<String>> =
+) -> Result<HashMap<String, Option<ResumePoint>>> {
+    let mut out: HashMap<String, Option<ResumePoint>> =
         items.iter().map(|item| (item.id.clone(), None)).collect();
     let run_ids: Vec<&str> = items
         .iter()
@@ -948,23 +984,37 @@ fn resume_steps_with(
     ids.sort_unstable();
     ids.dedup();
     let failed = crate::workflow::get_last_failed_steps(conn, &ids)?;
+    // A run paused at a step boundary (the cost cap, #3999) goes on where it paused, with no
+    // step (#4561): the step it paused before has no row yet, may be no step at all (an `if`),
+    // or is in a child run, which a resume from the root's `workflow:<name>` step would end.
+    // Asked first, so that a failed row of an earlier attempt doesn't win.
+    let mut paused: Vec<(&QueueItem, &str)> = Vec::new();
     let mut rest = Vec::new();
     for (item, run_id) in resumable {
-        if let Some(step) = failed.get(run_id) {
-            out.insert(item.id.clone(), Some(step.step_name.clone()));
+        if let Some(at) = runs.get(run_id).and_then(paused_at) {
+            paused.push((item, at));
             continue;
         }
-        // A run paused at a step boundary (the cost cap, #3999) resumes from the step it paused
-        // before, which has no row yet. A pause in a child run resumes through the root's
-        // `workflow:<name>` step, which the rest finds.
-        if let Some(step) = runs.get(run_id).and_then(|run| paused_before(run, run_id)) {
-            out.insert(item.id.clone(), Some(step));
+        if let Some(step) = failed.get(run_id) {
+            out.insert(item.id.clone(), Some(ResumePoint::Step(step.step_name.clone())));
             continue;
         }
         rest.push((item, run_id));
     }
-    let rest_runs: Vec<&str> = rest.iter().map(|(_, run)| *run).collect();
-    let steps = crate::workflow::get_steps_for_runs(conn, &rest_runs)?;
+    // The steps of the unfinished runs and of the runs that paused, in one read.
+    let step_runs: Vec<&str> = rest.iter().chain(&paused).map(|(_, run)| *run).collect();
+    let steps = crate::workflow::get_steps_for_runs(conn, &step_runs)?;
+    for (item, at) in paused {
+        // The last step the run that paused finished: the child's, for a pause in a child.
+        let after = steps
+            .get(at)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.status == WorkflowStepStatus::Completed)
+            .max_by(|a, b| (&a.ended_at, a.position).cmp(&(&b.ended_at, b.position)))
+            .map(|s| s.step_name.clone());
+        out.insert(item.id.clone(), Some(ResumePoint::Paused { after }));
+    }
     for (item, run_id) in rest {
         let step = steps
             .get(run_id)
@@ -977,21 +1027,22 @@ fn resume_steps_with(
                 )
             })
             .max_by(|a, b| (&a.started_at, a.position).cmp(&(&b.started_at, b.position)))
-            .map(|s| s.step_name.clone());
+            .map(|s| ResumePoint::Step(s.step_name.clone()));
         out.insert(item.id.clone(), step);
     }
     Ok(out)
 }
 
-/// The step the run `run`, whose ID is `run_id`, itself paused before, when it waits paused.
-fn paused_before(run: &crate::workflow::WorkflowRun, run_id: &str) -> Option<String> {
-    let paused = match &run.waiting_on {
-        Some(WaitingOn::Paused {
-            run_id: at, step, ..
-        }) => (at == run_id).then(|| step.clone()),
+/// The run where the tree of `run` paused, when it waits paused: `run` itself, or the
+/// descendant whose pause took effect.
+fn paused_at(run: &crate::workflow::ConductorWorkflowRun) -> Option<&str> {
+    if run.status != WorkflowRunStatus::Waiting {
+        return None;
+    }
+    match &run.waiting_on {
+        Some(WaitingOn::Paused { run_id: at, .. }) if !at.is_empty() => Some(at.as_str()),
         _ => None,
-    };
-    paused.filter(|step| run.status == WorkflowRunStatus::Waiting && !step.is_empty())
+    }
 }
 
 /// The item's recorded run, when the runner could resume it: the run exists, its status allows
@@ -1211,7 +1262,7 @@ pub(super) fn choose_action(
             ))),
         },
         // A failed run resumes, keeping its finished steps (#4450): starting over is asked for.
-        RetryRequest::Default => Ok((RetryAction::Resume, Some(recommended_resume(conn, item)?))),
+        RetryRequest::Default => Ok((RetryAction::Resume, recommended_resume(conn, item)?)),
         RetryRequest::MergeAgain if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::MergeAgain => Err(unavailable(format!(
             "{label} didn't fail in its merge, so there is no merge to run again"
@@ -1239,15 +1290,14 @@ pub(super) fn choose_action(
             check_resumable(conn, item, step)?;
             Ok((RetryAction::Resume, Some(step.clone())))
         }
-        RetryRequest::Resume(None) => {
-            Ok((RetryAction::Resume, Some(recommended_resume(conn, item)?)))
-        }
+        RetryRequest::Resume(None) => Ok((RetryAction::Resume, recommended_resume(conn, item)?)),
     }
 }
 
 /// The step the recommended resume of the run-lane `item` resumes from: the `resume` option of
-/// [`retry_plan`], exactly. A refusal that says why there is none and names `--start-over`.
-fn recommended_resume(conn: &Connection, item: &QueueItem) -> Result<String> {
+/// [`retry_plan`], exactly. `None` for a run paused at a step boundary, which goes on where it
+/// paused (#4561). A refusal that says why there is none and names `--start-over`.
+fn recommended_resume(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
     let label = item.label();
     if item.state != QueueState::Parked {
         return Err(unavailable(format!(
@@ -1258,12 +1308,13 @@ fn recommended_resume(conn: &Connection, item: &QueueItem) -> Result<String> {
     }
     // For its message: the plan only leaves the option out.
     resumable_run(conn, item)?;
-    resume_step(conn, item)?.ok_or_else(|| {
+    let point = resume_step(conn, item)?.ok_or_else(|| {
         unavailable(format!(
             "{label}'s run has no unfinished step to resume from; {}",
             start_over_hint(&label)
         ))
-    })
+    })?;
+    Ok(point.into_step())
 }
 
 /// Why a retry without options of the item `item_id` is refused because its run can't be

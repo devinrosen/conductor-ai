@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 
-struct Env {
+pub(super) struct Env {
     _tmp: TestDb,
-    db_path: std::path::PathBuf,
-    ws: tempfile::TempDir,
+    pub(super) db_path: std::path::PathBuf,
+    pub(super) ws: tempfile::TempDir,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let (tmp, db_path) = make_standalone_db();
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(ws.path().join(".conductor/workflows")).unwrap();
@@ -42,7 +42,7 @@ fn ws_str(e: &Env) -> String {
     e.ws.path().to_str().unwrap().to_string()
 }
 
-fn write_script(e: &Env, name: &str, body: &str) {
+pub(super) fn write_script(e: &Env, name: &str, body: &str) {
     let path =
         e.ws.path()
             .join(".conductor/scripts")
@@ -52,17 +52,17 @@ fn write_script(e: &Env, name: &str, body: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn wf(name: &str, body: &str) -> String {
+pub(super) fn wf(name: &str, body: &str) -> String {
     format!(
         "workflow {name} {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n{body}\n}}\n"
     )
 }
 
-fn script_step(name: &str) -> String {
+pub(super) fn script_step(name: &str) -> String {
     format!(" script {name} {{ run = \".conductor/scripts/{name}.sh\" }}")
 }
 
-fn write_workflow(e: &Env, name: &str, body: &str) {
+pub(super) fn write_workflow(e: &Env, name: &str, body: &str) {
     std::fs::write(
         e.ws.path()
             .join(".conductor/workflows")
@@ -92,11 +92,11 @@ fn run(e: &Env, name: &str, body: &str) {
     let _ = crate::workflow::execute_workflow_standalone(&params);
 }
 
-fn conn(e: &Env) -> rusqlite::Connection {
+pub(super) fn conn(e: &Env) -> rusqlite::Connection {
     crate::db::open_database(&e.db_path).unwrap()
 }
 
-fn run_ids_of(e: &Env, workflow: &str) -> Vec<String> {
+pub(super) fn run_ids_of(e: &Env, workflow: &str) -> Vec<String> {
     let c = conn(e);
     let mut stmt = c
         .prepare("SELECT id FROM workflow_runs WHERE workflow_name = ?1 ORDER BY id")
@@ -115,7 +115,7 @@ fn run_of(e: &Env, workflow: &str) -> ConductorWorkflowRun {
         .expect("run row")
 }
 
-fn steps_named(e: &Env, run_id: &str, step: &str) -> Vec<WorkflowRunStep> {
+pub(super) fn steps_named(e: &Env, run_id: &str, step: &str) -> Vec<WorkflowRunStep> {
     crate::workflow::get_workflow_steps(&conn(e), run_id)
         .unwrap()
         .into_iter()
@@ -565,7 +565,7 @@ struct PausedRun {
     ran: std::path::PathBuf,
 }
 
-type Engine = std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>;
+pub(super) type Engine = std::thread::JoinHandle<crate::error::Result<crate::workflow::WorkflowResult>>;
 
 /// Start the run, and return once `slow` runs.
 fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {

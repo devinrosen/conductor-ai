@@ -21,7 +21,7 @@ use rusqlite::{named_params, Connection};
 use serde::{Deserialize, Serialize};
 
 use super::ops::{lock, runner_stores, Changes, CommandHost};
-use super::retry::{after_retried, resume_step};
+use super::retry::{after_retried, resume_step, ResumePoint};
 use super::runkon::item::phases;
 use super::store::Stores;
 use super::{get_item, QueueItem, QueueState};
@@ -821,8 +821,13 @@ fn usage_wait_refusal(conn: &Connection, item: &QueueItem) -> Option<String> {
     let reset = local_time(&parse_time(&limit.resume_after)?);
     let label = item.label();
     let retry = if item.state == QueueState::Running {
-        let step = resume_step(conn, item).ok()??;
-        format!("`conductor queue retry {label} --from-step {step}`")
+        match resume_step(conn, item).ok()?? {
+            ResumePoint::Step(step) => {
+                format!("`conductor queue retry {label} --from-step {step}`")
+            }
+            // A paused run goes on where it paused (#4561).
+            ResumePoint::Paused { .. } => format!("`conductor queue retry {label}`"),
+        }
     } else {
         // A failed merge is never resumed.
         format!("`conductor queue retry {label}`, which runs the merge again")

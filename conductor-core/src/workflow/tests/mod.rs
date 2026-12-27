@@ -2,6 +2,8 @@
 
 mod brief_prior_contexts;
 #[cfg(unix)]
+mod cap_retry;
+#[cfg(unix)]
 mod ci_at_approval;
 pub(super) mod common;
 #[cfg(unix)]
