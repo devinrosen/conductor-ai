@@ -38,10 +38,16 @@
 #                  signalled: a runner that won't stop fails the step with nothing installed,
 #                  and runs already started carry on. A failure after the stop request says how
 #                  to start the runner once it has exited
-#   install        ./install-cli.sh, which holds the server too and uninstalls conductor-web, the
-#                  server of 0.42 and older. When it fails after this script stopped the runner, it starts the runner again with <runner_command> on
+#   install        `conductor --version` (the version to go back to), then ./install-cli.sh,
+#                  which holds the server too and uninstalls conductor-web, the server of 0.42
+#                  and older. When it fails after this script stopped the runner, it starts the runner again with <runner_command> on
 #                  whatever is installed, or, when that fails, says the runner is stopped and
 #                  how to start it; the step fails either way
+#   migrate        `conductor queue status --json` opens the database with the new build, which
+#                  migrates it. A migration or schema error fails the step, saying the
+#                  migration rolled back, so the database is unchanged, and how to go back
+#                  (cd <checkout> && git checkout v<previous> && ./install-cli.sh); when this
+#                  script stopped the runner, also that it is stopped and how to start it
 #   restart-server the launchd label or tmux pane; with neither, the restart is printed as a
 #                  manual step and verify-health decides. A launchd job that still runs
 #                  conductor-web is changed to `conductor server run` (move-server.sh plist, which
@@ -219,6 +225,27 @@ install_failed() {
   return 1
 }
 
+# migrate_failed PREV — fail the migrate step: the new build couldn't open the database (R_ERR).
+# On a migration or schema error the migration rolled back, so say the database is unchanged
+# and how to go back to PREV, the version installed before (empty: unknown). When upgrade_host's
+# `stopped_runner` says this run stopped the runner, say it is stopped and how to start it: the
+# new build can't open the database, so it isn't started here.
+migrate_failed() {
+  local err back
+  err=$(printf '%s\n' "$R_ERR" | grep -m1 -i -E 'migration|schema error') || err=
+  if [[ -n $err ]]; then
+    back="reinstall the conductor that was installed before"
+    [[ -z $1 ]] || back="to go back to $1: cd $checkout && git checkout v$1 && ./install-cli.sh"
+    fail_step migrate "$err; the migration rolled back: the database is unchanged; $back" || true
+  else
+    fail_step migrate "conductor queue status --json: $(last_err)" || true
+  fi
+  if [[ $stopped_runner -eq 1 ]]; then
+    echo "error: $name: the queue runner is stopped; once conductor opens the database, start it on $dest with: $runner_command" >&2
+  fi
+  return 1
+}
+
 # wait_for TIMEOUT_SECS CMD... — run CMD every $poll seconds until it succeeds; returns 1 when
 # it still fails after TIMEOUT_SECS.
 wait_for() {
@@ -360,12 +387,20 @@ git rev-parse '$tag^{commit}'"
     fi
   fi
 
-  # 4. install
+  # 4. install, after reading the version installed now, to go back to.
   say "$name: install the CLI, which holds the server"
+  local prev=''
+  remote install "conductor --version"
+  [[ $R_RC -ne 0 ]] || prev=$(awk 'NR == 1 { print $2 }' <<<"$R_OUT")
   remote_stream install "cd $co && ./install-cli.sh"
   [[ $R_RC -eq 0 ]] || { install_failed "./install-cli.sh exited $R_RC"; return 1; }
 
-  # 5. restart-server
+  # 5. migrate: open the database with the new build, which migrates it.
+  say "$name: open the database with the new build"
+  remote migrate "conductor queue status --json"
+  [[ $R_RC -eq 0 ]] || { migrate_failed "$prev"; return 1; }
+
+  # 6. restart-server
   say "$name: restart the server"
   local restarted=1 label
   if [[ -n $server_label ]]; then
@@ -387,12 +422,12 @@ git rev-parse '$tag^{commit}'"
     wait_for 30 health_version restart-server || true
   fi
 
-  # 6. start-runner
+  # 7. start-runner
   say "$name: start the queue runner"
   remote start-runner "$runner_command"
   [[ $R_RC -eq 0 ]] || { fail_step start-runner "$runner_command: $(last_err)"; return 1; }
 
-  # 7. verify: every check runs, the first failing one names the step.
+  # 8. verify: every check runs, the first failing one names the step.
   say "$name: verify"
   local first='' first_reason='' got
   remote verify-version "conductor --version"
@@ -434,7 +469,7 @@ git rev-parse '$tag^{commit}'"
     return 1
   fi
 
-  # 8. smoke the remote's own registered repos against the new base.
+  # 9. smoke the remote's own registered repos against the new base.
   say "$name: smoke its repos against pipeline base $v"
   remote smoke "conductor pipeline fetch $v"
   [[ $R_RC -eq 0 ]] || { fail_step smoke "conductor pipeline fetch $v: $(last_err)"; return 1; }

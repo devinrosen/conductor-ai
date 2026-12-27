@@ -117,7 +117,9 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # exists, else $PROCESSES_JSON, default []), `queue status --json` (prints, in turn, the files
 # 1.json, 2.json, ... of $QUEUE_SEQ_DIR and then its last one again, else $QUEUE_JSON, default
 # an idle, unpaused queue with no runner) and `workflow active --json` (prints $ACTIVE_JSON,
-# default no runs), which log to $CALLS.probe. So does `server status --json`: it prints
+# default no runs), which log to $CALLS.probe. So do `--version` (prints `conductor 0.9.8`) and,
+# with STUB_MIGRATION_FAIL=1 once install-cli ran, `queue status --json` printing a migration
+# error and exiting 42 (#4548). So does `server status --json`: it prints
 # $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
 # ran, and exits AGENT_STATUS_RC; the other `server` calls log to $CALLS and exit AGENT_RC. The
 # other `queue` calls log to $CALLS and exit
@@ -162,8 +164,16 @@ case "$*" in
       echo "${PROCESSES_JSON:-[]}"
     fi
     exit 0 ;;
+  "--version")
+    echo "conductor $*" >> "$CALLS.probe"
+    echo "conductor 0.9.8 (abc1234 2026-12-01T00:00:00Z)"
+    exit 0 ;;
   "queue status --json")
     echo "conductor $*" >> "$CALLS.probe"
+    if [ "${STUB_MIGRATION_FAIL:-0}" = 1 ] && grep -qx install-cli "$CALLS" 2>/dev/null; then
+      echo "Error: schema error: migration 117 added 38 foreign key violation(s); rolled back" >&2
+      exit 42
+    fi
     if [ -n "${QUEUE_SEQ_DIR:-}" ]; then
       n=$(cat "$QUEUE_SEQ_DIR/n" 2>/dev/null || echo 0)
       n=$((n + 1))
@@ -686,6 +696,23 @@ conductor queue stop
 install-cli" "$(cat "$CALLS")" "calls"
 assert_stderr_contains "start it with: conductor queue run"
 assert_stderr_contains "resume it with: conductor queue resume"
+end_queue_case
+
+case_begin "queue hold: a failed migration after the install says the database is unchanged and how to go back"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+queue_seq "$BUSY_UP" "$IDLE_UP" "$DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_POLL_SECS=0 STUB_MIGRATION_FAIL=1 run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "error: conductor 0.9.9 could not migrate the database: Error: schema error: migration 117 added 38 foreign key violation(s); rolled back"
+assert_stderr_contains "the migration rolled back: the database is unchanged"
+assert_stderr_contains "to go back to 0.9.8: git checkout v0.9.8 && ./install-cli.sh && git checkout main"
+assert_stderr_contains "start it with: conductor queue run"
+assert_stderr_contains "resume it with: conductor queue resume"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue stop
+install-cli" "$(cat "$CALLS")" "calls"
 end_queue_case
 
 case_begin "queue hold: a queue that doesn't drain in time stops with what is in flight, installs nothing"
