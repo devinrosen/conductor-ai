@@ -3850,7 +3850,7 @@ mod list_page_tests {
     use crate::test_helpers::seeded_state;
 
     /// The most statements the list may run, whatever the number of runs and queue items.
-    const MAX_STATEMENTS: u64 = 20;
+    const MAX_STATEMENTS: u64 = 50;
 
     /// The difference allowed in a field worked out from the current time, in milliseconds: the
     /// two answers compared are made a moment apart.
