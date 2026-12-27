@@ -225,7 +225,7 @@ impl CostState {
     }
 }
 
-/// This run's part of a session's cost, from [`run_cost_part`].
+/// This run's part of a session's cost, from [`RunCostScan::finish`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RunCostPart {
     /// No `cost-state` with a cost was written since the run started (yet).
@@ -244,15 +244,16 @@ pub(crate) enum RunCostPart {
 /// after it is the total at the run's end. The run's part is the difference, each field
 /// clamped at 0. A cost is never estimated from tokens: a `cost-state` without
 /// `totalCostUSD` counts as none.
+#[cfg(test)]
 pub(crate) fn run_cost_part(bytes: &[u8], since: DateTime<Utc>) -> RunCostPart {
     let mut scan = RunCostScan::new(since);
     scan.feed(bytes);
     scan.finish()
 }
 
-/// [`run_cost_part`] over a transcript that arrives in chunks: each [`feed`](Self::feed) takes
+/// The run's part of a session's cost, read incrementally: each [`feed`](Self::feed) takes
 /// the complete lines appended since the last, so a reader that waits for the entry costs
-/// the new bytes each time, not the whole file.
+/// the new bytes each time, not the whole file. The rule is the one in `run_cost_part`'s docs.
 pub(crate) struct RunCostScan {
     since: DateTime<Utc>,
     in_run: bool,
