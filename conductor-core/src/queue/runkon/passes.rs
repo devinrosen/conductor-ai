@@ -51,9 +51,7 @@ use runkon_queue::{
 use rusqlite::Connection;
 
 use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
-use super::item::{
-    ConductorItem, FinishedRun, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
-};
+use super::item::{ConductorItem, FinishedRun, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
     add_handoff, add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park,
     is_prepared, merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
@@ -74,8 +72,7 @@ use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::readiness::{
-    evaluate_with, merged_own_pr, own_pr_of, prefetch_states_of, stored_done_after,
-    waits_to_start,
+    evaluate_with, merged_own_pr, own_pr_of, prefetch_states_of, stored_done_after, waits_to_start,
 };
 use crate::queue::release_wait::{
     is_ready, lacks_reason, needs_newer, read_shipped_releases, ready_key, release_version,
@@ -795,7 +792,10 @@ impl QueueDriver {
         self.last_finished_run_look = Some(now);
         for (item, view, run) in to_look {
             if let Err(e) = self.note_finished_run(conn, item, view, run) {
-                report.note(format!("checking whether {}'s PR is open: {e}", view.label()));
+                report.note(format!(
+                    "checking whether {}'s PR is open: {e}",
+                    view.label()
+                ));
             }
         }
         Ok(())

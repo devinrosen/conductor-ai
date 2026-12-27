@@ -57,8 +57,8 @@ use super::readiness::{
 };
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
-    apply_action, check_resumable, finished_run_offered, resume_step, retry_plan,
-    unparked_labels, RetryAction, RetryOutcome,
+    apply_action, check_resumable, finished_run_offered, resume_step, retry_plan, unparked_labels,
+    RetryAction, RetryOutcome,
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{

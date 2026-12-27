@@ -625,8 +625,7 @@ fn not_retried(
             ))
         }
         Some(r)
-            if r.code == RefusalCode::OptionNotOffered
-                && action == RetryAction::UseFinishedRun =>
+            if r.code == RefusalCode::OptionNotOffered && action == RetryAction::UseFinishedRun =>
         {
             unavailable(format!(
                 "{label}'s run is no longer a finished run to take on; check the queue again, \

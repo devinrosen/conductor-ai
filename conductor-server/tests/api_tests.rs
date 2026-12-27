@@ -2293,10 +2293,7 @@ async fn contract_queue_use_finished_run_refuses_an_item_whose_run_failed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        cli.contains("no finished run to take on"),
-        "{cli}"
-    );
+    assert!(cli.contains("no finished run to take on"), "{cli}");
 }
 
 #[tokio::test]

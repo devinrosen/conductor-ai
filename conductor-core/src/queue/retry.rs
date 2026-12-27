@@ -574,7 +574,10 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
 pub(super) fn finished_run_offered(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
     if item.state != QueueState::Parked
         || lane(item) != ParkedFrom::Run
-        || !matches!(park_kind(item), Some(ParkKind::Failed | ParkKind::BeingFixed))
+        || !matches!(
+            park_kind(item),
+            Some(ParkKind::Failed | ParkKind::BeingFixed)
+        )
     {
         return Ok(None);
     }
