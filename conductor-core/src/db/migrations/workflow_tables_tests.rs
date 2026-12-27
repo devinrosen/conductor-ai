@@ -523,7 +523,11 @@ fn runs_whose_repo_ticket_worktree_and_parent_agent_run_are_gone_migrate_with_th
     // The parent run's links all resolve, and stay.
     let parent = &rows_before[0]["01MAPFIXTUREPARENTRUN00001"];
     for (column, _) in DANGLING_LINKS.iter().take(4) {
-        assert_ne!(parent[*column], Value::Null, "the parent run has a {column}");
+        assert_ne!(
+            parent[*column],
+            Value::Null,
+            "the parent run has a {column}"
+        );
     }
 
     let conn = crate::db::open_database(db.path()).unwrap();
@@ -540,7 +544,11 @@ fn runs_whose_repo_ticket_worktree_and_parent_agent_run_are_gone_migrate_with_th
         child.insert(column.to_string(), Value::Null);
     }
     assert_eq!(workflow_rows(&conn), expected);
-    assert_eq!(row_counts(&conn), counts_before, "no run or step is deleted");
+    assert_eq!(
+        row_counts(&conn),
+        counts_before,
+        "no run or step is deleted"
+    );
     assert_eq!(fk_violations(&conn), 0);
 }
 
