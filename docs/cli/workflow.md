@@ -280,6 +280,8 @@ Exit codes:
 
 Exits 2, 3 and 4 do not mean the run ended. Wait again, or check `conductor workflow active` before resuming or starting work that conflicts with the run. With --json, a stall carries stall_reason, last_signal_age_secs, lease_age_secs and step_activity_age_secs.
 
+A finished review-pr run, or the newest review-pr run below the run once it has finished, adds a `review:` line, e.g. `review: changes requested, 2 blocking findings`, and with --json a `review` object: run_id, pr_number, commit, approved, event (APPROVE, COMMENT or REQUEST_CHANGES; null when nothing was posted) and blocking (file, line, reviewer, text). A review that asks for changes still exits 0.
+
 Example:
   conductor workflow wait <run-id> --timeout 3600 --json
 ```
