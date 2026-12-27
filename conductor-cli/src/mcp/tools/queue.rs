@@ -2410,6 +2410,9 @@ mod tests {
     #[test]
     fn the_status_tool_takes_the_cli_options_and_returns_the_same() {
         let (_f, c) = two_repos_queued();
+        // The first refresh settles the new items' readiness and moves their `updated_at`, which
+        // the status it returns still shows as read before: settle it before comparing.
+        status_json_for(&c, &StatusOptions::default());
         let options = |repos: &[&str], base: Option<&str>, open: bool, brief: bool| StatusOptions {
             all: false,
             open,
