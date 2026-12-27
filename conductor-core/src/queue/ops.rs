@@ -836,6 +836,7 @@ impl State<'_> {
             waiting_for_slot,
             retry,
             person_request,
+            gate_reasons: _,
             run_status,
         } = item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
             // Lenient lookups log their errors and don't return them; kept for safety.

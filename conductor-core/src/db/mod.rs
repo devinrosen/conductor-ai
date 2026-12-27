@@ -9,6 +9,8 @@ pub(crate) mod trace;
 mod workflow_table_rules;
 
 pub use statements::{current_statement_sink, with_statement_sink};
+#[cfg(any(test, feature = "test-helpers"))]
+pub use statements::{statement_report, with_statement_log};
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::ToSql;
@@ -369,6 +371,37 @@ where
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+/// `ids` once each, in their first order: what a batch lookup takes, so an ID read twice is asked
+/// for once.
+pub(crate) fn unique_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
+/// `ids` as the JSON array a query reads with `json_each(:ids)`: the one way a batch lookup
+/// passes a list of IDs, with one error for a list that can't be written.
+pub(crate) fn json_ids(ids: &[&str]) -> Result<String> {
+    serde_json::to_string(ids)
+        .map_err(|e| crate::error::ConductorError::InvalidInput(e.to_string()))
+}
+
+/// [`query_collect`] of a query that reads `ids` with `json_each(:ids)` (its one parameter).
+/// No IDs give no rows, without a statement.
+pub(crate) fn query_by_ids<T, F>(conn: &Connection, sql: &str, ids: &[&str], f: F) -> Result<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    query_collect(
+        conn,
+        sql,
+        rusqlite::named_params! { ":ids": json_ids(ids)? },
+        f,
+    )
+}
+
 /// Group `(key, value)` rows by key, each key's values in the order the rows came in.
 pub(crate) fn group_by_key<K, V>(
     rows: impl IntoIterator<Item = (K, V)>,
@@ -386,7 +419,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::TestDb;
+    use crate::test_helpers::{create_test_conn, TestDb};
+
+    #[test]
+    fn unique_ids_keeps_the_first_order() {
+        assert_eq!(
+            unique_ids(["b", "a", "b", "c", "a"]),
+            vec!["b", "a", "c"],
+            "each once, in the order first seen"
+        );
+        assert!(unique_ids(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn json_ids_is_the_json_array_json_each_reads() {
+        assert_eq!(json_ids(&["a", "b\"c"]).unwrap(), r#"["a","b\"c"]"#);
+        assert_eq!(json_ids(&[]).unwrap(), "[]");
+    }
+
+    #[test]
+    fn query_by_ids_reads_the_rows_of_the_ids_and_nothing_for_none() {
+        let conn = create_test_conn();
+        let sql = "SELECT value FROM json_each(:ids) ORDER BY value";
+        let read = |ids: &[&str]| query_by_ids(&conn, sql, ids, |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(read(&["b", "a"]), vec!["a", "b"]);
+        assert!(read(&[]).is_empty());
+    }
 
     /// Hold an exclusive lock on a non-WAL database for ~300 ms from another
     /// connection, and check that `open` waits for it rather than failing.

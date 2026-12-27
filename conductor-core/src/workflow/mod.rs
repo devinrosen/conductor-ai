@@ -142,7 +142,9 @@ pub use manager::queries::{
     WorkflowRunListFilter,
 };
 pub(crate) use manager::queries::{
-    failed_root_runs_since, get_run_tree_unenriched, get_workflow_run_unenriched, queue_root_runs,
+    failed_root_runs_since, get_last_failed_steps, get_run_tree_unenriched,
+    get_runs_with_ancestors, get_steps_by_ids, get_workflow_run_unenriched,
+    get_workflow_runs_unenriched, queue_root_runs,
 };
 pub use manager::recovery::{
     delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs, end_replaced_children,
@@ -175,8 +177,9 @@ pub use manager::wait::{
     WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
-    person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, AncestorRow, RunAncestry,
-    TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+    person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, waiting_gates_in_trees,
+    AncestorRow, RunAncestry, TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL,
+    DEFAULT_PROGRESS_INTERVAL, ROOTS_TREE_CTE, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{

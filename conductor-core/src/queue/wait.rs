@@ -577,6 +577,7 @@ fn evaluate(
             waiting_for_slot,
             retry,
             person_request: request,
+            gate_reasons: _,
             run_status,
         } = item_facts(conn, &item, GateLookup::Strict, now)?;
         // A paused run (#3911) waits for its resume: its item is idle, and a gate it waits at
