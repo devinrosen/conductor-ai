@@ -172,7 +172,7 @@ pub use manager::steps::{
 pub(crate) use manager::wait::person_gates_in_tree;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
-    list_person_waiting_gates, open_gates, wait_for_workflow_run,
+    list_person_waiting_gates, open_gates, review_line, wait_for_workflow_run,
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
     WaitProgress, WaitStepSummary, WaitSummary,
 };
@@ -187,6 +187,7 @@ pub use output_excerpt::{
     step_gave_up_on_transient, step_has_output_error, step_output_error_excerpt,
     GH_RETRY_GAVE_UP_MARKER, STDERR_EXCERPT_LINES,
 };
+pub use review_report::{review_for_wait, BlockingFinding, WaitReview};
 pub use run_figures::{load_run_waits, load_run_waits_or_none, waits_of};
 pub use runkon_flow::traits::persistence::{
     FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
