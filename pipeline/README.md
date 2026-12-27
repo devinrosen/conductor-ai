@@ -1949,7 +1949,7 @@ include_conductor = true        # default: false. Classify .conductor/ files lik
 run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
 
 [acceptance]                    # verify-acceptance's probes, in either mode (conductor 0.37.3+)
-probe_copy = ["target"]         # default: none. Build output copied into a probe worktree
+probe_copy = ["target"]         # default: none. Build output cloned into a probe worktree
 
 [[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
 paths = ["**/*.kt"]             # path globs (below); the files the pattern applies to
@@ -2504,7 +2504,8 @@ To prove some criteria, `verify-acceptance` builds a tree other than HEAD's: one
 error inserted, a fix reverted to show the "before" case, or an older commit. It must leave its
 own worktree clean, so it runs such a probe in a second tree. A fresh tree has no build output,
 so each probe used to compile the whole project, competing for CPU with every other verify on
-the machine (#4194). `probe_copy` lists the build output the agent copies into the probe first:
+the machine (#4194). `probe_copy` lists the build output the agent clones into the probe first,
+where the file system can clone:
 
 ```toml
 [acceptance]
@@ -2516,9 +2517,9 @@ The brief's procedure for a probe:
 1. Build HEAD in the PR's worktree (verify-acceptance does that first anyway).
 2. `git worktree add --detach` the probe under `$TMPDIR`. A worktree shares the object store, so
    it costs far less than a clone, and `--detach` creates no branch.
-3. Copy each listed path that exists to the same relative path in the probe, before the probe's
-   first build and before any change: `cp -c -R -p` on macOS (an APFS clone), and
-   `cp -R -p --reflink=auto`, or plain `cp -R -p`, elsewhere.
+3. Run `.conductor/scripts/probe-copy.sh <worktree> <probe>` (#4563), before the probe's first
+   build and before any change. It clones each listed path that exists to the same relative path
+   in the probe, as described below, and the agent runs no `cp` of its own.
 4. Make the change in the probe, then build and run there.
 5. `git worktree remove --force` the probe, `rm -rf` its temp folder and `git worktree prune`,
    even after a failure.
@@ -2527,19 +2528,42 @@ It copies rather than shares. Pointing the probe's build at the worktree's folde
 `CARGO_TARGET_DIR` or DerivedData path aimed there) would let a probe build of the changed tree
 overwrite the worktree's binaries, which verify and the agent's other checks then run.
 
-What a copy costs depends on the filesystem. On APFS, `cp -c` clones each file, so even a large
-`target/` copies in seconds and takes no space until either side writes. On a Linux filesystem
-with reflinks (btrfs, XFS) `--reflink=auto` does the same. On one without them (ext4) it is a
-full copy, and copying a target dir of several gigabytes can cost more than the build it saves.
-Leave the setting out there.
+It copies only by clone. On APFS `cp -c` clones each file, so even a large `target/` copies in
+seconds and takes no space until either side writes; on a Linux file system with reflinks (btrfs,
+XFS) `cp --reflink=always` does the same. On one without them (ext4) a copy would be a full one:
+a 47 GB `target/` took about 20 minutes and brought the disk from 58 GB free to 6 GB (#4563). So `probe-copy.sh` first
+clones one small file of its own from the worktree's root into the probe's (`cp -c` on macOS,
+`cp --reflink=always` elsewhere) and removes both:
+
+- **It cloned:** each listed path is copied with `cp -c -R -p` on macOS or
+  `cp -R -p --reflink=always` elsewhere, and a `probe-copy: <path> cloned` line says so. A copy
+  that fails partway (say the path is on another mount) is removed from the probe, and that path
+  builds from nothing there.
+- **It didn't** (the file system can't clone, or `cp` doesn't know the option): nothing is
+  copied, `probe-copy: <path> not copied: this file system can't clone, so the probe builds from
+  nothing` is printed for each path, and the script exits 0. It never falls back to a full copy.
+
+So the setting is safe on every file system: where it can't clone, the probe builds from nothing,
+as in a repo without the setting. A `verify.toml` it can't read makes the script exit 1, and the
+agent then copies nothing.
+
+The agent gets no `CONDUCTOR_PIPELINE_BASE`, and in a repo that pins the base the script is only
+in the base cache. So the script steps that run just before `verify-acceptance` emit its path as
+`probe_copy_script`: `check-proof.sh` (prepare-merge and reverify-acceptance-fix) and
+`merged-suites.sh` (reverify-resolved-base), as `verified_sha_script` is passed. The brief runs
+`bash {{probe_copy_script}} "$(pwd)" "$probe"`; without the output (a run on an older base) it
+copies nothing.
 
 `-p` keeps the copied output's modification times. Cargo decides whether a path crate's output
 is fresh by comparing those times with its sources, and the probe's sources are freshly checked
 out, so newer: the repo's own crates rebuild in the probe, and everything built from outside the
 checkout (registry and git dependencies) is reused. That never leaves stale output, even for a
 crate the probe checks out at another revision. In conductor-ai that means the workspace crates
-rebuild and its registry dependencies don't. `.conductor/tests/test-probe-copy.sh` shows it
-on a fixture: a cold build compiles 6 crates, the probe only the edited one.
+rebuild and its registry dependencies don't. `.conductor/tests/test-probe-copy.sh` runs
+`probe-copy.sh` itself on a fixture: a cold build compiles 6 crates, and a probe warmed by a clone
+only the edited one. Stand-in `cp` commands first on `PATH` cover a file system that can't clone
+(a cold probe build), a clone that fails partway, and a clone where the test's own file system
+can't make one.
 
 Each entry is a path relative to the repo root: a folder or a file, not empty, absolute, `.`,
 under `..`, a glob, or `.git`. A trailing `/` is dropped. A listed path missing from the worktree

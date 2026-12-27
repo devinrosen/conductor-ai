@@ -11,6 +11,7 @@
 # diffs git's automatic merge against its result and names every removal outside a conflict (#4407).
 # review-reply-check may read the worktree only for a check-that part, and address-reviews posts
 # a `[Checked for …]` reply for one it checked (#4289).
+# verify-acceptance warms a probe only with probe-copy.sh, never with a `cp` of its own (#4563).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -228,5 +229,20 @@ for field in 'proven_by?:' 'test_gap?:'; do
   grep -F -- "      $field" "$AGENTS/../schemas/verify-acceptance.yaml" >/dev/null \
     || fail "verify-acceptance.yaml has no $field"
 done
+
+case_begin "verify-acceptance warms a probe only with probe-copy.sh, never with a cp of its own (#4563)"
+probes=$(awk '/^## Probes that need a changed tree/ { on = 1; next } on && /^## / { exit } on { print }' "$VERIFY_ACCEPTANCE")
+if [ -z "$probes" ]; then
+  fail "verify-acceptance.md has no Probes that need a changed tree section"
+else
+  for phrase in '{{#if probe_copy_script}}' 'bash {{probe_copy_script}} "$(pwd)" "$probe"' '{{else}}' \
+    'so copy nothing: the probe builds from nothing' 'When it exits non-zero, copy nothing' 'Copy into the probe only, never back'; do
+    grep -F -- "$phrase" <<< "$probes" >/dev/null \
+      || fail "verify-acceptance.md's probe section does not say '$phrase'"
+  done
+  for cmd in '--reflink=auto' 'cp -R -p' 'cp -c -R -p'; do
+    grep -F -- "$cmd" <<< "$probes" >/dev/null && fail "verify-acceptance.md's probe section still gives '$cmd'"
+  done
+fi
 
 finish

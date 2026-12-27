@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# verify-acceptance's warm probes (#4194), with the real cargo: the steps the brief gives for
-# a probe that needs a changed tree. A scratch repo holds a cargo workspace whose `app` crate
-# depends on library crates kept outside the checkout (stand-ins for registry crates, so no
-# network). After a cold build, a probe worktree is added with `git worktree add --detach`,
-# the [acceptance] probe_copy folders are copied in with the brief's platform command, `app`
-# is edited and the probe is built. Prints the cold and probe `Compiling` counts. Skipped
-# without cargo; CI has it. Builds a cargo fixture, so the pipeline base leaves it out. The
-# fixture's files are dated years back before the cold build, so a clock that steps back
+# verify-acceptance's warm probes (#4194, #4563), with the real cargo and the real probe-copy.sh,
+# the script the brief runs for a probe that needs a changed tree. A scratch repo holds a cargo
+# workspace whose `app` crate depends on library crates kept outside the checkout (stand-ins for
+# registry crates, so no network). After a cold build, a probe worktree is added with
+# `git worktree add --detach`, probe-copy.sh warms it from [acceptance] probe_copy, `app` is
+# edited and the probe is built. Prints the cold and probe `Compiling` counts.
+# probe-copy.sh copies only by clone. Stand-in `cp` commands put first on PATH cover what the
+# test's file system may not offer: one that drops the clone option and copies plainly (used
+# only when the real cp can't clone here, as on ext4), one that refuses the option, and one
+# that clones the one-file check but fails partway through a folder.
+# Skipped without cargo; CI has it. Builds a cargo fixture, so the pipeline base leaves it out.
+# The fixture's files are dated years back before the cold build, so a clock that steps back
 # can't make cargo think they changed after it (#4468).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -81,36 +85,102 @@ compiling() {
   printf '%s\n' "$log" | grep -c '^ *Compiling '
 }
 
-# probe_copy SRC DST — the brief's copy: an APFS clone on macOS, else a reflink where the
-# filesystem has one, else a plain copy; -p keeps the output's modification times.
-probe_copy() {
-  mkdir -p "$(dirname "$2")"
-  if [ "$(uname)" = Darwin ]; then
-    cp -c -R -p "$1" "$2"
-  else
-    cp -R -p --reflink=auto "$1" "$2" 2>/dev/null || { rm -rf "$2"; cp -R -p "$1" "$2"; }
-  fi
+# rel_snapshot DIR — one sorted `<relative path> <size> <mtime in seconds>` line per file under
+# DIR, to compare two trees' files and modification times.
+rel_snapshot() {
+  (
+    cd "$1" || exit 1
+    find . -type f -exec stat -c '%n %s %Y' {} + 2>/dev/null \
+      || find . -type f -exec stat -f '%N %z %m' {} +
+  ) | LC_ALL=C sort
 }
 
-# probe — the brief's steps from $REPO, after its cold build: add a detached worktree under
-# $TMPDIR, copy each listed path that exists, edit app, build. Sets PROBE_COUNT, PROBE_LOG
-# and PROBE_COPIED, then removes the worktree and its temp dir.
+# The stand-in cp commands, each named cp in a folder of its own. Each logs its arguments to
+# $CP_LOG, and ends by running the real cp without -c and --reflink=*:
+#   clone    copies plainly, as if it had cloned
+#   refuse   refuses -c and --reflink=* like a cp that doesn't know them
+#   partway  passes the one-file clone check; a -R copy copies one file, then fails
+REAL_CP=$(command -v cp) || die "no cp on PATH"
+CP_LOG="$TEST_TMP/cp-log"
+export REAL_CP CP_LOG
+STANDINS=$(scratch_dir)
+for mode in clone refuse partway; do
+  mkdir -p "$STANDINS/$mode"
+  printf '#!/usr/bin/env bash\nMODE=%s\n' "$mode" > "$STANDINS/$mode/cp"
+  cat >> "$STANDINS/$mode/cp" <<'S'
+printf '%s\n' "$*" >> "$CP_LOG"
+args=()
+clone=0
+tree=0
+for a in "$@"; do
+  case "$a" in
+    -c | --reflink=*) clone=1 ;;
+    -R) tree=1; args+=("$a") ;;
+    *) args+=("$a") ;;
+  esac
+done
+if [ "$MODE" = refuse ] && [ "$clone" = 1 ]; then
+  echo "cp: unrecognized option '--reflink=always'" >&2
+  exit 1
+fi
+if [ "$MODE" = partway ] && [ "$tree" = 1 ]; then
+  n=${#args[@]}
+  src=${args[$((n - 2))]}
+  dst=${args[$((n - 1))]}
+  mkdir -p "$dst" || exit 1
+  f=$(cd "$src" && find . -type f | head -n 1)
+  if [ -n "$f" ]; then
+    mkdir -p "$dst/$(dirname "$f")" && "$REAL_CP" -p "$src/$f" "$dst/$f" \
+      && echo "partial $dst/$f" >> "$CP_LOG"
+  fi
+  echo "cp: error writing '$dst/$f': No space left on device" >&2
+  exit 1
+fi
+exec "$REAL_CP" ${args[@]+"${args[@]}"}
+S
+  chmod +x "$STANDINS/$mode/cp"
+done
+
+# Whether the real cp clones from this test's files into a probe's temp folder: if it can't, the
+# clone stand-in takes its place in the cases that need a clone.
+clone_src=$(scratch_dir)
+clone_dst=$(mktemp -d "${TMPDIR:-/tmp}/probe-clone-check.XXXXXX") || die "mktemp failed"
+echo check > "$clone_src/f"
+if [ "$(uname)" = Darwin ]; then clone_flag=-c; else clone_flag=--reflink=always; fi
+if cp "$clone_flag" "$clone_src/f" "$clone_dst/f" 2>/dev/null; then
+  CLONE_CP=""
+  echo "the real cp clones here"
+else
+  CLONE_CP="$STANDINS/clone"
+  echo "the real cp can't clone here: the clone stand-in copies plainly in its place"
+fi
+rm -rf "$clone_dst"
+
+# probe [CP_DIR] — the brief's steps from $REPO, after its cold build: add a detached worktree
+# under $TMPDIR, run probe-copy.sh (with CP_DIR first on PATH, when given), edit app, build.
+# Sets COPY_OUT, COPY_ERR and COPY_EXIT (the script's), PROBE_HAS_TARGET (0 or 1),
+# $TEST_TMP/probe-target (rel_snapshot of the probe's target before its build, empty without
+# one), LEFTOVER (clone-check files left in the probe or the repo), PROBE_COUNT and PROBE_LOG,
+# then removes the worktree and its temp dir.
 probe() {
-  local parent tree p
+  local parent tree path_env="$PATH"
   parent=$(mktemp -d "${TMPDIR:-/tmp}/probe.XXXXXX") || die "mktemp failed"
   tree="$parent/tree"
   git -C "$REPO" worktree add -q --detach "$tree" HEAD || die "git worktree add failed"
-  (
-    cd "$REPO" || exit 1
-    vc_load || { echo "vc_load: $VC_ERROR" >&2; exit 1; }
-    printf '%s\n' "$VC_ACCEPTANCE_PROBE_COPY"
-  ) > "$parent/list" || die "could not read [acceptance] probe_copy"
-  PROBE_COPIED=""
-  while IFS= read -r p; do
-    [ -n "$p" ] && [ -e "$REPO/$p" ] || continue
-    probe_copy "$REPO/$p" "$tree/$p" || die "copy of $p failed"
-    PROBE_COPIED="$PROBE_COPIED$p "
-  done < "$parent/list"
+  [ -z "${1:-}" ] || path_env="$1:$PATH"
+  : > "$CP_LOG"
+  COPY_OUT=$(PATH="$path_env" bash "$SCRIPTS/probe-copy.sh" "$REPO" "$tree" 2> "$parent/err")
+  COPY_EXIT=$?
+  COPY_ERR=$(cat "$parent/err")
+  rm -f "$parent/err"
+  if [ -e "$tree/target" ]; then
+    PROBE_HAS_TARGET=1
+    rel_snapshot "$tree/target" > "$TEST_TMP/probe-target"
+  else
+    PROBE_HAS_TARGET=0
+    : > "$TEST_TMP/probe-target"
+  fi
+  LEFTOVER=$(find "$tree" "$REPO" -maxdepth 1 -name '.probe-copy-clone.*')
   printf 'pub fn probe() -> u32 {\n    total() + 1\n}\n' >> "$tree/app/src/lib.rs"
   PROBE_LOG=$(cd "$tree" && cargo build --offline 2>&1) || die "probe build failed: $PROBE_LOG"
   PROBE_COUNT=$(printf '%s\n' "$PROBE_LOG" | grep -c '^ *Compiling ')
@@ -119,7 +189,21 @@ probe() {
   git -C "$REPO" worktree prune
 }
 
-case_begin "with probe_copy = [\"target\"] the probe reuses the outside crates and rebuilds app"
+# assert_exit_of_copy CODE — probe-copy.sh's exit in the last probe.
+assert_exit_of_copy() {
+  [ "$COPY_EXIT" -eq "$1" ] || fail "probe-copy.sh exit: expected $1, got $COPY_EXIT; stderr: $COPY_ERR"
+}
+
+# assert_clean — the probe is gone, and the repo has no change and no clone-check file.
+assert_clean() {
+  assert_eq "" "$LEFTOVER" "clone-check files left in the probe or the repo"
+  assert_eq 1 "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" "worktrees after cleanup"
+  assert_eq "" "$(git -C "$REPO" status --porcelain)" "the repo's working tree"
+}
+
+NOT_COPIED="probe-copy: target not copied: this file system can't clone, so the probe builds from nothing"
+
+case_begin "with a clone the listed target is copied with its modification times, and the probe rebuilds only app"
 new_fixture '[acceptance]
 probe_copy = ["target"]'
 cold=$(compiling "$REPO")
@@ -127,31 +211,77 @@ assert_eq 6 "$cold" "cold Compiling lines"
 tree_snapshot "$REPO/target" > "$TEST_TMP/target-before"
 grep -q "^$REPO/target/[^ ]* [0-9]* [0-9.]*$" "$TEST_TMP/target-before" \
   || die "the snapshot of the repo's own target is empty or not stat output: $(head -n 3 "$TEST_TMP/target-before")"
-probe
+rel_snapshot "$REPO/target" > "$TEST_TMP/repo-target"
+probe "$CLONE_CP"
 echo "cold=$cold probe=$PROBE_COUNT"
-assert_eq "target " "$PROBE_COPIED" "copied paths"
-[ "$PROBE_COUNT" -lt "$cold" ] || fail "the probe compiled $PROBE_COUNT crates, not fewer than the cold $cold"
+assert_exit_of_copy 0
+assert_eq "probe-copy: target cloned" "$COPY_OUT" "probe-copy.sh output"
+[ -z "$CLONE_CP" ] || grep -q -- '-R -p --reflink=always\|-c -R -p' "$CP_LOG" \
+  || fail "probe-copy.sh made no clone of the folder: $(cat "$CP_LOG")"
+[ -s "$TEST_TMP/probe-target" ] || fail "the probe has no target after the copy"
+diff_lines=$(diff "$TEST_TMP/repo-target" "$TEST_TMP/probe-target" | head -n 5)
+assert_eq "" "$diff_lines" "files, sizes and modification times that differ between the repo's target and the probe's"
+assert_eq 1 "$PROBE_COUNT" "probe Compiling lines"
 grep -q '^ *Compiling app ' <<< "$PROBE_LOG" || fail "app was not recompiled after the edit: $PROBE_LOG"
 grep -q '^ *Compiling lib' <<< "$PROBE_LOG" && fail "an outside crate was recompiled: $PROBE_LOG"
 changed=$(tree_snapshot "$REPO/target" | LC_ALL=C comm -13 "$TEST_TMP/target-before" - | head -n 5)
 assert_eq "" "$changed" "files the probe changed in the repo's own target"
-assert_eq 1 "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" "worktrees after cleanup"
-assert_eq "" "$(git -C "$REPO" status --porcelain)" "the repo's working tree"
+assert_clean
 
-case_begin "without the setting nothing is copied and the probe builds cold"
+case_begin "without a clone nothing is copied, the line is printed, the exit is 0 and the probe builds cold"
+new_fixture '[acceptance]
+probe_copy = ["target"]'
+cold=$(compiling "$REPO")
+probe "$STANDINS/refuse"
+assert_exit_of_copy 0
+assert_eq "$NOT_COPIED" "$COPY_OUT" "probe-copy.sh output"
+assert_eq "" "$COPY_ERR" "probe-copy.sh stderr"
+assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
+assert_eq 1 "$(grep -c . "$CP_LOG")" "cp calls (the one-file clone check only)"
+assert_eq "$cold" "$PROBE_COUNT" "probe Compiling lines"
+assert_clean
+
+case_begin "when the clone fails partway nothing of the path is left in the probe"
+new_fixture '[acceptance]
+probe_copy = ["target"]'
+cold=$(compiling "$REPO")
+probe "$STANDINS/partway"
+assert_exit_of_copy 0
+grep -q '^partial ' "$CP_LOG" || fail "the stand-in copied nothing before it failed: $(cat "$CP_LOG")"
+case "$COPY_OUT" in
+  "probe-copy: target not copied: the clone failed partway, so the probe builds it from nothing (cp: error writing"*) ;;
+  *) fail "probe-copy.sh output: $COPY_OUT" ;;
+esac
+assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
+assert_eq "$cold" "$PROBE_COUNT" "probe Compiling lines"
+assert_clean
+
+case_begin "without the setting nothing is copied, cp isn't called and the probe builds cold"
 new_fixture NONE
 cold=$(compiling "$REPO")
-probe
-assert_eq "" "$PROBE_COPIED" "copied paths"
+probe "$STANDINS/refuse"
+assert_exit_of_copy 0
+assert_eq "" "$COPY_OUT" "probe-copy.sh output"
+assert_eq "" "$(cat "$CP_LOG")" "cp calls"
+assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
 assert_eq "$cold" "$PROBE_COUNT" "probe Compiling lines"
-assert_eq 1 "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" "worktrees after cleanup"
+assert_clean
 
 case_begin "a listed path that is missing is skipped"
 new_fixture '[acceptance]
 probe_copy = ["build/DerivedData", "target"]'
 cold=$(compiling "$REPO")
-probe
-assert_eq "target " "$PROBE_COPIED" "copied paths"
+probe "$CLONE_CP"
+assert_exit_of_copy 0
+assert_eq "probe-copy: target cloned" "$COPY_OUT" "probe-copy.sh output"
+assert_eq 1 "$PROBE_HAS_TARGET" "a target in the probe"
 [ "$PROBE_COUNT" -lt "$cold" ] || fail "the probe compiled $PROBE_COUNT crates, not fewer than the cold $cold"
+assert_clean
+
+case_begin "probe-copy.sh refuses wrong usage with exit 2"
+PATH="$STANDINS/refuse:$PATH" bash "$SCRIPTS/probe-copy.sh" "$TEST_TMP" > /dev/null 2>&1
+assert_eq 2 "$?" "exit with one argument"
+PATH="$STANDINS/refuse:$PATH" bash "$SCRIPTS/probe-copy.sh" "$TEST_TMP" "$TEST_TMP/none" > /dev/null 2>&1
+assert_eq 2 "$?" "exit with a probe that isn't a folder"
 
 finish

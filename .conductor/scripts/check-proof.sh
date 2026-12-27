@@ -27,6 +27,10 @@
 #                 acceptance-checks.sh's; else empty
 #   proof_report  for the agent's brief, in Markdown: what doesn't fit, then each listed
 #                 criterion with its tests, their state and why
+#   probe_copy_script  on every emit: the path of probe-copy.sh (#4563), which the brief runs to
+#                 warm a probe worktree; "" when it isn't found. The agent gets no
+#                 CONDUCTOR_PIPELINE_BASE, and in a repo that pins the pipeline base the script is
+#                 only in the base cache
 # Empty outputs in a dry run, without a PR number, when the PR has no list, and for a PR from a
 # fork (its author can edit the list). The agent then checks every criterion itself, as before.
 # When gh can't read the PR or an issue it warns and says less; it never fails the run.
@@ -47,11 +51,14 @@ source "$(lib_path lib-criteria-proof.sh)" || exit 1
 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
+PROBE_COPY_SCRIPT=$(lib_path probe-copy) || PROBE_COPY_SCRIPT=""
+
 # emit MARKERS(JSON) CONTEXT SUITE_REPORT PROOF_REPORT
 emit() {
   local out
   out=$(jq -n --argjson markers "$1" --arg ctx "$2" --arg suite "$3" --arg report "$4" \
-    '{markers: $markers, context: $ctx, suite_report: $suite, proof_report: $report}') \
+    --arg probe "${PROBE_COPY_SCRIPT}" \
+    '{markers: $markers, context: $ctx, suite_report: $suite, proof_report: $report, probe_copy_script: $probe}') \
     || fail "could not write the result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
