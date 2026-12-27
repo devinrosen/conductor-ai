@@ -23,8 +23,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use conductor_core::db::open_database_read_only;
-use conductor_core::queue::pools::{add_item_ids, PoolOps, Topic};
-use conductor_core::queue::step_pools::{unpooled_steps_now, UnpooledStep};
+use conductor_core::queue::pools::{add_item_ids_with, PoolOps, Topic};
+use conductor_core::queue::step_pools::{unpooled_steps_with, UnpooledStep};
+use conductor_core::queue::QueueReads;
 use runkon_http::{
     Action, Actor, Authorizer, ConfigError, Denied, HttpConfig, LiveUpdates, LOOPBACK_HOSTS,
 };
@@ -308,8 +309,14 @@ fn read_from_db(
         Ok(None) => return Ok((list, Vec::new())),
         Err(e) => return Err(format!("opening the database failed: {e}")),
     };
-    let unpooled = unpooled_steps_now(&conn).map_err(|e| e.to_string())?;
-    add_item_ids(&conn, &mut list).map_err(|e| format!("finding the queue items: {e}"))?;
+    // The pools and the live items are read once for both.
+    let reads = QueueReads::now(&conn);
+    let unpooled = unpooled_steps_with(&conn, &reads).map_err(|e| e.to_string())?;
+    let items = reads
+        .items()
+        .map_err(|e| format!("finding the queue items: {e}"))?;
+    add_item_ids_with(&conn, items, &mut list)
+        .map_err(|e| format!("finding the queue items: {e}"))?;
     Ok((list, unpooled))
 }
 
