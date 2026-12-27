@@ -399,8 +399,9 @@ pub(crate) fn tree_cost(conn: &Connection, run_id: &str) -> Result<Option<f64>> 
 }
 
 /// The [`tree_cost`] of each of `root_ids`, the one place the rule lives (a root that doesn't
-/// exist has `None`), with a fixed number of statements per level of the run tree instead of several per root (#4497): the run closure
-/// is read one level at a time for all roots, then the step links and the agent runs once.
+/// exist has `None`), with a fixed number of statements per level of the run tree instead of
+/// several per root (#4497): the run closure is read one level at a time for all roots, then the
+/// step links and the agent runs once.
 pub(crate) fn tree_costs(
     conn: &Connection,
     root_ids: &[String],
