@@ -3549,9 +3549,13 @@ fn tickets_sync_asks_for_a_milestone_sync_of_the_github_repos() {
     let home = tempfile::tempdir().unwrap();
     let stub = tempfile::tempdir().unwrap();
     let gh = stub.path().join("gh");
-    std::fs::write(&gh, "#!/bin/sh
+    std::fs::write(
+        &gh,
+        "#!/bin/sh
 echo '[]'
-").unwrap();
+",
+    )
+    .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let run = |args: &[&str]| {
