@@ -1,7 +1,9 @@
 //! How many statements `GET /api/workflows/runs/{id}`, `GET /api/pools` and
 //! `GET /api/pool-assignments` run (#4498): at most a fixed number, the same with 5 as with 50
 //! steps or places. The statements of opening a connection aren't counted, and neither are those
-//! runkon-http runs on its own threads for the pool list.
+//! runkon-pool runs itself to read the pools (`PoolOps::list`): they are a fixed number that
+//! conductor can't lower, taken off the count as `RUNKON_POOL_READS`, so the limits cover
+//! conductor's own statements (#4498).
 //!
 //! The last test checks that the run detail is what the single-run functions give, for every run
 //! of the queue fixture.
@@ -45,6 +47,12 @@ const ASSIGNMENTS: &str = "/api/pool-assignments";
 const RUN_DETAIL_LIMIT: u64 = 25;
 const POOLS_LIMIT: u64 = 20;
 const ASSIGNMENTS_LIMIT: u64 = 20;
+
+/// The statements runkon-pool runs when a route reads the pools: opening its store checks the
+/// schema (4), and `PoolOps::list` reads the places and waiters (6) and then the specs twice (8
+/// each, with a schema check apiece). They come from the runkon crate, are the same for any number
+/// of places, and are not conductor's to lower. The limits below cover the rest.
+const RUNKON_POOL_READS: u64 = 26;
 
 /// A database file, seeded, and the server's state on it.
 struct Db {
@@ -310,8 +318,8 @@ async fn the_run_detail_runs_a_bounded_number_of_statements() {
         let detail = db.get("/api/workflows/runs/main-run").await;
         let active = detail["active_steps"].as_array().map_or(0, Vec::len);
         assert_eq!(active, n.div_ceil(3), "{detail}");
-        // The run detail uses the server's own connection: it opens none.
-        counts.push((n, db.statements(RUN_DETAIL, 0)));
+        // The run detail uses the server's own connection: it opens none. It reads the pools once.
+        counts.push((n, db.statements(RUN_DETAIL, RUNKON_POOL_READS)));
     }
     assert_bounded(RUN_DETAIL, RUN_DETAIL_LIMIT, &counts);
 }
@@ -325,7 +333,7 @@ async fn the_pool_list_runs_a_bounded_number_of_statements() {
         let unpooled = list["unpooled"].as_array().map_or(0, Vec::len);
         assert_eq!(unpooled, n.div_ceil(5), "{list}");
         let opens = db.opens(|path| open_database_read_only(path).unwrap());
-        counts.push((n, db.statements(POOLS, opens)));
+        counts.push((n, db.statements(POOLS, opens + RUNKON_POOL_READS)));
     }
     assert_bounded(POOLS, POOLS_LIMIT, &counts);
 }
