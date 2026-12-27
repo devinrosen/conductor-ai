@@ -658,7 +658,12 @@ fn what_is_read_for_every_repo_at_once_is_what_is_read_for_each_repo() {
     sources.add("r4", "jira", jira, "jira").unwrap();
     sources.add("r2", "jira", jira, "beta").unwrap();
     sources
-        .add("r3", "github", r#"{"owner": "o", "repo": "gamma"}"#, "gamma")
+        .add(
+            "r3",
+            "github",
+            r#"{"owner": "o", "repo": "gamma"}"#,
+            "gamma",
+        )
         .unwrap();
     sources
         .add("r2", "github", r#"{"owner": "o", "repo": "beta"}"#, "beta")

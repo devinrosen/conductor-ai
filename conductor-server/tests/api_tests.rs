@@ -4414,7 +4414,15 @@ fn seed_milestone_report(conn: &Connection, tickets: usize) {
         let (run, child) = (format!("run-{label}"), format!("child-{label}"));
         child_of(&child, &run, "completed", at(15), at(25));
         let (review, lint) = (format!("{run}-review"), format!("{child}-lint"));
-        step(&review, &run, "review", "workflow", "completed", at(15), at(25));
+        step(
+            &review,
+            &run,
+            "review",
+            "workflow",
+            "completed",
+            at(15),
+            at(25),
+        );
         step(&lint, &child, "lint", "actor", "completed", at(15), at(20));
         let waited = Some(at(22));
         queue::insert_run_wait(conn, &child, None, "pool", "agent", at(20), waited);
@@ -4424,7 +4432,16 @@ fn seed_milestone_report(conn: &Connection, tickets: usize) {
         let worktree = format!("wt-{label}");
         let (from, to) = (at(31), at(33));
         let workflow = "ticket-to-pr";
-        queue::insert_queue_run(conn, &failed, &worktree, &ticket, workflow, "failed", from, Some(to));
+        queue::insert_queue_run(
+            conn,
+            &failed,
+            &worktree,
+            &ticket,
+            workflow,
+            "failed",
+            from,
+            Some(to),
+        );
         child_of(&failed_child, &failed, "failed", from, to);
         let review = format!("{failed}-review");
         step(&review, &failed, "review", "workflow", "failed", from, to);
@@ -4441,7 +4458,11 @@ fn seed_milestone_report(conn: &Connection, tickets: usize) {
             insert_blocks_edge(conn, &previous, &ticket);
         }
     }
-    queue::insert_hold_log(conn, start + Duration::minutes(5), start + Duration::minutes(8));
+    queue::insert_hold_log(
+        conn,
+        start + Duration::minutes(5),
+        start + Duration::minutes(8),
+    );
 }
 
 #[tokio::test]

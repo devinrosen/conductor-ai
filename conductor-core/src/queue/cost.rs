@@ -267,7 +267,12 @@ pub(crate) mod tests {
             .map(String::from)
             .to_vec();
         let costs = run_costs(&conn, &ids).unwrap();
-        let expected = [("ended", 7.0), ("live", 3.5), ("nothing", 0.0), ("gone", 0.0)];
+        let expected = [
+            ("ended", 7.0),
+            ("live", 3.5),
+            ("nothing", 0.0),
+            ("gone", 0.0),
+        ];
         assert_eq!(costs.len(), expected.len(), "{costs:?}");
         for (id, cost) in expected {
             assert_eq!(costs[id], cost, "{id}");
