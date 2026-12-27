@@ -882,14 +882,50 @@ fn all_tools() -> Vec<Tool> {
              an approved or prepared one can still merge; wait \
              for it to be false to know a paused queue has drained. \
              Refreshes pending/ready first, asking `gh` whether each blocker's PR \
-             merged into its base. Same JSON as `conductor queue status --json`, which always has \
-             every item and no `finished_hidden`.",
-            schema_typed(&[(
-                "all",
-                "boolean",
-                "Return finished (merged, closed, handed_off and cancelled) items too (default false)",
-                false,
-            )]),
+             merged into its base. Same JSON as `conductor queue status --json`, which has \
+             every item unless asked for less, and no `finished_hidden`. `repo` and `base` keep \
+             only those repos' items and that base's (an unknown repo is an error, a base with no \
+             items an empty list), and `in_flight` and `branch_suites` follow them. `brief: true` \
+             returns `runner`, `watch_mode`, `in_flight`, `finished_hidden` and per unfinished \
+             item only `ticket` (`<repo>#<n>`), `state` (as people read it: failed, sign-off, \
+             waiting, not-ready, held, ...), `base_branch`, `pr`, `run_id`, `step`, `step_secs`, \
+             `needs_person`, `reason` (one line, at most 120 characters) and `cost_usd`; use it \
+             when you only need the states.",
+            schema_typed(&[
+                (
+                    "all",
+                    "boolean",
+                    "Return finished (merged, closed, handed_off and cancelled) items too \
+                     (default false); not with `open` or `brief`",
+                    false,
+                ),
+                (
+                    "repo",
+                    "string_list",
+                    "Only the items of these repos: slugs, as an array of strings or \
+                     comma-separated (default: every repo)",
+                    false,
+                ),
+                (
+                    "base",
+                    "string",
+                    "Only the items with this base branch, such as release/1.2.0",
+                    false,
+                ),
+                (
+                    "open",
+                    "boolean",
+                    "Leave out the finished items, as the tool does by default (the CLI's \
+                     `--open`)",
+                    false,
+                ),
+                (
+                    "brief",
+                    "boolean",
+                    "One short object per unfinished item instead of every field (default false)",
+                    false,
+                ),
+            ]),
         ),
         Tool::new(
             "conductor_queue_wait",

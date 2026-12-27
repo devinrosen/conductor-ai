@@ -949,6 +949,21 @@ pub fn add_to_status_json(conn: &Connection, json: &mut serde_json::Value) -> Re
     Ok(())
 }
 
+/// [`add_to_status_json`] with only the bases that `keep` keeps (`queue status --repo` and
+/// `--base`, #4516).
+pub fn add_to_status_json_where(
+    conn: &Connection,
+    json: &mut serde_json::Value,
+    keep: impl Fn(&BranchSuitesStatus) -> bool,
+) -> Result<()> {
+    let rows: Vec<BranchSuitesStatus> = status_rows(conn)?.into_iter().filter(keep).collect();
+    if !rows.is_empty() {
+        json["branch_suites"] = serde_json::to_value(rows)
+            .map_err(|e| ConductorError::InvalidInput(format!("branch suites as JSON: {e}")))?;
+    }
+    Ok(())
+}
+
 /// The first 7 characters of a commit, as messages show it.
 pub fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()

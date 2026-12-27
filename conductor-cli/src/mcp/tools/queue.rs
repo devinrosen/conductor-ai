@@ -17,40 +17,86 @@ pub(super) fn tool_queue_status(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    queue_status(conductor, get_bool_arg(args, "all"), &GhMergeLookup::new())
+    let options = StatusOptions {
+        all: get_bool_arg(args, "all"),
+        open: get_bool_arg(args, "open"),
+        brief: get_bool_arg(args, "brief"),
+        repos: list_arg!(args, "repo"),
+        base: get_arg(args, "base").map(str::to_string),
+    };
+    queue_status(conductor, &options, &GhMergeLookup::new())
+}
+
+/// What `conductor_queue_status` was asked for: the options of `conductor queue status` (#4516).
+#[derive(Debug, Clone, Default)]
+struct StatusOptions {
+    all: bool,
+    /// Accepted for the CLI's `--open`; the tool leaves the finished items out anyway.
+    open: bool,
+    brief: bool,
+    repos: Vec<String>,
+    base: Option<String>,
 }
 
 /// Refresh readiness through `lookup` and return the status JSON `conductor queue status
-/// --json` prints, without the finished items unless `all`, plus `finished_hidden`, how many
-/// were left out.
-fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> CallToolResult {
+/// --json` prints for the same `repo`, `base` and `brief`, without the finished items unless
+/// `all`, plus `finished_hidden`, how many were left out.
+fn queue_status(
+    conductor: &Conductor,
+    options: &StatusOptions,
+    lookup: &dyn MergeLookup,
+) -> CallToolResult {
+    if options.all && (options.open || options.brief) {
+        return tool_err(
+            "`all` returns the finished items, which `open` and `brief` leave out: pass one of them",
+        );
+    }
+    let filter = queue::StatusFilter {
+        repos: options.repos.clone(),
+        base: options.base.clone(),
+        open: !options.all,
+    };
+    // An unknown repo fails before the queue is read.
+    let filter = match filter.resolve(&conductor.conn, &conductor.config) {
+        Ok(filter) => filter,
+        Err(e) => return tool_err(e),
+    };
     let read = queue::refresh_queue(&conductor.conn, &conductor.config, lookup)
         .and_then(|read| Ok((read.entries, read.runner?)));
-    let (mut entries, runner) = match read {
+    let (entries, runner) = match read {
         Ok(read) => read,
         Err(e) => return tool_err(e),
     };
-    let total = entries.len();
-    entries.retain(|e| all || !e.item.state.is_finished());
-    let mode = match conductor
-        .config
-        .current_watch_mode(&conductor.conn, chrono::Utc::now())
-    {
+    let now = chrono::Utc::now();
+    let mode = match conductor.config.current_watch_mode(&conductor.conn, now) {
         Ok(mode) => mode,
         Err(e) => return tool_err(e),
     };
     // Whether an agent handles each item's request (#4473); without it the items are listed all
-    // the same.
-    let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
-        &conductor.conn,
-        &conductor.config,
-        chrono::Utc::now(),
-    );
-    let mut json = queue::status_json_with(&entries, &runner, &mode, &handling);
-    json["finished_hidden"] = (total - entries.len()).into();
-    if let Err(e) = queue::branch_suites::add_to_status_json(&conductor.conn, &mut json) {
-        return tool_err(e);
-    }
+    // the same. The brief form doesn't show it.
+    let handling = if options.brief {
+        Default::default()
+    } else {
+        conductor_core::needs_you::agent_handling_by_item_or_empty(
+            &conductor.conn,
+            &conductor.config,
+            now,
+        )
+    };
+    let view = queue::StatusView {
+        filter,
+        brief: options.brief,
+        count_hidden: true,
+    };
+    let parts = queue::StatusParts {
+        runner: &runner,
+        watch_mode: &mode,
+        handling: &handling,
+    };
+    let json = match view.json(&conductor.conn, entries, &parts, now) {
+        Ok(json) => json,
+        Err(e) => return tool_err(e),
+    };
     match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
@@ -682,7 +728,16 @@ mod tests {
     }
 
     fn status_json(c: &Conductor, all: bool) -> Value {
-        serde_json::from_str(&text(&queue_status(c, all, &NothingMerged))).unwrap()
+        let options = StatusOptions {
+            all,
+            ..Default::default()
+        };
+        status_json_for(c, &options)
+    }
+
+    /// The tool's JSON for `options`.
+    fn status_json_for(c: &Conductor, options: &StatusOptions) -> Value {
+        serde_json::from_str(&text(&queue_status(c, options, &NothingMerged))).unwrap()
     }
 
     /// The repo `alpha` (`r1`) with tickets 1 and 2, in the watch mode `night` and with night's
@@ -2292,5 +2347,120 @@ mod tests {
             !names.iter().any(|name| name.contains("watch")),
             "no MCP tool may set the watch mode: {names:?}"
         );
+    }
+
+    /// [`seeded`] with repo beta too: alpha#1 on main, alpha#2 on release/1.0, beta#3 on main,
+    /// and alpha#7, merged into main.
+    fn two_repos_queued() -> (TestDb, Conductor) {
+        let (file, c) = seeded();
+        insert_test_repo(&c.conn, "r2", "beta", "/tmp/mcp-queue-beta");
+        let at = conductor_core::test_helpers::t0();
+        queue::insert_item_on_base(&c.conn, "r1", "1", "main", at);
+        queue::insert_item_on_base(&c.conn, "r1", "2", "release/1.0", at);
+        queue::insert_item_on_base(&c.conn, "r2", "3", "main", at);
+        queue::insert_merged_ticket(&c.conn, "r1", "7", "main", at);
+        (file, c)
+    }
+
+    /// What `conductor queue status --json --open` prints for the same options.
+    fn cli_status_json(c: &Conductor, options: &StatusOptions) -> Value {
+        use crate::handlers::queue::{render_status, StatusRequest};
+        let filter = queue::StatusFilter {
+            repos: options.repos.clone(),
+            base: options.base.clone(),
+            open: true,
+        };
+        let request = StatusRequest {
+            json: true,
+            all: false,
+            brief: options.brief,
+            filter: filter.resolve(&c.conn, &c.config).unwrap(),
+        };
+        let read = queue::refresh_queue(&c.conn, &c.config, &NothingMerged).unwrap();
+        let mode = c
+            .config
+            .current_watch_mode(&c.conn, chrono::Utc::now())
+            .unwrap();
+        let text = render_status(
+            &c.conn,
+            &c.config,
+            &request,
+            read.entries,
+            &read.runner.unwrap(),
+            &mode,
+            crate::color::Painter::new(false),
+        )
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The `<repo>#<ticket>` of each item, from the full or the brief JSON.
+    fn tickets(json: &Value) -> Vec<String> {
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| match item["repo"].as_str() {
+                Some(repo) => format!("{repo}#{}", item["ticket"].as_str().unwrap()),
+                None => item["ticket"].as_str().unwrap().to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_status_tool_takes_the_cli_options_and_returns_the_same() {
+        let (_f, c) = two_repos_queued();
+        let options = |repos: &[&str], base: Option<&str>, open: bool, brief: bool| {
+            StatusOptions {
+                all: false,
+                open,
+                brief,
+                repos: repos.iter().map(|r| r.to_string()).collect(),
+                base: base.map(str::to_string),
+            }
+        };
+        let cases: [(&[&str], Option<&str>, &[&str]); 5] = [
+            (&[], None, &["alpha#1", "alpha#2", "beta#3"]),
+            (&["beta"], None, &["beta#3"]),
+            (&[], Some("main"), &["alpha#1", "beta#3"]),
+            (&["alpha"], Some("main"), &["alpha#1"]),
+            (&["alpha"], Some("release/9.9"), &[]),
+        ];
+        for (repos, base, expected) in cases {
+            for brief in [false, true] {
+                for open in [false, true] {
+                    let asked = options(repos, base, open, brief);
+                    let mut tool = status_json_for(&c, &asked);
+                    let what = format!("{asked:?}");
+                    assert_eq!(tickets(&tool), expected, "{what}");
+                    // The merged alpha#7 is counted when its repo and base are in scope.
+                    let in_scope = repos.iter().all(|r| *r == "alpha")
+                        && base.is_none_or(|b| b == "main");
+                    assert_eq!(tool["finished_hidden"], usize::from(in_scope), "{what}");
+                    tool.as_object_mut().unwrap().remove("finished_hidden");
+                    assert_eq!(tool, cli_status_json(&c, &asked), "{what}");
+                    if brief {
+                        assert!(tool["items"][0].get("title").is_none(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_tool_refuses_all_with_open_or_brief_and_an_unknown_repo() {
+        let (_f, c) = two_repos_queued();
+        for flag in ["open", "brief"] {
+            let mut asked = args(json!({"all": true}));
+            asked.insert(flag.to_string(), Value::Bool(true));
+            let refused = tool_queue_status(&c, &asked);
+            assert!(err_text(&refused).contains("all"), "{flag}");
+        }
+        let unknown = tool_queue_status(&c, &args(json!({"repo": ["alpha", "nope"]})));
+        assert!(err_text(&unknown).contains("nope"));
+        // A repo can be given as a comma-separated string too.
+        let both = tool_queue_status(&c, &args(json!({"repo": "alpha,beta", "brief": true})));
+        let both: Value = serde_json::from_str(&text(&both)).unwrap();
+        assert_eq!(tickets(&both), ["alpha#1", "alpha#2", "beta#3"]);
     }
 }

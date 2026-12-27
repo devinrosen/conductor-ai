@@ -92,7 +92,7 @@ When the owner is back, start from `conductor queue recap --since <start> --json
 
 ## Before the first wait
 
-1. Call `conductor_queue_status` once. Note the `runner` object (`running`, `pid`, `admission_hold_until`, `pause`, `last_error`), the items in flight and `watch_mode` (`mode`, `until`, `limits`; see [Watch modes](#watch-modes)). Note the time now in RFC 3339, for the report when the owner is back.
+1. Call `conductor_queue_status` once with `brief: true` (and `repo` when you watch only some repos): one short object per unfinished item, with the runner and the watch mode. Note the `runner` object (`running`, `pid`, `admission_hold_until`, `pause`, `last_error`), the items in flight and `watch_mode` (`mode`, `until`, `limits`; see [Watch modes](#watch-modes)). Note the time now in RFC 3339, for the report when the owner is back.
    - When the owner is leaving and the mode is `off`, follow [The session never changes the mode](#the-session-never-changes-the-mode).
 2. Take one usage reading: `conductor usage --json` (`reading.five_hour.used_percentage`, `reading.five_hour.resets_at`, `reading.seven_day.used_percentage`, `age_seconds`). It probes when the last reading is older than 10 minutes.
 3. If no runner is running and items are queued, start it with `conductor_queue_run`.
@@ -201,7 +201,7 @@ A step takes longer than usual for its repo. Note it to the owner with `delayed_
 
 ### `runner_gone`
 
-Items are left to run, but no runner is running. Call `conductor_queue_status` and read `runner.last_error`, then start it with `conductor_queue_run`. If it fails again with the same error, report it instead of restarting it in a loop.
+Items are left to run, but no runner is running. Call `conductor_queue_status` with `brief: true` and read `runner.last_error`, then start it with `conductor_queue_run`. If it fails again with the same error, report it instead of restarting it in a loop.
 
 ### `nothing_to_run`
 
@@ -238,7 +238,7 @@ The same steps work from the CLI:
 | MCP | CLI |
 |---|---|
 | `conductor_queue_wait` (`exit_on`, `repo`, `ignore`, `cost_cap`) | `conductor queue wait --exit-on <events> [--repo <slug>] [--ignore <ticket>] [--cost-cap <usd>] --json` |
-| `conductor_queue_status` | `conductor queue status --json` |
+| `conductor_queue_status` (`brief`, `repo`, `base`) | `conductor queue status --json [--brief] [--repo <slug>] [--base <branch>]` |
 | `conductor_queue_status`'s `watch_mode` | `conductor queue watch-mode` (read only: no mode argument) |
 | `conductor_queue_run` | `conductor queue run` |
 | `conductor_queue_retry` | `conductor queue retry <ticket>` (`merge_again`, `start_over`) |

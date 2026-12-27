@@ -146,6 +146,21 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
     `closed`, `handed_off`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
+- `conductor queue status` shows less when asked (#4516); without these options the text and
+  the JSON are what they always were. `--repo <slug>` (repeat it for more repos) keeps only those
+  repos' items, and an unknown repo is an error. `--base <branch>` keeps only the items with that
+  base branch, such as `release/1.2.0`; a base with no items gives an empty list. `in_flight` and
+  the branch suites (`branch_suites` in the JSON) follow both. `--open` leaves the finished
+  (merged, closed, handed_off and cancelled) items out of `--json`, as the text form already
+  does. `--brief` prints one line per unfinished item below the runner and watch-mode lines: its
+  place, ticket, state, the current step and how long it has been at it, and the reason or
+  question cut to 120 characters. With `--json` it gives `runner`, `watch_mode`, `in_flight` and,
+  per unfinished item, `ticket` (`<repo>#<n>`), `state` (the word the STATE column shows),
+  `base_branch`, `pr`, `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`.
+  `--open` and `--brief` can't be used with `--all`. The `runner` object and `watch_mode` are in
+  every JSON form, and the filters can be combined. `conductor_queue_status` takes the same as
+  `repo`, `base`, `open` and `brief`; `open` changes nothing there, because the tool leaves the
+  finished items out anyway and counts them in `finished_hidden`.
 - `GET /api/queue` of `conductor server run` shows the queue for the iPhone app, from the database
   alone, so `waiting_on` and readiness can lag behind GitHub
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)). It is runkon's view of

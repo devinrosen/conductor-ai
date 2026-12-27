@@ -9,7 +9,7 @@ Usage: conductor queue <COMMAND>
 
 Commands:
   add               Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
-  status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+  status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item
   wait              Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps and which usage hold it has reported, and the wait itself: who started it, what it covers and ignores, and when it returned
   milestone-report  Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
   recap             Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
@@ -90,16 +90,28 @@ Options:
 ## conductor queue status
 
 ```text
-Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item
 
 Usage: conductor queue status [OPTIONS]
 
 Options:
       --json
-          Output JSON: every item, never with color. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when
+          Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or `--brief` leaves some out. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when. The `runner` object and `watch_mode` are in every form
 
       --all
-          Show finished (merged, closed and cancelled) items too; `--json` always has them
+          Show finished (merged, closed and cancelled) items too; `--json` has them unless `--open` or `--brief` is given
+
+      --repo <SLUG>
+          Only the items of this repo; repeat for more repos. `in_flight` and the branch suites follow it. An unknown repo is an error [default: every repo]
+
+      --base <BRANCH>
+          Only the items with this base branch, such as `release/1.2.0`. A base with no items gives an empty list
+
+      --open
+          With `--json`, leave out the finished (merged, closed, handed_off and cancelled) items; the text form already does
+
+      --brief
+          One line per unfinished item: place, ticket, state, the current step and its time, and the reason or question cut to 120 characters. With `--json`, the runner, `watch_mode`, `in_flight` and per item `ticket`, `state`, `base_branch`, `pr`, `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`
 
       --color <WHEN>
           When to color the state. `auto` colors only a terminal and honors `NO_COLOR`; `always` and `never` override both
