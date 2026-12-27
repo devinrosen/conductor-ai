@@ -137,7 +137,9 @@ pub(crate) fn waits_for_place(conn: &Connection, root_run_id: &str) -> Result<bo
     Ok(pool_wait(conn, root_run_id)?.is_some())
 }
 
-/// [`WaitingForSlot`] of the run `root_run_id`.
+/// [`WaitingForSlot`] of the run `root_run_id`. Only the tests read a run's wait this way; the
+/// queue reads it through [`item_slot_wait`].
+#[cfg(test)]
 pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<WaitingForSlot>> {
     let Some(wait) = pool_wait(conn, root_run_id)? else {
         return Ok(None);
