@@ -6,6 +6,7 @@
       "disk_hold": null,
       "items": [
         {
+          "agent_may": null,
           "being_fixed": null,
           "cause": "left_to_run",
           "check": null,
@@ -32,6 +33,7 @@
           "workflow_run_id": "<run gamma#1>"
         },
         {
+          "agent_may": null,
           "being_fixed": null,
           "cause": "left_to_run",
           "check": null,
