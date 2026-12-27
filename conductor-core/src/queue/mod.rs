@@ -103,6 +103,7 @@ pub mod base_check;
 pub mod branch_suites;
 mod change;
 pub mod check;
+mod check_reason;
 mod commands;
 pub(crate) mod cost;
 pub mod display;

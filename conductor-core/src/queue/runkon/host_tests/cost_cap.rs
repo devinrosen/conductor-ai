@@ -115,6 +115,21 @@ fn an_item_over_the_cap_is_parked_after_its_step_and_a_retry_resumes_it_without_
 }
 
 #[test]
+fn the_reason_of_an_item_over_the_cap_is_worded_as_before() {
+    let f = running_at_cost(23.41);
+    crate::test_helpers::set_watch_mode(&f.conn, "night");
+    f.poll();
+    pause_takes_effect(&f, "review");
+    f.poll();
+    assert_eq!(
+        f.reason(1),
+        "its runs cost $23.41, over the cap of $20.00 of watch mode `night`; it stopped before \
+         step `review`, and a person's `conductor queue retry` resumes it from there without \
+         stopping it again at this cap"
+    );
+}
+
+#[test]
 fn an_item_under_the_cap_runs_on_and_a_start_over_forgets_the_cap_that_parked_it() {
     let f = running_at_cost(5.0);
     crate::test_helpers::set_watch_mode(&f.conn, "night");
