@@ -178,6 +178,72 @@ fn a_run_that_ends_without_approval_parks_the_item_with_a_reason() {
     }
 }
 
+#[test]
+fn a_run_that_failed_at_a_check_is_parked_with_the_check_and_its_first_error() {
+    use crate::queue::check_reason::tests::{
+        query_plans_detail, verify_output, Fail, PLAN_ERROR, QUERY_PLANS,
+    };
+
+    let f = Fixture::new(2);
+    f.settle();
+    let run = f.run_of(1);
+    let detail = query_plans_detail(0);
+    let output = verify_output(
+        &[Fail {
+            name: QUERY_PLANS,
+            summary: "exited 1",
+            detail: &detail,
+        }],
+        &["fmt", "clippy"],
+    );
+    assert!(output["context"].as_str().unwrap().len() > 5_000);
+    f.fail_verify(&run, &output);
+
+    // The step it failed at is still recorded beside the reason.
+    let class = crate::workflow::RunClass::Failed {
+        pending_resume: false,
+        reason: "Step failed".into(),
+    };
+    match crate::queue::runner::run_end(&f.conn, &run, "main", class).unwrap() {
+        crate::queue::runner::RunEnd::Failed { failed_step, .. } => {
+            assert_eq!(failed_step.as_deref(), Some("fail-verify"));
+        }
+        _ => panic!("the run failed"),
+    }
+
+    f.settle();
+    let reason = f.reason(1);
+    assert!(
+        reason.starts_with(&format!("{QUERY_PLANS} failed: {PLAN_ERROR}")),
+        "{reason}"
+    );
+    assert!(reason.len() <= 300, "{}", reason.len());
+    assert!(!reason.contains('\n'), "{reason}");
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::Failed));
+}
+
+#[test]
+fn a_reason_that_isnt_about_a_check_is_worded_as_before() {
+    // A step that failed with no verify result in its run.
+    let f = Fixture::new(2);
+    f.settle();
+    let run = f.run_of(1);
+    f.fail_step(
+        &run,
+        "verify",
+        "Script 'verify' exited with code 1\nlint failed",
+        0,
+    );
+    f.settle();
+    assert_eq!(f.reason(1), "failed at verify: lint failed");
+
+    // A merge that conflicts.
+    assert_eq!(
+        crate::queue::after::conflict_reason("main", &["a.rs".into(), "b.rs".into()]),
+        "merging origin/main conflicts in a.rs, b.rs"
+    );
+}
+
 /// End item 1's run as `iterate-pr` does after a person answered its review stop, or its
 /// pushback gate (#3865): a blocking review, then an `iterate-pr` child with the stop, the gate
 /// and the step that posts the acceptance. Returns the ticket run.
