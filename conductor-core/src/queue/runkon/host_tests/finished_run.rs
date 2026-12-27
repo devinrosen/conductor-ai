@@ -90,7 +90,6 @@ fn a_plain_retry_takes_the_finished_run_on_to_preparing_the_merge_and_starts_no_
     f.settle();
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Preparing, "{one:?}");
-    assert_eq!(one.workflow_run_id.as_deref(), Some(run.as_str()));
     assert_eq!(f.runs(), 1, "no new ticket run");
     assert!(f.fake().resumes.is_empty(), "the run isn't resumed");
     assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 1);

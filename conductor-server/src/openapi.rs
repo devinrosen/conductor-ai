@@ -933,7 +933,7 @@ mod tests {
             );
             changes += usize::from(op.method != "get");
         }
-        assert_eq!(changes, 17);
+        assert_eq!(changes, 18);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).

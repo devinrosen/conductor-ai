@@ -116,6 +116,7 @@ conductor-core/src/queue/runkon/host_tests/acceptance/assigned_pools.rs
 conductor-core/src/queue/runkon/host_tests/branch_suites.rs
 conductor-core/src/queue/runkon/host_tests/checks.rs
 conductor-core/src/queue/runkon/host_tests/cost_cap.rs
+conductor-core/src/queue/runkon/host_tests/finished_run.rs
 conductor-core/src/queue/runkon/host_tests/handoffs.rs
 conductor-core/src/queue/runkon/host_tests/merges.rs
 conductor-core/src/queue/runkon/host_tests/prepares.rs
