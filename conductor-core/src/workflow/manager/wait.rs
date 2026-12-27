@@ -36,7 +36,7 @@
 
 use std::time::{Duration, Instant};
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
 use crate::error::{ConductorError, Result};
@@ -274,15 +274,45 @@ pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id, depth) AS (
            WHERE t.depth < 64
          )";
 
-/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
-/// (depth 0 is `:id` itself). Depth-guarded against a cyclic parent chain.
-pub(crate) const ANCESTORS_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
-           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
+/// The ancestors walk, from the runs `$seed` (a `WHERE` clause on `workflow_runs`) selects:
+/// the one definition of [`ANCESTORS_CTE`] and [`ANCESTORS_OF_CTE`]. Depth-guarded against a
+/// cyclic parent chain.
+macro_rules! ancestors_cte {
+    ($seed:literal) => {
+        concat!(
+            "WITH RECURSIVE up(id, parent, depth) AS (
+           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE ",
+            $seed,
+            "
            UNION ALL
            SELECT r.id, r.parent_workflow_run_id, u.depth + 1
            FROM workflow_runs r JOIN up u ON r.id = u.parent
            WHERE u.depth < 64
+         )"
+        )
+    };
+}
+
+/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
+/// (depth 0 is `:id` itself).
+pub(crate) const ANCESTORS_CTE: &str = ancestors_cte!("id = :id");
+
+/// Recursive CTE yielding `tree(root, id, depth)` for each run of the JSON array `:roots` and all
+/// its descendant runs, each row with the root it came from (depth 0 is the root itself).
+/// Depth-guarded against a cyclic parent chain: [`RUN_TREE_CTE`] for many roots.
+pub(crate) const ROOTS_TREE_CTE: &str = "WITH RECURSIVE tree(root, id, depth) AS (
+           SELECT value, value, 0 FROM json_each(:roots)
+           UNION ALL
+           SELECT t.root, r.id, t.depth + 1
+           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+           WHERE t.depth < 64
          )";
+
+/// Recursive CTE yielding `up(id, parent, depth)` for each run of the JSON array `:ids` and each
+/// of its ancestor runs (depth 0 is the run itself): [`ANCESTORS_CTE`] for many runs. A run
+/// shared by two walks comes up twice; the callers read it with `IN`, so that doesn't show.
+pub(crate) const ANCESTORS_OF_CTE: &str =
+    ancestors_cte!("id IN (SELECT value FROM json_each(:ids))");
 
 /// Signs of life in a run tree, from one query so every age shares one `now`.
 #[derive(Debug, Clone, Default)]
@@ -491,21 +521,44 @@ pub(crate) fn preceding_step_output(
     conn: &Connection,
     step: &crate::workflow::WorkflowRunStep,
 ) -> Result<PrecedingOutput> {
-    let output = conn
-        .query_row(
-            &format!(
-                "SELECT {cols}
-                 FROM workflow_run_steps
-                 WHERE workflow_run_id = :run AND position < :pos
-                 ORDER BY position DESC, datetime(started_at) DESC
-                 LIMIT 1",
-                cols = preceding_columns_sql(""),
-            ),
-            named_params![":run": step.workflow_run_id, ":pos": step.position],
-            |row| preceding_from_row(row, 0),
-        )
-        .optional()?;
-    Ok(output.unwrap_or_default())
+    Ok(preceding_step_outputs(conn, &[step])?
+        .remove(&step.id)
+        .unwrap_or_default())
+}
+
+/// [`preceding_step_output`] for many steps in one query: step ID → what the step before it
+/// emitted. A step with none before it gets the default.
+pub(crate) fn preceding_step_outputs(
+    conn: &Connection,
+    steps: &[&crate::workflow::WorkflowRunStep],
+) -> Result<std::collections::HashMap<String, PrecedingOutput>> {
+    if steps.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let gates: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|s| serde_json::json!({"id": s.id, "run": s.workflow_run_id, "pos": s.position}))
+        .collect();
+    let gates = serde_json::Value::Array(gates).to_string();
+    // The step before each: the highest position below its own in its run, the latest started
+    // first among those at one position.
+    let rows: Vec<(String, PrecedingOutput)> = crate::db::query_collect(
+        conn,
+        &format!(
+            "SELECT json_extract(g.value, '$.id'), {cols}
+             FROM json_each(:gates) g
+             JOIN workflow_run_steps p ON p.id = (
+                 SELECT s.id FROM workflow_run_steps s
+                 WHERE s.workflow_run_id = json_extract(g.value, '$.run')
+                   AND s.position < json_extract(g.value, '$.pos')
+                 ORDER BY s.position DESC, datetime(s.started_at) DESC
+                 LIMIT 1)",
+            cols = preceding_columns_sql("p."),
+        ),
+        named_params![":gates": gates],
+        |row| Ok((row.get(0)?, preceding_from_row(row, 1)?)),
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// The seven columns [`preceding_from_row`] reads, of the step table prefixed `prefix` (`""` or
@@ -600,14 +653,42 @@ fn cap_context(context: &str) -> String {
 
 /// The gate steps in `run_id`'s tree that wait for a person ([`waits_for_person_sql`]), each
 /// with its run's workflow name. Oldest first.
+#[cfg(test)]
 pub(crate) fn person_gates_in_tree(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
-    // `+s`: look the steps up by run, not by status (#4339).
-    let in_tree = "s.workflow_run_id IN (SELECT id FROM tree)";
-    let sql = person_gates_query(RUN_TREE_CTE, in_tree, "+s");
-    query_person_gates(conn, &sql, named_params![":root": run_id])
+    Ok(person_gate_steps_in_trees(conn, &[run_id])?
+        .remove(run_id)
+        .unwrap_or_default())
+}
+
+/// [`person_gates_in_tree`] for the trees of many runs in one query: root → its gates, oldest
+/// first. A root with none is absent.
+pub(crate) fn person_gate_steps_in_trees(
+    conn: &Connection,
+    roots: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<(crate::workflow::WorkflowRunStep, String)>>> {
+    let unique = crate::db::unique_ids(roots.iter().copied());
+    let mut out: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
+    if unique.is_empty() {
+        return Ok(out);
+    }
+    let roots = crate::db::json_ids(&unique)?;
+    // Each tree keeps its root, so one query serves them all.
+    let sql = tree_gates_sql("", "");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(named_params![":roots": roots], |row| {
+            let (step, workflow_name, _target_label) = waiting_gate_step_row_mapper(row)?;
+            let root: String = row.get("gate_tree_root")?;
+            Ok((root, step, workflow_name))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (root, step, workflow_name) in rows {
+        out.entry(root).or_default().push((step, workflow_name));
+    }
+    Ok(out)
 }
 
 /// Every gate step that waits for a person ([`waits_for_person_sql`]), in any run outside the
@@ -626,6 +707,28 @@ pub(crate) fn person_gates_outside(
     let outside = "s.workflow_run_id NOT IN (SELECT id FROM skipped)";
     let sql = person_gates_query(cte, outside, "s");
     query_person_gates(conn, &sql, named_params! { ":roots": roots })
+}
+
+/// The one query for the gates that wait for a person in the trees of the JSON array `:roots`
+/// ([`ROOTS_TREE_CTE`]), root → gates, oldest first. `extra_columns` (leading comma) and
+/// `extra_joins` add what a caller reads besides the step, its run's `workflow_name` and
+/// `target_label`, and `gate_tree_root`. The steps are looked up by run, the tree's runs first
+/// (`CROSS JOIN` keeps that order), and not by status (#4339).
+fn tree_gates_sql(extra_columns: &str, extra_joins: &str) -> String {
+    format!(
+        "{ROOTS_TREE_CTE},
+         runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+         SELECT {cols}, r.workflow_name, r.target_label, t.root AS gate_tree_root{extra_columns}
+         FROM runs t
+         CROSS JOIN workflow_run_steps s
+         JOIN workflow_runs r ON r.id = s.workflow_run_id
+         {extra_joins}
+         WHERE s.workflow_run_id = t.id
+           AND {waits}
+         ORDER BY datetime(s.started_at), s.position",
+        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
+        waits = waits_for_person_sql("+s", "r"),
+    )
 }
 
 /// A gate that waits for a person in a run tree, with what [`crate::waits::GateSource`] and the
@@ -652,32 +755,17 @@ pub(crate) fn person_gates_in_trees(
         return Ok(out);
     }
     // The step before a gate, picked as `preceding_step_output` picks it.
-    let sql = format!(
-        "WITH RECURSIVE tree(root, id, depth) AS (
-           SELECT value, value, 0 FROM json_each(:roots)
-           UNION ALL
-           SELECT t.root, r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         ),
-         runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
-         SELECT {cols}, r.workflow_name, r.target_label,
-                t.root AS gate_tree_root, r.started_at AS gate_run_started_at,
-                p.id AS preceding_id, {preceding}
-         FROM runs t
-         JOIN workflow_run_steps s ON s.workflow_run_id = t.id
-         JOIN workflow_runs r ON r.id = s.workflow_run_id
-         LEFT JOIN workflow_run_steps p ON p.id = (
+    let sql = tree_gates_sql(
+        &format!(
+            ", r.started_at AS gate_run_started_at, p.id AS preceding_id, {}",
+            preceding_columns_sql("p.")
+        ),
+        "LEFT JOIN workflow_run_steps p ON p.id = (
            SELECT q.id FROM workflow_run_steps q
            WHERE q.workflow_run_id = s.workflow_run_id AND q.position < s.position
            ORDER BY q.position DESC, datetime(q.started_at) DESC
            LIMIT 1
-         )
-         WHERE {waits}
-         ORDER BY datetime(s.started_at), s.position",
-        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        preceding = preceding_columns_sql("p."),
-        waits = waits_for_person_sql("+s", "r"),
+         )",
     );
     let roots_json = serde_json::json!(roots).to_string();
     let mut stmt = conn.prepare(&sql)?;
@@ -847,35 +935,85 @@ pub(crate) fn waiting_gates_in_tree(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<WaitGateSummary>> {
-    let rows = person_gates_in_tree(conn, run_id)?;
-    let mut gates = Vec::with_capacity(rows.len());
-    for (step, workflow_name) in rows {
-        // A broken lookup must not hide the wait result.
-        let PrecedingOutput {
-            plan_path, context, ..
-        } = preceding_step_output(conn, &step).unwrap_or_else(|e| {
-            tracing::warn!("preceding step lookup failed for step {}: {e}", step.id);
-            PrecedingOutput::default()
-        });
-        gates.push(WaitGateSummary {
-            run_id: step.workflow_run_id.clone(),
-            workflow_name,
-            step_id: step.id.clone(),
-            step_name: step.step_name.clone(),
-            gate_type: gate_type_or_name(&step).to_string(),
-            prompt: step.gate_prompt.clone(),
-            timeout: step.gate_timeout.clone(),
-            options: step
-                .gate_options
-                .as_deref()
-                .map(parse_gate_options)
-                .unwrap_or_default(),
-            plan_path,
-            context,
-            waiting_since: step.started_at.clone(),
-        });
+    Ok(waiting_gates_in_trees(conn, &[run_id])?
+        .remove(run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|gate| gate.summary)
+        .collect())
+}
+
+/// A gate [`waiting_gates_in_trees`] found: its summary, its step and what the step before it
+/// emitted, which classifying the gate reads.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitingTreeGate {
+    pub summary: WaitGateSummary,
+    pub step: crate::workflow::WorkflowRunStep,
+    pub preceding: PrecedingOutput,
+}
+
+/// [`waiting_gates_in_tree`] for the trees of many runs: root → its gates, oldest first, each
+/// with its step and the output of the step before it. Two queries, however many trees and
+/// gates. A root with no gate is absent.
+pub(crate) fn waiting_gates_in_trees(
+    conn: &Connection,
+    roots: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<WaitingTreeGate>>> {
+    let rows = person_gate_steps_in_trees(conn, roots)?;
+    let steps: Vec<&crate::workflow::WorkflowRunStep> =
+        rows.values().flatten().map(|(step, _)| step).collect();
+    // A broken lookup must not hide the wait result.
+    let preceding = preceding_step_outputs(conn, &steps).unwrap_or_else(|e| {
+        tracing::warn!("preceding step lookup failed for the waiting gates: {e}");
+        std::collections::HashMap::new()
+    });
+    Ok(rows
+        .into_iter()
+        .map(|(root, gates)| {
+            let gates = gates
+                .into_iter()
+                .map(|(step, workflow_name)| {
+                    // A step in two trees is in `rows` twice: the output is cloned for each.
+                    let output = preceding.get(&step.id).cloned().unwrap_or_default();
+                    WaitingTreeGate {
+                        summary: gate_summary(&step, workflow_name, output.clone()),
+                        step,
+                        preceding: output,
+                    }
+                })
+                .collect();
+            (root, gates)
+        })
+        .collect())
+}
+
+/// The summary of the waiting gate `step` of a run of `workflow_name`, given the output of the
+/// step before it.
+fn gate_summary(
+    step: &crate::workflow::WorkflowRunStep,
+    workflow_name: String,
+    preceding: PrecedingOutput,
+) -> WaitGateSummary {
+    let PrecedingOutput {
+        plan_path, context, ..
+    } = preceding;
+    WaitGateSummary {
+        run_id: step.workflow_run_id.clone(),
+        workflow_name,
+        step_id: step.id.clone(),
+        step_name: step.step_name.clone(),
+        gate_type: gate_type_or_name(step).to_string(),
+        prompt: step.gate_prompt.clone(),
+        timeout: step.gate_timeout.clone(),
+        options: step
+            .gate_options
+            .as_deref()
+            .map(parse_gate_options)
+            .unwrap_or_default(),
+        plan_path,
+        context,
+        waiting_since: step.started_at.clone(),
     }
-    Ok(gates)
 }
 
 /// The gates an answer to `run_id` can be meant for: those waiting in its run tree, oldest

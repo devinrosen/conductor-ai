@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use rusqlite::{named_params, Connection};
 
 use crate::error::Result;
-use crate::workflow::RUN_TREE_CTE;
+use crate::workflow::{ROOTS_TREE_CTE, RUN_TREE_CTE};
 
-use super::run_gate::root_run_id;
+use super::run_gate::roots_of;
 use super::source::WaitSource;
 use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
@@ -64,19 +64,26 @@ pub(super) fn pending_questions(
             crate::db::query_collect(conn, &sql, named_params! { ":root": root }, map)?
         }
     };
-    rows.into_iter()
+    // The roots of every owner, in one query.
+    let owners: Vec<&str> = rows
+        .iter()
+        .filter_map(|(_, _, owner)| owner.as_deref())
+        .collect();
+    let roots = roots_of(conn, &owners)?;
+    Ok(rows
+        .into_iter()
         .map(|(agent_run_id, created_at, owner)| {
             let subject = match owner {
                 Some(run_id) => Subject::Run {
-                    id: root_run_id(conn, &run_id)?,
+                    id: roots.get(&run_id).cloned().unwrap_or(run_id),
                 },
                 None => Subject::AgentRun {
                     id: agent_run_id.clone(),
                 },
             };
-            Ok(question(subject, agent_run_id, created_at))
+            question(subject, agent_run_id, created_at)
         })
-        .collect()
+        .collect())
 }
 
 /// The oldest pending question in the tree of each of the runs `roots`, by root, as
@@ -91,13 +98,8 @@ pub(crate) fn first_questions_in_trees(
         return Ok(out);
     }
     // The owner as in `pending_questions`, and the root of its tree as `root_run_id` finds it.
-    let sql = "WITH RECURSIVE tree(root, id, depth) AS (
-           SELECT value, value, 0 FROM json_each(:roots)
-           UNION ALL
-           SELECT t.root, r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         ),
+    let sql = format!(
+        "{ROOTS_TREE_CTE},
          asked(agent_run_id, created_at, request_id, owner) AS (
            SELECT a.id, f.created_at, f.id,
                   (SELECT ws.workflow_run_id FROM workflow_run_steps ws
@@ -128,11 +130,12 @@ pub(crate) fn first_questions_in_trees(
          JOIN asked q ON q.agent_run_id = ws.child_run_id
          LEFT JOIN owner_root o ON o.owner = q.owner
          GROUP BY t.root, q.request_id
-         ORDER BY datetime(q.created_at), q.request_id";
+         ORDER BY datetime(q.created_at), q.request_id"
+    );
     type Row = (String, String, String, Option<String>, Option<String>);
     let roots_json = serde_json::json!(roots).to_string();
     let rows: Vec<Row> =
-        crate::db::query_collect(conn, sql, named_params! { ":roots": roots_json }, |r| {
+        crate::db::query_collect(conn, &sql, named_params! { ":roots": roots_json }, |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
     for (root, agent_run_id, created_at, owner, owner_root) in rows {

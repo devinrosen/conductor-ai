@@ -5,13 +5,13 @@ use runkon_stats::Interval;
 use rusqlite::{named_params, OptionalExtension};
 
 use crate::config::Config;
-use crate::db::{query_collect, sql_placeholders};
+use crate::db::{query_by_ids, query_collect, sql_placeholders};
 use crate::error::{ConductorError, Result};
 
 use super::helpers::{
     row_to_conductor_run, row_to_workflow_run, row_to_workflow_step, waiting_gate_step_row_mapper,
 };
-use super::wait::RUN_TREE_CTE;
+use super::wait::{ANCESTORS_OF_CTE, RUN_TREE_CTE};
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, FAILED_OR_STOPPED_SQL, RUN_COLUMNS,
     STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL,
@@ -163,7 +163,7 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
 fn fill_stop_reason(run: &mut ConductorWorkflowRun, chain_reason: Option<String>) {
     match run.status {
         WorkflowRunStatus::Stopped => {
-            run.stop_reason = super::failure_chain::first_nonempty([run.error.as_deref()])
+            run.stop_reason = own_stop_reason(run)
                 .map(String::from)
                 .or(chain_reason)
                 .or_else(|| Some(super::failure_chain::DEFAULT_STOP_REASON.to_string()));
@@ -181,14 +181,18 @@ fn fill_stop_reason(run: &mut ConductorWorkflowRun, chain_reason: Option<String>
     }
 }
 
+/// The reason a `Stopped` run gives itself: its own `error`, when it has one. The one rule
+/// [`fill_stop_reason`] and [`needs_chain_reason`] share.
+fn own_stop_reason(run: &ConductorWorkflowRun) -> Option<&str> {
+    super::failure_chain::first_nonempty([run.error.as_deref()])
+}
+
 /// Whether [`fill_stop_reason`] reads `run`'s failure chain: a `Failed` run, or a `Stopped` one
 /// whose own `error` gives no reason.
 fn needs_chain_reason(run: &ConductorWorkflowRun) -> bool {
     match run.status {
         WorkflowRunStatus::Failed => true,
-        WorkflowRunStatus::Stopped => {
-            super::failure_chain::first_nonempty([run.error.as_deref()]).is_none()
-        }
+        WorkflowRunStatus::Stopped => own_stop_reason(run).is_none(),
         _ => false,
     }
 }
@@ -254,6 +258,44 @@ pub(crate) fn get_workflow_run_unenriched(
             row_to_conductor_run,
         )
         .optional()?)
+}
+
+/// [`get_workflow_run_unenriched`] for many runs in one query: run ID → run. An ID with no run is
+/// absent. For a caller that reads only the runs' own columns.
+pub(crate) fn get_workflow_runs_unenriched(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, ConductorWorkflowRun>> {
+    let runs = query_by_ids(
+        conn,
+        &format!(
+            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE id IN (SELECT value FROM json_each(:ids))"
+        ),
+        ids,
+        row_to_conductor_run,
+    )?;
+    Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
+}
+
+/// The runs of `ids` and each of their ancestors, up to the 64 above a run, in one query
+/// (#4494): run ID → run. An ID with no run is absent. For a caller that reads only the runs'
+/// own columns and follows `parent_workflow_run_id` up in the map.
+pub(crate) fn get_runs_with_ancestors(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, ConductorWorkflowRun>> {
+    let runs = query_by_ids(
+        conn,
+        &format!(
+            "{ANCESTORS_OF_CTE}
+             SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE id IN (SELECT id FROM up)"
+        ),
+        ids,
+        row_to_conductor_run,
+    )?;
+    Ok(runs.into_iter().map(|run| (run.id.clone(), run)).collect())
 }
 
 /// Every run of the tree of `root` (the root and its descendants) in one query, unenriched
@@ -537,7 +579,7 @@ pub fn get_last_failed_step(
 
 /// [`get_last_failed_step`] for many runs in one query: run ID → its last failed or stopped step.
 /// A run with none is absent.
-pub(super) fn get_last_failed_steps(
+pub(crate) fn get_last_failed_steps(
     conn: &Connection,
     run_ids: &[String],
 ) -> Result<HashMap<String, WorkflowRunStep>> {
@@ -711,6 +753,27 @@ fn fetch_steps_for_runs_filtered(
             .push(step);
     }
     Ok(map)
+}
+
+/// [`get_step_by_id`] for many steps in one query: step ID → step. An ID with no step is absent.
+pub(crate) fn get_steps_by_ids(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, WorkflowRunStep>> {
+    let steps = query_by_ids(
+        conn,
+        &format!(
+            "{} \
+                 WHERE s.id IN (SELECT value FROM json_each(:ids))",
+            *STEP_SELECT_EXPANDED
+        ),
+        ids,
+        row_to_workflow_step,
+    )?;
+    Ok(steps
+        .into_iter()
+        .map(|step| (step.id.clone(), step))
+        .collect())
 }
 
 pub fn get_step_by_id(conn: &Connection, step_id: &str) -> Result<Option<WorkflowRunStep>> {

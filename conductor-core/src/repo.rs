@@ -310,6 +310,27 @@ impl<'a> RepoManager<'a> {
             .map_err(repo_not_found(id))
     }
 
+    /// [`Self::get_by_id`] for many repos in one query: repo ID → repo. An unknown ID is absent.
+    pub fn get_by_ids(&self, ids: &[&str]) -> Result<std::collections::HashMap<String, Repo>> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let placeholders = crate::db::sql_placeholders(ids.len());
+        let repos = query_collect(
+            self.conn,
+            &format!("{REPO_SELECT} WHERE id IN ({placeholders})"),
+            rusqlite::params_from_iter(ids.iter()),
+            row_to_repo,
+        )?;
+        Ok(repos
+            .into_iter()
+            .map(|r| {
+                let r = r.enrich(self.config);
+                (r.id.clone(), r)
+            })
+            .collect())
+    }
+
     pub fn get_by_slug(&self, slug: &str) -> Result<Repo> {
         self.conn
             .query_row(

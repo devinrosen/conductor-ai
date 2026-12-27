@@ -7,22 +7,27 @@
 //!
 //! It lives outside [`crate::waits`], which stays free of conductor types.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{AgentManager, FeedbackRequest};
+use crate::agent::{AgentManager, AgentRun, FeedbackRequest};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::queue::watch::{current_mode, handling_in_mode, AgentHandling, WatchModeStatus};
-use crate::queue::{self, QueueItemSource};
-use crate::repo::RepoManager;
+use crate::queue::store::Row;
+use crate::queue::watch::{
+    current_mode, handling_with_items, AgentHandling, KnownGateReasons, WatchModeStatus,
+};
+use crate::queue::{self, QueueItem, QueueItemSource};
+use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{
     collect_waits, try_collect_waits, AgentQuestionSource, GateSource, PersonRequest,
     PersonRequestKind, ResourceWait, Subject, Wait, WaitSource,
 };
+use crate::workflow::ConductorWorkflowRun;
 use crate::worktree::{Worktree, WorktreeManager};
 
 /// Every open person request, oldest first.
@@ -161,14 +166,23 @@ pub struct RequestAbout {
 /// Every person request [`collect_waits`] gives, claimed ones included, each with what it is
 /// about. Reads the database only. A lookup for `about` that fails is logged and leaves its
 /// fields `null`, so one stale row can't fail the list.
+///
+/// It reads what it needs in one query per kind of row, however many items, runs and requests
+/// there are (#4494), and the queue's open items once for all its parts.
 pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
-    needs_you_and_resources(conn, config).map(|(needs, _)| needs)
+    needs_you_at(
+        conn,
+        config,
+        chrono::Utc::now(),
+        &crate::process_utils::pid_is_alive,
+    )
 }
 
 /// The kind of every request [`needs_you`] lists, in its order, without looking up what each is
 /// about. Unlike [`needs_you`] it fails when any source fails, so a count is never too low.
 pub fn open_request_kinds(conn: &Connection, config: &Config) -> Result<Vec<PersonRequestKind>> {
-    Ok(gather(conn, config, try_collect_waits)?
+    Ok(read_open(conn, config, try_collect_waits)?
+        .waits
         .into_iter()
         .filter_map(|(_, wait)| match wait {
             Wait::Person(request) => Some(request.kind),
@@ -180,7 +194,8 @@ pub fn open_request_kinds(conn: &Connection, config: &Config) -> Result<Vec<Pers
 /// [`collect_waits`] or [`try_collect_waits`].
 type Collect = fn(&Connection, &[&dyn WaitSource]) -> Result<Vec<(Subject, Wait)>>;
 
-/// The waits of every source a person's list is made of.
+/// The waits of every source a person's list is made of, resource waits included: the whole
+/// `queue status` read of the queue items.
 fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(Subject, Wait)>> {
     let item_source = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
@@ -193,6 +208,93 @@ fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(S
             &queue::branch_suites::HoldSource,
         ],
     )
+}
+
+/// [`gather`]'s person requests, without what only a resource wait needs: the queue items give
+/// only their requests ([`QueueItemSource::requests_only`]). `rows` are the queue's open items,
+/// which the gate source and the queue items source then don't read again.
+fn gather_requests(
+    conn: &Connection,
+    config: &Config,
+    collect: Collect,
+    rows: Option<&[Row]>,
+    reasons: &RefCell<KnownGateReasons>,
+) -> Result<Vec<(Subject, Wait)>> {
+    let gate_source = OpenGateSource { rows };
+    let item_source = QueueItemSource::requests_only(config, rows, reasons);
+    // The same order as `gather`'s.
+    collect(
+        conn,
+        &[
+            &gate_source,
+            &item_source,
+            &AgentQuestionSource,
+            &queue::branch_suites::HoldSource,
+        ],
+    )
+}
+
+/// What a person's list is made of, and what its sources read on the way, so its readers don't
+/// read it again.
+#[derive(Default)]
+struct Open {
+    /// The waits of the sources, in their order.
+    waits: Vec<(Subject, Wait)>,
+    /// The queue's open items by ID, when they could be read.
+    live: Option<HashMap<String, QueueItem>>,
+    /// The reasons of the gates the queue items source read with them.
+    reasons: KnownGateReasons,
+}
+
+/// The queue's open items, then [`gather_requests`] over them.
+fn read_open(conn: &Connection, config: &Config, collect: Collect) -> Result<Open> {
+    let rows = open_rows(conn);
+    let reasons = RefCell::new(KnownGateReasons::new());
+    let waits = gather_requests(conn, config, collect, rows.as_deref(), &reasons)?;
+    Ok(Open {
+        waits,
+        live: items_of(rows),
+        reasons: reasons.into_inner(),
+    })
+}
+
+/// [`GateSource`], with the queue's open items read already when `rows` is given.
+struct OpenGateSource<'a> {
+    rows: Option<&'a [Row]>,
+}
+
+impl WaitSource for OpenGateSource<'_> {
+    fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
+        match self.rows {
+            Some(rows) => {
+                let live: Vec<String> = rows
+                    .iter()
+                    .flat_map(|row| [&row.view.workflow_run_id, &row.view.merge_run_id])
+                    .flatten()
+                    .cloned()
+                    .collect();
+                crate::waits::gate_waits(conn, &live)
+            }
+            None => GateSource.waits(conn),
+        }
+    }
+}
+
+/// The queue's open items, read once for every part of a person's list. `None` when they can't
+/// be read: then each part reads them itself, and fails or is left out as it would alone.
+fn open_rows(conn: &Connection) -> Option<Vec<Row>> {
+    match queue::store::Stores::on(conn).and_then(|stores| stores.open_rows(conn)) {
+        Ok(rows) => Some(rows),
+        Err(e) => {
+            tracing::debug!("reading the queue's open items for the list failed: {e}");
+            None
+        }
+    }
+}
+
+/// `rows`' items by ID.
+fn items_of(rows: Option<Vec<Row>>) -> Option<HashMap<String, QueueItem>> {
+    rows.map(|rows| queue::store::items_by_id(rows.into_iter().map(|row| row.view)))
 }
 
 /// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
@@ -217,7 +319,9 @@ pub fn needs_you_at(
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<NeedsYou> {
-    needs_you_and_resources_at(conn, config, now, alive).map(|(needs, _)| needs)
+    let mode = current_mode(conn, &config.watch_modes(), now)?;
+    let open = read_open(conn, config, collect_waits)?;
+    Ok(entries_of(conn, config, &mode, open, now, alive).0)
 }
 
 /// [`needs_you_and_resources`] at `now`, `alive` deciding whether a recorded wait's process is
@@ -229,8 +333,11 @@ pub fn needs_you_and_resources_at(
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<(NeedsYou, Vec<ResourceWait>)> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
-    let waits = gather(conn, config, collect_waits)?;
-    Ok(entries_of(conn, config, &mode, waits, now, alive))
+    let open = Open {
+        waits: gather(conn, config, collect_waits)?,
+        ..Open::default()
+    };
+    Ok(entries_of(conn, config, &mode, open, now, alive))
 }
 
 /// [`needs_you_at`], but it fails when any source fails, so a request is never missing from it:
@@ -254,28 +361,30 @@ pub fn try_needs_you_in_mode(
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<NeedsYou> {
-    let waits = gather(conn, config, try_collect_waits)?;
-    Ok(entries_of(conn, config, mode, waits, now, alive).0)
+    let open = read_open(conn, config, try_collect_waits)?;
+    Ok(entries_of(conn, config, mode, open, now, alive).0)
 }
 
 /// The person requests of `waits`, each with what it is about and its handling, and the resource
 /// waits. A handling that can't be read is logged and gives the person's, so a request is never
-/// hidden.
+/// hidden. `open` has what the caller read already: the queue's open items and the gates' reasons.
 fn entries_of(
     conn: &Connection,
     config: &Config,
     mode: &WatchModeStatus,
-    waits: Vec<(Subject, Wait)>,
+    mut open: Open,
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> (NeedsYou, Vec<ResourceWait>) {
-    let (people, resources) = split_waits(waits);
-    let handlings = handlings(conn, config, mode, &people, now, alive);
+    let (people, resources) = split_waits(std::mem::take(&mut open.waits));
+    let handlings = handlings(conn, config, mode, &people, now, alive, &open);
+    let abouts = abouts(conn, config, &people, open.live.as_ref());
     let requests = people
         .into_iter()
         .zip(handlings)
-        .map(|(request, handling)| NeedsYouEntry {
-            about: about(conn, config, &request),
+        .zip(abouts)
+        .map(|((request, handling), about)| NeedsYouEntry {
+            about,
             request,
             handling,
         })
@@ -304,9 +413,19 @@ fn try_handlings(
     requests: &[PersonRequest],
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
+    open: &Open,
 ) -> Result<Vec<AgentHandling>> {
     let refs: Vec<&PersonRequest> = requests.iter().collect();
-    handling_in_mode(conn, config, mode, &refs, now, alive)
+    handling_with_items(
+        conn,
+        config,
+        mode,
+        &refs,
+        now,
+        alive,
+        open.live.as_ref(),
+        &open.reasons,
+    )
 }
 
 /// The handling of each of `requests`, or the person's for each when it can't be read.
@@ -317,8 +436,9 @@ fn handlings(
     requests: &[PersonRequest],
     now: chrono::DateTime<chrono::Utc>,
     alive: &dyn Fn(u32) -> bool,
+    open: &Open,
 ) -> Vec<AgentHandling> {
-    match try_handlings(conn, config, mode, requests, now, alive) {
+    match try_handlings(conn, config, mode, requests, now, alive, open) {
         Ok(handlings) => handlings,
         Err(e) => {
             tracing::warn!("reading whether an agent handles each request failed: {e}");
@@ -333,9 +453,10 @@ pub fn agent_handling_by_item(
     conn: &Connection,
     config: &Config,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<std::collections::HashMap<String, AgentHandling>> {
+) -> Result<HashMap<String, AgentHandling>> {
     let mode = current_mode(conn, &config.watch_modes(), now)?;
-    let (requests, _) = split_waits(gather(conn, config, try_collect_waits)?);
+    let mut open = read_open(conn, config, try_collect_waits)?;
+    let (requests, _) = split_waits(std::mem::take(&mut open.waits));
     let handlings = try_handlings(
         conn,
         config,
@@ -343,6 +464,7 @@ pub fn agent_handling_by_item(
         &requests,
         now,
         &crate::process_utils::pid_is_alive,
+        &open,
     )?;
     Ok(requests
         .iter()
@@ -360,35 +482,35 @@ pub fn agent_handling_by_item_or_empty(
     conn: &Connection,
     config: &Config,
     now: chrono::DateTime<chrono::Utc>,
-) -> std::collections::HashMap<String, AgentHandling> {
+) -> HashMap<String, AgentHandling> {
     agent_handling_by_item(conn, config, now).unwrap_or_else(|e| {
         tracing::warn!("reading whether an agent handles each item failed: {e}");
         Default::default()
     })
 }
 
-/// What `request` is about, from its subject.
-fn about(conn: &Connection, config: &Config, request: &PersonRequest) -> RequestAbout {
-    match &request.subject {
-        Subject::QueueItem { id } => queue_item_about(conn, id, request.asker.as_ref()),
-        Subject::Run { id } => run_about(conn, config, id),
-        Subject::AgentRun { id } => agent_run_about(conn, config, id),
-        Subject::Branch { repo_id, .. } => branch_about(conn, config, repo_id),
-    }
+/// What each of `requests` is about, in their order, from their subjects: each kind of row is
+/// read in one query for all of them ([`AboutRows`]).
+fn abouts(
+    conn: &Connection,
+    config: &Config,
+    requests: &[PersonRequest],
+    live: Option<&HashMap<String, QueueItem>>,
+) -> Vec<RequestAbout> {
+    let wants: Vec<(&Subject, Option<&Subject>)> = requests
+        .iter()
+        .map(|request| (&request.subject, request.asker.as_ref()))
+        .collect();
+    let rows = AboutRows::load(conn, config, &wants, live);
+    requests.iter().map(|request| rows.about(request)).collect()
 }
 
-/// A base branch's request is about its repo, and the run that failed last (#4491).
-fn branch_about(conn: &Connection, config: &Config, repo_id: &str) -> RequestAbout {
-    let repo = found(
-        "repo",
-        repo_id,
-        RepoManager::new(conn, config).get_by_id(repo_id).map(Some),
-    );
-    RequestAbout {
-        repo: repo.map(|r| r.slug),
-        workflow: Some(queue::branch_suites::WORKFLOW.to_string()),
-        ..RequestAbout::default()
-    }
+/// What `request` is about, from its subject.
+#[cfg(test)]
+fn about(conn: &Connection, config: &Config, request: &PersonRequest) -> RequestAbout {
+    abouts(conn, config, std::slice::from_ref(request), None)
+        .pop()
+        .unwrap_or_default()
 }
 
 /// The command that answers a held base branch: run its suites again after a fix. `None` when
@@ -428,18 +550,23 @@ fn found<T>(what: &str, id: &str, result: Result<Option<T>>) -> Option<T> {
     }
 }
 
+/// A batch lookup's rows by ID, or none when it failed (logged): a failed lookup leaves the
+/// fields `null`, as [`found`] does for one row.
+fn batch<T>(what: &str, result: Result<HashMap<String, T>>) -> HashMap<String, T> {
+    result.unwrap_or_else(|e| {
+        tracing::warn!("looking up the {what} of the requests failed: {e}");
+        HashMap::new()
+    })
+}
+
+/// `rows` by their IDs.
+fn by_id<T>(rows: Vec<T>, id: impl Fn(&T) -> String) -> HashMap<String, T> {
+    rows.into_iter().map(|row| (id(&row), row)).collect()
+}
+
 /// `s`, or `None` when it is empty.
 fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
-}
-
-fn workflow_name(conn: &Connection, run_id: &str) -> Option<String> {
-    found(
-        "workflow run",
-        run_id,
-        crate::workflow::get_workflow_run(conn, run_id),
-    )
-    .map(|run| run.workflow_name.clone())
 }
 
 /// A queue item's request is about its ticket, and the run that asks: the gate's run (the
@@ -449,207 +576,340 @@ pub(crate) fn queue_item_about(
     item_id: &str,
     asker: Option<&Subject>,
 ) -> RequestAbout {
-    let Some(item) = found("queue item", item_id, queue::find_item(conn, item_id)) else {
-        return RequestAbout::default();
+    let subject = Subject::QueueItem {
+        id: item_id.to_string(),
     };
-    let run_id = match asker {
-        Some(Subject::Run { id }) => Some(id.clone()),
-        _ => item.merge_run_id.clone().or(item.workflow_run_id.clone()),
-    };
-    let workflow = run_id
-        .as_deref()
-        .and_then(|id| workflow_name(conn, id))
-        .or_else(|| non_empty(item.workflow.clone()));
-    RequestAbout {
-        repo: non_empty(item.repo_slug),
-        ticket: non_empty(item.ticket_source_id),
-        title: non_empty(item.ticket_title),
-        url: non_empty(item.ticket_url),
-        workflow,
-        run_id,
-        pr_number: item.pr_number.and_then(|n| u64::try_from(n).ok()),
-    }
+    // A queue item's about reads no config.
+    let config = Config::default();
+    AboutRows::load(conn, &config, &[(&subject, asker)], None).queue_item(item_id, asker)
 }
 
 /// A run's request is about the run, its ticket (the run's, else its worktree's) and its repo.
 pub(crate) fn run_about(conn: &Connection, config: &Config, run_id: &str) -> RequestAbout {
-    let run = found(
-        "workflow run",
-        run_id,
-        crate::workflow::get_workflow_run(conn, run_id),
-    );
-    let mut about = RequestAbout {
-        run_id: Some(run_id.to_string()),
-        ..RequestAbout::default()
+    let subject = Subject::Run {
+        id: run_id.to_string(),
     };
-    let Some(run) = run else {
-        return about;
-    };
-    about.workflow = non_empty(run.workflow_name.clone());
-    about.pr_number = run
-        .inputs
-        .get("pr_number")
-        .and_then(|n| n.trim().parse::<u64>().ok());
-    fill_place(
-        conn,
-        config,
-        &mut about,
-        run.worktree_id.as_deref(),
-        run.ticket_id.as_deref(),
-        run.repo_id.as_deref(),
-    );
-    about
+    AboutRows::load(conn, config, &[(&subject, None)], None).run(run_id)
 }
 
-/// [`run_about`] for each of `run_ids`, read in one query: the same ticket (the run's, else its
-/// worktree's) and repo (the run's, else the worktree's, else the ticket's). `config` is
-/// [`run_about`]'s, which reads no setting. A query that fails is logged and leaves the fields
-/// `null`, as [`run_about`] does for a run it can't read.
+/// [`run_about`] for each of `run_ids`, read together: the rows of all of them in one query per
+/// kind, by the same [`AboutRows`] as every other `about`, so there is one rule for the ticket
+/// (the run's, else its worktree's) and the repo (the run's, else the worktree's, else the
+/// ticket's). A query that fails is logged and leaves the fields `null`, as [`run_about`] does
+/// for a run it can't read.
 pub(crate) fn runs_about(
     conn: &Connection,
-    _config: &Config,
+    config: &Config,
     run_ids: &[&str],
 ) -> HashMap<String, RequestAbout> {
-    let mut found: HashMap<String, RequestAbout> = run_ids
-        .iter()
-        .map(|id| {
-            let about = RequestAbout {
-                run_id: Some(id.to_string()),
-                ..RequestAbout::default()
-            };
-            (id.to_string(), about)
-        })
+    let subjects: Vec<Subject> = crate::db::unique_ids(run_ids.iter().copied())
+        .into_iter()
+        .map(|id| Subject::Run { id: id.to_string() })
         .collect();
-    if found.is_empty() {
-        return found;
+    if subjects.is_empty() {
+        return HashMap::new();
     }
-    if let Err(e) = read_runs_about(conn, &mut found) {
-        tracing::warn!("looking up {} workflow runs failed: {e}", found.len());
-        for (id, about) in found.iter_mut() {
-            *about = RequestAbout {
-                run_id: Some(id.clone()),
-                ..RequestAbout::default()
-            };
-        }
-    }
-    found
+    let wants: Vec<(&Subject, Option<&Subject>)> =
+        subjects.iter().map(|subject| (subject, None)).collect();
+    let rows = AboutRows::load(conn, config, &wants, None);
+    run_ids
+        .iter()
+        .map(|id| (id.to_string(), rows.run(id)))
+        .collect()
 }
 
-/// Fill `found`, keyed by run id, from the runs, their worktrees, tickets and repos.
-fn read_runs_about(
-    conn: &Connection,
-    found: &mut HashMap<String, RequestAbout>,
-) -> rusqlite::Result<()> {
-    let ids: Vec<&str> = found.keys().map(String::as_str).collect();
-    let ids = serde_json::json!(ids).to_string();
-    let mut stmt = conn.prepare_cached(
-        "SELECT r.id, r.workflow_name, r.inputs, t.id, t.source_id, t.title, t.url, p.slug
-         FROM json_each(:ids) j
-         CROSS JOIN workflow_runs r ON r.id = j.value
-         LEFT JOIN worktrees w ON w.id = r.worktree_id
-         LEFT JOIN tickets t ON t.id = COALESCE(r.ticket_id, w.ticket_id)
-         LEFT JOIN repos p ON p.id = COALESCE(r.repo_id, w.repo_id, t.repo_id)",
-    )?;
-    let rows = stmt.query_map(rusqlite::named_params! { ":ids": ids }, |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, workflow, inputs, ticket_id, source_id, title, url, slug) = row?;
-        let Some(about) = found.get_mut(&id) else {
-            continue;
+/// The worktree, ticket and repo a run or agent run names itself, any of them unknown.
+type Place = (Option<String>, Option<String>, Option<String>);
+
+/// What the `about` of a list of requests reads, each kind of row in one query for all of them:
+/// item ID, run ID, … → row. A row that isn't there, or whose lookup failed (logged), is absent,
+/// and leaves its fields `null`.
+#[derive(Default)]
+struct AboutRows {
+    items: HashMap<String, QueueItem>,
+    runs: HashMap<String, ConductorWorkflowRun>,
+    agent_runs: HashMap<String, AgentRun>,
+    worktrees: HashMap<String, Worktree>,
+    tickets: HashMap<String, Ticket>,
+    repos: HashMap<String, Repo>,
+}
+
+impl AboutRows {
+    /// The rows the subjects of `wants`, each with its asker, are about. `live` are the queue's
+    /// open items by ID, when the caller read them already.
+    fn load(
+        conn: &Connection,
+        config: &Config,
+        wants: &[(&Subject, Option<&Subject>)],
+        live: Option<&HashMap<String, QueueItem>>,
+    ) -> Self {
+        let mut rows = AboutRows::default();
+
+        // The queue items: the open ones in one read, any other (finished since) by itself.
+        let item_ids =
+            crate::db::unique_ids(wants.iter().filter_map(|(subject, _)| match subject {
+                Subject::QueueItem { id } => Some(id.as_str()),
+                _ => None,
+            }));
+        if !item_ids.is_empty() {
+            let read;
+            let live = match live {
+                Some(live) => Some(live),
+                None => match queue::store::live_items_by_id(conn) {
+                    Ok(items) => {
+                        read = items;
+                        Some(&read)
+                    }
+                    Err(e) => {
+                        tracing::warn!("looking up the queue items of the requests failed: {e}");
+                        None
+                    }
+                },
+            };
+            for id in item_ids {
+                let item = match live.and_then(|live| live.get(id)) {
+                    Some(item) => Some(item.clone()),
+                    None => found("queue item", id, queue::find_item(conn, id)),
+                };
+                if let Some(item) = item {
+                    rows.items.insert(id.to_string(), item);
+                }
+            }
+        }
+
+        // The runs: the one a queue item's request is about, and each run's own.
+        let run_ids: Vec<String> = wants
+            .iter()
+            .filter_map(|(subject, asker)| match subject {
+                Subject::QueueItem { id } => rows.item_run(id, *asker).map(str::to_string),
+                Subject::Run { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let run_ids = crate::db::unique_ids(run_ids.iter().map(String::as_str));
+        rows.runs = batch(
+            "workflow runs",
+            crate::workflow::get_workflow_runs_unenriched(conn, &run_ids),
+        );
+
+        let agent_ids =
+            crate::db::unique_ids(wants.iter().filter_map(|(subject, _)| match subject {
+                Subject::AgentRun { id } => Some(id.as_str()),
+                _ => None,
+            }));
+        rows.agent_runs = batch(
+            "agent runs",
+            AgentManager::new(conn).get_runs_by_ids(&agent_ids),
+        );
+
+        // The places of the runs and agent runs: their worktrees, then their tickets, then
+        // their repos, by `fill_place`'s precedence.
+        let places = rows.places(wants);
+        let worktree_ids = crate::db::unique_ids(
+            places
+                .iter()
+                .filter_map(|(worktree, _, _)| worktree.as_deref()),
+        );
+        rows.worktrees = batch(
+            "worktrees",
+            WorktreeManager::new(conn, config)
+                .get_by_ids(&worktree_ids)
+                .map(|found| by_id(found, |w| w.id.clone())),
+        );
+        let ticket_ids: Vec<String> = places
+            .iter()
+            .filter_map(|(worktree, ticket, _)| {
+                rows.ticket_of(worktree.as_deref(), ticket.as_deref())
+            })
+            .collect();
+        let ticket_ids = crate::db::unique_ids(ticket_ids.iter().map(String::as_str));
+        rows.tickets = batch(
+            "tickets",
+            TicketSyncer::new(conn)
+                .get_by_ids(&ticket_ids)
+                .map(|found| by_id(found, |t| t.id.clone())),
+        );
+        let mut repo_ids: Vec<String> = places
+            .iter()
+            .filter_map(|(worktree, ticket, repo)| {
+                rows.repo_of(worktree.as_deref(), ticket.as_deref(), repo.as_deref())
+            })
+            .collect();
+        repo_ids.extend(wants.iter().filter_map(|(subject, _)| match subject {
+            Subject::Branch { repo_id, .. } => Some(repo_id.clone()),
+            _ => None,
+        }));
+        let repo_ids = crate::db::unique_ids(repo_ids.iter().map(String::as_str));
+        rows.repos = batch(
+            "repos",
+            RepoManager::new(conn, config).get_by_ids(&repo_ids),
+        );
+        rows
+    }
+
+    /// The run a queue item's request is about: the gate's run (the `asker`), else its merge
+    /// run, else its ticket run.
+    fn item_run<'a>(&'a self, item_id: &str, asker: Option<&'a Subject>) -> Option<&'a str> {
+        match asker {
+            Some(Subject::Run { id }) => Some(id),
+            _ => {
+                let item = self.items.get(item_id)?;
+                item.merge_run_id
+                    .as_deref()
+                    .or(item.workflow_run_id.as_deref())
+            }
+        }
+    }
+
+    /// The worktree, ticket and repo each run and agent run of `wants` names itself, any of
+    /// them unknown.
+    fn places(&self, wants: &[(&Subject, Option<&Subject>)]) -> Vec<Place> {
+        wants
+            .iter()
+            .filter_map(|(subject, _)| match subject {
+                Subject::Run { id } => self.runs.get(id).map(|run| {
+                    (
+                        run.worktree_id.clone(),
+                        run.ticket_id.clone(),
+                        run.repo_id.clone(),
+                    )
+                }),
+                Subject::AgentRun { id } => self
+                    .agent_runs
+                    .get(id)
+                    .map(|run| (run.worktree_id.clone(), None, run.repo_id.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The ticket of a place: `ticket_id`, else the worktree's.
+    fn ticket_of(&self, worktree_id: Option<&str>, ticket_id: Option<&str>) -> Option<String> {
+        let worktree = worktree_id.and_then(|id| self.worktrees.get(id));
+        ticket_id
+            .map(str::to_string)
+            .or_else(|| worktree.and_then(|w| w.ticket_id.clone()))
+    }
+
+    /// The repo of a place: `repo_id`, else the worktree's, else the ticket's.
+    fn repo_of(
+        &self,
+        worktree_id: Option<&str>,
+        ticket_id: Option<&str>,
+        repo_id: Option<&str>,
+    ) -> Option<String> {
+        let worktree = worktree_id.and_then(|id| self.worktrees.get(id));
+        let ticket = self
+            .ticket_of(worktree_id, ticket_id)
+            .and_then(|id| self.tickets.get(&id));
+        repo_id
+            .map(str::to_string)
+            .or_else(|| worktree.map(|w| w.repo_id.clone()))
+            .or_else(|| ticket.map(|t| t.repo_id.clone()))
+    }
+
+    /// What `request` is about, from its subject.
+    fn about(&self, request: &PersonRequest) -> RequestAbout {
+        match &request.subject {
+            Subject::QueueItem { id } => self.queue_item(id, request.asker.as_ref()),
+            Subject::Run { id } => self.run(id),
+            Subject::AgentRun { id } => self.agent_run(id),
+            Subject::Branch { repo_id, .. } => self.branch(repo_id),
+        }
+    }
+
+    /// A queue item's request is about its ticket, and the run that asks: the gate's run (the
+    /// `asker`), else its merge run, else its ticket run.
+    fn queue_item(&self, item_id: &str, asker: Option<&Subject>) -> RequestAbout {
+        let Some(item) = self.items.get(item_id) else {
+            return RequestAbout::default();
         };
-        about.workflow = non_empty(workflow);
-        let inputs: HashMap<String, String> = inputs
+        let run_id = self.item_run(item_id, asker).map(str::to_string);
+        let workflow = run_id
             .as_deref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-        about.pr_number = inputs
+            .and_then(|id| self.runs.get(id))
+            .map(|run| run.workflow_name.clone())
+            .or_else(|| non_empty(item.workflow.clone()));
+        RequestAbout {
+            repo: non_empty(item.repo_slug.clone()),
+            ticket: non_empty(item.ticket_source_id.clone()),
+            title: non_empty(item.ticket_title.clone()),
+            url: non_empty(item.ticket_url.clone()),
+            workflow,
+            run_id,
+            pr_number: item.pr_number.and_then(|n| u64::try_from(n).ok()),
+        }
+    }
+
+    /// A run's request is about the run, its ticket (the run's, else its worktree's) and its
+    /// repo.
+    fn run(&self, run_id: &str) -> RequestAbout {
+        let mut about = RequestAbout {
+            run_id: Some(run_id.to_string()),
+            ..RequestAbout::default()
+        };
+        let Some(run) = self.runs.get(run_id) else {
+            return about;
+        };
+        about.workflow = non_empty(run.workflow_name.clone());
+        about.pr_number = run
+            .inputs
             .get("pr_number")
             .and_then(|n| n.trim().parse::<u64>().ok());
-        about.repo = slug;
-        if ticket_id.is_some() {
-            about.ticket = source_id.and_then(non_empty);
-            about.title = title.and_then(non_empty);
-            about.url = url.and_then(non_empty);
+        self.fill_place(
+            &mut about,
+            run.worktree_id.as_deref(),
+            run.ticket_id.as_deref(),
+            run.repo_id.as_deref(),
+        );
+        about
+    }
+
+    /// An agent run's request is about its worktree's ticket and its repo.
+    fn agent_run(&self, agent_run_id: &str) -> RequestAbout {
+        let mut about = RequestAbout::default();
+        let Some(run) = self.agent_runs.get(agent_run_id) else {
+            return about;
+        };
+        self.fill_place(
+            &mut about,
+            run.worktree_id.as_deref(),
+            None,
+            run.repo_id.as_deref(),
+        );
+        about
+    }
+
+    /// A base branch's request is about its repo, and the run that failed last (#4491).
+    fn branch(&self, repo_id: &str) -> RequestAbout {
+        RequestAbout {
+            repo: self.repos.get(repo_id).map(|r| r.slug.clone()),
+            workflow: Some(queue::branch_suites::WORKFLOW.to_string()),
+            ..RequestAbout::default()
         }
     }
-    Ok(())
-}
 
-/// An agent run's request is about its worktree's ticket and its repo.
-fn agent_run_about(conn: &Connection, config: &Config, agent_run_id: &str) -> RequestAbout {
-    let mut about = RequestAbout::default();
-    let Some(run) = found(
-        "agent run",
-        agent_run_id,
-        AgentManager::new(conn).get_run(agent_run_id),
-    ) else {
-        return about;
-    };
-    fill_place(
-        conn,
-        config,
-        &mut about,
-        run.worktree_id.as_deref(),
-        None,
-        run.repo_id.as_deref(),
-    );
-    about
-}
-
-/// Fill `repo`, `ticket`, `title` and `url` from a worktree, ticket and repo, any of them
-/// unknown. The ticket is `ticket_id`, else the worktree's; the repo is `repo_id`, else the
-/// worktree's, else the ticket's.
-fn fill_place(
-    conn: &Connection,
-    config: &Config,
-    about: &mut RequestAbout,
-    worktree_id: Option<&str>,
-    ticket_id: Option<&str>,
-    repo_id: Option<&str>,
-) {
-    let worktree: Option<Worktree> = worktree_id.and_then(|id| {
-        found(
-            "worktree",
-            id,
-            WorktreeManager::new(conn, config).get_by_id(id).map(Some),
-        )
-    });
-    let ticket_id = ticket_id
-        .map(str::to_string)
-        .or_else(|| worktree.as_ref().and_then(|w| w.ticket_id.clone()));
-    let ticket: Option<Ticket> = ticket_id.as_deref().and_then(|id| {
-        found(
-            "ticket",
-            id,
-            TicketSyncer::new(conn).get_by_id(id).map(Some),
-        )
-    });
-    let repo_id = repo_id
-        .map(str::to_string)
-        .or_else(|| worktree.as_ref().map(|w| w.repo_id.clone()))
-        .or_else(|| ticket.as_ref().map(|t| t.repo_id.clone()));
-    if let Some(id) = repo_id.as_deref() {
-        about.repo = found(
-            "repo",
-            id,
-            RepoManager::new(conn, config).get_by_id(id).map(Some),
-        )
-        .map(|r| r.slug);
-    }
-    if let Some(t) = ticket {
-        about.ticket = non_empty(t.source_id);
-        about.title = non_empty(t.title);
-        about.url = non_empty(t.url);
+    /// Fill `repo`, `ticket`, `title` and `url` from a worktree, ticket and repo, any of them
+    /// unknown. The ticket is `ticket_id`, else the worktree's; the repo is `repo_id`, else the
+    /// worktree's, else the ticket's.
+    fn fill_place(
+        &self,
+        about: &mut RequestAbout,
+        worktree_id: Option<&str>,
+        ticket_id: Option<&str>,
+        repo_id: Option<&str>,
+    ) {
+        let ticket = self
+            .ticket_of(worktree_id, ticket_id)
+            .and_then(|id| self.tickets.get(&id));
+        if let Some(id) = self.repo_of(worktree_id, ticket_id, repo_id) {
+            about.repo = self.repos.get(&id).map(|r| r.slug.clone());
+        }
+        if let Some(t) = ticket {
+            about.ticket = non_empty(t.source_id.clone());
+            about.title = non_empty(t.title.clone());
+            about.url = non_empty(t.url.clone());
+        }
     }
 }
 
@@ -1157,6 +1417,271 @@ mod tests {
                 repo: Some("test-repo".into()),
                 ..RequestAbout::default()
             }
+        );
+    }
+
+    /// A database with `done` queue items that are merged and `people` items that need a
+    /// person, spread over a gate in the item's run, a failed run with its failed step, an
+    /// already fixed ticket and a merge sign-off. Beside them: one gate on a run outside the
+    /// queue, one agent question and one running item.
+    fn busy(done: usize, people: usize) -> (Connection, Config) {
+        let conn = setup_db();
+        let config = Config::default();
+        for i in 0..done {
+            let item = queue::insert_item(&conn, "r1", &format!("d{i}"));
+            queue::set_state(&conn, &item, queue::QueueState::Merged, None).unwrap();
+        }
+        for i in 0..people {
+            let item = queue::insert_item(&conn, "r1", &format!("p{i}"));
+            let run_id = format!("run-p{i}");
+            match i % 4 {
+                0 => {
+                    run(&conn, &run_id, "ticket-to-pr", "waiting", None);
+                    gate(
+                        &conn,
+                        &format!("gate-p{i}"),
+                        &run_id,
+                        "human_review",
+                        "waiting",
+                    );
+                    queue::edit_item(&conn, &item, |item| {
+                        item.state = queue::QueueState::Gated;
+                        item.workflow_run_id = Some(run_id.clone());
+                    })
+                    .unwrap();
+                }
+                1 => {
+                    run(&conn, &run_id, "ticket-to-pr", "failed", None);
+                    crate::test_helpers::insert_test_wf_step(
+                        &conn,
+                        &format!("step-p{i}"),
+                        &run_id,
+                        "implement",
+                        "actor",
+                        "failed",
+                        1,
+                        "2026-12-16T10:00:00Z",
+                        None,
+                        Some("boom"),
+                    );
+                    queue::park_item(&conn, &item, "boom", ParkedFrom::Run, None, None, None)
+                        .unwrap();
+                    queue::edit_item(&conn, &item, |item| {
+                        item.workflow_run_id = Some(run_id.clone());
+                    })
+                    .unwrap();
+                    queue::set_worktree(&conn, &item, "w1").unwrap();
+                }
+                2 => {
+                    run(&conn, &run_id, "ticket-to-pr", "completed", None);
+                    let fixed = queue::AlreadyFixed {
+                        run_id: run_id.clone(),
+                        base: "main".into(),
+                        fixed_by: Some("abc123".into()),
+                        comment_url: None,
+                    };
+                    let reason = "already fixed";
+                    queue::park_item(
+                        &conn,
+                        &item,
+                        reason,
+                        ParkedFrom::Run,
+                        None,
+                        None,
+                        Some(&fixed),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    queue::park_item(
+                        &conn,
+                        &item,
+                        "needs a sign-off",
+                        ParkedFrom::Run,
+                        None,
+                        Some(queue::SignOff::Needed),
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        // A gate on a run outside the queue.
+        run(&conn, "outside", "my-flow", "waiting", None);
+        gate(
+            &conn,
+            "outside-gate",
+            "outside",
+            "human_approval",
+            "waiting",
+        );
+        // An agent question, and an item whose run is running.
+        question(&conn, "asker", "w1", "2026-12-16T12:00:00Z");
+        let running = queue::insert_item(&conn, "r1", "running");
+        run(&conn, "running-run", "ticket-to-pr", "running", None);
+        queue::edit_item(&conn, &running, |item| {
+            item.state = queue::QueueState::Running;
+            item.workflow_run_id = Some("running-run".into());
+        })
+        .unwrap();
+        (conn, config)
+    }
+
+    /// The list for `conn`, how many statements it ran, and those statements grouped.
+    fn counted(conn: &Connection, config: &Config) -> (NeedsYou, u64, String) {
+        let now = chrono::Utc::now();
+        let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (got, log) = crate::db::with_statement_log(|| {
+            crate::db::with_statement_sink(&sink, || needs_you_at(conn, config, now, &|_| true))
+        });
+        let count = sink.load(std::sync::atomic::Ordering::Relaxed);
+        (got.unwrap(), count, crate::db::statement_report(&log))
+    }
+
+    #[test]
+    fn needs_you_runs_at_most_30_statements() {
+        let (conn, config) = busy(5, 8);
+        let (got, count, report) = counted(&conn, &config);
+        assert!(got.requests.len() >= 10, "{got:?}");
+        assert!(count <= 30, "{report}");
+    }
+
+    #[test]
+    fn needs_you_statements_dont_grow_with_done_items() {
+        let (few, few_config) = busy(5, 4);
+        let (many, many_config) = busy(50, 4);
+        let (few_got, few_count, few_report) = counted(&few, &few_config);
+        let (many_got, many_count, many_report) = counted(&many, &many_config);
+        assert_eq!(few_got.requests.len(), many_got.requests.len());
+        assert!(many_count <= 30, "{many_report}");
+        assert_eq!(
+            few_count, many_count,
+            "with 5 done items:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
+    #[test]
+    fn needs_you_statements_dont_grow_with_items_that_need_a_person() {
+        let (few, few_config) = busy(5, 5);
+        let (many, many_config) = busy(5, 50);
+        let (few_got, few_count, few_report) = counted(&few, &few_config);
+        let (many_got, many_count, many_report) = counted(&many, &many_config);
+        // Each of them, the outside gate and the question.
+        assert_eq!(few_got.requests.len(), 5 + 2, "{few_got:?}");
+        assert_eq!(many_got.requests.len(), 50 + 2, "{many_got:?}");
+        assert!(many_count <= 30, "{many_report}");
+        assert_eq!(
+            few_count, many_count,
+            "with 5 items that need a person:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
+    /// A database with several items in each state, a gated item whose run is paused, a gate
+    /// in a paused tree outside the queue, questions in and outside a workflow and a held
+    /// branch: the list the request-only read gives is the one the whole read gave before
+    /// (#4494), with each request's `about` and handling read one request at a time as before.
+    #[test]
+    fn needs_you_answer_is_unchanged() {
+        let (conn, config) = busy(3, 12);
+        // A gated item whose run is paused: it waits on the pause, not on a person.
+        let paused = queue::insert_item(&conn, "r1", "paused");
+        run(&conn, "paused-run", "ticket-to-pr", "waiting", None);
+        gate(
+            &conn,
+            "paused-gate",
+            "paused-run",
+            "human_review",
+            "waiting",
+        );
+        queue::edit_item(&conn, &paused, |item| {
+            item.state = queue::QueueState::Gated;
+            item.workflow_run_id = Some("paused-run".into());
+        })
+        .unwrap();
+        // A gate in the child of a paused run outside the queue.
+        run(&conn, "paused-root", "my-flow", "waiting", None);
+        run(
+            &conn,
+            "paused-child",
+            "iterate-pr",
+            "waiting",
+            Some("paused-root"),
+        );
+        gate(
+            &conn,
+            "paused-child-gate",
+            "paused-child",
+            "human_approval",
+            "waiting",
+        );
+        for run_id in ["paused-run", "paused-root"] {
+            let paused =
+                crate::test_helpers::paused_by(run_id, "devin", "x", "2026-12-16T09:00:00Z");
+            conn.execute(
+                "UPDATE workflow_runs SET blocked_on = ?2 WHERE id = ?1",
+                [run_id, paused.as_str()],
+            )
+            .unwrap();
+        }
+        // A question from an agent run of a workflow's step.
+        insert_test_agent_run(&conn, "step-agent", "w1");
+        conn.execute(
+            "UPDATE workflow_run_steps SET child_run_id = 'step-agent' WHERE id = 'gate-p0'",
+            [],
+        )
+        .unwrap();
+        AgentManager::new(&conn)
+            .request_feedback("step-agent", "Which way?", None)
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let alive = |_: u32| true;
+        let got = needs_you_at(&conn, &config, now, &alive).unwrap();
+
+        // Before: every source read on its own, the queue items with the whole `queue status`
+        // read, and each request's handling and `about` read one at a time.
+        let mode = current_mode(&conn, &config.watch_modes(), now).unwrap();
+        let waits = gather(&conn, &config, collect_waits).unwrap();
+        let (people, _) = split_waits(waits);
+        let requests = people
+            .into_iter()
+            .map(|request| {
+                let handling = handling_with_items(
+                    &conn,
+                    &config,
+                    &mode,
+                    &[&request],
+                    now,
+                    &alive,
+                    None,
+                    &KnownGateReasons::new(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap();
+                NeedsYouEntry {
+                    about: about(&conn, &config, &request),
+                    request,
+                    handling,
+                }
+            })
+            .collect();
+        let before = NeedsYou { requests };
+        assert_eq!(
+            serde_json::to_value(&got).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        let kinds: std::collections::BTreeSet<_> = got
+            .requests
+            .iter()
+            .map(|e| e.request.kind.as_str())
+            .collect();
+        assert!(kinds.len() >= 4, "{kinds:?}");
+        assert!(
+            !got.requests
+                .iter()
+                .any(|e| e.request.subject == Subject::QueueItem { id: paused.clone() }),
+            "{got:?}"
         );
     }
 }

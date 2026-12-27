@@ -14,20 +14,23 @@
 //! A request outside the queue has no watcher, so it is always the person's. [`decide_handling`]
 //! is the rule over the facts, and [`handling_for`] reads them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::authorize::{decide, repo_policy, AgentAction, RefusedBy};
-use super::modes::{current_mode, WatchModeStatus};
+use super::modes::{current_mode, GateKind, WatchModeStatus};
 use super::watchers::{agent_watches, QueueWatch};
 use crate::config::Config;
 use crate::error::Result;
 use crate::pipeline::AgentPolicy;
 use crate::queue::QueueItem;
+use crate::waits::gate_kind::reasons_with_preceding;
 use crate::waits::{parse_since, PersonRequest, PersonRequestKind, Subject};
+use crate::workflow::manager::wait::{preceding_step_outputs, PrecedingOutput};
+use crate::workflow::WorkflowRunStep;
 
 /// Why a request is, or isn't, in an agent's hands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,27 +213,67 @@ pub fn decide_handling(f: &HandlingFacts<'_>, now: DateTime<Utc>) -> AgentHandli
     }
 }
 
-/// The agent's action that answers `request`: a gate's answer with the reasons it asks for, a
-/// sign-off, a retry or a recheck. `None` for one only a person answers.
-fn action_for(conn: &Connection, request: &PersonRequest) -> Result<Option<AgentAction>> {
-    if let Some(gate) = &request.gate {
-        let step = crate::workflow::get_step_by_id(conn, &gate.step_id)?;
-        let workflow = crate::workflow::get_workflow_run(conn, &gate.run_id)?
-            .map(|run| run.workflow_name.clone());
-        let reasons = match (step, workflow) {
-            (Some(step), Some(workflow)) => {
-                crate::waits::gate_kind::gate_reasons(conn, &step, &workflow)?
+/// The reasons of gates whose source read them with the gate (#4494), by the gate's step ID: what
+/// an agent answering the gate has to give, as `reasons_with_preceding` gives it (`None`: the gate
+/// asks for none). A crate-internal carrier next to the requests, so the public request has no
+/// hidden field.
+pub(crate) type KnownGateReasons = HashMap<String, Option<BTreeSet<GateKind>>>;
+
+/// The agent's action that answers each of `requests`, in their order: a gate's answer with the
+/// reasons it asks for, a sign-off, a retry or a recheck. `None` for one only a person answers.
+/// The gates' steps, runs and the outputs before them are read in three queries for all of them,
+/// for the gates whose requests don't carry their reasons.
+fn actions_for(
+    conn: &Connection,
+    requests: &[&PersonRequest],
+    known: &KnownGateReasons,
+) -> Result<Vec<Option<AgentAction>>> {
+    // A gate whose source read its reasons with it needs no lookup (#4494).
+    let gates: Vec<_> = requests
+        .iter()
+        .filter_map(|r| r.gate.as_ref())
+        .filter(|g| !known.contains_key(&g.step_id))
+        .collect();
+    let step_ids: Vec<&str> = gates.iter().map(|g| g.step_id.as_str()).collect();
+    let run_ids: Vec<&str> = gates.iter().map(|g| g.run_id.as_str()).collect();
+    let steps = crate::workflow::get_steps_by_ids(conn, &step_ids)?;
+    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    let classified: Vec<&WorkflowRunStep> = gates
+        .iter()
+        .filter(|g| runs.contains_key(&g.run_id))
+        .filter_map(|g| steps.get(&g.step_id))
+        .collect();
+    let preceding = preceding_step_outputs(conn, &classified)?;
+    let none = PrecedingOutput::default();
+    Ok(requests
+        .iter()
+        .map(|request| {
+            if let Some(gate) = &request.gate {
+                if let Some(reasons) = known.get(&gate.step_id) {
+                    return Some(AgentAction::Gate {
+                        reasons: reasons.clone(),
+                    });
+                }
+                let reasons = match (steps.get(&gate.step_id), runs.get(&gate.run_id)) {
+                    (Some(step), Some(run)) => reasons_with_preceding(
+                        step,
+                        &run.workflow_name,
+                        preceding.get(&step.id).unwrap_or(&none),
+                    ),
+                    _ => None,
+                };
+                return Some(AgentAction::Gate { reasons });
             }
-            _ => None,
-        };
-        return Ok(Some(AgentAction::Gate { reasons }));
-    }
-    Ok(match request.kind {
-        PersonRequestKind::MergeSignOff { .. } => Some(AgentAction::SignOff),
-        PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => Some(AgentAction::Retry),
-        PersonRequestKind::NotReady => Some(AgentAction::Recheck),
-        _ => None,
-    })
+            match request.kind {
+                PersonRequestKind::MergeSignOff { .. } => Some(AgentAction::SignOff),
+                PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => {
+                    Some(AgentAction::Retry)
+                }
+                PersonRequestKind::NotReady => Some(AgentAction::Recheck),
+                _ => None,
+            }
+        })
+        .collect())
 }
 
 /// Whether each of `requests` is in an agent's hands at `now`, in their order. Reads the mode and
@@ -250,8 +293,8 @@ pub fn handling_for(
 /// [`handling_for`] with the watch mode `mode` in force at `now`, which the caller has read.
 ///
 /// The queue items are read in one query, the policy of each repo once (its file is read again
-/// only when it changed, see [`repo_policy`]). A gate's step and run are read per gate: each is
-/// a single indexed lookup, and only a request that waits on a gate pays it.
+/// only when it changed, see [`repo_policy`]), and the gates' steps and runs once for all the
+/// requests that wait on a gate.
 pub fn handling_in_mode(
     conn: &Connection,
     config: &Config,
@@ -260,8 +303,50 @@ pub fn handling_in_mode(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<Vec<AgentHandling>> {
+    handling_with_items(
+        conn,
+        config,
+        mode,
+        requests,
+        now,
+        alive,
+        None,
+        &KnownGateReasons::new(),
+    )
+}
+
+/// [`handling_in_mode`], with the live queue items by ID and the reasons of the gates when the
+/// caller read them already.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handling_with_items(
+    conn: &Connection,
+    config: &Config,
+    mode: &WatchModeStatus,
+    requests: &[&PersonRequest],
+    now: DateTime<Utc>,
+    alive: &dyn Fn(u32) -> bool,
+    live: Option<&HashMap<String, QueueItem>>,
+    known: &KnownGateReasons,
+) -> Result<Vec<AgentHandling>> {
     let watches = agent_watches(conn, now, alive)?;
-    let mut live: Option<HashMap<String, QueueItem>> = None;
+    let in_queue: Vec<&PersonRequest> = requests
+        .iter()
+        .copied()
+        .filter(|request| matches!(request.subject, Subject::QueueItem { .. }))
+        .collect();
+    let read;
+    let live = match live {
+        Some(live) => live,
+        None if in_queue.is_empty() => {
+            read = HashMap::new();
+            &read
+        }
+        None => {
+            read = crate::queue::store::live_items_by_id(conn)?;
+            &read
+        }
+    };
+    let mut actions = actions_for(conn, &in_queue, known)?.into_iter();
     let mut policies: HashMap<String, (Option<String>, AgentPolicy)> = HashMap::new();
     let mut out = Vec::with_capacity(requests.len());
     for request in requests {
@@ -269,15 +354,9 @@ pub fn handling_in_mode(
             out.push(AgentHandling::persons(HandlingReason::OutsideQueue));
             continue;
         };
-        if live.is_none() {
-            live = Some(
-                crate::queue::store::list_live_items(conn)?
-                    .into_iter()
-                    .map(|item| (item.id.clone(), item))
-                    .collect(),
-            );
-        }
-        let found = match live.as_ref().and_then(|items| items.get(id)) {
+        // One for each request in the queue, in their order.
+        let action = actions.next().flatten();
+        let found = match live.get(id) {
             Some(item) => Some(item.clone()),
             // Not live (finished): the one item, by its ID.
             None => crate::queue::store::find_item(conn, id)?,
@@ -296,7 +375,7 @@ pub fn handling_in_mode(
                 id: &item.id,
                 repo_id: &item.repo_id,
             }),
-            action: action_for(conn, request)?,
+            action,
             mode,
             repo_slug: slug.as_deref(),
             policy,
