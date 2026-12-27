@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "conductor-cli"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "conductor-core"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "conductor-core",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "conductor-server"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "conductor-tui"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "anyhow",
  "chrono",
