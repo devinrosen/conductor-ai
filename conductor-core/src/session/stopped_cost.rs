@@ -240,12 +240,18 @@ mod tests {
         started_at: &str,
     ) -> Mutex<Connection> {
         let conn = crate::test_helpers::create_test_conn_fk_off();
-        conn.execute(
-            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, position, child_run_id) \
-             VALUES ('st1', 'wr', 'impl', 'actor', 'failed', 0, 'ar1')",
-            [],
-        )
-        .unwrap();
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "st1",
+            "wr",
+            "impl",
+            "actor",
+            "failed",
+            0,
+            "2026-12-02T10:00:00Z",
+            Some("ar1"),
+            None,
+        );
         conn.execute(
             "INSERT INTO agent_runs (id, prompt, status, started_at, runtime, session_id) \
              VALUES ('ar1', 'p', ?1, ?2, ?3, ?4)",
@@ -379,7 +385,7 @@ mod tests {
     #[test]
     fn the_stream_tokens_of_a_stopped_run_are_replaced_by_the_cost_state_ones() {
         let sid = "11111111-2222-3333-4444-555555555501";
-        let conn = db("failed", None, Some(sid), "2026-12-02T10:00:00Z");
+        let conn = db("failed", Some("claude"), Some(sid), "2026-12-02T10:00:00Z");
         conn.lock()
             .unwrap()
             .execute(
@@ -388,7 +394,6 @@ mod tests {
             )
             .unwrap();
         let dir = claude_dir_with(sid, MAX_TURNS);
-        // A NULL runtime is a Claude run (rows from before the column).
         assert_eq!(fill(&conn, dir.path(), Duration::ZERO), StoppedCost::Stored);
         assert_eq!(usage(&conn, "agent_runs", "ar1").1, Some(1500));
         let turns: i64 = conn
