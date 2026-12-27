@@ -99,12 +99,13 @@ rel_snapshot() {
 # $CP_LOG, and ends by running the real cp without -c and --reflink=*:
 #   clone    copies plainly, as if it had cloned
 #   refuse   refuses -c and --reflink=* like a cp that doesn't know them
+#   nospace  fails a clone with a full-disk error, not an unsupported one
 #   partway  passes the one-file clone check; a -R copy copies one file, then fails
 REAL_CP=$(command -v cp) || die "no cp on PATH"
 CP_LOG="$TEST_TMP/cp-log"
 export REAL_CP CP_LOG
 STANDINS=$(scratch_dir)
-for mode in clone refuse partway; do
+for mode in clone refuse partway nospace; do
   mkdir -p "$STANDINS/$mode"
   printf '#!/usr/bin/env bash\nMODE=%s\n' "$mode" > "$STANDINS/$mode/cp"
   cat >> "$STANDINS/$mode/cp" <<'S'
@@ -121,6 +122,10 @@ for a in "$@"; do
 done
 if [ "$MODE" = refuse ] && [ "$clone" = 1 ]; then
   echo "cp: unrecognized option '--reflink=always'" >&2
+  exit 1
+fi
+if [ "$MODE" = nospace ] && [ "$clone" = 1 ]; then
+  echo "cp: error writing '$*': No space left on device" >&2
   exit 1
 fi
 if [ "$MODE" = partway ] && [ "$tree" = 1 ]; then
@@ -239,6 +244,32 @@ assert_eq "" "$COPY_ERR" "probe-copy.sh stderr"
 assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
 assert_eq 1 "$(grep -c . "$CP_LOG")" "cp calls (the one-file clone check only)"
 assert_eq "$cold" "$PROBE_COUNT" "probe Compiling lines"
+assert_clean
+
+case_begin "a clone check that fails for another reason than the file system says why"
+new_fixture '[acceptance]
+probe_copy = ["target"]'
+cold=$(compiling "$REPO")
+probe "$STANDINS/nospace"
+assert_exit_of_copy 0
+case "$COPY_OUT" in
+  "$NOT_COPIED (the clone check failed: cp: error writing"*"No space left on device)") ;;
+  *) fail "probe-copy.sh output: $COPY_OUT" ;;
+esac
+assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
+assert_clean
+
+case_begin "a clone check whose temp file can't be made says why"
+new_fixture '[acceptance]
+probe_copy = ["target"]'
+BADMK="$(scratch_dir)"
+printf '#!/usr/bin/env bash\ncase "$*" in *.probe-copy-clone.*) echo "mktemp: failed to create file: Read-only file system" >&2; exit 1 ;; esac\nexec %s "$@"\n' "$(command -v mktemp)" > "$BADMK/mktemp"
+chmod +x "$BADMK/mktemp"
+cold=$(compiling "$REPO")
+probe "$BADMK"
+assert_exit_of_copy 0
+assert_eq "$NOT_COPIED (the clone check failed: mktemp: failed to create file: Read-only file system)" "$COPY_OUT" "probe-copy.sh output"
+assert_eq 0 "$PROBE_HAS_TARGET" "a target in the probe"
 assert_clean
 
 case_begin "when the clone fails partway nothing of the path is left in the probe"

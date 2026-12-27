@@ -17,7 +17,9 @@
 #      or cp doesn't know the option, the file system can't clone.
 #   3. Without a clone it prints, for each path,
 #        probe-copy: <path> not copied: this file system can't clone, so the probe builds from nothing
-#      copies nothing and exits 0.
+#      copies nothing and exits 0. When the check failed for another reason than "not
+#      supported" (a read-only or full worktree, a missing probe folder), the line ends in
+#      ` (the clone check failed: <first line of the error>)`.
 #   4. With one it clones each path with `cp -c -R -p` (macOS) or `cp -R -p --reflink=always`,
 #      keeping the modification times, and prints `probe-copy: <path> cloned`. A clone that
 #      fails partway is removed from <probe>, a `not copied: the clone failed partway` line says
@@ -73,26 +75,45 @@ ERR_FILE=""
 cleanup() { rm -f "${CHECK_SRC}" "${CHECK_DST}" "${ERR_FILE}"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/probe-copy-err.XXXXXX") || ERR_FILE=""
+first_error() { [ -z "${ERR_FILE}" ] || head -n 1 "${ERR_FILE}" 2>/dev/null; }
 
-# The clone check: one small file from the worktree's file system into the probe.
+# The clone check: one small file from the worktree's file system into the probe. A cp that
+# doesn't know the option or a file system that can't clone is the plain "can't clone"; any other
+# failure (a read-only or full worktree, a missing probe folder) is named after the line.
 can_clone=0
-if CHECK_SRC=$(mktemp "${WT}/.probe-copy-clone.XXXXXX" 2>/dev/null); then
+check_why=""
+if CHECK_SRC=$(mktemp "${WT}/.probe-copy-clone.XXXXXX" 2> "${ERR_FILE:-/dev/null}"); then
   CHECK_DST="${PROBE}/$(basename "${CHECK_SRC}")"
-  if printf 'probe-copy clone check\n' > "${CHECK_SRC}" \
-    && cp "${CLONE_FLAGS[@]}" "${CHECK_SRC}" "${CHECK_DST}" > /dev/null 2>&1; then
+  if printf 'probe-copy clone check\n' > "${CHECK_SRC}" 2> "${ERR_FILE:-/dev/null}" \
+    && cp "${CLONE_FLAGS[@]}" "${CHECK_SRC}" "${CHECK_DST}" > /dev/null 2> "${ERR_FILE:-/dev/null}"; then
     can_clone=1
+  else
+    why=$(first_error)
+    case "${why}" in
+      "" | *[Nn]ot\ supported* | *[Ii]nvalid\ argument* | *[Uu]nrecognized\ option* | *[Ii]nvalid\ option* \
+        | *[Ii]llegal\ option* | *[Uu]nknown\ option* | *[Cc]ross-device* | *[Uu]sage:*) ;;
+      *) check_why="${why}" ;;
+    esac
   fi
   rm -f "${CHECK_SRC}" "${CHECK_DST}"
+else
+  check_why=$(first_error)
+  [ -n "${check_why}" ] || check_why="mktemp failed in the worktree"
+  CHECK_SRC=""
 fi
 
 if [ "${can_clone}" -ne 1 ]; then
   for p in "${PATHS[@]}"; do
-    printf "probe-copy: %s not copied: this file system can't clone, so the probe builds from nothing\n" "${p}"
+    if [ -n "${check_why}" ]; then
+      printf "probe-copy: %s not copied: this file system can't clone, so the probe builds from nothing (the clone check failed: %s)\n" "${p}" "${check_why}"
+    else
+      printf "probe-copy: %s not copied: this file system can't clone, so the probe builds from nothing\n" "${p}"
+    fi
   done
   exit 0
 fi
 
-ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/probe-copy-err.XXXXXX") || ERR_FILE=""
 for p in "${PATHS[@]}"; do
   dst="${PROBE}/${p}"
   # cp -R into an existing folder would nest it (target/target).
@@ -101,8 +122,7 @@ for p in "${PATHS[@]}"; do
     printf 'probe-copy: %s cloned\n' "${p}"
   else
     rm -rf "${dst}"
-    why=""
-    [ -z "${ERR_FILE}" ] || why=$(head -n 1 "${ERR_FILE}" 2>/dev/null)
+    why=$(first_error)
     printf 'probe-copy: %s not copied: the clone failed partway, so the probe builds it from nothing (%s)\n' \
       "${p}" "${why:-cp failed}"
   fi
