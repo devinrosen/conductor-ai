@@ -775,7 +775,8 @@ mod tests {
         conn.execute("UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w2'", [&t2])
             .unwrap();
         let t1 = t1.as_str();
-        let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 10] = [
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+        let cases: [Case; 10] = [
             ("bare", None, None, None),
             ("worktree", Some("w1"), None, None),
             ("worktree-ticket", Some("w2"), None, None),
