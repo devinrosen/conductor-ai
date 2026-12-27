@@ -293,9 +293,24 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
 
         let result = self.run_attempt(ctx, info, params, model, child_run_id.clone());
 
-        // Add this attempt's usage onto the step row on every exit path: a failed
-        // attempt still cost tokens. Runs after `persist_corrected_run_metrics`
-        // (inside `run_attempt`), so the agent run row holds the correction totals.
+        // A Claude run stopped before its result (turn limit, usage limit, cancel) has no
+        // cost from a result: take its part of the session's `cost-state` from the
+        // transcript (#4541). Best-effort, waits a few seconds at most, and leaves `result`
+        // alone, so how the step ends is unchanged.
+        let claude_dir = crate::session::launch::claude_dir(&self.config);
+        crate::session::stopped_cost::fill_stopped_run_cost(
+            &self.conn,
+            &child_run_id,
+            &params.name,
+            ctx.working_dir(),
+            claude_dir.as_deref(),
+            crate::session::stopped_cost::STOPPED_COST_WAIT,
+        );
+
+        // Add this attempt's usage onto the step row on every exit path: a failed or
+        // stopped attempt still cost tokens. Runs after `persist_corrected_run_metrics`
+        // (inside `run_attempt`) and the stopped-run fill above, so the agent run row
+        // holds the correction totals or the transcript's.
         record_step_usage(&self.conn, &info.step_id, &params.name, &child_run_id);
         result
     }
