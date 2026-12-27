@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anstyle::Style;
@@ -140,6 +141,9 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             let read = queue::refresh_queue(conn, config, &GhMergeLookup::new())?;
             let (entries, runner) = (read.entries, read.runner?);
             let mode = config.current_watch_mode(conn, Utc::now())?;
+            // Whether an agent may answer each item's request now (#4514); without it the items
+            // are listed all the same.
+            let agent_may = queue::agent_may_of_entries(conn, config, &entries, Utc::now());
             if json {
                 // Whether an agent handles each item's request (#4473); without it the items
                 // are listed all the same.
@@ -148,7 +152,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     config,
                     Utc::now(),
                 );
-                let mut status = queue::status_json_with(&entries, &runner, &mode, &handling);
+                let mut status =
+                    queue::status_json_with(&entries, &runner, &mode, &handling, &agent_may);
                 queue::branch_suites::add_to_status_json(conn, &mut status)?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
@@ -156,7 +161,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 println!("Watch mode: {}", mode.line());
                 println!(
                     "{}",
-                    render_status_text(&entries, all, Painter::stdout(color))
+                    render_status_text_with(&entries, all, &agent_may, Painter::stdout(color))
                 );
                 let suites = queue::branch_suites::status_rows(conn)?;
                 if !suites.is_empty() {
@@ -811,7 +816,19 @@ fn hidden_line(hidden: usize) -> String {
 const QUESTION_LINES: usize = 4;
 
 /// The status table. Without `all`, finished items are left out and counted in the last line.
+#[cfg(test)]
 pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Painter) -> String {
+    render_status_text_with(entries, all, &HashMap::new(), painter)
+}
+
+/// The text of `queue status`, with ` (a person's)` after what an item waits on when no agent may
+/// answer it now, by `agent_may` (#4514).
+pub(crate) fn render_status_text_with(
+    entries: &[StatusEntry],
+    all: bool,
+    agent_may: &HashMap<String, queue::watch::AgentMay>,
+    painter: Painter,
+) -> String {
     if entries.is_empty() {
         return "Queue is empty.".to_string();
     }
@@ -844,7 +861,10 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
         // The same text as the item's `display.detail` in the JSON (#4264).
-        let waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
+        let mut waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
+        if agent_may.get(&i.id).is_some_and(|may| !may.allowed) {
+            waits.push_str(" (a person's)");
+        }
         let (label, style) = state_label(e);
         out.push_str(&format!(
             "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
@@ -1703,6 +1723,35 @@ mod tests {
         let mut waiting = entry(QueueState::Parked, None);
         waiting.item.parked_from = Some(ParkedFrom::Dependency);
         settle(waiting)
+    }
+
+    /// The WAITS ON cell of `queue status` adds ` (a person's)` when no agent may answer the
+    /// item's request now, and nothing when one may or nothing was read (#4514).
+    #[test]
+    fn status_text_marks_a_request_no_agent_may_answer() {
+        let e = at_a_gate(QueueState::Gated);
+        let may = |allowed: bool| {
+            let mut map = HashMap::new();
+            map.insert(
+                e.item.id.clone(),
+                queue::watch::AgentMay {
+                    allowed,
+                    kinds: vec![],
+                    reason: (!allowed).then(|| "refused for an agent".to_string()),
+                },
+            );
+            map
+        };
+        let row = |map: &HashMap<String, queue::watch::AgentMay>| {
+            render_status_text_with(std::slice::from_ref(&e), true, map, Painter::new(false))
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert!(row(&may(false)).ends_with(" (a person's)"), "{}", row(&may(false)));
+        assert!(!row(&may(true)).contains("(a person's)"), "{}", row(&may(true)));
+        assert!(!row(&HashMap::new()).contains("(a person's)"));
     }
 
     /// `display.label` and `display.detail` agree with the row `queue status` prints (#4264):

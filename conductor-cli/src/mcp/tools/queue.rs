@@ -46,7 +46,14 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
         &conductor.config,
         chrono::Utc::now(),
     );
-    let mut json = queue::status_json_with(&entries, &runner, &mode, &handling);
+    // Whether an agent may answer each item's request now (#4514).
+    let agent_may = queue::agent_may_of_entries(
+        &conductor.conn,
+        &conductor.config,
+        &entries,
+        chrono::Utc::now(),
+    );
+    let mut json = queue::status_json_with(&entries, &runner, &mode, &handling, &agent_may);
     json["finished_hidden"] = (total - entries.len()).into();
     if let Err(e) = queue::branch_suites::add_to_status_json(&conductor.conn, &mut json) {
         return tool_err(e);

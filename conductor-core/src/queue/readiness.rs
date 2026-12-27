@@ -30,7 +30,7 @@ use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{item_slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
-use super::watch::{GateKind, KnownGateReasons};
+use super::watch::KnownGateReasons;
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
 };
@@ -1181,9 +1181,9 @@ pub(super) struct ItemFacts {
     pub(super) waiting_for_slot: Option<WaitingForSlot>,
     pub(super) retry: Option<RetryPlan>,
     pub(super) person_request: Option<PersonRequest>,
-    /// The reasons of the person request's gate, by the gate's step ID, when the lookup of the
-    /// gate read them with it (#4494).
-    pub(super) gate_reasons: Option<(String, Option<std::collections::BTreeSet<GateKind>>)>,
+    /// What the person request's gate asks, by the gate's step ID, when the lookup of the gate
+    /// read it with it (#4494).
+    pub(super) gate_reasons: Option<(String, crate::waits::gate_kind::GateAsk)>,
     pub(super) run_status: Option<WorkflowRunStatus>,
 }
 
@@ -1256,7 +1256,7 @@ pub(super) fn request_facts(
             let gate_reasons = match (gate, person_request.as_ref().and_then(|r| r.gate.as_ref())) {
                 (Some(g), Some(_)) => Some((
                     g.step.id.clone(),
-                    crate::waits::gate_kind::reasons_with_preceding(
+                    crate::waits::gate_kind::ask_with_preceding(
                         &g.step,
                         &g.summary.workflow_name,
                         &g.preceding,

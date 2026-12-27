@@ -96,7 +96,7 @@ Usage: conductor queue status [OPTIONS]
 
 Options:
       --json
-          Output JSON: every item, never with color. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when
+          Output JSON: every item, never with color. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when; and one whose request is a gate, a sign-off, a held check or a failure has `agent_may`: whether an agent may answer it now, and why not
 
       --all
           Show finished (merged, closed and cancelled) items too; `--json` always has them

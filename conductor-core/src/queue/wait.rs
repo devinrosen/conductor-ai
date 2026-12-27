@@ -428,6 +428,9 @@ pub struct QueueWaitItem {
     pub ignored: bool,
     /// What the item has cost ([`super::cost::item_cost`]), for [`QueueWaitCause::OverCost`].
     pub cost_usd: Option<f64>,
+    /// Whether an agent may answer the item's gate, sign-off, held check or failure now (#4514),
+    /// under the watch mode in force when the wait returned. Set when it returns.
+    pub agent_may: Option<super::watch::AgentMay>,
 }
 
 impl QueueWaitItem {
@@ -594,6 +597,7 @@ fn evaluate(
                 delayed_step: None,
                 ignored: false,
                 cost_usd: None,
+                agent_may: None,
             });
             continue;
         }
@@ -656,6 +660,7 @@ fn evaluate(
             delayed_step: None,
             ignored,
             cost_usd: None,
+            agent_may: None,
         });
     }
 
@@ -991,6 +996,7 @@ fn wait_with(
             let mut ignored = evaluation.ignored;
             ignored.retain(|w| items.iter().all(|i| i.item.id != w.item.id));
             items.extend(ignored);
+            set_agent_may(conn, config, &mut items, clock());
             watch.outcome = outcome.as_str().to_string();
             return Ok(QueueWaitSummary {
                 outcome,
@@ -1018,6 +1024,34 @@ fn wait_with(
             None => opts.poll_interval,
         };
         std::thread::sleep(nap);
+    }
+}
+
+/// Set on each of `items` whether an agent may answer its request at `now` (#4514). When that
+/// can't be read it is logged and left unset, and the wait returns all the same.
+fn set_agent_may(
+    conn: &Connection,
+    config: &Config,
+    items: &mut [QueueWaitItem],
+    now: DateTime<Utc>,
+) {
+    let mut may = {
+        let pairs: Vec<(&QueueItem, Option<&WaitGateSummary>)> = items
+            .iter()
+            .map(|w| (&w.item, w.waiting_gate.as_ref()))
+            .collect();
+        super::watch::agent_may_by_item_or_empty(conn, config, now, &pairs)
+    };
+    for w in items {
+        w.agent_may = may.remove(&w.item.id);
+    }
+}
+
+/// ` (a person's)` when no agent may answer `w`'s request now (#4514), else nothing.
+fn persons_mark(w: &QueueWaitItem) -> &'static str {
+    match &w.agent_may {
+        Some(may) if !may.allowed => " (a person's)",
+        _ => "",
     }
 }
 
@@ -1060,12 +1094,16 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "merge_run_id": i.merge_run_id,
                 "run_status": w.run_status,
                 "delayed_step": w.delayed_step.as_ref().map(QueueStatusDelay::from),
-                "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
+                "waiting_gate": w.waiting_gate.as_ref().map(|g| QueueStatusGate {
+                    agent_may: w.agent_may.clone(),
+                    ..QueueStatusGate::from(g)
+                }),
                 "retry": w.retry,
                 "waiting_after": w.waiting_after,
                 "being_fixed": i.being_fixed_now(),
                 "check": i.check,
                 "cost_usd": w.cost_usd,
+                "agent_may": w.agent_may,
             })
         })
         .collect();
@@ -1104,6 +1142,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         }
         let label = w.item.label();
         let reason = w.item.parked_reason.as_deref().unwrap_or("no reason given");
+        let persons = persons_mark(w);
         let run = w
             .run_id()
             .map(|id| format!("  run: {id}\n"))
@@ -1111,7 +1150,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         match (w.cause, &w.waiting_gate) {
             (QueueWaitCause::Gate, Some(g)) => {
                 out.push_str(&format!(
-                    "gate: {label} ({}) waits at {} [{}]\n",
+                    "gate: {label} ({}) waits at {} [{}]{persons}\n",
                     w.item.state, g.step_name, g.gate_type
                 ));
                 if let Some(prompt) = &g.prompt {
@@ -1178,7 +1217,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 }
             }
             (QueueWaitCause::NotReady, _) => {
-                out.push_str(&format!("not ready: {label}: {reason}\n"));
+                out.push_str(&format!("not ready: {label}: {reason}{persons}\n"));
                 if let Some(questions) = w.item.check.as_ref().and_then(|c| c.questions.as_deref())
                 {
                     for line in crate::queue::check::question_lines(questions).take(5) {
@@ -1194,7 +1233,8 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             (QueueWaitCause::Parked | QueueWaitCause::Gate, _) => {
                 if park_kind(&w.item) == Some(ParkKind::SignOff) {
                     out.push_str(&format!(
-                        "sign-off: {label}: {reason}\n{run}  next: conductor queue approve {label}\n"
+                        "sign-off: {label}: {reason}{persons}\n{run}  next: conductor queue \
+                         approve {label}\n"
                     ));
                     continue;
                 }
@@ -1202,7 +1242,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                     Some(ParkKind::AlreadyFixed) => "already fixed",
                     _ => "failed",
                 };
-                out.push_str(&format!("{shown}: {label}: {reason}\n{run}"));
+                out.push_str(&format!("{shown}: {label}: {reason}{persons}\n{run}"));
                 if let Some(option) = w.retry.as_ref().and_then(RetryPlan::recommended) {
                     out.push_str(&format!("  retry: {}\n", option.description));
                 }
@@ -2086,9 +2126,10 @@ mod tests {
         .unwrap();
 
         let text = format_queue_wait(&f.wait(&[]));
+        // In `off` no agent may retry it (#4514).
         assert!(
             text.lines()
-                .any(|l| l == "already fixed: alpha#1: the reason"),
+                .any(|l| l == "already fixed: alpha#1: the reason (a person's)"),
             "{text}"
         );
         assert!(!text.contains("failed:"), "{text}");
@@ -2119,9 +2160,16 @@ mod tests {
 
         let text = format_queue_wait(&s);
         assert!(text.starts_with("outcome: parked\n"), "{text}");
-        assert!(text.contains("sign-off: alpha#1: the reason\n"), "{text}");
+        // In `off` no agent may answer either (#4514).
+        assert!(
+            text.contains("sign-off: alpha#1: the reason (a person's)\n"),
+            "{text}"
+        );
         assert!(text.contains("conductor queue approve alpha#1"), "{text}");
-        assert!(text.contains("failed: alpha#2: the reason\n"), "{text}");
+        assert!(
+            text.contains("failed: alpha#2: the reason (a person's)\n"),
+            "{text}"
+        );
         assert!(
             text.contains("  retry: Starts the ticket over with a new run.\n"),
             "{text}"
@@ -2134,6 +2182,68 @@ mod tests {
             json["items"][1]["retry"]["options"][0]["action"],
             "start_over"
         );
+    }
+
+    /// Each gate, sign-off, held check and failed item of `queue wait` says whether an agent may
+    /// answer it now (#4514), under the mode in force when the wait returned, and the text marks
+    /// the ones no agent may answer.
+    #[test]
+    fn each_request_says_whether_an_agent_may_answer_it_now() {
+        let f = Fixture::new();
+        let checkout = tempfile::tempdir().unwrap();
+        crate::test_helpers::let_agents_act(&f.conn, "r1", checkout.path());
+        f.park("alpha#1", ParkedFrom::Merge, Some(SignOff::Needed));
+        f.park("alpha#2", ParkedFrom::Run, None);
+        edit_item(&f.conn, &f.id("alpha#3"), |item| {
+            item.state = QueueState::Parked;
+            item.parked_from = Some(ParkedFrom::Run);
+            item.parked_reason = Some("not ready: Which API?".into());
+            item.check = Some(check(CheckState::Held));
+        })
+        .unwrap();
+        // A gate of a kind no watch mode names, in a repo without a policy: a person's.
+        f.gate("beta#9", "run9", "human_review", false);
+        let modes = f.config.watch_modes();
+        for mode in ["off", "night"] {
+            crate::queue::watch::modes::store_mode(&f.conn, &modes, mode, None, t0()).unwrap();
+            let s = f.wait(&[]);
+            let json = wait_json(&s);
+            let items = json["items"].as_array().unwrap().clone();
+            let of = |ticket: &str| {
+                items
+                    .iter()
+                    .find(|i| i["ticket"] == ticket)
+                    .unwrap_or_else(|| panic!("{ticket} isn't listed: {json}"))
+                    .clone()
+            };
+            let night = mode == "night";
+            for ticket in ["1", "2", "3"] {
+                let may = &of(ticket)["agent_may"];
+                assert_eq!(may["allowed"], night, "{mode} alpha#{ticket}: {may}");
+                assert_eq!(may["reason"].is_null(), night, "{mode} alpha#{ticket}: {may}");
+            }
+            assert_eq!(of("1")["agent_may"]["kinds"], json!(["pipeline"]));
+            assert_eq!(of("2")["agent_may"]["kinds"], json!([]));
+            let gate = of("9");
+            assert_eq!(gate["agent_may"]["allowed"], false, "{gate}");
+            assert_eq!(gate["waiting_gate"]["agent_may"], gate["agent_may"]);
+            let reason = gate["agent_may"]["reason"].as_str().unwrap();
+            assert!(reason.contains("this gate is a person's"), "{reason}");
+
+            let text = format_queue_wait(&s);
+            assert!(
+                text.contains("waits at the-gate [human_review] (a person's)\n"),
+                "{text}"
+            );
+            let mark = if night { "" } else { " (a person's)" };
+            for line in [
+                format!("sign-off: alpha#1: the reason{mark}\n"),
+                format!("failed: alpha#2: the reason{mark}\n"),
+                format!("not ready: alpha#3: not ready: Which API?{mark}\n"),
+            ] {
+                assert!(text.contains(&line), "{mode}: {line:?} in {text}");
+            }
+        }
     }
 
     /// Give `spec` a ticket run `run` with `status` and make it `running` (#3951).
@@ -3042,7 +3152,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("failed: alpha#2: the reason\n"), "{text}");
+        assert!(
+            text.contains("failed: alpha#2: the reason (a person's)\n"),
+            "{text}"
+        );
 
         // Neither is stranded without a runner.
         f.no_runner();
