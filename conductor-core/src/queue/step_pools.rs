@@ -34,7 +34,6 @@ use super::QueueItem;
 use crate::config::Config;
 use crate::error::Result;
 use crate::needs_you::runs_about;
-use crate::workflow::ANCESTORS_CTE;
 
 /// A running step that holds no place and works under none: `none` in a pool view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,13 +342,7 @@ fn unpooled_steps_in(conn: &Connection, pools: &StepPools) -> Result<Vec<Unpoole
     }
     let run_ids: Vec<&str> = keys.iter().map(|key| key.0.as_str()).collect();
     let ancestry = ancestors_of_many(conn, &run_ids)?;
-    // A run's root is the last of its ancestry, else the run itself (one with no row).
-    let root_of = |run_id: &str| -> String {
-        ancestry
-            .get(run_id)
-            .and_then(|up| up.last())
-            .map_or_else(|| run_id.to_string(), String::clone)
-    };
+    let root_of = |run_id: &str| root_of_ancestry(run_id, ancestry.get(run_id));
     let mut roots: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for key in &keys {
@@ -388,14 +381,19 @@ pub fn unpooled_steps_at(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<Un
     unpooled_steps(conn, &pool_views_at(conn, now)?)
 }
 
-/// `run_id` and its ancestors, the root last.
+/// `run_id` and its ancestors, the root last: [`ancestors_of_many`] of the one run.
 pub(super) fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare_cached(&format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"))?;
-    let ids = stmt
-        .query_map(named_params! { ":id": run_id }, |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(ids)
+    Ok(ancestors_of_many(conn, &[run_id])?
+        .remove(run_id)
+        .unwrap_or_default())
+}
+
+/// A run's root, given its `ancestry` as [`ancestors_of_many`] finds it: the last of it, else the
+/// run itself (one with no row).
+pub fn root_of_ancestry(run_id: &str, ancestry: Option<&Vec<String>>) -> String {
+    ancestry
+        .and_then(|up| up.last())
+        .map_or_else(|| run_id.to_string(), String::clone)
 }
 
 /// The ancestry of each of `run_ids`, as [`ancestors`] finds it, in one query: the run first, its

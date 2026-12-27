@@ -30,7 +30,7 @@ use super::priority::{decode, stage_of, WaiterKey};
 use super::runkon::item::{ConductorItem, AGENT_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
 use super::runkon::pool_store::pool_store_on;
-use super::step_pools::{ancestors_of_many, unpooled_steps, UnpooledStep};
+use super::step_pools::{ancestors_of_many, root_of_ancestry, unpooled_steps, UnpooledStep};
 use super::store::{list_live_items, Stores};
 use super::QueueItem;
 use crate::config::{Config, QueueConfig};
@@ -522,23 +522,32 @@ pub fn item_of_holder(
     seen: &mut HashMap<String, Option<String>>,
     holder: &Holder,
 ) -> Option<String> {
+    item_of_holder_by(runs, holder, |run_id| {
+        seen.entry(run_id.to_string())
+            .or_insert_with(|| {
+                root_run_id(conn, run_id)
+                    .inspect_err(|e| {
+                        tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
+                    })
+                    .ok()
+            })
+            .clone()
+    })
+}
+
+/// The one holder-to-item mapping, given `root_of`, which finds the root of a run that isn't one
+/// of `runs` (`None` when it can't).
+fn item_of_holder_by(
+    runs: &HashMap<String, String>,
+    holder: &Holder,
+    mut root_of: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     match holder {
         Holder::QueueItem { item_id, .. } => Some(item_id.clone()),
-        Holder::Run { run_id, .. } => {
-            if let Some(item) = runs.get(run_id) {
-                return Some(item.clone());
-            }
-            seen.entry(run_id.clone())
-                .or_insert_with(|| {
-                    let root = root_run_id(conn, run_id)
-                        .inspect_err(|e| {
-                            tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
-                        })
-                        .ok()?;
-                    runs.get(&root).cloned()
-                })
-                .clone()
-        }
+        Holder::Run { run_id, .. } => runs
+            .get(run_id)
+            .or_else(|| root_of(run_id).and_then(|root| runs.get(&root)))
+            .cloned(),
         // One started in a run names the ticket in its label only.
         Holder::Process { .. } => None,
     }
@@ -590,7 +599,7 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
     let roots: HashMap<String, String> = ancestors_of_many(conn, &outside)?
         .into_iter()
         .map(|(run_id, up)| {
-            let root = up.last().cloned().unwrap_or_else(|| run_id.clone());
+            let root = root_of_ancestry(&run_id, Some(&up));
             (run_id, root)
         })
         .collect();
@@ -602,7 +611,9 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
             };
             for entry in entries {
                 let holder = holders.next().flatten();
-                let item = holder.and_then(|h| item_of_holder_with_roots(&runs, &roots, &h));
+                let item = holder.and_then(|h| {
+                    item_of_holder_by(&runs, &h, |run_id| roots.get(run_id).cloned())
+                });
                 if let (Some(item), Some(fields)) = (item, entry.as_object_mut()) {
                     fields.insert("item_id".to_string(), Value::String(item));
                 }
@@ -610,23 +621,6 @@ pub fn add_item_ids_with(conn: &Connection, items: &[QueueItem], list: &mut Valu
         }
     }
     Ok(())
-}
-
-/// [`item_of_holder`], with the root of each run that isn't one of `runs` in `roots`, read
-/// beforehand. A run missing from `roots` belongs to no item.
-fn item_of_holder_with_roots(
-    runs: &HashMap<String, String>,
-    roots: &HashMap<String, String>,
-    holder: &Holder,
-) -> Option<String> {
-    match holder {
-        Holder::QueueItem { item_id, .. } => Some(item_id.clone()),
-        Holder::Run { run_id, .. } => runs
-            .get(run_id)
-            .or_else(|| roots.get(run_id).and_then(|root| runs.get(root)))
-            .cloned(),
-        Holder::Process { .. } => None,
-    }
 }
 
 /// A refusal is the caller's to fix, and a failure keeps the store's own error.
