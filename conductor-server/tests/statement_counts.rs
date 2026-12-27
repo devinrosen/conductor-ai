@@ -102,7 +102,11 @@ impl Db {
 
     /// The statements the one request to `route` ran, less `opens`.
     fn statements(&self, route: &str, opens: u64) -> u64 {
-        let stats = self.state.timings.route(route, "GET").expect("the route was asked");
+        let stats = self
+            .state
+            .timings
+            .route(route, "GET")
+            .expect("the route was asked");
         assert_eq!(stats.count(), 1, "{route} was asked once");
         stats.statements.max() - opens
     }
@@ -233,7 +237,13 @@ fn places(conn: &Connection, n: usize, now: DateTime<Utc>) {
 fn run_with_steps(conn: &Connection, n: usize, now: DateTime<Utc>) {
     worktree(conn);
     queued_run(conn, "main", "main-run");
-    run(conn, "main-child", "iterate-pr", "running", Some("main-run"));
+    run(
+        conn,
+        "main-child",
+        "iterate-pr",
+        "running",
+        Some("main-run"),
+    );
     for j in 0..n {
         let name = format!("step-{j}");
         let position = i64::try_from(j).unwrap();
@@ -358,7 +368,10 @@ fn detail_one_by_one(db: &Db, id: &str) -> Value {
     };
     let mut detail = serde_json::Map::new();
     if !gates.is_empty() {
-        detail.insert("waiting_gates".into(), serde_json::to_value(&gates).unwrap());
+        detail.insert(
+            "waiting_gates".into(),
+            serde_json::to_value(&gates).unwrap(),
+        );
     }
     if !steps.is_empty() {
         let views = open_pools(&db.path).unwrap().list(Utc::now()).unwrap();
@@ -382,7 +395,10 @@ fn detail_one_by_one(db: &Db, id: &str) -> Value {
         Some(conductor_core::waits::Wait::Person(request)) => Some(request.clone()),
         _ => None,
     };
-    detail.insert("person_request".into(), serde_json::to_value(person).unwrap());
+    detail.insert(
+        "person_request".into(),
+        serde_json::to_value(person).unwrap(),
+    );
     detail.insert("wait".into(), serde_json::to_value(&wait).unwrap());
     Value::Object(detail)
 }

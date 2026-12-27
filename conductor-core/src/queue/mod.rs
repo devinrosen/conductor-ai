@@ -177,6 +177,7 @@ pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, snapshot_at, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
+pub use reads::QueueReads;
 pub use recap::{
     format_recap, parse_recap_since, queue_recap, QueueRecap, RecapAction, RecapActor, RecapEvent,
     RecapEventKind, RecapMerge, RecapTotals, RecapWaiting, WaitingKind,
@@ -198,7 +199,6 @@ pub use run_ops::{
     local_person, pause_run, resume_run, resumed_by_runner, PauseError, PauseRefusal, ResumeError,
     ResumeOptions, ResumeRefusal, ResumeStart, ResumedRun, RunPause,
 };
-pub use reads::QueueReads;
 pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunWaits};
 pub use runner::{DiskHold, RunnerStatus};
 pub(crate) use store::{

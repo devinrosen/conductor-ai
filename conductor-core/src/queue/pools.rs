@@ -859,8 +859,7 @@ mod tests {
                     let holder = entry
                         .get("holder")
                         .and_then(|h| serde_json::from_value::<Holder>(h.clone()).ok());
-                    let found =
-                        holder.and_then(|h| item_of_holder(&db.conn, &runs, &mut seen, &h));
+                    let found = holder.and_then(|h| item_of_holder(&db.conn, &runs, &mut seen, &h));
                     if let Some(found) = found {
                         entry["item_id"] = Value::String(found);
                     }

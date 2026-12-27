@@ -106,7 +106,11 @@ impl StepPools {
     }
 
     /// [`Self::of_reads`] when `any_active`, else no places, as [`Self::at_if`].
-    pub fn of_reads_if(conn: &Connection, reads: &QueueReads<'_>, any_active: bool) -> Result<Self> {
+    pub fn of_reads_if(
+        conn: &Connection,
+        reads: &QueueReads<'_>,
+        any_active: bool,
+    ) -> Result<Self> {
         if any_active {
             Self::of_reads(conn, reads)
         } else {
@@ -697,8 +701,14 @@ mod tests {
         db.running_run("m1", "verify-and-merge", None);
         db.running_run("m1c", "suites", Some("m1"));
         set_merge_run(&db.conn, &merging, Some("m1")).unwrap();
-        assert!(db.take(&merge_pool("alpha", "main"), Holder::queue_item(&merging, MERGE_PHASE)));
-        assert!(db.take(&PoolKey::new(COMPUTE_POOL), Holder::run("m1", "merged-suites")));
+        assert!(db.take(
+            &merge_pool("alpha", "main"),
+            Holder::queue_item(&merging, MERGE_PHASE)
+        ));
+        assert!(db.take(
+            &PoolKey::new(COMPUTE_POOL),
+            Holder::run("m1", "merged-suites")
+        ));
         // A finished item that still has a place: it is read on its own.
         let merged = insert_item(&db.conn, "r1", "3");
         db.running_run("old", "ticket-to-pr", None);
