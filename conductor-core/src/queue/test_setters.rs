@@ -8,8 +8,8 @@ use rusqlite::{params, Connection};
 
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore as _, SqlitePoolStore};
 use runkon_queue::{
-    NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerRecord, RunnerStore as _,
-    StartHold,
+    Claim, ClaimOutcome, Claimant, NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease,
+    RunnerRecord, RunnerStore as _, StartHold,
 };
 
 use super::runkon::item::{
@@ -240,6 +240,47 @@ pub fn set_resume_from_step(conn: &Connection, item_id: &str, step: Option<&str>
     edit_item(conn, item_id, |item| {
         item.resume_from_step = step.map(str::to_string);
     })
+}
+
+/// The runner claims the item `item_id` at `at`, for `lease`, as it does before it starts the
+/// item's phase. Returns the claim, for [`renew_claim_at`].
+pub fn claim_item_at(
+    conn: &Connection,
+    item_id: &str,
+    lease: Duration,
+    at: DateTime<Utc>,
+) -> Claim {
+    let claimed = Stores::on(conn)
+        .unwrap()
+        .queue
+        .claim(
+            &item_id.parse().unwrap(),
+            &Claimant::agent("runner"),
+            lease,
+            at,
+        )
+        .unwrap();
+    match claimed.outcome {
+        ClaimOutcome::Granted(claim) => claim,
+        other => panic!("the claim of {item_id} was not granted: {other:?}"),
+    }
+}
+
+/// The runner renews `claim` at `at`, for `lease`, with the store call it makes while the item
+/// runs. Returns the renewed claim.
+pub fn renew_claim_at(
+    conn: &Connection,
+    claim: &Claim,
+    lease: Duration,
+    at: DateTime<Utc>,
+) -> Claim {
+    Stores::on(conn)
+        .unwrap()
+        .queue
+        .renew_claim(claim, lease, at)
+        .unwrap()
+        .applied()
+        .expect("the claim is live")
 }
 
 /// Record the worktree an item's run executes in.
