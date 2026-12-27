@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result};
@@ -88,16 +88,19 @@ fn reject_new_fk_violations(conn: &Connection, before: i64, what: &str) -> Resul
 /// `skip_indexes`. Run it inside [`with_rebuild_pragmas`].
 ///
 /// `copy_columns` runs once the new table exists and returns the column list to copy, or `None`
-/// to copy `SELECT *`.
-fn rebuild_table_in<F>(
+/// to copy `SELECT *`. `after_copy` runs once the rows are in the new table, before the old one is
+/// dropped.
+fn rebuild_table_in<F, A>(
     tx: &Connection,
     table: &str,
     create_new_sql: &str,
     skip_indexes: &[&str],
     copy_columns: F,
+    after_copy: A,
 ) -> Result<()>
 where
     F: FnOnce(&Connection) -> Result<Option<String>>,
+    A: FnOnce(&Connection) -> Result<()>,
 {
     let new_table = format!("{table}_new");
     let dependents: Vec<String> = {
@@ -120,9 +123,10 @@ where
         None => format!("INSERT INTO {new_table} SELECT * FROM {table};"),
     };
     // Table names are fixed by the callers, never user input.
+    tx.execute_batch(&insert)?;
+    after_copy(tx)?;
     tx.execute_batch(&format!(
-        "{insert}
-         DROP TABLE {table};
+        "DROP TABLE {table};
          ALTER TABLE {new_table} RENAME TO {table};"
     ))?;
     for sql in &dependents {
@@ -651,9 +655,12 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// so the tables are rebuilt once and an error leaves the database as it was. For each table it
 /// keeps every row, every column (a column the new table lacks is added to it) and every index and
 /// trigger but the [`DUPLICATE_INDEXES`]. It runs with foreign keys off and `legacy_alter_table`
-/// on, as [`widen_check_in`] does, so the rename rewrites no other table's references, and it
-/// fails when it adds a foreign key violation; one that was there before is left alone. A table
-/// that is missing (a partial schema, in a test) is skipped.
+/// on, as [`widen_check_in`] does, so the rename rewrites no other table's references. Once the
+/// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
+/// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
+/// adds any other foreign key violation; one that was there before is left alone. A table that is
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 121 add no foreign key to
+/// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
         return Ok(());
@@ -729,42 +736,115 @@ fn rebuild_table(tx: &Connection, table: &str, tables_sql: &str) -> Result<()> {
         .find(|st| st.contains(&header))
         .expect("migration 117 creates each rebuilt table")
         .replace(&header, &format!("CREATE TABLE {new_table} ("));
-    rebuild_table_in(tx, table, &create, &DUPLICATE_INDEXES, |tx| {
-        // A column the new table lacks, which a newer build may have added, is kept.
-        let new_columns = column_names(tx, &new_table)?;
-        let mut stmt = tx.prepare(
-            "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_xinfo(?1) \
-             WHERE hidden = 0 ORDER BY cid",
-        )?;
-        let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
-            .query_map([table], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        for (name, ty, not_null, default) in &old_columns {
-            if new_columns.contains(name) {
-                continue;
+    rebuild_table_in(
+        tx,
+        table,
+        &create,
+        &DUPLICATE_INDEXES,
+        |tx| {
+            // A column the new table lacks, which a newer build may have added, is kept.
+            let new_columns = column_names(tx, &new_table)?;
+            let mut stmt = tx.prepare(
+                "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_xinfo(?1) \
+                 WHERE hidden = 0 ORDER BY cid",
+            )?;
+            let old_columns: Vec<(String, String, bool, Option<String>)> = stmt
+                .query_map([table], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            for (name, ty, not_null, default) in &old_columns {
+                if new_columns.contains(name) {
+                    continue;
+                }
+                // SQLite adds a NOT NULL column only with a default.
+                let constraint = match default {
+                    Some(d) if *not_null => format!(" NOT NULL DEFAULT {d}"),
+                    Some(d) => format!(" DEFAULT {d}"),
+                    None => String::new(),
+                };
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {new_table} ADD COLUMN \"{name}\" {ty}{constraint};"
+                ))?;
             }
-            // SQLite adds a NOT NULL column only with a default.
-            let constraint = match default {
-                Some(d) if *not_null => format!(" NOT NULL DEFAULT {d}"),
-                Some(d) => format!(" DEFAULT {d}"),
-                None => String::new(),
-            };
-            tx.execute_batch(&format!(
-                "ALTER TABLE {new_table} ADD COLUMN \"{name}\" {ty}{constraint};"
-            ))?;
+            // A partial schema (in a test) lacks some of the new table's columns, which get their
+            // defaults.
+            Ok(Some(
+                old_columns
+                    .iter()
+                    .map(|(name, ..)| format!("\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
+        },
+        |tx| null_dangling_links(tx, table, &new_table),
+    )
+}
+
+/// Set to NULL, in `new_table` once the rows of the old table `table` are copied into it and
+/// before the old one is dropped, each link whose row is gone, for each single-column foreign key
+/// of `new_table` on a column it lets be NULL (#4548). The old table may lack the foreign key
+/// (087's `workflow_runs` has none on `worktree_id`, `parent_run_id`, `ticket_id` and `repo_id`),
+/// so such links were allowed and would count as new violations. Nothing is deleted, and a column
+/// that can't be NULL is left alone, for [`reject_new_fk_violations`] to catch. A parent table that
+/// is missing (a partial schema, in a test) is skipped. The count per column is logged. A key on
+/// `table` itself (`parent_workflow_run_id`) reads the old table, which still holds every row.
+fn null_dangling_links(tx: &Connection, table: &str, new_table: &str) -> Result<()> {
+    let foreign_keys: Vec<(String, String, Option<String>)> = {
+        // Only single-column keys: a composite key has several rows of the same id.
+        let mut stmt = tx.prepare(
+            "SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?1) \
+             WHERE id IN (SELECT id FROM pragma_foreign_key_list(?1) GROUP BY id \
+                          HAVING COUNT(*) = 1) \
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([new_table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (column, parent, to) in foreign_keys {
+        if !table_exists(tx, &parent)? {
+            continue;
         }
-        // A partial schema (in a test) lacks some of the new table's columns, which get their
-        // defaults.
-        Ok(Some(
-            old_columns
-                .iter()
-                .map(|(name, ..)| format!("\"{name}\""))
-                .collect::<Vec<_>>()
-                .join(", "),
-        ))
-    })
+        let nullable: bool = tx.query_row(
+            "SELECT \"notnull\" = 0 FROM pragma_table_xinfo(?1) WHERE name = ?2",
+            params![new_table, column],
+            |r| r.get(0),
+        )?;
+        if !nullable {
+            continue;
+        }
+        // A key without a column names the parent's primary key.
+        let to = match to {
+            Some(to) => to,
+            None => match tx
+                .query_row(
+                    "SELECT name FROM pragma_table_info(?1) WHERE pk = 1",
+                    [&parent],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                Some(pk) => pk,
+                None => continue,
+            },
+        };
+        // Table and column names come from the schema, never user input.
+        let n = tx.execute(
+            &format!(
+                "UPDATE \"{new_table}\" SET \"{column}\" = NULL \
+                 WHERE \"{column}\" IS NOT NULL AND NOT EXISTS \
+                 (SELECT 1 FROM \"{parent}\" AS p WHERE p.\"{to}\" = \"{new_table}\".\"{column}\")"
+            ),
+            [],
+        )?;
+        if n > 0 {
+            tracing::warn!(
+                "migration 117: set {n} {table}.{column} link(s) to NULL: the {parent} row they \
+                 named is gone"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The names of the columns of `table`.
@@ -2662,7 +2742,7 @@ fn widen_check_in(
         let tx = conn.unchecked_transaction()?;
         // Violations that predate the rebuild are left alone; only new ones fail it.
         let before = foreign_key_violations(&tx)?;
-        rebuild_table_in(&tx, table, &new_sql, &[], |_| Ok(None))?;
+        rebuild_table_in(&tx, table, &new_sql, &[], |_| Ok(None), |_| Ok(()))?;
         reject_new_fk_violations(&tx, before, &format!("widening {what}"))?;
         tx.commit()?;
         Ok(())

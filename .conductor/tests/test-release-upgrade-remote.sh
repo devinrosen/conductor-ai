@@ -57,6 +57,11 @@ case "$1 ${2:-}" in
     [ "${STUB_RUN_FAIL:-0}" != 1 ] || { echo "error: can't start the queue runner" >&2; exit 1; }
     touch "$s/runner" ;;
   "queue status")
+    # STUB_MIGRATION_FAIL: the installed build can't migrate the database (#4548).
+    if [ "${STUB_MIGRATION_FAIL:-0}" = 1 ] && grep -qx install-cli "$s/calls"; then
+      echo "Error: schema error: migration 117 added 38 foreign key violation(s); rolled back" >&2
+      exit 42
+    fi
     # STUB_STATUS_BROKEN_AFTER: unreadable once that call has been made.
     if [ -n "${STUB_STATUS_BROKEN_AFTER:-}" ] && grep -F "$STUB_STATUS_BROKEN_AFTER" "$s/calls" >/dev/null; then
       echo "error: database schema is newer" >&2
@@ -323,6 +328,22 @@ assert_stderr_contains "error: studio: step install failed: ./install-cli.sh exi
 assert_not_called "queue stop"
 assert_not_called "queue run"
 case $STDERR in *"the queue runner"*) fail "stderr names a runner restart: $STDERR" ;; esac
+
+case_begin "migration fails after the install: says the database is unchanged and how to go back, runs nothing more"
+new_fixture
+write_conf studio 'server_launchd_label = "com.example.conductor-web"'
+STUB_MIGRATION_FAIL=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "error: studio: step migrate failed: Error: schema error: migration 117 added 38 foreign key violation(s); rolled back"
+assert_stderr_contains "the migration rolled back: the database is unchanged"
+assert_stderr_contains "to go back to 0.9.8: cd ~/conductor-ai && git checkout v0.9.8 && ./install-cli.sh"
+assert_stderr_contains "the queue runner is stopped; once conductor opens the database, start it on studio with: conductor queue run"
+assert_order "conductor queue stop" "conductor --version" install-cli
+assert_not_called launchctl
+assert_not_called "queue run"
+assert_not_called "pipeline"
+assert_stdout_not_contains "studio: upgraded"
+assert_nothing_signalled
 
 case_begin "health reports the old build: fails at verify-health, names both builds, no smoke"
 new_fixture
