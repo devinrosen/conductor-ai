@@ -425,8 +425,9 @@ async fn serve(options: Options) -> Result<()> {
 
     // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
     // Host and Origin checks run inside it and ahead of the token check, so a foreign host or a
-    // cross-site browser write gets a 403 whether or not a token is configured. The order is
-    // `with_checks`'s.
+    // cross-site browser write gets a 403 whether or not a token is configured. gzip wraps the
+    // timings, so they count the size before compression, and covers the pool routes too. The
+    // order is `with_checks`'s.
     let app = with_checks(
         app_router().merge(pool_routes),
         &http_config,

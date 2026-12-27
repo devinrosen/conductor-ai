@@ -3,7 +3,7 @@
 # (#4072): the copy's size, the server's `GET /api/debug/timings` and the ten slowest routes, the
 # ten that run the most statements and the ten largest answers.
 #
-# Usage: scripts/replay-api.sh [--bin <conductor>] [--db <conductor.db>] [--port <port>] [--rounds <n>]
+# Usage: scripts/replay-api.sh [--bin <conductor>] [--db <conductor.db>] [--port <port>] [--rounds <n>] [--gzip]
 #
 #   --bin     the conductor to serve with, a release build of this branch (default
 #             target/release/conductor). Debug-build times would mislead.
@@ -11,6 +11,11 @@
 #             sqlite3's `.backup`, which is safe while other processes use it.
 #   --port    the port to serve on (default 7599).
 #   --rounds  how many times each request is sent (default 5).
+#   --gzip    send `Accept-Encoding: gzip` (#4505) and print, per path, the median bytes on the
+#             wire and the median time the client waited (curl's size_download and time_total).
+#             The timings report counts the size before compression either way. For a before and
+#             after, run it with --gzip against a release build of the base and of the change: a
+#             server without compression ignores the header.
 #
 # The server runs in a scratch CONDUCTOR_HOME under mktemp, with CONDUCTOR_DB_PATH unset, so a
 # newer schema migrates only the copy. Its config turns the ticket timer, the Tailscale lookup and
@@ -25,6 +30,7 @@ BIN=target/release/conductor
 DB="${HOME}/.conductor/conductor.db"
 PORT=7599
 ROUNDS=5
+GZIP=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,7 +38,8 @@ while [[ $# -gt 0 ]]; do
         --db) DB="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
         --rounds) ROUNDS="$2"; shift 2 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        --gzip) GZIP=1; shift ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "replay-api: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -163,12 +170,20 @@ REQUESTS=(
 
 TOTAL=0
 FAILED=0
+# With --gzip: one "path<TAB>bytes on the wire<TAB>seconds" line per request.
+WIRE="$SCRATCH/wire.tsv"
+: >"$WIRE"
+CURL_GZIP=()
+[[ -n "$GZIP" ]] && CURL_GZIP=(-H "Accept-Encoding: gzip")
 echo "Replaying ${#REQUESTS[@]} requests $ROUNDS times each"
 for _ in $(seq 1 "$ROUNDS"); do
     for entry in "${REQUESTS[@]}"; do
         page="${entry%% *}"
         path="${entry#* }"
-        code="$(curl -s -o /dev/null -w '%{http_code}' -A "conductor-replay/1" -e "conductor://$page" "$BASE$path")" || code=000
+        out="$(curl -s -o /dev/null -w '%{http_code} %{size_download} %{time_total}' ${CURL_GZIP[@]+"${CURL_GZIP[@]}"} \
+            -A "conductor-replay/1" -e "conductor://$page" "$BASE$path")" || out="000 0 0"
+        read -r code wire_bytes wire_seconds <<<"$out"
+        [[ -n "$GZIP" ]] && printf '%s\t%s\t%s\n' "$path" "$wire_bytes" "$wire_seconds" >>"$WIRE"
         TOTAL=$((TOTAL + 1))
         if [[ ! "$code" =~ ^2 ]]; then
             FAILED=$((FAILED + 1))
@@ -207,6 +222,24 @@ table() {
 table "The ten slowest (by p95)" p95_ms
 table "The ten that run the most statements (by median)" median_statements
 table "The ten largest answers (by median bytes)" median_bytes
+
+if [[ -n "$GZIP" ]]; then
+    echo
+    echo "### On the wire, with Accept-Encoding: gzip (medians per path)"
+    echo
+    echo "| Path | Count | Median wire bytes | Median client ms |"
+    echo "|---|---|---|---|"
+    jq -R -s -r '
+        def median: sort | if length == 0 then 0 else .[(length - 1) / 2 | floor] end;
+        split("\n") | map(select(length > 0) | split("\t"))
+        | group_by(.[0])
+        | map({path: .[0][0], count: length,
+               bytes: (map(.[1] | tonumber) | median),
+               ms: (map(.[2] | tonumber * 1000) | median | . * 10 | round / 10)})
+        | sort_by(-.bytes)[]
+        | "| `\(.path)` | \(.count) | \(.bytes) | \(.ms) |"
+    ' "$WIRE"
+fi
 
 echo
 echo "Full report:"
