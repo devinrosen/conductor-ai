@@ -162,11 +162,20 @@ fn request_of_gate(
     run_started: Option<String>,
 ) -> Option<PersonRequest> {
     let kind = kind?;
-    let since = match &step.started_at {
+    Some(gate_request_of(
+        step,
+        kind,
+        subject,
+        gate_since(step, run_started),
+    ))
+}
+
+/// When the gate `step` started: its own start, else its run's, else empty.
+fn gate_since(step: &WorkflowRunStep, run_started: Option<String>) -> String {
+    match &step.started_at {
         Some(at) => at.clone(),
         None => run_started.unwrap_or_default(),
-    };
-    Some(gate_request_of(step, kind, subject, since))
+    }
 }
 
 /// [`gate_request`] of a gate whose kind and time are known: `since` is when the gate started,
@@ -206,10 +215,7 @@ pub(crate) fn tree_gate_request(
     else {
         return None;
     };
-    let since = match &gate.step.started_at {
-        Some(at) => at.clone(),
-        None => gate.run_started_at.clone().unwrap_or_default(),
-    };
+    let since = gate_since(&gate.step, gate.run_started_at.clone());
     Some(gate_request_of(&gate.step, kind, subject, since))
 }
 

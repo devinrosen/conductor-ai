@@ -675,25 +675,13 @@ pub(crate) fn person_gate_steps_in_trees(
         return Ok(out);
     }
     let roots = crate::db::json_ids(&unique)?;
-    // Each tree keeps its root, so one query serves them all. The steps are looked up by run,
-    // the tree's runs first (`CROSS JOIN` keeps that order), and not by status (#4339).
-    let sql = format!(
-        "{ROOTS_TREE_CTE}
-         SELECT {cols}, r.workflow_name, r.target_label, t.root AS tree_root
-         FROM tree t
-         CROSS JOIN workflow_run_steps s
-         JOIN workflow_runs r ON r.id = s.workflow_run_id
-         WHERE s.workflow_run_id = t.id
-           AND {waits}
-         ORDER BY datetime(s.started_at), s.position",
-        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        waits = waits_for_person_sql("+s", "r"),
-    );
+    // Each tree keeps its root, so one query serves them all.
+    let sql = tree_gates_sql("", "");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(named_params![":roots": roots], |row| {
             let (step, workflow_name, _target_label) = waiting_gate_step_row_mapper(row)?;
-            let root: String = row.get("tree_root")?;
+            let root: String = row.get("gate_tree_root")?;
             Ok((root, step, workflow_name))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -721,6 +709,28 @@ pub(crate) fn person_gates_outside(
     query_person_gates(conn, &sql, named_params! { ":roots": roots })
 }
 
+/// The one query for the gates that wait for a person in the trees of the JSON array `:roots`
+/// ([`ROOTS_TREE_CTE`]), root → gates, oldest first. `extra_columns` (leading comma) and
+/// `extra_joins` add what a caller reads besides the step, its run's `workflow_name` and
+/// `target_label`, and `gate_tree_root`. The steps are looked up by run, the tree's runs first
+/// (`CROSS JOIN` keeps that order), and not by status (#4339).
+fn tree_gates_sql(extra_columns: &str, extra_joins: &str) -> String {
+    format!(
+        "{ROOTS_TREE_CTE},
+         runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+         SELECT {cols}, r.workflow_name, r.target_label, t.root AS gate_tree_root{extra_columns}
+         FROM runs t
+         CROSS JOIN workflow_run_steps s
+         JOIN workflow_runs r ON r.id = s.workflow_run_id
+         {extra_joins}
+         WHERE s.workflow_run_id = t.id
+           AND {waits}
+         ORDER BY datetime(s.started_at), s.position",
+        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
+        waits = waits_for_person_sql("+s", "r"),
+    )
+}
+
 /// A gate that waits for a person in a run tree, with what [`crate::waits::GateSource`] and the
 /// run waits need to classify it without reading more.
 #[derive(Debug, Clone)]
@@ -745,32 +755,17 @@ pub(crate) fn person_gates_in_trees(
         return Ok(out);
     }
     // The step before a gate, picked as `preceding_step_output` picks it.
-    let sql = format!(
-        "WITH RECURSIVE tree(root, id, depth) AS (
-           SELECT value, value, 0 FROM json_each(:roots)
-           UNION ALL
-           SELECT t.root, r.id, t.depth + 1
-           FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
-           WHERE t.depth < 64
-         ),
-         runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
-         SELECT {cols}, r.workflow_name, r.target_label,
-                t.root AS gate_tree_root, r.started_at AS gate_run_started_at,
-                p.id AS preceding_id, {preceding}
-         FROM runs t
-         JOIN workflow_run_steps s ON s.workflow_run_id = t.id
-         JOIN workflow_runs r ON r.id = s.workflow_run_id
-         LEFT JOIN workflow_run_steps p ON p.id = (
+    let sql = tree_gates_sql(
+        &format!(
+            ", r.started_at AS gate_run_started_at, p.id AS preceding_id, {}",
+            preceding_columns_sql("p.")
+        ),
+        "LEFT JOIN workflow_run_steps p ON p.id = (
            SELECT q.id FROM workflow_run_steps q
            WHERE q.workflow_run_id = s.workflow_run_id AND q.position < s.position
            ORDER BY q.position DESC, datetime(q.started_at) DESC
            LIMIT 1
-         )
-         WHERE {waits}
-         ORDER BY datetime(s.started_at), s.position",
-        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        preceding = preceding_columns_sql("p."),
-        waits = waits_for_person_sql("+s", "r"),
+         )",
     );
     let roots_json = serde_json::json!(roots).to_string();
     let mut stmt = conn.prepare(&sql)?;

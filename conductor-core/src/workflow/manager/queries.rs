@@ -163,7 +163,7 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
 fn fill_stop_reason(run: &mut ConductorWorkflowRun, chain_reason: Option<String>) {
     match run.status {
         WorkflowRunStatus::Stopped => {
-            run.stop_reason = super::failure_chain::first_nonempty([run.error.as_deref()])
+            run.stop_reason = own_stop_reason(run)
                 .map(String::from)
                 .or(chain_reason)
                 .or_else(|| Some(super::failure_chain::DEFAULT_STOP_REASON.to_string()));
@@ -181,14 +181,18 @@ fn fill_stop_reason(run: &mut ConductorWorkflowRun, chain_reason: Option<String>
     }
 }
 
+/// The reason a `Stopped` run gives itself: its own `error`, when it has one. The one rule
+/// [`fill_stop_reason`] and [`needs_chain_reason`] share.
+fn own_stop_reason(run: &ConductorWorkflowRun) -> Option<&str> {
+    super::failure_chain::first_nonempty([run.error.as_deref()])
+}
+
 /// Whether [`fill_stop_reason`] reads `run`'s failure chain: a `Failed` run, or a `Stopped` one
 /// whose own `error` gives no reason.
 fn needs_chain_reason(run: &ConductorWorkflowRun) -> bool {
     match run.status {
         WorkflowRunStatus::Failed => true,
-        WorkflowRunStatus::Stopped => {
-            super::failure_chain::first_nonempty([run.error.as_deref()]).is_none()
-        }
+        WorkflowRunStatus::Stopped => own_stop_reason(run).is_none(),
         _ => false,
     }
 }
