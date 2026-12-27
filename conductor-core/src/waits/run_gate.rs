@@ -16,7 +16,7 @@ use crate::workflow::{person_gates_outside, WorkflowRunStep, ANCESTORS_CTE};
 
 use super::gate_kind::person_kind_of_gate;
 use super::source::WaitSource;
-use super::types::{ActionKind, PersonRequest, RequestAction, Subject, Wait};
+use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
 /// Every gate on a run outside the queue that waits for a person, as a person request whose
 /// subject is the root run of the gate's tree.
@@ -123,15 +123,26 @@ pub(super) fn gate_request(
     let Some(kind) = person_kind_of_gate(conn, step, workflow_name) else {
         return Ok(None);
     };
+    let since = match &step.started_at {
+        Some(at) => at.clone(),
+        None => run_started_at(conn, &step.workflow_run_id)?.unwrap_or_default(),
+    };
+    Ok(Some(gate_request_of(step, kind, subject, since)))
+}
+
+/// [`gate_request`] of a gate whose kind and time are known: `since` is when the gate started,
+/// else when its run did.
+pub(super) fn gate_request_of(
+    step: &WorkflowRunStep,
+    kind: PersonRequestKind,
+    subject: Subject,
+    since: String,
+) -> PersonRequest {
     let asker = match &subject {
         Subject::Run { id } if *id == step.workflow_run_id => None,
         _ => Some(Subject::Run {
             id: step.workflow_run_id.clone(),
         }),
-    };
-    let since = match &step.started_at {
-        Some(at) => at.clone(),
-        None => run_started_at(conn, &step.workflow_run_id)?.unwrap_or_default(),
     };
     let request = PersonRequest::new(
         kind,
@@ -141,7 +152,26 @@ pub(super) fn gate_request(
         gate_actions(&step.workflow_run_id, &step.id),
         None,
     );
-    Ok(Some(request.with_gate(&step.workflow_run_id, &step.id)))
+    request.with_gate(&step.workflow_run_id, &step.id)
+}
+
+/// The request for the waiting gate `gate`, read with [`crate::workflow::person_gates_in_trees`],
+/// asked of `subject`, as [`gate_request`] gives it. `None` for a gate that waits on a resource.
+pub(crate) fn tree_gate_request(
+    gate: &crate::workflow::TreeGate,
+    subject: Subject,
+) -> Option<PersonRequest> {
+    use super::gate_kind::{classify_with_preceding, GateWait};
+    let GateWait::Person(kind) =
+        classify_with_preceding(&gate.step, &gate.workflow_name, &gate.preceding)
+    else {
+        return None;
+    };
+    let since = match &gate.step.started_at {
+        Some(at) => at.clone(),
+        None => gate.run_started_at.clone().unwrap_or_default(),
+    };
+    Some(gate_request_of(&gate.step, kind, subject, since))
 }
 
 fn run_started_at(conn: &Connection, run_id: &str) -> Result<Option<String>> {

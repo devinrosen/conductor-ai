@@ -70,16 +70,7 @@ fn oldest_gate_request(
 }
 
 /// The live queue item whose ticket run or merge run is `run_id` or one of its ancestors, with
-/// that run. The nearest ancestor wins.
-#[cfg(test)]
-pub(crate) fn live_queue_item_of(
-    conn: &Connection,
-    run_id: &str,
-) -> Result<Option<(String, String)>> {
-    live_queue_item_among(conn, &list_live_items(conn)?, run_id)
-}
-
-/// [`live_queue_item_of`], given the live queue items.
+/// that run, among the live queue items. The nearest ancestor wins.
 fn live_queue_item_among(
     conn: &Connection,
     items: &[QueueItem],

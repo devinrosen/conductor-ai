@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{
-    answer_held_gate, resume_run, GateAnswer, GateHolder, ResumeOptions, RunWaits,
+    answer_held_gate, resume_run, GateAnswer, GateHolder, ResumeOptions, RunPage,
 };
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
@@ -719,20 +719,21 @@ fn active_json(
     runs: &[ConductorWorkflowRun],
     pending: &[ConductorWorkflowRun],
 ) -> Result<serde_json::Value> {
-    let waits = RunWaits::new();
     let ids: Vec<&str> = runs.iter().chain(pending).map(|r| r.id.as_str()).collect();
     let steps = conductor_core::workflow::get_active_steps_for_runs(conn, &ids)?;
     let pools = StepPools::now_if(conn, !steps.is_empty())?;
-    let with_wait = |run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
+    let with_wait = |page: &RunPage, run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(run)?;
-        value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
+        value["wait"] = serde_json::to_value(page.wait(conn, run))?;
         let active = steps.get(&run.id).into_iter().flatten();
         let active = active.map(|step| step_with_pool(conn, &pools, step));
         value["active_steps"] = serde_json::Value::Array(active.collect::<Result<_>>()?);
         Ok(value)
     };
-    let list =
-        |runs: &[ConductorWorkflowRun]| -> Result<Vec<_>> { runs.iter().map(with_wait).collect() };
+    let list = |runs: &[ConductorWorkflowRun]| -> Result<Vec<_>> {
+        let page = RunPage::read(conn, runs, &[])?;
+        runs.iter().map(|run| with_wait(&page, run)).collect()
+    };
     Ok(serde_json::json!({
         "runs": list(runs)?,
         "pending_usage_resumes": list(pending)?,
@@ -1062,7 +1063,7 @@ pub fn handle_workflow(
             } else if runs.is_empty() && pending.is_empty() {
                 println!("No active workflow runs.");
             } else {
-                let waits = RunWaits::new();
+                let page = RunPage::read(conn, &runs, &[])?;
                 for run in &runs {
                     let label = run.target_label.as_deref().unwrap_or("-");
                     let since = &run.started_at[..16.min(run.started_at.len())];
@@ -1072,7 +1073,7 @@ pub fn handle_workflow(
                         run.workflow_name,
                         run.status,
                     );
-                    if let Some(line) = place_wait_line(waits.wait(conn, run).as_ref()) {
+                    if let Some(line) = place_wait_line(page.wait(conn, run).as_ref()) {
                         println!("    {line}");
                     }
                 }
@@ -2581,12 +2582,12 @@ mod active_tests {
         assert_eq!(step(2)["step_name"], "lint");
         assert_eq!(step(2)["pool"], serde_json::Value::Null);
 
-        let waits = RunWaits::new();
+        let page = RunPage::read(&conn, &runs, &[]).unwrap();
         assert_eq!(
-            place_wait_line(waits.wait(&conn, &runs[0]).as_ref()).as_deref(),
+            place_wait_line(page.wait(&conn, &runs[0]).as_ref()).as_deref(),
             Some("Waiting for a free queue slot (fix-verify)")
         );
-        assert_eq!(place_wait_line(waits.wait(&conn, &runs[1]).as_ref()), None);
+        assert_eq!(place_wait_line(page.wait(&conn, &runs[1]).as_ref()), None);
     }
 
     /// `run-show` has the progress a running script reported, and nothing for one that reported

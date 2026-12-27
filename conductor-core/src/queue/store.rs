@@ -579,7 +579,12 @@ pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
 /// The items that aren't finished, in queue order: the live queue, bounded by what is in flight
 /// and not by the history.
 pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
-    Ok(views(Stores::on(conn)?.open_rows(conn)?))
+    live_items_on(&Stores::on(conn)?, conn)
+}
+
+/// [`list_live_items`] through `stores`, for a caller that reads the pools through them too.
+pub(crate) fn live_items_on(stores: &Stores<'_>, conn: &Connection) -> Result<Vec<QueueItem>> {
+    Ok(views(stores.open_rows(conn)?))
 }
 
 /// The done items that were last updated at or after `since`, in queue order: the history is
