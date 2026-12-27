@@ -375,7 +375,7 @@ pub struct StoredVerdict {
 
 /// The verdict stored for `ticket_id`, if any.
 pub fn get_verdict(conn: &Connection, ticket_id: &str) -> Result<Option<StoredVerdict>> {
-    remembered_verdict(&Stores::on(conn)?.queue, ticket_id)
+    remembered_verdict(&*Stores::on(conn)?.queue, ticket_id)
 }
 
 /// Store `verdict` as `ticket_id`'s, replacing any earlier one.

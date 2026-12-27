@@ -4341,3 +4341,262 @@ async fn timings_count_the_size_before_compression() {
     assert_eq!(entry["count"], 1, "{entry}");
     assert_eq!(entry["max_bytes"], plain.len() as u64, "{entry}");
 }
+
+/// The statements that opening a connection to `db` runs: the limits of #4497 leave them out.
+fn statements_to_open(db: &Path) -> u64 {
+    let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    conductor_core::db::with_statement_sink(&sink, || {
+        conductor_core::db::open_database(db).unwrap();
+    });
+    sink.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The statements that one `GET path` runs, less those of opening its connection, on a fresh
+/// server over the database that `seed` makes. `route` is the template the timings report has.
+async fn statements_of(path: &str, route: &str, seed: impl Fn(&Connection)) -> u64 {
+    let server = TestServer::spawn(seed).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{}{path}", server.base))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    assert_eq!(status, 200, "{path}: {body}");
+    let report = timings_when(&client, &server.base, |r| {
+        route_entry(r, route, "GET").is_some()
+    })
+    .await;
+    let entry = route_entry(&report, route, "GET").unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(entry["count"], 1, "{entry}");
+    let total = entry["max_statements"].as_u64().unwrap();
+    let open = statements_to_open(&server.db_path);
+    total
+        .checked_sub(open)
+        .unwrap_or_else(|| panic!("{route}: {total} statements, {open} to open"))
+}
+
+/// The milestone `1.2.0` of `alpha` with `tickets` merged tickets, each the same: a ticket run
+/// with a child run that waited for a place in the `agent` pool, a run that failed at a `call
+/// workflow` step whose child run failed, with nothing running after it until the merge run, and
+/// a failed start. Each ticket blocks the next.
+fn seed_milestone_report(conn: &Connection, tickets: usize) {
+    use chrono::Duration;
+    use conductor_core::test_helpers::{insert_blocks_edge, insert_test_repo, insert_test_wf_run};
+
+    insert_test_repo(conn, "r1", "alpha", "/tmp/count-report");
+    let start = utc("2026-01-10T10:00:00Z");
+    type Time = chrono::DateTime<chrono::Utc>;
+    let child_of = |child: &str, parent: &str, status: &str, from: Time, to: Time| {
+        insert_test_wf_run(conn, child, "review-pr", status, None);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?1, started_at = ?2, \
+             ended_at = ?3 WHERE id = ?4",
+            rusqlite::params![parent, from.to_rfc3339(), to.to_rfc3339(), child],
+        )
+        .unwrap();
+    };
+    let step = |id: &str, run: &str, name: &str, role: &str, status: &str, from: Time, to: Time| {
+        queue::insert_timed_step(conn, id, run, name, role, status, from, Some(to));
+    };
+    let mut previous: Option<String> = None;
+    for i in 0..tickets {
+        let label = (i + 1).to_string();
+        let queued = start + Duration::minutes(100 * i as i64);
+        let at = |min: i64| queued + Duration::minutes(min);
+        queue::insert_merged_ticket(conn, "r1", &label, "release/1.2.0", queued);
+        let ticket = TicketSyncer::new(conn)
+            .get_by_source_id("r1", &label)
+            .unwrap()
+            .id;
+
+        let (run, child) = (format!("run-{label}"), format!("child-{label}"));
+        child_of(&child, &run, "completed", at(15), at(25));
+        let (review, lint) = (format!("{run}-review"), format!("{child}-lint"));
+        step(
+            &review,
+            &run,
+            "review",
+            "workflow",
+            "completed",
+            at(15),
+            at(25),
+        );
+        step(&lint, &child, "lint", "actor", "completed", at(15), at(20));
+        let waited = Some(at(22));
+        queue::insert_run_wait(conn, &child, None, "pool", "agent", at(20), waited);
+
+        let failed = format!("failed-{label}");
+        let failed_child = format!("failed-child-{label}");
+        let worktree = format!("wt-{label}");
+        let (from, to) = (at(31), at(33));
+        let workflow = "ticket-to-pr";
+        queue::insert_queue_run(
+            conn,
+            &failed,
+            &worktree,
+            &ticket,
+            workflow,
+            "failed",
+            from,
+            Some(to),
+        );
+        child_of(&failed_child, &failed, "failed", from, to);
+        let review = format!("{failed}-review");
+        step(&review, &failed, "review", "workflow", "failed", from, to);
+        conn.execute(
+            "UPDATE workflow_run_steps SET child_run_id = ?1 WHERE id = ?2",
+            [&failed_child, &review],
+        )
+        .unwrap();
+        let lint = format!("{failed_child}-lint");
+        step(&lint, &failed_child, "lint", "actor", "failed", from, to);
+
+        queue::insert_attempt(conn, &queue::item_id(&label), at(35), Some("no worktree"));
+        if let Some(previous) = previous.replace(ticket.clone()) {
+            insert_blocks_edge(conn, &previous, &ticket);
+        }
+    }
+    queue::insert_hold_log(
+        conn,
+        start + Duration::minutes(5),
+        start + Duration::minutes(8),
+    );
+}
+
+#[tokio::test]
+async fn the_milestone_report_runs_the_same_few_statements_for_any_number_of_tickets() {
+    let path = "/api/queue/milestone-report?milestone=1.2.0&repo=alpha";
+    let route = "/api/queue/milestone-report";
+    let mut counts = Vec::new();
+    for tickets in [5, 50] {
+        let count = statements_of(path, route, |conn| seed_milestone_report(conn, tickets)).await;
+        counts.push(count);
+    }
+    assert!(counts[0] <= 30, "{counts:?}");
+    assert_eq!(counts[0], counts[1], "5 and 50 tickets: {counts:?}");
+}
+
+/// `repos` GitHub repos `repo1`, … and a Jira one, each synced just now, and the milestones of
+/// `repo1`: `1.2.0` with `tickets` tickets numbered from 2, after ticket 1 in `1.1.0`. Each ticket
+/// has two labels and two blockers, one in another repo and one with an error, and is a part of
+/// the umbrella `repo1#1`; the ticket sync knows every other one. The second repo's tickets come
+/// from its issue source.
+fn seed_milestones(conn: &Connection, repos: usize, tickets: u64) {
+    use conductor_core::issue_source::IssueSourceManager;
+    use conductor_core::test_helpers::make_ticket;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let sources = IssueSourceManager::new(conn);
+    for i in 1..=repos {
+        let (id, slug) = (format!("r{i}"), format!("repo{i}"));
+        conn.execute(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+             VALUES (?1, ?2, ?3, ?4, '/tmp/ws', '2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                id,
+                slug,
+                format!("/tmp/{slug}"),
+                format!("https://github.com/o/{slug}.git")
+            ],
+        )
+        .unwrap();
+        if i == 2 {
+            let config = r#"{"owner": "o", "repo": "repo2"}"#;
+            sources.add(&id, "github", config, &slug).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO milestone_syncs (repo_id, github_repo, synced_at, attempted_at) \
+             VALUES (?1, ?2, ?3, ?3)",
+            rusqlite::params![id, format!("o/{slug}"), now],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+         VALUES ('rj', 'jira', '/tmp/jira', '', '/tmp/ws', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let jira = r#"{"jql": "project = X", "url": "https://x.example"}"#;
+    sources.add("rj", "jira", jira, "jira").unwrap();
+
+    for (number, title) in [(1, "1.1.0"), (2, "1.2.0")] {
+        conn.execute(
+            "INSERT INTO milestones (repo_id, number, title, description, url) \
+             VALUES ('r1', ?1, ?2, 'About it', 'https://github.com/o/repo1/milestone/1')",
+            rusqlite::params![number, title],
+        )
+        .unwrap();
+    }
+    let labels = r#"[{"name":"bug","color":"d73a4a"},{"name":"queue","color":null}]"#;
+    for number in 1..=tickets + 1 {
+        let (milestone, umbrella, part_of) = match number {
+            1 => (1, true, None),
+            _ => (2, false, Some("o/repo1#1")),
+        };
+        conn.execute(
+            "INSERT INTO milestone_tickets (repo_id, number, milestone_number, title, body, url, \
+             state, labels, umbrella, part_of) \
+             VALUES ('r1', ?1, ?2, ?3, 'The body', ?4, 'open', ?5, ?6, ?7)",
+            rusqlite::params![
+                number,
+                milestone,
+                format!("Ticket {number}"),
+                format!("https://github.com/o/repo1/issues/{number}"),
+                labels,
+                umbrella,
+                part_of
+            ],
+        )
+        .unwrap();
+        for (position, (reference, state, error)) in [
+            ("o/repo2#7", "open", None),
+            ("unreadable link", "unknown", Some("no access")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO milestone_ticket_blockers (repo_id, ticket_number, reference, \
+                 position, github_repo, number, title, state, milestone, error) \
+                 VALUES ('r1', ?1, ?2, ?3, 'o/repo2', 7, 'A blocker', ?4, '1.1.0', ?5)",
+                rusqlite::params![number, reference, position, state, error],
+            )
+            .unwrap();
+        }
+        if number % 2 == 1 {
+            let ticket = make_ticket(&number.to_string(), "synced");
+            TicketSyncer::new(conn)
+                .upsert_tickets("r1", &[ticket])
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_milestones_run_the_same_few_statements_for_any_number_of_tickets_and_repos() {
+    let route = "/api/milestones";
+    let mut counts = Vec::new();
+    for (repos, tickets) in [(3, 5), (3, 50), (1, 5)] {
+        let count = statements_of(route, route, |conn| seed_milestones(conn, repos, tickets)).await;
+        counts.push(count);
+    }
+    assert!(counts[0] <= 20, "{counts:?}");
+    assert_eq!(counts[0], counts[1], "5 and 50 tickets: {counts:?}");
+    assert_eq!(counts[0], counts[2], "3 repos and 1: {counts:?}");
+}
+
+#[tokio::test]
+async fn a_milestone_ticket_runs_the_same_few_statements_for_any_number_of_other_tickets() {
+    let path = "/api/milestones/ticket?repo=repo1&number=1";
+    let route = "/api/milestones/ticket";
+    let mut counts = Vec::new();
+    for tickets in [5, 50] {
+        let count = statements_of(path, route, |conn| seed_milestones(conn, 3, tickets)).await;
+        counts.push(count);
+    }
+    assert!(counts[0] <= 20, "{counts:?}");
+    assert_eq!(counts[0], counts[1], "5 and 50 other tickets: {counts:?}");
+}
