@@ -66,7 +66,8 @@ pub(crate) const MIN_COMPRESSED_BYTES: u16 = 1024;
 /// When an answer is compressed: [`MIN_COMPRESSED_BYTES`] or more, and neither gRPC, an image nor
 /// an event stream. The stream has no known size, so only its content type keeps it out: a live
 /// event goes out at once, uncompressed.
-type CompressWhen = And<And<And<SizeAbove, NotForContentType>, NotForContentType>, NotForContentType>;
+type CompressWhen =
+    And<And<And<SizeAbove, NotForContentType>, NotForContentType>, NotForContentType>;
 
 /// gzip, and only gzip, for a client whose `Accept-Encoding` allows it. Any other client gets the
 /// answer as it was.

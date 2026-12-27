@@ -4273,13 +4273,22 @@ async fn a_large_list_is_gzipped_for_a_client_that_asks() {
     assert_eq!(plain_encoding, None);
     assert!(plain.len() >= 1024, "a large list: {} bytes", plain.len());
     assert_eq!(
-        serde_json::from_slice::<Value>(&plain).unwrap().as_array().unwrap().len(),
+        serde_json::from_slice::<Value>(&plain)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
         30
     );
 
     let (encoding, gzipped) = get_raw(&client, &url, true).await;
     assert_eq!(encoding.as_deref(), Some("gzip"));
-    assert!(gzipped.len() < plain.len(), "{} >= {}", gzipped.len(), plain.len());
+    assert!(
+        gzipped.len() < plain.len(),
+        "{} >= {}",
+        gzipped.len(),
+        plain.len()
+    );
     assert_eq!(gunzip(&gzipped), plain.to_vec());
 }
 
@@ -4319,7 +4328,10 @@ async fn an_event_reaches_a_gzip_client_at_once_and_uncompressed() {
         .unwrap();
     assert_eq!(stream.status(), 200);
     let content_type = stream.headers()["content-type"].to_str().unwrap();
-    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "{content_type}"
+    );
     assert!(stream.headers().get("content-encoding").is_none());
 
     let (status, _) = post_json(format!("{runs}/{run_id}/cancel"), json!({})).await;
