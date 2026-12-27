@@ -734,7 +734,11 @@ impl RunAncestry {
         if seeds.is_empty() {
             return Ok(out);
         }
-        let sql = format!(
+        // The chains as ids only, then each distinct run's row once: a shared ancestor is read
+        // (with its definition snapshot) once, not once for each run beneath it.
+        let seeds_json = serde_json::json!(seeds).to_string();
+        let links: Vec<(String, String)> = crate::db::query_collect(
+            conn,
             "WITH RECURSIVE up(seed, run, parent, depth) AS (
                SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs
                WHERE id IN (SELECT value FROM json_each(:seeds))
@@ -743,26 +747,38 @@ impl RunAncestry {
                FROM workflow_runs r JOIN up u ON r.id = u.parent
                WHERE u.depth < 64
              )
-             SELECT up.seed AS ancestry_seed, up.depth AS ancestry_depth,
-                    {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA},
+             SELECT seed, run FROM up ORDER BY seed, depth",
+            named_params! { ":seeds": seeds_json },
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut ids: Vec<&str> = links.iter().map(|(_, run)| run.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let sql = format!(
+            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA},
                     started_by AS place_started_by, place_pool AS place_pool_name
-             FROM up JOIN workflow_runs ON workflow_runs.id = up.run
-             ORDER BY up.seed, up.depth"
+             FROM workflow_runs
+             WHERE id IN (SELECT value FROM json_each(:ids))"
         );
-        let seeds_json = serde_json::json!(seeds).to_string();
+        let ids_json = serde_json::json!(ids).to_string();
         let rows =
-            crate::db::query_collect(conn, &sql, named_params! { ":seeds": seeds_json }, |row| {
-                let seed: String = row.get("ancestry_seed")?;
+            crate::db::query_collect(conn, &sql, named_params! { ":ids": ids_json }, |row| {
                 let run = super::helpers::row_to_conductor_run(row)?;
                 let place = super::place::run_place_of(
                     row.get("place_started_by")?,
                     row.get("place_pool_name")?,
                 );
-                Ok((seed, AncestorRow { run, place }))
+                Ok(AncestorRow { run, place })
             })?;
-        for (seed, row) in rows {
-            out.chains.entry(seed).or_default().push(row.run.id.clone());
-            out.rows.entry(row.run.id.clone()).or_insert(row);
+        out.rows = rows
+            .into_iter()
+            .map(|row| (row.run.id.clone(), row))
+            .collect();
+        for (seed, run) in links {
+            // A run whose row is gone between the two reads is left out of the chain.
+            if out.rows.contains_key(&run) {
+                out.chains.entry(seed).or_default().push(run);
+            }
         }
         Ok(out)
     }

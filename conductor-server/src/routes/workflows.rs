@@ -3839,7 +3839,7 @@ mod list_page_tests {
 
     use axum::body::Body;
     use axum::http::Request;
-    use conductor_core::queue::{self, RunWaits};
+    use conductor_core::queue;
     use conductor_core::test_helpers as th;
     use conductor_core::worktree::WorktreeManager;
     use rusqlite::Connection;
@@ -4455,7 +4455,6 @@ mod list_page_tests {
         );
         let mut all_active_run_steps =
             conductor_core::workflow::get_steps_for_runs(db, &active_run_ids).unwrap();
-        let run_waits = RunWaits::new();
         runs.into_iter()
             .map(|run| {
                 let active_steps = steps_by_run.remove(&run.id).unwrap_or_default();
@@ -4512,7 +4511,7 @@ mod list_page_tests {
                 } else {
                     (None, None, None, None, None, None)
                 };
-                let wait = run_waits.wait(db, &run);
+                let wait = queue::run_wait_for(db, &run);
                 let person_request = person_of(&wait);
                 WorkflowRunResponse {
                     run,

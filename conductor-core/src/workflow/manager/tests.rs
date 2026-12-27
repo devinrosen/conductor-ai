@@ -4572,6 +4572,32 @@ fn load_workflow_histories_match_each_workflows_own_history() {
     assert_eq!(loaded.waits[&live].len(), 1);
 }
 
+/// The ancestry of runs that share an ancestor (#4495): each chain runs from the run to the
+/// root, the shared ancestor has one row, and a seed that isn't a run has no chain.
+#[test]
+fn run_ancestry_gives_each_chain_and_one_row_per_run() {
+    use crate::test_helpers::insert_test_wf_run;
+    let conn = setup_db();
+    insert_test_wf_run(&conn, "root", "ticket-to-pr", "running", None);
+    for (id, parent) in [("mid", "root"), ("a", "mid"), ("b", "mid")] {
+        insert_test_wf_run(&conn, id, "iterate-pr", "running", None);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?2 WHERE id = ?1",
+            [id, parent],
+        )
+        .unwrap();
+    }
+    let seeds: Vec<String> = ["a", "b", "root", "nope"].map(String::from).to_vec();
+    let ancestry = crate::workflow::RunAncestry::read(&conn, &seeds).unwrap();
+    assert_eq!(ancestry.chains["a"], ["a", "mid", "root"]);
+    assert_eq!(ancestry.chains["b"], ["b", "mid", "root"]);
+    assert_eq!(ancestry.chains["root"], ["root"]);
+    assert!(!ancestry.chains.contains_key("nope"));
+    assert_eq!(ancestry.rows.len(), 4);
+    assert_eq!(ancestry.root_of("a"), "root");
+    assert_eq!(ancestry.root_of("nope"), "nope");
+}
+
 // ---------------------------------------------------------------------------
 // The wake counter (#4130): a run's end wakes the queue runner
 // ---------------------------------------------------------------------------

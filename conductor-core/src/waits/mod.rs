@@ -13,7 +13,7 @@
 //!
 //! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
 //! queue items and runs share, [`run_wait`] puts a person request before a resource, and
-//! `crate::queue::RunWaits` works out what holds one run, from the queue lanes.
+//! `crate::queue::RunPage` works out what holds one run, from the queue lanes.
 //!
 //! The types use plain strings for ids and times. The pieces that read the queue or a run
 //! (`usage_hold`'s two rules, `run_request`, the gate and question sources) depend on other

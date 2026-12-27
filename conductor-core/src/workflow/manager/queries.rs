@@ -1848,6 +1848,10 @@ pub struct HistoriesAndWaits {
 /// `waits_for`: one query for the history runs of all the workflows with their completed steps,
 /// and one for the waits of those runs and of `waits_for` together (#4495). A workflow without
 /// completed runs has an empty history.
+///
+/// A failed read is an error for all the workflows together, where one read per workflow failed
+/// for that workflow alone: the reads are the same statements over the same tables, so a failure
+/// reaches all of them.
 pub fn load_workflow_histories(
     conn: &Connection,
     names: &[&str],
@@ -1866,12 +1870,7 @@ pub fn load_workflow_histories(
     let histories = names
         .iter()
         .map(|name| {
-            let lines = runs
-                .remove(*name)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(run, steps)| timeline_of(&run, steps, waits_of(&waits, &run.id)))
-                .collect();
+            let lines = timelines_of(runs.remove(*name).unwrap_or_default(), &waits);
             (name.to_string(), WorkflowHistory::from_timelines(lines))
         })
         .collect();
@@ -1882,8 +1881,13 @@ pub fn load_workflow_histories(
     Ok(HistoriesAndWaits { histories, waits })
 }
 
-/// [`recent_completed_runs`] of each of the workflows `names`, by name, each with its completed
-/// steps as [`completed_steps_sql`] reads them, in one query.
+/// The newest `limit` completed runs of each of the workflows `names`, by name, newest first,
+/// without dry runs and runs whose timestamps don't give a positive duration, each with its
+/// completed steps ordered by start, in one query. The one read of a workflow's history, for
+/// one workflow or many.
+///
+/// The unary `+` on the step's status keeps SQLite off the status index, which would read every
+/// completed step in the database (#4339).
 #[allow(clippy::type_complexity)]
 fn recent_completed_runs_with_steps(
     conn: &Connection,
@@ -1893,8 +1897,7 @@ fn recent_completed_runs_with_steps(
     if names.is_empty() {
         return Ok(HashMap::new());
     }
-    // The newest first within each workflow, as `recent_completed_runs` orders them, and the
-    // steps of each by start, as `completed_steps_sql` orders them.
+    // By the stored start, because steps around a wait can have the same offset.
     let sql = format!(
         "WITH recent AS (
            SELECT workflow_name, id, started_at, ended_at, n FROM (
@@ -1977,58 +1980,6 @@ struct CompletedRun {
     ended: DateTime<Utc>,
 }
 
-/// The newest completed runs of a workflow, without dry runs and runs whose timestamps don't
-/// give a positive duration.
-fn recent_completed_runs(
-    conn: &Connection,
-    workflow_name: &str,
-    limit: usize,
-) -> Result<Vec<CompletedRun>> {
-    let sql = format!(
-        "SELECT id, started_at, ended_at \
-         FROM workflow_runs \
-         WHERE workflow_name = :workflow_name \
-           AND status = 'completed' \
-           AND {NOT_DRY_RUN} \
-           AND julianday(ended_at) > julianday(started_at) \
-         ORDER BY ended_at DESC \
-         LIMIT :limit"
-    );
-    let rows: Vec<(String, String, String)> = query_collect(
-        conn,
-        &sql,
-        named_params! { ":workflow_name": workflow_name, ":limit": limit as i64 },
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, started, ended)| {
-            Some(CompletedRun {
-                started: WorkflowRun::parse_stored_time(&started)?,
-                ended: WorkflowRun::parse_stored_time(&ended)?,
-                id,
-            })
-        })
-        .collect())
-}
-
-/// When each completed step of `run_count` runs ran. Binds the run ids.
-///
-/// The unary `+` keeps SQLite off the status index, which would read every completed step in the
-/// database (#4339).
-fn completed_steps_sql(run_count: usize) -> String {
-    let placeholders = sql_placeholders(run_count);
-    // By the stored start, because steps around a wait can have the same offset.
-    format!(
-        "SELECT s.workflow_run_id, s.step_name, s.started_at, s.ended_at \
-         FROM workflow_run_steps s \
-         WHERE s.workflow_run_id IN ({placeholders}) \
-           AND +s.status = 'completed' \
-           AND julianday(s.ended_at) >= julianday(s.started_at) \
-         ORDER BY julianday(s.started_at), s.position"
-    )
-}
-
 /// Return when each completed step ran in the most recent completed runs of a workflow,
 /// newest run first, with steps ordered by start. Dry runs are excluded.
 ///
@@ -2039,62 +1990,25 @@ pub fn get_completed_run_timelines(
     workflow_name: &str,
     limit_runs: usize,
 ) -> Result<Vec<CompletedRunTimeline>> {
-    let runs = recent_completed_runs(conn, workflow_name, limit_runs)?;
+    let mut by_name = recent_completed_runs_with_steps(conn, &[workflow_name], limit_runs)?;
+    let runs = by_name.remove(workflow_name).unwrap_or_default();
     if runs.is_empty() {
         return Ok(Vec::new());
     }
-    let refs: Vec<&CompletedRun> = runs.iter().collect();
-    let run_ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let run_ids: Vec<&str> = runs.iter().map(|(run, _)| run.id.as_str()).collect();
     let waits = load_run_waits(conn, &run_ids, Utc::now())?;
-    let mut timelines = completed_run_timelines(conn, &refs, &waits)?;
-    Ok(runs
-        .iter()
-        .filter_map(|run| timelines.remove(&run.id))
-        .collect())
+    Ok(timelines_of(runs, &waits))
 }
 
-/// The timeline of each of the completed runs `runs`, by run id, with their waits `waits`
-/// ([`load_run_waits`]): their completed steps in one query. None without runs.
-fn completed_run_timelines(
-    conn: &Connection,
-    runs: &[&CompletedRun],
+/// The timelines of `runs` with their completed steps, in order, with their waits `waits`
+/// ([`load_run_waits`]).
+fn timelines_of(
+    runs: Vec<(CompletedRun, Vec<TimedStep>)>,
     waits: &HashMap<String, Vec<Interval>>,
-) -> Result<HashMap<String, CompletedRunTimeline>> {
-    if runs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let run_ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
-
-    let mut stmt = conn.prepare(&completed_steps_sql(run_ids.len()))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(&run_ids), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut steps_by_run: HashMap<String, Vec<TimedStep>> = HashMap::new();
-    for row in rows {
-        let (run_id, step_name, started, ended) = row?;
-        let times =
-            WorkflowRun::parse_stored_time(&started).zip(WorkflowRun::parse_stored_time(&ended));
-        if let Some((started, ended)) = times {
-            steps_by_run
-                .entry(run_id)
-                .or_default()
-                .push((step_name, started, ended));
-        }
-    }
-
-    Ok(runs
-        .iter()
-        .map(|run| {
-            let steps = steps_by_run.remove(&run.id).unwrap_or_default();
-            let timeline = timeline_of(run, steps, waits_of(waits, &run.id));
-            (run.id.clone(), timeline)
-        })
-        .collect())
+) -> Vec<CompletedRunTimeline> {
+    runs.into_iter()
+        .map(|(run, steps)| timeline_of(&run, steps, waits_of(waits, &run.id)))
+        .collect()
 }
 
 /// The timeline of the completed run `run` with its completed `steps`, in working time: its
