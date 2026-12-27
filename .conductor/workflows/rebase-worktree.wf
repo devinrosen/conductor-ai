@@ -22,6 +22,12 @@ workflow rebase-worktree {
     }
 
     unless sync-with-base.is_up_to_date {
+      // A base taken in can leave a generated file out of date with no
+      // conflict, when both sides changed it the same way (#4547). A repo fills
+      // this hook to regenerate such files before the push; push stays the last
+      // step, so its pulled_new_commits marker is still the call's.
+      call workflow hook-after-rebase { optional = true }
+
       script push {
         run = ".conductor/scripts/push-rebased"
         as  = "developer"

@@ -98,7 +98,7 @@ Code and reference implementations: [docs/tui-threading.md](docs/tui-threading.m
 
 ## CI
 
-CI runs on PRs to `main` and `release/**`: **Format**, **Clippy**, **Test**, **Validate Workflows** (`conductor workflow validate --all --templates`) and **Pipeline Scripts** (`.conductor/tests/run.sh`). `Format`, `Clippy`, `Test` and `Validate Workflows` must pass to merge. `main` takes PRs only, with linear history (squash or rebase). `v*` tags can't be moved or deleted. Path filters and rulesets: [CI and branch rules](docs/development.md#ci-and-branch-rules).
+CI runs on PRs to `main` and `release/**`: **Format**, **Clippy**, **Test**, **Validate Workflows** (`conductor workflow validate --all --templates`) and **Pipeline Scripts** (`.conductor/tests/run.sh`). `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass to merge. `main` takes PRs only, with linear history (squash or rebase). `v*` tags can't be moved or deleted. Path filters and rulesets: [CI and branch rules](docs/development.md#ci-and-branch-rules).
 
 **Changes to the pipeline have extra checks** ([Pipeline changes](docs/development.md#pipeline-changes)):
 
