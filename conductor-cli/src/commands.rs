@@ -616,7 +616,10 @@ pub enum QueueCommands {
     /// item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue
     /// approve` starts it anyway).
     /// An item whose merge stopped at a human_review gate a person rejected with a note is fixed
-    /// from that note with --fix-from-note
+    /// from that note with --fix-from-note.
+    /// An item parked in its ticket run whose own run completed after the park, with its PR open,
+    /// is taken on from that run's result (--use-finished-run, the default then): with an
+    /// approved or accepted review it goes on to preparing the merge, and no new run starts
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
@@ -625,22 +628,45 @@ pub enum QueueCommands {
         #[arg(
             long,
             value_name = "STEP",
-            conflicts_with_all = ["close_as_fixed", "start_over", "fix_from_note"]
+            conflicts_with_all = [
+                "close_as_fixed",
+                "start_over",
+                "fix_from_note",
+                "use_finished_run"
+            ]
         )]
         from_step: Option<String>,
         /// For an item whose run found it already fixed: close its GitHub issue as completed,
         /// with a link to the evidence, and finish the item
-        #[arg(long, conflicts_with = "start_over")]
+        #[arg(long, conflicts_with_all = ["start_over", "use_finished_run"])]
         close_as_fixed: bool,
         /// Start the ticket over with a new run, instead of resuming its run (a retry without
         /// options starts over only an item whose run found it already fixed)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "use_finished_run")]
         start_over: bool,
         /// For an item whose merge stopped at the human_review gate a person rejected with a
         /// note: have an agent make the change the note asks for (one fix round: build, test,
         /// push and review), then run the merge again and ask at the gate again if needed
-        #[arg(long, conflicts_with_all = ["close_as_fixed", "start_over", "after"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["close_as_fixed", "start_over", "after", "use_finished_run"]
+        )]
         fix_from_note: bool,
+        /// For an item parked in its ticket run whose own run completed after the park, with its
+        /// PR open: take it on from that run's result. With an approved or accepted review it
+        /// goes on to preparing the merge; with any other it is parked again. Starts no new run.
+        /// The default for such an item
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "close_as_fixed",
+                "start_over",
+                "fix_from_note",
+                "from_step",
+                "after"
+            ]
+        )]
+        use_finished_run: bool,
         /// Wait for this queued ticket to merge (or be closed as fixed) first: the item is
         /// pending until then, and needs a person again if that ticket fails or leaves the queue.
         /// Refused when that ticket already merged: retry without it
@@ -3100,13 +3126,14 @@ mod tests {
                 close_as_fixed,
                 start_over,
                 fix_from_note,
+                use_finished_run,
                 after,
                 actor,
             } => {
                 assert_eq!(ticket, "alpha#7");
                 assert_eq!(actor.flag, None);
                 assert_eq!(from_step, None);
-                assert!(!close_as_fixed && !start_over && !fix_from_note);
+                assert!(!close_as_fixed && !start_over && !fix_from_note && !use_finished_run);
                 assert_eq!(after, None);
             }
             _ => panic!("expected retry"),
@@ -3145,6 +3172,16 @@ mod tests {
             } => assert!(fix_from_note && !start_over && !close_as_fixed && from_step.is_none()),
             _ => panic!("expected retry"),
         }
+        match queue_command(&["retry", "7", "--use-finished-run"]) {
+            QueueCommands::Retry {
+                use_finished_run,
+                start_over,
+                from_step,
+                after,
+                ..
+            } => assert!(use_finished_run && !start_over && from_step.is_none() && after.is_none()),
+            _ => panic!("expected retry"),
+        }
         match queue_command(&["retry", "7", "--from-step", "verify", "--after", "alpha#3"]) {
             QueueCommands::Retry {
                 from_step, after, ..
@@ -3170,6 +3207,11 @@ mod tests {
             &["--fix-from-note", "--close-as-fixed"][..],
             &["--fix-from-note", "--start-over"][..],
             &["--fix-from-note", "--after", "3"][..],
+            &["--use-finished-run", "--start-over"][..],
+            &["--use-finished-run", "--close-as-fixed"][..],
+            &["--use-finished-run", "--fix-from-note"][..],
+            &["--use-finished-run", "--from-step", "verify"][..],
+            &["--use-finished-run", "--after", "3"][..],
         ] {
             let mut argv = vec!["conductor", "queue", "retry", "7"];
             argv.extend_from_slice(conflict);
