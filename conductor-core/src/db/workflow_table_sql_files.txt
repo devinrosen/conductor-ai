@@ -104,6 +104,7 @@ conductor-core/src/queue/pool_wait.rs
 conductor-core/src/queue/pools.rs
 conductor-core/src/queue/priority.rs
 conductor-core/src/queue/recap.rs
+conductor-core/src/queue/recap/before.rs
 conductor-core/src/queue/recap/tests.rs
 conductor-core/src/queue/report/tests.rs
 conductor-core/src/queue/retry.rs
@@ -197,5 +198,6 @@ conductor-server/src/db_events.rs
 conductor-server/src/routes/workflows.rs
 conductor-server/src/step_progress.rs
 conductor-server/tests/api_tests.rs
+conductor-server/tests/recap_statements.rs
 conductor-tui/src/app/workflow_management.rs
 conductor-tui/src/background.rs

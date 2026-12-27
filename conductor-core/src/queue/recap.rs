@@ -777,6 +777,9 @@ fn run_time(
     let in_window: Vec<String> = runs
         .into_iter()
         .filter(|id| {
+            if !summaries.contains_key(id) {
+                return false; // a run that no longer exists has no time
+            }
             let Some(started) = summaries
                 .get(id)
                 .and_then(|run| parse_time(&run.started_at))

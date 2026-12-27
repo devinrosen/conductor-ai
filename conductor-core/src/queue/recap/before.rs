@@ -2,7 +2,9 @@
 //! kept so that tests can show the batched reading gives the same recap.
 
 use super::*;
-use crate::queue::cost::run_cost;
+use rusqlite::OptionalExtension;
+
+use crate::workflow::{run_figures::current_figures_sql, run_stats};
 
 /// [`queue_recap`] with the per-item reading from before #4493: one query for each merged item's
 /// merge run end and each of its runs' costs, and one for each old gate answer's root. Kept so
@@ -98,4 +100,24 @@ fn merged_at(conn: &Connection, item: &QueueItem) -> Result<Option<DateTime<Utc>
         "the merge time of queue item",
         &item.id,
     ))
+}
+
+/// The run-tree cost of `run_id` from before #4493: one query for the stored figure, a run that
+/// no longer exists costing 0.
+fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
+    let stored: Option<(bool, Option<f64>)> = conn
+        .query_row(
+            &format!(
+                "SELECT {current}, tree_cost_usd FROM workflow_runs WHERE id = :id",
+                current = current_figures_sql()
+            ),
+            named_params! { ":id": run_id },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match stored {
+        None => Ok(0.0),
+        Some((true, Some(cost))) => Ok(cost),
+        Some(_) => Ok(run_stats::tree_cost(conn, run_id)?.unwrap_or(0.0)),
+    }
 }
