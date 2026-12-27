@@ -155,7 +155,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
 | **Pipeline Scripts** | `.conductor/tests/run.sh` (every file; verify runs only the affected ones), after `cargo build --workspace` and building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
-| **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
+| **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`). Both are required checks (see the rulesets below) |
 
 **Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `rust-toolchain.toml`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `scripts/passed-tests.py`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
@@ -165,9 +165,11 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 
 Rulesets:
 
-- **`main`:** PRs required, linear history (squash or rebase only), and `Format`, `Clippy`, `Test` and `Validate Workflows` must pass.
-- **`release/**`:** `Format`, `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
+- **`main`:** PRs required, linear history (squash or rebase only), and `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass.
+- **`release/**`:** `Format`, `Clippy`, `Test`, `Validate Workflows`, `Schema Diagram Count` and `Schema Diagram Sync` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
 - **Tags:** `v*` tags can't be deleted or overwritten.
+
+The repo owner sets the required checks in the repository's rulesets (GitHub settings); a PR can't change them. `Schema Diagram Count` and `Schema Diagram Sync` are required since #4547: a base taken in without a conflict could leave the diagram's header one short of the migrations, and the merge steps look only at required checks. Both jobs run only when a migration, the diagram or `gen_schema_diagram.rs` changed. A job skipped by its `if` counts as passed, so other PRs aren't held up.
 
 ## Generated API reference
 

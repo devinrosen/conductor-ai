@@ -59,9 +59,11 @@ exclude = [
   "agents/review-db-migrations.md",
   # Reviews the names of conductor-ai's new settings, against its docs/setting-names.md.
   "agents/review-setting-names.md",
-  # conductor-ai's fillings of the base's hook points (hook-before-push, hook-before-push-review, hook-reviewers).
+  # conductor-ai's fillings of the base's hook points (hook-before-push, hook-before-push-review, hook-after-rebase,
+  # hook-reviewers).
   "workflows/hook-before-push.wf",
   "workflows/hook-before-push-review.wf",
+  "workflows/hook-after-rebase.wf",
   "workflows/hook-reviewers.wf",
   # Detect conductor-ai's workflow docs (docs/workflow/**) for its Doc Accuracy reviewer.
   "scripts/detect-engine-doc-changes.sh",

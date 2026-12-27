@@ -1,0 +1,19 @@
+workflow hook-after-rebase {
+  meta {
+    title       = "Hook: after rebase (conductor-ai)"
+    description = "conductor-ai's after-rebase hook: regenerate the schema diagram before rebase-worktree pushes. Base hook point; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  // A base taken in that raised the diagram's header to the same number as the
+  // branch leaves no conflict and a header one short of the migrations (#4547).
+  // Regenerate it when the rebased branch has a migration the base doesn't, so
+  // the push carries a current diagram. A failed generator fails this step, and
+  // rebase-worktree stops before its push.
+  script schema-diagram {
+    run = ".conductor/scripts/schema-diagram"
+    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+  }
+}
