@@ -196,6 +196,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stopped_attempt_counts_with_the_attempt_after_it_in_the_cost_and_the_cap() {
+        use crate::session::stopped_cost::{fill_stopped_run_cost, StoppedCost};
+        use std::path::Path;
+
+        let conn = create_test_conn();
+        let mut item = queued_item(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        item.workflow_run_id = Some("run1".into());
+        item.state = QueueState::Running;
+        // The attempt after the stopped one completed, with a result cost of $5.
+        spend(&conn, "run1", 5.0);
+        // The first attempt stopped at its turn limit: no result, so no cost yet.
+        let sid = "11111111-2222-3333-4444-555555555501";
+        conn.execute(
+            "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, runtime, \
+             session_id, parent_run_id) VALUES ('stopped', NULL, 'p', 'failed', \
+             '2026-12-02T10:00:00Z', 'claude', ?1, 'run1-agent')",
+            [sid],
+        )
+        .unwrap();
+        let cap = 10.0;
+        let before = item_cost(&conn, &item).unwrap().unwrap();
+        assert_eq!(before, 5.0);
+        assert!(
+            before <= cap,
+            "the completed attempt alone is under the cap"
+        );
+
+        let claude_dir = tempfile::tempdir().unwrap();
+        crate::session::stopped_cost::write_test_transcript(
+            claude_dir.path(),
+            Path::new("/work/feat-1"),
+            sid,
+            include_str!("../session/testdata/stopped-max-turns.jsonl"),
+        );
+        let conn = std::sync::Mutex::new(conn);
+        assert_eq!(
+            fill_stopped_run_cost(
+                &conn,
+                "stopped",
+                "implement",
+                Path::new("/work/feat-1"),
+                Some(claude_dir.path()),
+                std::time::Duration::ZERO,
+            ),
+            StoppedCost::Stored
+        );
+        let conn = conn.into_inner().unwrap();
+
+        // $12.3456 from the transcript's cost-state, and the $5 after it.
+        let after = item_cost(&conn, &item).unwrap().unwrap();
+        assert_eq!(after, 17.3456);
+        assert!(
+            after > cap,
+            "over the cap only because the stopped attempt counts"
+        );
+        assert_eq!(run_stats::tree_cost(&conn, "run1").unwrap(), Some(17.3456));
+    }
+
+    #[test]
     fn an_ended_run_uses_its_stored_figure() {
         let conn = create_test_conn();
         let mut item = queued_item(&conn);

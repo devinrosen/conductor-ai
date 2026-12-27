@@ -29,7 +29,6 @@ const SKIP_BLOCK: usize = 64 * 1024;
 pub(crate) struct Chunk {
     pub bytes: Vec<u8>,
     /// Offset the read began at (after a truncation reset this may be 0).
-    #[cfg_attr(not(test), allow(dead_code))] // asserted in tests; callers only need `end`
     pub start: u64,
     /// Offset just past the last consumed byte. Equals `start` when there is nothing to
     /// consume yet (no new data, or only a partial last line).
@@ -180,6 +179,138 @@ impl Tokens {
         self.cache_read += other.cache_read;
         self.cache_creation += other.cache_creation;
     }
+
+    /// `self − base` per count, clamped at 0, and whether a count had to be clamped.
+    pub(crate) fn minus(&self, base: &Tokens) -> (Tokens, bool) {
+        let sub = |a: i64, b: i64| ((a - b).max(0), a < b);
+        let (input, c1) = sub(self.input, base.input);
+        let (output, c2) = sub(self.output, base.output);
+        let (cache_read, c3) = sub(self.cache_read, base.cache_read);
+        let (cache_creation, c4) = sub(self.cache_creation, base.cache_creation);
+        (
+            Tokens {
+                input,
+                output,
+                cache_read,
+                cache_creation,
+            },
+            c1 || c2 || c3 || c4,
+        )
+    }
+}
+
+impl CostState {
+    /// `self − base`: the part of a cumulative total that came after `base`. Each field is
+    /// clamped at 0; the flag says whether one had to be (the totals went down).
+    pub(crate) fn minus(&self, base: &CostState) -> (CostState, bool) {
+        let (tokens, mut clamped) = self.tokens.minus(&base.tokens);
+        let cost_usd = self.cost_usd.map(|c| {
+            let d = c - base.cost_usd.unwrap_or(0.0);
+            clamped |= d < 0.0;
+            d.max(0.0)
+        });
+        let api_duration_ms = self.api_duration_ms.map(|d| {
+            let d = d - base.api_duration_ms.unwrap_or(0);
+            clamped |= d < 0;
+            d.max(0)
+        });
+        (
+            CostState {
+                cost_usd,
+                api_duration_ms,
+                tokens,
+            },
+            clamped,
+        )
+    }
+}
+
+/// This run's part of a session's cost, from [`RunCostScan::finish`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RunCostPart {
+    /// No `cost-state` with a cost was written since the run started (yet).
+    NoEntry,
+    /// The run's own cost and tokens: the last `cost-state` since it started, less the
+    /// session's total from before it.
+    Found(CostState),
+}
+
+/// The part of the transcript's cost that belongs to a run that started at `since` (#4541).
+///
+/// `cost-state` entries carry no timestamp, and their totals are cumulative across the
+/// session, also across `--resume`. So the run's place in the file is its first entry with a
+/// `timestamp` at or after `since`. The last `cost-state` before that place is the total of
+/// the session's earlier processes (the baseline, none for a fresh session), and the last one
+/// after it is the total at the run's end. The run's part is the difference, each field
+/// clamped at 0. A cost is never estimated from tokens: a `cost-state` without
+/// `totalCostUSD` counts as none.
+#[cfg(test)]
+pub(crate) fn run_cost_part(bytes: &[u8], since: DateTime<Utc>) -> RunCostPart {
+    let mut scan = RunCostScan::new(since);
+    scan.feed(bytes);
+    scan.finish()
+}
+
+/// The run's part of a session's cost, read incrementally: each [`feed`](Self::feed) takes
+/// the complete lines appended since the last, so a reader that waits for the entry costs
+/// the new bytes each time, not the whole file. The rule is the one in `run_cost_part`'s docs.
+pub(crate) struct RunCostScan {
+    since: DateTime<Utc>,
+    in_run: bool,
+    baseline: Option<CostState>,
+    latest: Option<CostState>,
+}
+
+impl RunCostScan {
+    pub(crate) fn new(since: DateTime<Utc>) -> Self {
+        Self {
+            since,
+            in_run: false,
+            baseline: None,
+            latest: None,
+        }
+    }
+
+    /// Start over, for a transcript that was replaced by a shorter one.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.since);
+    }
+
+    /// Take complete transcript lines.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for e in entries(bytes).filter_map(|(_, e)| e) {
+            if !self.in_run && entry_time(&e).is_some_and(|t| t >= self.since) {
+                self.in_run = true;
+            }
+            if raw_string(e.kind).as_deref() == Some("cost-state") {
+                let cs = cost_state(&e);
+                if self.in_run {
+                    self.latest = Some(cs);
+                } else {
+                    self.baseline = Some(cs);
+                }
+            }
+        }
+    }
+
+    /// The run's part of the cost from what was fed so far.
+    pub(crate) fn finish(&self) -> RunCostPart {
+        let Some(latest) = self.latest.clone().filter(|l| l.cost_usd.is_some()) else {
+            return RunCostPart::NoEntry;
+        };
+        let Some(baseline) = &self.baseline else {
+            return RunCostPart::Found(latest);
+        };
+        let (part, clamped) = latest.minus(baseline);
+        if clamped {
+            tracing::warn!(
+                ?latest,
+                ?baseline,
+                "a session's cost-state total went down across a resume; counting 0 for what fell"
+            );
+        }
+        RunCostPart::Found(part)
+    }
 }
 
 fn cost_state(e: &Entry) -> CostState {
@@ -266,25 +397,37 @@ fn raw_string(r: Option<&RawValue>) -> Option<String> {
     serde_json::from_str(r?.get()).ok()
 }
 
+/// The lines of a transcript that hold something, with their index: `Some(entry)` for a JSON
+/// object that decodes, `None` for a line to skip (a struct would also deserialize from a JSON
+/// array, so only objects are entries). Blank lines are left out.
+fn entries(bytes: &[u8]) -> impl Iterator<Item = (usize, Option<Entry<'_>>)> {
+    bytes
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let first = line.iter().find(|b| !b.is_ascii_whitespace())?;
+            if *first != b'{' {
+                return Some((idx, None));
+            }
+            Some((idx, serde_json::from_slice::<Entry>(line).ok()))
+        })
+}
+
+fn entry_time(e: &Entry) -> Option<DateTime<Utc>> {
+    raw_string(e.timestamp).as_deref().and_then(parse_utc)
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     let mut p = Parsed::default();
-    for (idx, line) in bytes.split(|b| *b == b'\n').enumerate() {
-        let Some(first) = line.iter().find(|b| !b.is_ascii_whitespace()) else {
-            continue;
-        };
-        // A struct would also deserialize from a JSON array; only objects are entries.
-        if *first != b'{' {
-            p.skipped += 1;
-            continue;
-        }
-        let Ok(e) = serde_json::from_slice::<Entry>(line) else {
+    for (idx, e) in entries(bytes) {
+        let Some(e) = e else {
             p.skipped += 1;
             continue;
         };
         let uuid = raw_string(e.uuid);
         let parent = raw_string(e.parent_uuid);
         let prompt_id = raw_string(e.prompt_id);
-        let timestamp = raw_string(e.timestamp).as_deref().and_then(parse_utc);
+        let timestamp = entry_time(&e);
         if let Some(u) = &uuid {
             p.parents.insert(u.clone(), parent.clone());
             if let Some(pid) = &prompt_id {
@@ -501,6 +644,134 @@ mod tests {
         let path = write(&dir, "t.jsonl", &vec![b'x'; 300]);
         let c = read_chunk(&path, 0, 100).unwrap();
         assert_eq!((c.start, c.end), (0, 0));
+    }
+
+    fn user_at(ts: &str) -> String {
+        format!("{{\"type\":\"user\",\"uuid\":\"u-{ts}\",\"timestamp\":\"{ts}\",\"message\":{{\"role\":\"user\",\"content\":\"p\"}}}}\n")
+    }
+
+    fn cost_line(cost: Option<f64>, input: i64, output: i64) -> String {
+        let cost = cost.map_or(String::new(), |c| format!("\"totalCostUSD\":{c},"));
+        format!(
+            "{{\"type\":\"cost-state\",{cost}\"totalAPIDuration\":1000,\"modelUsage\":{{\"claude-opus-5-5\":\
+             {{\"inputTokens\":{input},\"outputTokens\":{output},\"cacheReadInputTokens\":{},\"cacheCreationInputTokens\":{}}}}}}}\n",
+            input * 10,
+            input * 2
+        )
+    }
+
+    fn since(s: &str) -> DateTime<Utc> {
+        parse_utc(s).unwrap()
+    }
+
+    #[test]
+    fn run_cost_part_of_a_fresh_session_is_its_last_cost_state() {
+        let data = [
+            user_at("2026-12-01T10:00:01Z"),
+            cost_line(Some(1.0), 100, 10),
+            user_at("2026-12-01T10:00:05Z"),
+            cost_line(Some(2.5), 300, 30),
+        ]
+        .concat();
+        let RunCostPart::Found(cs) = run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z"))
+        else {
+            panic!("no part");
+        };
+        assert_eq!(cs.cost_usd, Some(2.5));
+        assert_eq!(
+            cs.tokens,
+            Tokens {
+                input: 300,
+                output: 30,
+                cache_read: 3000,
+                cache_creation: 600
+            }
+        );
+    }
+
+    #[test]
+    fn run_cost_part_takes_off_the_total_from_before_the_run() {
+        let data = [
+            user_at("2026-12-01T09:00:00Z"),
+            cost_line(Some(4.0), 400, 40),
+            // The run starts at 10:00; its process writes the cumulative total.
+            user_at("2026-12-01T10:00:02Z"),
+            cost_line(Some(6.5), 700, 90),
+        ]
+        .concat();
+        let RunCostPart::Found(cs) = run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z"))
+        else {
+            panic!("no part");
+        };
+        assert_eq!(cs.cost_usd, Some(2.5));
+        assert_eq!(cs.tokens.input, 300);
+        assert_eq!(cs.tokens.output, 50);
+        assert_eq!(cs.tokens.cache_read, 3000);
+        assert_eq!(cs.tokens.cache_creation, 600);
+        assert_eq!(cs.api_duration_ms, Some(0));
+    }
+
+    #[test]
+    fn run_cost_part_counts_the_last_of_two_cost_states_in_the_run() {
+        // A finish-turn resume in the same run: two processes, both after the start.
+        let data = [
+            user_at("2026-12-01T09:00:00Z"),
+            cost_line(Some(1.0), 100, 10),
+            user_at("2026-12-01T10:00:01Z"),
+            cost_line(Some(2.0), 200, 20),
+            user_at("2026-12-01T10:05:00Z"),
+            cost_line(Some(3.0), 300, 30),
+        ]
+        .concat();
+        let RunCostPart::Found(cs) = run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z"))
+        else {
+            panic!("no part");
+        };
+        assert_eq!(cs.cost_usd, Some(2.0));
+        assert_eq!(cs.tokens.input, 200);
+    }
+
+    #[test]
+    fn run_cost_part_without_an_entry_in_the_run_is_none() {
+        // Only an earlier process's entry, then this run's turns without one (yet).
+        let data = [
+            user_at("2026-12-01T09:00:00Z"),
+            cost_line(Some(1.0), 100, 10),
+            user_at("2026-12-01T10:00:01Z"),
+        ]
+        .concat();
+        assert_eq!(
+            run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z")),
+            RunCostPart::NoEntry
+        );
+        // An entry without a cost is never turned into one from its tokens.
+        let data = [user_at("2026-12-01T10:00:01Z"), cost_line(None, 100, 10)].concat();
+        assert_eq!(
+            run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z")),
+            RunCostPart::NoEntry
+        );
+        assert_eq!(
+            run_cost_part(b"garbage\n[1]\n", since("2026-12-01T10:00:00Z")),
+            RunCostPart::NoEntry
+        );
+    }
+
+    #[test]
+    fn run_cost_part_clamps_a_total_that_went_down_at_zero() {
+        let data = [
+            user_at("2026-12-01T09:00:00Z"),
+            cost_line(Some(5.0), 500, 10),
+            user_at("2026-12-01T10:00:01Z"),
+            cost_line(Some(1.0), 100, 40),
+        ]
+        .concat();
+        let RunCostPart::Found(cs) = run_cost_part(data.as_bytes(), since("2026-12-01T10:00:00Z"))
+        else {
+            panic!("no part");
+        };
+        assert_eq!(cs.cost_usd, Some(0.0));
+        assert_eq!(cs.tokens.input, 0);
+        assert_eq!(cs.tokens.output, 30);
     }
 
     #[test]

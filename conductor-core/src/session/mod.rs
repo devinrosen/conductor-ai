@@ -4,6 +4,7 @@ pub mod hook;
 pub mod ingest;
 pub mod launch;
 pub mod spool;
+pub(crate) mod stopped_cost;
 pub mod takeover;
 mod transcript;
 
