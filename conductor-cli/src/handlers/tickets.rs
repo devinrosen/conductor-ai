@@ -74,6 +74,14 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                         }
                     }
                 }
+                // Ask the API server to sync the milestones too, so one a release closed leaves
+                // the apps at once rather than after the 5-minute limit.
+                if let Err(e) = conductor_core::milestones::request_sync_if_github(conn, &r.id) {
+                    eprintln!(
+                        "  {} — warning: asking for a milestone sync failed: {e}",
+                        r.slug
+                    );
+                }
             }
         }
         TicketCommands::List { repo } => {

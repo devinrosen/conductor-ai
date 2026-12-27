@@ -111,7 +111,8 @@ assert_stdout_contains "changed again after a re-exec"
 assert_stderr_contains "no 'release: 0.9.9' commit"
 
 # --- Release assets and the base fetch --------------------------------------------------
-# A fuller stub set: gh knows the release, its assets (GH_ASSETS) and a closed milestone;
+# A fuller stub set: gh knows the release, its assets (GH_ASSETS) and a milestone in the state
+# MS_STATE (default closed);
 # claude reports the plugin at 0.9.9; conductor logs its arguments to $CALLS (and exits
 # CONDUCTOR_RC), except the read-only `dev processes --json` (prints $PROCESSES_FILE when it
 # exists, else $PROCESSES_JSON, default []), `queue status --json` (prints, in turn, the files
@@ -123,7 +124,8 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
 # ran, and exits AGENT_STATUS_RC; the other `server` calls log to $CALLS and exit AGENT_RC. The
 # other `queue` calls log to $CALLS and exit
-# PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. ps answers
+# PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0; `tickets sync` logs to $CALLS
+# and exits TICKETS_SYNC_RC (not CONDUCTOR_RC, which the base fetch shares). ps answers
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
 # server and the location text is the same everywhere. launchctl answers `list` with
@@ -140,7 +142,7 @@ case "$1 $2" in
       *"--json url"*) echo https://example.test/release; exit 0 ;;
       *) exit 0 ;;
     esac ;;
-  api*) echo '[{"title":"0.9.9","state":"closed","number":1,"open_issues":0}]'; exit 0 ;;
+  api*) printf '[{"title":"0.9.9","state":"%s","number":1,"open_issues":0}]\n' "${MS_STATE:-closed}"; exit 0 ;;
   "run list") printf '[{"databaseId":7,"headSha":"%s","createdAt":"2026-01-01T00:00:00Z"}]\n' "${RUN_SHA:-none}"; exit 0 ;;
   "run watch") exit 0 ;;
 esac
@@ -207,6 +209,9 @@ case "$*" in
       echo '{"runs":[],"pending_usage_resumes":[]}'
     fi
     exit 0 ;;
+  "tickets sync "*)
+    echo "conductor $*" >> "$CALLS"
+    exit "${TICKETS_SYNC_RC:-0}" ;;
   "queue "*)
     echo "conductor $*" >> "$CALLS"
     case "$2" in
@@ -281,6 +286,47 @@ conductor pipeline fetch 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
 assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
 assert_stdout_contains "no running server predates the install"
+
+case_begin "an open milestone is closed, then the tickets are synced before the install"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+MS_STATE=open GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "closed milestone 0.9.9"
+assert_eq "conductor tickets sync scratch
+conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+
+case_begin "a failed tickets sync only warns, and the script carries on"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+MS_STATE=open TICKETS_SYNC_RC=1 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "warning: conductor tickets sync scratch failed"
+assert_stdout_not_contains "Left over from this run"
+grep -qx install-cli "$CALLS" || fail "didn't reach the install: $(cat "$CALLS")"
+
+case_begin "an already closed milestone runs no tickets sync"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "milestone 0.9.9 is already closed"
+if grep -q "tickets sync" "$CALLS"; then fail "synced the tickets: $(cat "$CALLS")"; fi
+
+case_begin "--dry-run with an open milestone prints the sync and runs none"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+MS_STATE=open GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would close milestone 0.9.9 (#1) and run conductor tickets sync scratch"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 
 # new_tagged_clone TAG_AT — like new_release_clone, but with commits after `release: 0.9.9`
 # and the tag placed by TAG_AT: "late" (a later commit on main, as when the Release

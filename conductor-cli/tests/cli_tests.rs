@@ -3538,6 +3538,46 @@ fn a_ticket_waits_for_an_open_blocker_in_an_unregistered_repo() {
         .stdout(predicate::str::contains(reason).not());
 }
 
+/// `tickets sync` asks the API server to sync the milestones of each GitHub repo it synced, and
+/// of no other (#4574).
+#[cfg(unix)]
+#[test]
+fn tickets_sync_asks_for_a_milestone_sync_of_the_github_repos() {
+    use conductor_core::milestones::{repos_to_sync, SyncReason};
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let stub = tempfile::tempdir().unwrap();
+    let gh = stub.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh
+echo '[]'
+").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home.path(), &[stub.path()]);
+        cmd.args(args).assert().success()
+    };
+    let on_github = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let github_path = on_github.path().to_str().unwrap();
+    let other_path = elsewhere.path().to_str().unwrap();
+    let github = "https://github.com/example/myrepo.git";
+    let other = "https://gitlab.com/example/other.git";
+    run(&["repo", "register", github, "--local-path", github_path]);
+    run(&["repo", "register", other, "--local-path", other_path]);
+    run(&["tickets", "sync"]);
+
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let config = conductor_core::config::Config::default();
+    let repos = conductor_core::repo::RepoManager::new(&conn, &config);
+    let myrepo = repos.get_by_slug("myrepo").unwrap();
+    repos.get_by_slug("other").unwrap();
+    let requested = repos_to_sync(&conn, SyncReason::Requested, chrono::Utc::now()).unwrap();
+    assert_eq!(requested, [myrepo.id]);
+}
+
 #[test]
 fn pipeline_drift_exit_status_and_json() {
     let home = tempfile::tempdir().unwrap();

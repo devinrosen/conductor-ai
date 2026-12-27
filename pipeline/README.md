@@ -3671,7 +3671,7 @@ stopped it.
 | `release-merge` | A [replaceable](#replaceable-workflows) child: the base merges by `[release] merge_method` with `--match-head-commit`. |
 | `confirm-release-merged` | The PR is merged, at the approved head. It waits up to about a minute for GitHub to report that. A merge at another head fails loudly. |
 | `hook-release-after-merge` | The repo's steps after the merge (optional). |
-| `release-done` | Prints the merge and the steps left by hand: the `[release] after_merge` lines, then each hook's `release_manual_step`, else closing the milestone; removing the worktree last. |
+| `release-done` | Runs `conductor tickets sync <repo>` (not in a dry run; a failure only warns), which with conductor 0.47.2 or later also asks the API server to sync the milestones, so the apps stop showing the closed one at once. Then prints the merge and the steps left by hand: the `[release] after_merge` lines, then each hook's `release_manual_step`, else closing the milestone; removing the worktree last. |
 
 A resumed run skips what is done: the version hook must skip a commit that is already there,
 `push-release` pushes nothing twice, and `open-release-pr` reuses the PR. A second run after the

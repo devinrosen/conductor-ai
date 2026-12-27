@@ -1752,7 +1752,10 @@ pub enum WorktreeCommands {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum TicketCommands {
-    /// Sync tickets from configured sources
+    /// Sync tickets from configured sources, and ask the API server to sync the milestones of each GitHub repo synced
+    ///
+    /// The API server, when one runs, fetches the milestones within seconds; otherwise the next
+    /// one to start does.
     Sync {
         /// Repo slug (syncs all if omitted)
         repo: Option<String>,

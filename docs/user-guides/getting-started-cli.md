@@ -53,7 +53,7 @@ conductor tickets sync               # every registered repo
 conductor tickets sync your-repo     # one repo
 ```
 
-This pulls the repo's issues (and their dependency links) into conductor. The MCP tool `conductor_sync_tickets` and the TUI's background sync do the same.
+This pulls the repo's issues (and their dependency links) into conductor. The MCP tool `conductor_sync_tickets` and the TUI's background sync do the same. `tickets sync` and the MCP tool's full sync also ask the API server to sync the milestones of each GitHub repo they synced, which the background syncs don't.
 
 **A repo renamed on GitHub.** At the start of a full sync, conductor asks GitHub for the repo's current name (`gh api repos/<owner>/<repo>`, which follows a rename or transfer). If the name changed, ignoring case, it:
 

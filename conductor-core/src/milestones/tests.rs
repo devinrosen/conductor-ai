@@ -556,6 +556,30 @@ fn only_repos_with_tickets_from_github_are_listed_and_synced() {
 }
 
 #[test]
+fn a_full_ticket_sync_asks_only_for_the_repos_with_tickets_from_github() {
+    let conn = db();
+    let sources = IssueSourceManager::new(&conn);
+    let jira = r#"{"jql": "project = X", "url": "https://x.example"}"#;
+    sources.add("r2", "jira", jira, "beta").unwrap();
+    add_repo(&conn, "r3", "elsewhere", "https://gitlab.com/o/z.git");
+    add_repo(&conn, "r5", "fork", "https://github.com/me/alpha.git");
+    let upstream = r#"{"owner": "up", "repo": "stream"}"#;
+    sources.add("r5", "github", upstream, "fork").unwrap();
+
+    // r1: no sources and a GitHub remote. r5: a GitHub source.
+    assert!(request_sync_if_github(&conn, "r1").unwrap());
+    assert!(request_sync_if_github(&conn, "r5").unwrap());
+    // r2: only a Jira source. r3: no sources and a remote that isn't on GitHub.
+    assert!(!request_sync_if_github(&conn, "r2").unwrap());
+    assert!(!request_sync_if_github(&conn, "r3").unwrap());
+    assert!(!request_sync_if_github(&conn, "missing").unwrap());
+
+    let mut due = repos_to_sync(&conn, SyncReason::Requested, Utc::now()).unwrap();
+    due.sort();
+    assert_eq!(due, ["r1", "r5"]);
+}
+
+#[test]
 fn a_ticket_is_read_with_its_body_and_conductors_id() {
     let conn = db();
     sync_ticket(&conn, "r1", "1", "old text");

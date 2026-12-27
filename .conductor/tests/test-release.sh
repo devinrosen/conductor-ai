@@ -119,10 +119,16 @@ echo "gh stub: unexpected call: $*" >&2
 exit 1
 STUB
   # conductor queue status --json: queue.json (default no items); queue_fail makes it fail;
-  # queue_warn is a warning printed on stderr first.
+  # queue_warn is a warning printed on stderr first. conductor tickets sync: written to
+  # conductor_calls; tickets_sync_fail makes it fail.
   cat > "$1/bin/conductor" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
+if [ "${1:-} ${2:-}" = "tickets sync" ]; then
+  echo "$*" >> "$d/conductor_calls"
+  [ -f "$d/tickets_sync_fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+  exit 0
+fi
 if [ "$*" = "queue status --json" ]; then
   [ -f "$d/queue_warn" ] && cat "$d/queue_warn" >&2
   [ -f "$d/queue_fail" ] && { echo "no database" >&2; exit 1; }
@@ -1093,6 +1099,48 @@ run_script release-done.sh VERSION=1.2.3 PR_NUMBER=90 MILESTONE=1.2.3 AFTER_MERG
 assert_exit 0
 assert_stdout_contains "1. Close the milestone 1.2.3 if it is still open."
 assert_stdout_contains "2. Remove this run's worktree"
+
+# Each case with a REPO_SLUG passes the stub PATH, so it never reaches the real conductor.
+case_begin "release-done: syncs the tickets after the release"
+STUB=$(scratch_dir); write_stub "$STUB"
+run_script release-done.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" REPO_SLUG=myrepo \
+  VERSION=1.2.3 PR_NUMBER=90 DEFAULT_BRANCH=main MILESTONE=1.2.3 AFTER_MERGE= PRIOR_CONTEXTS='[]' DRY_RUN=false
+assert_exit 0
+assert_eq "tickets sync myrepo" "$(cat "$STUB/conductor_calls" 2>/dev/null)" "conductor calls"
+assert_stdout_contains "Release 1.2.3 is merged into main: PR #90."
+assert_stdout_contains "1. Close the milestone 1.2.3 if it is still open."
+assert_stdout_not_contains "tickets sync"
+require_flow_output
+
+case_begin "release-done: a failing sync only warns"
+STUB=$(scratch_dir); write_stub "$STUB"
+touch "$STUB/tickets_sync_fail"
+run_script release-done.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" REPO_SLUG=myrepo \
+  VERSION=1.2.3 PR_NUMBER=90 DEFAULT_BRANCH=main MILESTONE=1.2.3 AFTER_MERGE= PRIOR_CONTEXTS='[]' DRY_RUN=false
+assert_exit 0
+assert_eq "tickets sync myrepo" "$(cat "$STUB/conductor_calls" 2>/dev/null)" "conductor calls"
+assert_stderr_contains "warning: conductor tickets sync myrepo failed"
+assert_stdout_contains "1. Close the milestone 1.2.3 if it is still open."
+assert_context_contains "Release 1.2.3 is merged into main"
+
+case_begin "release-done: a dry run syncs nothing"
+STUB=$(scratch_dir); write_stub "$STUB"
+run_script release-done.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" REPO_SLUG=myrepo \
+  VERSION=1.2.3 MILESTONE=1.2.3 AFTER_MERGE= PRIOR_CONTEXTS='[]' DRY_RUN=true
+assert_exit 0
+[ ! -f "$STUB/conductor_calls" ] || fail "a dry run ran: $(cat "$STUB/conductor_calls")"
+assert_stderr_contains "[dry run] would run: conductor tickets sync myrepo"
+
+case_begin "release-done: without a repo slug, no sync"
+STUB=$(scratch_dir); write_stub "$STUB"
+run_script release-done.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" \
+  VERSION=1.2.3 PR_NUMBER=90 MILESTONE=1.2.3 AFTER_MERGE= PRIOR_CONTEXTS='[]' DRY_RUN=false
+assert_exit 0
+[ ! -f "$STUB/conductor_calls" ] || fail "synced without a slug: $(cat "$STUB/conductor_calls")"
+
+case_begin "release.wf: release-done gets the repo's slug"
+awk '/script release-done/ { on = 1 } on { print } on && /^    }/ { exit }' "$WORKFLOWS/release.wf" \
+  | grep 'REPO_SLUG = "{{repo_name}}"' >/dev/null || fail "release-done must get REPO_SLUG to sync the tickets (#4574)"
 
 # ---------------------------------------------------------------- the workflow's order
 
