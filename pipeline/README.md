@@ -776,6 +776,34 @@ give_back_slot_after = "2m"   # a whole number and s, m or h; at least 10s
 - It needs **conductor 0.37.0** or later: older binaries refuse a `pipeline.toml` with this key, so
   upgrade every installed binary before committing it. No base script reads it.
 
+## Waiting for a check a criterion depends on: `[acceptance] max_check_wait`
+
+When an acceptance criterion is only that a GitHub check passes, and the check is still running on
+the head `verify-acceptance` verified, the agent answers `needs_check` with the check's name, and a
+script step after it waits for the result instead of asking a person (#4521):
+`wait-for-criterion-checks` in `prepare-merge` and `wait-for-fixed-criterion-checks` in
+`reverify-acceptance-fix`, both in the `external` pool, so the wait holds no agent slot. A pass
+makes the criterion `pass` and a failure `fail`, each with the job's link; a check still running at
+the end, skipped or not on the head, or a PR head that moved meanwhile, asks a person with the
+reason ([verify-and-merge](../docs/workflow/verify-and-merge.md#criteria-that-need-a-person)).
+
+```toml
+# .conductor/pipeline.toml
+[acceptance]
+max_check_wait = "30m"   # the default; a whole number and s, m or h; at most "45m"
+```
+
+- **All checks together.** The limit covers every check the step waits for, not each one.
+- **`"0s"`** turns the wait off: each `needs_check` criterion asks a person at the gate.
+- **Which file.** `wait-criterion-checks.sh` reads it from `.conductor/pipeline.toml` on
+  `origin/<base branch>`, so a PR can't lengthen its own wait. An invalid value there, or a file that
+  can't be read, is a note in the step's log, and the wait is 30m. The maximum keeps the wait
+  inside the step's timeout; a longer value is cut to 45m.
+- A `pipeline.toml` with only an `[acceptance]` table (no `base`) is allowed.
+- It needs **conductor 0.49.0** or later: older binaries refuse a `pipeline.toml` with this table, so
+  upgrade every installed binary before committing it. Without the table the default applies, and
+  the base needs no `min_conductor` raise.
+
 ## A pool for a script step: `[resources]`
 
 Some scripts can't run twice at once on a machine: tests that need the one simulator, for example. A
@@ -857,7 +885,8 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
 (#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
 `wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-approval-checks`, `wait-for-fix-checks`,
 `wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks`,
-`wait-for-acceptance-checks`, `wait-for-fixed-checks` (#4400) and `wait-for-release-checks`
+`wait-for-acceptance-checks`, `wait-for-fixed-checks` (#4400), `wait-for-criterion-checks`,
+`wait-for-fixed-criterion-checks` (#4521) and `wait-for-release-checks`
 ([docs/queue.md](../docs/queue.md#the-external-pool)).
 
 - **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own

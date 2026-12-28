@@ -1,7 +1,7 @@
 fields:
   verified:
     type: boolean
-    desc: "true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not count as one) and every check the recipe requires passed; false when the recipe is missing or a required check is `incomplete`"
+    desc: "true only when no criterion is `fail` (`deferred`, `after_merge`, `needs_person` and `needs_check` do not count as one) and every check the recipe requires passed; false when the recipe is missing or a required check is `incomplete`"
   issues:
     type: array
     desc: "Numbers of the issues whose criteria were checked"
@@ -15,13 +15,16 @@ fields:
         desc: "The criterion, as the issue words it"
       status:
         type: string
-        desc: "pass, fail, deferred (the PR's `## Decisions` records an approved plan-gate decision deferring it), after_merge (can only be true or checked once the PR is merged) or needs_person (someone could check it before the merge, but the agent can't; opens a gate before the merge)"
+        desc: "pass, fail, deferred (the PR's `## Decisions` records an approved plan-gate decision deferring it), after_merge (can only be true or checked once the PR is merged) needs_person (someone could check it before the merge, but the agent can't; opens a gate before the merge) or needs_check (only that the GitHub check named in `check` passes, and it is still running on the verified head; a script waits for it and sets pass, fail or needs_person from GitHub's result)"
       evidence:
         type: string
-        desc: "What was run or read, and what it showed. For a test that passed and was read: its name, its file and what it asserts. For needs_person: first exactly what the person should do and should see, readable on its own, then what was tried. For after_merge: what to look at after the merge"
+        desc: "What was run or read, and what it showed. For a test that passed and was read: its name, its file and what it asserts. For needs_person and needs_check: first exactly what the person should do and should see, readable on its own, then what was tried. For after_merge: what to look at after the merge"
+      check?:
+        type: string
+        desc: "Only for needs_check: the exact name of the GitHub check that decides the criterion, as `gh pr checks` shows it"
       proven_by?:
         type: enum(test_read, own_check, none)
-        desc: "What the status rests on. Set it on every criterion: test_read (a listed test that passed on this head, which you read and which shows the criterion), own_check (something you ran or looked at yourself) or none (nothing shows it, as for deferred, after_merge and needs_person)"
+        desc: "What the status rests on. Set it on every criterion: test_read (a listed test that passed on this head, which you read and which shows the criterion), own_check (something you ran or looked at yourself) or none (nothing shows it, as for deferred, after_merge, needs_person and needs_check)"
       test_gap?:
         type: string
         desc: "Only when a listed test passed but doesn't prove the criterion: which test, and what it misses. A gap alone is not a fail: check the criterion yourself, and that decides"

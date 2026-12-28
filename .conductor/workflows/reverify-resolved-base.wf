@@ -36,6 +36,15 @@ workflow reverify-resolved-base {
       as      = "developer"
       retries = 1
     }
+
+    // As prepare-merge's wait-for-criterion-checks (#4521): waits, in the `external` pool, for
+    // the checks the needs_check criteria name, and passes the rewritten report on as
+    // prior_output to post-resolved-verification.
+    script wait-for-resolved-criterion-checks {
+      run     = ".conductor/scripts/wait-criterion-checks"
+      env     = { PRIOR_OUTPUT = "{{prior_output}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
   }
 
   script post-resolved-verification {

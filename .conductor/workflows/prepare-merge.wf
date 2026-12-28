@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.13.0
+// Generated from template: prepare-merge v1.14.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -311,6 +311,19 @@ workflow prepare-merge {
             output  = "verify-acceptance"
             as      = "developer"
             retries = 1
+          }
+
+          // A criterion that is only that a GitHub check passes, while the check still runs on the
+          // head, is needs_check with the check's name (#4521). This script waits for those checks
+          // on head_sha, in the `external` pool so it holds no agent slot, up to [acceptance]
+          // max_check_wait of the base branch's pipeline.toml (30m), and rewrites the report: pass
+          // or fail with the job's link, or needs_person with the reason. Without a needs_check
+          // criterion it passes the report on at once. post-verification, merge-gate and
+          // record-prepared read the newest report (lib-criteria.sh's crit_report_entry).
+          script wait-for-criterion-checks {
+            run     = ".conductor/scripts/wait-criterion-checks"
+            env     = { PRIOR_OUTPUT = "{{prior_output}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+            timeout = 3000
           }
         }
       }

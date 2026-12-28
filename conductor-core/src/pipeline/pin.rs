@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use runkon_flow::dsl::ScriptExtensions;
 use serde::Deserialize;
 
 use super::cache_ttl::CacheTtl;
-use super::queue_config::QueueConfig;
+use super::queue_config::{parse_duration, QueueConfig};
 use super::resources::validate_resources;
 use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
 use super::script_extensions::parse_script_extensions;
@@ -47,6 +48,9 @@ struct PipelineConfig {
     resources: BTreeMap<String, String>,
     /// `[scripts]`: the script endings the repo adds (#4162).
     scripts: Option<ScriptsConfig>,
+    /// `[acceptance]`: the acceptance check's settings, such as how long it waits for a check a
+    /// criterion depends on (#4521).
+    acceptance: Option<AcceptanceConfig>,
 }
 
 /// `[scripts]` in `pipeline.toml` (#4162).
@@ -72,6 +76,7 @@ impl PipelineConfig {
             || self.queue.is_some()
             || !self.resources.is_empty()
             || self.scripts.is_some()
+            || self.acceptance.is_some()
     }
 }
 
@@ -139,6 +144,55 @@ fn validate_release_tag(tag: &str) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// `[acceptance]` in `pipeline.toml` (#4521). `wait-criterion-checks.sh` reads it from the PR's
+/// base branch; conductor parses it here so that a bad value or an unknown key is refused like
+/// any other `pipeline.toml` error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceConfig {
+    /// `[acceptance] max_check_wait`: how long, in all, the acceptance check waits for the GitHub
+    /// checks its criteria depend on (a criterion `needs_check`), as `"30m"`. Unset means
+    /// [`DEFAULT_MAX_CHECK_WAIT`]; `"0s"` doesn't wait, so each such criterion asks a person.
+    pub max_check_wait: Option<String>,
+}
+
+/// The default of `[acceptance] max_check_wait`.
+pub const DEFAULT_MAX_CHECK_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// The longest `[acceptance] max_check_wait`: the wait step's timeout (3000 s) must fit it.
+pub const MAX_CHECK_WAIT_LIMIT: Duration = Duration::from_secs(45 * 60);
+
+impl AcceptanceConfig {
+    /// Refuse a `max_check_wait` that isn't a duration, or is longer than
+    /// [`MAX_CHECK_WAIT_LIMIT`].
+    fn validate(&self) -> std::result::Result<(), String> {
+        if let Some(value) = &self.max_check_wait {
+            let d = parse_duration(value).ok_or_else(|| {
+                format!(
+                    "`[acceptance] max_check_wait`: \"{value}\" is not a duration such as \"30m\" \
+                     (a whole number and s, m or h)"
+                )
+            })?;
+            if d > MAX_CHECK_WAIT_LIMIT {
+                return Err(format!(
+                    "`[acceptance] max_check_wait`: \"{value}\" is longer than the maximum, {}m",
+                    MAX_CHECK_WAIT_LIMIT.as_secs() / 60
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `max_check_wait` as a duration, [`DEFAULT_MAX_CHECK_WAIT`] when unset. The file was
+    /// validated when it was read, so a value that doesn't parse can't reach here.
+    pub fn max_check_wait(&self) -> Duration {
+        self.max_check_wait
+            .as_deref()
+            .and_then(parse_duration)
+            .unwrap_or(DEFAULT_MAX_CHECK_WAIT)
+    }
 }
 
 /// `[release] merge_method`: rebase (the default), squash or merge.
@@ -310,6 +364,8 @@ pub struct PipelineToml {
     pub resources: BTreeMap<String, String>,
     /// The default script endings plus `[scripts] extensions`.
     pub script_extensions: ScriptExtensions,
+    /// `[acceptance]`, when the file has one.
+    pub acceptance: Option<AcceptanceConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -390,6 +446,11 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             .validate()
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     }
+    if let Some(acceptance) = &config.acceptance {
+        acceptance
+            .validate()
+            .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
+    }
     validate_resources(&config.resources)
         .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     let extras = config.scripts.as_ref().map(|s| s.extensions.as_slice());
@@ -417,6 +478,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         queue: config.queue,
         resources: config.resources,
         script_extensions,
+        acceptance: config.acceptance,
     })
 }
 
@@ -939,6 +1001,55 @@ mod tests {
         assert!(msg.contains("unknown field `workflow_diagram`"), "{msg}");
         let msg = err_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagrams = \"no\"\n");
         assert!(msg.contains("workflow_diagrams"), "{msg}");
+    }
+
+    #[test]
+    fn acceptance_max_check_wait_parses_and_defaults_to_30m() {
+        let acceptance_of = |text: &str| parse_pipeline_toml(text, "t").unwrap().acceptance;
+        let wait_of = |value: &str| {
+            let text = format!("[acceptance]\nmax_check_wait = \"{value}\"\n");
+            acceptance_of(&text).unwrap().max_check_wait()
+        };
+        assert_eq!(wait_of("30m"), Duration::from_secs(30 * 60));
+        assert_eq!(wait_of("0s"), Duration::ZERO);
+        assert_eq!(wait_of("45m"), MAX_CHECK_WAIT_LIMIT);
+        let a = acceptance_of("base = \"0.49.0\"\n[acceptance]\n").unwrap();
+        assert_eq!(a.max_check_wait(), DEFAULT_MAX_CHECK_WAIT);
+        assert_eq!(acceptance_of("base = \"0.49.0\"\n"), None);
+        assert_eq!(
+            AcceptanceConfig::default().max_check_wait(),
+            DEFAULT_MAX_CHECK_WAIT
+        );
+        // A settings table alone lets the file omit `base`.
+        let dir = repo_with(Some("[acceptance]\nmax_check_wait = \"10m\"\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let a = read_pipeline_toml(dir.path()).unwrap().unwrap().acceptance;
+        assert_eq!(
+            a.map(|a| a.max_check_wait()),
+            Some(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn bad_acceptance_entries_are_refused_and_named() {
+        for bad in ["30", "30 m", "1.5m", "", "m"] {
+            let msg = err_of(&format!(
+                "base = \"0.49.0\"\n[acceptance]\nmax_check_wait = \"{bad}\"\n"
+            ));
+            assert!(msg.contains("pipeline.toml"), "{bad}: {msg}");
+            assert!(msg.contains("max_check_wait"), "{bad}: {msg}");
+            assert!(msg.contains("not a duration"), "{bad}: {msg}");
+        }
+        for long in ["2h", "46m"] {
+            let msg = err_of(&format!(
+                "base = \"0.49.0\"\n[acceptance]\nmax_check_wait = \"{long}\"\n"
+            ));
+            assert!(msg.contains("maximum, 45m"), "{long}: {msg}");
+        }
+        let msg = err_of("base = \"0.49.0\"\n[acceptance]\nmax_check_wait = 30\n");
+        assert!(msg.contains("max_check_wait"), "{msg}");
+        let msg = err_of("[acceptance]\nmax_checks_wait = \"30m\"\n");
+        assert!(msg.contains("unknown field `max_checks_wait`"), "{msg}");
     }
 
     #[test]
