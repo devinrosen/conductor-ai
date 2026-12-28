@@ -2483,11 +2483,12 @@ mod tests {
             };
             // What the handler printed before the options: the runner, the watch mode and the
             // table, each on its own line.
+            let agent_may = queue::agent_may_of_entries(&conn, &config, &entries, Utc::now());
             let before = format!(
                 "{}\nWatch mode: {}\n{}\n",
                 render_runner(&runner, Utc::now()),
                 mode.line(),
-                render_status_text(&entries, all, Painter::new(false))
+                render_status_text_with(&entries, all, &agent_may, Painter::new(false))
             );
             assert_eq!(status_of(&conn, &config, &request, &entries), before);
         }
