@@ -6461,13 +6461,26 @@ mod tests {
         set_version(&conn, 111);
         run(&conn).expect("112 must tolerate what is there");
         assert_schema_112(&conn);
-        assert_eq!(schema(&conn), schema_after);
+        // Migration 117 runs again too, and quotes the name of the column it keeps from
+        // runkon-flow's own migration.
+        let schema_again: Vec<_> = schema_after
+            .into_iter()
+            .map(|(name, sql)| {
+                let sql = if name == "workflow_run_steps" {
+                    sql.map(|s| s.replace(", failure_cause TEXT", ", \"failure_cause\" TEXT"))
+                } else {
+                    sql
+                };
+                (name, sql)
+            })
+            .collect();
+        assert_eq!(schema(&conn), schema_again);
         conn.execute_batch("DROP INDEX idx_agent_runs_started;")
             .unwrap();
         set_version(&conn, 111);
         run(&conn).expect("112 must add what is missing");
         assert_schema_112(&conn);
-        assert_eq!(schema(&conn), schema_after);
+        assert_eq!(schema(&conn), schema_again);
         assert_eq!(rows(&conn), rows_before);
     }
 
