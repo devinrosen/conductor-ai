@@ -2,8 +2,10 @@
 //! with an agent place per agent step, and `merge-prepared` alone in the merge lane.
 
 use runkon_pool::PoolKey;
+use runkon_queue::QueueHost as _;
 
 use super::*;
+use crate::queue::runkon::item::RUN_PHASE;
 use crate::queue::runner::{
     MERGE_PREPARED_WORKFLOW, PREPARED_OUTCOME_STEP, PREPARE_AGAIN_MARKER, PREPARE_WORKFLOW,
     SENT_BACK_INPUT,
@@ -512,4 +514,82 @@ fn a_prepare_again_park_from_before_the_upgrade_is_prepared_with_its_reason() {
     assert_eq!(item.send_backs[0].run_id, Some(merge));
     assert_eq!(f.sent_back_input(1).unwrap()[0]["text"], BASE_MOVED);
     assert_eq!(f.notices(PARKED), 0);
+}
+
+/// What the host holds item `n`'s ticket run for at the start of a poll now, as the runner records
+/// it for `queue status`: `None` when it lets the run start.
+fn start_hold(f: &Fixture, n: usize) -> Option<String> {
+    let now = f.now.get();
+    f.host.begin_poll(&f.conn, now).unwrap();
+    let phases = f.host.phases();
+    let phase = phases.get(&RUN_PHASE.into()).unwrap();
+    match f.host.may_start(&f.raw(n), phase, now).unwrap() {
+        runkon_queue::StartGate::NotYet { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+/// A merge that waits at its gate in `prepare-merge` doesn't hold a `ready` item on its base:
+/// its ticket run ended long ago (#4593).
+#[test]
+fn a_ready_item_starts_while_a_merge_waits_at_its_gate_in_prepare() {
+    let f = Fixture::split(2, 1);
+    let prepare = f.to_preparing(1);
+    f.open_gate(&prepare);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Gated, "{:?}", f.item(1));
+
+    f.add("alpha", "2", "main", None);
+    // What `queue status` shows for item 2 is the reason the runner holds its start for.
+    let held = start_hold(&f, 2);
+    assert!(
+        !held.as_deref().unwrap_or("").contains("run just ended"),
+        "{held:?}"
+    );
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Running, "{:?}", f.item(2));
+    assert_eq!(f.state(1), QueueState::Gated);
+}
+
+#[test]
+fn a_ready_item_starts_while_two_merges_wait_at_their_gates() {
+    let f = Fixture::split(3, 2);
+    f.settle();
+    f.finish_approved(1);
+    f.finish_approved(2);
+    f.settle();
+    for n in [1, 2] {
+        assert_eq!(f.state(n), QueueState::Preparing, "{:?}", f.item(n));
+        f.open_gate(&f.prepare_run_of(n));
+    }
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Gated);
+    assert_eq!(f.state(2), QueueState::Gated);
+
+    f.add("alpha", "3", "main", None);
+    let held = start_hold(&f, 3);
+    assert!(
+        !held.as_deref().unwrap_or("").contains("run just ended"),
+        "{held:?}"
+    );
+    f.settle();
+    assert_eq!(f.state(3), QueueState::Running, "{:?}", f.item(3));
+}
+
+/// A ticket run that has just ended, before the runner records it, still holds the next start on
+/// its base for that poll.
+#[test]
+fn a_ready_item_waits_one_poll_for_a_ticket_run_that_just_ended() {
+    let f = Fixture::split(2, 1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    f.add("alpha", "2", "main", None);
+    f.finish_approved(1);
+
+    let held = start_hold(&f, 2);
+    assert!(
+        held.as_deref()
+            .is_some_and(|reason| reason.contains("alpha#1's run just ended")),
+        "{held:?}"
+    );
 }
