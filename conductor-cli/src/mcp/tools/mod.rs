@@ -987,7 +987,12 @@ fn all_tools() -> Vec<Tool> {
              gate, failure, sign-off or ready-check hold) doesn't end the wait, anything else it \
              needs later does. `items` lists the ignored ones that still wait with `ignored` \
              true, after those behind the outcome, and `nothing_to_ignore` names the ones that \
-             needed nobody. Prefer this over polling \
+             needed nobody. Every result has a `cursor`: pass it as `since` to the next call, \
+             as `--since` does, so that what it reported (the same gate, failure, ready-check \
+             hold, item over the cap or held base branch) doesn't end that wait, while anything \
+             that changed since ends it at once. Those items are listed after the new ones with \
+             `seen` true and don't count as left to run; unlike `ignore`, they stay in your \
+             hands. Prefer this over polling \
              conductor_queue_status. Same JSON as `conductor queue wait --json`.",
             schema_typed(&[
                 (
@@ -1036,6 +1041,14 @@ fn all_tools() -> Vec<Tool> {
                      an array of strings or comma-separated. A known ticket with no queue item \
                      is named in nothing_to_ignore; an unknown ticket, a bare number that \
                      matches no queue item or a ticket outside `repo` is an error",
+                    false,
+                ),
+                (
+                    "since",
+                    "string",
+                    "The `cursor` of an earlier result, passed back unread: what that result \
+                     reported doesn't end this wait while it stays the same. One that can't be \
+                     read is an error: call once without it. Empty counts as none",
                     false,
                 ),
             ]),

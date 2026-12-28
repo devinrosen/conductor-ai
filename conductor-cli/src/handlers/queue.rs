@@ -176,6 +176,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             timeout,
             exit_on,
             ignore,
+            since,
             cost_cap,
             json,
         } => {
@@ -183,6 +184,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 repos: repo,
                 timeout: timeout.map(std::time::Duration::from_secs),
                 ignore,
+                since,
                 cost_cap,
                 // An agent's under `CLAUDECODE=1`, else a person's (#4473).
                 started_by: queue::Actor::from_cli(None),
