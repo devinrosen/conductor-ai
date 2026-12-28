@@ -1374,6 +1374,19 @@ fn all_tools() -> Vec<Tool> {
                      merged: leave it out",
                     false,
                 ),
+                (
+                    "max_turns",
+                    "integer",
+                    "Give the agent step `from_step` names a limit of this many turns (1 or \
+                     more), for each of its attempts in the resumed run, instead of its usual \
+                     limit; later steps keep theirs. Needs `from_step`, and that step must be an \
+                     agent step. For an item whose run stopped at an agent's turn limit twice in \
+                     a row (its `parked_reason` gives the command). An agent may make such a \
+                     retry once for an item, when the worktree changed between the two stops and \
+                     the item is under its cost cap, as the item's `agent_may` says; otherwise \
+                     it is refused with `agent_not_allowed`",
+                    false,
+                ),
             ]),
         ),
         Tool::new(
@@ -1887,18 +1900,26 @@ fn all_tools() -> Vec<Tool> {
              A run that is still marked running is resumed only when its engine died. \
              A child run is resumed through the root run of its tree. A queue item's current run is \
              resumed by the queue runner, only while the item is failed and offers a resume, and \
-             takes no model or force; see conductor_queue_status and conductor_queue_retry. \
+             takes no model, max_turns or force; see conductor_queue_status and conductor_queue_retry. \
              Refused like conductor_run_workflow when it would not fit in the usage window; pass force: true to override.",
-            with_force(schema(&[
-                ("run_id", "Workflow run ID to resume", true),
+            with_force(schema_typed(&[
+                ("run_id", "string", "Workflow run ID to resume", true),
                 (
                     "from_step",
+                    "string",
                     "Optional: resume from this specific named step (of the root run, for a child run) instead of the last failed step. Use `conductor_get_run` to list step names for this run before specifying a value.",
                     false,
                 ),
                 (
                     "model",
+                    "string",
                     "Optional: override the Claude model for resumed agent steps",
+                    false,
+                ),
+                (
+                    "max_turns",
+                    "integer",
+                    "Optional: give the agent step `from_step` names a limit of this many turns (1 or more), for each of its attempts in this run, instead of its usual limit; later steps keep theirs. Needs `from_step`. A resume without it has the usual limits again.",
                     false,
                 ),
             ])),

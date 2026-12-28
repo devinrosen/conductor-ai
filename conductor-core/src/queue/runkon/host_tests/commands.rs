@@ -766,7 +766,8 @@ fn a_retry_of_an_item_that_failed_again_since_is_refused() {
         &seen,
         &RetryRequest::StartOver,
         &NoClose,
-        None,
+        Default::default(),
+        chrono::Utc::now(),
         crate::queue::Actor::Person.into(),
     )
     .unwrap_err();

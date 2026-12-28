@@ -6694,6 +6694,15 @@
               "null"
             ]
           },
+          "max_turns": {
+            "description": "The turn limit of step `from_step` in this run, for each of its attempts, ahead of the\nstep's `max_turns` in the `.wf` file and the config's. It needs `from_step`, an agent step,\nand is at least 1; either refused is a 400. A resume without it gives the run's steps\ntheir usual limits again. A queue item's run takes none: its retry does.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "model": {
             "type": [
               "string",
@@ -13631,7 +13640,7 @@
     },
     "/api/queue/{item_id}/retry": {
       "post": {
-        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed`, `fix-from-note` or `use-finished-run`. The queue runner picks the retry up; `runner_live` says whether one is there. `message` says for a person what the retry does and when the ticket starts, as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Without an option, a failed ticket run resumes from the recommended step, as `conductor queue retry` does; one that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason, and nothing changes: send the `start_over` entry's option to start it over. So is one whose run completed after the item was parked: `use-finished-run` takes it on from that run's result.",
+        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed`, `fix-from-note` or `use-finished-run`. The queue runner picks the retry up; `runner_live` says whether one is there. `message` says for a person what the retry does and when the ticket starts, as `conductor queue retry` prints it. An item that waits for a sign-off offers no option. Without an option, a failed ticket run resumes from the recommended step, as `conductor queue retry` does; one that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason, and nothing changes: send the `start_over` entry's option to start it over. So is one whose run completed after the item was parked: `use-finished-run` takes it on from that run's result. Conductor adds one field: `max_turns` (at least 1) gives the step a `resume_from` option names a limit of that many turns, for each of its attempts in that run, as `conductor queue retry --from-step <step> --max-turns N` does. It needs a `resume_from` option with a `step`, an agent step of the run; otherwise it is refused with 400 `invalid_request`, and nothing changes. A retry without it gives the run's steps their usual limits again.",
         "operationId": "queue.retry",
         "parameters": [
           {
@@ -14905,7 +14914,7 @@
                 }
               }
             },
-            "description": "The body is not valid JSON"
+            "description": "The body is not valid JSON (text), or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step (an `ErrorResponse`)"
           },
           "404": {
             "content": {
@@ -14925,7 +14934,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
+            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `max_turns`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
           },
           "415": {
             "content": {

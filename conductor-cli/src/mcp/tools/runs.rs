@@ -441,10 +441,15 @@ pub(super) fn tool_resume_run(
     use conductor_core::workflow::UsageAdmission;
 
     let run_id = require_arg!(args, "run_id");
+    let max_turns = match super::queue::max_turns_arg(args) {
+        Ok(max_turns) => max_turns,
+        Err(e) => return tool_err(e),
+    };
     let options = ResumeOptions {
         step: get_arg(args, "from_step").map(str::to_string),
         model: get_arg(args, "model").map(str::to_string),
         force: get_bool_arg(args, "force"),
+        max_turns,
         ..Default::default()
     };
 
@@ -1649,6 +1654,55 @@ mod tests {
         make_resumable(&conductor, &run_id);
         args.insert("from_step".to_string(), Value::String("nope".to_string()));
         assert!(text(&args).contains("Step 'nope' not found"));
+    }
+
+    /// `max_turns` (#4089): 0, one without `from_step` and one for a step that isn't an agent
+    /// step are refused with a clear message, and the run gets no limit.
+    #[test]
+    fn test_resume_run_refuses_a_max_turns_that_cannot_hold() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(f.path(), WorkflowRunStatus::Failed);
+        make_resumable(&conductor, &run_id);
+        conductor_core::test_helpers::insert_test_wf_step(
+            &conductor.conn,
+            "check-step",
+            &run_id,
+            "check",
+            "actor",
+            "failed",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        let text = |extra: Value| {
+            let mut args = args_with("run_id", &run_id);
+            args.extend(extra.as_object().unwrap().clone());
+            let result = tool_resume_run(&conductor, &args);
+            assert_eq!(result.is_error, Some(true), "{extra}");
+            result.content[0].as_text().unwrap().text.clone()
+        };
+        let zero = text(serde_json::json!({"from_step": "check", "max_turns": 0}));
+        assert!(zero.contains("--max-turns must be at least 1"), "{zero}");
+        let no_step = text(serde_json::json!({"max_turns": 500}));
+        assert!(
+            no_step.contains("--max-turns needs --from-step"),
+            "{no_step}"
+        );
+        let not_a_number = text(serde_json::json!({"from_step": "check", "max_turns": "lots"}));
+        assert!(not_a_number.contains("whole number"), "{not_a_number}");
+        let script = text(serde_json::json!({"from_step": "check", "max_turns": 500}));
+        assert!(script.contains("check is a script step"), "{script}");
+        assert_eq!(
+            conductor_core::workflow::turn_limit::step_turn_limit(
+                &conductor.conn,
+                &run_id,
+                "check"
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

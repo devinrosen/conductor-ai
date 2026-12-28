@@ -470,17 +470,23 @@ Options:
       --force
           Resume even if the usage admission check refuses (recorded on the run)
 
+      --max-turns <N>
+          Give the agent step --from-step names a limit of N turns, for each of its attempts in this run, instead of its `max_turns` in the .wf file and `[agents] max_turns`. Later steps keep their own limit. A resume without it has the usual limits again
+
       --after <TS>
           Wait until this time (RFC 3339 or epoch seconds, plus a little jitter), then resume the run from its failed step. This is the usage-limit waiter that `[usage] auto_resume` starts; it exits without resuming if the run was resumed, cancelled or deleted first
 
   -h, --help
           Print help
 
-A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --restart or --force; see conductor queue status and conductor queue retry.
+A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --max-turns, --restart or --force; see conductor queue status and conductor queue retry.
+
+A run that failed because an agent step stopped at its turn limit twice in a row goes on with more turns for that step with --from-step <step> --max-turns N.
 
 Examples:
   conductor workflow resume 01ABC123 --restart
   conductor workflow resume 01ABC123 --from-step run-tests
+  conductor workflow resume 01ABC123 --from-step implement --max-turns 500
   # Find run IDs: conductor workflow runs my-repo
 ```
 

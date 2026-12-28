@@ -95,6 +95,19 @@ pub struct AgentTerminalTransition {
     pub duration_ms: Option<u64>,
 }
 
+/// The text an agent run stopped at its turn limit fails with (`turn_cap_reached: N turns`).
+const TURN_CAP_PREFIX: &str = "turn_cap_reached:";
+
+/// Whether `run` is a workflow step's agent run that failed because it reached its turn limit.
+pub(crate) fn is_step_turn_limit_stop(run: &AgentRun) -> bool {
+    run.status == AgentRunStatus::Failed
+        && run.parent_run_id.is_some()
+        && run
+            .result_text
+            .as_deref()
+            .is_some_and(|t| t.trim_start().starts_with(TURN_CAP_PREFIX))
+}
+
 /// Detect agent runs that have freshly transitioned to a terminal status.
 ///
 /// Works identically to `detect_new_terminal_transitions` for workflow runs:
@@ -134,6 +147,12 @@ pub fn detect_agent_terminal_transitions<'a>(
                         .as_deref()
                         .is_some_and(|t| t.starts_with(SMOKE_REASON_PREFIX))
                 {
+                    seen.insert(run.id.clone(), run.status);
+                    continue;
+                }
+                // A workflow step's agent stopped at its turn limit (#4089): the engine goes on
+                // in a new attempt, and a second stop in a row fails the run, which notifies.
+                if is_step_turn_limit_stop(run) {
                     seen.insert(run.id.clone(), run.status);
                     continue;
                 }

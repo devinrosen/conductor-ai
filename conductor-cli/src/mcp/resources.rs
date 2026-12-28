@@ -657,10 +657,14 @@ fn format_run_detail(
             .get(&step.id)
             .map(|a| format!(" ({})", a.label()))
             .unwrap_or_default();
+        // An attempt stopped at its turn limit that went on isn't a failure (#4089).
+        let status = match conductor_core::workflow::turn_limit::continued_after(step, steps) {
+            Some(turns) => conductor_core::workflow::turn_limit::continued_label(turns),
+            None => step.status.to_string(),
+        };
         out.push_str(&format!(
-            "  {} [{}]{attempt}: {}\n",
+            "  {} [{status}]{attempt}: {}\n",
             step.step_name,
-            step.status,
             step.result_text.as_deref().unwrap_or("")
         ));
         let is_call = conductor_core::workflow::is_workflow_call_step(step);

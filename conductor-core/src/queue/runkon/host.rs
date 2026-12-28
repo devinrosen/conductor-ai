@@ -62,7 +62,7 @@ use crate::queue::release_wait::waiting_text;
 use crate::queue::run_ops::{tree_hold, tree_is_held, TreeHold};
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
-    merge_inputs, note_fix_inputs, run_end, run_inputs, start_failure_is_transient,
+    merge_inputs, note_fix_inputs, run_end_of, run_inputs, start_failure_is_transient,
     unreadable_merge_holds, ApprovedEnding, DiskHold, HandoffEnd, MergeEnd, PrepareAgain, RunEnd,
     DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
@@ -1774,7 +1774,16 @@ impl ConductorQueueHost {
         run_id: &str,
         class: RunClass,
     ) -> HostResult<RunVerdict> {
-        let end = run_end(conn, run_id, &item.payload.base_branch, class).map_err(host_error)?;
+        // Only a failure's reason names the item (#4089).
+        let label = matches!(class, RunClass::Failed { .. }).then(|| self.label(conn, item));
+        let end = run_end_of(
+            conn,
+            run_id,
+            &item.payload.base_branch,
+            class,
+            label.as_deref(),
+        )
+        .map_err(host_error)?;
         Ok(match end {
             RunEnd::GoesOn => RunVerdict::Wait,
             RunEnd::Approved => {
