@@ -864,7 +864,9 @@ if [ -n "${STALE_REREVIEW}" ]; then
       || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}); run iterate-pr"
     RANGE_FILES="${RANGE_FILES}"$'\n'"${HAND_CHANGED_FILES}"
   done
-  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}" | head -5 | paste -sd, - | sed 's/,/, /g')
+  # awk reads to the end: head would stop early and end the check with exit 141 when the
+  # names fill more than a pipe (#4543).
+  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}" | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
     if ! is_true "${ASK_SIGN_OFF}"; then
       refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
