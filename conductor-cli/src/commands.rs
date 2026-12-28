@@ -463,15 +463,37 @@ pub enum QueueCommands {
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
-    /// hidden without `--all`
+    /// hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one
+    /// line per unfinished item
     Status {
-        /// Output JSON: every item, never with color. An item with a request has
-        /// `agent_handling`: whether an agent is handling it, why, and until when
+        /// Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or
+        /// `--brief` leaves some out. An item with a request has `agent_handling`: whether an
+        /// agent is handling it, why, and until when. The `runner` object and `watch_mode` are
+        /// in every form
         #[arg(long)]
         json: bool,
-        /// Show finished (merged, closed and cancelled) items too; `--json` always has them
+        /// Show finished (merged, closed and cancelled) items too; `--json` has them unless
+        /// `--open` or `--brief` is given
         #[arg(long)]
         all: bool,
+        /// Only the items of this repo; repeat for more repos. `in_flight` and the branch suites
+        /// follow it. An unknown repo is an error [default: every repo]
+        #[arg(long = "repo", value_name = "SLUG")]
+        repo: Vec<String>,
+        /// Only the items with this base branch, such as `release/1.2.0`. A base with no items
+        /// gives an empty list
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
+        /// With `--json`, leave out the finished (merged, closed, handed_off and cancelled)
+        /// items; the text form already does
+        #[arg(long, conflicts_with = "all")]
+        open: bool,
+        /// One line per unfinished item: place, ticket, state, the current step and its time,
+        /// and the reason or question cut to 120 characters. With `--json`, the runner,
+        /// `watch_mode`, `in_flight` and per item `ticket`, `state`, `base_branch`, `pr`,
+        /// `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`
+        #[arg(long, conflicts_with = "all")]
+        brief: bool,
         /// When to color the state. `auto` colors only a terminal and honors `NO_COLOR`;
         /// `always` and `never` override both
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
@@ -2993,18 +3015,71 @@ mod tests {
     #[test]
     fn test_queue_status_parses() {
         match queue_command(&["status"]) {
-            QueueCommands::Status { json, all, color } => {
+            QueueCommands::Status {
+                json, all, color, ..
+            } => {
                 assert!(!json && !all);
                 assert_eq!(color, ColorWhen::Auto);
             }
             _ => panic!("expected status"),
         }
         match queue_command(&["status", "--json", "--all", "--color", "always"]) {
-            QueueCommands::Status { json, all, color } => {
+            QueueCommands::Status {
+                json, all, color, ..
+            } => {
                 assert!(json && all);
                 assert_eq!(color, ColorWhen::Always);
             }
             _ => panic!("expected status"),
+        }
+    }
+
+    #[test]
+    fn test_queue_status_parses_the_filters_and_the_brief_form() {
+        match queue_command(&["status"]) {
+            QueueCommands::Status {
+                repo,
+                base,
+                open,
+                brief,
+                ..
+            } => {
+                assert!(repo.is_empty());
+                assert_eq!(base, None);
+                assert!(!open && !brief);
+            }
+            _ => panic!("expected status"),
+        }
+        let argv = [
+            "status",
+            "--repo",
+            "a",
+            "--repo",
+            "b",
+            "--base",
+            "release/1.2.0",
+            "--open",
+            "--brief",
+            "--json",
+        ];
+        match queue_command(&argv) {
+            QueueCommands::Status {
+                json,
+                repo,
+                base,
+                open,
+                brief,
+                ..
+            } => {
+                assert!(json && open && brief);
+                assert_eq!(repo, ["a", "b"]);
+                assert_eq!(base.as_deref(), Some("release/1.2.0"));
+            }
+            _ => panic!("expected status"),
+        }
+        for flag in ["--open", "--brief"] {
+            let argv = ["conductor", "queue", "status", "--all", flag];
+            assert!(Cli::try_parse_from(argv).is_err(), "{flag} with --all");
         }
     }
 

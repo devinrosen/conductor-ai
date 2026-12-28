@@ -29,7 +29,7 @@ Call `conductor_queue_status` (`all: false`). Note:
    - An approved item is merged only when a runner runs again; nothing merges while it is stopped.
    - A run that needs a free slot, or whose process died, stays `waiting` or `running` until a runner runs again.
    - `conductor_queue_run` starts a runner again, which picks the in-flight items back up.
-4. Call `conductor_queue_status` again and confirm `stop_requested_at` is set, or that `running` is false.
+4. Call `conductor_queue_status` again with `brief: true` and confirm `stop_requested_at` is set, or that `running` is false.
 
 ## Clear
 
@@ -39,7 +39,7 @@ Call `conductor_queue_status` (`all: false`). Note:
    - Everything not in flight: `conductor_queue_clear` (optionally `repo`). Pending, ready, failed and waiting items go; in-flight items are kept and returned in `in_flight`; finished (merged, closed and cancelled) items are history and stay.
    - Only named tickets: `conductor_queue_remove` with `tickets`. It refuses the whole call if any named item is in flight; then remove the others and report the busy one.
 4. Removing a failed item leaves its worktree (and any open PR) behind. Say so, and name the worktrees if the status showed them; don't delete them unless asked.
-5. Call `conductor_queue_status` again and confirm that only the in-flight items (if any) are left.
+5. Call `conductor_queue_status` again with `brief: true` and confirm that only the in-flight items (if any) are left.
 
 If the user also wants the queue stopped, do **Stop** first, so the runner doesn't start a ready item while you clear.
 
@@ -51,7 +51,7 @@ A hold shows as `runner.admission_hold_until` with `admission_message` in the st
 2. Ask for the admission decision: `conductor usage check ticket-to-pr --repo <slug> --json` (the queue's workflow and the repo of the next ready item). Read `admitted`.
 3. If it would be refused: leave the hold, report the reading and `resets_at`, and stop. Don't start anything else.
 4. If it would be admitted: call `conductor_queue_run`. On a live runner it clears the hold (and cancels a pending stop); with no runner, the new runner clears the hold when it claims the queue. Clearing the hold forces nothing: the next launch is checked again as usual.
-5. Call `conductor_queue_status` again. Confirm `admission_hold_until` is `null`, and that the next ready item becomes `running` within a poll or two. If it doesn't, say why: a new hold from a fresh refusal, all `max_concurrent` agent slots taken, an approved or merging item on the same base, items still waiting on blockers, or `last_error`.
+5. Call `conductor_queue_status` again with `brief: true`. Confirm `admission_hold_until` is `null`, and that the next ready item becomes `running` within a poll or two. If it doesn't, say why: a new hold from a fresh refusal, all `max_concurrent` agent slots taken, an approved or merging item on the same base, items still waiting on blockers, or `last_error`.
 
 ## What to report
 
@@ -67,6 +67,7 @@ The same steps work from the CLI:
 | MCP | CLI |
 |---|---|
 | `conductor_queue_status` | `conductor queue status --json` |
+| `conductor_queue_status` with `brief: true` | `conductor queue status --brief --json` |
 | `conductor_queue_stop` | `conductor queue stop` |
 | `conductor_queue_clear` with `dry_run: true` | `conductor queue clear --json` |
 | `conductor_queue_clear` | `conductor queue clear --yes --json` |
