@@ -27,7 +27,7 @@ use super::watch::{authorize, AgentAction};
 use super::{list_live_items, resolve_item, QueueItem, QueueState};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
-use crate::waits::gate_kind::gate_reasons;
+use crate::waits::gate_kind::gate_ask;
 use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::manager::steps::validate_gate_selections;
@@ -177,8 +177,7 @@ fn authorize_gate(
         Some(repo_id) => Some(repo_id),
         None => gate_item(conn, run_id)?.map(|item| item.repo_id),
     };
-    let reasons = gate_reasons(conn, &step, &workflow_name)?;
-    let action = AgentAction::Gate { reasons };
+    let action = AgentAction::Gate(gate_ask(conn, &step, &workflow_name)?);
     authorize(conn, caller, repo_id.as_deref(), &action, Utc::now())?;
     Ok(())
 }

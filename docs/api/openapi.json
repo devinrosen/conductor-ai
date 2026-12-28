@@ -416,6 +416,34 @@
         ],
         "type": "object"
       },
+      "AgentMay": {
+        "description": "Whether an agent may answer a request now: a waiting gate (its approval or rejection), a\nsign-off (`queue approve`), a held check (`queue recheck`) or a failed or already-fixed item\n(`queue retry`). Worked out by the check that refuses an agent's call, under the watch mode in\nforce at the time of the call and the repo's `[queue.agent]`.",
+        "properties": {
+          "allowed": {
+            "description": "True when an agent's call would be taken now.",
+            "type": "boolean"
+          },
+          "kinds": {
+            "description": "The kinds of gate the answer gives, as `answer_gates` names them: a gate's (those of a\ngate only a person answers too), `pipeline` for a sign-off, and none for a retry or a\nrecheck.",
+            "items": {
+              "$ref": "#/components/schemas/GateKind"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "`null` when allowed; otherwise the refusal's own text, which names the watch mode, the key\nand who refused: the mode, the repo's policy, or the rule that only a person answers it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "allowed",
+          "kinds"
+        ],
+        "type": "object"
+      },
       "AgentRun": {
         "description": "A single agent run as conductor persists it.\n\nDefined natively here (not re-exported from runkon-runtimes) so that\nconductor-domain fields (`worktree_id`, `repo_id`,\n`parent_run_id`, `bot_name`, `plan`) and the conductor-only\n`WaitingForFeedback` status stay out of the portable crate. The runtime\nlayer sees a [`runkon_runtimes::RunHandle`] subset; conversion happens at\nthe boundary in [`SqliteHostAdapter`](crate::runtime::adapter::SqliteHostAdapter).",
         "properties": {
@@ -5025,6 +5053,17 @@
       "QueueStatusGate": {
         "description": "A gate that waits for a person, also in `queue wait`.",
         "properties": {
+          "agent_may": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AgentMay",
+                "description": "Whether an agent may answer the gate now, and why not (#4514): see the item's\n`agent_may`. Absent where the item's is."
+              }
+            ]
+          },
           "gate_type": {
             "type": "string"
           },
@@ -5078,6 +5117,17 @@
               {
                 "$ref": "#/components/schemas/AgentHandling",
                 "description": "Whether an agent is handling the item's request (`person_request`), and until when\n(#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. Only `queue status\n--json` and `conductor_queue_status` set it, for an item with a request; absent otherwise."
+              }
+            ]
+          },
+          "agent_may": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AgentMay",
+                "description": "Whether an agent may answer the item's request now, and why not (#4514): `allowed`,\n`kinds` and `reason`. A waiting gate is checked as its answer (the same value is in\n`waiting_gate.agent_may`), a sign-off as `queue approve`, a held check as `queue recheck`,\nand a failed or already-fixed item as `queue retry`. It is the check that refuses an\nagent's call, under the watch mode in force at the time of the call and the repo's\n`[queue.agent]`; `reason` is `null` when allowed, else the refusal's text. Only `queue\nstatus --json` and `conductor_queue_status` set it (each item of `queue wait --json` has\nit too); absent otherwise, and from `GET /api/queue`."
               }
             ]
           },

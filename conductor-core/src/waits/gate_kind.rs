@@ -156,26 +156,90 @@ pub(crate) fn classify_with_preceding(
     })
 }
 
-/// The reasons the waiting gate `step` of a run of `workflow_name` asks for, as a watch mode
-/// names them (#3999). `None` for a gate only a person answers: a release's, one with a criterion
-/// only a person can check, one that only asks for a confirmation, one of a kind not listed, and
-/// one whose kind can't be told.
-pub fn gate_reasons(
-    conn: &Connection,
-    step: &WorkflowRunStep,
-    workflow_name: &str,
-) -> Result<Option<BTreeSet<GateKind>>> {
-    let preceding = preceding_step_output(conn, step)?;
-    Ok(reasons_with_preceding(step, workflow_name, &preceding))
+/// Why only a person answers a gate, whatever the watch mode and the policy say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonGate {
+    /// It has this many criteria only a person can check.
+    Criteria(usize),
+    /// It only asks for a confirmation.
+    ConfirmationOnly,
+    /// It is a release's gate.
+    Release,
+    /// Its kind isn't one a watch mode names.
+    OtherKind,
+    /// Its kind can't be told from what the step before it wrote.
+    Unreadable,
 }
 
-/// [`gate_reasons`] given the output of the step before the gate, which the caller has read
-/// already with `preceding_step_output` or `preceding_step_outputs`.
-pub(crate) fn reasons_with_preceding(
+impl PersonGate {
+    /// Why, in words: "it has 1 criterion only a person can check".
+    pub fn phrase(self) -> String {
+        match self {
+            PersonGate::Criteria(1) => "it has 1 criterion only a person can check".to_string(),
+            PersonGate::Criteria(n) => format!("it has {n} criteria only a person can check"),
+            PersonGate::ConfirmationOnly => "it only asks for a confirmation".to_string(),
+            PersonGate::Release => "it is a release's gate".to_string(),
+            PersonGate::OtherKind => {
+                "its kind isn't plan, review_stop, pipeline or removed_tests".to_string()
+            }
+            PersonGate::Unreadable => "its kind can't be told".to_string(),
+        }
+    }
+}
+
+/// What a waiting gate asks of whoever answers it: the kinds of answer a watch mode names, and,
+/// for a gate only a person answers, why. A gate with a criterion for a person still lists the
+/// kinds it asks for beside it (#4514).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateAsk {
+    pub kinds: BTreeSet<GateKind>,
+    pub persons: Option<PersonGate>,
+}
+
+impl GateAsk {
+    /// An ask an agent may answer when a mode and the policy allow `kinds`.
+    pub fn of(kinds: impl IntoIterator<Item = GateKind>) -> Self {
+        GateAsk {
+            kinds: kinds.into_iter().collect(),
+            persons: None,
+        }
+    }
+
+    /// A gate only a person answers, for the reason `why`.
+    pub fn persons(why: PersonGate) -> Self {
+        GateAsk {
+            kinds: BTreeSet::new(),
+            persons: Some(why),
+        }
+    }
+
+    /// Whether only a person answers it.
+    pub fn is_persons(&self) -> bool {
+        self.persons.is_some() || self.kinds.is_empty()
+    }
+
+    /// The reasons an agent's answer has to give: `None` for a gate only a person answers.
+    pub fn reasons(&self) -> Option<BTreeSet<GateKind>> {
+        (!self.is_persons()).then(|| self.kinds.clone())
+    }
+}
+
+/// What the waiting gate `step` of a run of `workflow_name` asks ([`ask_of`]), reading the step
+/// before it. A gate only a person answers asks for no reasons an agent may give: a release's,
+/// one with a criterion only a person can check, one that only asks for a confirmation, one of a
+/// kind not listed, and one whose kind can't be told (#3999).
+pub fn gate_ask(conn: &Connection, step: &WorkflowRunStep, workflow_name: &str) -> Result<GateAsk> {
+    let preceding = preceding_step_output(conn, step)?;
+    Ok(ask_with_preceding(step, workflow_name, &preceding))
+}
+
+/// [`gate_ask`] given the output of the step before the gate, which the caller has read already
+/// with `preceding_step_output` or `preceding_step_outputs`.
+pub(crate) fn ask_with_preceding(
     step: &WorkflowRunStep,
     workflow_name: &str,
     preceding: &PrecedingOutput,
-) -> Option<BTreeSet<GateKind>> {
+) -> GateAsk {
     let facts = GateFacts {
         workflow_name,
         gate_type: gate_type_or_name(step),
@@ -185,47 +249,65 @@ pub(crate) fn reasons_with_preceding(
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
     };
-    reasons_of(&facts, preceding.review_stop_reason.as_deref())
+    ask_of(&facts, preceding.review_stop_reason.as_deref())
 }
 
-/// [`gate_reasons`] from the facts and review-stop's `review_stop_reason`.
-pub fn reasons_of(f: &GateFacts, review_stop_reason: Option<&str>) -> Option<BTreeSet<GateKind>> {
+/// The reasons an agent's answer to the gate has to give, from the facts and review-stop's
+/// `review_stop_reason`: `None` for a gate only a person answers.
+#[cfg(test)]
+pub(crate) fn reasons_of(
+    f: &GateFacts,
+    review_stop_reason: Option<&str>,
+) -> Option<BTreeSet<GateKind>> {
+    ask_of(f, review_stop_reason).reasons()
+}
+
+/// What a gate asks, from the facts and review-stop's `review_stop_reason`.
+pub fn ask_of(f: &GateFacts, review_stop_reason: Option<&str>) -> GateAsk {
     let kind = match classify_gate(f) {
-        GateWait::Resource(_) => return None,
+        GateWait::Resource(_) => return GateAsk::persons(PersonGate::OtherKind),
         GateWait::Person(kind) => kind,
     };
-    let mut reasons = BTreeSet::new();
+    let mut kinds = BTreeSet::new();
     match kind {
         PersonRequestKind::PlanDecisions => {
-            reasons.insert(GateKind::Plan);
+            kinds.insert(GateKind::Plan);
         }
         PersonRequestKind::ReviewStopped => {
-            reasons.insert(GateKind::ReviewStop);
+            kinds.insert(GateKind::ReviewStop);
             let sign_off = review_stop_reason
                 .is_some_and(|reason| reason.split('+').any(|r| r.trim() == "sign_off"));
             if sign_off {
-                reasons.insert(GateKind::RemovedTests);
+                kinds.insert(GateKind::RemovedTests);
             }
         }
         PersonRequestKind::ReviewPushback => {
-            reasons.insert(GateKind::ReviewStop);
+            kinds.insert(GateKind::ReviewStop);
         }
+        PersonRequestKind::Release => return GateAsk::persons(PersonGate::Release),
         _ if matches!(f.workflow_name, VERIFY_AND_MERGE | PREPARE_MERGE)
             && f.preceding_step == Some(MERGE_GATE_STEP) =>
         {
-            if f.shown_criteria.unwrap_or(0) > 0 {
-                return None;
-            }
-            if f.asked_sign_off? {
-                reasons.insert(GateKind::Pipeline);
+            if f.asked_sign_off == Some(true) {
+                kinds.insert(GateKind::Pipeline);
             }
             if f.asked_findings.unwrap_or(0) > 0 {
-                reasons.insert(GateKind::RemovedTests);
+                kinds.insert(GateKind::RemovedTests);
             }
+            let persons = match (f.shown_criteria.unwrap_or(0), f.asked_sign_off) {
+                (n, _) if n > 0 => Some(PersonGate::Criteria(n)),
+                (_, None) => Some(PersonGate::Unreadable),
+                _ if kinds.is_empty() => Some(PersonGate::ConfirmationOnly),
+                _ => None,
+            };
+            return GateAsk { kinds, persons };
         }
-        _ => return None,
+        _ if matches!(f.workflow_name, VERIFY_AND_MERGE | PREPARE_MERGE) => {
+            return GateAsk::persons(PersonGate::Unreadable)
+        }
+        _ => return GateAsk::persons(PersonGate::OtherKind),
     }
-    (!reasons.is_empty()).then_some(reasons)
+    GateAsk::of(kinds)
 }
 
 #[cfg(test)]
@@ -289,6 +371,45 @@ mod tests {
         assert_eq!(reasons(&facts(RELEASE, "human_approval"), None), None);
         assert_eq!(reasons(&facts("label-ticket", "human_review"), None), None);
         assert_eq!(reasons(&facts(TICKET_TO_PR, "pr_checks"), None), None);
+    }
+
+    #[test]
+    fn a_persons_gate_keeps_what_it_asks_and_why() {
+        use GateKind::*;
+        let ask = ask_of(&merge(Some(true), Some(1)), None);
+        assert_eq!(ask.kinds.into_iter().collect::<Vec<_>>(), vec![Pipeline]);
+        assert_eq!(ask.persons, Some(PersonGate::Criteria(1)));
+        let both = GateFacts {
+            asked_findings: Some(1),
+            ..merge(Some(true), Some(2))
+        };
+        let ask = ask_of(&both, None);
+        assert_eq!(
+            ask.kinds.into_iter().collect::<Vec<_>>(),
+            vec![Pipeline, RemovedTests]
+        );
+        assert_eq!(ask.persons, Some(PersonGate::Criteria(2)));
+        assert_eq!(
+            ask_of(&merge(Some(false), Some(0)), None).persons,
+            Some(PersonGate::ConfirmationOnly)
+        );
+        assert_eq!(
+            ask_of(&merge(None, None), None).persons,
+            Some(PersonGate::Unreadable)
+        );
+        assert_eq!(
+            ask_of(&facts(RELEASE, "human_approval"), None).persons,
+            Some(PersonGate::Release)
+        );
+        assert_eq!(
+            ask_of(&facts("label-ticket", "human_review"), None).persons,
+            Some(PersonGate::OtherKind)
+        );
+        let plan = ask_of(&facts(TICKET_TO_PR, "human_review"), None);
+        assert_eq!(plan, GateAsk::of([Plan]));
+        assert!(PersonGate::Criteria(1)
+            .phrase()
+            .contains("1 criterion only a person can check"));
     }
 
     fn facts<'a>(workflow_name: &'a str, gate_type: &'a str) -> GateFacts<'a> {

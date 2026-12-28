@@ -2085,6 +2085,16 @@ pub struct QueueStatusItem {
     /// --json` and `conductor_queue_status` set it, for an item with a request; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_handling: Option<watch::AgentHandling>,
+    /// Whether an agent may answer the item's request now, and why not (#4514): `allowed`,
+    /// `kinds` and `reason`. A waiting gate is checked as its answer (the same value is in
+    /// `waiting_gate.agent_may`), a sign-off as `queue approve`, a held check as `queue recheck`,
+    /// and a failed or already-fixed item as `queue retry`. It is the check that refuses an
+    /// agent's call, under the watch mode in force at the time of the call and the repo's
+    /// `[queue.agent]`; `reason` is `null` when allowed, else the refusal's text. Only `queue
+    /// status --json` and `conductor_queue_status` set it (each item of `queue wait --json` has
+    /// it too); absent otherwise, and from `GET /api/queue`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_may: Option<watch::AgentMay>,
 }
 
 /// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
@@ -2144,6 +2154,10 @@ pub struct QueueStatusGate {
     pub gate_type: String,
     pub prompt: Option<String>,
     pub waiting_since: Option<String>,
+    /// Whether an agent may answer the gate now, and why not (#4514): see the item's
+    /// `agent_may`. Absent where the item's is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_may: Option<watch::AgentMay>,
 }
 
 /// The merge an item waits for.
@@ -2267,6 +2281,21 @@ impl QueueStatus {
         for item in &mut self.items {
             if item.person_request.is_some() {
                 item.agent_handling = handling.get(&item.id).cloned();
+            }
+        }
+        self
+    }
+
+    /// With whether an agent may answer each item's request now, by item ID (#4514): on the item,
+    /// and on its waiting gate too.
+    pub fn with_agent_may(
+        mut self,
+        agent_may: &std::collections::HashMap<String, watch::AgentMay>,
+    ) -> Self {
+        for item in &mut self.items {
+            item.agent_may = agent_may.get(&item.id).cloned();
+            if let Some(gate) = &mut item.waiting_gate {
+                gate.agent_may = item.agent_may.clone();
             }
         }
         self
@@ -2402,6 +2431,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             needs_conductor: needs_conductor.clone(),
             milestone_mismatch,
             agent_handling: None,
+            agent_may: None,
         }
     }
 }
@@ -2451,6 +2481,7 @@ impl From<&WaitGateSummary> for QueueStatusGate {
             gate_type,
             prompt,
             waiting_since,
+            agent_may: None,
         }
     }
 }
@@ -2565,21 +2596,40 @@ pub fn status_json(entries: &[StatusEntry], runner: &RunnerStatus) -> Value {
         runner,
         &watch::WatchModeStatus::off(),
         &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
     )
 }
 
-/// [`status_json`] with `watch_mode` as the mode in force (#3999) and the handling of each item's
-/// request by item ID (#4473): what `queue status --json` and `conductor_queue_status` print.
+/// [`status_json`] with `watch_mode` as the mode in force (#3999), the handling of each item's
+/// request by item ID (#4473), and whether an agent may answer it by item ID (#4514): what
+/// `queue status --json` and `conductor_queue_status` print.
 pub fn status_json_with(
     entries: &[StatusEntry],
     runner: &RunnerStatus,
     watch_mode: &watch::WatchModeStatus,
     handling: &std::collections::HashMap<String, watch::AgentHandling>,
+    agent_may: &std::collections::HashMap<String, watch::AgentMay>,
 ) -> Value {
     serde_json::to_value(
         QueueStatus::new(entries, runner)
             .with_watch_mode(watch_mode.clone())
-            .with_agent_handling(handling),
+            .with_agent_handling(handling)
+            .with_agent_may(agent_may),
     )
     .expect("QueueStatus has only string keys")
+}
+
+/// Whether an agent may answer the request of each of `entries` at `now`, by item ID (#4514), or
+/// an empty map when that can't be read (logged).
+pub fn agent_may_of_entries(
+    conn: &Connection,
+    config: &Config,
+    entries: &[StatusEntry],
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::collections::HashMap<String, watch::AgentMay> {
+    let items: Vec<(&QueueItem, Option<&WaitGateSummary>)> = entries
+        .iter()
+        .map(|e| (&e.item, e.waiting_gate.as_ref()))
+        .collect();
+    watch::agent_may_by_item_or_empty(conn, config, now, &items)
 }

@@ -5,6 +5,11 @@
   "disk_hold": null,
   "items": [
     {
+      "agent_may": {
+        "allowed": false,
+        "kinds": [],
+        "reason": "refused for an agent: `queue retry` needs `retry`, which watch mode `off` doesn't allow (the mode refuses it); besides, beta has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+      },
       "being_fixed": null,
       "cause": "parked",
       "check": null,
