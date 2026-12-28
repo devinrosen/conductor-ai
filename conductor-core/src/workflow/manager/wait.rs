@@ -1310,7 +1310,7 @@ pub fn running_step_chain(conn: &Connection, run_id: &str) -> Result<Vec<Running
             break;
         };
         let workflow = get_workflow_run_unenriched(conn, &current)?
-            .map(|run| run.workflow_name)
+            .map(|run| run.workflow_name.clone())
             .unwrap_or_default();
         chain.push(RunningLink {
             run_id: current.clone(),
