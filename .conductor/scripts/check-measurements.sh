@@ -57,7 +57,10 @@ fi
 count=$(jq 'length' <<< "${planned}")
 [ "${count}" -gt 0 ] || emit '[]' "No measurement planned." ""
 
-missing=$(measurements_missing "${planned}" "${taken}") || missing='[]'
+if ! missing=$(measurements_missing "${planned}" "${taken}"); then
+  echo "WARNING: check-measurements: the planned and taken measurements could not be compared" >&2
+  emit '[]' "The planned measurements could not be compared with the ones taken." ""
+fi
 if [ "$(jq 'length' <<< "${missing}")" -eq 0 ]; then
   emit '[]' "All ${count} planned measurements are in the change report." ""
 fi

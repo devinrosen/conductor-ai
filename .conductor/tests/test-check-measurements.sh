@@ -90,6 +90,20 @@ assert_exit 0
 assert_no_markers
 assert_stderr_contains "WARNING: check-measurements"
 
+case_begin "a comparison that fails warns and never reports the measurements as all present"
+FAKE_BIN="$TEST_TMP/fake-jq-bin"
+mkdir -p "$FAKE_BIN"
+REAL_JQ=$(command -v jq)
+printf '#!/usr/bin/env bash\ncase "$*" in *"have[]"*) exit 1 ;; esac\nexec "%s" "$@"\n' "$REAL_JQ" > "$FAKE_BIN/jq"
+chmod +x "$FAKE_BIN/jq"
+run_script check-measurements.sh "PATH=$FAKE_BIN:$PATH" \
+  "PRIOR_CONTEXTS=$(contexts "$(entry plan "$(plan "$PLANNED")")" "$(entry implement "$(took "[$TIME_ENTRY]")")")"
+assert_exit 0
+assert_no_markers
+assert_stderr_contains "could not be compared"
+assert_context_contains "could not be compared"
+assert_jq '.context | contains("All ") | not'
+
 case_begin "a dry run compares nothing"
 run_script check-measurements.sh "PRIOR_CONTEXTS=$(contexts "$(entry plan "$(plan "$PLANNED")")")" DRY_RUN=true
 assert_exit 0

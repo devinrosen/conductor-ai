@@ -174,7 +174,12 @@ with_measurements() {
   local planned taken section=""
   if planned=$(measurements_planned <<< "${PRIOR_CONTEXTS}") \
     && taken=$(measurements_taken <<< "${PRIOR_CONTEXTS}"); then
-    section=$(measurements_section "${planned}" "${taken}") || section=""
+    section=$(measurements_section "${planned}" "${taken}") || {
+      echo "WARNING: pr-body.sh: the measurements section could not be built; left out" >&2
+      section=""
+    }
+  else
+    echo "WARNING: pr-body.sh: the planned or taken measurements could not be read; section left out" >&2
   fi
   if [ -n "${section}" ] && [ $((${#1} + ${#section} + 4)) -gt "${PR_BODY_LIMIT}" ]; then
     echo "WARNING: pr-body.sh: the measurements don't fit in the description; left out" >&2

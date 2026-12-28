@@ -371,6 +371,16 @@ assert_stdout_contains "## Measurements"
 assert_stdout_contains "No measurement for: $MCRIT (the plan asked for it)."
 assert_stdout_not_contains "- Command:"
 
+case_begin "a measurements section that can't be built warns instead of vanishing silently (#4522)"
+FAKE_BIN="$TEST_TMP/fake-jq-bin"
+mkdir -p "$FAKE_BIN"
+printf '#!/usr/bin/env bash\ncase "$*" in *"have[]"*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" > "$FAKE_BIN/jq"
+chmod +x "$FAKE_BIN/jq"
+body "$both" "PATH=$FAKE_BIN:$PATH"
+assert_exit 0
+assert_stderr_contains "the measurements section could not be built"
+assert_stdout_not_contains "## Measurements"
+
 case_begin "measurements_splice: replaces the section and keeps the rest (#4522)"
 old=$'## Summary\n\ntext\n\n## Measurements\n\nold numbers\n\n## Verification\n\n- v\n\nCloses #5'
 STDOUT=$(measurements_splice "$old" "$MSECTION")
