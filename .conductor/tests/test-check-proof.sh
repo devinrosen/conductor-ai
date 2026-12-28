@@ -223,6 +223,16 @@ check PR_NUMBER=""
 assert_nothing
 assert_eq "" "$(cat "$STUB/gh")" "gh calls"
 
+case_begin "every output names probe-copy.sh as probe_copy_script, an early one too (#4563)"
+new_case "$BOTH"
+for args in "DRY_RUN=true" "PR_NUMBER=" "DRY_RUN=false"; do
+  check "$args"
+  assert_exit 0
+  helper=$(flow_output | jq -r .probe_copy_script)
+  case "$helper" in /*/probe-copy.sh) ;; *) fail "probe_copy_script with $args: [$helper]" ;; esac
+  [ -f "$helper" ] || fail "probe_copy_script with $args names no file: $helper"
+done
+
 case_begin "a PR gh can't read warns, and gives empty outputs"
 new_case "$BOTH"
 touch "$STUB/fail-pr"
