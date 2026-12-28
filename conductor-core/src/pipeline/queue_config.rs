@@ -121,12 +121,10 @@ impl BranchSuitesConfig {
         let at_release = self.runs_only_at_release == Some(true);
         match &self.merges_between_runs {
             Some(_) if at_release => {
-                return Err(
-                    "`[queue.branch_suites] runs_only_at_release = true` and \
+                return Err("`[queue.branch_suites] runs_only_at_release = true` and \
                      `merges_between_runs` exclude each other: with the first the queue never \
                      starts a run by itself; keep one"
-                        .to_string(),
-                )
+                    .to_string())
             }
             None if at_release => {}
             Some(WholeNumber(Ok(_))) => {}

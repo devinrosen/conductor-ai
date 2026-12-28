@@ -480,7 +480,11 @@ fn merge_prepared_leaves_out_the_proof_rule() {
     let merge = r.decide_merge_prepared();
     assert!(merge.on_base, "{}", merge.reason);
     assert_eq!(merge.passed_on.as_deref(), Some(p.as_str()));
-    assert!(merge.note.contains("didn't run on this head"), "{}", merge.note);
+    assert!(
+        merge.note.contains("didn't run on this head"),
+        "{}",
+        merge.note
+    );
 }
 
 #[test]
@@ -590,7 +594,11 @@ fn at_the_release_the_suites_may_still_be_left_to_the_base() {
     assert!(d.runs_only_at_release);
     assert_eq!(d.merges_between_runs, None);
     assert_eq!(d.base_pattern.as_deref(), Some("release/*"));
-    assert!(d.note.contains("release/x at the repo's release"), "{}", d.note);
+    assert!(
+        d.note.contains("release/x at the repo's release"),
+        "{}",
+        d.note
+    );
     assert!(d.note.contains(&p[..12]), "{}", d.note);
     assert!(r.decide(&[]).on_base, "prepare-merge's answer too");
 }
