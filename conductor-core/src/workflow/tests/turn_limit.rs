@@ -5,17 +5,15 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use runkon_flow::events::{EngineEventData, EventSink};
 use runkon_flow::types::StepFailureCause;
 
 use super::pending_runs::{conn, env, params, write, Env};
 use super::*;
 use crate::workflow::execute_workflow_standalone;
 use crate::workflow::turn_limit::{self, NOTHING_CHANGED};
-use crate::workflow::types::WorkflowExecStandalone;
+use crate::workflow::types::{RunIdSlot, WorkflowExecStandalone};
 
 const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
 const RESULT: &str = r#"{"type":"result","result":"<<<FLOW_OUTPUT>>>\n{\"markers\":[],\"context\":\"done\"}\n<<<END_FLOW_OUTPUT>>>","session_id":"s1"}"#;
@@ -86,21 +84,21 @@ fn commit_worktree(e: &Env) {
 }
 
 fn run_with(e: &Env, body: &str, agent: PathBuf) -> (bool, String) {
-    run_with_sinks(e, body, agent, Vec::new())
+    run_with_slot(e, body, agent, None)
 }
 
-fn run_with_sinks(
+fn run_with_slot(
     e: &Env,
     body: &str,
     agent: PathBuf,
-    event_sinks: Vec<Arc<dyn EventSink>>,
+    run_id_notify: Option<RunIdSlot>,
 ) -> (bool, String) {
     let ran = execute_workflow_standalone(&WorkflowExecStandalone {
         worktree_id: None,
         repo_id: None,
         ticket_id: None,
         agent_bin: Some(agent),
-        event_sinks,
+        run_id_notify,
         ..params(e, body)
     });
     let run: String = conn(e)
@@ -228,30 +226,46 @@ fn two_stops_in_a_row_say_what_changed_between_them() {
     );
 }
 
-/// Gives step `step` of the run a limit as soon as the run starts, as `--max-turns` does.
-struct GiveLimit {
-    db: PathBuf,
-    step: &'static str,
-    max_turns: u32,
-    done: AtomicBool,
+/// Wraps `agent` so that it starts only once `go` exists.
+fn gated(dir: &Path, agent: &Path, go: &Path) -> PathBuf {
+    let path = dir.join("gated.sh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+        go.display(),
+        agent.display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
-impl EventSink for GiveLimit {
-    fn emit(&self, event: &EngineEventData) {
-        if self.done.swap(true, Ordering::SeqCst) {
-            return;
+/// Gives step `step` of the run a limit as soon as the run exists, as `--max-turns` does: a
+/// thread takes the run's id, sets the limit and opens the gate the agent waits at.
+fn give_limit(e: &Env, step: &'static str, max_turns: u32, go: PathBuf) -> RunIdSlot {
+    let slot: RunIdSlot = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    let waiting = Arc::clone(&slot);
+    let db = e.db_path.clone();
+    std::thread::spawn(move || {
+        let (lock, cvar) = &*waiting;
+        let mut id = lock.lock().unwrap();
+        while id.is_none() {
+            id = cvar.wait(id).unwrap();
         }
-        let conn = crate::db::open_database(&self.db).unwrap();
+        let run_id = id.clone().unwrap();
+        drop(id);
+        let conn = crate::db::open_database(&db).unwrap();
         turn_limit::set_step_turn_limit(
             &conn,
-            &event.run_id,
-            self.step,
-            self.max_turns,
+            &run_id,
+            step,
+            max_turns,
             turn_limit::SET_BY_PERSON,
             chrono::Utc::now(),
         )
         .unwrap();
-    }
+        std::fs::write(go, "").unwrap();
+    });
+    slot
 }
 
 #[test]
@@ -269,17 +283,14 @@ fn a_limit_given_to_a_step_holds_for_it_and_not_for_the_step_after() {
             touch: None,
         },
     );
-    let sink = Arc::new(GiveLimit {
-        db: e.db_path.clone(),
-        step: "worker",
-        max_turns: 5,
-        done: AtomicBool::new(false),
-    });
-    let (succeeded, run) = run_with_sinks(
+    let go = stubs.path().join("go");
+    let slot = give_limit(&e, "worker", 5, go.clone());
+    let agent = gated(stubs.path(), &agent, &go);
+    let (succeeded, run) = run_with_slot(
         &e,
         "call worker { max_turns = 1 }\n call checker { max_turns = 1 }",
         agent,
-        vec![sink as Arc<dyn EventSink>],
+        Some(slot),
     );
     assert!(!succeeded, "checker keeps its own limit of 1");
     let worker = rows(&e, &run, "worker");
