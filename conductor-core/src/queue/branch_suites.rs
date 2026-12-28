@@ -941,7 +941,17 @@ pub fn held_rows(conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
 /// `branch_suites`, when there are some: what each counts, its last run and its hold, with the
 /// PRs merged since the last good commit.
 pub fn add_to_status_json(conn: &Connection, json: &mut serde_json::Value) -> Result<()> {
-    let rows = status_rows(conn)?;
+    add_to_status_json_where(conn, json, |_| true)
+}
+
+/// [`add_to_status_json`] with only the bases that `keep` keeps (`queue status --repo` and
+/// `--base`, #4516).
+pub fn add_to_status_json_where(
+    conn: &Connection,
+    json: &mut serde_json::Value,
+    keep: impl Fn(&BranchSuitesStatus) -> bool,
+) -> Result<()> {
+    let rows: Vec<BranchSuitesStatus> = status_rows(conn)?.into_iter().filter(keep).collect();
     if !rows.is_empty() {
         json["branch_suites"] = serde_json::to_value(rows)
             .map_err(|e| ConductorError::InvalidInput(format!("branch suites as JSON: {e}")))?;

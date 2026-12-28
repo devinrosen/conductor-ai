@@ -93,6 +93,18 @@ case "$helper" in /*/verified-sha.sh) ;; *) fail "verified_sha_script: $helper" 
 printf '## Summary\n' | env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO bash "$helper" --body-file - --head "$FROM" >/dev/null 2>&1
 assert_eq 1 "$?" "helper exit on a body without a record"
 
+case_begin "probe_copy_script names probe-copy.sh, on an early exit and after a suite runs (#4563)"
+new_repo
+base_moves ui/NewTests.swift
+run_suites report MERGED_FROM=
+helper=$(flow_output | jq -r .probe_copy_script)
+case "$helper" in /*/probe-copy.sh) ;; *) fail "probe_copy_script on an early exit: [$helper]" ;; esac
+[ -f "$helper" ] || fail "probe_copy_script names no file: $helper"
+run_suites report
+assert_exit 0
+assert_eq "main" "$(calls)" "suite runs"
+assert_jq ".probe_copy_script == \"$helper\""
+
 case_begin "verified_sha_script follows the pipeline layers after a suite runs"
 # merged-suites.sh alone in a folder, as a pinned repo's override of it: the helper comes from a layer.
 alone=$(scratch_dir)

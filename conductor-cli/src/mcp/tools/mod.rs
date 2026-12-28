@@ -577,7 +577,11 @@ fn all_tools() -> Vec<Tool> {
              Approve it (conductor_approve_gate with the gate's run_id and step_id), then call again. Pass \
              through_gates to keep waiting instead. Prefer this over polling conductor_get_run. Timeout and stalled do not mean the run ended: call conductor_wait_run again, or check \
              conductor_list_runs / `conductor workflow active`, before resuming or starting conflicting work. \
-             A stalled result includes stall_reason, the lease age and the newest step activity. Without a progress token the wait is \
+             A stalled result includes stall_reason, the lease age and the newest step activity. \
+             A finished review-pr run, or the newest review-pr run below the run once it has finished, adds a `review:` line and a \
+             `review_json:` line with the object `workflow wait --json` gives: run_id, pr_number, commit, approved, event \
+             (APPROVE, COMMENT or REQUEST_CHANGES; null when nothing was posted) and the blocking findings (file, line, reviewer, text); \
+             the outcome is still completed when the review asks for changes. Without a progress token the wait is \
              capped at 1500s so clients that abort silent calls after 30 minutes don't cut it off.",
             Arc::new({
                 let mut m = serde_json::Map::new();
@@ -882,14 +886,50 @@ fn all_tools() -> Vec<Tool> {
              an approved or prepared one can still merge; wait \
              for it to be false to know a paused queue has drained. \
              Refreshes pending/ready first, asking `gh` whether each blocker's PR \
-             merged into its base. Same JSON as `conductor queue status --json`, which always has \
-             every item and no `finished_hidden`.",
-            schema_typed(&[(
-                "all",
-                "boolean",
-                "Return finished (merged, closed, handed_off and cancelled) items too (default false)",
-                false,
-            )]),
+             merged into its base. Same JSON as `conductor queue status --json`, which has \
+             every item unless asked for less, and no `finished_hidden`. `repo` and `base` keep \
+             only those repos' items and that base's (an unknown repo is an error, a base with no \
+             items an empty list), and `in_flight` and `branch_suites` follow them. `brief: true` \
+             returns `runner`, `watch_mode`, `in_flight`, `finished_hidden` and per unfinished \
+             item only `ticket` (`<repo>#<n>`), `state` (as people read it: failed, sign-off, \
+             waiting, not-ready, held, ...), `base_branch`, `pr`, `run_id`, `step`, `step_secs`, \
+             `needs_person`, `reason` (one line, at most 120 characters) and `cost_usd`; use it \
+             when you only need the states.",
+            schema_typed(&[
+                (
+                    "all",
+                    "boolean",
+                    "Return finished (merged, closed, handed_off and cancelled) items too \
+                     (default false); not with `open` or `brief`",
+                    false,
+                ),
+                (
+                    "repo",
+                    "string_list",
+                    "Only the items of these repos: slugs, as an array of strings or \
+                     comma-separated (default: every repo)",
+                    false,
+                ),
+                (
+                    "base",
+                    "string",
+                    "Only the items with this base branch, such as release/1.2.0",
+                    false,
+                ),
+                (
+                    "open",
+                    "boolean",
+                    "Leave out the finished items, as the tool does by default (the CLI's \
+                     `--open`)",
+                    false,
+                ),
+                (
+                    "brief",
+                    "boolean",
+                    "One short object per unfinished item instead of every field (default false)",
+                    false,
+                ),
+            ]),
         ),
         Tool::new(
             "conductor_queue_wait",
@@ -947,7 +987,12 @@ fn all_tools() -> Vec<Tool> {
              gate, failure, sign-off or ready-check hold) doesn't end the wait, anything else it \
              needs later does. `items` lists the ignored ones that still wait with `ignored` \
              true, after those behind the outcome, and `nothing_to_ignore` names the ones that \
-             needed nobody. Prefer this over polling \
+             needed nobody. Every result has a `cursor`: pass it as `since` to the next call, \
+             as `--since` does, so that what it reported (the same gate, failure, ready-check \
+             hold, item over the cap or held base branch) doesn't end that wait, while anything \
+             that changed since ends it at once. Those items are listed after the new ones with \
+             `seen` true and don't count as left to run; unlike `ignore`, they stay in your \
+             hands. Prefer this over polling \
              conductor_queue_status. Same JSON as `conductor queue wait --json`.",
             schema_typed(&[
                 (
@@ -996,6 +1041,14 @@ fn all_tools() -> Vec<Tool> {
                      an array of strings or comma-separated. A known ticket with no queue item \
                      is named in nothing_to_ignore; an unknown ticket, a bare number that \
                      matches no queue item or a ticket outside `repo` is an error",
+                    false,
+                ),
+                (
+                    "since",
+                    "string",
+                    "The `cursor` of an earlier result, passed back unread: what that result \
+                     reported doesn't end this wait while it stays the same. One that can't be \
+                     read is an error: call once without it. Empty counts as none",
                     false,
                 ),
             ]),

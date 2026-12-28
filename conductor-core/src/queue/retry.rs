@@ -362,8 +362,9 @@ pub struct RetryOutcome {
     pub after: Option<String>,
     /// The item in `after` is done already: the runner applies the retry at its next poll.
     pub after_done: bool,
-    /// The retry resumes a run that still goes on (#4501): the item is back to `running` on it,
-    /// and nothing new is started.
+    /// The retry resumes a run that still goes on (#4501): a run of its tree hasn't ended and a
+    /// live engine holds it. The item is back to `running` on it, and nothing new is started. An
+    /// ended run never counts, whatever its lease (#4570).
     pub run_was_live: bool,
 }
 

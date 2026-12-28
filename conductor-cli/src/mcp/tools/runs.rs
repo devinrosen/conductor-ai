@@ -349,6 +349,14 @@ pub(super) fn tool_wait_run(
     match wait_for_workflow_run_with_progress(&conductor.conn, run_id, &opts, &mut on_progress) {
         Ok(summary) => {
             let mut text = format_wait_summary(&summary);
+            // The same object `workflow wait --json` gives, so a caller needn't parse the
+            // `review:` line (#4518).
+            if let Some(review) = &summary.review {
+                match serde_json::to_string(review) {
+                    Ok(json) => text.push_str(&format!("review_json: {json}\n")),
+                    Err(e) => tracing::warn!("conductor_wait_run: review not serialized: {e}"),
+                }
+            }
             if let Some(cap) = capped {
                 let note = capped_note(cap, progress.is_some(), "conductor_wait_run");
                 text.push_str(&format!("note: {note}\n"));
@@ -840,6 +848,89 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(text.starts_with("outcome: completed"), "got: {text}");
+        // A run without a review has neither review line (#4518).
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("review:") || l.starts_with("review_json:")),
+            "got: {text}"
+        );
+    }
+
+    #[test]
+    fn test_wait_run_returns_the_review_object() {
+        let (_f, conductor) = make_test_conductor();
+        let parent = conductor_core::agent::AgentManager::new(&conductor.conn)
+            .create_run(None, "workflow", None)
+            .expect("create parent run");
+        let run = conductor_core::workflow::create_workflow_run(
+            &conductor.conn,
+            "review-pr",
+            None,
+            &parent.id,
+            false,
+            "manual",
+            None,
+        )
+        .expect("create workflow run");
+        let conn = &conductor.conn;
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'completed', inputs = '{\"pr_number\":\"12\"}' \
+             WHERE id = ?1",
+            [&run.id],
+        )
+        .unwrap();
+        for (i, (name, out)) in [
+            (
+                "review-aggregator",
+                r#"{"overall_approved":false,"blocking_findings":[{"file":"a.rs","line":3,"reviewer":"Security","message":"bad"}]}"#,
+            ),
+            (
+                "submit-review",
+                r#"{"event":"REQUEST_CHANGES","overall_approved":false,"reviewed_sha":"abc"}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, ended_at, iteration, structured_output) \
+                 VALUES (?1, ?2, ?3, 'actor', 'completed', ?4, '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:01:00Z', 0, ?5)",
+                rusqlite::params![format!("s{i}"), run.id, name, i as i64, out],
+            )
+            .unwrap();
+        }
+        let result = tool_wait_run(&conductor, &args_with("run_id", &run.id), None);
+        assert_ne!(result.is_error, Some(true));
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(text.starts_with("outcome: completed"), "got: {text}");
+        assert!(
+            text.lines()
+                .any(|l| l == "review: changes requested, 1 blocking finding"),
+            "got: {text}"
+        );
+        let json = text
+            .lines()
+            .find_map(|l| l.strip_prefix("review_json: "))
+            .expect("review_json line");
+        let got: Value = serde_json::from_str(json).unwrap();
+        let core = conductor_core::workflow::review_for_wait(conn, &run.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, serde_json::to_value(&core).unwrap());
+        assert_eq!(got["event"], "REQUEST_CHANGES");
+        assert_eq!(got["approved"], false);
+        assert_eq!(got["pr_number"], 12);
+        assert_eq!(got["commit"], "abc");
+        assert_eq!(
+            got["blocking"],
+            serde_json::json!([{"file":"a.rs","line":3,"reviewer":"Security","text":"bad"}])
+        );
     }
 
     /// Create a workflow run in `status` with the given `started_at` / `lease_until` SQL.

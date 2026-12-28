@@ -709,19 +709,66 @@ fn is_starting(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
     run.status == WorkflowRunStatus::Running && !engine_is_gone(run, now)
 }
 
-/// Whether a live engine holds the run tree of the root run `root` (#4501): the root or one of its
-/// descendants has an owner whose lease hasn't run out ([`runkon_queue::cancel::is_held`]), or is
-/// `running` under the grace lease of a start or a resume ([`is_starting`]). The whole tree is
-/// read, as a child step's engine may renew only the child's lease. A pause such a tree shows is
-/// one it has gone on from, and a resume of it would start a second engine.
-pub(crate) fn tree_is_held(conn: &Connection, root: &str, now: DateTime<Utc>) -> Result<bool> {
+/// How long after a run's `ended_at` its engine may still be at work while its lease is live: it
+/// stops and joins its lease-refresh thread, and conductor writes the driver run
+/// (`finalize_driver`) and any usage limit it hit, each of which can wait out the busy timeout. A
+/// retry of a tree with such a run waits for it ([`TreeHold::Finishing`]) instead of resuming
+/// under an engine that hasn't let go yet (#4570).
+pub(crate) const ENDED_ENGINE_SETTLE_SECS: i64 = 30;
+
+/// Who holds the run tree of a root run, as [`tree_hold`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TreeHold {
+    /// A run of the tree hasn't ended and a live engine holds it, or it is starting (#4501).
+    Live,
+    /// No run is live, but `run` ended less than [`ENDED_ENGINE_SETTLE_SECS`] ago and its engine
+    /// still holds its lease: the engine may still be finishing its work.
+    Finishing { run: String },
+    /// Nothing holds the tree.
+    Free,
+}
+
+/// Who holds the run tree of the root run `root`. A run that hasn't ended is [`TreeHold::Live`]
+/// when it has an owner whose lease hasn't run out ([`runkon_queue::cancel::is_held`]), or is
+/// `running` under the grace lease of a start or a resume ([`is_starting`]). A run that has ended
+/// (completed, failed, cancelled or stopped) never is, whatever its lease says, since runkon gives
+/// an engine's lease back only when a run suspends (#4570). Such a run whose lease is live and
+/// that ended less than [`ENDED_ENGINE_SETTLE_SECS`] before `now` makes the tree
+/// [`TreeHold::Finishing`]. A live run anywhere in the tree wins over that. The whole tree is
+/// read, as a child step's engine may renew only the child's lease.
+pub(crate) fn tree_hold(conn: &Connection, root: &str, now: DateTime<Utc>) -> Result<TreeHold> {
     let runs = get_run_tree_unenriched(conn, root)?;
+    let mut finishing = None;
     for run in runs {
-        if runkon_queue::cancel::is_held(&run, now) || is_starting(&run, now) {
-            return Ok(true);
+        if !run.status.is_terminal() {
+            if runkon_queue::cancel::is_held(&run, now) || is_starting(&run, now) {
+                return Ok(TreeHold::Live);
+            }
+        } else if finishing.is_none() && ended_engine_is_finishing(&run, now) {
+            finishing = Some(run.id.clone());
         }
     }
-    Ok(false)
+    Ok(finishing.map_or(TreeHold::Free, |run| TreeHold::Finishing { run }))
+}
+
+/// Whether the ended `run`'s engine may still be finishing: it has an owner whose lease hasn't run
+/// out, and an `ended_at` less than [`ENDED_ENGINE_SETTLE_SECS`] before `now`. An `ended_at` that
+/// is missing or can't be read gives no wait.
+fn ended_engine_is_finishing(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+    run.owner_token.is_some()
+        && runkon_queue::cancel::is_held(run, now)
+        && run
+            .ended_at
+            .as_deref()
+            .and_then(WorkflowRun::parse_stored_time)
+            .is_some_and(|ended| now < ended + chrono::Duration::seconds(ENDED_ENGINE_SETTLE_SECS))
+}
+
+/// Whether a live engine holds the run tree of the root run `root` (#4501): [`tree_hold`] says
+/// [`TreeHold::Live`]. A run that has ended doesn't count, whatever its lease (#4570). A pause
+/// such a tree shows is one it has gone on from, and a resume of it would start a second engine.
+pub(crate) fn tree_is_held(conn: &Connection, root: &str, now: DateTime<Utc>) -> Result<bool> {
+    Ok(matches!(tree_hold(conn, root, now)?, TreeHold::Live))
 }
 
 /// runkon's refusal to resume `run_id`, as conductor says it.
