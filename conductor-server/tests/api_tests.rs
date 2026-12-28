@@ -1200,6 +1200,34 @@ async fn contract_resume_failed_run() {
     assert_eq!(status, 404);
 }
 
+/// A resume's `max_turns` (#4089) is refused with a 400 and a clear message when it is 0, has no
+/// `from_step`, or names a step that isn't an agent step; the run is left as it was.
+#[tokio::test]
+async fn contract_resume_refuses_a_max_turns_that_cannot_hold() {
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "failed");
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=failed")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+    for (req, says) in [
+        (json!({"from_step": "check", "max_turns": 0}), "at least 1"),
+        (json!({"max_turns": 500}), "needs --from-step"),
+    ] {
+        let (status, body) = post_json(format!("{runs}/{run_id}/resume"), req.clone()).await;
+        assert_eq!(status, 400, "{req}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(says), "{req}: {body}");
+        assert_eq!(stored_run_status(&server.conn(), run_id), "failed", "{req}");
+    }
+    assert_eq!(
+        conductor_core::workflow::turn_limit::step_turn_limit(&server.conn(), run_id, "check")
+            .unwrap(),
+        None
+    );
+}
+
 /// A cancelled run is final too: resuming it is refused with 409 and leaves it cancelled.
 #[tokio::test]
 async fn contract_resume_cancelled_run_is_refused() {

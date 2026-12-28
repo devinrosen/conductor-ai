@@ -95,6 +95,12 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Ok(taken) => taken,
         Err(response) => return *response,
     };
+    // A retry's `max_turns` (#4089) isn't in runkon's body either: it is checked and taken out
+    // here, and the step's limit is written once runkon has made the retry.
+    let (request, turns) = match take_retry_max_turns(&state, request).await {
+        Ok(taken) => taken,
+        Err(response) => return *response,
+    };
     let db_path_for_extras = state.db_path.clone();
     // The pause in force before runkon's route changes it, to put back if the options can't be
     // applied.
@@ -166,7 +172,11 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         return with_own_pause_ended(response, db_path_for_extras).await;
     }
     if !reads {
-        return with_retry_message(response, queue).await;
+        let answered = with_retry_message(response, queue).await;
+        if let Some(turns) = turns {
+            give_turns(turns, db_path_for_extras).await;
+        }
+        return answered;
     }
     // Also for one item: an answer made after a failed read has no details.
     let summary = match crate::timings::spawn_blocking(move || queue.summary()).await {
@@ -249,6 +259,117 @@ async fn take_pause_extras(
             wire,
         }),
     ))
+}
+
+/// The turn limit a retry gives the step its run resumes from (`max_turns`, #4089).
+struct RetryTurns {
+    run_id: String,
+    step: String,
+    max_turns: u32,
+}
+
+/// `request`, without a retry's `max_turns`, and the limit it gives. A body that isn't a retry
+/// with one goes on as it is, for runkon to answer. `max_turns` must be a whole number of at least
+/// 1, and goes with an option `resume_from` that names a `step`, an agent step of the run: any
+/// other is a 400, and nothing changes.
+async fn take_retry_max_turns(
+    state: &AppState,
+    request: Request,
+) -> Result<(Request, Option<RetryTurns>), Box<Response>> {
+    if retried_item(&request).is_none() {
+        return Ok((request, None));
+    }
+    let (head, body) = request.into_parts();
+    let bytes = to_bytes(body, LIST_LIMIT)
+        .await
+        .map_err(|e| Box::new(failed("reading the retry", e)))?;
+    let rebuilt = move |bytes: Vec<u8>| {
+        let mut head = head;
+        head.headers.remove(header::CONTENT_LENGTH);
+        Request::from_parts(head, Body::from(bytes))
+    };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&bytes) else {
+        return Ok((rebuilt(bytes.to_vec()), None));
+    };
+    let max_turns = match fields.remove("max_turns") {
+        None | Some(serde_json::Value::Null) => {
+            return Ok((rebuilt(bytes.to_vec()), None));
+        }
+        Some(value) => value,
+    };
+    let max_turns = match max_turns.as_u64() {
+        Some(0) => return Err(Box::new(refusal("`max_turns` must be at least 1"))),
+        Some(n) => u32::try_from(n)
+            .map_err(|_| Box::new(refusal("`max_turns` is too large")))?,
+        None => {
+            return Err(Box::new(refusal(
+                "`max_turns` must be a whole number of turns, such as 500",
+            )))
+        }
+    };
+    let option = fields.get("option");
+    let resume = option
+        .and_then(|o| o.get("option"))
+        .and_then(serde_json::Value::as_str)
+        == Some("resume_from");
+    let run_id = option
+        .and_then(|o| o.get("run_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let step = option
+        .and_then(|o| o.get("step"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let (Some(run_id), Some(step), true) = (run_id, step, resume) else {
+        return Err(Box::new(refusal(
+            "`max_turns` needs the option `resume_from` with a `step`: the limit holds for that \
+             one step",
+        )));
+    };
+    let (checked_run, checked_step) = (run_id.clone(), step.clone());
+    let checked = crate::state::on_database(state.db_path.clone(), move |conn| {
+        conductor_core::workflow::turn_limit::check_max_turns_for_run(
+            conn,
+            &checked_run,
+            Some(&checked_step),
+            max_turns,
+        )
+    })
+    .await;
+    match checked {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return Err(Box::new(refusal(&message))),
+        Err(e) => return Err(Box::new(failed("checking the retry's max_turns", e))),
+    }
+    let json = serde_json::to_vec(&serde_json::Value::Object(fields))
+        .map_err(|e| Box::new(failed("reading the retry", e)))?;
+    Ok((
+        rebuilt(json),
+        Some(RetryTurns {
+            run_id,
+            step,
+            max_turns,
+        }),
+    ))
+}
+
+/// Give the retried run's step the limit `turns`, once the retry is made and finished (the finish
+/// clears the run's limits). A failure is logged: the retry is made already.
+async fn give_turns(turns: RetryTurns, db_path: std::path::PathBuf) {
+    let given = crate::state::on_database(db_path, move |conn| {
+        conductor_core::workflow::turn_limit::set_step_turn_limit(
+            conn,
+            &turns.run_id,
+            &turns.step,
+            turns.max_turns,
+            conductor_core::workflow::turn_limit::SET_BY_PERSON,
+            chrono::Utc::now(),
+        )
+    })
+    .await;
+    if let Err(e) = given {
+        tracing::warn!("/api/queue: giving the retried step its turn limit: {e}");
+    }
 }
 
 /// The tickets of an add, by repo slug, in the order the body has them: read loosely, so that

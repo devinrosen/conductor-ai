@@ -364,7 +364,12 @@ as `conductor queue retry` prints it. An item that waits for a sign-off offers n
 option, a failed ticket run resumes from the recommended step, as `conductor queue retry` does; one \
 that can't be resumed is refused with 409 `queue_retry_unavailable` and the reason, and nothing \
 changes: send the `start_over` entry's option to start it over. So is one whose run completed \
-after the item was parked: `use-finished-run` takes it on from that run's result."
+after the item was parked: `use-finished-run` takes it on from that run's result. Conductor \
+adds one field: `max_turns` (at least 1) gives the step a `resume_from` option names a limit of \
+that many turns, for each of its attempts in that run, as `conductor queue retry --from-step \
+<step> --max-turns N` does. It needs a `resume_from` option with a `step`, an agent step of the \
+run; otherwise it is refused with 400 `invalid_request`, and nothing changes. A retry without it \
+gives the run's steps their usual limits again."
         }
         ("post", "/queue/{item}/after") => {
             "\

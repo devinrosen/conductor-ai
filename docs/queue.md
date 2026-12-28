@@ -1305,6 +1305,7 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
 | Approve or reject a gate, `queue approve` for a sign-off | the gate's kind in `answer_gates` |
 | `queue retry` (any option, also `--after` and `--close-as-fixed`) | `retry` |
 | `queue fixing` (setting a mark) | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
+| `queue retry` of an item whose agent step stopped at its turn limit twice in a row ([A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)) | `retry`, and also: no agent retried such a park of the item before, the worktree changed between the two stops, and the item's recorded cost is under its `cost_cap_usd` |
 | `queue approve` of a ticket held as not ready, or held only by blockers that aren't synced tickets (start it anyway) | a person |
 | A gate of a kind not listed below, a release's gate, a criterion only a person can check | a person |
 
@@ -1319,6 +1320,10 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
 - **`fix_attempts`** counts the item's `queue fixing` marks set by an agent since it was queued,
   also those set under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the detail
   `limited`). A longer `--for` is cut to `fix_hours`. Clearing a mark isn't limited.
+- **A turn-limit retry** counts the item's retries by an agent of such a park since it was queued,
+  also those made under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the detail
+  `turn_limit`). A diff that couldn't be read counts as no change. `agent_may` and the
+  in-agent's-hands rule give the same answer.
 - **A refusal** changes nothing. The CLI exits 74 (`QueueAgentRefused`), and an MCP tool's error
   starts with `agent_not_allowed:`. The message names the mode, the key, and whether the mode, the
   repo's policy or the rule that only a person takes the action refused it. A gate only a person
@@ -2714,7 +2719,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), or its engine died too often (`run <id> died after <n> resumes`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`, or `<check> failed[ (+N more)]: <its first error line>` when verify's checks failed), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), stopped at an agent step's turn limit twice in a row (`stopped at its turn limit twice in a row at step <step> (...)`, see [A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)), or its engine died too often (`run <id> died after <n> resumes`) |
 | `merge` | `verify-and-merge` refused (except a refusal by the verify recipe in `prepare-merge`, which hands the item off instead: [A merge the recipe refuses](#a-merge-the-recipe-refuses)), a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
@@ -2941,6 +2946,47 @@ The patterns and the permission a rerun needs are in
 The other wait that needs no person while an item stays in its place is `base_conflict`, with the
 files of a conflict a base check found: the item's own merge run resolves it at its turn
 ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
+
+### A step stopped at its turn limit
+
+An agent step has a limit of turns: its `max_turns` in the `.wf` file, else `[agents] max_turns`
+(100), unless `enforce_turn_limit = false` (#4089). An attempt that reaches it stops.
+
+- **The first stop goes on by itself,** in a new attempt of the step, in a new session that starts
+  from the worktree. It isn't a failure: the step shows the stopped attempt as `continued after N
+  turns` (`workflow show`, the TUI, `workflow wait`), and nothing is notified. It is one of the
+  step's `retries`, and it happens even with `retries = 0` once.
+- **A second stop in a row fails the run,** whatever `retries` are left. The item is parked from
+  the `run` lane as a failure, is listed by `needs-you`, frees its place, and fires
+  `queue.item_parked`. Its reason names the step, the turns, the limit and what changed in the
+  worktree between the two stops, then the command that goes on:
+
+  ```text
+  stopped at its turn limit twice in a row at step implement (100 turns, limit 100); since the last
+  stop: 3 files, +120 −14 (src/a.rs, src/b.rs, src/c.rs); go on with more turns: conductor queue
+  retry alpha#12 --from-step implement --max-turns 200
+  ```
+
+  With no change it says `nothing changed since the last stop`. At each stop conductor records the
+  worktree's state, untracked files included, as a git tree (`turn_limit_stops`); a git failure
+  leaves what changed unknown. A step in a child workflow says so instead of the command, because
+  `--max-turns` only reaches the run's own steps.
+- **More turns:** `conductor queue retry <ticket> --from-step <step> --max-turns N` resumes the run
+  from that step, in the same worktree, with a limit of `N` turns for that step of that run, for
+  each of its attempts. The steps after it keep their own limit, and no config file changes. The
+  limit is stored (`step_turn_limits`), so a restart of the runner or the engine keeps it. A retry
+  or a resume without `--max-turns` gives the usual limit again. `--max-turns` needs `--from-step`,
+  an agent step of the run, and is at least 1; it goes with no other retry option. The same is
+  `max_turns` on `conductor_queue_retry`, and in the body of `POST /api/queue/{item}/retry` beside
+  a `resume_from` option with a `step`. To stop instead, remove the item, or leave it.
+- **Outside the queue,** the run fails with the same reason, and `conductor workflow resume <run>
+  --from-step <step> --max-turns N` (`conductor_resume_run`, `max_turns` in the body of `POST
+  /api/workflows/runs/{id}/resume`) goes on with more turns. A queue item's run takes it only
+  from `queue retry`.
+- **An agent** may give this answer once for an item, when the watch mode and the repo's policy
+  allow `retry`, the worktree changed between the two stops, and the item is under its cost cap
+  ([What is checked](#what-is-checked)). Otherwise it is refused (exit 74, `agent_not_allowed`). A
+  person is never refused.
 
 ### Retry after another item, and being fixed
 

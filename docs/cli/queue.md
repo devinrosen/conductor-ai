@@ -381,6 +381,9 @@ Options:
       --after <TICKET>
           Wait for this queued ticket to merge (or be closed as fixed) first: the item is pending until then, and needs a person again if that ticket fails or leaves the queue. Refused when that ticket already merged: retry without it
 
+      --max-turns <N>
+          Give the agent step --from-step names a limit of N turns, for each of its attempts in the resumed run, instead of its `max_turns` in the .wf file and `[agents] max_turns`. Later steps keep their own limit, and a retry without it has the usual limits again. For an item whose run stopped at an agent's turn limit twice in a row; its reason in `queue status` gives the command. An agent may make such a retry once for an item, when the worktree changed between the two stops and the item is under its cost cap
+
       --actor <ACTOR>
           Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
 

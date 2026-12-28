@@ -80,13 +80,13 @@ call implement { retries = 2  on_fail = diagnose  output = "task-plan"  with = [
 
 | Option | Meaning |
 |---|---|
-| `retries = N` | Retry after failure, N more attempts (default 0) |
+| `retries = N` | Retry after failure, N more attempts (default 0). A stop at the turn limit is retried at most once in a row: the first goes on by itself in a new attempt, also with `retries = 0`, and a second in a row fails the step whatever is left (see `max_turns`) |
 | `on_fail = <agent>` | Run this agent if retries are exhausted. It gets `{{failed_step}}`, `{{failure_reason}}`, `{{retry_count}}`. `on_fail = continue` skips the failed step without failing the run |
 | `output = "<schema>"` | Bind an output schema (see [output and schemas](#output-and-schemas)) |
 | `with = [..]` | Prompt snippets from `.conductor/prompts/`, appended after variable substitution |
 | `as = "<bot>"` | Run under a named GitHub App identity (`[github.apps.<name>]`); `GH_TOKEN` is injected |
 | `timeout = "5m"` | Cancel the step after this duration. A timeout returns `Cancelled(Timeout)`, which skips `retries` and `on_fail` and ends the whole run Cancelled |
-| `max_turns = N` | Host-enforced turn cap |
+| `max_turns = N` | Host-enforced turn cap, ahead of `[agents] max_turns` (100), which `enforce_turn_limit = false` turns off. An attempt that reaches it stops: the first stop goes on by itself in a new attempt, shown as "continued after N turns"; a second stop in a row fails the run with a reason that names the step, the turns, the limit and what changed in the worktree since the first stop (#4089). `queue retry <ticket> --from-step <step> --max-turns N` or `workflow resume <run> --from-step <step> --max-turns N` gives that step of that run a limit of N for each of its attempts, ahead of this value; the other steps keep theirs, and a retry or resume without it gives the usual limit again. See [docs/queue.md](../queue.md#a-step-stopped-at-its-turn-limit) |
 | `optional = true` | Record the step `skipped`, instead of failing, when no agent file of that name exists in any layer (see [Optional calls](#optional-calls-and-hooks)) |
 | `require_output = bool` | Fail the step when the agent ends without a parseable FLOW_OUTPUT. Only matters for an agent **without** a schema (default `false`). A schema'd agent whose block is missing, invalid or fails validation fails the step whatever this says, after in-session correction attempts |
 

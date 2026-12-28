@@ -1754,6 +1754,36 @@ mod tests {
         );
     }
 
+    /// `max_turns` (#4089): 0, one without `from_step` and one with another action are refused
+    /// with a clear message, and nothing is retried.
+    #[test]
+    fn retry_refuses_a_max_turns_that_cannot_hold() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        let refused = |extra: Value| {
+            let mut a = args(json!({"ticket": "alpha#1"}));
+            a.extend(extra.as_object().unwrap().clone());
+            err_text(&tool_queue_retry(&c, &a))
+        };
+        let zero = refused(json!({"from_step": "implement", "max_turns": 0}));
+        assert!(zero.contains("--max-turns must be at least 1"), "{zero}");
+        let no_step = refused(json!({"max_turns": 500}));
+        assert!(no_step.contains("--max-turns needs --from-step"), "{no_step}");
+        let start_over = refused(json!({"action": "start_over", "max_turns": 500}));
+        assert!(start_over.contains("--start-over"), "{start_over}");
+        let not_a_number = refused(json!({"from_step": "implement", "max_turns": -1}));
+        assert!(not_a_number.contains("whole number"), "{not_a_number}");
+        assert_eq!(
+            queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
+            queue::QueueState::Parked
+        );
+    }
+
     #[test]
     fn retry_after_waits_for_another_item_and_refuses_an_unqueued_one() {
         let (_f, c) = seeded();

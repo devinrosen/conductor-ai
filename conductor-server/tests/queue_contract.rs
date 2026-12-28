@@ -749,6 +749,56 @@ async fn retry_queue_item() {
     }
 }
 
+/// A retry's `max_turns` (#4089): the step the run resumes from gets that limit, and 0 or a retry
+/// without a step to resume from are refused with a clear message, with nothing changed.
+#[tokio::test]
+async fn a_retry_with_max_turns_gives_its_step_the_limit() {
+    use conductor_core::workflow::turn_limit::step_turn_limit;
+
+    let server = Server::new();
+    let path = server.item_path(fx::FAILED, "/retry");
+    let parked = server.item(fx::FAILED).await;
+    let mut option = parked["detail"]["retry"]["options"][0]["option"].clone();
+    assert_eq!(option["option"], "resume_from", "{parked}");
+    let run = option["run_id"].as_str().unwrap().to_string();
+    let before = stored(&server.conn);
+    let mut no_step = option.clone();
+    no_step["step"] = Value::Null;
+    let says = "needs the option `resume_from` with a `step`";
+    for body in [
+        json!({"option": no_step, "max_turns": 500}),
+        json!({"max_turns": 500}),
+        json!({"option": {"option": "start_over"}, "max_turns": 500}),
+    ] {
+        let (status, answer) = server
+            .json("POST", &path, LOCALHOST, &body.to_string())
+            .await;
+        assert_eq!(status, 400, "{body}: {answer}");
+        assert!(answer["message"].as_str().unwrap().contains(says), "{answer}");
+        assert_eq!(stored(&server.conn), before, "{body}");
+    }
+    option["step"] = json!("verify");
+    let zero = json!({"option": option.clone(), "max_turns": 0});
+    let (status, answer) = server
+        .json("POST", &path, LOCALHOST, &zero.to_string())
+        .await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer["message"].as_str().unwrap().contains("at least 1"),
+        "{answer}"
+    );
+    assert_eq!(stored(&server.conn), before);
+
+    let body = json!({"option": option, "max_turns": 500});
+    let retried = server.change("POST", &path, body).await;
+    assert!(retried["item"]["park"].is_null(), "{retried}");
+    assert_eq!(
+        step_turn_limit(&server.conn, &run, "verify").unwrap(),
+        Some(500)
+    );
+    assert_eq!(step_turn_limit(&server.conn, &run, "review").unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_retrys_answer_has_a_message() {
     let mut goldens = goldens();
