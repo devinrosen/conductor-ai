@@ -195,6 +195,8 @@ fn walk(
         let Some(run) = get_workflow_run_unenriched(conn, run_id)? else {
             return Ok(());
         };
+        // The first link is the run the walk started at.
+        let root = chain.is_empty();
         let link = match step {
             Some(step) => FailureLink {
                 run_id: run_id.to_string(),
@@ -204,7 +206,8 @@ fn walk(
                     .child_run_id
                     .clone()
                     .filter(|_| is_workflow_call_step(step)),
-                error: step_error_text(step),
+                error: turn_limit_error(conn, step, root.then_some(run_id))
+                    .unwrap_or_else(|| step_error_text(step)),
             },
             // Cancelled or reaped runs have no failed step; use the run's own error.
             None => {
@@ -227,6 +230,22 @@ fn walk(
         };
         chain.push(link);
         Ok(())
+    })
+}
+
+/// The error of `step` when it failed at its agent's turn limit (#4089): the step, the turns,
+/// the limit and what changed since the last stop. For a step of the run `root` (the run a person
+/// resumes), the `workflow resume` that goes on with more turns follows; a child run's step can't
+/// be given more turns.
+fn turn_limit_error(conn: &Connection, step: &WorkflowRunStep, root: Option<&str>) -> Option<String> {
+    let text = crate::workflow::turn_limit::describe_step(conn, step)?;
+    let (_, limit) = crate::workflow::turn_limit::turn_limit_cause(step)?;
+    Some(match root {
+        Some(run) => crate::workflow::turn_limit::with_more_turns(
+            &text,
+            &crate::workflow::turn_limit::workflow_resume_command(run, &step.step_name, limit),
+        ),
+        None => text,
     })
 }
 

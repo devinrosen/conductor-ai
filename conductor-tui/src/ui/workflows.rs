@@ -894,7 +894,13 @@ fn render_step_list(
         .filter_map(|&idx| state.data.workflow_steps.get(idx))
         .enumerate()
     {
-        let (status_symbol, status_color) = status_display(&step.status.to_string(), &state.theme);
+        // An attempt stopped at its turn limit that went on isn't shown as a failure (#4089).
+        let continued =
+            conductor_core::workflow::turn_limit::continued_after(step, &state.data.workflow_steps);
+        let (status_symbol, status_color) = match continued {
+            Some(_) => ("↻", state.theme.label_accent),
+            None => status_display(&step.status.to_string(), &state.theme),
+        };
         let duration = match (&step.started_at, &step.ended_at) {
             (Some(start), Some(end)) => format_duration(start, end),
             (Some(_), None) => "…".to_string(),
@@ -925,6 +931,15 @@ fn render_step_list(
             spans.push(Span::styled(
                 format!("  {progress}"),
                 Style::default().fg(state.theme.label_primary),
+            ));
+        }
+        if let Some(turns) = continued {
+            spans.push(Span::styled(
+                format!(
+                    "  {}",
+                    conductor_core::workflow::turn_limit::continued_label(turns)
+                ),
+                Style::default().fg(state.theme.label_accent),
             ));
         }
 

@@ -412,6 +412,166 @@ pub(crate) fn agent_fix_marks(conn: &Connection, item: &QueueItem) -> Result<u32
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
+// ---------------------------------------------------------------------------------------
+// An agent's retry of an item stopped at its turn limit (#4089)
+// ---------------------------------------------------------------------------------------
+
+/// The `queue_actions` detail word of a limited caller's retry of an item stopped at its turn
+/// limit, which counts against the one such retry an agent may make of an item.
+pub(crate) const TURN_LIMIT_DETAIL: &str = "turn_limit";
+
+/// A queue item parked as failed because an agent step of its run stopped at its turn limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnLimitPark {
+    /// The step, with the child workflows it ran in.
+    pub(crate) step: String,
+    /// What changed in the worktree between its last two stops; `None` when it isn't known.
+    pub(crate) diff: Option<crate::workflow::turn_limit::TreeDiff>,
+}
+
+impl TurnLimitPark {
+    /// The worktree is known to have changed between the two stops.
+    fn changed(&self) -> bool {
+        self.diff.as_ref().is_some_and(|d| !d.is_empty())
+    }
+}
+
+/// `item`'s park, when its run failed because an agent step stopped at its turn limit: parked as
+/// failed (or being fixed) by its run, whose deepest failed step has a turn-limit cause.
+pub(crate) fn turn_limit_park(conn: &Connection, item: &QueueItem) -> Result<Option<TurnLimitPark>> {
+    use crate::queue::parking::{park_kind, ParkKind};
+    use crate::queue::ParkedFrom;
+
+    if !matches!(
+        park_kind(item),
+        Some(ParkKind::Failed | ParkKind::BeingFixed)
+    ) || item.parked_from.unwrap_or(ParkedFrom::Run) != ParkedFrom::Run
+    {
+        return Ok(None);
+    }
+    let Some(run) = item.workflow_run_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some((step, path)) = crate::workflow::deepest_failed_step(conn, run, 0) else {
+        return Ok(None);
+    };
+    if crate::workflow::turn_limit::turn_limit_cause(&step).is_none() {
+        return Ok(None);
+    }
+    let stop = crate::workflow::turn_limit::stop_for_step(conn, &step.id)?;
+    let name = path
+        .iter()
+        .fold(step.step_name.clone(), |acc, w| format!("{acc} (in {w})"));
+    Ok(Some(TurnLimitPark {
+        step: name,
+        diff: stop.and_then(|s| s.diff),
+    }))
+}
+
+/// How many times a limited caller retried `item` while it was parked at its turn limit, since it
+/// was queued.
+pub(crate) fn agent_turn_limit_retries(conn: &Connection, item: &QueueItem) -> Result<u32> {
+    let since = DateTime::parse_from_rfc3339(&item.created_at)
+        .map(|at| stored_time(at.with_timezone(&Utc)))
+        .unwrap_or_default();
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM queue_actions \
+         WHERE at >= :since AND kind = 'retry' AND item_id = :item \
+           AND (' ' || detail || ' ') LIKE :marked",
+        named_params! {
+            ":since": since,
+            ":item": item.id,
+            ":marked": format!("% {TURN_LIMIT_DETAIL} %"),
+        },
+        |r| r.get(0),
+    )?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// The recorded cost of `item`'s runs and the cap in force on its repo under `limits`, when the
+/// cost is over the cap. No cap is never over.
+fn over_cost_cap(
+    conn: &Connection,
+    item: &QueueItem,
+    limits: &Limits,
+) -> Result<Option<(f64, f64)>> {
+    let Some(cap) = super::cost_cap::repo_cap(conn, limits, &item.repo_id)? else {
+        return Ok(None);
+    };
+    let costs = crate::queue::cost::run_costs(conn, &item.run_ids())?;
+    let cost = crate::workflow::run_stats::round_cost(costs.values().sum());
+    Ok((cost > cap).then_some((cost, cap)))
+}
+
+/// Why an agent may not retry `item` under the watch mode `mode` (`limits`) of the repo `repo`,
+/// when it is parked at its turn limit (#4089). An agent may make one such retry of an item, when
+/// the worktree changed between the two stops and the item is under its cost cap; the mode and
+/// the policy must allow `retry`, which [`decide`] checks. `Ok(None)` when it may, and for an item
+/// that isn't parked at its turn limit.
+pub(crate) fn turn_limit_refusal(
+    conn: &Connection,
+    item: &QueueItem,
+    mode: &str,
+    limits: &Limits,
+    repo: Option<&str>,
+) -> Result<Option<AgentRefusal>> {
+    let Some(park) = turn_limit_park(conn, item)? else {
+        return Ok(None);
+    };
+    let why = if agent_turn_limit_retries(conn, item)? > 0 {
+        Some(
+            "an agent retries an item stopped at its turn limit once, and one did already"
+                .to_string(),
+        )
+    } else if !park.changed() {
+        Some(match park.diff {
+            Some(_) => "nothing changed in the worktree between the two stops".to_string(),
+            None => "it isn't known whether the worktree changed between the two stops".to_string(),
+        })
+    } else {
+        over_cost_cap(conn, item, limits)?.map(|(cost, cap)| {
+            format!("the item's cost ${cost:.2} is over its cap of ${cap:.2}")
+        })
+    };
+    Ok(why.map(|why| AgentRefusal {
+        action: AgentAction::Retry.command().to_string(),
+        key: "retry".to_string(),
+        mode: mode.to_string(),
+        by: RefusedBy::Person,
+        repo: repo.map(str::to_string),
+        message: format!(
+            "refused for an agent: {} stopped at its turn limit at step {}, and {why} (watch mode \
+             `{mode}`). A person has to retry it, with `--max-turns` for more turns, or remove it.",
+            item.label(),
+            park.step
+        ),
+    }))
+}
+
+/// Check a retry of `item` by `caller` at `now` against the rule for an item parked at its turn
+/// limit ([`turn_limit_refusal`]). `Ok(true)` when a limited caller retries such an item, so the
+/// retry is recorded as that one retry; `Ok(false)` for a person and for any other item; or
+/// [`ConductorError::QueueAgentRefused`].
+pub(crate) fn check_turn_limit_retry(
+    conn: &Connection,
+    caller: &Caller,
+    item: &QueueItem,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(modes) = caller.modes() else {
+        return Ok(false);
+    };
+    if turn_limit_park(conn, item)?.is_none() {
+        return Ok(false);
+    }
+    let mode = current_mode(conn, modes, now)?;
+    let (slug, _) = repo_policy(conn, &item.repo_id)?;
+    match turn_limit_refusal(conn, item, &mode.mode, &mode.limits, slug.as_deref())? {
+        Some(refusal) => Err(ConductorError::QueueAgentRefused(Box::new(refusal))),
+        None => Ok(true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

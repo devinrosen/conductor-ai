@@ -660,10 +660,28 @@ pub(super) fn tool_queue_retry(
     let after = get_arg(args, "after")
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let max_turns = match max_turns_arg(args) {
+        Ok(max_turns) => max_turns,
+        Err(e) => return tool_err(e),
+    };
     let caller = Caller::agent(&conductor.config);
-    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, caller) {
+    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, max_turns, caller) {
         Ok(message) => tool_ok(message),
         Err(e) => anyhow_err(&e),
+    }
+}
+
+/// The `max_turns` argument (#4089): a whole number, or none. `0` is left for the retry or the
+/// resume to refuse, with the words they share.
+pub(super) fn max_turns_arg(
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Option<u32>, String> {
+    match args.get("max_turns").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(_) => get_arg_usize(args, "max_turns")
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| "max_turns must be a whole number of 1 or more".to_string()),
     }
 }
 

@@ -529,6 +529,18 @@ pub(super) fn run_end(
     base_branch: &str,
     class: crate::workflow::RunClass,
 ) -> Result<RunEnd> {
+    run_end_of(conn, run_id, base_branch, class, None)
+}
+
+/// [`run_end`] for the item `label` (`repo#ticket`): a run that failed at its agent's turn limit
+/// gives the `queue retry` that goes on with more turns (#4089).
+pub(super) fn run_end_of(
+    conn: &Connection,
+    run_id: &str,
+    base_branch: &str,
+    class: crate::workflow::RunClass,
+    label: Option<&str>,
+) -> Result<RunEnd> {
     use crate::workflow::RunClass;
 
     let failed = |reason: &str| RunEnd::Failed {
@@ -555,7 +567,7 @@ pub(super) fn run_end(
                 }
             }
         }
-        class => match run_failure(conn, run_id, None, class) {
+        class => match run_failure(conn, run_id, None, class, label) {
             Some((reason, failed_step)) => RunEnd::Failed {
                 reason,
                 failed_step,
@@ -596,7 +608,7 @@ pub(super) fn handoff_end(
             ..
         } => HandoffEnd::GoesOn,
         RunClass::Completed => HandoffEnd::Completed,
-        class => match run_failure(conn, run_id, Some(workflow), class) {
+        class => match run_failure(conn, run_id, Some(workflow), class, None) {
             Some((reason, failed_step)) => HandoffEnd::Failed {
                 reason,
                 failed_step,
@@ -620,13 +632,30 @@ const FULL_DISK_RETRY: &str =
 /// [`check_reason::REASON_MAX`] bytes, with a hand-off's `<workflow>: ` before it. The step stays
 /// in the second value. A full disk keeps its own wording, and every other failure is worded as
 /// `failed at <step>: <its text>`.
+///
+/// A run that failed at its agent's turn limit (#4089) is worded from the stop
+/// ([`turn_limit_reason`]), with the `queue retry` that goes on with more turns for the item
+/// `label` when the step is one of the run's own.
 fn run_failure(
     conn: &Connection,
     run_id: &str,
     workflow: Option<&str>,
     class: crate::workflow::RunClass,
+    label: Option<&str>,
 ) -> Option<(String, Option<String>)> {
     use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+
+    if matches!(
+        class,
+        RunClass::Failed {
+            pending_resume: false,
+            ..
+        }
+    ) {
+        if let Some(found) = turn_limit_reason(conn, run_id, workflow, label) {
+            return Some(found);
+        }
+    }
 
     let (at, run) = match workflow {
         Some(w) => (format!("{w} "), format!("the {w} run")),
@@ -672,6 +701,42 @@ fn run_failure(
         RunClass::Missing => Some((format!("{run} no longer exists"), None)),
         _ => None,
     }
+}
+
+/// The reason of a run that failed because an agent step stopped at its turn limit (#4089), and
+/// the step: the step, the turns, the limit and what changed in the worktree since the stop before,
+/// then how to go on with more turns. `None` when the run's deepest failed step didn't stop at its
+/// limit.
+fn turn_limit_reason(
+    conn: &Connection,
+    run_id: &str,
+    workflow: Option<&str>,
+    label: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    use crate::workflow::turn_limit;
+
+    let (step, path) = crate::workflow::deepest_failed_step(conn, run_id, 0)?;
+    let (_, limit) = turn_limit::turn_limit_cause(&step)?;
+    let text = turn_limit::describe_step(conn, &step)?;
+    let name = path
+        .iter()
+        .fold(step.step_name.clone(), |acc, w| format!("{acc} (in {w})"));
+    let text = match (path.last(), label) {
+        // A step of the run itself: a retry from it can give it more turns.
+        (None, Some(label)) => turn_limit::with_more_turns(
+            &text,
+            &turn_limit::queue_retry_command(label, &step.step_name, limit),
+        ),
+        (Some(child), _) => format!(
+            "{text}; it ran in the child workflow {child}, whose steps `--max-turns` can't reach"
+        ),
+        (None, None) => text,
+    };
+    let reason = match workflow {
+        Some(w) => format!("{w}: {text}"),
+        None => text,
+    };
+    Some((reason, Some(name)))
 }
 
 /// The inputs of the run of a hand-off's `workflow` on `item` (#4076), beside `ticket_id`, which

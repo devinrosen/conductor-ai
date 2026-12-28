@@ -441,10 +441,15 @@ pub(super) fn tool_resume_run(
     use conductor_core::workflow::UsageAdmission;
 
     let run_id = require_arg!(args, "run_id");
+    let max_turns = match super::queue::max_turns_arg(args) {
+        Ok(max_turns) => max_turns,
+        Err(e) => return tool_err(e),
+    };
     let options = ResumeOptions {
         step: get_arg(args, "from_step").map(str::to_string),
         model: get_arg(args, "model").map(str::to_string),
         force: get_bool_arg(args, "force"),
+        max_turns,
         ..Default::default()
     };
 

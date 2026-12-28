@@ -20,7 +20,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::authorize::{decide, repo_policy, AgentAction, RefusedBy};
+use super::authorize::{decide, repo_policy, turn_limit_refusal, AgentAction, RefusedBy};
 use super::modes::{current_mode, WatchModeStatus};
 use super::watchers::{agent_watches, QueueWatch};
 use crate::config::Config;
@@ -389,6 +389,23 @@ pub(crate) fn handling_with_items(
             policies.insert(item.repo_id.clone(), policy);
         }
         let (slug, policy) = &policies[&item.repo_id];
+        // An agent's retry of an item stopped at its turn limit has rules of its own (#4089): one
+        // it may not make leaves the item to the person.
+        if action == Some(AgentAction::Retry)
+            && decide(
+                &AgentAction::Retry,
+                &mode.mode,
+                &mode.limits,
+                slug.as_deref(),
+                policy,
+            )
+            .is_ok()
+            && turn_limit_refusal(conn, &item, &mode.mode, &mode.limits, slug.as_deref())?
+                .is_some()
+        {
+            out.push(AgentHandling::persons(HandlingReason::PersonOnly));
+            continue;
+        }
         let facts = HandlingFacts {
             item: Some(ItemRef {
                 id: &item.id,

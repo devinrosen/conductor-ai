@@ -29,7 +29,7 @@ use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
-use super::watch::authorize::{agent_fix_marks, authorize, AgentAction};
+use super::watch::authorize::{agent_fix_marks, authorize, check_turn_limit_retry, AgentAction};
 use super::{
     find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
     CheckState, PauseRequest, Placement, QueueItem, QueuePause, QueuePlace, Skipped,
@@ -484,10 +484,30 @@ pub fn retry_item_after_at(
     now: DateTime<Utc>,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
+    retry_item_with_turns_at(conn, spec, request, None, closer, after, now, caller)
+}
+
+/// [`retry_item_after_at`], with `max_turns` (`queue retry --from-step <step> --max-turns N`,
+/// #4089): the step the run resumes from gets a limit of `max_turns` turns, for each of its
+/// attempts in that run, ahead of the `.wf` file's and the config's. It needs a resume from a
+/// step that `request` names, and that step must be an agent step of the run; `0` is refused. A
+/// retry without it gives the run's steps their usual limits again.
+#[allow(clippy::too_many_arguments)]
+pub fn retry_item_with_turns_at(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    max_turns: Option<u32>,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+    now: DateTime<Utc>,
+    caller: impl Into<Caller>,
+) -> Result<RetryOutcome> {
     retry_loaded_at(
         conn,
         &resolve_item(conn, spec)?,
         request,
+        max_turns,
         closer,
         after,
         now,
@@ -504,13 +524,34 @@ pub fn retry_item_by_id(
     closer: &dyn IssueCloser,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
+    retry_item_by_id_with_turns(conn, item_id, request, None, closer, caller)
+}
+
+/// [`retry_item_by_id`] with `max_turns`, as [`retry_item_with_turns_at`] takes it (#4089).
+pub fn retry_item_by_id_with_turns(
+    conn: &Connection,
+    item_id: &str,
+    request: &RetryRequest,
+    max_turns: Option<u32>,
+    closer: &dyn IssueCloser,
+    caller: impl Into<Caller>,
+) -> Result<RetryOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
             RetryRefusalReason::NotFound,
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request, closer, None, caller.into())
+    retry_loaded_at(
+        conn,
+        &item,
+        request,
+        max_turns,
+        closer,
+        None,
+        Utc::now(),
+        caller.into(),
+    )
 }
 
 /// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
@@ -526,14 +567,16 @@ pub(super) fn retry_loaded(
     after: Option<&str>,
     caller: Caller,
 ) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, item, request, closer, after, Utc::now(), caller)
+    retry_loaded_at(conn, item, request, None, closer, after, Utc::now(), caller)
 }
 
-/// [`retry_loaded`], made at `now`.
+/// [`retry_loaded`], with `max_turns` ([`retry_item_with_turns_at`]), made at `now`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn retry_loaded_at(
     conn: &Connection,
     item: &QueueItem,
     request: &RetryRequest,
+    max_turns: Option<u32>,
     closer: &dyn IssueCloser,
     after: Option<&str>,
     now: DateTime<Utc>,
@@ -541,6 +584,11 @@ pub(super) fn retry_loaded_at(
 ) -> Result<RetryOutcome> {
     // Before anything is read or written for the retry, so a refusal changes nothing (#3999).
     authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Retry, now)?;
+    // An agent's retry of an item stopped at its turn limit has rules of its own (#4089).
+    let turn_limit_retry = check_turn_limit_retry(conn, &caller, item, now)?;
+    if let Some(n) = max_turns {
+        check_max_turns(conn, item, request, n)?;
+    }
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
     let option = runkon_option(action, step.as_deref(), item.workflow_run_id.as_deref());
@@ -569,9 +617,28 @@ pub(super) fn retry_loaded_at(
         None => ops.retry(&item.id, Some(option), now),
     };
     retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
-    record_retry(conn, item, action, target.as_ref(), caller.actor, now);
+    record_retry(
+        conn,
+        item,
+        action,
+        target.as_ref(),
+        caller.actor,
+        turn_limit_retry,
+        now,
+    );
     if let Some(made) = ops.made() {
         after_retried(conn, &made)?;
+    }
+    // The step's limit, written once the retry is stored (#4089): the run's limits were replaced
+    // by the retry.
+    if let Some(run) = item.workflow_run_id.as_deref() {
+        let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
+        let by = if caller.is_limited() {
+            crate::workflow::turn_limit::SET_BY_AGENT
+        } else {
+            crate::workflow::turn_limit::SET_BY_PERSON
+        };
+        crate::workflow::turn_limit::replace_step_turn_limit(conn, run, limit, by, now)?;
     }
     Ok(RetryOutcome {
         item: get_item(conn, &item.id)?,
@@ -582,23 +649,72 @@ pub(super) fn retry_loaded_at(
         after_done: target.as_ref().is_some_and(|target| target.state.is_done()),
         after: target.map(|target| target.label()),
         run_was_live,
+        max_turns,
     })
 }
 
+/// Refuse a `--max-turns` of `max_turns` that doesn't fit `request` on `item` (#4089), before
+/// anything is written: it goes with a resume from a step the request names, that step is an
+/// agent step of the item's run, and it is at least 1.
+fn check_max_turns(
+    conn: &Connection,
+    item: &QueueItem,
+    request: &RetryRequest,
+    max_turns: u32,
+) -> Result<()> {
+    use crate::workflow::turn_limit;
+
+    let step = match request {
+        RetryRequest::Resume(step) => step.as_deref(),
+        RetryRequest::Default => None,
+        other => {
+            return Err(unavailable(format!(
+                "--max-turns goes with a resume from a step (--from-step), not with {}",
+                retry_request_words(other)
+            )))
+        }
+    };
+    let checked = match item.workflow_run_id.as_deref() {
+        Some(run) => turn_limit::check_max_turns_for_run(conn, run, step, max_turns)?,
+        None => turn_limit::check_max_turns(None, step, max_turns),
+    };
+    checked.map_err(unavailable)
+}
+
+/// What a retry asks for, in the words of its flag.
+fn retry_request_words(request: &RetryRequest) -> &'static str {
+    match request {
+        RetryRequest::Default | RetryRequest::Resume(_) => "a resume",
+        RetryRequest::MergeAgain => "a merge again",
+        RetryRequest::StartOver => "--start-over",
+        RetryRequest::CloseAsFixed => "--close-as-fixed",
+        RetryRequest::CheckAgain => "a check again",
+        RetryRequest::FixFromNote => "--fix-from-note",
+        RetryRequest::UseFinishedRun => "--use-finished-run",
+    }
+}
+
 /// Record `actor`'s retry of `item` with `action`, which waits for `target` when there is one:
-/// the detail is the action, or `after:<ticket>` beside it.
+/// the detail is the action, or `after:<ticket>` beside it. A limited caller's retry of an item
+/// stopped at its turn limit (`turn_limit`) is marked as such (#4089), so it counts as the one an
+/// agent may make, also when it was recorded as a person's.
 fn record_retry(
     conn: &Connection,
     item: &QueueItem,
     action: RetryAction,
     target: Option<&QueueItem>,
     actor: Actor,
+    turn_limit: bool,
     now: DateTime<Utc>,
 ) {
-    let detail = match target {
+    let mut detail = match target {
         Some(target) => format!("{} after:{}", action.as_str(), target.label()),
         None => action.as_str().to_string(),
     };
+    if turn_limit {
+        detail.push(' ');
+        detail.push_str(super::watch::authorize::TURN_LIMIT_DETAIL);
+    }
     record_on_item(
         conn,
         actor,

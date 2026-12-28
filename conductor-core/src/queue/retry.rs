@@ -366,6 +366,9 @@ pub struct RetryOutcome {
     /// live engine holds it. The item is back to `running` on it, and nothing new is started. An
     /// ended run never counts, whatever its lease (#4570).
     pub run_was_live: bool,
+    /// The turn limit given to the step the run resumes from (`--max-turns`, #4089), for that step
+    /// of that run only.
+    pub max_turns: Option<u32>,
 }
 
 impl RetryOutcome {
@@ -381,7 +384,12 @@ impl RetryOutcome {
                  for",
                 rerun_workflow(&self.item)
             ),
-            (RetryAction::Resume, Some(step)) => format!("its run resumes from step {step}"),
+            (RetryAction::Resume, Some(step)) => match self.max_turns {
+                Some(n) => format!(
+                    "its run resumes from step {step}, with a limit of {n} turns for that step"
+                ),
+                None => format!("its run resumes from step {step}"),
+            },
             (RetryAction::Resume, None) => "its run resumes".to_string(),
             (RetryAction::StartOver, _) => {
                 "it starts a new run once its blockers are done".to_string()
@@ -1432,6 +1440,11 @@ pub(super) fn apply_action(item: &mut QueueItem, action: RetryAction, step: Opti
 pub(super) fn after_retried(conn: &Connection, made: &RetryMade) -> Result<()> {
     if made.action == RetryAction::CheckAgain {
         super::check::delete_verdict(conn, &made.ticket_id)?;
+    }
+    // A retry without `--max-turns` has the usual turn limits again (#4089); one with it sets its
+    // step's limit right after.
+    if let Some(run) = made.run_id.as_deref() {
+        crate::workflow::turn_limit::clear_step_turn_limits(conn, run)?;
     }
     if let Err(e) = super::parking::reconcile_parked(conn) {
         tracing::warn!(

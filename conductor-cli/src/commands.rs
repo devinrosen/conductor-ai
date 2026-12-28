@@ -717,6 +717,24 @@ pub enum QueueCommands {
         /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
+        /// Give the agent step --from-step names a limit of N turns, for each of its attempts in
+        /// the resumed run, instead of its `max_turns` in the .wf file and `[agents] max_turns`.
+        /// Later steps keep their own limit, and a retry without it has the usual limits again.
+        /// For an item whose run stopped at an agent's turn limit twice in a row; its reason in
+        /// `queue status` gives the command. An agent may make such a retry once for an item,
+        /// when the worktree changed between the two stops and the item is under its cost cap
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "from_step",
+            conflicts_with_all = [
+                "close_as_fixed",
+                "start_over",
+                "fix_from_note",
+                "use_finished_run"
+            ]
+        )]
+        max_turns: Option<u32>,
         #[command(flatten)]
         actor: ActorArg,
     },
@@ -1385,7 +1403,7 @@ pub enum WorkflowCommands {
     },
     /// Resume a failed or stalled workflow run
     #[command(
-        after_help = "A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --restart or --force; see conductor queue status and conductor queue retry.\n\nExamples:\n  conductor workflow resume 01ABC123 --restart\n  conductor workflow resume 01ABC123 --from-step run-tests\n  # Find run IDs: conductor workflow runs my-repo"
+        after_help = "A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --max-turns, --restart or --force; see conductor queue status and conductor queue retry.\n\nA run that failed because an agent step stopped at its turn limit twice in a row goes on with more turns for that step with --from-step <step> --max-turns N.\n\nExamples:\n  conductor workflow resume 01ABC123 --restart\n  conductor workflow resume 01ABC123 --from-step run-tests\n  conductor workflow resume 01ABC123 --from-step implement --max-turns 500\n  # Find run IDs: conductor workflow runs my-repo"
     )]
     Resume {
         /// Workflow run ID
@@ -1402,6 +1420,16 @@ pub enum WorkflowCommands {
         /// Resume even if the usage admission check refuses (recorded on the run)
         #[arg(long)]
         force: bool,
+        /// Give the agent step --from-step names a limit of N turns, for each of its attempts in
+        /// this run, instead of its `max_turns` in the .wf file and `[agents] max_turns`. Later
+        /// steps keep their own limit. A resume without it has the usual limits again
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "from_step",
+            conflicts_with_all = ["restart", "after"]
+        )]
+        max_turns: Option<u32>,
         /// Wait until this time (RFC 3339 or epoch seconds, plus a little jitter), then
         /// resume the run from its failed step. This is the usage-limit waiter that
         /// `[usage] auto_resume` starts; it exits without resuming if the run was
@@ -3313,6 +3341,72 @@ mod tests {
     }
 
     #[test]
+    fn queue_retry_takes_max_turns_with_a_step_only() {
+        match queue_command(&[
+            "retry",
+            "alpha#7",
+            "--from-step",
+            "implement",
+            "--max-turns",
+            "500",
+        ]) {
+            QueueCommands::Retry {
+                from_step,
+                max_turns,
+                ..
+            } => {
+                assert_eq!(from_step.as_deref(), Some("implement"));
+                assert_eq!(max_turns, Some(500));
+            }
+            _ => panic!("expected retry"),
+        }
+        for args in [
+            &["queue", "retry", "7", "--max-turns", "500"][..],
+            &["queue", "retry", "7", "--from-step", "x", "--max-turns", "-1"][..],
+            &["queue", "retry", "7", "--from-step", "x", "--max-turns", "500", "--start-over"][..],
+        ] {
+            let args = std::iter::once("conductor").chain(args.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn workflow_resume_takes_max_turns_with_a_step_only() {
+        let cli = Cli::try_parse_from([
+            "conductor",
+            "workflow",
+            "resume",
+            "R1",
+            "--from-step",
+            "implement",
+            "--max-turns",
+            "500",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Workflow {
+                command:
+                    WorkflowCommands::Resume {
+                        from_step,
+                        max_turns,
+                        ..
+                    },
+            } => {
+                assert_eq!(from_step.as_deref(), Some("implement"));
+                assert_eq!(max_turns, Some(500));
+            }
+            _ => panic!("expected workflow resume"),
+        }
+        for args in [
+            &["workflow", "resume", "R1", "--max-turns", "500"][..],
+            &["workflow", "resume", "R1", "--from-step", "x", "--max-turns", "5", "--restart"][..],
+        ] {
+            let args = std::iter::once("conductor").chain(args.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
     fn test_queue_retry_parses() {
         match queue_command(&["retry", "alpha#7"]) {
             QueueCommands::Retry {
@@ -3323,6 +3417,7 @@ mod tests {
                 fix_from_note,
                 use_finished_run,
                 after,
+                max_turns,
                 actor,
             } => {
                 assert_eq!(ticket, "alpha#7");
@@ -3330,6 +3425,7 @@ mod tests {
                 assert_eq!(from_step, None);
                 assert!(!close_as_fixed && !start_over && !fix_from_note && !use_finished_run);
                 assert_eq!(after, None);
+                assert_eq!(max_turns, None);
             }
             _ => panic!("expected retry"),
         }

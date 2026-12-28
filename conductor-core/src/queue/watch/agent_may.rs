@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::authorize::{decide, repo_policy, AgentAction};
+use super::authorize::{decide, repo_policy, turn_limit_refusal, AgentAction};
 use super::hands::gate_asks;
 use super::modes::{current_mode, GateKind, WatchModeStatus};
 use crate::config::Config;
@@ -118,10 +118,17 @@ pub fn agent_may_by_item(
             policies.insert(repo_id.clone(), policy);
         }
         let (slug, policy) = &policies[&repo_id];
-        out.insert(
-            item.id.clone(),
-            agent_may(&action, &mode, slug.as_deref(), policy),
-        );
+        let mut may = agent_may(&action, &mode, slug.as_deref(), policy);
+        // An item stopped at its turn limit has rules of its own for an agent's retry (#4089).
+        if may.allowed && action == AgentAction::Retry {
+            if let Some(refusal) =
+                turn_limit_refusal(conn, item, &mode.mode, &mode.limits, slug.as_deref())?
+            {
+                may.allowed = false;
+                may.reason = Some(refusal.message);
+            }
+        }
+        out.insert(item.id.clone(), may);
     }
     Ok(out)
 }

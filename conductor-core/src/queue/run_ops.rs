@@ -414,6 +414,12 @@ pub struct ResumeOptions {
     pub restart: bool,
     /// Resume even if the usage check refuses.
     pub force: bool,
+    /// The turn limit of the step the run resumes from (`--max-turns`, #4089), for each of its
+    /// attempts in this run: it needs `step`, which must be an agent step, and at least 1. A
+    /// resume without it gives the run's steps their usual limits again. A queue item's run takes
+    /// none: `queue retry --max-turns` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
 }
 
 impl ResumeOptions {
@@ -579,6 +585,16 @@ pub fn resume_run_at(
     if options.restart && options.step.is_some() {
         return Err(refuse(ResumeRefusal::RestartWithStep, RESTART_WITH_STEP));
     }
+    // A limit that can't hold for a step is refused before anything else (#4089).
+    if let Some(n) = options.max_turns {
+        if options.restart {
+            return Err(invalid_max_turns(
+                "--max-turns goes with a resume from a step (--from-step), not with --restart",
+            ));
+        }
+        crate::workflow::turn_limit::check_max_turns(None, options.step.as_deref(), n)
+            .map_err(invalid_max_turns)?;
+    }
     // A queue item's run and any other alike, and a restart too: each would refuse again (#4077).
     // A run that doesn't exist is reported by the resume itself.
     if let Some(run) = get_workflow_run(conn, run_id)? {
@@ -616,10 +632,12 @@ pub fn resume_run_at(
         }
         Ok(RunResumed::Host { run }) => {
             let start = lock(&allowed).take();
-            start.map(ResumedRun::Caller).ok_or_else(|| {
+            let start = start.ok_or_else(|| {
                 let why = format!("the resume of run {} was allowed without a check", run.id);
-                ConductorError::Workflow(why).into()
-            })
+                ResumeError::from(ConductorError::Workflow(why))
+            })?;
+            give_turn_limit(conn, &start, now)?;
+            Ok(ResumedRun::Caller(start))
         }
         Ok(RunResumed::PauseTakenBack { run }) => Ok(ResumedRun::PauseTakenBack { run_id: run.id }),
         // A queue item's paused run: its request is cleared, and the runner resumes it where it
@@ -639,6 +657,40 @@ pub fn resume_run_at(
         }),
         Err(other) => Err(ResumeError::Failed(other.into())),
     }
+}
+
+/// A refused `--max-turns` (#4089), as invalid input.
+fn invalid_max_turns(message: impl Into<String>) -> ResumeError {
+    ResumeError::Failed(ConductorError::InvalidInput(message.into()))
+}
+
+/// Before the caller starts the resumed run of `start` (#4089): refuse a `--max-turns` for a step
+/// that isn't an agent step of the run, then give the step its limit, or, without one, give the
+/// run's steps their usual limits again.
+fn give_turn_limit(
+    conn: &Connection,
+    start: &ResumeStart,
+    now: DateTime<Utc>,
+) -> std::result::Result<(), ResumeError> {
+    use crate::workflow::turn_limit;
+
+    let step = start.options.step.as_deref();
+    let limit = match start.options.max_turns {
+        Some(n) => {
+            turn_limit::check_max_turns_for_run(conn, &start.run_id, step, n)?
+                .map_err(invalid_max_turns)?;
+            step.map(|step| (step, n))
+        }
+        None => None,
+    };
+    turn_limit::replace_step_turn_limit(
+        conn,
+        &start.run_id,
+        limit,
+        turn_limit::SET_BY_PERSON,
+        now,
+    )?;
+    Ok(())
 }
 
 /// Conductor's checks before the resume of a run outside the queue.
@@ -836,10 +888,12 @@ fn queued_refusal(label: &str, refusal: &Refusal) -> String {
     let why = match refusal.code {
         RefusalCode::InvalidRequest if refusal.message.contains("paused") => {
             "it is paused, and the queue runner goes on with it where it paused, which takes no \
-             step, model, runtime, restart or force"
+             step, model, runtime, max turns, restart or force"
         }
         RefusalCode::InvalidRequest => {
-            "the queue runner resumes it, which takes no model, runtime, restart or force"
+            "the queue runner resumes it, which takes no model, runtime, max turns, restart or \
+             force (a retry takes `--max-turns`: `conductor queue retry <ticket> --from-step \
+             <step> --max-turns N`)"
         }
         RefusalCode::RunNotResumable => {
             "it can only be resumed while the item is failed and offers a resume"

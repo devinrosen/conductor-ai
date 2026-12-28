@@ -658,3 +658,85 @@ fn a_run_that_hasnt_ended_is_held_by_a_live_lease_or_a_starts_grace_lease() {
     );
     assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
 }
+
+// --- `--max-turns` (#4089) ---
+
+/// [`with_run`], whose definition has the agent step `implement` before the script `verify`.
+fn with_agent_step(conn: &Connection) {
+    conn.execute(
+        "UPDATE workflow_runs SET definition_snapshot = ?1 WHERE id = 'run1'",
+        [definition(
+            "call implement\n  script verify { run = \"verify.sh\" }",
+        )],
+    )
+    .unwrap();
+}
+
+fn with_turns(step: Option<&str>, max_turns: u32) -> ResumeOptions {
+    ResumeOptions {
+        step: step.map(str::to_string),
+        max_turns: Some(max_turns),
+        ..plain()
+    }
+}
+
+fn given(conn: &Connection, step: &str) -> Option<u32> {
+    crate::workflow::turn_limit::step_turn_limit(conn, "run1", step).unwrap()
+}
+
+/// The words of a refused `--max-turns`, which wrote nothing.
+fn invalid(conn: &Connection, options: &ResumeOptions) -> String {
+    match resume(conn, "run1", options).unwrap_err() {
+        ResumeError::Failed(ConductorError::InvalidInput(message)) => message,
+        other => panic!("not a refused --max-turns: {other}"),
+    }
+}
+
+#[test]
+fn a_resume_with_max_turns_gives_that_step_the_limit_and_one_without_clears_it() {
+    let conn = with_run("failed");
+    with_agent_step(&conn);
+    let start = allowed(&conn, "run1", &with_turns(Some("implement"), 500));
+    assert_eq!(start.options.max_turns, Some(500));
+    assert_eq!(start.options.step.as_deref(), Some("implement"));
+    assert_eq!(given(&conn, "implement"), Some(500));
+    assert_eq!(given(&conn, "verify"), None, "the step after has its own");
+
+    allowed(&conn, "run1", &from_step("implement"));
+    assert_eq!(given(&conn, "implement"), None, "the usual limit again");
+}
+
+#[test]
+fn a_resume_with_max_turns_is_refused_without_a_step_with_0_and_for_a_step_that_isnt_an_agents() {
+    use crate::workflow::turn_limit::{MAX_TURNS_AT_LEAST_ONE, MAX_TURNS_NEEDS_STEP};
+
+    let conn = with_run("failed");
+    with_agent_step(&conn);
+    assert_eq!(invalid(&conn, &with_turns(None, 500)), MAX_TURNS_NEEDS_STEP);
+    assert_eq!(
+        invalid(&conn, &with_turns(Some("implement"), 0)),
+        MAX_TURNS_AT_LEAST_ONE
+    );
+    let script = invalid(&conn, &with_turns(Some("verify"), 500));
+    assert!(script.contains("verify is a script step"), "{script}");
+    let restart = ResumeOptions {
+        restart: true,
+        max_turns: Some(500),
+        ..plain()
+    };
+    assert!(invalid(&conn, &restart).contains("--restart"));
+    assert_eq!(given(&conn, "implement"), None);
+    assert_eq!(run_status(&conn), WorkflowRunStatus::Failed);
+}
+
+#[test]
+fn a_queue_items_run_takes_no_max_turns_and_is_pointed_to_queue_retry() {
+    let (conn, id) = queued();
+    with_agent_step(&conn);
+    let (reason, message) = refused(&conn, "run1", &with_turns(Some("implement"), 500));
+    assert_eq!(reason, ResumeRefusal::Queued);
+    assert!(message.contains("max turns"), "{message}");
+    assert!(message.contains("--max-turns"), "{message}");
+    assert_eq!(given(&conn, "implement"), None);
+    assert_eq!(get_item(&conn, &id).unwrap().state, QueueState::Parked);
+}

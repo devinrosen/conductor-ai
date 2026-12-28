@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 121;
+pub const LATEST_SCHEMA_VERSION: u32 = 122;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -485,6 +485,7 @@ const LATER_MIGRATIONS: &[LaterMigration] = &[
     (119, add_queue_watches),
     (120, add_queue_branch_suites),
     (121, add_push_devices),
+    (122, add_turn_limits),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -512,6 +513,14 @@ fn add_queue_branch_suites(tx: &Connection) -> Result<()> {
 /// (`push_devices`).
 fn add_push_devices(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/121_push_devices.sql"))?;
+    Ok(())
+}
+
+/// Migration 122 (#4089): agent steps stopped at their turn limit, the limit given to one step of
+/// one run with `--max-turns` (`step_turn_limits`) and each stop with the worktree's state then
+/// (`turn_limit_stops`).
+fn add_turn_limits(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/122_turn_limits.sql"))?;
     Ok(())
 }
 
@@ -659,7 +668,7 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
 /// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
 /// adds any other foreign key violation; one that was there before is left alone. A table that is
-/// missing (a partial schema, in a test) is skipped. Migrations 118 to 121 add no foreign key to
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 122 add no foreign key to
 /// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
@@ -6809,7 +6818,39 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 121);
+        assert_eq!(read_schema_version(&conn).unwrap(), 122);
+    }
+
+    #[test]
+    fn migration_122_adds_the_turn_limit_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert!(!table_exists(&conn, "step_turn_limits").unwrap());
+        run(&conn).expect("122 must migrate a database of 0.42.0");
+        for (table, columns) in [
+            (
+                "step_turn_limits",
+                &["workflow_run_id", "step_name", "max_turns", "set_by", "set_at"][..],
+            ),
+            (
+                "turn_limit_stops",
+                &[
+                    "step_id",
+                    "iteration",
+                    "turns",
+                    "turn_limit",
+                    "tree",
+                    "changed_files",
+                    "files",
+                ][..],
+            ),
+        ] {
+            assert!(table_exists(&conn, table).unwrap(), "{table}");
+            for column in columns {
+                assert!(column_exists(&conn, table, column).unwrap(), "{column}");
+            }
+        }
+        assert_eq!(read_schema_version(&conn).unwrap(), 122);
     }
 }
 

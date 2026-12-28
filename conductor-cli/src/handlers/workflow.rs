@@ -1686,7 +1686,11 @@ pub fn handle_workflow(
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {
-                            println!("{}", step_header_line(step));
+                            // An attempt stopped at its turn limit that went on isn't a failure
+                            // (#4089).
+                            let continued =
+                                conductor_core::workflow::turn_limit::continued_after(step, &steps);
+                            println!("{}", step_header_line_as(step, continued));
                             if let Some(ref started) = step.started_at {
                                 print!("        started: {started}");
                                 if let Some(ref ended) = step.ended_at {
@@ -1782,6 +1786,7 @@ pub fn handle_workflow(
             model,
             restart,
             force,
+            max_turns,
             after,
         } => {
             if let Some(after) = after {
@@ -1802,6 +1807,7 @@ pub fn handle_workflow(
                 runtime: None,
                 restart,
                 force,
+                max_turns,
             };
             let start = match resume_run(conn, config, &id, &options) {
                 Ok(resumed) => match resumed.into_caller() {
@@ -2431,6 +2437,19 @@ fn step_gate_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<St
 /// The child run ID is shown only for `call workflow` steps; other steps' `child_run_id`
 /// is an agent run ID (see [`step_child_run_line`]).
 fn step_header_line(step: &conductor_core::workflow::WorkflowRunStep) -> String {
+    step_header_line_as(step, None)
+}
+
+/// [`step_header_line`], with `[continued after N turns]` as the marker of an attempt that stopped
+/// at its turn limit after `continued` turns and went on (#4089).
+fn step_header_line_as(
+    step: &conductor_core::workflow::WorkflowRunStep,
+    continued: Option<u32>,
+) -> String {
+    let marker = match continued {
+        Some(turns) => conductor_core::workflow::turn_limit::continued_label(turns),
+        None => step.status.short_label().to_string(),
+    };
     let commit_flag = if step.can_commit { " [commit]" } else { "" };
     let iter_label = if step.iteration > 0 {
         format!(" iter={}", step.iteration)
@@ -2442,10 +2461,8 @@ fn step_header_line(step: &conductor_core::workflow::WorkflowRunStep) -> String 
         _ => String::new(),
     };
     format!(
-        "  [{}] {} ({}{commit_flag}{child_label}){iter_label}",
-        step.status.short_label(),
-        step.step_name,
-        step.role
+        "  [{marker}] {} ({}{commit_flag}{child_label}){iter_label}",
+        step.step_name, step.role
     )
 }
 
@@ -2494,6 +2511,10 @@ mod render_tests {
     fn non_call_step_keeps_child_run_line_and_hides_child_in_header() {
         let s = step("actor", Some("A1"));
         assert_eq!(step_header_line(&s), "  [FAIL] build (actor)");
+        assert_eq!(
+            step_header_line_as(&s, Some(100)),
+            "  [continued after 100 turns] build (actor)"
+        );
         assert_eq!(
             step_child_run_line(&s).as_deref(),
             Some("        child run: A1")

@@ -244,6 +244,9 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct RetryMade {
     /// The retried item's ticket.
     pub(super) ticket_id: String,
+    /// The item's ticket run when it was retried: a retry replaces the turn limits given to its
+    /// steps (#4089).
+    pub(super) run_id: Option<String>,
     pub(super) action: RetryAction,
     /// What it did, or `None` for a retry that waits for another item first: nothing of it is
     /// made yet.
@@ -502,6 +505,7 @@ fn retried(
 ) -> Result<(RunkonItem, RetryMade)> {
     let row = Stores::on(conn)?.read(conn, stored.clone())?;
     let mut view = row.view;
+    let run_id = view.workflow_run_id.clone();
     let (action, mut step) = retry_made(&stored.phase, changed, fix_from_note);
     let action = taken_on(conn, &view, action, step.as_deref())?;
     // A paused run keeps no step: it goes on where it paused (#4561).
@@ -526,12 +530,14 @@ fn retried(
                 after: None,
                 after_done: false,
                 run_was_live: false,
+                max_turns: None,
             })
         }
     };
     view.updated_at = now.to_rfc3339();
     let made = RetryMade {
         ticket_id: view.ticket_id.clone(),
+        run_id,
         action,
         outcome,
     };
