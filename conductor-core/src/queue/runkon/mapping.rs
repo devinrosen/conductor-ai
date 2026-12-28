@@ -415,11 +415,11 @@ fn not_started(item: &QueueItem) -> Result<Place> {
             return Ok(place);
         }
     }
-    let resume = item.workflow_run_id.as_ref().and_then(|run_id| {
-        Some(ResumeFrom {
-            run_id: run_id.clone(),
-            step: Some(item.resume_from_step.clone()?),
-        })
+    // A run to resume is resumed, from its step or, without one, where it paused (#4561). A
+    // start over forgets the run, so it starts fresh.
+    let resume = item.workflow_run_id.as_ref().map(|run_id| ResumeFrom {
+        run_id: run_id.clone(),
+        step: item.resume_from_step.clone(),
     });
     let first_phase_is_run = !plan(item.check_state())
         .iter()

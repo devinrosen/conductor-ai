@@ -1768,8 +1768,9 @@ mod child_resume {
         resume_workflow(&input).expect("resume should run")
     }
 
-    /// The queue's retry of an item parked at the cost cap (#4501): the root resumes from the
-    /// step that calls the paused child. The old child ends, so nothing shows its pause.
+    /// An explicit `queue retry --from-step workflow:<name>` of an item parked at the cost cap
+    /// (#4501): the root resumes from the step that calls the paused child. The old child ends,
+    /// so nothing shows its pause. A retry without a step resumes the child in place (#4561).
     #[test]
     fn a_resume_from_the_child_step_ends_the_child_the_cap_paused() {
         let f = step_fail_fixture();
