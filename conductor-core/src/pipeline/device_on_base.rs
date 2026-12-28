@@ -298,10 +298,7 @@ pub fn decide(repo: &Path, config: &Path, base: &str, question: Question<'_>) ->
     let cadence = table.cadence();
     let pattern = table.base_branch().to_string();
     let with_setting = |mut d: Decision| {
-        match cadence {
-            Cadence::EveryMerges(n) => d.merges_between_runs = Some(n),
-            Cadence::AtRelease => d.runs_only_at_release = true,
-        }
+        (d.merges_between_runs, d.runs_only_at_release) = cadence.fields();
         d.base_pattern = Some(pattern.clone());
         d
     };

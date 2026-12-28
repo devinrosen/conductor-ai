@@ -888,15 +888,12 @@ fn status_of(
         Ok(None) => (None, None, None),
         Err(e) => (None, None, Some(e)),
     };
-    let n = match cadence {
-        Some(Cadence::EveryMerges(n)) => Some(n),
-        _ => None,
-    };
+    let (n, at_release) = cadence.map_or((None, false), Cadence::fields);
     Ok(BranchSuitesStatus {
         repo: slug.to_string(),
         base_branch: state.base_branch.clone(),
         merges_between_runs: n,
-        runs_only_at_release: cadence == Some(Cadence::AtRelease),
+        runs_only_at_release: at_release,
         base_glob: glob,
         setting_error: error,
         merges_counted: merged.len(),

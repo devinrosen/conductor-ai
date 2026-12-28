@@ -96,6 +96,17 @@ pub enum Cadence {
     AtRelease,
 }
 
+impl Cadence {
+    /// The two fields the status and the decision print for a cadence:
+    /// `(merges_between_runs, runs_only_at_release)`. The one place that splits it.
+    pub fn fields(self) -> (Option<u32>, bool) {
+        match self {
+            Cadence::EveryMerges(n) => (Some(n), false),
+            Cadence::AtRelease => (None, true),
+        }
+    }
+}
+
 impl BranchSuitesConfig {
     /// A good table: `merges_between_runs` and `base_branch` given.
     pub fn new(merges_between_runs: u32, base_branch: &str) -> Self {
@@ -474,6 +485,12 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_fields_never_set_both() {
+        assert_eq!(Cadence::EveryMerges(3).fields(), (Some(3), false));
+        assert_eq!(Cadence::AtRelease.fields(), (None, true));
+    }
 
     fn rule(source_type: Option<&str>, base: &str) -> HoldMergeRule {
         HoldMergeRule {

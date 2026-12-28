@@ -229,7 +229,7 @@ pub fn covers(stage: Stage, path: &str, cfg: &VerifyConfig) -> bool {
             named.contains(&Stage::Device)
                 || (code
                     && cfg.commands.as_ref().is_some_and(|c| {
-                        c.device.iter().any(|d| !d.is_empty())
+                        c.has_device()
                             && (c.device_paths.is_empty()
                                 || c.device_paths.iter().any(|g| path_glob_matches(g, path)))
                     }))
@@ -308,10 +308,21 @@ pub fn find_skip(
 /// The commit of the newest remembered pass of `stage`, whatever decided it (#4117): the
 /// commit a deferred stage last passed on. `None` when no record holds a memo.
 pub fn last_pass(store: &Store, stage: Stage) -> Option<String> {
+    last_pass_where(store, stage, |_| true)
+}
+
+/// The commit of the newest remembered pass of `stage` whose memo `keep` accepts.
+fn last_pass_where(store: &Store, stage: Stage, keep: impl Fn(&Memo) -> bool) -> Option<String> {
     store
         .records(stage)
         .into_iter()
-        .find_map(|(_, rec)| if rec.result.passed { rec.memo } else { None })
+        .find_map(|(_, rec)| {
+            if rec.result.passed {
+                rec.memo.filter(&keep)
+            } else {
+                None
+            }
+        })
         .map(|m| m.passed_on)
 }
 
@@ -319,17 +330,7 @@ pub fn last_pass(store: &Store, stage: Stage) -> Option<String> {
 /// whatever else decided it: a pass under other `[commands] device_paths` covered other files.
 /// `None` when no such record holds a memo.
 pub fn last_pass_covering(store: &Store, stage: Stage, covers_key: &str) -> Option<String> {
-    store
-        .records(stage)
-        .into_iter()
-        .find_map(|(_, rec)| {
-            if rec.result.passed {
-                rec.memo.filter(|m| m.covers_key == covers_key)
-            } else {
-                None
-            }
-        })
-        .map(|m| m.passed_on)
+    last_pass_where(store, stage, |m| m.covers_key == covers_key)
 }
 
 /// The first 12 characters of `sha`.

@@ -234,6 +234,11 @@ pub struct CommandSettings {
 }
 
 impl CommandSettings {
+    /// `device` has a non-empty command: the one test of "this repo runs device suites".
+    pub fn has_device(&self) -> bool {
+        self.device.iter().any(|d| !d.is_empty())
+    }
+
     /// The reader and timeout set on command `index` of `kind`.
     pub fn option(&self, kind: &str, index: usize) -> (Option<ReaderKind>, Option<u64>) {
         self.options
@@ -1682,7 +1687,7 @@ impl Builder<'_> {
             if let Some(key) = &self.cargo_only {
                 return Err(src.err(format!("[commands] replaces cargo; remove `{key}`")));
             }
-            if !c.device_paths.is_empty() && !c.device.iter().any(|d| !d.is_empty()) {
+            if !c.device_paths.is_empty() && !c.has_device() {
                 return Err(src.err(
                     "[commands] `device_paths` names what the `device` commands cover; there are none",
                 ));
