@@ -61,10 +61,11 @@
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
 # (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117) and VERIFY_EARLY =
 # {{early_device}} (#4470, ticket-to-pr's first verify passes "true"); device-pending.sh runs
-# it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
-# verify` without either, which runs every stage, with VERIFY_PASSED_SUITES =
-# {{suites_passed_record}} (#4410) and VERIFY_DEVICE_ON_BASE = {{device_on_base}} (#4492), or with after_review = "quick" (#4367) as
-# verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
+# it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as merged-build
+# with VERIFY_STAGE=build before merged-base-suites (#4595), then as `script verify` without
+# either, which runs every stage, with VERIFY_PASSED_SUITES = {{suites_passed_record}} (#4410)
+# and VERIFY_DEVICE_ON_BASE = {{device_on_base}} (#4492), or with after_review = "quick" (#4367)
+# as verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
 # VERIFY_STAGE=device; branch-suites.wf runs it as verify-device with VERIFY_STAGE=device and
 # FEATURE_BASE_BRANCH = {{since}}, the base branch's last good commit (#4491); the
 # quick-fix-pr.wft template runs it as `script verify` too. The others pass
