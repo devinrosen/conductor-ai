@@ -1332,9 +1332,13 @@ While a mode with a `cost_cap_usd` is in force, the runner enforces the cap on e
 repo, made stricter by the repo's `[queue.agent]` (a repo without one gets the mode's cap). When the
 recorded cost of the item's run and its child runs (as `queue status` shows it) goes over the cap,
 the running step finishes, the run stops before the next one, and the item is parked as failed with
-a reason that names the cost, the cap and the mode. A person's `queue retry` resumes it from that
-step, and it isn't stopped again at the same cap: only a higher cap, set later, applies to it
-again. `queue retry --start-over` forgets the cap it stopped at.
+a reason that names the cost, the cap and the mode. A person's `queue retry` goes on where the run
+paused, with no step (#4561): the step it paused before has no row yet and may be an `if`, so it
+isn't named. A pause inside a child run resumes that same child run in place, so the steps it
+finished don't run again. The item isn't stopped again at the same cap: only a higher cap, set
+later, applies to it again. `queue retry --from-step <step>` still runs that step again, and at a
+`workflow:<name>` step starts a fresh child. `queue retry --start-over` forgets the cap it stopped
+at.
 
 ## Config
 
@@ -2675,7 +2679,14 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   runner resumes it (`conductor workflow resume --from-step`) through the usage admission check
   and `max_concurrent`, like any start. One that can't be started fails the item again with the
   reason, after the same 3 attempts.
-- `--from-step <step>` resumes the failed run from that step instead of the recommended one.
+- A run paused at a step boundary (the [cost cap](#the-cost-cap), or any pause) goes on where it
+  paused, with no step (#4561): `queue status` prints `conductor queue retry <ticket>`, the
+  option's `from_step` is `null` and its text is `Goes on where it paused, after step <step>.`
+  (`Goes on where it paused.` when no step has finished). A pause in a child run resumes that same
+  child in place.
+- `--from-step <step>` resumes the failed run from that step instead of the recommended one: that
+  step runs again, a `workflow:<name>` step starts a fresh child, and a step that isn't in the run
+  is refused.
 - An item parked in its ticket run whose own run **completed after the park**, for example after
   `conductor workflow resume` outside the queue, while its PR is open, is taken on from that
   run's result (#4524): `--use-finished-run` (`action` `use_finished_run` in MCP, `POST
@@ -2723,12 +2734,13 @@ a route each). The recommended one is first:
 | failed in the merge (`merge`), otherwise | `merge_again`: run the merge checks again |
 | failed in its run, whose own run completed after the park, with its PR open | `use_finished_run`: take it on from the run's result, then `start_over` |
 | failed in its run, which can be resumed | `resume` from the step it stopped at, then `start_over` |
+| parked in its run, which paused at a step boundary (the cost cap) | `resume` with no `from_step`: go on where it paused, then `start_over` |
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
 | already fixed | `close_as_fixed`, then `start_over` |
 
 `queue status` and `queue wait` print the command for the recommended option:
-`--from-step <step>` for a resume, `--start-over` for a start over, and no option for
-`use_finished_run`. `queue retry` without options does the same as the recommended option, except
+`--from-step <step>` for a resume, no option for a resume of a paused run, `--start-over` for a
+start over, and no option for `use_finished_run`. `queue retry` without options does the same as the recommended option, except
 for an already-fixed item, which it starts over. CLI, MCP and the web route have this default:
 `POST /api/queue/{item_id}/retry` without an `option` refuses a run that can't be resumed with 409
 `queue_retry_unavailable`; for a run that completed after the park it names `POST
