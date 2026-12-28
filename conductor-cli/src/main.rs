@@ -179,7 +179,8 @@ fn main() -> Result<()> {
     if let (Err(e), Some(fd)) = (&result, notify_fd) {
         background::report_startup_error(fd, e);
     }
-    // An agent's call that a watch mode refused has its own exit code (#3999).
+    // An agent's call that a watch mode refused has its own exit code (#3999), and so do
+    // `queue answer`'s refusal and its unfinished answer (#4519).
     if let Some(code) = result.as_ref().err().and_then(refusal_exit_code) {
         eprintln!("Error: {:#}", result.unwrap_err());
         std::process::exit(code);
@@ -187,11 +188,14 @@ fn main() -> Result<()> {
     result
 }
 
-/// The exit code of an error that has one of its own: an agent's refused queue action (74).
+/// The exit code of an error that has one of its own: an agent's refused queue action (74), and
+/// `queue answer` refused (75) or stopped after posting its comment (76).
 fn refusal_exit_code(error: &anyhow::Error) -> Option<i32> {
     use conductor_core::error::ConductorError;
     match error.downcast_ref::<ConductorError>()? {
-        e @ ConductorError::QueueAgentRefused(_) => Some(e.exit_code()),
+        e @ (ConductorError::QueueAgentRefused(_)
+        | ConductorError::QueueAnswerRefused(_)
+        | ConductorError::QueueAnswerUnfinished(_)) => Some(e.exit_code()),
         _ => None,
     }
 }

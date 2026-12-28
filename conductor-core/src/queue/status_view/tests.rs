@@ -117,7 +117,11 @@ fn mixed() -> Vec<StatusEntry> {
 fn kept(conn: &Connection, config: &Config, filter: StatusFilter) -> Vec<(String, String, bool)> {
     let resolved = filter.resolve(conn, config).unwrap();
     let mut entries = mixed();
-    resolved.apply(&mut entries);
+    let view = StatusView {
+        filter: resolved,
+        ..StatusView::default()
+    };
+    view.keep(&mut entries);
     entries
         .iter()
         .map(|e| {
@@ -214,6 +218,7 @@ fn parts_json(
         runner,
         watch_mode: &mode,
         handling: &handling,
+        agent_may: &HashMap::new(),
     };
     view.json(conn, entries, &parts, t0()).unwrap()
 }
@@ -243,7 +248,13 @@ fn without_options_the_json_is_the_full_status_with_every_item() {
     let (conn, _) = repos();
     let runner = RunnerStatus::default();
     let json = parts_json(&conn, &StatusView::default(), mixed(), &runner);
-    let mut before = status_json_with(&mixed(), &runner, &WatchModeStatus::off(), &HashMap::new());
+    let mut before = status_json_with(
+        &mixed(),
+        &runner,
+        &WatchModeStatus::off(),
+        &HashMap::new(),
+        &HashMap::new(),
+    );
     branch_suites::add_to_status_json(&conn, &mut before).unwrap();
     assert_eq!(json, before);
     assert_eq!(json["items"].as_array().unwrap().len(), 20);
@@ -420,4 +431,28 @@ fn the_count_of_hidden_finished_items_follows_the_scope() {
     let json = parts_json(&conn, &view, mixed(), &RunnerStatus::default());
     assert_eq!(json["finished_hidden"], 8);
     assert_eq!(json["items"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn keep_drops_finished_items_in_brief_and_counts_them() {
+    let (conn, config) = repos();
+    let resolved = StatusFilter::default().resolve(&conn, &config).unwrap();
+    let all = mixed();
+    let finished = all.iter().filter(|e| e.item.state.is_finished()).count();
+    assert!(finished > 0);
+    let brief = StatusView {
+        filter: resolved.clone(),
+        brief: true,
+        count_hidden: true,
+    };
+    let mut entries = all.clone();
+    assert_eq!(brief.keep(&mut entries), finished);
+    assert_eq!(entries.len(), all.len() - finished);
+    let mut entries = all.clone();
+    let full = StatusView {
+        filter: resolved,
+        ..StatusView::default()
+    };
+    assert_eq!(full.keep(&mut entries), 0);
+    assert_eq!(entries.len(), all.len());
 }

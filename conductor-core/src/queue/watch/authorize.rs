@@ -13,6 +13,7 @@ use crate::error::{ConductorError, Result};
 use crate::pipeline::AgentPolicy;
 use crate::queue::actor::{stored_time, Caller};
 use crate::queue::QueueItem;
+use crate::waits::gate_kind::GateAsk;
 
 /// An action an agent's call is checked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +31,9 @@ pub enum AgentAction {
     /// `queue approve` of a ticket held as not ready, or held only by blockers that aren't synced
     /// tickets: it starts anyway.
     StartAnyway,
-    /// A gate's approval or rejection, with the reasons it asks for: `None` for a gate only a
-    /// person answers.
-    Gate { reasons: Option<BTreeSet<GateKind>> },
+    /// A gate's approval or rejection, with what it asks: the kinds an agent's answer has to
+    /// give, or why only a person answers it.
+    Gate(GateAsk),
     /// `queue watch-mode <mode>`.
     SetMode,
     /// `queue branch-suites --accept` (#4491): lifting the hold of a base branch whose device
@@ -49,7 +50,7 @@ impl AgentAction {
             AgentAction::Fixing { .. } => "queue fixing",
             AgentAction::SignOff => "queue approve (a sign-off)",
             AgentAction::StartAnyway => "queue approve (starting a held ticket anyway)",
-            AgentAction::Gate { .. } => "answering a gate",
+            AgentAction::Gate(_) => "answering a gate",
             AgentAction::SetMode => "queue watch-mode",
             AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
         }
@@ -59,8 +60,23 @@ impl AgentAction {
     fn gate_kinds(&self) -> Option<BTreeSet<GateKind>> {
         match self {
             AgentAction::SignOff => Some([GateKind::Pipeline].into_iter().collect()),
-            AgentAction::Gate { reasons } => reasons.clone(),
+            AgentAction::Gate(ask) => ask.reasons(),
             _ => None,
+        }
+    }
+
+    /// A gate's answer that has to give `kinds`.
+    pub fn gate(kinds: impl IntoIterator<Item = GateKind>) -> Self {
+        AgentAction::Gate(GateAsk::of(kinds))
+    }
+
+    /// The kinds of gate it asks for, as `agent_may` shows them: a gate's, those a gate only a
+    /// person answers asks for too, `pipeline` for a sign-off, and none for the rest.
+    pub fn kinds(&self) -> Vec<GateKind> {
+        match self {
+            AgentAction::SignOff => vec![GateKind::Pipeline],
+            AgentAction::Gate(ask) => ask.kinds.iter().copied().collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -68,11 +84,8 @@ impl AgentAction {
     fn is_persons(&self) -> bool {
         matches!(
             self,
-            AgentAction::StartAnyway
-                | AgentAction::SetMode
-                | AgentAction::BranchSuitesAccept
-                | AgentAction::Gate { reasons: None }
-        )
+            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept
+        ) || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
     }
 
     /// The key that refuses it under `limits`, or `None` when they allow it.
@@ -89,7 +102,7 @@ impl AgentAction {
                     None
                 }
             }
-            AgentAction::SignOff | AgentAction::Gate { .. } => {
+            AgentAction::SignOff | AgentAction::Gate(_) => {
                 let kinds = self.gate_kinds().unwrap_or_default();
                 let missing: Vec<&str> = kinds
                     .iter()
@@ -200,7 +213,19 @@ pub fn decide(
     };
     if action.is_persons() {
         let what = match action {
-            AgentAction::Gate { .. } => {
+            AgentAction::Gate(GateAsk {
+                kinds,
+                persons: Some(why),
+            }) => {
+                let also = if kinds.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
+                    format!(" (it also asks for {})", names.join(", "))
+                };
+                format!("this gate is a person's: {}{also}", why.phrase())
+            }
+            AgentAction::Gate(_) => {
                 "this gate is a person's (a release's gate, a criterion only a person can check, a \
                  gate that only asks for a confirmation, or one whose kind isn't plan, \
                  review_stop, pipeline or removed_tests)"
@@ -404,9 +429,7 @@ mod tests {
     }
 
     fn gate(kinds: &[GateKind]) -> AgentAction {
-        AgentAction::Gate {
-            reasons: Some(kinds.iter().copied().collect()),
-        }
+        AgentAction::gate(kinds.iter().copied())
     }
 
     fn every_agent_action() -> Vec<AgentAction> {
@@ -607,7 +630,7 @@ mod tests {
         for action in [
             AgentAction::StartAnyway,
             AgentAction::SetMode,
-            AgentAction::Gate { reasons: None },
+            AgentAction::Gate(GateAsk::default()),
         ] {
             let r = decide(
                 &action,
@@ -625,6 +648,34 @@ mod tests {
             assert!(r.message.contains("a person"), "{}", r.message);
             assert!(r.message.contains("night"), "{}", r.message);
         }
+    }
+
+    #[test]
+    fn a_gate_with_a_criterion_for_a_person_says_so_and_what_else_it_asks() {
+        use crate::waits::gate_kind::PersonGate;
+        let action = AgentAction::Gate(GateAsk {
+            kinds: [GateKind::Pipeline].into_iter().collect(),
+            persons: Some(PersonGate::Criteria(1)),
+        });
+        assert_eq!(action.kinds(), vec![GateKind::Pipeline]);
+        let r = decide(
+            &action,
+            "night",
+            &Limits::night(),
+            Some("r"),
+            &night_policy(),
+        )
+        .unwrap_err();
+        assert_eq!((r.by, r.key.as_str()), (RefusedBy::Person, "person"));
+        assert!(
+            r.message.contains(
+                "this gate is a person's: it has 1 criterion only a person can check (it also \
+                 asks for pipeline)"
+            ),
+            "{}",
+            r.message
+        );
+        assert!(r.message.contains("`night`"), "{}", r.message);
     }
 
     #[test]

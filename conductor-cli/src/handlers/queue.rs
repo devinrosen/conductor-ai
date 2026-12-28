@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anstyle::Style;
@@ -300,6 +301,31 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             println!(
                 "{}",
                 crate::queue_host::recheck(conn, config, &ticket, actor)?
+            )
+        }
+        QueueCommands::Answer {
+            ticket,
+            body,
+            body_file,
+            actor,
+        } => {
+            let text = match (body, body_file) {
+                (Some(body), _) => body,
+                (None, Some(path)) => crate::helpers::read_input(&path, "the answer")?,
+                (None, None) => bail!("give the answer with --body or --body-file"),
+            };
+            let visibility = conductor_core::private_names::GhVisibility::default_cache();
+            println!(
+                "{}",
+                crate::queue_host::answer(
+                    conn,
+                    config,
+                    &ticket,
+                    &text,
+                    actor.caller(config),
+                    &queue::GhAnswerGithub,
+                    &visibility
+                )?
             )
         }
         QueueCommands::BranchSuites {
@@ -610,7 +636,13 @@ pub(crate) fn render_status(
     } else {
         // The table hides the finished items itself, so `--open` changes nothing here.
         request.filter.apply_place(&mut entries);
-        out.push_str(&render_status_text(&entries, request.all, painter));
+        let agent_may = queue::agent_may_of_entries(conn, config, &entries, now);
+        out.push_str(&render_status_text_with(
+            &entries,
+            request.all,
+            &agent_may,
+            painter,
+        ));
     }
     out.push('\n');
     let suites = request.filter.suite_rows(conn)?;
@@ -911,7 +943,19 @@ fn hidden_line(hidden: usize) -> String {
 const QUESTION_LINES: usize = 4;
 
 /// The status table. Without `all`, finished items are left out and counted in the last line.
+#[cfg(test)]
 pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Painter) -> String {
+    render_status_text_with(entries, all, &HashMap::new(), painter)
+}
+
+/// The text of `queue status`, with ` (a person's)` after what an item waits on when no agent may
+/// answer it now, by `agent_may` (#4514).
+pub(crate) fn render_status_text_with(
+    entries: &[StatusEntry],
+    all: bool,
+    agent_may: &HashMap<String, queue::watch::AgentMay>,
+    painter: Painter,
+) -> String {
     if entries.is_empty() {
         return "Queue is empty.".to_string();
     }
@@ -944,7 +988,10 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
         // The same text as the item's `display.detail` in the JSON (#4264).
-        let waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
+        let mut waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
+        if agent_may.get(&i.id).is_some_and(|may| !may.allowed) {
+            waits.push_str(" (a person's)");
+        }
         let (label, style) = state_label(e, Utc::now());
         out.push_str(&format!(
             "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
@@ -1805,6 +1852,43 @@ mod tests {
         settle(waiting)
     }
 
+    /// The WAITS ON cell of `queue status` adds ` (a person's)` when no agent may answer the
+    /// item's request now, and nothing when one may or nothing was read (#4514).
+    #[test]
+    fn status_text_marks_a_request_no_agent_may_answer() {
+        let e = at_a_gate(QueueState::Gated);
+        let may = |allowed: bool| {
+            let mut map = HashMap::new();
+            map.insert(
+                e.item.id.clone(),
+                queue::watch::AgentMay {
+                    allowed,
+                    kinds: vec![],
+                    reason: (!allowed).then(|| "refused for an agent".to_string()),
+                },
+            );
+            map
+        };
+        let row = |map: &HashMap<String, queue::watch::AgentMay>| {
+            render_status_text_with(std::slice::from_ref(&e), true, map, Painter::new(false))
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            row(&may(false)).ends_with(" (a person's)"),
+            "{}",
+            row(&may(false))
+        );
+        assert!(
+            !row(&may(true)).contains("(a person's)"),
+            "{}",
+            row(&may(true))
+        );
+        assert!(!row(&HashMap::new()).contains("(a person's)"));
+    }
+
     /// `display.label` and `display.detail` agree with the row `queue status` prints (#4264):
     /// the detail is its WAITS ON text, and the label goes with its STATE word.
     #[test]
@@ -2424,11 +2508,12 @@ mod tests {
             };
             // What the handler printed before the options: the runner, the watch mode and the
             // table, each on its own line.
+            let agent_may = queue::agent_may_of_entries(&conn, &config, &entries, Utc::now());
             let before = format!(
                 "{}\nWatch mode: {}\n{}\n",
                 render_runner(&runner, Utc::now()),
                 mode.line(),
-                render_status_text(&entries, all, Painter::new(false))
+                render_status_text_with(&entries, all, &agent_may, Painter::new(false))
             );
             assert_eq!(status_of(&conn, &config, &request, &entries), before);
         }
@@ -2439,7 +2524,8 @@ mod tests {
         };
         let handling =
             conductor_core::needs_you::agent_handling_by_item_or_empty(&conn, &config, Utc::now());
-        let mut before = queue::status_json_with(&entries, &runner, &mode, &handling);
+        let agent_may = queue::agent_may_of_entries(&conn, &config, &entries, Utc::now());
+        let mut before = queue::status_json_with(&entries, &runner, &mode, &handling, &agent_may);
         queue::branch_suites::add_to_status_json(&conn, &mut before).unwrap();
         let before = format!("{}\n", serde_json::to_string_pretty(&before).unwrap());
         assert_eq!(status_of(&conn, &config, &request, &entries), before);

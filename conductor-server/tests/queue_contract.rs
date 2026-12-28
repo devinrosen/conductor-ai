@@ -172,6 +172,10 @@ async fn get_queue_has_the_fields_of_the_cli() {
         server.now,
     )
     .unwrap();
+    // It adds `agent_may` the same way (#4514), read from the entries of the same queue.
+    let config = Config::default();
+    let entries = queue::readiness::snapshot_at(&server.conn, &config, server.now).unwrap();
+    let may = queue::agent_may_of_entries(&server.conn, &config, &entries, server.now);
     let details: Vec<Value> = queue["items"]
         .as_array()
         .unwrap()
@@ -182,6 +186,13 @@ async fn get_queue_has_the_fields_of_the_cli() {
                 if let Some(handling) = detail["id"].as_str().and_then(|id| handling.get(id)) {
                     detail["agent_handling"] = serde_json::to_value(handling).unwrap();
                 }
+            }
+            if let Some(may) = detail["id"].as_str().and_then(|id| may.get(id)) {
+                let may = serde_json::to_value(may).unwrap();
+                if !detail["waiting_gate"].is_null() {
+                    detail["waiting_gate"]["agent_may"] = may.clone();
+                }
+                detail["agent_may"] = may;
             }
             detail
         })

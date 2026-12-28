@@ -279,6 +279,8 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
 - `conductor queue recheck <ticket>` runs the ready check again on a ticket that hasn't started,
   also on one that passed (see
   [Checking tickets before they start](#checking-tickets-before-they-start)).
+- `conductor queue answer <ticket> --body-file <file>` posts the answer to a held ticket's
+  questions, syncs the ticket and checks it again, in one command (same section).
 - `conductor queue fixing <ticket> --note <text> [--for <hours>]` marks a failed item as being
   fixed, and `conductor queue fixing <ticket> --clear` removes the mark (same section).
 - `conductor queue hold <ticket> --after <other>` holds an unfinished item's merge until another
@@ -295,6 +297,7 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
   (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
   `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_recheck` (`ticket`),
+  `conductor_queue_answer` (`ticket`, `body`),
   `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them, and its `/conductor-queue-watch` skill watches the
@@ -1137,7 +1140,7 @@ agent did them, their time and their note:
 | `approve` | `queue approve`; `detail` says what it did (`start_anyway`, `pass_over` or `sign_off`) |
 | `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, `use_finished_run`, ...) and its `after:` ticket |
 | `fixing`, `fixing_clear` | `queue fixing` setting the mark (its note is the note) and clearing it |
-| `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking` |
+| `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking`. `queue answer` records one too, with `answered: <status>` (`answered: due`) |
 
 - An MCP tool records an agent.
 - The CLI records an agent when `CLAUDECODE=1` is set, as it is in a Claude Code session, and a
@@ -1242,7 +1245,7 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
 
 | Action (CLI, MCP) | Needs |
 |---|---|
-| `queue recheck` | `answer_holds` |
+| `queue recheck`, `queue answer` | `answer_holds` |
 | Approve or reject a gate, `queue approve` for a sign-off | the gate's kind in `answer_gates` |
 | `queue retry` (any option, also `--after` and `--close-as-fixed`) | `retry` |
 | `queue fixing` (setting a mark) | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
@@ -1262,9 +1265,30 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
   `limited`). A longer `--for` is cut to `fix_hours`. Clearing a mark isn't limited.
 - **A refusal** changes nothing. The CLI exits 74 (`QueueAgentRefused`), and an MCP tool's error
   starts with `agent_not_allowed:`. The message names the mode, the key, and whether the mode, the
-  repo's policy or the rule that only a person takes the action refused it.
+  repo's policy or the rule that only a person takes the action refused it. A gate only a person
+  answers says why: `this gate is a person's: it has 1 criterion only a person can check (it also
+  asks for pipeline)`, `it is a release's gate`, `it only asks for a confirmation`, `its kind isn't
+  plan, review_stop, pipeline or removed_tests` or `its kind can't be told`.
 - `queue add`, `remove`, `pause`, `move` and `pool` aren't checked. Merging outside the queue,
   starting or approving releases and force-pushing are never an agent's; no key allows them.
+
+**Whether an agent may answer it now** (#4514). An agent needn't learn it by trying: in the JSON of
+`queue status`, `queue wait` and their MCP tools, each item whose request is a waiting gate, a
+sign-off, a held check or a failure has `agent_may`, and a `waiting_gate` has the same value:
+
+| Field | Is |
+|---|---|
+| `allowed` | true when an agent's call would be taken now |
+| `kinds` | the gate kinds the answer gives: a gate's (a gate only a person answers lists what it also asks for), `["pipeline"]` for a sign-off, `[]` for a recheck or a retry |
+| `reason` | `null` when allowed, else the refusal's own text: the mode, the key and who refused |
+
+It is worked out by the same check as the refusal, under the mode in force at the time of the call
+and the repo's `[queue.agent]`, so the two can't differ. A gate is checked as its approval, a
+sign-off as `queue approve`, a held check as `queue recheck` (starting it anyway is a person's in
+every mode), and a failed or already-fixed item as `queue retry`. An item with none of these has no
+`agent_may`, and `GET /api/queue` doesn't set it. The text of `queue status` (in WAITS ON) and of
+`queue wait` (on the request's first line) adds `(a person's)` to a request no agent may answer now,
+which in `off` is every one.
 
 The queue runner and the run engines are neither a person nor an agent: `queue run --foreground`,
 `workflow run --background`'s engine and `workflow launch-detached` remove `CLAUDECODE` from their
@@ -3075,6 +3099,26 @@ verdict.
   for it (#4220). If the re-check holds the ticket as not ready, it is an ordinary not-ready item
   from then on. `queue approve`, `queue recheck` and `queue retry` work on it as on a not-ready
   item.
+- **Answer and check again:** `conductor queue answer <ticket> --body-file <file>` (or `--body
+  <text>`; `--body-file -` reads stdin), MCP `conductor_queue_answer` (`ticket`, `body`), #4519.
+  One call does what otherwise takes four: it posts the text as a comment on the ticket's GitHub
+  issue with the `gh` account in use, syncs the issue (its "blocked by" links and the state of each
+  blocker, and each blocker that is a synced ticket, read again; the comments aren't stored, the
+  check reads them from GitHub), then checks the ticket again as `queue recheck` does, without
+  waiting for `recheck_after_seconds`. So a "blocked by" link added just before the call is known
+  to that check, with no full sync of the repo.
+  - **Refused, posting nothing:** a ticket that isn't held as not ready or settling
+    (`queue_item_not_held`), one that isn't a GitHub issue (`queue_answer_not_github`: answer it
+    in its tracker, then run `queue recheck`), an empty text (`queue_answer_empty`), a text that
+    names a private registered repo (as [`github check-text`](private-names.md) finds it, exit 29),
+    whatever `queue recheck` refuses, and an agent without `answer_holds`. Its own refusals exit
+    75.
+  - **After the post,** if the sync or the check fails, the comment stays. The error (exit 76)
+    says it was posted, with its URL, and which command to run next: `conductor tickets sync
+    <repo>` then `conductor queue recheck <ticket>` after a failed sync, `conductor queue recheck
+    <ticket>` after a failed check. Don't post it again.
+  - It is recorded as a `recheck` with the detail `answered: <status>`
+    ([What happened since](#what-happened-since)).
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again. When it
   waits only for [blockers that aren't synced tickets](#when-a-blocker-counts-as-done), it starts
