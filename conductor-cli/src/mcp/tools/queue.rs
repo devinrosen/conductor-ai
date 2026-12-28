@@ -660,11 +660,23 @@ pub(super) fn tool_queue_retry(
     let after = get_arg(args, "after")
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let max_turns = match max_turns_arg(args) {
+        Ok(max_turns) => max_turns,
+        Err(e) => return tool_err(e),
+    };
     let caller = Caller::agent(&conductor.config);
-    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, caller) {
+    match crate::queue_host::retry(&conductor.conn, ticket, &request, after, max_turns, caller) {
         Ok(message) => tool_ok(message),
         Err(e) => anyhow_err(&e),
     }
+}
+
+/// The `max_turns` argument (#4089): a whole number of 1 or more, or none. The reading and its
+/// refusals are core's, shared with the API.
+pub(super) fn max_turns_arg(
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Option<u32>, String> {
+    conductor_core::workflow::turn_limit::parse_max_turns(args.get("max_turns"))
 }
 
 /// Mark a failed item as being fixed, or with `clear` remove the mark. Same path as
@@ -1733,6 +1745,39 @@ mod tests {
         assert_eq!(
             queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
             queue::QueueState::Pending
+        );
+    }
+
+    /// `max_turns` (#4089): 0, one without `from_step` and one with another action are refused
+    /// with a clear message, and nothing is retried.
+    #[test]
+    fn retry_refuses_a_max_turns_that_cannot_hold() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        let refused = |extra: Value| {
+            let mut a = args(json!({"ticket": "alpha#1"}));
+            a.extend(extra.as_object().unwrap().clone());
+            err_text(&tool_queue_retry(&c, &a))
+        };
+        let zero = refused(json!({"from_step": "implement", "max_turns": 0}));
+        assert!(zero.contains("--max-turns must be at least 1"), "{zero}");
+        let no_step = refused(json!({"max_turns": 500}));
+        assert!(
+            no_step.contains("--max-turns needs --from-step"),
+            "{no_step}"
+        );
+        let start_over = refused(json!({"action": "start_over", "max_turns": 500}));
+        assert!(start_over.contains("--start-over"), "{start_over}");
+        let not_a_number = refused(json!({"from_step": "implement", "max_turns": -1}));
+        assert!(not_a_number.contains("whole number"), "{not_a_number}");
+        assert_eq!(
+            queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
+            queue::QueueState::Parked
         );
     }
 

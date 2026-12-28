@@ -292,6 +292,15 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
         };
 
         let result = self.run_attempt(ctx, info, params, model, child_run_id.clone());
+        // A stop at the turn limit (#4089): record it with the worktree's state, and what changed
+        // since the stop before it of the same step occurrence. Best-effort.
+        if let Err(e) = &result {
+            if let Some(runkon_flow::types::StepFailureCause::TurnLimit { turns, limit }) =
+                e.failure_cause()
+            {
+                self.note_turn_limit_stop(ctx, info, params, *turns, *limit);
+            }
+        }
 
         // A Claude run stopped before its result (turn limit, usage limit, cancel) has no
         // cost from a result: take its part of the session's `cost-state` from the
@@ -326,6 +335,87 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
 }
 
 impl RkActionExecutorAdapter {
+    /// The name the step's rows have: read from its row, which for a path agent differs from
+    /// `params.name`; `params.name` when the row can't be read.
+    fn step_row_name(
+        &self,
+        info: &runkon_flow::traits::action_executor::StepInfo,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+        conn: &rusqlite::Connection,
+    ) -> String {
+        if info.step_id.is_empty() {
+            return params.name.clone();
+        }
+        match crate::workflow::get_step_by_id(conn, &info.step_id) {
+            Ok(Some(step)) => step.step_name,
+            Ok(None) => params.name.clone(),
+            Err(e) => {
+                tracing::warn!("step '{}': cannot read its row: {e}", params.name);
+                params.name.clone()
+            }
+        }
+    }
+
+    /// The turn limit given to this step of this run with `--max-turns` (#4089), when it has one.
+    /// A failed read is logged and gives none, so the usual limit applies.
+    fn given_max_turns(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        info: &runkon_flow::traits::action_executor::StepInfo,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+    ) -> Option<u32> {
+        let given = with_conn_best_effort(
+            &self.conn,
+            &params.name,
+            "read the turn limit given to the step",
+            |conn| {
+                let step = self.step_row_name(info, params, conn);
+                crate::workflow::turn_limit::step_turn_limit(conn, ctx.run_id(), &step)
+            },
+        )
+        .flatten();
+        if let Some(n) = given {
+            tracing::info!(
+                "step '{}': a turn limit of {n} given with --max-turns",
+                params.name
+            );
+        }
+        given
+    }
+
+    /// Record that this attempt stopped at its turn limit (#4089), with the worktree's state.
+    fn note_turn_limit_stop(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        info: &runkon_flow::traits::action_executor::StepInfo,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+        turns: u32,
+        limit: u32,
+    ) {
+        if info.step_id.is_empty() {
+            return;
+        }
+        let working_dir = ctx.working_dir().to_path_buf();
+        // Read before the lock: `git add` of a big worktree can take a while.
+        let tree = crate::workflow::turn_limit::worktree_tree(&working_dir);
+        with_conn_best_effort(
+            &self.conn,
+            &params.name,
+            "record its stop at the turn limit",
+            |conn| {
+                crate::workflow::turn_limit::note_stop(
+                    conn,
+                    &info.step_id,
+                    &working_dir,
+                    tree,
+                    turns,
+                    limit,
+                    chrono::Utc::now(),
+                )
+            },
+        );
+    }
+
     /// Run one agent attempt against the pre-created `child_run_id` agent run. `model` is the
     /// step's model from [`RkActionExecutorAdapter::step_model`], used in place of `params.model`.
     fn run_attempt(
@@ -381,11 +471,15 @@ impl RkActionExecutorAdapter {
             }),
             workspace_root: self.config.general.workspace_root.clone(),
             stall_threshold: Some(self.config.agents.stall_threshold()),
-            max_turns: self.config.agents.workflow_max_turns(
+            // A limit given to this step of this run with `--max-turns` (#4089) comes first, then
+            // the step's `max_turns` in the `.wf` file, then the config.
+            max_turns: crate::workflow::turn_limit::effective_max_turns(
+                self.given_max_turns(ctx, info, params),
                 params
                     .extensions
                     .get::<runkon_flow::extensions::ClaudeActionParams>()
                     .and_then(|p| p.max_turns),
+                &self.config.agents,
             ),
         };
         let resolver = std::sync::Arc::new(crate::runtime::adapter::ConductorRuntimeResolver {
@@ -486,9 +580,12 @@ impl RkActionExecutorAdapter {
             resolver,
             None, // Always use runtime resolver; API key path bypasses runtime selection
         );
+        // `EngineError::from` keeps a stop at the turn limit as `StepFailed` with its cause, so
+        // runkon stores the cause and retries the stop at most once in a row (#4089); every other
+        // failure is `EngineError::Workflow` with its text, as before.
         let mut output = inner
             .execute(&agent_ctx, &agent_params)
-            .map_err(|e| EngineError::Workflow(e.to_string()))?;
+            .map_err(EngineError::from)?;
         // Output reused from the earlier attempt with no correction: nothing ran on
         // `child_run_id`, and the earlier run already finished its turn (only its
         // output failed validation), so the unfinished-turn check is skipped.
@@ -498,6 +595,8 @@ impl RkActionExecutorAdapter {
             let log_path = crate::config::agent_log_path(&child_run_id)
                 .unwrap_or_else(|_| std::env::temp_dir().join(format!("{child_run_id}.log")));
             let schema = schema_arc.as_deref();
+            // The finish-turn resume reports its errors as text, so a stop at the turn limit
+            // during it stays an ordinary failure, without the cause.
             turn_completion::finish_unfinished_turn(
                 &params.name,
                 &mut output,

@@ -54,12 +54,15 @@ pub fn retry(
     spec: &str,
     request: &queue::RetryRequest,
     after: Option<&str>,
+    max_turns: Option<u32>,
     actor: impl Into<queue::Caller>,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn)?;
     let closer = &queue::GhIssueCloser;
-    let outcome = queue::retry_item_after(conn, spec, request, closer, after, actor)?;
+    let options = queue::RetryOptions { after, max_turns };
+    let outcome =
+        queue::retry_item_after_at(conn, spec, request, closer, options, Utc::now(), actor)?;
     Ok(outcome.message(runner.running))
 }
 

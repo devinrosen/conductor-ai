@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (120 migrations)
+%% Entity-relationship diagram for conductor.db (121 migrations)
 erDiagram
 
     _conductor_meta {
@@ -298,6 +298,14 @@ erDiagram
         text stalled_last_change_at
     }
 
+    step_turn_limits {
+        text workflow_run_id PK
+        text step_name PK
+        int max_turns
+        text set_by
+        text set_at
+    }
+
     ticket_dependencies {
         text from_ticket_id FK
         text to_ticket_id FK
@@ -339,6 +347,23 @@ erDiagram
         text raw_json
         text workflow
         text agent_map
+    }
+
+    turn_limit_stops {
+        text id PK
+        text workflow_run_id
+        text step_id
+        text step_name
+        int iteration
+        int turns
+        int turn_limit
+        text tree
+        int follows_stop
+        int changed_files
+        int insertions
+        int deletions
+        text files
+        text stopped_at
     }
 
     usage_readings {

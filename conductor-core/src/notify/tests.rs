@@ -1101,6 +1101,36 @@ fn cancelled_smoke_driver_does_not_notify() {
     assert!(cancelled_with("smoke: reached agent step 'review-architecture'").is_empty());
 }
 
+/// Seed `Running`, then report transitions when the run fails with `text`, as a workflow step's
+/// agent run (`step`) or a run of its own.
+fn failed_with(text: &str, step: bool) -> Vec<AgentTerminalTransition> {
+    use crate::agent::AgentRunStatus::*;
+    let mut seen = std::collections::HashMap::new();
+    let mut initialized = false;
+    let r0 = transition_run(Running, "claude");
+    detect_agent_terminal_transitions(
+        std::iter::once((Some("wt"), &r0)),
+        &mut seen,
+        &mut initialized,
+    );
+    let mut r1 = transition_run(Failed, "claude");
+    r1.result_text = Some(text.into());
+    r1.parent_run_id = step.then(|| "parent".to_string());
+    detect_agent_terminal_transitions(
+        std::iter::once((Some("wt"), &r1)),
+        &mut seen,
+        &mut initialized,
+    )
+}
+
+#[test]
+fn a_workflow_steps_stop_at_its_turn_limit_sends_no_notification() {
+    assert!(failed_with("turn_cap_reached: 100 turns", true).is_empty());
+    // Any other failure of a step's agent, and a stop of an agent run of its own, still do.
+    assert_eq!(failed_with("agent exited without result", true).len(), 1);
+    assert_eq!(failed_with("turn_cap_reached: 100 turns", false).len(), 1);
+}
+
 #[test]
 fn user_cancelled_agent_still_notifies() {
     let t = cancelled_with("Cancelled by user");

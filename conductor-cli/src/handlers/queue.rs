@@ -282,6 +282,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             fix_from_note,
             use_finished_run,
             after,
+            max_turns,
             actor,
         } => {
             let action = if close_as_fixed {
@@ -304,6 +305,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                     &ticket,
                     &request,
                     after.as_deref(),
+                    max_turns,
                     actor.caller(config)
                 )?
             )

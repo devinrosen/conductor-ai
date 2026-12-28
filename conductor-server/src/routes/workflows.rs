@@ -264,6 +264,11 @@ pub struct ResumeWorkflowRequest {
     pub restart: Option<bool>,
     /// Resume even if the usage admission check refuses; recorded on the run.
     pub force: Option<bool>,
+    /// The turn limit of step `from_step` in this run, for each of its attempts, ahead of the
+    /// step's `max_turns` in the `.wf` file and the config's. It needs `from_step`, an agent step,
+    /// and is at least 1; either refused is a 400. A resume without it gives the run's steps
+    /// their usual limits again. A queue item's run takes none: its retry does.
+    pub max_turns: Option<u32>,
 }
 
 /// A usage admission refusal as a 409 with `{error, admission}`; other errors
@@ -1150,9 +1155,9 @@ pub async fn dismiss_workflow_run(
     request_body(content = ResumeWorkflowRequest, description = "Resume parameters"),
     responses(
         (status = 202, description = "Workflow resume started, by the queue runner when the run is a queue item's", body = RunActionResponse),
-        (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
+        (status = 400, description = "The body is not valid JSON (text), or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step (an `ErrorResponse`)", body = String, content_type = "text/plain"),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
-        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `max_turns`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
         (status = 500, description = "A process still runs the run, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
@@ -1179,6 +1184,7 @@ pub async fn resume_workflow_endpoint(
         runtime: None,
         restart: req.restart.unwrap_or(false),
         force: req.force.unwrap_or(false),
+        max_turns: req.max_turns,
     };
     let accepted = (
         StatusCode::ACCEPTED,

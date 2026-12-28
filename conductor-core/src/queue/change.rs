@@ -29,7 +29,7 @@ use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::{is_merge_after, runkon_option};
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status_with};
 use super::store::{not_found, Row, Stores};
-use super::watch::authorize::{agent_fix_marks, authorize, AgentAction};
+use super::watch::authorize::{agent_fix_marks, authorize, check_turn_limit_retry, AgentAction};
 use super::{
     find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
     CheckState, PauseRequest, Placement, QueueItem, QueuePause, QueuePlace, Skipped,
@@ -460,36 +460,77 @@ pub fn retry_item(
     retry_item_after(conn, spec, request, closer, None, caller)
 }
 
-/// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
-/// queue item `after` names to merge: the item becomes `pending`, and the runner applies the
-/// retry once that item is done ([`super::after`]).
-pub fn retry_item_after(
+/// What a retry takes beside its request, as [`ResumeOptions`](super::ResumeOptions) holds a
+/// resume's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetryOptions<'a> {
+    /// `queue retry --after` (#3877): the retry waits for the queue item this names to merge. The
+    /// item becomes `pending`, and the runner applies the retry once that item is done
+    /// ([`super::after`]).
+    pub after: Option<&'a str>,
+    /// `queue retry --from-step <step> --max-turns N` (#4089): the step the run resumes from gets
+    /// a limit of N turns, for each of its attempts in that run, ahead of the `.wf` file's and
+    /// the config's. It needs a resume from a step that the request names, and that step must be
+    /// an agent step of the run; `0` is refused. A retry without it gives the run's steps their
+    /// usual limits again.
+    pub max_turns: Option<u32>,
+}
+
+impl<'a> RetryOptions<'a> {
+    /// A retry that waits for the item `after` names.
+    pub fn after(after: &'a str) -> Self {
+        RetryOptions {
+            after: Some(after),
+            max_turns: None,
+        }
+    }
+
+    /// A retry with a limit of `max_turns` for its step.
+    pub fn max_turns(max_turns: u32) -> Self {
+        RetryOptions {
+            after: None,
+            max_turns: Some(max_turns),
+        }
+    }
+}
+
+impl<'a> From<Option<&'a str>> for RetryOptions<'a> {
+    fn from(after: Option<&'a str>) -> Self {
+        RetryOptions {
+            after,
+            max_turns: None,
+        }
+    }
+}
+
+/// [`retry_item`], with `options`.
+pub fn retry_item_after<'a>(
     conn: &Connection,
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: impl Into<RetryOptions<'a>>,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_after_at(conn, spec, request, closer, after, Utc::now(), caller)
+    retry_item_after_at(conn, spec, request, closer, options, Utc::now(), caller)
 }
 
 /// [`retry_item_after`], made at `now`.
-pub fn retry_item_after_at(
+pub fn retry_item_after_at<'a>(
     conn: &Connection,
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: impl Into<RetryOptions<'a>>,
     now: DateTime<Utc>,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_loaded_at(
+    retry_loaded(
         conn,
         &resolve_item(conn, spec)?,
         request,
         closer,
-        after,
+        options.into(),
         now,
         caller.into(),
     )
@@ -510,7 +551,15 @@ pub fn retry_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request, closer, None, caller.into())
+    retry_loaded(
+        conn,
+        &item,
+        request,
+        closer,
+        RetryOptions::default(),
+        Utc::now(),
+        caller.into(),
+    )
 }
 
 /// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
@@ -523,24 +572,18 @@ pub(super) fn retry_loaded(
     item: &QueueItem,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
-    caller: Caller,
-) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, item, request, closer, after, Utc::now(), caller)
-}
-
-/// [`retry_loaded`], made at `now`.
-pub(super) fn retry_loaded_at(
-    conn: &Connection,
-    item: &QueueItem,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: RetryOptions<'_>,
     now: DateTime<Utc>,
     caller: Caller,
 ) -> Result<RetryOutcome> {
+    let RetryOptions { after, max_turns } = options;
     // Before anything is read or written for the retry, so a refusal changes nothing (#3999).
     authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Retry, now)?;
+    // An agent's retry of an item stopped at its turn limit has rules of its own (#4089).
+    let turn_limit_retry = check_turn_limit_retry(conn, &caller, item, now)?;
+    if let Some(n) = max_turns {
+        check_max_turns(conn, item, request, n)?;
+    }
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
     let option = runkon_option(action, step.as_deref(), item.workflow_run_id.as_deref());
@@ -555,7 +598,31 @@ pub(super) fn retry_loaded_at(
         (RetryAction::Resume, None, Some(run)) => tree_is_held(conn, run, now)?,
         _ => false,
     };
-    let ops = command_at(conn, Some(item), Some(action), now)?;
+    // The run's turn limits, written before the retry is stored (#4089): the runner is another
+    // process and can start the resumed step as soon as it is. Finishing the retry leaves them. A
+    // retry that is refused puts back the limits it replaced.
+    let replaced = match item.workflow_run_id.as_deref() {
+        Some(run) => {
+            let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
+            let by = if caller.is_limited() {
+                crate::workflow::turn_limit::SET_BY_AGENT
+            } else {
+                crate::workflow::turn_limit::SET_BY_PERSON
+            };
+            let previous =
+                crate::workflow::turn_limit::give_retry_turns(conn, run, limit, by, now)?
+                    .map_err(unavailable)?;
+            Some((run, previous))
+        }
+        None => None,
+    };
+    let put_back = || {
+        if let Some((run, previous)) = &replaced {
+            crate::workflow::turn_limit::put_back_turns(conn, run, previous);
+        }
+    };
+    let ops = command_at(conn, Some(item), Some(action), now).inspect_err(|_| put_back())?;
+    ops.keep_turn_limit();
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
         // after it merged the new base into the worktree.
@@ -568,8 +635,19 @@ pub(super) fn retry_loaded_at(
         ),
         None => ops.retry(&item.id, Some(option), now),
     };
-    retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
-    record_retry(conn, item, action, target.as_ref(), caller.actor, now);
+    if let Err(e) = retried {
+        put_back();
+        return Err(not_retried(item, action, issue_closed, e));
+    }
+    record_retry(
+        conn,
+        item,
+        action,
+        target.as_ref(),
+        caller.actor,
+        turn_limit_retry,
+        now,
+    );
     if let Some(made) = ops.made() {
         after_retried(conn, &made)?;
     }
@@ -582,23 +660,72 @@ pub(super) fn retry_loaded_at(
         after_done: target.as_ref().is_some_and(|target| target.state.is_done()),
         after: target.map(|target| target.label()),
         run_was_live,
+        max_turns,
     })
 }
 
+/// Refuse a `--max-turns` of `max_turns` that doesn't fit `request` on `item` (#4089), before
+/// anything is written: it goes with a resume from a step the request names, that step is an
+/// agent step of the item's run, and it is at least 1.
+fn check_max_turns(
+    conn: &Connection,
+    item: &QueueItem,
+    request: &RetryRequest,
+    max_turns: u32,
+) -> Result<()> {
+    use crate::workflow::turn_limit;
+
+    let step = match request {
+        RetryRequest::Resume(step) => step.as_deref(),
+        RetryRequest::Default => None,
+        other => {
+            return Err(unavailable(format!(
+                "--max-turns goes with a resume from a step (--from-step), not with {}",
+                retry_request_words(other)
+            )))
+        }
+    };
+    let checked = match item.workflow_run_id.as_deref() {
+        Some(run) => turn_limit::check_max_turns_for_run(conn, run, step, max_turns)?,
+        None => turn_limit::check_max_turns(None, step, max_turns),
+    };
+    checked.map_err(unavailable)
+}
+
+/// What a retry asks for, in the words of its flag.
+fn retry_request_words(request: &RetryRequest) -> &'static str {
+    match request {
+        RetryRequest::Default | RetryRequest::Resume(_) => "a resume",
+        RetryRequest::MergeAgain => "a merge again",
+        RetryRequest::StartOver => "--start-over",
+        RetryRequest::CloseAsFixed => "--close-as-fixed",
+        RetryRequest::CheckAgain => "a check again",
+        RetryRequest::FixFromNote => "--fix-from-note",
+        RetryRequest::UseFinishedRun => "--use-finished-run",
+    }
+}
+
 /// Record `actor`'s retry of `item` with `action`, which waits for `target` when there is one:
-/// the detail is the action, or `after:<ticket>` beside it.
+/// the detail is the action, or `after:<ticket>` beside it. A limited caller's retry of an item
+/// stopped at its turn limit (`turn_limit`) is marked as such (#4089), so it counts as the one an
+/// agent may make, also when it was recorded as a person's.
 fn record_retry(
     conn: &Connection,
     item: &QueueItem,
     action: RetryAction,
     target: Option<&QueueItem>,
     actor: Actor,
+    turn_limit: bool,
     now: DateTime<Utc>,
 ) {
-    let detail = match target {
+    let mut detail = match target {
         Some(target) => format!("{} after:{}", action.as_str(), target.label()),
         None => action.as_str().to_string(),
     };
+    if turn_limit {
+        detail.push(' ');
+        detail.push_str(super::watch::authorize::TURN_LIMIT_DETAIL);
+    }
     record_on_item(
         conn,
         actor,

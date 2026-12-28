@@ -128,7 +128,8 @@ fn retry_refusal(conn: &Connection, seen: &QueueItem) -> String {
         seen,
         &RetryRequest::StartOver,
         &NoClose,
-        None,
+        Default::default(),
+        chrono::Utc::now(),
         crate::queue::Actor::Person.into(),
     )
     .unwrap_err()

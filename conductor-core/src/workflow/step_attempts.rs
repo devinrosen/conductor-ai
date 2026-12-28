@@ -276,7 +276,7 @@ pub fn step_attempts_from_snapshot(
 }
 
 /// The run's recorded definition, or `None` when it has none or it doesn't parse.
-fn load_run_definition(conn: &Connection, run_id: &str) -> Result<Option<WorkflowDef>> {
+pub(crate) fn load_run_definition(conn: &Connection, run_id: &str) -> Result<Option<WorkflowDef>> {
     Ok(run_definition_snapshot(conn, run_id)?.and_then(|snap| parse_definition(run_id, &snap)))
 }
 
