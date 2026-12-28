@@ -259,7 +259,10 @@ fn a_refused_retry_puts_back_the_turn_limits_it_replaced() {
         Actor::Person.into(),
     )
     .unwrap_err();
-    assert!(matches!(err, ConductorError::QueueRetryRefused(_)), "{err:?}");
+    assert!(
+        matches!(err, ConductorError::QueueRetryRefused(_)),
+        "{err:?}"
+    );
     assert_eq!(step_turn_limits(&f.conn, &run).unwrap(), limits);
 }
 
