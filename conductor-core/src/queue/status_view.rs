@@ -79,17 +79,6 @@ impl ResolvedFilter {
             && self.base.as_deref().is_none_or(|b| b == base)
     }
 
-    /// Whether the entry is kept: in scope and, with `open`, not finished.
-    pub fn keeps(&self, e: &StatusEntry) -> bool {
-        self.keeps_place(&e.item.repo_slug, &e.item.base_branch)
-            && !(self.open && e.item.state.is_finished())
-    }
-
-    /// Leave out of `entries` what [`Self::keeps`] doesn't keep.
-    pub fn apply(&self, entries: &mut Vec<StatusEntry>) {
-        entries.retain(|e| self.keeps(e));
-    }
-
     /// Leave out of `entries` the items out of scope, finished or not.
     pub fn apply_place(&self, entries: &mut Vec<StatusEntry>) {
         entries.retain(|e| self.keeps_place(&e.item.repo_slug, &e.item.base_branch));
@@ -178,7 +167,7 @@ impl StatusView {
             handling: &handling,
             agent_may: &agent_may,
         };
-        self.json(conn, entries, &parts, now)
+        self.json_kept(conn, &entries, hidden, &parts, now)
     }
 
     /// The status JSON of `entries`, as the view shows it. With nothing asked for it is
@@ -192,11 +181,24 @@ impl StatusView {
         now: DateTime<Utc>,
     ) -> Result<Value> {
         let hidden = self.keep(&mut entries);
+        self.json_kept(conn, &entries, hidden, parts, now)
+    }
+
+    /// [`Self::json`] for `entries` that [`Self::keep`] already filtered, with the `hidden` count
+    /// it returned.
+    fn json_kept(
+        &self,
+        conn: &Connection,
+        entries: &[StatusEntry],
+        hidden: usize,
+        parts: &StatusParts<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
         let mut json = if self.brief {
-            status_brief_json(&entries, parts.runner, parts.watch_mode, now)
+            status_brief_json(entries, parts.runner, parts.watch_mode, now)
         } else {
             status_json_with(
-                &entries,
+                entries,
                 parts.runner,
                 parts.watch_mode,
                 parts.handling,

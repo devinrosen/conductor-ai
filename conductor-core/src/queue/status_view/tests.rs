@@ -117,7 +117,11 @@ fn mixed() -> Vec<StatusEntry> {
 fn kept(conn: &Connection, config: &Config, filter: StatusFilter) -> Vec<(String, String, bool)> {
     let resolved = filter.resolve(conn, config).unwrap();
     let mut entries = mixed();
-    resolved.apply(&mut entries);
+    let view = StatusView {
+        filter: resolved,
+        ..StatusView::default()
+    };
+    view.keep(&mut entries);
     entries
         .iter()
         .map(|e| {
@@ -427,4 +431,28 @@ fn the_count_of_hidden_finished_items_follows_the_scope() {
     let json = parts_json(&conn, &view, mixed(), &RunnerStatus::default());
     assert_eq!(json["finished_hidden"], 8);
     assert_eq!(json["items"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn keep_drops_finished_items_in_brief_and_counts_them() {
+    let (conn, config) = repos();
+    let resolved = StatusFilter::default().resolve(&conn, &config).unwrap();
+    let all = mixed();
+    let finished = all.iter().filter(|e| e.item.state.is_finished()).count();
+    assert!(finished > 0);
+    let brief = StatusView {
+        filter: resolved.clone(),
+        brief: true,
+        count_hidden: true,
+    };
+    let mut entries = all.clone();
+    assert_eq!(brief.keep(&mut entries), finished);
+    assert_eq!(entries.len(), all.len() - finished);
+    let mut entries = all.clone();
+    let full = StatusView {
+        filter: resolved,
+        ..StatusView::default()
+    };
+    assert_eq!(full.keep(&mut entries), 0);
+    assert_eq!(entries.len(), all.len());
 }
