@@ -195,6 +195,52 @@ fn every_waiting_gate_has_its_run_and_step() {
     );
 }
 
+/// `json` with the times that depend on the clock of the read set to 0: two reads a moment
+/// apart differ only in them.
+fn mask_clock(json: &Value) -> Value {
+    match json {
+        Value::Array(items) => items.iter().map(mask_clock).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                let masked = match key.as_str() {
+                    "running_secs" | "elapsed_secs" | "last_change_secs" if value.is_number() => {
+                        json!(0)
+                    }
+                    _ => mask_clock(value),
+                };
+                (key.clone(), masked)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
+/// `conductor_queue_show` returns the JSON `conductor queue show --json` prints (#4515), for a
+/// gated item, a failed one and one held by its ready check; an unknown ticket is an error in
+/// both.
+#[test]
+fn mcp_queue_show_is_queue_show_json() {
+    let home = Home::new();
+    let mut mcp = Mcp::start(home.command());
+    for ticket in [fx::GATED, fx::FAILED, fx::NOT_READY] {
+        let cli = mask_clock(&home.queue_json(&["show", ticket, "--json"], 0));
+        let reply = mcp.call("conductor_queue_show", json!({"ticket": ticket}));
+        assert_eq!(reply["isError"], false, "{ticket}: {reply}");
+        let tool = mask_clock(&reply["content"][0]);
+        assert_eq!(cli, tool, "{ticket}");
+        assert!(cli["item"]["ticket_id"].is_string(), "{ticket}: {cli}");
+    }
+
+    home.command()
+        .args(["queue", "show", "alpha#404", "--json"])
+        .assert()
+        .failure();
+    let reply = mcp.call("conductor_queue_show", json!({"ticket": "alpha#404"}));
+    assert_eq!(reply["isError"], true, "{reply}");
+}
+
 /// `(golden, repo, exit code)` of each `queue wait` outcome. The last needs a stopped runner.
 const WAITS: [(&str, &str, i32); 6] = [
     ("gate-waiting", "alpha", 4),

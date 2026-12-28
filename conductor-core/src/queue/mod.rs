@@ -61,6 +61,8 @@
 //! #3998). It writes only which slow and stalled steps and which usage hold it has reported.
 //! `cost` is what an item has cost, for `queue status` and the wait's cap (#3998).
 //!
+//! [`show`] gives everything about one item in one read (#4515): its status, what it waits for,
+//! why it failed, its running steps, its review and the commands that can come next. It only reads.
 //! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
 //! [`trends`] compares the finished milestones: each ticket's cost and where its time went, the
 //! time of each step, and the steps that failed on their own (#4383).
@@ -133,6 +135,7 @@ pub(crate) mod run_ops;
 pub mod run_wait;
 pub mod runkon;
 pub mod runner;
+pub mod show;
 pub mod status_view;
 pub mod step_pools;
 pub(crate) mod store;
@@ -213,6 +216,7 @@ pub use run_ops::{
 };
 pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunPage};
 pub use runner::{DiskHold, RunnerStatus};
+pub use show::{format_show, show_item, show_json, QueueShow};
 pub use status_view::{BriefItem, ResolvedFilter, StatusFilter, StatusParts, StatusView};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_done_since, list_live_items, live_item_for_ticket,
@@ -2279,9 +2283,7 @@ impl QueueStatus {
         handling: &std::collections::HashMap<String, watch::AgentHandling>,
     ) -> Self {
         for item in &mut self.items {
-            if item.person_request.is_some() {
-                item.agent_handling = handling.get(&item.id).cloned();
-            }
+            item.set_agent_handling(handling);
         }
         self
     }
@@ -2293,12 +2295,28 @@ impl QueueStatus {
         agent_may: &std::collections::HashMap<String, watch::AgentMay>,
     ) -> Self {
         for item in &mut self.items {
-            item.agent_may = agent_may.get(&item.id).cloned();
-            if let Some(gate) = &mut item.waiting_gate {
-                gate.agent_may = item.agent_may.clone();
-            }
+            item.set_agent_may(agent_may);
         }
         self
+    }
+}
+
+impl QueueStatusItem {
+    /// Set the handling of the item's request from `handling`, by item ID (#4473), as
+    /// [`QueueStatus::with_agent_handling`] does for each item: left unset without a request.
+    pub(crate) fn set_agent_handling(&mut self, handling: &HashMap<String, watch::AgentHandling>) {
+        if self.person_request.is_some() {
+            self.agent_handling = handling.get(&self.id).cloned();
+        }
+    }
+
+    /// Set whether an agent may answer the item's request from `agent_may`, by item ID (#4514),
+    /// on the item and its waiting gate, as [`QueueStatus::with_agent_may`] does for each item.
+    pub(crate) fn set_agent_may(&mut self, agent_may: &HashMap<String, watch::AgentMay>) {
+        self.agent_may = agent_may.get(&self.id).cloned();
+        if let Some(gate) = &mut self.waiting_gate {
+            gate.agent_may = self.agent_may.clone();
+        }
     }
 }
 

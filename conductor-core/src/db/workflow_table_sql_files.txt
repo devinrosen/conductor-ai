@@ -124,6 +124,7 @@ conductor-core/src/queue/runkon/host_tests/prepares.rs
 conductor-core/src/queue/runkon/host_tests/retries.rs
 conductor-core/src/queue/runkon/host_tests/ticket_runs.rs
 conductor-core/src/queue/runner.rs
+conductor-core/src/queue/show/tests.rs
 conductor-core/src/queue/step_pools.rs
 conductor-core/src/queue/test_setters.rs
 conductor-core/src/queue/tests.rs

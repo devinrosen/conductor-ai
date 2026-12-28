@@ -54,6 +54,9 @@ matches is `handed_off` once approved: finished for the queue, its PR left for a
 - `conductor queue branch-suites <repo> --base <branch> [--run | --accept] [--json]` shows the
   device suites of a base branch, runs them again or accepts their failure (see
   [Device suites on the base branch](#device-suites-on-the-base-branch)).
+- `conductor queue show <ticket> [--json]` shows everything about one item: its state, what it
+  waits for, why it failed, the running steps, its review and the commands that can come next.
+  It only reads (see [Showing one item](#showing-one-item)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
   admission hold, the last error) above the items. A refused merge's hold shows on the
@@ -399,6 +402,59 @@ milestone <title>`; JSON `milestone_mismatch`), not moved: remove it and add it 
 waits, `queue status` says `install conductor <version>, then \`conductor queue run\``, and
 `queue.needs_conductor` fires once. After installing it, `conductor queue run` on that version
 starts the items.
+
+## Showing one item
+
+`conductor queue show <ticket>` and the MCP tool `conductor_queue_show` give everything about one
+queue item in one call (#4515), so that nobody has to put it together from `queue status`,
+`workflow run-show` one nested run at a time and `workflow review-show`. `<ticket>` takes the
+forms `queue retry` takes: `<repo>#<n>`, a bare number, a ticket ULID or a queue item ID. An
+unknown or ambiguous ticket is an error, as there.
+
+The text has these sections, in this order, and leaves out the ones that don't apply:
+
+1. **The state** in one line: the ticket and title, the state in the word `queue status`'s STATE
+   column shows, the base branch, the PR, the run and the cost; then the `display` label and the
+   WAITS ON text.
+2. **What it waits for:** the ready check's questions in full; or the gate with its run ID, step
+   ID, the runs from the item's run down to the one with the gate, its whole prompt and whether an
+   agent may answer it (`agent_may`); or the blockers, the item a `retry --after` or a merge hold
+   waits for, and the release it waits to ship; else the WAITS ON text.
+3. **Why it failed:** each run from the one that failed (the ticket run, or the `prepare-merge` or
+   merge run of a failed merge) down to the run of the failed step, and that step's error.
+4. **The running steps:** each run from the item's live run down to the deepest one, with the step
+   at work in it and how long it has run.
+5. **The review:** the newest finished review in the item's runs, with its verdict, the commit and
+   each blocking finding's file, line and text.
+6. **Next:** the commands that can come next, the recommended one first: the retry options, the
+   gate's `gate-approve` and `gate-reject` with its run and step IDs, or `queue answer`, `queue
+   recheck` and `queue approve` for a held ticket, or `queue approve` for a sign-off. When no agent
+   may answer the item now, the heading says `(a person's)`.
+
+The text cuts only the error, at 4,000 characters, and says how many more there are. The
+questions and the prompt are never cut.
+
+`--json` and `conductor_queue_show` return the same JSON, built by the same function, with
+nothing cut:
+
+- `shown_state`: the STATE word.
+- `item`: the item exactly as `queue status --json` has it, with `agent_handling` and
+  `agent_may`.
+- `waits`: `null`, or an object whose `kind` is `check` (`questions`, `note`, `run_id`), `gate`
+  (`path` of `{run_id, workflow}` from the item's run down, `run_id`, `step_id`, `step_name`,
+  `gate_type`, `prompt`, `waiting_since`, `agent_may`), `blockers` (`waiting_on`, `after`,
+  `release`) or `other` (`detail`).
+- `failure`: `null`, or `chain` (each level's `run_id`, `workflow`, `step_name` and
+  `child_run_id`) and the whole `error`: the failed step's error, else its result, else the
+  error of the run that ended without a failed step.
+- `running`: each level's `run_id`, `workflow`, `step_id`, `step_name`, `role`, `started_at` and
+  `running_secs`; empty when nothing runs.
+- `review`: `null`, or the review as `workflow wait` gives it (`run_id`, `pr_number`, `commit`,
+  `approved`, `event`, `blocking`).
+- `next`: each command with what it `does` and whether it is `recommended`.
+
+It is read only: it reads the local database and records nothing. Unlike `queue status`, it
+doesn't ask GitHub whether blockers merged, so the blockers are as the runner last stored them.
 
 ## Showing an item: stage and display
 

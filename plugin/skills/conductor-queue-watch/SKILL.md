@@ -132,12 +132,14 @@ Several items can need a person at once (a gate goes first in `outcome`, but `it
 
 ## Handling each event
 
+**Start with `conductor_queue_show`** for a gate, a failed item and a held ticket: one call with the `ticket` (`queue show <ticket> --json`) gives everything about the item, with nothing cut. `waits` has the ready check's questions in full, or the gate's `prompt`, `run_id`, `step_id`, `agent_may` and the `path` of runs down to it. `failure` has each run from the one that failed down to the failed step (`chain`) and that step's whole `error`. `running` has the step at work in each run, `review` the newest finished review's verdict, `commit` and `blocking` findings, and `next` the commands that can come next with the IDs filled in. Use it instead of putting the item together from `conductor_queue_status`, `conductor_get_run` and `conductor_get_review`. It only reads the database: it asks GitHub nothing (blockers are as the runner last stored them) and changes nothing.
+
 ### `gate_waiting`: a review gate
 
 An iterate-pr review stop, or a pushback on a finding, waits for a person.
 
 1. Read `waiting_gate.agent_may`. When `allowed` is false, leave it to the owner with its `reason`, and pass `--ignore` for it; read nothing more.
-2. Read the findings: `conductor_get_review` with the item's `run_id` (it resolves to the latest review). Read `waiting_gate.prompt`.
+2. Read the gate and the findings: `conductor_queue_show` with the ticket gives `waits.prompt` and the newest review's `review.blocking` (each finding's file, line and text). For the whole review, `conductor_get_review` with the item's `run_id` (it resolves to the latest review).
 3. Read the PR diff: `gh pr diff <n> --repo <owner>/<repo>`, and the code the findings name on the PR's branch.
 4. Check each blocking finding against the code. Then answer the gate with `waiting_gate.run_id` and `waiting_gate.step_id`:
    - **Approve** with `conductor_approve_gate` when the findings are wrong, already handled or not worth another round.
@@ -148,7 +150,7 @@ An iterate-pr review stop, or a pushback on a finding, waits for a person.
 The merge asks a person: the review posted as a COMMENT and needs a sign-off, or a criterion only a person can check.
 
 1. Read `waiting_gate.agent_may` first. When `allowed` is false (a criterion only a person can check makes it so), leave it to the owner with its `reason` and pass `--ignore` for it, without reading the diff.
-2. Read `waiting_gate.prompt` and the PR diff.
+2. Read the gate's prompt in full (`waits.prompt` of `conductor_queue_show`) and the PR diff.
 3. If the criterion is one the owner keeps (a check on a device, say), it stays with the owner (see below).
 4. Otherwise, approve with `conductor_approve_gate` and tell the owner what you signed off on and why. Reject (`conductor_reject_gate` with a reason) only when the PR shouldn't merge: it fails the item.
 
@@ -156,7 +158,7 @@ The merge asks a person: the review posted as a COMMENT and needs a sign-off, or
 
 `parked_reason` says why; `parked_from` says whether the run (`run`) or the merge (`merge`) failed.
 
-1. Read the reason, and the failing step's log: `conductor_get_step_log` with the `run_id` and the step (`mode: "tail"`, or `"result"`).
+1. Read why: `conductor_queue_show` with the ticket gives each run of the failure (`failure.chain`, the failed step in the last one) and that step's whole `error`. For more, the failing step's log: `conductor_get_step_log` with that level's `run_id` and step (`mode: "tail"`, or `"result"`).
 2. Choose from `retry.options` and call `conductor_queue_retry` with `ticket` and that `action`:
    - `merge_again`: the merge failed, for example on a conflict with the base or a check that failed once. Runs verify-and-merge again.
    - `resume` with `from_step` (the recommended step, or another): the run can go on from where it stopped.
@@ -177,7 +179,7 @@ The run found the ticket already fixed (the text says `already fixed:`; `retry.o
 
 ### `parked` with cause `not_ready`: a ticket its ready check held
 
-`check.questions` lists what the check found unclear.
+`check.questions` lists what the check found unclear; `conductor_queue_show` with the ticket gives them in full (`waits.questions`), with the commands to answer, recheck or start it in `next`.
 
 1. Check each question's claim against the item's **base branch** (`git show origin/<base>:<path>`, `git grep … origin/<base>`), not the main checkout, which may be on another branch.
 2. If the owner's instructions let you answer: run `conductor_queue_answer` with the ticket and the answer as `body` (`conductor queue answer <ticket> --body-file <file>`). In one call it refuses a text that names a private registered repo, posts the comment with the `gh` account in use, syncs the issue with its "blocked by" links and their state, and checks the ticket again at once. Don't post with `gh issue comment` and recheck by hand.
@@ -251,6 +253,7 @@ The same steps work from the CLI:
 |---|---|
 | `conductor_queue_wait` (`exit_on`, `repo`, `ignore`, `since`, `cost_cap`) | `conductor queue wait --exit-on <events> [--repo <slug>] [--ignore <ticket>] [--since <cursor>] [--cost-cap <usd>] --json` |
 | `conductor_queue_status` (`brief`, `repo`, `base`) | `conductor queue status --json [--brief] [--repo <slug>] [--base <branch>]` |
+| `conductor_queue_show` (`ticket`) | `conductor queue show <ticket> --json` |
 | `conductor_queue_status`'s `watch_mode` | `conductor queue watch-mode` (read only: no mode argument) |
 | `conductor_queue_run` | `conductor queue run` |
 | `conductor_queue_retry` | `conductor queue retry <ticket>` (`merge_again`, `start_over`) |

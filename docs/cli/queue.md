@@ -10,6 +10,7 @@ Usage: conductor queue <COMMAND>
 Commands:
   add               Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
   status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item
+  show              Show everything about one queue item, in this order and leaving out what doesn't apply: its state with the base branch, PR and cost; what it waits for (the ready check's questions in full, the gate's prompt, run ID and step ID and whether an agent may answer it, or the blockers); why it failed (each run from the item's run down to the failed step, and that step's error); the step at work in each run from the item's run down; its newest review's verdict, commit and blocking findings; and the commands that can come next. Read only: it reads the local database, doesn't ask GitHub (blockers are as the runner last stored them) and records nothing. The text cuts the error at 4,000 characters
   wait              Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps and which usage hold it has reported, and the wait itself: who started it, what it covers and ignores, and when it returned
   milestone-report  Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
   recap             Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
@@ -126,6 +127,25 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## conductor queue show
+
+```text
+Show everything about one queue item, in this order and leaving out what doesn't apply: its state with the base branch, PR and cost; what it waits for (the ready check's questions in full, the gate's prompt, run ID and step ID and whether an agent may answer it, or the blockers); why it failed (each run from the item's run down to the failed step, and that step's error); the step at work in each run from the item's run down; its newest review's verdict, commit and blocking findings; and the commands that can come next. Read only: it reads the local database, doesn't ask GitHub (blockers are as the runner last stored them) and records nothing. The text cuts the error at 4,000 characters
+
+Usage: conductor queue show [OPTIONS] <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+      --json
+          Output JSON, with nothing cut: `shown_state`, `item` (the item as `queue status --json` has it), `waits`, `failure`, `running`, `review` and `next`. The same as the MCP tool `conductor_queue_show`
+
+  -h, --help
+          Print help
 ```
 
 ## conductor queue wait
