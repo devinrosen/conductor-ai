@@ -9,7 +9,7 @@ Usage: conductor queue <COMMAND>
 
 Commands:
   add               Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
-  status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+  status            Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item
   wait              Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs more than --cost-cap, a step takes longer than usual (slow) or stopped making progress (stalled), the runner holds new starts for the usage limit, nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps and which usage hold it has reported, and the wait itself: who started it, what it covers and ignores, and when it returned
   milestone-report  Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
   recap             Show what happened since a time: the items that merged and what their runs cost, the items that need a person now, what agents did (gate answers, approvals, retries, fixing marks and rechecks, with their notes), the other events the database keeps, and the cost and run time of the window. Reads only the database
@@ -90,16 +90,28 @@ Options:
 ## conductor queue status
 
 ```text
-Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`. `--repo` and `--base` show only some items, and `--brief` one line per unfinished item
 
 Usage: conductor queue status [OPTIONS]
 
 Options:
       --json
-          Output JSON: every item, never with color. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when
+          Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or `--brief` leaves some out. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when. The `runner` object and `watch_mode` are in every form
 
       --all
-          Show finished (merged, closed and cancelled) items too; `--json` always has them
+          Show finished (merged, closed and cancelled) items too; `--json` has them unless `--open` or `--brief` is given
+
+      --repo <SLUG>
+          Only the items of this repo; repeat for more repos. `in_flight` and the branch suites follow it. An unknown repo is an error [default: every repo]
+
+      --base <BRANCH>
+          Only the items with this base branch, such as `release/1.2.0`. A base with no items gives an empty list
+
+      --open
+          With `--json`, leave out the finished (merged, closed, handed_off and cancelled) items; the text form already does
+
+      --brief
+          One line per unfinished item: place, ticket, state, the current step and its time, and the reason or question cut to 120 characters. With `--json`, the runner, `watch_mode`, `in_flight` and per item `ticket`, `state`, `base_branch`, `pr`, `run_id`, `step`, `step_secs`, `needs_person`, `reason` and `cost_usd`
 
       --color <WHEN>
           When to color the state. `auto` colors only a terminal and honors `NO_COLOR`; `always` and `never` override both
@@ -138,6 +150,9 @@ Options:
       --ignore <TICKET>
           Don't end the wait for what this ticket needs a person for now: its open gate, its failure or sign-off, or its ready-check hold (repeat for more tickets). `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. Anything else it needs a person for later ends the wait
 
+      --since <CURSOR>
+          Don't end the wait for what an earlier result reported while it stays the same: pass that result's `cursor` from the JSON. A cursor that can't be read is an error: start without --since
+
       --json
           Print the result as JSON
 
@@ -157,7 +172,7 @@ Exit codes:
   10 disk_hold: the runner starts nothing new until there is free disk space (`[queue] min_free_disk_gb`); runs in flight go on, and nothing needs doing if space frees itself
   11 branch_suites_failed: the device suites of `[queue.branch_suites]` failed twice on a base branch, so the queue merges nothing more into it; `conductor queue branch-suites <repo> --base <branch>` runs them again (`--run`) or accepts the failure (`--accept`)
 
-A gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`), such as a known ticket with no queue item any more (removed, or merged outside the queue). A wait an agent started (the MCP tool, or the CLI under `CLAUDECODE=1`) watches the queue for the notices: a request it covers that the watch mode and the repo's `[queue.agent]` let an agent act on is in an agent's hands while the wait runs and for `[queue] agent_minutes` (default 15) after it returned, but no longer than that from when the request began to wait unless a `queue fixing` mark lasts. Then its owner is told (`needs_you.waiting`), and at once for a ticket given to `--ignore`. A wait a person started never counts. Any other exit code is an error, such as an unknown repo, or a ticket to ignore that conductor doesn't know, a bare number that matches no queue item or a ticket outside `--repo`.
+A gate goes before a failed item when there are both; the output lists them all. Both go before an item over the cost cap, which goes before a stalled or slow step, which goes before a usage hold, which goes before a held base branch, which goes before a disk space hold. A held base branch makes every wait return, as a failed item does, until a person lifts the hold. An item over the cap is only reported, never stopped, and it makes the next wait return at once too, as a failed item does, until it is retried, removed or the cap is raised. A usage hold is reported once per reset time, whoever waits: a later hold with the same reset time doesn't end the wait. A disk space hold is reported once per hold, whoever waits. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first, or pass `--ignore`. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). A ticket edited while its ready check ran (`settling` in `queue status`) doesn't end the wait either: the runner checks it again once its edits settle, and only a re-check that holds it as not ready ends the wait (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. `--ignore <ticket>` is for an item that waits for its owner while others go on: its present gate, failure or hold doesn't end the wait and doesn't count as left to run, but another gate, or a failure after it ran again, does end it, and so does a slow or stalled step. Every outcome lists the ignored items that still wait (`ignored` in the JSON), and names the ones that needed nobody when the wait started (`nothing_to_ignore`), such as a known ticket with no queue item any more (removed, or merged outside the queue). Every result has a `cursor` in the JSON: `--since <cursor>` on the next wait doesn't end it for what that result reported while it stays the same (the same gate, failure, ready-check hold, item over the cap or held base branch), but anything that changed since does, at once. Those items are listed after the new ones (`seen` in the JSON) and don't count as left to run, and unlike `--ignore` they stay in the waiting agent's hands. A wait an agent started (the MCP tool, or the CLI under `CLAUDECODE=1`) watches the queue for the notices: a request it covers that the watch mode and the repo's `[queue.agent]` let an agent act on is in an agent's hands while the wait runs and for `[queue] agent_minutes` (default 15) after it returned, but no longer than that from when the request began to wait unless a `queue fixing` mark lasts. Then its owner is told (`needs_you.waiting`), and at once for a ticket given to `--ignore`. A wait a person started never counts. Any other exit code is an error, such as an unknown repo, or a ticket to ignore that conductor doesn't know, a bare number that matches no queue item or a ticket outside `--repo`, or a cursor that can't be read.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json

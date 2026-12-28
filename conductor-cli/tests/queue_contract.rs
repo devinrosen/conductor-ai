@@ -233,7 +233,8 @@ fn queue_wait_json() {
         "--timeout",
         "0",
     ];
-    let ignored = home.queue_json(&args, 2);
+    let mut ignored = home.queue_json(&args, 2);
+    redact_cursor(&mut ignored);
     goldens.check(
         "wait-ignored",
         "conductor queue wait --json (ignored)",
@@ -245,8 +246,9 @@ fn queue_wait_json() {
             fx::stop_runner_at(&home.conn, home.now);
         }
         let args = ["wait", "--json", "--repo", repo, "--timeout", "0"];
-        let json = home.queue_json(&args, code);
+        let mut json = home.queue_json(&args, code);
         assert_eq!(json["outcome"], name.replace('-', "_"));
+        redact_cursor(&mut json);
         goldens.check(
             &format!("wait-{name}"),
             &format!("conductor queue wait --json ({name})"),
@@ -257,6 +259,14 @@ fn queue_wait_json() {
     goldens.finish();
     let seen: Vec<&Value> = seen.iter().collect();
     assert_every_field_seen("conductor queue wait --json", &seen, &unset_in_wait());
+}
+
+/// Check that the wait result `json` has a cursor (#4517), and put `<cursor>` in its place: it
+/// holds IDs and times that change from run to run.
+fn redact_cursor(json: &mut Value) {
+    let cursor = json["cursor"].as_str().unwrap_or_default();
+    assert!(cursor.starts_with("c1.") && cursor.len() > 3, "{json}");
+    json["cursor"] = json!("<cursor>");
 }
 
 /// `json` is the `usage_hold` outcome of the fixture's usage hold.
@@ -290,20 +300,23 @@ fn mcp_queue_status_and_wait() {
     let held = mcp.call(WAIT, json!({"repo": "gamma", "timeout_secs": 0}));
     assert_usage_hold(&held["content"][0]);
     let args = json!({"repo": ["beta", "gamma"], "ignore": IGNORED, "timeout_secs": 0});
-    let ignored = mcp.call(WAIT, args);
+    let mut ignored = mcp.call(WAIT, args);
+    redact_cursor(&mut ignored["content"][0]);
     goldens.check("mcp-wait-ignored", &surface(WAIT, "ignored"), &ignored);
     let mut waits = vec![ignored["content"][0].clone()];
     for (name, repo, _) in WAITS {
         if name == "runner-gone" {
             fx::stop_runner_at(&home.conn, home.now);
         }
-        let reply = mcp.call(WAIT, json!({"repo": repo, "timeout_secs": 0}));
+        let mut reply = mcp.call(WAIT, json!({"repo": repo, "timeout_secs": 0}));
+        redact_cursor(&mut reply["content"][0]);
         goldens.check(&format!("mcp-wait-{name}"), &surface(WAIT, name), &reply);
         waits.push(reply["content"][0].clone());
     }
     // Over the longest timeout a client without a progress token gets.
-    let capped = mcp.call(WAIT, json!({"repo": "beta", "timeout_secs": 100_000}));
+    let mut capped = mcp.call(WAIT, json!({"repo": "beta", "timeout_secs": 100_000}));
     assert!(capped["content"][0]["note"].is_string(), "{capped}");
+    redact_cursor(&mut capped["content"][0]);
     goldens.check("mcp-wait-capped", &surface(WAIT, "capped"), &capped);
     goldens.finish();
 

@@ -120,11 +120,14 @@ Some criteria need a tree other than HEAD's to prove: an inserted compile error,
 
 1. Build the branch in this worktree first (step 4 does), so the output you copy is HEAD's.
 2. Add the probe as a detached worktree under `$TMPDIR`; don't clone the repo, since a worktree shares its object store: `probe=$(mktemp -d "${TMPDIR:-/tmp}/probe.XXXXXX")/tree; git worktree add --detach "$probe" HEAD`.
-3. Read `probe_copy` in the `[acceptance]` table of `.conductor/verify.toml`: a list of paths relative to the repo root, such as `["target"]`. Copy each listed path that exists in this worktree to the same relative path in the probe, before the probe's first build and before you change anything there:
-   - macOS: `cp -c -R -p <this worktree>/<path> "$probe/<path>"` (an APFS clone, close to free);
-   - elsewhere: `cp -R -p --reflink=auto <src> <dst>`, or `cp -R -p <src> <dst>` where `--reflink` isn't supported.
+3. Warm the probe with this worktree's build output, before the probe's first build and before you change anything there. Never copy it yourself with `cp`: on a file system that can't clone, a copy of a build folder takes many minutes and can fill the disk.
+{{#if probe_copy_script}}
+   Run `bash {{probe_copy_script}} "$(pwd)" "$probe"` from this worktree's root (a path that doesn't end in `.sh` is a repo's override in another language: run `{{probe_copy_script}} "$(pwd)" "$probe"` itself). It reads `probe_copy` in the `[acceptance]` table of `.conductor/verify.toml` and clones each listed path into the probe, only where the file system can clone. Read its lines: `probe-copy: <path> cloned` is warm; a `not copied` line means that path builds from nothing in the probe, which is expected, not a defect. When it exits non-zero, copy nothing: the probe builds from nothing.
+{{else}}
+   No `probe_copy_script` was given to this run, so copy nothing: the probe builds from nothing.
+{{/if}}
 
-   Keep `-p`: the copy keeps the output's modification times, so the probe's checked-out sources, newer than it, still rebuild, and only output built from outside the checkout (registry dependencies) is reused. Create the destination's parent folder first. Copy into the probe only, never back, and never point the probe's build at this worktree's folders (no `CARGO_TARGET_DIR` or DerivedData path aimed here): a probe build would overwrite this worktree's output. Without the file, the table or any entries, copy nothing; the probe builds from nothing, as before.
+   Copy into the probe only, never back, and never point the probe's build at this worktree's folders (no `CARGO_TARGET_DIR` or DerivedData path aimed here): a probe build would overwrite this worktree's output.
 4. Then make the change in the probe (an edit, `git checkout <rev> -- <paths>`, `git revert --no-commit <sha>`), and build and run there.
 5. When done, even after a failure, remove it: `git worktree remove --force "$probe"`, then `rm -rf` its temp folder and run `git worktree prune`.
 

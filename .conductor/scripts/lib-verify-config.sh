@@ -99,9 +99,10 @@
 #                                  # (vc_fix_checks) that reproduces each failure it fixed.
 #                                  # false: it runs nothing (for a slow build)
 #   [acceptance]                   # the verify-acceptance agent (#4194), in either mode;
-#   probe_copy = ["target"]        # needs conductor 0.37.3+. Build output the agent copies
-#                                  # from the worktree into a probe worktree (one it adds to
-#                                  # build a changed tree) before the probe's first build.
+#   probe_copy = ["target"]        # needs conductor 0.37.3+. Build output probe-copy.sh clones,
+#                                  # where the file system can (#4563), from the worktree into
+#                                  # a probe worktree (one the agent adds to build a changed
+#                                  # tree) before the probe's first build.
 #                                  # Paths relative to the repo root; no `..`, globs or .git;
 #                                  # a trailing / is dropped. Default: none, copy nothing
 #   [[test_pattern]]               # review-pr's detect-removed-tests (#3986), in either mode:
