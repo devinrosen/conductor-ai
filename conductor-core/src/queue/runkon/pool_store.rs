@@ -631,7 +631,7 @@ mod tests {
         assert!(take(store, &agent, "r1").unwrap());
         let waiter = Holder::run("r2", "verify");
         store
-            .join(&agent, &waiter, 0, Some(Duration::minutes(5)), t0())
+            .join(&agent, &waiter, 0, None, t0())
             .unwrap();
     }
 
