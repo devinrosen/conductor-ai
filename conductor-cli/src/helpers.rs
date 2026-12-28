@@ -291,6 +291,20 @@ pub(crate) fn sync_repo(
     }
 }
 
+/// Read a file, or stdin for `-`. `what` names the text in the error ("the PR body").
+pub(crate) fn read_input(path: &std::path::Path, what: &str) -> anyhow::Result<String> {
+    use anyhow::Context;
+    if path == std::path::Path::new("-") {
+        let mut s = String::new();
+        io::Read::read_to_string(&mut io::stdin(), &mut s)
+            .with_context(|| format!("could not read {what} from stdin"))?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("could not read {what} from {}", path.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -472,19 +486,5 @@ mod tests {
         let s = "👋🌍🚀✨🎉";
         let result = truncate_str(s, 4);
         assert_eq!(result, "👋...");
-    }
-}
-
-/// Read a file, or stdin for `-`. `what` names the text in the error ("the PR body").
-pub(crate) fn read_input(path: &std::path::Path, what: &str) -> anyhow::Result<String> {
-    use anyhow::Context;
-    if path == std::path::Path::new("-") {
-        let mut s = String::new();
-        io::Read::read_to_string(&mut io::stdin(), &mut s)
-            .with_context(|| format!("could not read {what} from stdin"))?;
-        Ok(s)
-    } else {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("could not read {what} from {}", path.display()))
     }
 }
