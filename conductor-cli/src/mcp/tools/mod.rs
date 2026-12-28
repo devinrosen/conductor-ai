@@ -102,6 +102,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_retry",
     // Makes a check due.
     "conductor_queue_recheck",
+    // Posts a comment and reads the issue with `gh`, then makes a check due.
+    "conductor_queue_answer",
     // Writes the being-fixed mark.
     "conductor_queue_fixing",
     // `run` does git work in the base's worktree and starts a run; `accept` asks origin.
@@ -1419,6 +1421,35 @@ fn all_tools() -> Vec<Tool> {
             )]),
         ),
         Tool::new(
+            "conductor_queue_answer",
+            "Answer a queued ticket its ready check held as not ready (`check.state` `held` in \
+             conductor_queue_status), in one call: post `body` as a comment on its GitHub issue \
+             with the `gh` account in use, sync the issue (its \"blocked by\" links and the state \
+             of each blocker, and each blocker that is a synced ticket), then check it again as \
+             conductor_queue_recheck does. Use it instead of checking the text, posting the \
+             comment and rechecking one by one. Refused, posting nothing, for a ticket that isn't \
+             held as not ready (`queue_item_not_held`), one that isn't a GitHub issue \
+             (`queue_answer_not_github`), an empty body (`queue_answer_empty`), a body that names \
+             a private registered repo (reword it without the name and call again) and whatever \
+             conductor_queue_recheck refuses; needs `answer_holds`. If the sync or the check fails \
+             after the post, the comment stays: the error says it was posted and names the command \
+             to run next. Don't post it again. Same as `conductor queue answer`.",
+            schema_typed(&[
+                (
+                    "ticket",
+                    "string",
+                    "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                    true,
+                ),
+                (
+                    "body",
+                    "string",
+                    "The answer to post on the issue, in markdown",
+                    true,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_queue_fixing",
             "Mark a failed queue item as being fixed, with a short note, so it stops needing a \
              person: `needs_person` is false, it shows as waiting with the note (`being_fixed` \
@@ -2255,6 +2286,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_recheck" => queue::tool_queue_recheck(conductor, args),
+        "conductor_queue_answer" => queue::tool_queue_answer(conductor, args),
         "conductor_queue_branch_suites" => queue::tool_queue_branch_suites(conductor, args),
         "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),
         "conductor_queue_hold" => queue::tool_queue_hold(conductor, args),

@@ -112,6 +112,24 @@ pub fn recheck(
     Ok(outcome.message(runner.running))
 }
 
+/// `queue answer`: post the answer to a held ticket's questions, sync the ticket and check it
+/// again (the steps and refusals live in [`queue::answer_item`]). The one path the CLI and
+/// `conductor_queue_answer` share. Returns the message to print.
+pub fn answer(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    text: &str,
+    caller: impl Into<queue::Caller>,
+    github: &dyn queue::AnswerGithub,
+    visibility: &dyn conductor_core::private_names::VisibilitySource,
+) -> anyhow::Result<String> {
+    // Read first: once the comment is posted, only the answer's own errors may report a failure.
+    let runner = runner::runner_status(conn)?;
+    let outcome = queue::answer_item(conn, config, spec, text, caller, github, visibility)?;
+    Ok(outcome.message(runner.running))
+}
+
 /// `queue branch-suites <repo> --base <base>` (#4491) with `--run` or `--accept`: run the device
 /// suites of the base again, or lift its hold without a pass. The one path the CLI and
 /// `conductor_queue_branch_suites` share. Returns the message to print; `None` without an action,

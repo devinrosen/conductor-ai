@@ -132,7 +132,7 @@ impl Fixture {
 
     /// Write a minimal `qualify-ticket-comment` into alpha's checkout that declares `inputs`
     /// besides `ticket_id` (#3921, #4011).
-    fn write_check_def(&self, inputs: &[&str]) {
+    pub(super) fn write_check_def(&self, inputs: &[&str]) {
         let dir = self.alpha_dir.path().join(".conductor/workflows");
         std::fs::create_dir_all(&dir).unwrap();
         let extra: String = inputs
@@ -155,7 +155,7 @@ impl Fixture {
     }
 
     /// Hold the ticket runs, so that a checked ticket can be taken out before it starts.
-    fn hold_runs(&self) {
+    pub(super) fn hold_runs(&self) {
         let reset = self.now.get() + Duration::days(9);
         self.fake()
             .refuse
