@@ -58,7 +58,7 @@ use super::readiness::{
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
     apply_action, check_resumable, finished_run_offered, resume_step, retry_plan, unparked_labels,
-    RetryAction, RetryOutcome,
+    ResumePoint, RetryAction, RetryOutcome,
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{
@@ -504,8 +504,9 @@ fn retried(
     let mut view = row.view;
     let (action, mut step) = retry_made(&stored.phase, changed, fix_from_note);
     let action = taken_on(conn, &view, action, step.as_deref())?;
+    // A paused run keeps no step: it goes on where it paused (#4561).
     if action == RetryAction::Resume && step.is_none() {
-        step = resume_step(conn, &view)?;
+        step = resume_step(conn, &view)?.and_then(ResumePoint::into_step);
     }
     let outcome = match changed.after.as_ref().filter(|after| after.phase.is_none()) {
         Some(waits_for) => {
@@ -1069,7 +1070,7 @@ impl SettledQueue {
 
     /// This queue with the host reading it and checking changes at `now`, for a test.
     #[cfg(test)]
-    fn at(self, now: DateTime<Utc>) -> Self {
+    pub(in crate::queue) fn at(self, now: DateTime<Utc>) -> Self {
         SettledQueue {
             now: Some(now),
             ..self

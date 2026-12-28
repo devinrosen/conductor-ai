@@ -6775,7 +6775,7 @@
             "type": "string"
           },
           "from_step": {
-            "description": "The step `resume` resumes the run from.",
+            "description": "The step `resume` resumes the run from. `null` for a resume of a run paused at a step\nboundary, which goes on where it paused (#4561), a paused child run included.",
             "type": [
               "string",
               "null"
