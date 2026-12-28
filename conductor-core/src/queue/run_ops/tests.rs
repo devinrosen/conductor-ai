@@ -540,3 +540,121 @@ fn a_runner_resume_gives_the_message_for_the_person_instead_of_a_start() {
     let resumed = resume(&conn, "run1", &plain()).unwrap();
     assert_eq!(resumed.into_caller().unwrap().run_id, "run1");
 }
+
+/// A run tree for [`tree_hold`]: the root `run1`, and each of `children` (`(id, status)`) under it.
+/// Every run is set with `sql`, which may use `?1` for its id.
+fn tree(children: &[(&str, &str)]) -> Connection {
+    let conn = with_run("failed");
+    for (id, status) in children {
+        add_run(&conn, id, status);
+        crate::test_helpers::place_test_wf_run(&conn, id, Some("run1"), "w1");
+    }
+    conn
+}
+
+/// Set the run `id` with the SQL `set`.
+fn set_run(conn: &Connection, id: &str, set: &str) {
+    let sql = format!("UPDATE workflow_runs SET {set} WHERE id = ?1");
+    assert_eq!(conn.execute(&sql, [id]).unwrap(), 1);
+}
+
+/// `owner_token` and `lease_until` of an engine whose lease runs out `secs` after [`t0`], and an
+/// `ended_at` of `ended_ago` seconds before it.
+fn ended_under_lease(secs: i64, ended_ago: i64) -> String {
+    format!(
+        "owner_token = 'old-engine', lease_until = '{}', ended_at = '{}'",
+        (t0() + Duration::seconds(secs)).to_rfc3339(),
+        (t0() - Duration::seconds(ended_ago)).to_rfc3339(),
+    )
+}
+
+/// A live lease of the engine `engine`, an hour after [`t0`].
+fn live_lease(engine: &str) -> String {
+    format!(
+        "owner_token = '{engine}', lease_until = '{}'",
+        (t0() + Duration::hours(1)).to_rfc3339()
+    )
+}
+
+#[test]
+fn an_ended_tree_under_a_live_lease_isnt_held_and_waits_only_just_after_its_end() {
+    let conn = tree(&[("child", "failed")]);
+    // Ended 94 s ago, with leases that run out in two minutes, as in #4570.
+    for id in ["run1", "child"] {
+        set_run(&conn, id, &ended_under_lease(120, 94));
+    }
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+    assert!(!tree_is_held(&conn, "run1", t0()).unwrap());
+
+    // The child ended just now: its engine may still be finishing.
+    set_run(&conn, "child", &ended_under_lease(120, 2));
+    assert_eq!(
+        tree_hold(&conn, "run1", t0()).unwrap(),
+        TreeHold::Finishing {
+            run: "child".into()
+        }
+    );
+    assert!(!tree_is_held(&conn, "run1", t0()).unwrap());
+    // Past the window it is free, and so it is once the lease ran out.
+    let later = t0() + Duration::seconds(ENDED_ENGINE_SETTLE_SECS);
+    assert_eq!(tree_hold(&conn, "run1", later).unwrap(), TreeHold::Free);
+    set_run(&conn, "child", &ended_under_lease(-1, 2));
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+    // An ended run without an owner, or without an end time, gives no wait.
+    set_run(&conn, "child", &ended_under_lease(120, 2));
+    set_run(&conn, "child", "owner_token = NULL");
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+    set_run(&conn, "child", &ended_under_lease(120, 2));
+    set_run(&conn, "child", "ended_at = NULL");
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+}
+
+#[test]
+fn a_failed_child_beside_a_running_sibling_counts_as_held() {
+    let conn = tree(&[("failed-child", "failed"), ("sibling", "running")]);
+    set_run(
+        &conn,
+        "run1",
+        "status = 'waiting', owner_token = NULL, lease_until = NULL",
+    );
+    set_run(&conn, "failed-child", &ended_under_lease(120, 2));
+    set_run(&conn, "sibling", &live_lease("sibling-engine"));
+    // A live run wins over one whose engine is finishing.
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Live);
+    assert!(tree_is_held(&conn, "run1", t0()).unwrap());
+
+    // Once the sibling has completed, nothing holds the tree.
+    set_run(&conn, "sibling", &ended_under_lease(120, 600));
+    set_run(&conn, "sibling", "status = 'completed'");
+    set_run(&conn, "failed-child", &ended_under_lease(120, 600));
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+    assert!(!tree_is_held(&conn, "run1", t0()).unwrap());
+}
+
+#[test]
+fn a_run_that_hasnt_ended_is_held_by_a_live_lease_or_a_starts_grace_lease() {
+    // A cancelling run whose engine still holds it.
+    let conn = with_run("cancelling");
+    set(&conn, &live_lease("engine"));
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Live);
+
+    // A running run just started, under the grace lease with no owner.
+    set(
+        &conn,
+        &format!(
+            "status = 'running', owner_token = NULL, lease_until = '{}'",
+            (t0() + Duration::seconds(60)).to_rfc3339()
+        ),
+    );
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Live);
+
+    // A waiting run whose lease ran out isn't held.
+    set(
+        &conn,
+        &format!(
+            "status = 'waiting', owner_token = 'engine', lease_until = '{}'",
+            (t0() - Duration::seconds(60)).to_rfc3339()
+        ),
+    );
+    assert_eq!(tree_hold(&conn, "run1", t0()).unwrap(), TreeHold::Free);
+}
