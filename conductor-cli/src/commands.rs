@@ -3362,8 +3362,25 @@ mod tests {
         }
         for args in [
             &["queue", "retry", "7", "--max-turns", "500"][..],
-            &["queue", "retry", "7", "--from-step", "x", "--max-turns", "-1"][..],
-            &["queue", "retry", "7", "--from-step", "x", "--max-turns", "500", "--start-over"][..],
+            &[
+                "queue",
+                "retry",
+                "7",
+                "--from-step",
+                "x",
+                "--max-turns",
+                "-1",
+            ][..],
+            &[
+                "queue",
+                "retry",
+                "7",
+                "--from-step",
+                "x",
+                "--max-turns",
+                "500",
+                "--start-over",
+            ][..],
         ] {
             let args = std::iter::once("conductor").chain(args.iter().copied());
             assert!(Cli::try_parse_from(args).is_err());
@@ -3399,7 +3416,16 @@ mod tests {
         }
         for args in [
             &["workflow", "resume", "R1", "--max-turns", "500"][..],
-            &["workflow", "resume", "R1", "--from-step", "x", "--max-turns", "5", "--restart"][..],
+            &[
+                "workflow",
+                "resume",
+                "R1",
+                "--from-step",
+                "x",
+                "--max-turns",
+                "5",
+                "--restart",
+            ][..],
         ] {
             let args = std::iter::once("conductor").chain(args.iter().copied());
             assert!(Cli::try_parse_from(args).is_err());

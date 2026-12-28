@@ -400,8 +400,7 @@ pub(crate) fn handling_with_items(
                 policy,
             )
             .is_ok()
-            && turn_limit_refusal(conn, &item, &mode.mode, &mode.limits, slug.as_deref())?
-                .is_some()
+            && turn_limit_refusal(conn, &item, &mode.mode, &mode.limits, slug.as_deref())?.is_some()
         {
             out.push(AgentHandling::persons(HandlingReason::PersonOnly));
             continue;

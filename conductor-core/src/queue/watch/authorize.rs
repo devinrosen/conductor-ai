@@ -438,7 +438,10 @@ impl TurnLimitPark {
 
 /// `item`'s park, when its run failed because an agent step stopped at its turn limit: parked as
 /// failed (or being fixed) by its run, whose deepest failed step has a turn-limit cause.
-pub(crate) fn turn_limit_park(conn: &Connection, item: &QueueItem) -> Result<Option<TurnLimitPark>> {
+pub(crate) fn turn_limit_park(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Result<Option<TurnLimitPark>> {
     use crate::queue::parking::{park_kind, ParkKind};
     use crate::queue::ParkedFrom;
 
@@ -529,9 +532,8 @@ pub(crate) fn turn_limit_refusal(
             None => "it isn't known whether the worktree changed between the two stops".to_string(),
         })
     } else {
-        over_cost_cap(conn, item, limits)?.map(|(cost, cap)| {
-            format!("the item's cost ${cost:.2} is over its cap of ${cap:.2}")
-        })
+        over_cost_cap(conn, item, limits)?
+            .map(|(cost, cap)| format!("the item's cost ${cost:.2} is over its cap of ${cap:.2}"))
     };
     Ok(why.map(|why| AgentRefusal {
         action: AgentAction::Retry.command().to_string(),

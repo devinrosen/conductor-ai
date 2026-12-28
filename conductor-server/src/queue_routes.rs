@@ -299,8 +299,7 @@ async fn take_retry_max_turns(
     };
     let max_turns = match max_turns.as_u64() {
         Some(0) => return Err(Box::new(refusal("`max_turns` must be at least 1"))),
-        Some(n) => u32::try_from(n)
-            .map_err(|_| Box::new(refusal("`max_turns` is too large")))?,
+        Some(n) => u32::try_from(n).map_err(|_| Box::new(refusal("`max_turns` is too large")))?,
         None => {
             return Err(Box::new(refusal(
                 "`max_turns` must be a whole number of turns, such as 500",

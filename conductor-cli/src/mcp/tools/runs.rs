@@ -1674,14 +1674,21 @@ mod tests {
         let zero = text(serde_json::json!({"from_step": "check", "max_turns": 0}));
         assert!(zero.contains("--max-turns must be at least 1"), "{zero}");
         let no_step = text(serde_json::json!({"max_turns": 500}));
-        assert!(no_step.contains("--max-turns needs --from-step"), "{no_step}");
+        assert!(
+            no_step.contains("--max-turns needs --from-step"),
+            "{no_step}"
+        );
         let not_a_number = text(serde_json::json!({"from_step": "check", "max_turns": "lots"}));
         assert!(not_a_number.contains("whole number"), "{not_a_number}");
         let script = text(serde_json::json!({"from_step": "check", "max_turns": 500}));
         assert!(script.contains("check is a script step"), "{script}");
         assert_eq!(
-            conductor_core::workflow::turn_limit::step_turn_limit(&conductor.conn, &run_id, "check")
-                .unwrap(),
+            conductor_core::workflow::turn_limit::step_turn_limit(
+                &conductor.conn,
+                &run_id,
+                "check"
+            )
+            .unwrap(),
             None
         );
     }

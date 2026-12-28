@@ -6830,7 +6830,13 @@ mod tests {
         for (table, columns) in [
             (
                 "step_turn_limits",
-                &["workflow_run_id", "step_name", "max_turns", "set_by", "set_at"][..],
+                &[
+                    "workflow_run_id",
+                    "step_name",
+                    "max_turns",
+                    "set_by",
+                    "set_at",
+                ][..],
             ),
             (
                 "turn_limit_stops",

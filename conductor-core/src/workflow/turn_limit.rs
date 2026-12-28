@@ -170,10 +170,7 @@ impl TreeDiff {
         } else {
             format!(" ({})", shown.join(", "))
         };
-        format!(
-            "{files}, +{} -{}{paths}",
-            self.insertions, self.deletions
-        )
+        format!("{files}, +{} -{}{paths}", self.insertions, self.deletions)
     }
 }
 

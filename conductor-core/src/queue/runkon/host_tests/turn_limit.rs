@@ -148,7 +148,11 @@ fn two_stops_in_a_row_park_the_item_with_what_changed_and_free_its_place() {
     let f = Fixture::with_slots(1, 2);
     f.settle();
     assert_eq!(f.state(1), QueueState::Running);
-    assert_ne!(f.state(2), QueueState::Running, "one place, which alpha#1 has");
+    assert_ne!(
+        f.state(2),
+        QueueState::Running,
+        "one place, which alpha#1 has"
+    );
     stops_twice(&f, 1, 0, Some(changes()), 5);
     f.settle();
 
@@ -183,7 +187,10 @@ fn two_stops_in_a_row_park_the_item_with_what_changed_and_free_its_place() {
 fn two_stops_in_a_row_without_a_change_say_nothing_changed() {
     let f = parked_at_the_limit(Some(TreeDiff::default()));
     let reason = f.reason(1);
-    assert!(reason.contains("twice in a row at step implement"), "{reason}");
+    assert!(
+        reason.contains("twice in a row at step implement"),
+        "{reason}"
+    );
     assert!(reason.contains("limit 100"), "{reason}");
     assert!(reason.contains(NOTHING_CHANGED), "{reason}");
     let needs = needs_you(&f.conn, &f.config).unwrap();
@@ -201,7 +208,10 @@ fn a_retry_with_max_turns_goes_on_in_the_same_run_with_that_limit_for_its_step_o
     assert_eq!(outcome.max_turns, Some(500));
     let message = outcome.message(false);
     assert!(message.contains("with a limit of 500 turns"), "{message}");
-    assert_eq!(step_turn_limit(&f.conn, &run, "implement").unwrap(), Some(500));
+    assert_eq!(
+        step_turn_limit(&f.conn, &run, "implement").unwrap(),
+        Some(500)
+    );
     f.settle();
     assert_eq!(f.fake().resumes, [(run.clone(), Some("implement".into()))]);
     assert_eq!(f.run_of(1), run, "the same run");
@@ -211,7 +221,10 @@ fn a_retry_with_max_turns_goes_on_in_the_same_run_with_that_limit_for_its_step_o
     // The agent executor's limit: 500 for implement, the usual one for the step after it.
     let agents = &f.config.agents;
     let given = |step: &str| step_turn_limit(&f.conn, &run, step).unwrap();
-    assert_eq!(effective_max_turns(given("implement"), None, agents), Some(500));
+    assert_eq!(
+        effective_max_turns(given("implement"), None, agents),
+        Some(500)
+    );
     assert_eq!(given("verify"), None);
     assert_eq!(
         effective_max_turns(given("verify"), None, agents),
@@ -243,12 +256,18 @@ fn the_limit_given_survives_a_restart_of_the_runner() {
     f.restart();
     f.settle();
     assert_eq!(f.fake().resumes, [(run.clone(), Some("implement".into()))]);
-    assert_eq!(step_turn_limit(&f.conn, &run, "implement").unwrap(), Some(500));
+    assert_eq!(
+        step_turn_limit(&f.conn, &run, "implement").unwrap(),
+        Some(500)
+    );
 
     // A runner's own resume of the run, as after a died engine, leaves it too.
     f.restart();
     f.settle();
-    assert_eq!(step_turn_limit(&f.conn, &run, "implement").unwrap(), Some(500));
+    assert_eq!(
+        step_turn_limit(&f.conn, &run, "implement").unwrap(),
+        Some(500)
+    );
 }
 
 #[test]
@@ -321,7 +340,10 @@ fn an_agent_is_refused_without_a_change_in_the_worktree() {
         let f = parked_at_the_limit(diff.clone());
         agents_act(&f);
         let refused = agent_refused(&f, Some(200));
-        assert!(refused.contains("between the two stops"), "{diff:?}: {refused}");
+        assert!(
+            refused.contains("between the two stops"),
+            "{diff:?}: {refused}"
+        );
         assert!(!agent_may_retry(&f).0);
         assert_eq!(f.state(1), QueueState::Parked);
         retry_with_turns(&f, Some(200), Actor::Person).unwrap();

@@ -1773,7 +1773,10 @@ mod tests {
         let zero = refused(json!({"from_step": "implement", "max_turns": 0}));
         assert!(zero.contains("--max-turns must be at least 1"), "{zero}");
         let no_step = refused(json!({"max_turns": 500}));
-        assert!(no_step.contains("--max-turns needs --from-step"), "{no_step}");
+        assert!(
+            no_step.contains("--max-turns needs --from-step"),
+            "{no_step}"
+        );
         let start_over = refused(json!({"action": "start_over", "max_turns": 500}));
         assert!(start_over.contains("--start-over"), "{start_over}");
         let not_a_number = refused(json!({"from_step": "implement", "max_turns": -1}));

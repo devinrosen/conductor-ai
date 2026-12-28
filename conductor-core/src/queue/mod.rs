@@ -165,8 +165,7 @@ pub use change::{
     drop_pause_exceptions, mark_fixing, move_items_to, pause_queue, pause_queue_reporting,
     remove_item, remove_items, restore_pause, resume_queue, resume_queue_reporting, retry_item,
     retry_item_after, retry_item_after_at, retry_item_by_id, retry_item_by_id_with_turns,
-    retry_item_with_turns_at, ClearReport, FailedResume,
-    QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
+    retry_item_with_turns_at, ClearReport, FailedResume, QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};

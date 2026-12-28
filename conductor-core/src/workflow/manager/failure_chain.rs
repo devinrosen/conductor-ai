@@ -237,7 +237,11 @@ fn walk(
 /// the limit and what changed since the last stop. For a step of the run `root` (the run a person
 /// resumes), the `workflow resume` that goes on with more turns follows; a child run's step can't
 /// be given more turns.
-fn turn_limit_error(conn: &Connection, step: &WorkflowRunStep, root: Option<&str>) -> Option<String> {
+fn turn_limit_error(
+    conn: &Connection,
+    step: &WorkflowRunStep,
+    root: Option<&str>,
+) -> Option<String> {
     let text = crate::workflow::turn_limit::describe_step(conn, step)?;
     let (_, limit) = crate::workflow::turn_limit::turn_limit_cause(step)?;
     Some(match root {

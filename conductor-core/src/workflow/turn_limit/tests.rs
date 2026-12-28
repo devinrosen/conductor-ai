@@ -64,7 +64,11 @@ fn the_snapshot_sees_a_change_and_no_change() {
     let dir = repo();
     let p = dir.path();
     let first = worktree_tree(p).expect("a tree");
-    assert_eq!(worktree_tree(p).as_deref(), Some(first.as_str()), "no change");
+    assert_eq!(
+        worktree_tree(p).as_deref(),
+        Some(first.as_str()),
+        "no change"
+    );
 
     std::fs::write(p.join("a.txt"), "one\ntwo\nthree\n").unwrap();
     let second = worktree_tree(p).expect("a tree");
@@ -107,7 +111,10 @@ fn numstat_counts_files_lines_and_binaries() {
     let diff = parse_numstat("10\t2\tsrc/a.rs\n-\t-\timg.png\n3\t0\tsrc/b.rs\n");
     assert_eq!(diff.files, 3);
     assert_eq!((diff.insertions, diff.deletions), (13, 2));
-    assert_eq!(diff.describe(), "3 files, +13 -2 (src/a.rs, img.png, src/b.rs)");
+    assert_eq!(
+        diff.describe(),
+        "3 files, +13 -2 (src/a.rs, img.png, src/b.rs)"
+    );
     let one = parse_numstat("1\t1\tx\n");
     assert_eq!(one.describe(), "1 file, +1 -1 (x)");
 }
@@ -195,7 +202,10 @@ fn a_limit_is_given_to_one_step_of_one_run_and_replaced() {
     let conn = create_test_conn();
     assert_eq!(step_turn_limit(&conn, "r1", "implement").unwrap(), None);
     set_step_turn_limit(&conn, "r1", "implement", 500, SET_BY_PERSON, t0()).unwrap();
-    assert_eq!(step_turn_limit(&conn, "r1", "implement").unwrap(), Some(500));
+    assert_eq!(
+        step_turn_limit(&conn, "r1", "implement").unwrap(),
+        Some(500)
+    );
     assert_eq!(step_turn_limit(&conn, "r1", "review").unwrap(), None);
     assert_eq!(step_turn_limit(&conn, "r2", "implement").unwrap(), None);
 
@@ -228,7 +238,10 @@ fn max_turns_needs_an_agent_step_and_one_or_more() {
     ] {
         let err = check_max_turns(Some(&def), Some(step), 500).unwrap_err();
         assert!(err.contains(words), "{step}: {err}");
-        assert!(err.contains("--max-turns applies to an agent step"), "{err}");
+        assert!(
+            err.contains("--max-turns applies to an agent step"),
+            "{err}"
+        );
     }
     let err = check_max_turns(Some(&def), Some("nope"), 500).unwrap_err();
     assert!(err.contains("no step nope"), "{err}");
@@ -289,14 +302,18 @@ fn a_second_stop_in_a_row_records_what_changed_since_the_first() {
     let p = dir.path();
 
     stopped_attempt(&conn, "a0", 0, "2026-01-01T00:00:01Z");
-    let first = note_stop(&conn, "a0", p, worktree_tree(p), 100, 100, t0()).unwrap().unwrap();
+    let first = note_stop(&conn, "a0", p, worktree_tree(p), 100, 100, t0())
+        .unwrap()
+        .unwrap();
     assert!(!first.follows_stop, "nothing stopped before it");
     assert!(first.tree.is_some());
     assert_eq!(first.diff, None);
 
     std::fs::write(p.join("a.txt"), "one\ntwo\n").unwrap();
     stopped_attempt(&conn, "a1", 1, "2026-01-01T00:00:02Z");
-    let second = note_stop(&conn, "a1", p, worktree_tree(p), 100, 100, t0()).unwrap().unwrap();
+    let second = note_stop(&conn, "a1", p, worktree_tree(p), 100, 100, t0())
+        .unwrap()
+        .unwrap();
     assert!(second.follows_stop);
     let diff = second.diff.clone().expect("a diff");
     assert_eq!((diff.files, diff.insertions), (1, 1));
@@ -304,9 +321,13 @@ fn a_second_stop_in_a_row_records_what_changed_since_the_first() {
 
     // A third, with no change since the second.
     stopped_attempt(&conn, "a2", 2, "2026-01-01T00:00:03Z");
-    let third = note_stop(&conn, "a2", p, worktree_tree(p), 100, 100, t0()).unwrap().unwrap();
+    let third = note_stop(&conn, "a2", p, worktree_tree(p), 100, 100, t0())
+        .unwrap()
+        .unwrap();
     assert_eq!(third.diff, Some(TreeDiff::default()));
-    let step = crate::workflow::get_step_by_id(&conn, "a2").unwrap().unwrap();
+    let step = crate::workflow::get_step_by_id(&conn, "a2")
+        .unwrap()
+        .unwrap();
     let text = describe_step(&conn, &step).unwrap();
     assert!(text.contains("twice in a row"), "{text}");
     assert!(text.ends_with(NOTHING_CHANGED), "{text}");

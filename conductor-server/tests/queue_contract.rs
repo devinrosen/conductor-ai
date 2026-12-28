@@ -774,7 +774,10 @@ async fn a_retry_with_max_turns_gives_its_step_the_limit() {
             .json("POST", &path, LOCALHOST, &body.to_string())
             .await;
         assert_eq!(status, 400, "{body}: {answer}");
-        assert!(answer["message"].as_str().unwrap().contains(says), "{answer}");
+        assert!(
+            answer["message"].as_str().unwrap().contains(says),
+            "{answer}"
+        );
         assert_eq!(stored(&server.conn), before, "{body}");
     }
     option["step"] = json!("verify");
