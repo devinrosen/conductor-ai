@@ -2955,7 +2955,8 @@ An agent step has a limit of turns: its `max_turns` in the `.wf` file, else `[ag
 - **The first stop goes on by itself,** in a new attempt of the step, in a new session that starts
   from the worktree. It isn't a failure: the step shows the stopped attempt as `continued after N
   turns` (`workflow show`, the TUI, `workflow wait`), and nothing is notified. It is one of the
-  step's `retries`, and it happens even with `retries = 0` once.
+  step's `retries`, so it needs `retries` of 1 or more: with `retries = 0` the first stop fails the
+  step, like any failure, and a different failure in between starts the count again.
 - **A second stop in a row fails the run,** whatever `retries` are left. The item is parked from
   the `run` lane as a failure, is listed by `needs-you`, frees its place, and fires
   `queue.item_parked`. Its reason names the step, the turns, the limit and what changed in the

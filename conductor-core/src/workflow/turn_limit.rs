@@ -1,8 +1,8 @@
 //! Agent steps stopped at their turn limit (#4089).
 //!
 //! runkon gives such a stop a cause of its own ([`StepFailureCause::TurnLimit`]) and retries it
-//! at most once in a row: the first stop goes on by itself in a new attempt, and a second one in a
-//! row fails the step. This module is conductor's part:
+//! at most once in a row, while the step's `retries` allow it: the first stop goes on by itself in
+//! a new attempt, and a second one in a row fails the step. This module is conductor's part:
 //!
 //! - **The limit given to one step of one run** (`step_turn_limits`): `queue retry` and
 //!   `workflow resume` with `--from-step <step> --max-turns N` set it, and the agent executor uses
@@ -37,6 +37,8 @@ pub const MAX_TURNS_NEEDS_STEP: &str =
     "--max-turns needs --from-step <step>: the limit holds for that one step";
 /// The refusal of `--max-turns 0`.
 pub const MAX_TURNS_AT_LEAST_ONE: &str = "--max-turns must be at least 1";
+/// The refusal of a `max_turns` that isn't a whole number of turns.
+pub const MAX_TURNS_WHOLE_NUMBER: &str = "max_turns must be a whole number of 1 or more";
 /// How many changed paths a stop keeps.
 const PATHS_KEPT: usize = 10;
 /// How many of them its text names.
@@ -98,6 +100,56 @@ pub fn replace_step_turn_limit(
         Some((step, max_turns)) => set_step_turn_limit(conn, run_id, step, max_turns, set_by, now),
         None => clear_step_turn_limits(conn, run_id).map(|_| ()),
     }
+}
+
+/// A limit given to a step of a run, as the table keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepLimit {
+    pub step_name: String,
+    pub max_turns: u32,
+    pub set_by: String,
+    pub set_at: String,
+}
+
+/// The limits given to the steps of run `run_id`, to put back ([`restore_step_turn_limits`]) when
+/// a change that replaced them is refused after all.
+pub fn step_turn_limits(conn: &Connection, run_id: &str) -> Result<Vec<StepLimit>> {
+    let mut stmt = conn.prepare(
+        "SELECT step_name, max_turns, set_by, set_at FROM step_turn_limits \
+         WHERE workflow_run_id = :run ORDER BY step_name",
+    )?;
+    let rows = stmt.query_map(named_params! { ":run": run_id }, |r| {
+        Ok(StepLimit {
+            step_name: r.get(0)?,
+            max_turns: r.get(1)?,
+            set_by: r.get(2)?,
+            set_at: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Make `limits` the limits of the steps of run `run_id` again, in place of any it has now.
+pub fn restore_step_turn_limits(
+    conn: &Connection,
+    run_id: &str,
+    limits: &[StepLimit],
+) -> Result<()> {
+    clear_step_turn_limits(conn, run_id)?;
+    for limit in limits {
+        conn.execute(
+            "INSERT INTO step_turn_limits (workflow_run_id, step_name, max_turns, set_by, set_at) \
+             VALUES (:run, :step, :max, :by, :at)",
+            named_params! {
+                ":run": run_id,
+                ":step": limit.step_name,
+                ":max": limit.max_turns,
+                ":by": limit.set_by,
+                ":at": limit.set_at,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The limit given to step `step_name` of run `run_id`, when it has one.
@@ -617,6 +669,27 @@ pub fn check_max_turns(
         None => Err(format!(
             "--max-turns applies to an agent step of the run; it has no step {step}"
         )),
+    }
+}
+
+/// The `max_turns` an MCP tool or the API was given (#4089): none, or a whole number of at least 1
+/// (a number, or a string of digits). The one place the surfaces' reading of it, and its
+/// refusals, live. `Err` is the refusal, for a person.
+pub fn parse_max_turns(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<Option<u32>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let number = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()));
+    match number {
+        Some(0) => Err(MAX_TURNS_AT_LEAST_ONE.to_string()),
+        Some(n) => u32::try_from(n)
+            .map(Some)
+            .map_err(|_| MAX_TURNS_WHOLE_NUMBER.to_string()),
+        None => Err(MAX_TURNS_WHOLE_NUMBER.to_string()),
     }
 }
 

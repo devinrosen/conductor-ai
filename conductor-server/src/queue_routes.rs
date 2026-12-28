@@ -96,8 +96,9 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Err(response) => return *response,
     };
     // A retry's `max_turns` (#4089) isn't in runkon's body either: it is checked and taken out
-    // here, and the step's limit is written once runkon has made the retry.
-    let (request, turns) = match take_retry_max_turns(&state, request).await {
+    // here, and the step's limit is written before runkon makes the retry, so that the runner never
+    // starts the step with the old limits. A failed write refuses the request.
+    let (request, turns) = match take_retry_max_turns(&parts, &state, request).await {
         Ok(taken) => taken,
         Err(response) => return *response,
     };
@@ -138,10 +139,14 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     };
     let config = state.config.read().await.clone();
     let db_path = state.db_path;
+    let keeps_turns = turns.is_some();
     let opened = crate::timings::spawn_blocking(move || {
         // Its own connection: the shared one can be locked by a background job that runs git or
         // gh.
-        let queue = SettledQueue::open(&db_path, config, filter)?;
+        let mut queue = SettledQueue::open(&db_path, config, filter)?;
+        if keeps_turns {
+            queue = queue.keeping_turn_limit();
+        }
         let ops = queue.ops()?;
         Ok::<_, ConductorError>((queue, ops))
     });
@@ -160,6 +165,10 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Err(never) => match never {},
     };
     if response.status() != StatusCode::OK {
+        // A retry that runkon refused leaves the run's limits as they were.
+        if let Some(turns) = turns {
+            put_back_turns(turns, db_path_for_extras).await;
+        }
         return response;
     }
     if let Some(extras) = extras {
@@ -172,11 +181,7 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         return with_own_pause_ended(response, db_path_for_extras).await;
     }
     if !reads {
-        let answered = with_retry_message(response, queue).await;
-        if let Some(turns) = turns {
-            give_turns(turns, db_path_for_extras).await;
-        }
-        return answered;
+        return with_retry_message(response, queue).await;
     }
     // Also for one item: an answer made after a failed read has no details.
     let summary = match crate::timings::spawn_blocking(move || queue.summary()).await {
@@ -261,24 +266,34 @@ async fn take_pause_extras(
     ))
 }
 
-/// The turn limit a retry gives the step its run resumes from (`max_turns`, #4089).
+/// The limits a run's steps had before a retry's `max_turns` replaced them (#4089), to put back
+/// when runkon refuses the retry.
 struct RetryTurns {
     run_id: String,
-    step: String,
-    max_turns: u32,
+    previous: Vec<conductor_core::workflow::turn_limit::StepLimit>,
 }
 
-/// `request`, without a retry's `max_turns`, and the limit it gives. A body that isn't a retry
-/// with one goes on as it is, for runkon to answer. `max_turns` must be a whole number of at least
-/// 1, and goes with an option `resume_from` that names a `step`, an agent step of the run: any
-/// other is a 400, and nothing changes.
+/// `request`, without a retry's `max_turns`, and what to undo if the retry is refused. A body that
+/// isn't a retry with one goes on as it is, for runkon to answer. `max_turns` must be a whole
+/// number of at least 1 ([`conductor_core::workflow::turn_limit::parse_max_turns`]), and goes
+/// with an option `resume_from` that names a `step`, an agent step of the run: any other is a
+/// 400, and nothing changes.
+///
+/// The step's limit is written here, before runkon retries, and only for a caller who may change
+/// the queue: runkon checks that too, and refuses a caller who may not. A failed write is a 500
+/// and the retry isn't made.
 async fn take_retry_max_turns(
+    parts: &Parts,
     state: &AppState,
     request: Request,
 ) -> Result<(Request, Option<RetryTurns>), Box<Response>> {
     if retried_item(&request).is_none() {
         return Ok((request, None));
     }
+    let may_change = parts
+        .access
+        .check(request.headers(), request.extensions(), false)
+        .is_ok();
     let (head, body) = request.into_parts();
     let bytes = to_bytes(body, LIST_LIMIT)
         .await
@@ -295,16 +310,9 @@ async fn take_retry_max_turns(
         None | Some(serde_json::Value::Null) => {
             return Ok((rebuilt(bytes.to_vec()), None));
         }
-        Some(value) => value,
-    };
-    let max_turns = match max_turns.as_u64() {
-        Some(0) => return Err(Box::new(refusal("`max_turns` must be at least 1"))),
-        Some(n) => u32::try_from(n).map_err(|_| Box::new(refusal("`max_turns` is too large")))?,
-        None => {
-            return Err(Box::new(refusal(
-                "`max_turns` must be a whole number of turns, such as 500",
-            )))
-        }
+        Some(value) => conductor_core::workflow::turn_limit::parse_max_turns(Some(&value))
+            .map_err(|message| Box::new(refusal(&message)))?
+            .ok_or_else(|| Box::new(refusal("`max_turns` must be a number")))?,
     };
     let option = fields.get("option");
     let resume = option
@@ -325,49 +333,56 @@ async fn take_retry_max_turns(
              one step",
         )));
     };
-    let (checked_run, checked_step) = (run_id.clone(), step.clone());
-    let checked = crate::state::on_database(state.db_path.clone(), move |conn| {
-        conductor_core::workflow::turn_limit::check_max_turns_for_run(
-            conn,
-            &checked_run,
-            Some(&checked_step),
-            max_turns,
-        )
-    })
-    .await;
-    match checked {
-        Ok(Ok(())) => {}
-        Ok(Err(message)) => return Err(Box::new(refusal(&message))),
-        Err(e) => return Err(Box::new(failed("checking the retry's max_turns", e))),
-    }
     let json = serde_json::to_vec(&serde_json::Value::Object(fields))
         .map_err(|e| Box::new(failed("reading the retry", e)))?;
-    Ok((
-        rebuilt(json),
-        Some(RetryTurns {
-            run_id,
-            step,
+    let checked_run = run_id.clone();
+    let written = crate::state::on_database(state.db_path.clone(), move |conn| {
+        use conductor_core::workflow::turn_limit as limits;
+        if let Err(message) =
+            limits::check_max_turns_for_run(conn, &checked_run, Some(&step), max_turns)?
+        {
+            return Ok(Err(message));
+        }
+        if !may_change {
+            return Ok(Ok(None));
+        }
+        let previous = limits::step_turn_limits(conn, &checked_run)?;
+        limits::set_step_turn_limit(
+            conn,
+            &checked_run,
+            &step,
             max_turns,
-        }),
-    ))
+            limits::SET_BY_PERSON,
+            chrono::Utc::now(),
+        )?;
+        Ok(Ok(Some(previous)))
+    })
+    .await;
+    match written {
+        Ok(Ok(Some(previous))) => Ok((rebuilt(json), Some(RetryTurns { run_id, previous }))),
+        Ok(Ok(None)) => Ok((rebuilt(json), None)),
+        Ok(Err(message)) => Err(Box::new(refusal(&message))),
+        Err(e) => Err(Box::new(failed(
+            &format!("giving run {run_id} its retry's max_turns"),
+            e,
+        ))),
+    }
 }
 
-/// Give the retried run's step the limit `turns`, once the retry is made and finished (the finish
-/// clears the run's limits). A failure is logged: the retry is made already.
-async fn give_turns(turns: RetryTurns, db_path: std::path::PathBuf) {
-    let given = crate::state::on_database(db_path, move |conn| {
-        conductor_core::workflow::turn_limit::set_step_turn_limit(
+/// Put the limits a refused retry replaced back. A failure is logged: the run isn't retried, and
+/// the next retry sets its limits anyway.
+async fn put_back_turns(turns: RetryTurns, db_path: std::path::PathBuf) {
+    let run_id = turns.run_id.clone();
+    let put = crate::state::on_database(db_path, move |conn| {
+        conductor_core::workflow::turn_limit::restore_step_turn_limits(
             conn,
             &turns.run_id,
-            &turns.step,
-            turns.max_turns,
-            conductor_core::workflow::turn_limit::SET_BY_PERSON,
-            chrono::Utc::now(),
+            &turns.previous,
         )
     })
     .await;
-    if let Err(e) = given {
-        tracing::warn!("/api/queue: giving the retried step its turn limit: {e}");
+    if let Err(e) = put {
+        tracing::warn!("/api/queue: putting back the turn limits of run {run_id}: {e}");
     }
 }
 

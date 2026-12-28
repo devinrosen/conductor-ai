@@ -1441,9 +1441,10 @@ pub(super) fn after_retried(conn: &Connection, made: &RetryMade) -> Result<()> {
     if made.action == RetryAction::CheckAgain {
         super::check::delete_verdict(conn, &made.ticket_id)?;
     }
-    // A retry without `--max-turns` has the usual turn limits again (#4089); one with it sets its
-    // step's limit right after.
-    if let Some(run) = made.run_id.as_deref() {
+    // A retry without `--max-turns` has the usual turn limits again (#4089). A caller that gives
+    // a limit, or clears them, writes that before the retry, so the step never runs with the old
+    // ones: it is left as it is.
+    if let (Some(run), false) = (made.run_id.as_deref(), made.turn_limit_kept) {
         crate::workflow::turn_limit::clear_step_turn_limits(conn, run)?;
     }
     if let Err(e) = super::parking::reconcile_parked(conn) {

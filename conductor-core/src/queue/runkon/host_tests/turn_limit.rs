@@ -8,7 +8,7 @@ use crate::needs_you::needs_you;
 use crate::queue::cost::tests::spend;
 use crate::queue::test_support::NoClose;
 use crate::queue::watch::agent_may_by_item;
-use crate::queue::{retry_item_with_turns_at, Actor, Caller, RetryOutcome, RetryRequest};
+use crate::queue::{retry_item_after_at, Actor, Caller, RetryOptions, RetryOutcome, RetryRequest};
 use crate::waits::Subject;
 use crate::workflow::turn_limit::{
     effective_max_turns, record_stop, step_turn_limit, TreeDiff, TurnLimitStop, NOTHING_CHANGED,
@@ -107,13 +107,15 @@ fn retry_with_turns(
     caller: impl Into<Caller>,
 ) -> crate::error::Result<RetryOutcome> {
     let request = RetryRequest::new(None, Some("implement".into())).unwrap();
-    retry_item_with_turns_at(
+    retry_item_after_at(
         &f.conn,
         "alpha#1",
         &request,
-        max_turns,
         &NoClose,
-        None,
+        RetryOptions {
+            max_turns,
+            ..Default::default()
+        },
         f.now.get(),
         caller,
     )
@@ -277,13 +279,15 @@ fn max_turns_of_0_and_without_a_step_are_refused_and_change_nothing() {
     let zero = retry_with_turns(&f, Some(0), Actor::Person).unwrap_err();
     assert!(zero.to_string().contains("at least 1"), "{zero}");
     let request = RetryRequest::new(None, None).unwrap();
-    let no_step = retry_item_with_turns_at(
+    let no_step = retry_item_after_at(
         &f.conn,
         "alpha#1",
         &request,
-        Some(500),
         &NoClose,
-        None,
+        RetryOptions {
+            max_turns: Some(500),
+            ..Default::default()
+        },
         f.now.get(),
         Actor::Person,
     )
@@ -293,13 +297,15 @@ fn max_turns_of_0_and_without_a_step_are_refused_and_change_nothing() {
         "{no_step}"
     );
     let start_over = RetryRequest::new(Some(crate::queue::RetryAction::StartOver), None).unwrap();
-    let refused = retry_item_with_turns_at(
+    let refused = retry_item_after_at(
         &f.conn,
         "alpha#1",
         &start_over,
-        Some(500),
         &NoClose,
-        None,
+        RetryOptions {
+            max_turns: Some(500),
+            ..Default::default()
+        },
         f.now.get(),
         Actor::Person,
     )

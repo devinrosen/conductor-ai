@@ -22,6 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -247,6 +248,9 @@ pub(super) struct RetryMade {
     /// The item's ticket run when it was retried: a retry replaces the turn limits given to its
     /// steps (#4089).
     pub(super) run_id: Option<String>,
+    /// The caller wrote the run's turn limits before the retry (#4089), so that the step never
+    /// runs with the old ones: finishing the retry leaves them as they are.
+    pub(super) turn_limit_kept: bool,
     pub(super) action: RetryAction,
     /// What it did, or `None` for a retry that waits for another item first: nothing of it is
     /// made yet.
@@ -295,6 +299,8 @@ pub(super) struct Changes {
     made: MadeRetry,
     /// The last change that is recorded as an action, if it was one.
     noted: Arc<Mutex<Option<ChangeMade>>>,
+    /// Set by a caller that wrote the run's turn limits before the retry ([`RetryMade`]).
+    turn_limit_kept: Arc<AtomicBool>,
 }
 
 impl Changes {
@@ -304,7 +310,14 @@ impl Changes {
             fix_from_note,
             made: MadeRetry::default(),
             noted: Arc::default(),
+            turn_limit_kept: Arc::default(),
         }
+    }
+
+    /// The caller wrote the run's turn limits before the retry (#4089): finishing the retry must
+    /// not replace them.
+    pub(super) fn keep_turn_limit(&self) {
+        self.turn_limit_kept.store(true, Ordering::SeqCst);
     }
 
     /// The retry the last change made, if it was one.
@@ -380,8 +393,9 @@ impl Changes {
             return Ok(());
         };
         let conn = lock(&self.conn);
-        let (item, made) = retried(&conn, &parked, &changed, self.fix_from_note, Utc::now())
+        let (item, mut made) = retried(&conn, &parked, &changed, self.fix_from_note, Utc::now())
             .map_err(OpError::failed)?;
+        made.turn_limit_kept = self.turn_limit_kept.load(Ordering::SeqCst);
         // A mark that a retry ends is the retry's.
         *lock(&self.noted) = Some(ChangeMade {
             detail: Some(made.action.as_str().to_string()),
@@ -538,6 +552,7 @@ fn retried(
     let made = RetryMade {
         ticket_id: view.ticket_id.clone(),
         run_id,
+        turn_limit_kept: false,
         action,
         outcome,
     };
@@ -1074,6 +1089,13 @@ impl SettledQueue {
         }
     }
 
+    /// This queue for a retry whose run's turn limits were written before it (#4089): finishing
+    /// the retry leaves them as they are.
+    pub fn keeping_turn_limit(self) -> Self {
+        self.changes.keep_turn_limit();
+        self
+    }
+
     /// This queue with the host reading it and checking changes at `now`, for a test.
     #[cfg(test)]
     pub(in crate::queue) fn at(self, now: DateTime<Utc>) -> Self {
@@ -1590,6 +1612,11 @@ impl CommandOps<'_> {
     /// The retry the last change made, if it was one.
     pub(super) fn made(&self) -> Option<RetryMade> {
         self.changes.made()
+    }
+
+    /// The run's turn limits were written before this retry: finishing it leaves them (#4089).
+    pub(super) fn keep_turn_limit(&self) {
+        self.changes.keep_turn_limit();
     }
 }
 

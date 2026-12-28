@@ -460,56 +460,77 @@ pub fn retry_item(
     retry_item_after(conn, spec, request, closer, None, caller)
 }
 
-/// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
-/// queue item `after` names to merge: the item becomes `pending`, and the runner applies the
-/// retry once that item is done ([`super::after`]).
-pub fn retry_item_after(
+/// What a retry takes beside its request, as [`ResumeOptions`](super::ResumeOptions) holds a
+/// resume's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetryOptions<'a> {
+    /// `queue retry --after` (#3877): the retry waits for the queue item this names to merge. The
+    /// item becomes `pending`, and the runner applies the retry once that item is done
+    /// ([`super::after`]).
+    pub after: Option<&'a str>,
+    /// `queue retry --from-step <step> --max-turns N` (#4089): the step the run resumes from gets
+    /// a limit of N turns, for each of its attempts in that run, ahead of the `.wf` file's and
+    /// the config's. It needs a resume from a step that the request names, and that step must be
+    /// an agent step of the run; `0` is refused. A retry without it gives the run's steps their
+    /// usual limits again.
+    pub max_turns: Option<u32>,
+}
+
+impl<'a> RetryOptions<'a> {
+    /// A retry that waits for the item `after` names.
+    pub fn after(after: &'a str) -> Self {
+        RetryOptions {
+            after: Some(after),
+            max_turns: None,
+        }
+    }
+
+    /// A retry with a limit of `max_turns` for its step.
+    pub fn max_turns(max_turns: u32) -> Self {
+        RetryOptions {
+            after: None,
+            max_turns: Some(max_turns),
+        }
+    }
+}
+
+impl<'a> From<Option<&'a str>> for RetryOptions<'a> {
+    fn from(after: Option<&'a str>) -> Self {
+        RetryOptions {
+            after,
+            max_turns: None,
+        }
+    }
+}
+
+/// [`retry_item`], with `options`.
+pub fn retry_item_after<'a>(
     conn: &Connection,
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: impl Into<RetryOptions<'a>>,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_after_at(conn, spec, request, closer, after, Utc::now(), caller)
+    retry_item_after_at(conn, spec, request, closer, options, Utc::now(), caller)
 }
 
 /// [`retry_item_after`], made at `now`.
-pub fn retry_item_after_at(
+pub fn retry_item_after_at<'a>(
     conn: &Connection,
     spec: &str,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: impl Into<RetryOptions<'a>>,
     now: DateTime<Utc>,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_with_turns_at(conn, spec, request, None, closer, after, now, caller)
-}
-
-/// [`retry_item_after_at`], with `max_turns` (`queue retry --from-step <step> --max-turns N`,
-/// #4089): the step the run resumes from gets a limit of `max_turns` turns, for each of its
-/// attempts in that run, ahead of the `.wf` file's and the config's. It needs a resume from a
-/// step that `request` names, and that step must be an agent step of the run; `0` is refused. A
-/// retry without it gives the run's steps their usual limits again.
-#[allow(clippy::too_many_arguments)]
-pub fn retry_item_with_turns_at(
-    conn: &Connection,
-    spec: &str,
-    request: &RetryRequest,
-    max_turns: Option<u32>,
-    closer: &dyn IssueCloser,
-    after: Option<&str>,
-    now: DateTime<Utc>,
-    caller: impl Into<Caller>,
-) -> Result<RetryOutcome> {
-    retry_loaded_at(
+    retry_loaded(
         conn,
         &resolve_item(conn, spec)?,
         request,
-        max_turns,
         closer,
-        after,
+        options.into(),
         now,
         caller.into(),
     )
@@ -524,31 +545,18 @@ pub fn retry_item_by_id(
     closer: &dyn IssueCloser,
     caller: impl Into<Caller>,
 ) -> Result<RetryOutcome> {
-    retry_item_by_id_with_turns(conn, item_id, request, None, closer, caller)
-}
-
-/// [`retry_item_by_id`] with `max_turns`, as [`retry_item_with_turns_at`] takes it (#4089).
-pub fn retry_item_by_id_with_turns(
-    conn: &Connection,
-    item_id: &str,
-    request: &RetryRequest,
-    max_turns: Option<u32>,
-    closer: &dyn IssueCloser,
-    caller: impl Into<Caller>,
-) -> Result<RetryOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
             RetryRefusalReason::NotFound,
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded_at(
+    retry_loaded(
         conn,
         &item,
         request,
-        max_turns,
         closer,
-        None,
+        RetryOptions::default(),
         Utc::now(),
         caller.into(),
     )
@@ -559,30 +567,16 @@ pub fn retry_item_by_id_with_turns(
 ///
 /// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
 /// nothing; the item is then closed by the same guarded write as any retry.
-#[cfg(test)]
 pub(super) fn retry_loaded(
     conn: &Connection,
     item: &QueueItem,
     request: &RetryRequest,
     closer: &dyn IssueCloser,
-    after: Option<&str>,
-    caller: Caller,
-) -> Result<RetryOutcome> {
-    retry_loaded_at(conn, item, request, None, closer, after, Utc::now(), caller)
-}
-
-/// [`retry_loaded`], with `max_turns` ([`retry_item_with_turns_at`]), made at `now`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn retry_loaded_at(
-    conn: &Connection,
-    item: &QueueItem,
-    request: &RetryRequest,
-    max_turns: Option<u32>,
-    closer: &dyn IssueCloser,
-    after: Option<&str>,
+    options: RetryOptions<'_>,
     now: DateTime<Utc>,
     caller: Caller,
 ) -> Result<RetryOutcome> {
+    let RetryOptions { after, max_turns } = options;
     // Before anything is read or written for the retry, so a refusal changes nothing (#3999).
     authorize(conn, &caller, Some(&item.repo_id), &AgentAction::Retry, now)?;
     // An agent's retry of an item stopped at its turn limit has rules of its own (#4089).
@@ -604,7 +598,19 @@ pub(super) fn retry_loaded_at(
         (RetryAction::Resume, None, Some(run)) => tree_is_held(conn, run, now)?,
         _ => false,
     };
+    // The run's turn limits, written before the retry is stored (#4089): the runner is another
+    // process and can start the resumed step as soon as it is. Finishing the retry leaves them.
+    if let Some(run) = item.workflow_run_id.as_deref() {
+        let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
+        let by = if caller.is_limited() {
+            crate::workflow::turn_limit::SET_BY_AGENT
+        } else {
+            crate::workflow::turn_limit::SET_BY_PERSON
+        };
+        crate::workflow::turn_limit::replace_step_turn_limit(conn, run, limit, by, now)?;
+    }
     let ops = command_at(conn, Some(item), Some(action), now)?;
+    ops.keep_turn_limit();
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
         // after it merged the new base into the worktree.
@@ -629,17 +635,6 @@ pub(super) fn retry_loaded_at(
     );
     if let Some(made) = ops.made() {
         after_retried(conn, &made)?;
-    }
-    // The step's limit, written once the retry is stored (#4089): the run's limits were replaced
-    // by the retry.
-    if let Some(run) = item.workflow_run_id.as_deref() {
-        let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
-        let by = if caller.is_limited() {
-            crate::workflow::turn_limit::SET_BY_AGENT
-        } else {
-            crate::workflow::turn_limit::SET_BY_PERSON
-        };
-        crate::workflow::turn_limit::replace_step_turn_limit(conn, run, limit, by, now)?;
     }
     Ok(RetryOutcome {
         item: get_item(conn, &item.id)?,

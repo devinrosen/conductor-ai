@@ -671,18 +671,12 @@ pub(super) fn tool_queue_retry(
     }
 }
 
-/// The `max_turns` argument (#4089): a whole number, or none. `0` is left for the retry or the
-/// resume to refuse, with the words they share.
+/// The `max_turns` argument (#4089): a whole number of 1 or more, or none. The reading and its
+/// refusals are core's, shared with the API.
 pub(super) fn max_turns_arg(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Option<u32>, String> {
-    match args.get("max_turns").filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(_) => get_arg_usize(args, "max_turns")
-            .and_then(|n| u32::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| "max_turns must be a whole number of 1 or more".to_string()),
-    }
+    conductor_core::workflow::turn_limit::parse_max_turns(args.get("max_turns"))
 }
 
 /// Mark a failed item as being fixed, or with `clear` remove the mark. Same path as

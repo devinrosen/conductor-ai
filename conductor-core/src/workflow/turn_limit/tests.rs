@@ -219,6 +219,51 @@ fn a_limit_is_given_to_one_step_of_one_run_and_replaced() {
 }
 
 #[test]
+fn limits_replaced_by_a_refused_change_are_put_back() {
+    let conn = create_test_conn();
+    set_step_turn_limit(&conn, "r1", "implement", 500, SET_BY_AGENT, t0()).unwrap();
+    let before = step_turn_limits(&conn, "r1").unwrap();
+    assert_eq!(before.len(), 1);
+    set_step_turn_limit(&conn, "r1", "review", 50, SET_BY_PERSON, t0()).unwrap();
+    restore_step_turn_limits(&conn, "r1", &before).unwrap();
+    assert_eq!(step_turn_limits(&conn, "r1").unwrap(), before);
+    assert_eq!(
+        step_turn_limit(&conn, "r1", "implement").unwrap(),
+        Some(500)
+    );
+    assert_eq!(step_turn_limit(&conn, "r1", "review").unwrap(), None);
+    restore_step_turn_limits(&conn, "r1", &[]).unwrap();
+    assert!(step_turn_limits(&conn, "r1").unwrap().is_empty());
+}
+
+#[test]
+fn every_surface_reads_max_turns_the_same_way() {
+    use serde_json::json;
+
+    for none in [None, Some(&json!(null))] {
+        assert_eq!(parse_max_turns(none), Ok(None));
+    }
+    assert_eq!(parse_max_turns(Some(&json!(500))), Ok(Some(500)));
+    assert_eq!(parse_max_turns(Some(&json!("500"))), Ok(Some(500)));
+    assert_eq!(
+        parse_max_turns(Some(&json!(0))),
+        Err(MAX_TURNS_AT_LEAST_ONE.to_string())
+    );
+    for bad in [
+        json!("many"),
+        json!(-3),
+        json!(2.5),
+        json!(5_000_000_000u64),
+    ] {
+        assert_eq!(
+            parse_max_turns(Some(&bad)),
+            Err(MAX_TURNS_WHOLE_NUMBER.to_string()),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn max_turns_needs_an_agent_step_and_one_or_more() {
     let def = def();
     assert_eq!(check_max_turns(Some(&def), Some("implement"), 500), Ok(()));

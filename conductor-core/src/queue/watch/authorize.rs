@@ -550,6 +550,24 @@ pub(crate) fn turn_limit_refusal(
     }))
 }
 
+/// [`turn_limit_refusal`] for an agent's `action` that policy and mode `allowed` already: it
+/// applies to a retry only, so `Ok(None)` for any other action, one that is refused, and one of a
+/// person. The one guard each place that asks it shares (#4089).
+pub(crate) fn turn_limit_retry_refusal(
+    conn: &Connection,
+    item: &QueueItem,
+    action: Option<&AgentAction>,
+    allowed: bool,
+    mode: &str,
+    limits: &Limits,
+    repo: Option<&str>,
+) -> Result<Option<AgentRefusal>> {
+    if !allowed || action != Some(&AgentAction::Retry) {
+        return Ok(None);
+    }
+    turn_limit_refusal(conn, item, mode, limits, repo)
+}
+
 /// Check a retry of `item` by `caller` at `now` against the rule for an item parked at its turn
 /// limit ([`turn_limit_refusal`]). `Ok(true)` when a limited caller retries such an item, so the
 /// retry is recorded as that one retry; `Ok(false)` for a person and for any other item; or
@@ -568,7 +586,16 @@ pub(crate) fn check_turn_limit_retry(
     }
     let mode = current_mode(conn, modes, now)?;
     let (slug, _) = repo_policy(conn, &item.repo_id)?;
-    match turn_limit_refusal(conn, item, &mode.mode, &mode.limits, slug.as_deref())? {
+    let refused = turn_limit_retry_refusal(
+        conn,
+        item,
+        Some(&AgentAction::Retry),
+        true,
+        &mode.mode,
+        &mode.limits,
+        slug.as_deref(),
+    )?;
+    match refused {
         Some(refusal) => Err(ConductorError::QueueAgentRefused(Box::new(refusal))),
         None => Ok(true),
     }
