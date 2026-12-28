@@ -407,6 +407,15 @@ impl PoolStore for RunPoolStore {
         self.inner.sizes(now)
     }
 
+    /// Forwarded, so a pool list through this store is the inner store's one reading, not the
+    /// default `status` and then `sizes` in two transactions.
+    fn status_and_sizes(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        self.inner.status_and_sizes(now)
+    }
+
     fn set_capacity(
         &self,
         key: &PoolKey,
@@ -604,5 +613,67 @@ mod tests {
         assert_eq!(size(&db, &reviews), Some(2));
         start(&db, &config(&[]));
         assert_eq!(size(&db, &reviews), Some(3));
+    }
+
+    /// The statements of `log` that read the pool specs, and those that begin a transaction.
+    fn specs_and_begins(log: &[String]) -> (usize, usize) {
+        let specs = log.iter().filter(|s| s.contains("runkon_pool_specs"));
+        let begins = log.iter().filter(|s| s.trim_start().starts_with("BEGIN"));
+        (specs.count(), begins.count())
+    }
+
+    /// A pool with a place, a waiter and a live size.
+    fn held_and_waited(store: &RunPoolStore) {
+        let agent = PoolKey::new("agent");
+        store
+            .set_capacity(&agent, 1, Some(t0() + Duration::hours(1)), t0())
+            .unwrap();
+        assert!(take(store, &agent, "r1").unwrap());
+        let waiter = Holder::run("r2", "verify");
+        store.join(&agent, &waiter, 0, None, t0()).unwrap();
+    }
+
+    #[test]
+    fn status_and_sizes_reads_the_specs_once_in_one_transaction() {
+        let (_dir, db) = started(&config(&[]));
+        let store = RunPoolStore::open(&db, &config(&[])).unwrap();
+        held_and_waited(&store);
+        // The one-time schema lookup isn't counted.
+        store.status(t0()).unwrap();
+
+        let (both, after) = db::with_statement_log(|| store.status_and_sizes(t0()).unwrap());
+        let (apart, before) =
+            db::with_statement_log(|| (store.status(t0()).unwrap(), store.sizes(t0()).unwrap()));
+
+        assert_eq!(both, apart, "the same as status and sizes");
+        assert!(!both.0.is_empty() && !both.1.is_empty(), "{both:?}");
+        let report = db::statement_report(&after);
+        assert_eq!(specs_and_begins(&after), (1, 1), "{report}");
+        assert!(
+            after.len() < before.len(),
+            "{} statements, against {} for status and sizes: {report}",
+            after.len(),
+            before.len()
+        );
+    }
+
+    #[test]
+    fn a_pool_list_through_the_store_reads_the_specs_once() {
+        let (_dir, db) = started(&config(&[]));
+        let store = RunPoolStore::open(&db, &config(&[])).unwrap();
+        held_and_waited(&store);
+        store.status(t0()).unwrap();
+        let ops = runkon_ops::PoolOps::new(std::sync::Arc::new(store));
+
+        let (pools, log) = db::with_statement_log(|| ops.list(t0()).unwrap());
+
+        assert!(!pools.is_empty());
+        let report = db::statement_report(&log);
+        assert_eq!(
+            specs_and_begins(&log),
+            (1, 1),
+            "{} statements: {report}",
+            log.len()
+        );
     }
 }
