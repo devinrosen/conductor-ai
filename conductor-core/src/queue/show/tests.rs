@@ -344,7 +344,10 @@ fn a_running_item_shows_the_path_of_runs_with_each_current_step() {
             ("child-4", "implement", 300),
         ]
     );
-    assert!(text.contains("ticket-to-pr › workflow:iterate-pr"), "{text}");
+    assert!(
+        text.contains("ticket-to-pr › workflow:iterate-pr"),
+        "{text}"
+    );
     assert!(text.contains("iterate-pr › implement"), "{text}");
 }
 
@@ -425,7 +428,10 @@ fn a_review_that_asks_for_changes_shows_each_blocking_finding() {
             ("src/b.rs", 40, "the lock is held across the call"),
         ]
     );
-    assert!(text.contains("Review: REQUEST_CHANGES at abc1234"), "{text}");
+    assert!(
+        text.contains("Review: REQUEST_CHANGES at abc1234"),
+        "{text}"
+    );
     assert!(text.contains("src/a.rs:3: the token is logged"), "{text}");
     assert!(
         text.contains("src/b.rs:40: the lock is held across the call"),
