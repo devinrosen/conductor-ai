@@ -2222,6 +2222,56 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert!(err.contains("is approved"), "{err}");
 }
 
+/// `queue status --json` shows the stuck signs of an item's run and of a run below it (#4090),
+/// as a field: the item's state stays, and an item without a sign has no such field.
+#[test]
+fn status_json_shows_the_stuck_signs_of_an_items_runs() {
+    let f = Fixture::new();
+    let one = f.ticket("alpha", "1");
+    let two = f.ticket("alpha", "2");
+    f.queue("alpha", &[&one, &two], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    crate::test_helpers::insert_test_wf_run(&f.conn, "trun", "ticket-to-pr", "running", None);
+    crate::test_helpers::insert_test_wf_run(&f.conn, "crun", "implement-wf", "running", None);
+    crate::queue::cost::tests::link_child(&f.conn, "trun", "crun");
+    set_run(&f.conn, &item.id, "trun").unwrap();
+    let seen = crate::workflow::stuck_signs::StuckSignSeen {
+        sign: crate::workflow::stuck_signs::StuckSign::NoChange,
+        run_id: "crun".to_string(),
+        step_name: "implement".to_string(),
+        iteration: 0,
+        step_id: "step-1".to_string(),
+        agent_run_id: Some("agent-1".to_string()),
+        detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".to_string(),
+        turn: 20,
+        seen_at: "2026-01-01T00:10:00+00:00".to_string(),
+    };
+    assert!(crate::workflow::stuck_signs::record(&f.conn, &seen).unwrap());
+
+    let entries = refresh(&f.conn, &f.config, &FakeLookup::default()).unwrap();
+    let json = status_json(&entries, &runner::RunnerStatus::default());
+    let of = |ticket: &str| {
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["ticket"] == ticket)
+            .cloned()
+            .unwrap()
+    };
+    let signs = &of("1")["stuck_signs"];
+    assert_eq!(signs.as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(signs[0]["sign"], "no_change");
+    assert_eq!(signs[0]["run_id"], "crun");
+    assert_eq!(signs[0]["step_name"], "implement");
+    assert_eq!(
+        signs[0]["detail"],
+        "no change to the worktree in 20 turns (turns 1\u{2013}20)"
+    );
+    assert_eq!(signs[0]["turn"], 20);
+    assert!(of("2").get("stuck_signs").is_none(), "{json}");
+}
+
 #[test]
 fn merge_run_and_sign_off_round_trip_and_show_in_status_json() {
     let f = Fixture::new();

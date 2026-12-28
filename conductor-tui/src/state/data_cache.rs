@@ -64,6 +64,9 @@ pub struct DataCache {
     /// "attempt x of up to y" for `workflow_steps`, keyed by step id. Computed from the
     /// full step list before loop iterations are collapsed.
     pub workflow_step_attempts: HashMap<String, StepAttempt>,
+    /// The stuck signs seen in the selected run and its child runs (#4090), shown on the step
+    /// row of the attempt that saw each.
+    pub workflow_stuck_signs: Vec<conductor_core::workflow::stuck_signs::StuckSignSeen>,
     /// Agent events for the currently selected workflow step's child_run_id
     pub step_agent_events: Vec<AgentRunEvent>,
     /// Agent run metadata for the currently selected step's child_run_id

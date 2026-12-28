@@ -48,6 +48,7 @@ use crate::waits::{
     ResourceWait, Wait,
 };
 use crate::workflow::step_delay::{running_steps, RunningStep, StepDelay, StepDelays, StepLimits};
+use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::workflow::{
     waiting_gates_in_tree, waiting_gates_in_trees, GateType, WaitGateSummary, WorkflowRun,
     WorkflowRunStatus,
@@ -571,6 +572,10 @@ pub struct StatusEntry {
     /// The item's worst step past its usual time, in its own run or one below it (#4003). Worked
     /// out each time, whether or not `queue wait` reported it; the item's state doesn't change.
     pub delayed_step: Option<StepDelay>,
+    /// The signs that an agent step of one of the item's runs, or of a run below one, is stuck
+    /// (#4090), the first seen first. Read each time; a sign only warns, so the item's state
+    /// doesn't change.
+    pub stuck_signs: Vec<StuckSignSeen>,
     /// The step at work in the item's own run or one below it, with what a script reports about
     /// itself (#4123). Of several at once, see [`shown_step`]. Read from the run each time, never
     /// stored.
@@ -1384,6 +1389,18 @@ pub(super) fn delayed_steps(
         tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
         Vec::new()
     })
+}
+
+/// The stuck signs seen in the item's runs and the runs below them (#4090), the first seen first.
+/// A failed lookup is logged and gives none: it never fails `queue status`.
+pub(super) fn stuck_signs(conn: &Connection, item: &QueueItem) -> Vec<StuckSignSeen> {
+    let mut signs: Vec<StuckSignSeen> = item
+        .run_ids()
+        .iter()
+        .flat_map(|run| crate::workflow::stuck_signs::signs_of_run_tree_or_none(conn, run))
+        .collect();
+    signs.sort_by(|a, b| a.seen_at.cmp(&b.seen_at));
+    signs
 }
 
 /// The step at work in [`own_run_id`]'s run and the runs below it (#4123): the one to show, when

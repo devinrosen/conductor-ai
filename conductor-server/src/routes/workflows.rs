@@ -13,6 +13,7 @@ use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusa
 use conductor_core::queue::{run_wait_for_with, QueueReads, RunPage};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
+use conductor_core::workflow::stuck_signs::StuckSignSeen;
 use conductor_core::workflow::{
     estimation, ConductorWorkflowRun, OpenGate, WorkflowDef, WorkflowHistory,
     WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
@@ -121,6 +122,13 @@ pub struct WorkflowRunDetail {
     /// `usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still
     /// name the answered gate.
     wait: Option<Wait>,
+    /// The signs that an agent step of the run, or of a child run, is stuck (#4090), the first
+    /// seen first: `no_change` when a step meant to change files took
+    /// `[agents] stuck_no_change_turns` turns and its worktree stayed the same. Each is seen once
+    /// per step occurrence. A sign only warns; the run's status doesn't change for it. Left out
+    /// when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stuck_signs: Vec<StuckSignSeen>,
 }
 
 /// A running or waiting step of a run, with the pool it is in (#4189).
@@ -809,12 +817,14 @@ pub async fn get_workflow_run(
     let active_steps = with_pools(&db, &pools, steps)?;
     let wait = run_wait_for_with(&db, &reads, &run);
     let person_request = person_of(&wait);
+    let stuck_signs = conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(&db, &id);
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,
         active_steps,
         person_request,
         wait,
+        stuck_signs,
     }))
 }
 

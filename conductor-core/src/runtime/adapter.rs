@@ -12,6 +12,7 @@ use crate::agent::types::LogResult;
 use crate::agent::{AgentManager, AgentRunStatus};
 use crate::db::open_database_compat;
 use crate::error::ConductorError;
+use crate::workflow::stuck_signs::{StuckNotify, StuckWatch};
 
 /// Host adapter that implements both `RunTracker` and `RunEventSink` over SQLite.
 ///
@@ -23,7 +24,23 @@ pub struct SqliteHostAdapter {
     /// Directory holding `{run_id}.log`, used to recover a terminal status the
     /// database write missed.
     log_dir: PathBuf,
+    /// The stuck signs of the agent step this adapter runs (#4090), when one applies.
+    stuck: Option<Mutex<StuckWatcher>>,
 }
+
+/// A step's [`StuckWatch`] and what a sign it sees is sent with.
+struct StuckWatcher {
+    watch: StuckWatch,
+    notify: Option<StuckNotify>,
+    /// A sign the watch gave that couldn't be recorded yet, and how many writes failed. It is
+    /// written again at the next poll, without another read of the worktree.
+    pending: Option<(crate::workflow::stuck_signs::StuckSignSeen, u32)>,
+    /// The poisoned-mutex warning was logged.
+    poison_logged: bool,
+}
+
+/// How many times a failed write of a stuck sign is tried before the sign is given up.
+const STUCK_RECORD_ATTEMPTS: u32 = 5;
 
 /// Sleeps between retries of a terminal write that hit a busy or locked database.
 const TERMINAL_WRITE_BACKOFF: [Duration; 3] = [
@@ -73,7 +90,84 @@ impl SqliteHostAdapter {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             log_dir,
+            stuck: None,
         })
+    }
+
+    /// With `watch` looking for the signs that its agent step is stuck (#4090), on the events of
+    /// its agent run. A sign seen is recorded and, with `notify`, sent. Nothing it does can fail
+    /// or stop the step.
+    pub(crate) fn with_stuck_watch(
+        mut self,
+        watch: StuckWatch,
+        notify: Option<StuckNotify>,
+    ) -> Self {
+        self.stuck = Some(Mutex::new(StuckWatcher {
+            watch,
+            notify,
+            pending: None,
+            poison_logged: false,
+        }));
+        self
+    }
+
+    /// Look for a stuck sign on the agent run `run_id` (#4090): read what its log gained and,
+    /// now and then, its worktree. A sign seen the first time is recorded and sent. Errors are
+    /// logged and swallowed: the watch only ever warns.
+    fn watch_stuck(&self, run_id: &str) {
+        let Some(stuck) = &self.stuck else {
+            return;
+        };
+        let mut stuck = match stuck.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // Logged once: the lock stays poisoned, so every later event would repeat it.
+                let mut guard = poisoned.into_inner();
+                if !guard.poison_logged {
+                    guard.poison_logged = true;
+                    tracing::warn!(
+                        "stuck watch of run {run_id}: its mutex is poisoned, signs may be missed"
+                    );
+                }
+                guard
+            }
+        };
+        if stuck.watch.agent_run_id() != run_id {
+            return;
+        }
+        let (seen, failed) = match stuck.pending.take() {
+            // Only the write is tried again: the worktree isn't read for it.
+            Some(pending) => pending,
+            None => match stuck.watch.poll() {
+                Some(seen) => (seen, 0),
+                None => return,
+            },
+        };
+        let noted = self
+            .conn
+            .lock()
+            .map_err(|e| ConductorError::Agent(format!("database mutex poisoned: {e}")))
+            .and_then(|conn| {
+                crate::workflow::stuck_signs::note_seen(&conn, &seen, stuck.notify.as_ref())
+            });
+        if let Err(e) = noted {
+            let failed = failed + 1;
+            let step = stuck.watch.occurrence().step_name.clone();
+            if failed < STUCK_RECORD_ATTEMPTS {
+                tracing::warn!(
+                    step = step.as_str(),
+                    sign = %seen.sign,
+                    "stuck sign of run {run_id}: recording it failed ({failed} of {STUCK_RECORD_ATTEMPTS}), will retry: {e}"
+                );
+                stuck.pending = Some((seen, failed));
+            } else {
+                tracing::warn!(
+                    step = step.as_str(),
+                    sign = %seen.sign,
+                    "stuck sign of run {run_id}: recording it failed {failed} times, giving up: {e}"
+                );
+            }
+        }
     }
 
     /// Like [`Self::with_mgr`] but keeps the `ConductorError`, so callers can
@@ -169,6 +263,10 @@ impl RunTracker for SqliteHostAdapter {
 impl RuntimeEventSink for SqliteHostAdapter {
     fn on_event(&self, run_id: &str, event: RuntimeEvent) {
         let event_label = event_label(&event);
+        // The agent's turns and tool calls: a chance to look for a stuck sign (#4090).
+        if matches!(event_label, "Init" | "Tokens" | "ToolCall") {
+            self.watch_stuck(run_id);
+        }
         let result = match event {
             RuntimeEvent::Init { model, session_id } => self.with_mgr_raw(|mgr| {
                 mgr.update_run_model_and_session(run_id, model.as_deref(), session_id.as_deref())
@@ -795,5 +893,189 @@ mod tests {
         // Box<dyn AgentRuntime>, but the test confirms no panic/error.
         let result = runkon_runtimes::RuntimeResolver::resolve(&resolver, "gemini");
         assert!(result.is_ok());
+    }
+
+    // --- stuck signs (#4090) ---
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    /// An adapter for the agent run `run-stuck` of step `implement` of run `wf-run`, watching
+    /// for a sign after `threshold` turns without a change to `worktree`, with its log in
+    /// `log_dir`.
+    fn stuck_adapter(
+        threshold: u32,
+        worktree: &std::path::Path,
+        log_dir: &std::path::Path,
+    ) -> (TestDb, SqliteHostAdapter) {
+        let (db, adapter) = setup_adapter_with_run("run-stuck");
+        let agents = crate::config::AgentsConfig {
+            stuck_no_change_turns: threshold,
+            ..crate::config::AgentsConfig::default()
+        };
+        let watch = StuckWatch::for_step(
+            true,
+            &agents,
+            crate::workflow::stuck_signs::StepOccurrence {
+                workflow_run_id: "wf-run".to_string(),
+                step_id: "step-1".to_string(),
+                step_name: "implement".to_string(),
+                iteration: 0,
+            },
+            "run-stuck",
+            log_dir.join("run-stuck.log"),
+            worktree.to_path_buf(),
+        )
+        .unwrap()
+        .with_min_interval(Duration::ZERO);
+        (db, adapter.with_stuck_watch(watch, None))
+    }
+
+    /// Append turn `turn` of the agent to its log and send the event of its tokens.
+    fn agent_turn(adapter: &SqliteHostAdapter, log: &std::path::Path, turn: u32) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "id": format!("msg_{turn:03}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Thinking about it."}]
+            },
+            "parent_tool_use_id": null,
+            "session_id": "session-1"
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+        adapter.on_event(
+            "run-stuck",
+            RuntimeEvent::Tokens {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_create: 0,
+            },
+        );
+    }
+
+    fn stuck_rows(db: &TestDb) -> Vec<crate::workflow::stuck_signs::StuckSignSeen> {
+        let conn = open_database_compat(db.path()).unwrap();
+        crate::workflow::stuck_signs::signs_of_occurrence(&conn, "wf-run", "implement", 0).unwrap()
+    }
+
+    fn init_event() -> RuntimeEvent {
+        RuntimeEvent::Init {
+            model: None,
+            session_id: Some("session-1".to_string()),
+        }
+    }
+
+    /// A repository with one commit.
+    fn worktree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn a_stuck_sign_that_could_not_be_recorded_is_written_again_without_reading_the_worktree() {
+        let wt = worktree();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("run-stuck.log");
+        let (db, adapter) = stuck_adapter(2, wt.path(), logs.path());
+        adapter.on_event("run-stuck", init_event());
+        let conn = open_database_compat(db.path()).unwrap();
+        conn.execute_batch("ALTER TABLE agent_stuck_signs RENAME TO agent_stuck_signs_away")
+            .unwrap();
+        agent_turn(&adapter, &log, 1);
+        agent_turn(&adapter, &log, 2);
+        // The write failed; the sign waits.
+        conn.execute_batch("ALTER TABLE agent_stuck_signs_away RENAME TO agent_stuck_signs")
+            .unwrap();
+        // A broken worktree can't be read any more, so only the waiting sign can be written.
+        std::fs::remove_dir_all(wt.path().join(".git")).unwrap();
+        adapter.on_event(
+            "run-stuck",
+            RuntimeEvent::Tokens {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_create: 0,
+            },
+        );
+        assert_eq!(stuck_rows(&db).len(), 1);
+    }
+
+    #[test]
+    fn an_unchanged_worktree_records_one_stuck_sign_and_the_agent_goes_on() {
+        let wt = worktree();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("run-stuck.log");
+        let (db, adapter) = stuck_adapter(3, wt.path(), logs.path());
+        adapter.on_event("run-stuck", init_event());
+        for turn in 1..=2 {
+            agent_turn(&adapter, &log, turn);
+        }
+        assert!(stuck_rows(&db).is_empty(), "not one turn short");
+        agent_turn(&adapter, &log, 3);
+        let rows = stuck_rows(&db);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].step_id, "step-1");
+        assert_eq!(rows[0].agent_run_id.as_deref(), Some("run-stuck"));
+        assert_eq!(
+            rows[0].detail,
+            "no change to the worktree in 3 turns (turns 1\u{2013}3)"
+        );
+        for turn in 4..=12 {
+            agent_turn(&adapter, &log, turn);
+        }
+        assert_eq!(stuck_rows(&db).len(), 1, "once per step and sign");
+        // The run itself was only ever updated, never stopped.
+        let run = adapter.get_run("run-stuck").unwrap().unwrap();
+        assert_eq!(run.status, runkon_runtimes::RunStatus::Running);
+    }
+
+    #[test]
+    fn a_changed_worktree_records_no_stuck_sign() {
+        let wt = worktree();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("run-stuck.log");
+        let (db, adapter) = stuck_adapter(3, wt.path(), logs.path());
+        adapter.on_event("run-stuck", init_event());
+        for turn in 1..=2 {
+            agent_turn(&adapter, &log, turn);
+        }
+        std::fs::write(wt.path().join("b.txt"), "new\n").unwrap();
+        for turn in 3..=5 {
+            agent_turn(&adapter, &log, turn);
+        }
+        assert!(stuck_rows(&db).is_empty());
+    }
+
+    #[test]
+    fn another_runs_events_dont_drive_the_watch() {
+        let wt = worktree();
+        let logs = tempfile::tempdir().unwrap();
+        let (db, adapter) = stuck_adapter(1, wt.path(), logs.path());
+        adapter.on_event("other-run", init_event());
+        assert!(stuck_rows(&db).is_empty());
     }
 }

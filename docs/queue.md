@@ -777,8 +777,8 @@ account for every running ticket (#4189):
 
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--since <cursor>] [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
-items; the two things it writes are which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+items; the things it writes are which [slow and stalled steps](#slow-and-stalled-steps) and which
+[stuck signs](#stuck-signs) it has reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -795,13 +795,15 @@ return.
 | 9 | `usage_hold` | the runner holds new starts until the usage window resets; nothing needs doing (#3998) |
 | 10 | `disk_hold` | the runner starts nothing new until there is free disk space ([Disk space holds](#disk-space-holds), #4449); runs in flight go on, and nothing needs doing if space frees itself |
 | 11 | `branch_suites_failed` | the device suites failed twice on a base branch, so the queue merges nothing more into it ([Device suites on the base branch](#device-suites-on-the-base-branch), #4491) |
+| 12 | `stuck` | an agent step shows a sign of being stuck, such as no change to its worktree in `[agents] stuck_no_change_turns` turns ([Stuck signs](#stuck-signs), #4090); it only warns, and the agent goes on |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
 the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
 such as an unknown repo.
 
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
-  run, then an item over the cost cap, then a stalled step, then a slow one, then a usage hold,
+  run, then an item over the cost cap, then a stalled step, then a slow one, then a stuck sign,
+  then a usage hold,
   then a held base branch, then a disk space hold, then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
@@ -811,11 +813,13 @@ such as an unknown repo.
   `min_free_gb` and `since` for `disk_hold`, else `null`), `branch_suites` (the held bases, as
   in `queue status --json`, else empty) and `cursor` (what this result reported, for `--since`).
   Each item has `ignored`, `seen` (see `--since`), `cause` (`gate`,
-  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow` or
-  `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow`,
+  `stuck` or `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
+  For `stuck`, `stuck_sign` has the sign, the step and what was seen; other items have no
+  `stuck_sign`.
   The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
   `already fixed:` instead of `failed:` for the last. A ticket its check held (`not_ready`) has
   `check`, with the check's `questions`, and a gate's `waiting_gate` has its `run_id`, `step_id`,
@@ -823,7 +827,7 @@ such as an unknown repo.
 - **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
   (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
   `done` (0, `nothing_to_run`), `runner-gone` (6), `over-cost` (8), `usage-hold` (9),
-  `disk-hold` (10) and `branch-suites-failed` (11). The
+  `disk-hold` (10), `branch-suites-failed` (11) and `stuck` (12). The
   default is all of them, and a timeout
   always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
   and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
@@ -998,6 +1002,41 @@ JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `ste
 `p95_secs`, `samples`, `last_change_at`, `last_change_secs` and `description`. The two `last_change_*`
 fields are `null` for a script that reported no progress. The item's `state` and `needs_person` don't
 change.
+
+### Stuck signs
+
+The turns an agent takes say little about whether it gets anywhere, and an agent going round in
+circles is neither slow at first nor silent. So while an agent step runs, conductor also watches
+what it does for a sign that it is stuck (#4090). Of the four signs looked at, only one told good
+steps from bad ones in the logs of past steps, so only it is used
+([the report](perf/stuck-signs-report.md)):
+
+- **`no_change`**: a step whose agent has `can_commit: true` (one meant to change files; planning,
+  reading and reviewing steps never get it) took `[agents] stuck_no_change_turns` turns (default 20)
+  and its worktree stayed the same. Turns are the agent's own messages; a helper's don't count, but
+  what a helper changes does. The worktree's state is a git tree of it, untracked files included,
+  read every 5 turns and after an edit, never through the real index. The count starts at the
+  step's start, so a long read first counts too. `stuck_no_change_turns = 0` turns it off.
+
+A sign only warns, once per step and sign: the agent goes on, and nothing is stopped. An attempt
+that goes on after a stop at its turn limit is the same step, so it doesn't warn again. Each sign is
+sent as an `agent_run.stuck_sign` notification ([Notification hooks](notification-hooks.md)), and
+`queue wait` returns it once as `stuck` (12), after a stalled or slow step:
+
+```text
+stuck: my-repo#41 (running): implement: no change to the worktree in 20 turns (turns 31–50)
+  run: 01KKFYDVE7F0X5KPR9Q7CX6SJ3
+  step ID: 01KKFYE0B2M7T4W8ZC5N9HQJRD
+  next: conductor workflow step-log 01KKFYDVE7F0X5KPR9Q7CX6SJ3 implement; it goes on, nothing was stopped
+```
+
+It shows as a field, not a state: `stuck_signs` on the item in `queue status --json` (and in
+its `detail` in `GET /api/queue`: `sign`, `run_id`, `step_name`, `iteration`, `step_id`, `agent_run_id`, `detail`,
+`turn` and `seen_at`, left out when there is none), a `Stuck:` line under the item in the text,
+`stuck_signs` in `GET /api/workflows/runs/{id}`, a `stuck (no_change):` line under the step in
+`conductor workflow show`, and a warning on the step's row in the TUI's run view. When the item is
+then parked at its second turn-limit stop in a row (#4089), the reason ends with
+`; seen: <what was seen>`.
 
 ## How long a milestone took
 
@@ -2971,7 +3010,8 @@ An agent step has a limit of turns: its `max_turns` in the `.wf` file, else `[ag
   With no change it says `nothing changed since the last stop`. At each stop conductor records the
   worktree's state, untracked files included, as a git tree (`turn_limit_stops`); a git failure
   leaves what changed unknown. A step in a child workflow says so instead of the command, because
-  `--max-turns` only reaches the run's own steps.
+  `--max-turns` only reaches the run's own steps. When a [stuck sign](#stuck-signs) was seen on
+  the step, the reason ends with it: `; seen: no change to the worktree in 20 turns (turns 31–50)`.
 - **More turns:** `conductor queue retry <ticket> --from-step <step> --max-turns N` resumes the run
   from that step, in the same worktree, with a limit of `N` turns for that step of that run, for
   each of its attempts. The steps after it keep their own limit, and no config file changes. The

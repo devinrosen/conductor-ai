@@ -294,13 +294,27 @@ fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// Copy the real index of the worktree in `dir` to `dest`. `false` when it has none or the copy
+/// failed. The real index is only read.
+fn seed_index_from_real(dir: &Path, dest: &Path) -> bool {
+    let Some(path) = git_in(dir, None, &["rev-parse", "--git-path", "index"]) else {
+        return false;
+    };
+    let src = dir.join(path.trim());
+    std::fs::copy(src, dest).is_ok()
+}
+
 /// The worktree in `dir` as a git tree object: its committed files with every change on top,
 /// untracked files that aren't ignored included. Made through a temporary index, so the real
 /// index is untouched. `None` when git couldn't make it, for example outside a repository.
 pub fn worktree_tree(dir: &Path) -> Option<String> {
     let tmp = tempfile::tempdir().ok()?;
     let index = tmp.path().join("index");
-    if git_in(dir, Some(&index), &["read-tree", "HEAD"]).is_none() {
+    // A copy of the real index has its stat cache warm, so `add -A` hashes only the files whose
+    // stat changed, not the whole tree. Without one (or when it can't be copied), start from HEAD.
+    if !seed_index_from_real(dir, &index)
+        && git_in(dir, Some(&index), &["read-tree", "HEAD"]).is_none()
+    {
         // A repository without a commit yet.
         git_in(dir, Some(&index), &["read-tree", "--empty"])?;
     }
@@ -612,15 +626,35 @@ pub fn workflow_resume_command(run_id: &str, step: &str, limit: u32) -> String {
     )
 }
 
-/// The reason of `step`, when it failed at its turn limit ([`stop_text`] with its recorded stop).
-/// `None` for any other step. A failed read of the stop is logged and leaves the diff out.
+/// The reason of `step`, when it failed at its turn limit ([`stop_text`] with its recorded stop),
+/// followed by `; seen: <what>` for each stuck sign seen on its step occurrence (#4090). `None`
+/// for any other step. A failed read of the stop is logged and leaves the diff out; one of the
+/// signs leaves them out.
 pub fn describe_step(conn: &Connection, step: &WorkflowRunStep) -> Option<String> {
     let (turns, limit) = turn_limit_cause(step)?;
     let stop = stop_for_step(conn, &step.id).unwrap_or_else(|e| {
         tracing::warn!("turn limit: reading the stop of step {}: {e}", step.id);
         None
     });
-    Some(stop_text(&step.step_name, turns, limit, stop.as_ref()))
+    let mut text = stop_text(&step.step_name, turns, limit, stop.as_ref());
+    let signs = crate::workflow::stuck_signs::signs_of_occurrence(
+        conn,
+        &step.workflow_run_id,
+        &step.step_name,
+        step.iteration,
+    )
+    .unwrap_or_else(|e| {
+        tracing::warn!(
+            "turn limit: reading the stuck signs of step {}: {e}",
+            step.id
+        );
+        Vec::new()
+    });
+    for sign in signs {
+        text.push_str("; seen: ");
+        text.push_str(&sign.detail);
+    }
+    Some(text)
 }
 
 // ---------------------------------------------------------------------------------------

@@ -805,6 +805,10 @@ fn all_tools() -> Vec<Tool> {
              `delayed_step` is a step of the item's run that takes longer than usual (`level` \
              `slow`) or also makes no progress (`stalled`: an agent, or a script that reported \
              progress and then went silent), with the reason in `description`. \
+             `stuck_signs`, left out when there is none, lists the signs that an agent step of \
+             the item's runs is stuck (`sign` `no_change`: no change to its worktree in \
+             [agents] stuck_no_change_turns turns), with the step and what was seen in \
+             `detail`; a sign only warns. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
              to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
              false otherwise: an answered gate \
@@ -959,11 +963,15 @@ fn all_tools() -> Vec<Tool> {
              device suites of [queue.branch_suites] failed twice on a base branch, listed in \
              `branch_suites` with the commit, the failing tests and the PRs merged since the last \
              good commit; the queue merges nothing more into it, and every wait returns it until \
-             a person runs conductor_queue_branch_suites with action run or accept), runner_gone \
+             a person runs conductor_queue_branch_suites with action run or accept), stuck (an \
+             agent step shows a sign of being stuck, such as no change to its worktree in \
+             [agents] stuck_no_change_turns turns; the item's `stuck_sign` has the step and what \
+             was seen; nothing was stopped, and each sign is returned once, whoever waits), \
+             runner_gone \
              (items are left \
              but no runner is running: conductor_queue_run) or timeout (call again). A gate goes \
-             first, then a failed item, then over_cost, then a stalled or slow step, then \
-             usage_hold, then branch_suites_failed, then disk_hold. `items` names every item \
+             first, then a failed item, then over_cost, then a stalled or slow step, then stuck, \
+             then usage_hold, then branch_suites_failed, then disk_hold. `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
@@ -1024,7 +1032,8 @@ fn all_tools() -> Vec<Tool> {
                     "exit_on",
                     "string_list",
                     "End the wait only on these events: gate, parked, stalled, slow, done, \
-                     runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed, as an \
+                     runner-gone, over-cost, usage-hold, disk-hold, branch-suites-failed, stuck, \
+                     as an \
                      array of strings or \
                      comma-separated (default: all of them). A timeout always ends the wait. \
                      Leaving out done can wait until the timeout once the queue is empty",
