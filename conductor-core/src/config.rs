@@ -1443,7 +1443,7 @@ pub(crate) fn default_db_path_in_real_home() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod resolve_conductor_dir_tests {
-    use super::resolve_conductor_dir;
+    use super::{default_db_path_in_real_home, resolve_conductor_dir, DB_FILE_NAME};
     use std::path::PathBuf;
 
     #[test]
