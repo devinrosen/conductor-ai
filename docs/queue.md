@@ -701,10 +701,10 @@ account for every running ticket (#4189):
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--cost-cap <usd>] [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--since <cursor>] [--cost-cap <usd>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the two things it writes are which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+reported, and the reset time of the last usage hold and the start of the last disk space hold it reported. Unless `--ignore` or `--since` leaves some out, it returns `gate_waiting` or `parked` for exactly the
 items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
 return.
 
@@ -734,9 +734,9 @@ such as an unknown repo.
   run), the `runner` object of `queue status`, `items`, `nothing_to_ignore` (see `--ignore`),
   `cost_cap` (the `--cost-cap` given, else `null`), `usage_hold` (`resets_at` and the runner's
   `message` for `usage_hold`, else `null`) and `disk_hold` (`path`, `free_gb`, `free_bytes`,
-  `min_free_gb` and `since` for `disk_hold`, else `null`) and `branch_suites` (the held bases, as
-  in `queue status --json`, else empty).
-  Each item has `ignored`, `cause` (`gate`,
+  `min_free_gb` and `since` for `disk_hold`, else `null`), `branch_suites` (the held bases, as
+  in `queue status --json`, else empty) and `cursor` (what this result reported, for `--since`).
+  Each item has `ignored`, `seen` (see `--since`), `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `run_paused`, `stalled`, `slow` or
   `over_cost`), `cost_usd` (for `over_cost`, else `null`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
@@ -782,6 +782,32 @@ such as an unknown repo.
     the repos of `--repo` is an error.
   - Nothing is stored. The item keeps `needs_person` and stays in every client's list, and other
     waits still return for it.
+- **`--since <cursor>`** (#4517) is for a session that goes on watching after it reported what a
+  wait returned. Every result has a `cursor`, a short text that the caller passes back unread to
+  the next wait.
+  - What that result reported doesn't end the wait while it stays the same: a gate by its
+    `step_id`, a failure, sign-off or already-fixed finding by its attempt (as `--ignore` tells
+    them apart: the same reason and runs, and the run didn't end again), a ready-check hold by its
+    check, an item over the cost cap by its runs and the cap, and a held base branch by its hold.
+    Another gate of the same item, a failure after the item ran again, a hold by a later check, a
+    retried item still over the cap, another cap, or a base held again end it.
+  - The cursor says what was reported when that wait returned, not what is there when the next one
+    starts, so anything that happened between the two waits ends the new one at once. Nothing is
+    missed while the session reports.
+  - Every outcome, a timeout included, lists the seen items that still wait after the new ones and
+    before the ignored ones, with their usual `cause` and `seen: true`. The text puts them under
+    `seen, still waiting for a person:`. A held base branch that was seen isn't listed again.
+  - Like ignored items, they don't count in `remaining` or for `runner_gone`: when nothing else is
+    left to run, the wait returns `nothing_to_run`.
+  - Slow and stalled steps, a usage hold and a disk space hold aren't in the cursor. Each is
+    reported once by its own record, whoever waits, so a stalled step's repeat report still ends a
+    wait given `--since`.
+  - The cursor holds everything it needs: nothing is stored for it, and without `--since` the
+    wait works as before. A cursor that can't be read is an error that says to start without
+    `--since`.
+  - `--since` and `--ignore` work together. Only `--ignore` gives an item to its owner (see
+    [What a person is told of](#what-a-person-is-told-of)): a seen item stays in the hands of the
+    agent that waits.
 - **`--cost-cap <usd>`** (#3998) returns `over_cost` (8) when a `running`, `gated`, `preparing` or
   `merging` item has cost more than that many US dollars: its ticket run, `prepare-merge` run and
   merge run, each with its child runs, the sum `conductor workflow run-stats` reports (the item's
@@ -816,7 +842,8 @@ such as an unknown repo.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
   Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
   `--after`, or marking it as being fixed, also stops it from making the wait return. When it stays
-  with its owner, pass `--ignore`: a `queue fixing` mark would say that nobody is needed.
+  with its owner, pass `--ignore`: a `queue fixing` mark would say that nobody is needed. A
+  session that has already reported it passes the last result's `cursor` as `--since` instead.
 - **A settling item counts as left to run** (a ticket edited while its ready check ran; see
   [Checking tickets before they start](#checking-tickets-before-they-start)). It needs no person,
   so the wait doesn't return `parked` for it, nor `nothing_to_run`: the runner checks it again
@@ -839,12 +866,13 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`, `cost_cap`) returns the same JSON.
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`, `since`, `cost_cap`) returns the same JSON, `cursor` included.
 The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
 the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
 is an error. `ignore` takes the tickets `--ignore` does, in the same two forms, and answers the
-same way. `cost_cap` is a
+same way. `since` takes the `cursor` of an earlier result, as `--since` does; an empty one counts as
+none. `cost_cap` is a
 number of US dollars (or a string of one), as `--cost-cap` takes. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
@@ -1244,7 +1272,8 @@ or needs a sign-off) unless it is **in an agent's hands** (#4473). It is while a
    it reported. A wait whose process is gone without having returned doesn't count, and **a wait a
    person started never does**.
 3. **Not left:** the latest such wait didn't name the ticket in `--ignore`. `--ignore` gives it to
-   its owner, who is told at once.
+   its owner, who is told at once. A wait given `--since` doesn't leave the items its cursor
+   reported: they stay in the agent's hands.
 4. **Not too long:** it began to wait less than `agent_minutes` ago, or a `queue fixing` mark on it
    lasts.
 
