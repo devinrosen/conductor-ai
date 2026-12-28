@@ -206,6 +206,15 @@ runkon-queue, runkon-pool and runkon-flow keep their own tables in the same file
 
 `CONDUCTOR_DB_PATH` names the database file and wins over `CONDUCTOR_HOME`, so when it is set, a scratch `CONDUCTOR_HOME` moves everything except the database. Conductor sets the variable itself for some processes it starts, such as the queue runner. To keep it from reaching agent and script steps, each conductor binary removes it from its own environment at startup when it only repeats the default, `<its home>/conductor.db` (`config::drop_redundant_db_path_env`, #3828). A value that names any other file is kept, and everything the process starts inherits it. Unset it yourself anyway: the shell you are in may have such a value, or have been started by an older conductor.
 
+**A debug build refuses to migrate the real database** ([#4601](https://github.com/devinrosen/conductor-ai/issues/4601), `db/dev_guard.rs`). `open_database`, `open_database_compat` and `open_database_compat_with_busy_timeout`, every opener that migrates, so hooks and drain threads too, check before anything is migrated, and fail when all of these hold:
+
+1. the binary is a debug build (`debug_assertions`);
+2. the file existed before the open, and is the default database of the user's home, `~/.conductor/conductor.db` from `HOME`, compared after resolving symlinks, however it was named: no setting, `CONDUCTOR_HOME` or `CONDUCTOR_DB_PATH`;
+3. a schema in it is older than the binary's: conductor's own, or runkon's flow, queue or pool schema (a store whose tables are missing counts as older);
+4. `CONDUCTOR_ALLOW_DEV_MIGRATION=1` isn't set.
+
+The error names the database, each older schema with its version and the build's, says that nothing was changed, and gives the scratch home command (`env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$(mktemp -d)" …`), `./install-cli.sh` and the override. A default database that doesn't exist yet, or one already at the binary's schemas, opens as before, and so does any other file. Release builds leave the check off, so `install-cli.sh` and `scripts/release/finish.sh` migrate as before. A release build run from `target/release` isn't covered either: the rule above still holds for it, and so does a scratch home for anything that writes.
+
 ## Further reading
 
 - [VISION.md](VISION.md): why conductor exists and where it is going
