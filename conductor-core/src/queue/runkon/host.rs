@@ -2144,8 +2144,10 @@ impl ConductorQueueHost {
         pool
     }
 
-    /// Another item on `item`'s base whose ticket run completed, which the runner records only
-    /// after this poll's starts. Its place is free already, and its PR may be the next to merge.
+    /// Another item on `item`'s base whose ticket run, still its current run, completed, which the
+    /// runner records only after this poll's starts. Its place is free already, and its PR may be
+    /// the next to merge. An item whose merge is being prepared, waits at a gate or runs doesn't
+    /// count: its ticket run ended long ago (#4593).
     fn run_just_ended(
         &self,
         conn: &Connection,
@@ -2160,7 +2162,11 @@ impl ConductorQueueHost {
             {
                 continue;
             }
-            let Some(run_id) = other.workflow_run_id.as_deref() else {
+            let Some(run_id) = other
+                .workflow_run_id
+                .as_deref()
+                .filter(|run| other.own_run_id() == Some(*run))
+            else {
                 continue;
             };
             if classify_run_at(conn, run_id, self.now()).map_err(host_error)? == RunClass::Completed
