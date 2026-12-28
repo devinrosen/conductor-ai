@@ -10,6 +10,9 @@ For every command, argument and option, see the [CLI reference](../cli/README.md
 - **[`gh` CLI](https://cli.github.com/)** — authenticated (`gh auth login`)
 - **[Claude Code CLI (`claude`)](https://docs.anthropic.com/en/docs/claude-code)** — installed and authenticated
 - **Git**
+- **[rustup](https://rustup.rs/)**, to build it
+
+Setting up a new machine or account? [From an empty account to your first ticket](new-account-setup.md) has every step in order.
 
 ## Installation
 
@@ -22,9 +25,7 @@ For every command, argument and option, see the [CLI reference](../cli/README.md
 ```bash
 git clone https://github.com/devinrosen/conductor-ai.git
 cd conductor-ai
-cargo build --release --bin conductor
-# Move to somewhere on your PATH:
-cp target/release/conductor /usr/local/bin/conductor
+./install-cli.sh      # builds it and installs it in ~/.cargo/bin
 ```
 
 Verify:
@@ -111,13 +112,13 @@ conductor worktree create my-repo fix-login-bug
 conductor workflow list my-repo fix-login-bug
 
 # Run a workflow:
-conductor workflow run my-repo fix-login-bug ticket-to-pr --input ticket_id=PROJ-123
+conductor workflow run ticket-to-pr my-repo fix-login-bug --input ticket_id=PROJ-123
 
 # Small change with clear acceptance criteria (no plan step):
-conductor workflow run my-repo fix-typo quick-fix-pr --input ticket_id=PROJ-124
+conductor workflow run quick-fix-pr my-repo fix-typo --input ticket_id=PROJ-124
 
 # Dry run (agents with can_commit = true will not commit or push):
-conductor workflow run my-repo fix-login-bug ticket-to-pr --dry-run
+conductor workflow run ticket-to-pr my-repo fix-login-bug --dry-run
 
 # From inside a worktree, the repo and worktree come from the current directory:
 cd ~/.conductor/workspaces/my-repo/fix-login-bug

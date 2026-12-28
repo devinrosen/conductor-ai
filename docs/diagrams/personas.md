@@ -89,7 +89,7 @@
 - Approve or reject workflow gates that require human review
 - Monitor workflow run history and step logs across all repos
 **Entry points:**
-- CLI (`conductor workflow validate`, `conductor workflow run`, `conductor repo add`)
+- CLI (`conductor workflow validate`, `conductor workflow run`, `conductor repo register`)
 - TUI workflow column — watch runs and pending gates; start a workflow from the `w` picker
 - Direct file editing of `.conductor/` directory in the repo
 **Goals:**

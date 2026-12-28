@@ -69,7 +69,7 @@ During development you can skip the install step and use `cargo run --bin <name>
 
 ```bash
 # After install
-conductor repo add <remote-url>           # Register a repo
+conductor repo register <remote-url>      # Register a repo
 conductor repo list                       # List registered repos
 conductor worktree create <repo> <name>   # Create a worktree
 conductor tickets sync <repo>             # Sync tickets from GitHub/Jira
@@ -126,6 +126,7 @@ For full details on the DSL grammar, constructs, structured output, and design t
 
 ## Getting Started
 
+- **New machine or account** — from nothing installed to a first ticket, in order. See [docs/user-guides/new-account-setup.md](docs/user-guides/new-account-setup.md).
 - **CLI** — manage repos, worktrees, and run workflows from the terminal. See [docs/user-guides/getting-started-cli.md](docs/user-guides/getting-started-cli.md).
 - **API server** — run `conductor server run` for the iPhone app, with remote access over Tailscale. See [docs/user-guides/getting-started-web.md](docs/user-guides/getting-started-web.md).
 

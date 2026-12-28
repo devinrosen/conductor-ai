@@ -40,7 +40,7 @@ If you have conductor set up, use it to work on conductor. You'll also need [Cla
 
 ```bash
 # Register the repo (one-time)
-conductor repo add git@github.com:devinrosen/conductor-ai.git
+conductor repo register git@github.com:devinrosen/conductor-ai.git
 
 # Sync issues from GitHub
 conductor tickets sync conductor-ai
