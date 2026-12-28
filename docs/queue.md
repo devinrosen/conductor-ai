@@ -2138,7 +2138,9 @@ throughout; the rules below are the same for it, with `approved` in place of `pr
   hold ends when the merge finishes or fails (or needs a sign-off), and returns when a retry or
   `queue approve` makes the item `approved` again. It also ends while the merge waits for a
   person at a gate, and returns with the answer. A merge waiting for a usage-limit resume keeps
-  holding. A `queue retry --from-step` resume
+  holding. The short wait after another item's ticket run ends (`alpha#5's run just ended`)
+  lasts until the runner records that end, one poll, and never holds a start while that item's
+  merge is being prepared or waits at a gate (#4593). A `queue retry --from-step` resume
   waits like any start. Items already running are left alone. A repo with
   `start_during_merges = true` has no such hold: see
   [Starting while a merge is pending](#starting-while-a-merge-is-pending).
