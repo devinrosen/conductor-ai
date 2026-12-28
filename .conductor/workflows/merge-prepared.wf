@@ -1,12 +1,13 @@
-// Generated from template: merge-prepared v1.4.0
+// Generated from template: merge-prepared v1.5.0
 //
 // The second part of verify-and-merge (#4216): merge a PR that prepare-merge prepared. It has no
 // gate and calls no workflow, so it never waits for a person and no agent commits anything here.
 // It brings in the latest base, and then:
 //   - the base hasn't moved: it posts the verification and squash-merges, without verifying again;
-//   - the base moved without conflict: it runs the suites, then verify and the CI wait on the
-//     merged head when they passed, but not verify-acceptance, then posts and merges. verify
-//     doesn't run again a suite the suites step passed on that head (#4410). With
+//   - the base moved without conflict: it builds the merged head (#4595), then runs the suites,
+//     then verify and the CI wait on it when they passed, but not verify-acceptance, then posts
+//     and merges. verify doesn't build again on that head, and doesn't run again a suite the
+//     suites step passed there (#4410). With
 //     after_review = "quick" (#4367) it builds, waits for CI and runs only what CI has no result
 //     for. With [queue.branch_suites] matching the base (#4492) the device suites may be left to
 //     the queue's runs on the base branch (device-on-base);
@@ -41,8 +42,8 @@ workflow merge-prepared {
       env = { HEAD_SHA = "{{prepared_head}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" ASKED = "true" BASE_DEFERRED = "false" PREPARE_AGAIN = "true" DRY_RUN = "{{dry_run}}" }
     }
 
-    // The base moved and merged cleanly: the merged head is new code nobody ran. The
-    // [[test_when]] suites that the PR's diff or the incoming base touches (#3980), then, when
+    // The base moved and merged cleanly: the merged head is new code nobody ran. The build
+    // first (#4595), then, when it passed, the [[test_when]] suites that the PR's diff or the incoming base touches (#3980), then, when
     // they passed (#4410), verify, which runs the checks and the suites the PR's own diff matches
     // that the suites step didn't pass on this head, then the head's required CI checks.
     // Each reports instead of stopping, so that prepared-outcome can say prepare again. No
@@ -69,28 +70,38 @@ workflow merge-prepared {
       }
 
       unless after-base-mode.ci_after_base {
-        script merged-base-suites {
-          run     = ".conductor/scripts/merged-suites"
-          env     = { MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DEVICE_ON_BASE = "{{device_on_base}}" DRY_RUN = "{{dry_run}}" }
-          timeout = 5400
+        // The build first (#4595): a merged head that doesn't build is found in about a minute,
+        // before the slow suites, and nothing after it runs. verify's build stage then reports
+        // this pass on the same clean head without building again (the stage memo, #4116).
+        script merged-build {
+          run = ".conductor/scripts/verify"
+          env = { VERIFY_STAGE = "build" FEATURE_BASE_BRANCH = "{{base_branch}}" }
         }
 
-        // A failed suite already means prepare again (#4410): nothing after it runs.
-        unless merged-base-suites.suites_failed {
-          // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed
-          // changes here. A failure goes back to prepare-merge, where fix-failed-verification
-          // handles it. VERIFY_PASSED_SUITES: a suite merged-base-suites passed on this clean head
-          // in this run is reported as passed there, not run again (conductor 0.45.0, #4410).
-          // VERIFY_DEVICE_ON_BASE: the device stage left to the base branch (#4492).
-          script verify {
-            run = ".conductor/scripts/verify"
-            env = { FEATURE_BASE_BRANCH = "{{base_branch}}" VERIFY_PASSED_SUITES = "{{suites_passed_record}}" VERIFY_DEVICE_ON_BASE = "{{device_on_base}}" }
+        unless merged-build.has_failures {
+          script merged-base-suites {
+            run     = ".conductor/scripts/merged-suites"
+            env     = { MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DEVICE_ON_BASE = "{{device_on_base}}" DRY_RUN = "{{dry_run}}" }
+            timeout = 5400
           }
 
-          script wait-for-merged-checks {
-            run     = ".conductor/scripts/wait-for-pr-checks"
-            env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
-            timeout = 3000
+          // A failed suite already means prepare again (#4410): nothing after it runs.
+          unless merged-base-suites.suites_failed {
+            // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed
+            // changes here. A failure goes back to prepare-merge, where fix-failed-verification
+            // handles it. VERIFY_PASSED_SUITES: a suite merged-base-suites passed on this clean head
+            // in this run is reported as passed there, not run again (conductor 0.45.0, #4410).
+            // VERIFY_DEVICE_ON_BASE: the device stage left to the base branch (#4492).
+            script verify {
+              run = ".conductor/scripts/verify"
+              env = { FEATURE_BASE_BRANCH = "{{base_branch}}" VERIFY_PASSED_SUITES = "{{suites_passed_record}}" VERIFY_DEVICE_ON_BASE = "{{device_on_base}}" }
+            }
+
+            script wait-for-merged-checks {
+              run     = ".conductor/scripts/wait-for-pr-checks"
+              env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+              timeout = 3000
+            }
           }
         }
       }

@@ -48,6 +48,7 @@ const TESTS: &[Pattern] = &[
     "verify-*",
     "precheck-tests",
     "analyze-lint",
+    "merged-build",
     "merged-suites",
     "merged-base-suites",
     "fixed-suites",
@@ -58,13 +59,15 @@ const TESTS: &[Pattern] = &[
 const CI: &[Pattern] = &["wait-for-*-checks"];
 
 /// The steps that count together in the totals per step, with the group's name: the build, test
-/// and lint steps of `verify` are `verify`, and the four `*-suites` steps are `merged-suites`.
+/// and lint steps of `verify` are `verify`, and so is merge-prepared's `merged-build` (#4595), its
+/// build before the suites; the four `*-suites` steps are `merged-suites`.
 /// Any other step is its own group.
 const GROUPS: &[(&str, &str)] = &[
     ("verify", "verify"),
     ("verify-build", "verify"),
     ("verify-test", "verify"),
     ("verify-lint", "verify"),
+    ("merged-build", "verify"),
     ("merged-suites", "merged-suites"),
     ("merged-base-suites", "merged-suites"),
     ("fixed-suites", "merged-suites"),
@@ -121,6 +124,7 @@ mod tests {
             "verify-acceptance",
             "precheck-tests",
             "analyze-lint",
+            "merged-build",
             "merged-suites",
             "merged-base-suites",
             "fixed-suites",
@@ -156,7 +160,13 @@ mod tests {
 
     #[test]
     fn verify_and_the_suites_have_one_group_each() {
-        for name in ["verify", "verify-build", "verify-test", "verify-lint"] {
+        for name in [
+            "verify",
+            "verify-build",
+            "verify-test",
+            "verify-lint",
+            "merged-build",
+        ] {
             assert_eq!(group(name), "verify", "{name}");
         }
         for name in [
