@@ -144,11 +144,12 @@ impl StatusView {
         &self,
         conn: &Connection,
         config: &Config,
-        entries: Vec<StatusEntry>,
+        mut entries: Vec<StatusEntry>,
         runner: &RunnerStatus,
         watch_mode: &WatchModeStatus,
         now: DateTime<Utc>,
     ) -> Result<Value> {
+        let hidden = self.keep(&mut entries);
         let handling = if self.brief {
             HashMap::new()
         } else {
