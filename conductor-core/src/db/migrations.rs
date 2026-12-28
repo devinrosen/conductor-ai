@@ -372,6 +372,49 @@ pub(crate) fn check_runkon_not_newer(conn: &Connection) -> Result<()> {
     }
 }
 
+/// A schema in the database that is older than this binary's, which opening the database would
+/// migrate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OlderSchema {
+    /// Whose schema it is: `conductor`, or the runkon crate.
+    pub(crate) name: &'static str,
+    /// Its version in the database, `None` when the store's tables aren't there yet.
+    pub(crate) stored: Option<i64>,
+    /// The version this binary would migrate it to.
+    pub(crate) known: i64,
+}
+
+/// Every schema in the database that opening it would migrate: conductor's own when it is behind
+/// [`LATEST_SCHEMA_VERSION`], and each runkon store whose tables are missing or behind. Empty when
+/// conductor's own schema is newer than this binary's, which the openers refuse or leave alone
+/// anyway. Writes nothing.
+pub(crate) fn older_schemas(conn: &Connection) -> Result<Vec<OlderSchema>> {
+    let own = read_schema_version(conn)?;
+    let latest = i64::from(LATEST_SCHEMA_VERSION);
+    if own > latest {
+        return Ok(Vec::new());
+    }
+    let mut older = Vec::new();
+    if own < latest {
+        older.push(OlderSchema {
+            name: "conductor",
+            stored: Some(own),
+            known: latest,
+        });
+    }
+    for (name, table, known) in RUNKON_SCHEMAS {
+        let stored = runkon_version(conn, table)?;
+        if stored.is_none_or(|v| v < known) {
+            older.push(OlderSchema {
+                name,
+                stored,
+                known,
+            });
+        }
+    }
+    Ok(older)
+}
+
 /// The `_conductor_meta` key that says the queue is in runkon-queue's tables. 0.35 set it when it
 /// had copied the queue of 0.34 there (#4021). Its value is when.
 const QUEUE_MOVED_KEY: &str = "queue_copied_to_runkon";
@@ -460,7 +503,7 @@ fn run_own(conn: &Connection) -> Result<()> {
 
 /// runkon-flow's migration of the workflow tables, as [`run_own_with`] runs it: the version it
 /// migrates to and the migration.
-struct FlowStep {
+pub(crate) struct FlowStep {
     /// The runkon-flow schema version `migrate` records.
     version: i64,
     /// Migrates the workflow tables, outside a transaction.
@@ -468,19 +511,19 @@ struct FlowStep {
 }
 
 /// The runkon-flow this binary is built with.
-const RUNKON_FLOW: FlowStep = FlowStep {
+pub(crate) const RUNKON_FLOW: FlowStep = FlowStep {
     version: runkon_flow::traits::schema::FLOW_SCHEMA_VERSION,
     migrate: migrate_runkon_flow,
 };
 
 /// A conductor migration that runs after runkon-flow's: its version and its body, which runs in
 /// the transaction of [`apply_migration`].
-type LaterMigration = (u32, fn(&Connection) -> Result<()>);
+pub(crate) type LaterMigration = (u32, fn(&Connection) -> Result<()>);
 
 /// Conductor's migrations after 117, in order. **Each runs after runkon-flow's migration** of the
 /// workflow tables, so it may use what that adds. A new conductor column in those tables starts
 /// with `conductor_` (`db::workflow_table_rules`).
-const LATER_MIGRATIONS: &[LaterMigration] = &[
+pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (118, add_milestone_trends),
     (119, add_queue_watches),
     (120, add_queue_branch_suites),
@@ -534,7 +577,11 @@ fn add_agent_stuck_signs(tx: &Connection) -> Result<()> {
 
 /// Conductor's migrations in their fixed order (#4418): up to and including 117, then `flow`,
 /// then `later`. A database already past 117 gets `flow` before the first of `later` it lacks.
-fn run_own_with(conn: &Connection, flow: &FlowStep, later: &[LaterMigration]) -> Result<()> {
+pub(crate) fn run_own_with(
+    conn: &Connection,
+    flow: &FlowStep,
+    later: &[LaterMigration],
+) -> Result<()> {
     #[cfg(test)]
     record_synchronous(conn);
     run_to_106(conn)?;
