@@ -630,7 +630,10 @@ pub fn describe_step(conn: &Connection, step: &WorkflowRunStep) -> Option<String
         step.iteration,
     )
     .unwrap_or_else(|e| {
-        tracing::warn!("turn limit: reading the stuck signs of step {}: {e}", step.id);
+        tracing::warn!(
+            "turn limit: reading the stuck signs of step {}: {e}",
+            step.id
+        );
         Vec::new()
     });
     for sign in signs {

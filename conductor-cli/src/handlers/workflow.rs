@@ -1682,10 +1682,9 @@ pub fn handle_workflow(
 
                     let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
                     // The stuck signs of the run's steps (#4090), read once.
-                    let stuck_signs =
-                        conductor_core::agent::stuck_signs::signs_of_run_tree_or_none(
-                            conn, &run.id,
-                        );
+                    let stuck_signs = conductor_core::agent::stuck_signs::signs_of_run_tree_or_none(
+                        conn, &run.id,
+                    );
                     // The pool of each running or waiting step (#4189), read once.
                     let pools = StepPools::now_if(conn, steps.iter().any(is_active_step))?;
                     if !steps.is_empty() {

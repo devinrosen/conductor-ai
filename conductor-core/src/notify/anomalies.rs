@@ -491,7 +491,10 @@ pub(crate) fn stuck_sign_event(web_url: Option<&str>, params: &StuckSignArgs<'_>
         body: format!("{label}: {}", seen.describe()),
         severity: Severity::Warning,
         fields: [
-            ("run_id".into(), seen.agent_run_id.clone().unwrap_or_default()),
+            (
+                "run_id".into(),
+                seen.agent_run_id.clone().unwrap_or_default(),
+            ),
             ("workflow_run_id".into(), seen.run_id.clone()),
             ("workflow_name".into(), params.workflow_name.into()),
             ("step_name".into(), seen.step_name.clone()),

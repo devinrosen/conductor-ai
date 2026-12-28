@@ -1024,7 +1024,10 @@ pub(crate) fn render_status_text_with(
         }
         // A sign that an agent step of its runs is stuck (#4090): a warning, not a state.
         for sign in e.stuck_signs.iter().filter(|_| !i.state.is_finished()) {
-            out.push_str(&format!("     Stuck: {}\n", truncate_str(&sign.describe(), 110)));
+            out.push_str(&format!(
+                "     Stuck: {}\n",
+                truncate_str(&sign.describe(), 110)
+            ));
         }
         // A ticket moved to another milestone while queued (#3819): flagged, not moved.
         if let Some(milestone) = i.milestone_mismatch.as_deref() {

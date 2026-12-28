@@ -223,14 +223,11 @@ impl NoChangeWatch {
             }
             Some("user") => {
                 for block in content.into_iter().flatten() {
-                    if block.get("type").and_then(serde_json::Value::as_str)
-                        != Some("tool_result")
+                    if block.get("type").and_then(serde_json::Value::as_str) != Some("tool_result")
                     {
                         continue;
                     }
-                    let Some(id) = block
-                        .get("tool_use_id")
-                        .and_then(serde_json::Value::as_str)
+                    let Some(id) = block.get("tool_use_id").and_then(serde_json::Value::as_str)
                     else {
                         continue;
                     };
@@ -473,7 +470,10 @@ pub fn note_seen(
 /// run's fields empty.
 fn fire_notification(conn: &Connection, seen: &StuckSignSeen, notify: &StuckNotify) {
     let run = crate::workflow::get_workflow_run(conn, &seen.run_id).unwrap_or_else(|e| {
-        tracing::warn!(run_id = seen.run_id.as_str(), "stuck sign: reading the run: {e}");
+        tracing::warn!(
+            run_id = seen.run_id.as_str(),
+            "stuck sign: reading the run: {e}"
+        );
         None
     });
     let target_label = run.as_ref().and_then(|r| r.target_label.clone());

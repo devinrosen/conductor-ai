@@ -2631,10 +2631,7 @@ mod tests {
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::Stuck);
         assert_eq!(s.outcome.exit_code(), 12);
-        assert_eq!(
-            causes(&s),
-            [("alpha#2".to_string(), QueueWaitCause::Stuck)]
-        );
+        assert_eq!(causes(&s), [("alpha#2".to_string(), QueueWaitCause::Stuck)]);
         assert_eq!(s.items[0].run_id(), Some("run2-child"));
         let json = wait_json(&s);
         assert_eq!(json["outcome"], "stuck");

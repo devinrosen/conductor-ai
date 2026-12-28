@@ -130,9 +130,7 @@ fn nineteen_turns_without_a_change_dont_warn() {
 
 #[test]
 fn a_changed_worktree_starts_the_count_again() {
-    let changed_at_10 = |turn: u32| {
-        if turn < 10 { "tree-a" } else { "tree-b" }.to_string()
-    };
+    let changed_at_10 = |turn: u32| if turn < 10 { "tree-a" } else { "tree-b" }.to_string();
     let mut watch = NoChangeWatch::new(20);
     assert_eq!(drive(&mut watch, 29, changed_at_10), None);
 
@@ -169,7 +167,10 @@ fn a_helpers_messages_add_no_turns() {
     let mut watch = NoChangeWatch::new(20);
     watch.on_line(&tool_call("msg_001", "toolu_task", "Task"));
     for n in 0..50 {
-        watch.on_line(&helper_assistant(&format!("msg_helper_{n:03}"), "toolu_task"));
+        watch.on_line(&helper_assistant(
+            &format!("msg_helper_{n:03}"),
+            "toolu_task",
+        ));
     }
     assert_eq!(watch.turns(), 1);
     // So a long helper call gives no sign by itself.
@@ -177,7 +178,10 @@ fn a_helpers_messages_add_no_turns() {
     assert_eq!(watch.on_sample(Some("tree-a")), None);
     watch.on_line(&tool_call("msg_001", "toolu_task", "Task"));
     for n in 0..50 {
-        watch.on_line(&helper_assistant(&format!("msg_helper_{n:03}"), "toolu_task"));
+        watch.on_line(&helper_assistant(
+            &format!("msg_helper_{n:03}"),
+            "toolu_task",
+        ));
     }
     assert!(!watch.wants_sample());
 }
@@ -252,7 +256,12 @@ fn a_second_sight_of_a_sign_on_the_same_occurrence_records_and_sends_nothing() {
     );
     // Another iteration is another occurrence.
     assert!(note_seen(&conn, &seen_on("run1", "implement", 1, "step-c"), None).unwrap());
-    assert_eq!(signs_of_occurrence(&conn, "run1", "implement", 1).unwrap().len(), 1);
+    assert_eq!(
+        signs_of_occurrence(&conn, "run1", "implement", 1)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -261,7 +270,10 @@ fn a_report_of_a_sign_is_claimed_once() {
     insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
     let seen = seen_on("run1", "implement", 0, "step-a");
     assert!(record(&conn, &seen).unwrap());
-    assert_eq!(unreported_of_run_tree(&conn, "run1").unwrap(), [seen.clone()]);
+    assert_eq!(
+        unreported_of_run_tree(&conn, "run1").unwrap(),
+        [seen.clone()]
+    );
     let now = crate::test_helpers::t0();
     assert!(claim(&conn, &seen, now).unwrap());
     assert!(!claim(&conn, &seen, now).unwrap());
