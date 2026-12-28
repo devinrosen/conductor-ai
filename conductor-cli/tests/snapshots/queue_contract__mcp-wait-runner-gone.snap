@@ -3,6 +3,7 @@
     {
       "branch_suites": [],
       "cost_cap": null,
+      "cursor": "<cursor>",
       "disk_hold": null,
       "items": [
         {
@@ -23,6 +24,7 @@
           "retry": null,
           "run_id": "<run gamma#1>",
           "run_status": "running",
+          "seen": false,
           "sign_off": null,
           "state": "running",
           "ticket": "1",
@@ -50,6 +52,7 @@
           "retry": null,
           "run_id": null,
           "run_status": null,
+          "seen": false,
           "sign_off": null,
           "state": "pending",
           "ticket": "2",

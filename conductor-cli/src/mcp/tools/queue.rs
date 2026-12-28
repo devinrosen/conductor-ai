@@ -66,7 +66,8 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
 
 /// Block until the queue needs a person, has an item over `cost_cap`, is held for the usage limit,
 /// has nothing left to run or lost its runner, or `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174), and not
-/// for what the items of `ignore` need a person for now (#4302). Returns the JSON
+/// for what the items of `ignore` need a person for now (#4302), nor for what the `cursor` given
+/// as `since` reported while it stays the same (#4517; an empty one counts as none). Returns the JSON
 /// `conductor queue wait --json` prints, plus a `note` when the timeout was capped.
 pub(super) fn tool_queue_wait(
     conductor: &Conductor,
@@ -96,6 +97,9 @@ pub(super) fn tool_queue_wait(
         timeout: Some(std::time::Duration::from_secs(timeout_secs as u64)),
         exit_on,
         ignore: list_arg!(args, "ignore"),
+        since: get_arg(args, "since")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         cost_cap,
         // An MCP tool's caller is an agent (#4473).
         started_by: queue::Actor::Agent,
@@ -2079,6 +2083,44 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    /// `since` takes the `cursor` of an earlier result, as `--since` does (#4517).
+    #[test]
+    fn wait_with_since_goes_on_past_what_its_cursor_reported() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let wait = |since: Value| -> Value {
+            // Without `runner-gone`: no runner is live here.
+            let events = ["gate", "parked", "done"];
+            let call = json!({"timeout_secs": 0, "exit_on": events, "since": since});
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+        let first = wait(json!(""));
+        assert_eq!(first["outcome"], "parked");
+        assert_eq!(first["items"][0]["seen"], false);
+        let cursor = first["cursor"].as_str().unwrap();
+        assert!(cursor.starts_with("c1."), "{cursor}");
+
+        let json = wait(json!(cursor));
+        assert_eq!(json["outcome"], "timeout");
+        assert_eq!(json["remaining"], 1);
+        assert_eq!(json["items"][0]["ticket"], "1");
+        assert_eq!(json["items"][0]["seen"], true);
+        assert_eq!(json["items"][0]["ignored"], false);
+        assert!(json["cursor"].as_str().unwrap().starts_with("c1."));
+
+        let call = json!({"timeout_secs": 0, "since": "junk"});
+        let refused = tool_queue_wait(&c, &args(call), None);
+        let msg = err_text(&refused);
+        assert!(msg.contains("start the wait without --since"), "{msg}");
     }
 
     #[test]

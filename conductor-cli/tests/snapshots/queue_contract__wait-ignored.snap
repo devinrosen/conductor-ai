@@ -1,6 +1,7 @@
 {
   "branch_suites": [],
   "cost_cap": null,
+  "cursor": "<cursor>",
   "disk_hold": null,
   "items": [
     {
@@ -36,6 +37,7 @@
       },
       "run_id": "<run beta#1>",
       "run_status": null,
+      "seen": false,
       "sign_off": null,
       "state": "parked",
       "ticket": "1",

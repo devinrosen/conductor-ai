@@ -3,6 +3,7 @@
     {
       "branch_suites": [],
       "cost_cap": null,
+      "cursor": "<cursor>",
       "disk_hold": null,
       "items": [
         {
@@ -23,6 +24,7 @@
           "retry": null,
           "run_id": null,
           "run_status": null,
+          "seen": false,
           "sign_off": null,
           "state": "parked",
           "ticket": "1",
