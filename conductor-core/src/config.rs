@@ -1426,12 +1426,24 @@ fn resolve_conductor_dir(
     }
     dirs::home_dir()
         .expect("could not determine home directory")
-        .join(".conductor")
+        .join(HOME_DIR_NAME)
+}
+
+/// The conductor home's directory name under the user's home.
+const HOME_DIR_NAME: &str = ".conductor";
+
+/// The default database of the user's real home, `~/.conductor/conductor.db`, whatever
+/// `CONDUCTOR_HOME` or `CONDUCTOR_DB_PATH` say. `None` without a home directory.
+///
+/// Built from the same names as [`conductor_dir`] and [`db_path`], but never through them: they
+/// honour the overrides, and `conductor_dir` panics under nextest.
+pub(crate) fn default_db_path_in_real_home() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(HOME_DIR_NAME).join(DB_FILE_NAME))
 }
 
 #[cfg(test)]
 mod resolve_conductor_dir_tests {
-    use super::resolve_conductor_dir;
+    use super::{default_db_path_in_real_home, resolve_conductor_dir, DB_FILE_NAME};
     use std::path::PathBuf;
 
     #[test]
@@ -1451,6 +1463,15 @@ mod resolve_conductor_dir_tests {
         let expected = dirs::home_dir().unwrap().join(".conductor");
         assert_eq!(resolve_conductor_dir(None, false), expected);
         assert_eq!(resolve_conductor_dir(Some("".into()), false), expected);
+    }
+
+    #[test]
+    fn default_db_in_real_home_is_the_unset_homes_database() {
+        let home = resolve_conductor_dir(None, false);
+        assert_eq!(
+            default_db_path_in_real_home(),
+            Some(home.join(DB_FILE_NAME))
+        );
     }
 
     #[test]
@@ -1526,7 +1547,7 @@ fn is_redundant_db_override(custom: &Path, home: &Path) -> bool {
 
 /// `path` with symlinks resolved. The file may not exist yet, so fall back to resolving its
 /// directory, then to `path` as written.
-fn resolve_db_file(path: &Path) -> PathBuf {
+pub(crate) fn resolve_db_file(path: &Path) -> PathBuf {
     path.canonicalize()
         .ok()
         .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))

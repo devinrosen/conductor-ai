@@ -1174,7 +1174,7 @@ by its name, so `verify-acceptance`, an agent step, is `agent`.
 
 | Name | Part | Group in `steps_ms` |
 |---|---|---|
-| `verify`, `verify-build`, `verify-test`, `verify-lint` | `tests` | `verify` |
+| `verify`, `verify-build`, `verify-test`, `verify-lint`, `merged-build` | `tests` | `verify` |
 | Any other `verify-*` | `tests` | its own name |
 | `precheck-tests` (no longer called, but older runs have it), `analyze-lint` | `tests` | its own name |
 | `merged-suites`, `merged-base-suites`, `fixed-suites`, `resolved-suites` | `tests` | `merged-suites` |

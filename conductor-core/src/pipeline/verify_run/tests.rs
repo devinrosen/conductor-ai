@@ -1699,6 +1699,94 @@ fn a_skip_on_a_dirty_tree_names_no_tested_commit() {
     );
 }
 
+/// A [`Scratch`] whose `[commands]` build, lint and test each log that they ran, with no
+/// `[[test_when]]` entry: what merge-prepared's merged-build and verify run (#4595).
+fn build_scratch() -> Scratch {
+    let sc = Scratch::new();
+    let log = sc.log.display().to_string();
+    sc.write(
+        ".conductor/verify.toml",
+        &format!(
+            "conductor = \"true\"\n[commands]\nbuild = {}\nlint = [{}]\ntest = [{}]\n",
+            json!(format!("echo build >> {log}")),
+            json!(format!("echo lint >> {log}")),
+            json!(format!("echo test >> {log}"))
+        ),
+    );
+    sc.commit("build config");
+    sc
+}
+
+fn full_result(sc: &Scratch) -> VerifyResult {
+    match verify_all(sc) {
+        VerifyOutcome::Result(r) => *r,
+        other => panic!("verify ended {other:?}"),
+    }
+}
+
+#[test]
+fn a_full_verify_after_a_build_stage_on_the_same_head_replays_the_build() {
+    // merge-prepared's merged-build (`--stage build`), then its verify (every stage) on the same
+    // clean merged head (#4595): the build is reported as passed there and doesn't run again.
+    let sc = build_scratch();
+    let head = sc.head();
+    let built = sc.run(Stage::Build);
+    assert!(built.passed, "{}", built.context);
+    assert_eq!(sc.ran("build"), 1);
+
+    let r = full_result(&sc);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("build"), 1, "the build ran again");
+    assert_eq!((sc.ran("lint"), sc.ran("test")), (1, 1));
+    assert_eq!(r.tested_sha, head);
+    let build = r
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::Build)
+        .expect("a build stage");
+    assert_eq!(build.status, "pass");
+    assert_eq!(build.passed_on.as_deref(), Some(head.as_str()));
+    assert_eq!(build.note.as_deref(), Some(memo::skip_note(&head).as_str()));
+    let check = r
+        .checks
+        .iter()
+        .find(|c| c.name == "build")
+        .expect("the build check");
+    assert_eq!(check.status, "pass");
+    assert!(
+        check
+            .summary
+            .starts_with(&format!("passed at {}, files unchanged", &head[..12])),
+        "{}",
+        check.summary
+    );
+    assert_eq!(check.seconds, 0);
+    // The other stages had no pass to stand on: they ran.
+    for stage in [Stage::Lint, Stage::Test] {
+        let s = r.stages.iter().find(|s| s.stage == stage).expect("a stage");
+        assert_eq!((s.status.as_str(), s.passed_on.as_deref()), ("pass", None));
+    }
+}
+
+#[test]
+fn a_full_verify_builds_again_when_a_covered_file_appeared_after_the_build_stage() {
+    // The suites between merged-build and verify (#4595) left a file the build covers: verify
+    // builds again rather than stand on a pass that didn't see it.
+    let sc = build_scratch();
+    sc.run(Stage::Build);
+    assert_eq!(sc.ran("build"), 1);
+    sc.write("src/generated.c", "int g;\n");
+    let r = full_result(&sc);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("build"), 2, "the untracked file is a change");
+    let build = r
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::Build)
+        .expect("a build stage");
+    assert_eq!(build.passed_on, None);
+}
+
 #[test]
 fn a_different_plan_key_or_deciders_finds_no_pass() {
     let sc = Scratch::new();
