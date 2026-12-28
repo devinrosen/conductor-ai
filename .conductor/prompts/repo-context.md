@@ -44,3 +44,11 @@ When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract
 - `eprintln!` used for errors that should go through the error propagation path
 - Rust test files end in `_test.rs` or sit under `/tests/`; test code shows `#[cfg(test)]`, `#[test]`, `mod tests` or `#[tokio::test]`
 - Shell: `.githooks/*` and some root scripts are POSIX `#!/bin/sh`: expect `set -e` there and don't flag a missing `pipefail`
+
+### Database migrations
+
+- Migrations are SQLite (WAL mode) in `conductor-core/src/db/migrations/`. SQLite's `ALTER TABLE ... ADD COLUMN` with `NOT NULL` needs a `DEFAULT`; changing or dropping a column in SQLite is a table rebuild
+- Schema changes must match the corresponding Rust struct fields and queries in `conductor-core/src/`
+- Never drop the unused tables and columns: `conversations`, `agent_runs.conversation_id`, `agent_run_steps`, `agent_runs.plan`, `push_subscriptions`. Dropping `conversations` makes every insert into `agent_runs` fail
+- A new migration locks every older installed binary out of the database (schema compatibility in `CLAUDE.md`), so migrations are additive only: no modified or dropped existing columns or tables
+- Migration version numbers have no gaps and are in order
