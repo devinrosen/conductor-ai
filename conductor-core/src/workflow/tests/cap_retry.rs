@@ -317,7 +317,7 @@ fn a_child_run_the_cap_paused_is_resumed_in_place_by_a_retry_without_options() {
     retry_and_resume(&e, &item);
 
     // The same child run went on: no second child row, `one` didn't run again and `two` ran.
-    assert_eq!(run_ids_of(&e, "capped-child"), [child.clone()]);
+    assert_eq!(run_ids_of(&e, "capped-child"), std::slice::from_ref(&child));
     assert_eq!(stored_status(&e, &child), WorkflowRunStatus::Completed);
     assert_eq!(stored_status(&e, &run.run_id), WorkflowRunStatus::Completed);
     assert_eq!(run.ran(), ["one", "two"]);
