@@ -4,10 +4,11 @@
 //! (#4077), which are handed off the same way.
 
 use super::*;
+use crate::queue::test_support::NoClose;
 use crate::queue::display::display;
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 use crate::queue::{
-    approve_item, get_item, remove_item, retry_item, snapshot, status_json, IssueCloser,
+    approve_item, get_item, remove_item, retry_item, snapshot, status_json,
     QueueStage, RetryRequest, RunnerStatus,
 };
 use crate::waits::{ResourceWait, Wait};
@@ -26,15 +27,6 @@ const HAND_OFF_MAIN_AFTER_QA: &str = "[[queue.finish_on_approve]]\nbase = \"main
                                       reason = \"QA merges it\"\nworkflow = \"qa-handoff\"\n";
 
 const QA_HANDOFF: &str = "qa-handoff";
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 /// Queue ticket `source` of `alpha` into `base`, as a Jira ticket.
 fn add_jira(f: &Fixture, source: &str, base: &str) {

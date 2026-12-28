@@ -135,6 +135,8 @@ pub mod step_pools;
 pub(crate) mod store;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_setters;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod transient_retry;
 pub mod trends;
 pub mod wait;

@@ -4,20 +4,12 @@
 //! or parked by another merge's base check.
 
 use super::*;
+use crate::queue::test_support::NoClose;
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
-use crate::queue::{retry_item, IssueCloser, RetryRequest};
+use crate::queue::{retry_item, RetryRequest};
 
 /// The conflict two PRs that add a row to the same table make (as #4206's did).
 const README_CONFLICT: &str = "merging origin/main conflicts in .conductor/tests/README.md";
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 impl Fixture {
     /// Alpha with the split and tickets 1 to `n`, all running, items 1 and 2 held behind item 3

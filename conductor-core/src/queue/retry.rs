@@ -1009,31 +1009,47 @@ fn resume_steps_with(
     let steps = crate::workflow::get_steps_for_runs(conn, &step_runs)?;
     for (item, at) in paused {
         // The last step the run that paused finished: the child's, for a pause in a child.
-        let after = steps
-            .get(at)
-            .into_iter()
-            .flatten()
-            .filter(|s| s.status == WorkflowStepStatus::Completed)
-            .max_by(|a, b| (&a.ended_at, a.position).cmp(&(&b.ended_at, b.position)))
-            .map(|s| s.step_name.clone());
+        let after = last_step_name(
+            &steps,
+            at,
+            |s| s.status == WorkflowStepStatus::Completed,
+            |s| &s.ended_at,
+        );
         out.insert(item.id.clone(), Some(ResumePoint::Paused { after }));
     }
     for (item, run_id) in rest {
-        let step = steps
-            .get(run_id)
-            .into_iter()
-            .flatten()
-            .filter(|s| {
+        let step = last_step_name(
+            &steps,
+            run_id,
+            |s| {
                 !matches!(
                     s.status,
                     WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped
                 )
-            })
-            .max_by(|a, b| (&a.started_at, a.position).cmp(&(&b.started_at, b.position)))
-            .map(|s| ResumePoint::Step(s.step_name.clone()));
+            },
+            |s| &s.started_at,
+        )
+        .map(ResumePoint::Step);
         out.insert(item.id.clone(), step);
     }
     Ok(out)
+}
+
+/// The name of the last step of `run_id` that `keep` accepts: the one with the latest `when`
+/// time, the later position breaking a tie. The one rule that picks a run's last step.
+fn last_step_name<'a, T: Ord>(
+    steps: &'a std::collections::HashMap<String, Vec<crate::workflow::WorkflowRunStep>>,
+    run_id: &str,
+    keep: impl Fn(&crate::workflow::WorkflowRunStep) -> bool,
+    when: impl Fn(&'a crate::workflow::WorkflowRunStep) -> T,
+) -> Option<String> {
+    steps
+        .get(run_id)
+        .into_iter()
+        .flatten()
+        .filter(|s| keep(s))
+        .max_by(|a, b| (when(*a), a.position).cmp(&(when(*b), b.position)))
+        .map(|s| s.step_name.clone())
 }
 
 /// The run where the tree of `run` paused, when it waits paused: `run` itself, or the

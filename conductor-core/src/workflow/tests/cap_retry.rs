@@ -8,21 +8,13 @@ use super::stop::{
     conn, env, run_ids_of, script_step, steps_named, wf, write_script, write_workflow, Engine, Env,
 };
 use super::*;
+use crate::queue::test_support::{assert_recommends_going_on, NoClose};
 use crate::queue::runkon::mapping::RunkonItem;
 use crate::queue::watch::cost_cap::COST_CAP_BY;
 use crate::queue::{
-    edit_item, get_item, insert_item, park_item, retry_item, retry_plan, Actor, IssueCloser,
+    edit_item, get_item, insert_item, park_item, retry_item, retry_plan, Actor,
     ParkedFrom, QueueItem, QueueState, RetryAction, RetryRequest,
 };
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> crate::error::Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 /// A run whose step `slow` waits for `release`: the run, and the paths of `release` and of the
 /// file each step writes its name to when it runs.
@@ -144,21 +136,11 @@ fn parked_item(e: &Env, run: &CapRun) -> QueueItem {
 /// `--from-step`, the API's option is a resume with no step, and the text is `description`.
 fn recommends_going_on(e: &Env, item: &QueueItem, description: &str) {
     let plan = retry_plan(&conn(e), item).unwrap().expect("a retry plan");
-    let label = item.label();
-    assert_eq!(
-        plan.command(&label),
-        format!("conductor queue retry {label}")
-    );
-    let option = plan.recommended().unwrap();
-    assert_eq!(option.action, RetryAction::Resume);
-    assert_eq!(option.from_step, None);
-    assert_eq!(option.description, description);
-    assert_eq!(
-        option.option,
-        Some(runkon_queue::RetryOption::ResumeFrom {
-            run_id: item.workflow_run_id.clone().unwrap(),
-            step: None,
-        })
+    assert_recommends_going_on(
+        &plan,
+        &item.label(),
+        item.workflow_run_id.as_deref().unwrap(),
+        description,
     );
 }
 

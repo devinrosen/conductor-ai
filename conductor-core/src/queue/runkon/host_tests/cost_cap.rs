@@ -4,22 +4,14 @@
 //! (#4561), and without stopping it again at the same cap.
 
 use super::*;
+use crate::queue::test_support::{assert_recommends_going_on, NoClose};
 use crate::queue::cost::tests::spend;
 use crate::queue::ops::{ItemFilter, SettledQueue};
 use crate::queue::watch::cost_cap::COST_CAP_BY;
 use crate::queue::{
-    retry_item, retry_item_after_at, Actor, IssueCloser, RetryAction, RetryPlan, RetryRequest,
+    retry_item, retry_item_after_at, Actor, RetryAction, RetryPlan, RetryRequest,
 };
 use crate::workflow::{get_workflow_run, StepLimits, WaitingOn};
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 /// alpha#1 running, whose run cost `cost` so far.
 fn running_at_cost(cost: f64) -> Fixture {
@@ -450,20 +442,7 @@ fn api_retry(f: &Fixture, option: runkon_queue::RetryOption) {
 /// a resume of the root with no step, which `description` says. Returns the API's option.
 fn recommends_going_on(f: &Fixture, description: &str) -> runkon_queue::RetryOption {
     let plan = status_retry(f);
-    assert_eq!(plan.command("alpha#1"), "conductor queue retry alpha#1");
-    let option = plan.recommended().unwrap();
-    assert_eq!(option.action, RetryAction::Resume);
-    assert_eq!(option.from_step, None);
-    assert_eq!(option.description, description);
-    let sent = option.option.clone().unwrap();
-    assert_eq!(
-        sent,
-        runkon_queue::RetryOption::ResumeFrom {
-            run_id: f.run_of(1),
-            step: None,
-        }
-    );
-    sent
+    assert_recommends_going_on(&plan, "alpha#1", &f.run_of(1), description)
 }
 
 /// The retry went on where alpha#1's run paused: the same run resumed with no step.

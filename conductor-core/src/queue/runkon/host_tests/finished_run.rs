@@ -2,21 +2,13 @@
 //! that run's result (`use_finished_run`) instead of only starting over.
 
 use super::*;
+use crate::queue::test_support::NoClose;
 use crate::queue::runner::PREPARE_WORKFLOW;
 use crate::queue::{
     default_retry_refusal, retry_item, retry_item_after, retry_plan, snapshot, status_json,
-    wait_for_queue, wait_json, Actor, IssueCloser, QueueWaitEvent, QueueWaitOptions,
+    wait_for_queue, wait_json, Actor, QueueWaitEvent, QueueWaitOptions,
     QueueWaitOutcome, RetryAction, RetryOutcome, RetryRequest, RunnerStatus,
 };
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 impl Fixture {
     /// Alpha#1's run failed at `verify` and parked it. Then, outside the queue, the run completed
