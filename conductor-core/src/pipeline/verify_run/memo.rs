@@ -4,8 +4,8 @@
 //! A stage's record of a pass holds a [`Memo`] when the pass can be trusted later: the stage
 //! passed, the tracked files were clean at the start and HEAD hadn't moved at the end, and no
 //! untracked file is covered by the stage. The memo names the commit the checks ran on
-//! (`passed_on`), a hash of what decides the checks ([`deciders`]) and the stage's slice of the
-//! plan ([`stage_plan_key`]).
+//! (`passed_on`), a hash of what decides the checks ([`deciders`]), the stage's slice of the
+//! plan ([`stage_plan_key`]) and the settings that decide what the stage covers ([`covers_key`]).
 //!
 //! Before a stage runs, [`find_skip`] looks through the stage's records, newest first, for a
 //! memo with the current deciders and plan key, and lists the files changed since its commit
@@ -36,6 +36,10 @@ pub struct Memo {
     pub deciders: String,
     /// [`stage_plan_key`] when it passed.
     pub plan_key: String,
+    /// [`covers_key`] when it passed (#4594). A memo kept before it has none: the key of a repo
+    /// without `[commands] device_paths`.
+    #[serde(default)]
+    pub covers_key: String,
 }
 
 /// A pass the stage may stand on instead of running.
@@ -205,7 +209,8 @@ pub fn stage_plan_key(plan: &VerifyPlan, stage: Stage) -> String {
 /// - `lint` and `build` cover code;
 /// - `test` covers code and the paths of `stage = "test"` entries;
 /// - `device` covers the paths of `stage = "device"` entries, and code when `[commands]` has
-///   `device` commands.
+///   `device` commands: with `[commands] device_paths` (#4594) only the code a glob of it
+///   matches.
 pub fn covers(stage: Stage, path: &str, cfg: &VerifyConfig) -> bool {
     let code = counts_as_code(path, cfg);
     let named: Vec<Stage> = cfg
@@ -223,11 +228,26 @@ pub fn covers(stage: Stage, path: &str, cfg: &VerifyConfig) -> bool {
         Stage::Device => {
             named.contains(&Stage::Device)
                 || (code
-                    && cfg
-                        .commands
-                        .as_ref()
-                        .is_some_and(|c| c.device.iter().any(|d| !d.is_empty())))
+                    && cfg.commands.as_ref().is_some_and(|c| {
+                        c.device.iter().any(|d| !d.is_empty())
+                            && (c.device_paths.is_empty()
+                                || c.device_paths.iter().any(|g| path_glob_matches(g, path)))
+                    }))
         }
+    }
+}
+
+/// The settings that decide what `stage` covers besides the plan (#4594): for `device` the
+/// `[commands] device_paths` globs, one a line; empty otherwise and without the setting, so a
+/// memo kept before the setting existed still matches a repo without it.
+pub fn covers_key(stage: Stage, cfg: &VerifyConfig) -> String {
+    match stage {
+        Stage::Device => cfg
+            .commands
+            .as_ref()
+            .map(|c| c.device_paths.join("\n"))
+            .unwrap_or_default(),
+        Stage::Lint | Stage::Build | Stage::Test => String::new(),
     }
 }
 
@@ -292,6 +312,23 @@ pub fn last_pass(store: &Store, stage: Stage) -> Option<String> {
         .records(stage)
         .into_iter()
         .find_map(|(_, rec)| if rec.result.passed { rec.memo } else { None })
+        .map(|m| m.passed_on)
+}
+
+/// The commit of the newest remembered pass of `stage` kept with this [`covers_key`] (#4594),
+/// whatever else decided it: a pass under other `[commands] device_paths` covered other files.
+/// `None` when no such record holds a memo.
+pub fn last_pass_covering(store: &Store, stage: Stage, covers_key: &str) -> Option<String> {
+    store
+        .records(stage)
+        .into_iter()
+        .find_map(|(_, rec)| {
+            if rec.result.passed {
+                rec.memo.filter(|m| m.covers_key == covers_key)
+            } else {
+                None
+            }
+        })
         .map(|m| m.passed_on)
 }
 

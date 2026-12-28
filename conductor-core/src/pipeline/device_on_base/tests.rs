@@ -19,6 +19,26 @@ stage = "device"
 const SETTING: &str =
     "[queue.branch_suites]\nmerges_between_runs = 3\nbase_branch = \"release/*\"\n";
 
+/// The suites run only at the release (#4594).
+const AT_RELEASE: &str =
+    "[queue.branch_suites]\nruns_only_at_release = true\nbase_branch = \"release/*\"\n";
+
+/// Device commands that cover only `ios/App/` (#4594); `src/` and the rest of `ios/` are code the
+/// `test` commands run.
+const DEVICE_PATHS: &str = r#"[commands]
+lint = ["true"]
+test = ["true"]
+device = ["true"]
+device_paths = ["ios/App/**"]
+"#;
+
+/// [`DEVICE_PATHS`] without the setting: the device commands cover all code, as before it.
+const DEVICE_ALL_CODE: &str = r#"[commands]
+lint = ["true"]
+test = ["true"]
+device = ["true"]
+"#;
+
 const BASE: &str = "release/x";
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -218,13 +238,26 @@ impl Repos {
         p
     }
 
+    /// prepare-merge's question, with the PR's proof files.
     fn decide(&self, proof_files: &[&str]) -> Decision {
         let files: Vec<String> = proof_files.iter().map(|f| f.to_string()).collect();
         decide(
             &self.wt,
             &self.wt.join(".conductor/verify.toml"),
             BASE,
-            &files,
+            Question::PrepareMerge {
+                proof_files: &files,
+            },
+        )
+    }
+
+    /// merge-prepared's question (#4594).
+    fn decide_merge_prepared(&self) -> Decision {
+        decide(
+            &self.wt,
+            &self.wt.join(".conductor/verify.toml"),
+            BASE,
+            Question::MergePrepared,
         )
     }
 }
@@ -420,11 +453,163 @@ fn a_tree_with_changes_or_a_pass_on_this_head_runs_the_suites() {
 #[test]
 fn the_note_names_the_base_n_and_the_commit() {
     let sha = "0123456789abcdef0123";
-    let n = note("release/1.2", 4, sha);
+    let n = note("release/1.2", Cadence::EveryMerges(4), sha);
     assert!(n.contains("release/1.2 every 4 merges"), "{n}");
     assert!(n.contains("0123456789ab"), "{n}");
     assert!(!n.contains("0123456789abc"), "{n}");
-    assert!(note("release/1.2", 1, sha).contains("after every merge"));
+    assert!(note("release/1.2", Cadence::EveryMerges(1), sha).contains("after every merge"));
+}
+
+// --- #4594: merge-prepared's question, `[commands] device_paths`, runs only at the release ----
+
+#[test]
+fn merge_prepared_leaves_out_the_proof_rule() {
+    let r = Repos::new(CONFIG, Some(SETTING));
+    let p = r.pass_device();
+    r.base_commit("src/y.c", "int y;\n");
+    r.merge_base();
+    // ios/ is the device stage's: prepare-merge has this proof test pass on the PR's changes.
+    let prepare = r.decide(&["ios/CardTests.swift"]);
+    assert!(!prepare.on_base);
+    assert!(
+        prepare.reason.contains("proof test in ios/CardTests.swift"),
+        "{}",
+        prepare.reason
+    );
+    // merge-prepared's proof tests were checked at the prepared head.
+    let merge = r.decide_merge_prepared();
+    assert!(merge.on_base, "{}", merge.reason);
+    assert_eq!(merge.passed_on.as_deref(), Some(p.as_str()));
+    assert!(merge.note.contains("didn't run on this head"), "{}", merge.note);
+}
+
+#[test]
+fn merge_prepared_keeps_the_other_rules() {
+    let r = Repos::new(CONFIG, Some(SETTING));
+    r.pass_device();
+    r.base_commit("src/y.c", "int y;\n");
+    r.merge_base();
+    write(&r.wt, "ios/a.swift", "let a = 5\n");
+    commit(&r.wt, "review fix");
+    let d = r.decide_merge_prepared();
+    assert!(!d.on_base);
+    assert!(d.reason.contains("ios/a.swift"), "{}", d.reason);
+}
+
+#[test]
+fn with_device_paths_only_a_proof_test_inside_them_runs_the_suites() {
+    let r = Repos::new(DEVICE_PATHS, Some(SETTING));
+    r.pass_device();
+    r.base_commit("src/y.c", "int y;\n");
+    r.merge_base();
+    // Code the `test` commands run, outside the device paths.
+    let d = r.decide(&["src/FooTests.swift"]);
+    assert!(d.on_base, "{}", d.reason);
+    let d = r.decide(&["ios/MacTests/FooTests.swift"]);
+    assert!(d.on_base, "{}", d.reason);
+    // Inside them: it has to pass on the PR's own changes.
+    let d = r.decide(&["ios/App/CardTests.swift"]);
+    assert!(!d.on_base);
+    assert!(
+        d.reason.contains("proof test in ios/App/CardTests.swift"),
+        "{}",
+        d.reason
+    );
+}
+
+#[test]
+fn with_device_paths_a_commit_outside_them_leaves_the_suites_to_the_base() {
+    let r = Repos::new(DEVICE_PATHS, Some(SETTING));
+    r.pass_device();
+    write(&r.wt, "src/y.swift", "let y = 1\n");
+    commit(&r.wt, "review fix outside the device paths");
+    let d = r.decide(&[]);
+    assert!(d.on_base, "{}", d.reason);
+    // A commit inside them runs the suites.
+    write(&r.wt, "ios/App/Card.swift", "let c = 1\n");
+    commit(&r.wt, "review fix inside the device paths");
+    let d = r.decide(&[]);
+    assert!(!d.on_base);
+    assert!(d.reason.contains("ios/App/Card.swift"), "{}", d.reason);
+}
+
+#[test]
+fn without_device_paths_a_code_commit_runs_the_suites_as_before() {
+    let r = Repos::new(DEVICE_ALL_CODE, Some(SETTING));
+    r.pass_device();
+    write(&r.wt, "src/y.swift", "let y = 1\n");
+    commit(&r.wt, "review fix");
+    let d = r.decide(&[]);
+    assert!(!d.on_base);
+    assert!(d.reason.contains("src/y.swift"), "{}", d.reason);
+}
+
+#[test]
+fn a_changed_device_paths_setting_ends_the_older_device_pass() {
+    let r = Repos::new(DEVICE_PATHS, Some(SETTING));
+    let p = r.pass_device();
+    r.base_commit("src/y.c", "int y;\n");
+    r.merge_base();
+    assert!(r.decide(&[]).on_base, "the same setting: the pass counts");
+    // The same verify.toml with other globs, read from outside the PR's tree so it stays clean.
+    let changed = r.log.with_file_name("changed-verify.toml");
+    std::fs::write(
+        &changed,
+        DEVICE_PATHS.replace("[\"ios/App/**\"]", "[\"ios/**\"]"),
+    )
+    .unwrap();
+    let d = decide(
+        &r.wt,
+        &changed,
+        BASE,
+        Question::PrepareMerge { proof_files: &[] },
+    );
+    assert!(!d.on_base);
+    assert!(
+        d.reason.contains("[commands] device_paths changed"),
+        "{}",
+        d.reason
+    );
+    assert!(d.reason.contains(&p[..12]), "{}", d.reason);
+    assert!(d.note.is_empty());
+    // Leaving the setting out changes it too.
+    std::fs::write(&changed, DEVICE_ALL_CODE).unwrap();
+    let d = decide(&r.wt, &changed, BASE, Question::MergePrepared);
+    assert!(!d.on_base);
+    assert!(d.reason.contains("device_paths changed"), "{}", d.reason);
+}
+
+#[test]
+fn at_the_release_the_suites_may_still_be_left_to_the_base() {
+    let r = Repos::new(CONFIG, Some(AT_RELEASE));
+    let p = r.pass_device();
+    r.base_commit("ios/base.swift", "let b = 1\n");
+    r.merge_base();
+    let d = r.decide_merge_prepared();
+    assert!(d.on_base, "{}", d.reason);
+    assert!(d.runs_only_at_release);
+    assert_eq!(d.merges_between_runs, None);
+    assert_eq!(d.base_pattern.as_deref(), Some("release/*"));
+    assert!(d.note.contains("release/x at the repo's release"), "{}", d.note);
+    assert!(d.note.contains(&p[..12]), "{}", d.note);
+    assert!(r.decide(&[]).on_base, "prepare-merge's answer too");
+}
+
+#[test]
+fn the_note_at_the_release_names_the_release_and_no_number_of_merges() {
+    let sha = "0123456789abcdef0123";
+    let n = note("release/1.2", Cadence::AtRelease, sha);
+    assert!(n.contains("release/1.2 at the repo's release"), "{n}");
+    assert!(
+        n.contains("([queue.branch_suites] runs_only_at_release)"),
+        "{n}"
+    );
+    assert!(!n.contains("every"), "{n}");
+    assert!(!n.contains("merge"), "{n}");
+    assert!(n.contains("0123456789ab"), "{n}");
+    // No number but the base's and the commit's.
+    let rest = n.replace("release/1.2", "").replace("0123456789ab", "");
+    assert!(!rest.chars().any(|c| c.is_ascii_digit()), "{n}");
 }
 
 // --- `pipeline verify --device-on-base` --------------------------------------------------------

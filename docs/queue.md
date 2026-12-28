@@ -2395,6 +2395,24 @@ merges_between_runs = 5      # a whole number, 1 or more
 base_branch = "release/*"    # a glob over the base branch
 ```
 
+A repo whose release runs the device suites anyway says so instead of a number it never reaches
+(#4594, conductor 0.49.0):
+
+```toml
+[queue.branch_suites]
+runs_only_at_release = true  # instead of merges_between_runs; the two exclude each other
+base_branch = "release/*"
+```
+
+- **Runs only at the release.** The queue then never starts a run by itself: no number of merges
+  does, and neither does the next merge after `--accept`. It still counts the merges, so the status
+  shows what the suites haven't seen and the next run gets the right base. A merge may still leave
+  the device suites to the base branch (below), and `--run` still starts a run, on the base's
+  newest commit, as a second attempt. The merge's note says the suites run on the base branch at
+  the repo's release, with no number, and `queue status` and `queue branch-suites` show the
+  setting as `only at the release (base_branch = "…")`, with `runs_only_at_release` in the JSON.
+  `runs_only_at_release = false` is the same as leaving it out, and needs `merges_between_runs`.
+
 - **Counting.** Each merge the queue makes into a base the glob matches is counted, once per item,
   in the database, so a restart keeps the count. Merges into two bases are counted separately. A
   merge made outside the queue isn't counted. Changing `merges_between_runs` takes effect at the next
@@ -2411,7 +2429,10 @@ base_branch = "release/*"    # a glob over the base branch
 - **At the merge.** A PR into a base the table matches doesn't run the device suites again around
   its own merge when a full device run passed on its own changes and only clean merges of the base
   came after it (#4492); the rules are in
-  [verify-and-merge](workflow/verify-and-merge.md#device-suites-on-the-base-branch).
+  [verify-and-merge](workflow/verify-and-merge.md#device-suites-on-the-base-branch). merge-prepared
+  asks without the proof-test rule (merge-prepared 1.6.0, #4594), and `[commands] device_paths` in
+  `verify.toml` narrows the code the device stage covers, so a commit or a proof test in other
+  code no longer keeps the suites at the merge.
 - **A pass** makes its commit the last good one and forgets the merges it contains.
 - **A failure** runs the suites once more on the same commit, to rule out a flaky test. A pass then
   holds nothing. A second failure **holds the queue's merges into that base**: an item reaching its
@@ -2427,7 +2448,7 @@ base_branch = "release/*"    # a glob over the base branch
   --run` runs the suites again on the base's newest commit; a pass lifts the hold, and a failure
   keeps it. `--accept` lifts it without a pass, for example to let the fix's own PR merge: the
   newest commit becomes the last good one (`accepted`), the count starts over and the suites run
-  again after the next merge. `--accept` is a person's decision: an agent is refused in every watch
+  again after the next merge (with `runs_only_at_release`, at the next run). `--accept` is a person's decision: an agent is refused in every watch
   mode. `--run` is a retry, which a watch mode may let an agent do. Without `--run` or `--accept`,
   the command shows the base: the setting, the merges counted, the run going on, the last run and
   its result, and the hold (`--json` for the same as JSON). `conductor_queue_branch_suites` does the

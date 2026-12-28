@@ -40,6 +40,10 @@
 //! and `stage`, `reader` and `timeout` on a `[[test_when]]` entry. An unknown stage or reader
 //! name is an error at its line.
 //!
+//! `[commands] device_paths` (#4594): the relative globs of the code the `device` commands
+//! cover, so the device stage covers no other code ([`super::verify_run::memo::covers`]).
+//! Non-empty, relative, no blank entry; without a `device` command it is a whole-file error.
+//!
 //! `run_early` on a `[[test_when]]` entry (#4470), mode-neutral: the smaller command
 //! `ticket-to-pr`'s first verify runs in place of `run`. Only with `stage = "device"`; blank, on
 //! another stage or in a `[commands]` command it is an error at its line.
@@ -222,6 +226,8 @@ pub struct CommandSettings {
     pub fix: Vec<String>,
     /// Commands of the `device` stage (#4114), like `test`.
     pub device: Vec<String>,
+    /// `device_paths` (#4594): globs of the code the `device` commands cover. Empty: all code.
+    pub device_paths: Vec<String>,
     /// The `reader` and `timeout` of the commands written as inline tables; a command written
     /// as a string has none.
     pub options: Vec<CommandOption>,
@@ -1101,6 +1107,16 @@ impl Builder<'_> {
                     }
                 }
                 "fix" => c.fix = self.list("commands", &name, value, at)?,
+                "device_paths" => {
+                    let paths = self.list("commands", &name, value, at)?;
+                    if paths.is_empty() {
+                        return Err(self.src.err_at(
+                            at,
+                            "`device_paths` must be a non-empty array of globs; leave it out when the `device` commands cover all code",
+                        ));
+                    }
+                    c.device_paths = paths;
+                }
                 _ => return Err(self.unknown_key(at, &name, "commands")),
             }
         }
@@ -1662,9 +1678,14 @@ impl Builder<'_> {
             }
             self.cfg.conductor = words;
         }
-        if self.cfg.commands.is_some() {
+        if let Some(c) = &self.cfg.commands {
             if let Some(key) = &self.cargo_only {
                 return Err(src.err(format!("[commands] replaces cargo; remove `{key}`")));
+            }
+            if !c.device_paths.is_empty() && !c.device.iter().any(|d| !d.is_empty()) {
+                return Err(src.err(
+                    "[commands] `device_paths` names what the `device` commands cover; there are none",
+                ));
             }
         }
         let review = &self.cfg.review;
@@ -1790,6 +1811,10 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
         ("features", _) if !chars_in(v, "_/:.-") => {
             format!("feature names may use letters, digits and _ / : . - only, got `{v}`")
         }
+        ("commands", "device_paths") if v.trim().is_empty() || v.starts_with('/') => format!(
+            "device_paths are globs on the repo-relative path, not empty or absolute, got `{v}`"
+        ),
+        ("commands", "device_paths") => return None,
         ("commands", _) if v.trim().is_empty() => {
             format!("[commands] `{key}` must not hold an empty command")
         }

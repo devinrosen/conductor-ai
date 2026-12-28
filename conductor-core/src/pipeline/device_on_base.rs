@@ -1,11 +1,18 @@
 //! Whether the merge of a PR may leave its device suites to the base branch (#4492).
 //!
 //! With `[queue.branch_suites]` (#4491) the milestone queue runs verify's device stage on a base
-//! branch after every `merges_between_runs` of its merges into it. A PR into a base it covers
-//! then needn't run the stage again around its own merge, as long as the stage passed on the
-//! PR's own changes. [`decide`] says whether that holds; `conductor pipeline device-on-base`
-//! prints its answer for prepare-merge's and merge-prepared's `device-on-base` step, and
-//! `conductor pipeline verify --device-on-base` asks it again before it leaves the stage out.
+//! branch after every `merges_between_runs` of its merges into it, or the repo's release runs it
+//! (`runs_only_at_release`, #4594). A PR into a base it covers then needn't run the stage again
+//! around its own merge, as long as the stage passed on the PR's own changes. [`decide`] says
+//! whether that holds; `conductor pipeline device-on-base` prints its answer for prepare-merge's
+//! and merge-prepared's `device-on-base` step, and `conductor pipeline verify --device-on-base`
+//! asks it again before it leaves the stage out.
+//!
+//! Two questions ([`Question`], #4594): prepare-merge's, with the PR's proof files, and
+//! merge-prepared's, without the proof rule. merge-prepared has no check-proof and no
+//! verify-acceptance: the criteria and their proof tests were checked at the prepared head, so
+//! the rule protects nothing there. verify's own question is merge-prepared's: check-proof has
+//! read the step's answer by then.
 //!
 //! It holds only when all of these do; any doubt runs the stage as before:
 //!
@@ -13,10 +20,12 @@
 //!   repo's git directory, [`registered_checkout`]), as the queue reads it, never in the PR's
 //!   own tree: a PR can't switch off its own device suites. Its `base_branch` matches the base.
 //! - A full device run passed on the PR's own changes: verify's newest remembered device pass
-//!   ([`memo::last_pass`], at commit `P`). Only a full pass is remembered, so an early check
-//!   (`run_early`, #4470) never counts.
-//! - No file the PR lists as the proof of a criterion is covered by the device stage: such a
-//!   test has to have passed on the PR's own changes, so the stage runs and check-proof sees it.
+//!   kept under the same `[commands] device_paths` ([`memo::last_pass_covering`], at commit
+//!   `P`). Only a full pass is remembered, so an early check (`run_early`, #4470) never counts;
+//!   a pass under other `device_paths` covered other files, so it doesn't count either.
+//! - prepare-merge's question only: no file the PR lists as the proof of a criterion is covered
+//!   by the device stage: such a test has to have passed on the PR's own changes, so the stage
+//!   runs and check-proof sees it.
 //! - The tree is clean, `P` is on HEAD's first-parent line, and every commit since `P` on that
 //!   line is either a clean merge of the base (its second parent is on `origin/<base>` and its
 //!   tree is what `git merge-tree --write-tree` makes of its parents) or touches no path the
@@ -24,6 +33,10 @@
 //!   the diff between the automatic merge and the commit, counts as the PR's own change: a
 //!   conflict resolved by hand in a covered path runs the stage. `--write-tree` needs git 2.38;
 //!   an older git runs the stage.
+//!
+//! "Covered" is [`memo::covers`]: with `[commands] device_paths` the device stage covers only
+//! the code those globs match, the paths of `stage = "device"` entries and the files every stage
+//! covers, so the proof rule and the walk both use the narrowed set.
 //!
 //! What decides the checks (conductor's version, `verify.toml`, the scripts, the base pin) and
 //! the stage's slice of the plan are not compared with the memo: a base merge changes them
@@ -33,11 +46,23 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::queue_config::read_branch_suites;
+use super::queue_config::{read_branch_suites, Cadence};
 use super::verify_config::{load_verify_config, Stage, VerifyConfig};
 use super::verify_run::memo;
 use super::verify_run::store::Store;
 use super::verify_run::{git_out, head_sha};
+
+/// Which merge asks [`decide`] (#4594).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question<'a> {
+    /// prepare-merge, before check-proof: a proof test in a file the device stage covers has to
+    /// pass on the PR's own changes. `proof_files` are the files of the tests the PR lists as the
+    /// proof of its criteria.
+    PrepareMerge { proof_files: &'a [String] },
+    /// merge-prepared, and verify's own question: the proof tests were checked at the prepared
+    /// head, so the proof rule is left out.
+    MergePrepared,
+}
 
 /// The answer of [`decide`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,8 +73,11 @@ pub struct Decision {
     pub reason: String,
     /// The commit the device suites last passed on for this PR (`P`), when known.
     pub passed_on: Option<String>,
-    /// `[queue.branch_suites] merges_between_runs`, when the setting is read.
+    /// `[queue.branch_suites] merges_between_runs`, when the setting is read and doesn't run
+    /// the suites only at the release.
     pub merges_between_runs: Option<u32>,
+    /// `[queue.branch_suites] runs_only_at_release = true` (#4594): the release runs the suites.
+    pub runs_only_at_release: bool,
     /// `[queue.branch_suites] base_branch`, when the setting is read.
     pub base_pattern: Option<String>,
     /// The text for the step's result, verify's device note, the merge gate and the PR comments
@@ -64,6 +92,7 @@ impl Decision {
             reason: reason.into(),
             passed_on: None,
             merges_between_runs: None,
+            runs_only_at_release: false,
             base_pattern: None,
             note: String::new(),
         }
@@ -71,17 +100,18 @@ impl Decision {
 }
 
 /// The text that says the device suites were left to the base branch: they run on `base`
-/// every `n` merges and last passed for this PR at `passed_on`, and they didn't run on this
-/// head. It never says they passed on the merged head.
-pub fn note(base: &str, n: u32, passed_on: &str) -> String {
-    let every = if n == 1 {
-        "after every merge".to_string()
-    } else {
-        format!("every {n} merges")
+/// every `n` merges, or at the repo's release ([`Cadence::AtRelease`], with no number), and last
+/// passed for this PR at `passed_on`, and they didn't run on this head. It never says they
+/// passed on the merged head.
+pub fn note(base: &str, cadence: Cadence, passed_on: &str) -> String {
+    let (when, key) = match cadence {
+        Cadence::EveryMerges(1) => ("after every merge".to_string(), ""),
+        Cadence::EveryMerges(n) => (format!("every {n} merges"), ""),
+        Cadence::AtRelease => ("at the repo's release".to_string(), " runs_only_at_release"),
     };
     format!(
-        "the device suites didn't run on this head: they run on the base branch {base} {every} \
-         ([queue.branch_suites]), and they last passed for this PR at {}",
+        "the device suites didn't run on this head: they run on the base branch {base} {when} \
+         ([queue.branch_suites]{key}), and they last passed for this PR at {}",
         memo::short(passed_on)
     )
 }
@@ -249,9 +279,9 @@ fn walk(repo: &Path, p: &str, base: &str, cfg: &VerifyConfig) -> Result<Option<S
 }
 
 /// Whether the merge of the PR checked out at `repo`, into `base`, may leave its device suites
-/// to the base branch; `config` is the `verify.toml` verify reads, and `proof_files` the files
-/// of the tests the PR lists as the proof of its criteria. See the module doc for the rules.
-pub fn decide(repo: &Path, config: &Path, base: &str, proof_files: &[String]) -> Decision {
+/// to the base branch; `config` is the `verify.toml` verify reads, and `question` which merge
+/// asks. See the module doc for the rules.
+pub fn decide(repo: &Path, config: &Path, base: &str, question: Question<'_>) -> Decision {
     let checkout = registered_checkout(repo);
     let table = match read_branch_suites(&checkout) {
         Ok(Some(t)) => t,
@@ -265,10 +295,13 @@ pub fn decide(repo: &Path, config: &Path, base: &str, proof_files: &[String]) ->
             return Decision::no(format!("[queue.branch_suites] can't be read: {e}"));
         }
     };
-    let n = table.merges_between_runs();
+    let cadence = table.cadence();
     let pattern = table.base_branch().to_string();
     let with_setting = |mut d: Decision| {
-        d.merges_between_runs = Some(n);
+        match cadence {
+            Cadence::EveryMerges(n) => d.merges_between_runs = Some(n),
+            Cadence::AtRelease => d.runs_only_at_release = true,
+        }
         d.base_pattern = Some(pattern.clone());
         d
     };
@@ -284,7 +317,17 @@ pub fn decide(repo: &Path, config: &Path, base: &str, proof_files: &[String]) ->
     let Some(store) = Store::open(repo) else {
         return with_setting(Decision::no("not in a git repo"));
     };
-    let Some(p) = memo::last_pass(&store, Stage::Device) else {
+    let covers_key = memo::covers_key(Stage::Device, &cfg);
+    let Some(p) = memo::last_pass_covering(&store, Stage::Device, &covers_key) else {
+        if let Some(other) = memo::last_pass(&store, Stage::Device) {
+            let mut d = with_setting(Decision::no(format!(
+                "[commands] device_paths changed since the device suites passed at {}, so that \
+                 pass covered other files",
+                memo::short(&other)
+            )));
+            d.passed_on = Some(other);
+            return d;
+        }
         return with_setting(Decision::no(
             "no full device run passed on this PR's changes (an early check doesn't count)",
         ));
@@ -293,6 +336,10 @@ pub fn decide(repo: &Path, config: &Path, base: &str, proof_files: &[String]) ->
         let mut d = with_setting(d);
         d.passed_on = Some(p.clone());
         d
+    };
+    let proof_files: &[String] = match question {
+        Question::PrepareMerge { proof_files } => proof_files,
+        Question::MergePrepared => &[],
     };
     if let Some(f) = proof_files
         .iter()
@@ -327,7 +374,7 @@ pub fn decide(repo: &Path, config: &Path, base: &str, proof_files: &[String]) ->
                 memo::short(&p)
             )));
             d.on_base = true;
-            d.note = note(base, n, &p);
+            d.note = note(base, cadence, &p);
             d
         }
     }

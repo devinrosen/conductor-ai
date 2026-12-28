@@ -498,8 +498,13 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
             && found.is_none()
             && run.device_has_work()
         {
-            let d =
-                crate::pipeline::device_on_base::decide(&opts.repo, &opts.config, &opts.base, &[]);
+            // merge-prepared's question (#4594): check-proof has read the step's answer by now.
+            let d = crate::pipeline::device_on_base::decide(
+                &opts.repo,
+                &opts.config,
+                &opts.base,
+                crate::pipeline::device_on_base::Question::MergePrepared,
+            );
             if !d.on_base {
                 run.progress.warn(&format!(
                     "the device stage runs here, not on the base branch: {}",
@@ -606,6 +611,7 @@ fn run_verify_with(opts: &VerifyOptions, mut progress: Reporter) -> VerifyOutcom
                 passed_on: passed_on.clone().unwrap_or_else(|| tested.sha.clone()),
                 deciders: d.clone(),
                 plan_key: key.clone(),
+                covers_key: memo::covers_key(stage, &cfg),
             });
             if let Err(e) = store.write(
                 &tested.sha,

@@ -13,7 +13,9 @@
 //! back while its agent only waits on tool calls that have run longer than that.
 //!
 //! `[queue.branch_suites]` (#4491) runs the device suites on a base branch after every
-//! `merges_between_runs` merges the queue makes into it, instead of for each ticket.
+//! `merges_between_runs` merges the queue makes into it, instead of for each ticket. With
+//! `runs_only_at_release = true` (#4594) the queue never starts a run by itself: the repo's
+//! release runs the suites.
 
 use std::path::Path;
 use std::time::Duration;
@@ -61,6 +63,10 @@ pub struct BranchSuitesConfig {
     /// at least 1. Kept as written until validated, so the error names the key and the value.
     #[serde(default)]
     pub merges_between_runs: Option<WholeNumber>,
+    /// `true` (#4594): the queue never starts a run by itself, because the repo's release runs
+    /// the suites. Instead of `merges_between_runs`; `false` or absent needs it.
+    #[serde(default)]
+    pub runs_only_at_release: Option<bool>,
     /// A glob over base branches, as `base` in `[[queue.hold_merge]]`.
     #[serde(default)]
     pub base_branch: Option<String>,
@@ -81,19 +87,48 @@ impl<'de> Deserialize<'de> for WholeNumber {
     }
 }
 
+/// When the queue starts a run of a base's suites by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cadence {
+    /// After every so many of its merges into the base (`merges_between_runs`).
+    EveryMerges(u32),
+    /// Never: the repo's release runs them (`runs_only_at_release = true`).
+    AtRelease,
+}
+
 impl BranchSuitesConfig {
     /// A good table: `merges_between_runs` and `base_branch` given.
     pub fn new(merges_between_runs: u32, base_branch: &str) -> Self {
         BranchSuitesConfig {
             merges_between_runs: Some(WholeNumber(Ok(merges_between_runs))),
+            runs_only_at_release: None,
             base_branch: Some(base_branch.to_string()),
         }
     }
 
-    /// Refuse a missing or bad `merges_between_runs` and a missing or empty `base_branch`,
-    /// naming the key.
+    /// A good table whose suites run only at the release (#4594).
+    pub fn at_release(base_branch: &str) -> Self {
+        BranchSuitesConfig {
+            merges_between_runs: None,
+            runs_only_at_release: Some(true),
+            base_branch: Some(base_branch.to_string()),
+        }
+    }
+
+    /// Refuse a missing or bad `merges_between_runs` (unless `runs_only_at_release = true`),
+    /// both of them together, and a missing or empty `base_branch`, naming the key.
     fn validate(&self) -> std::result::Result<(), String> {
+        let at_release = self.runs_only_at_release == Some(true);
         match &self.merges_between_runs {
+            Some(_) if at_release => {
+                return Err(
+                    "`[queue.branch_suites] runs_only_at_release = true` and \
+                     `merges_between_runs` exclude each other: with the first the queue never \
+                     starts a run by itself; keep one"
+                        .to_string(),
+                )
+            }
+            None if at_release => {}
             Some(WholeNumber(Ok(_))) => {}
             Some(WholeNumber(Err(got))) => {
                 return Err(format!(
@@ -104,7 +139,8 @@ impl BranchSuitesConfig {
             None => {
                 return Err(
                     "`[queue.branch_suites] merges_between_runs` is required: a whole number, \
-                     at least 1"
+                     at least 1 (or `runs_only_at_release = true` when the release runs the \
+                     suites)"
                         .to_string(),
                 )
             }
@@ -123,7 +159,18 @@ impl BranchSuitesConfig {
         Ok(())
     }
 
-    /// `merges_between_runs`; 1 for a table that wasn't validated.
+    /// When the queue starts a run by itself: [`Cadence::AtRelease`] with
+    /// `runs_only_at_release = true`, else every [`Self::merges_between_runs`] merges.
+    pub fn cadence(&self) -> Cadence {
+        if self.runs_only_at_release == Some(true) {
+            Cadence::AtRelease
+        } else {
+            Cadence::EveryMerges(self.merges_between_runs())
+        }
+    }
+
+    /// `merges_between_runs`; 1 for a table that wasn't validated or that runs only at the
+    /// release (read [`Self::cadence`] first).
     pub fn merges_between_runs(&self) -> u32 {
         match &self.merges_between_runs {
             Some(WholeNumber(Ok(n))) => *n,
@@ -670,6 +717,30 @@ mod tests {
     }
 
     #[test]
+    fn branch_suites_may_run_only_at_the_release_instead_of_every_n_merges() {
+        let root = tempfile::tempdir().unwrap();
+        write_pipeline_toml(
+            root.path(),
+            "[queue.branch_suites]\nruns_only_at_release = true\nbase_branch = \"release/*\"\n",
+        );
+        let table = read_branch_suites(root.path()).unwrap().unwrap();
+        assert_eq!(table, BranchSuitesConfig::at_release("release/*"));
+        assert_eq!(table.cadence(), Cadence::AtRelease);
+        assert!(table.matches("release/2.9"));
+        // `false` is as if it were absent: `merges_between_runs` decides.
+        write_pipeline_toml(
+            root.path(),
+            "[queue.branch_suites]\nruns_only_at_release = false\nmerges_between_runs = 4\nbase_branch = \"main\"\n",
+        );
+        let table = read_branch_suites(root.path()).unwrap().unwrap();
+        assert_eq!(table.cadence(), Cadence::EveryMerges(4));
+        assert_eq!(
+            BranchSuitesConfig::new(2, "main").cadence(),
+            Cadence::EveryMerges(2)
+        );
+    }
+
+    #[test]
     fn each_invalid_branch_suites_value_is_refused_naming_the_key() {
         let root = tempfile::tempdir().unwrap();
         for (body, key) in [
@@ -699,6 +770,16 @@ mod tests {
                 "merges_between_runs = 5\nbase_branch = \"main\"\nbase = \"x\"\n",
                 "base",
             ),
+            // #4594: the two cadences exclude each other, and `false` needs the number.
+            (
+                "runs_only_at_release = true\nmerges_between_runs = 5\nbase_branch = \"main\"\n",
+                "runs_only_at_release = true` and `merges_between_runs` exclude each other",
+            ),
+            (
+                "runs_only_at_release = false\nbase_branch = \"main\"\n",
+                "merges_between_runs",
+            ),
+            ("runs_only_at_release = true\n", "base_branch"),
         ] {
             write_pipeline_toml(root.path(), &format!("[queue.branch_suites]\n{body}"));
             let err = read_branch_suites(root.path()).unwrap_err().to_string();
