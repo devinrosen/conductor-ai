@@ -156,6 +156,22 @@ workflow ticket-to-pr {
       run = ".conductor/scripts/fmt-fix"
     }
 
+    // A criterion that asks for numbers, an output or a table in the PR (#4522): the plan lists
+    // it with its command, and implement takes it after its last code change. check-measurements
+    // compares the plan's list with the ones taken. When one is missing, take-measurements gets
+    // exactly one more try with their names (no loop). pr-body.sh then writes the PR's
+    // ## Measurements section and names any that is still missing; the run goes on either way.
+    script check-measurements {
+      run = ".conductor/scripts/check-measurements"
+      env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
+    }
+    if check-measurements.measurements_missing {
+      call take-measurements {
+        output = "change-report"
+        with   = ["developer-context"]
+        as     = "developer"
+      }
+    }
 
     // Extension point: a repo's hook-before-push workflow runs here, just before the push
     // (conductor-ai regenerates its schema diagram). Skipped when no layer has one.

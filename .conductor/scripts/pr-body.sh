@@ -17,6 +17,11 @@
 #                      the feedback quoted). verify-acceptance reads it to mark a deferred
 #                      criterion `deferred` instead of `fail` (#3423). PLAN_GATE_FEEDBACK unset or
 #                      the literal {{human_review.feedback}} (the gate never ran) omits it.
+#   ## Measurements    the measurements the plan's criteria ask for (#4522), from the last entry
+#                      other than the plan with a `measurements` list: per criterion the command,
+#                      the commit, the numbers and the load average, then a "No measurement for:"
+#                      line for each planned one that has none (lib-measurements.sh). Built here,
+#                      like the proof. Omitted when the plan lists none and no entry took one
 #   ## Proof of the criteria  the tests an agent listed for each acceptance criterion (#4365),
 #                      from the last entry with a `proof`, or why there is none, and the same as
 #                      JSON in an HTML comment that acceptance-checks.sh and check-proof.sh read
@@ -49,8 +54,9 @@
 # (#4022, conductor 0.34.1 or later). PR_BODY_HEAD is the commit the body is written for;
 # unset, it is this checkout's HEAD. PR_BODY_SECTION=decisions prints the body of the ## Decisions section
 # without its heading (empty when there is none), for push-and-pr.sh's plan_decisions export,
-# which reaches the reviewers (#3484), and PR_BODY_SECTION=proof only the ## Proof of the
-# criteria section (#4365), for update-pr-smokes.sh. Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
+# which reaches the reviewers (#3484), PR_BODY_SECTION=proof only the ## Proof of the
+# criteria section (#4365), for update-pr-smokes.sh, and PR_BODY_SECTION=measurements only the
+# ## Measurements section (#4522). Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
 # back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset, empty or
 # itself a bare {{...}} template; exit non-zero with the reason on stderr when it can't be
 # parsed.
@@ -87,6 +93,8 @@ fi
 source "$(lib_path lib-pipeline-conductor.sh)"
 # shellcheck source=lib-criteria-proof.sh
 source "$(lib_path lib-criteria-proof.sh)" || exit 1
+# shellcheck source=lib-measurements.sh
+source "$(lib_path lib-measurements.sh)" || exit 1
 
 # Before the conductor call: an older conductor prints the whole body for a section it doesn't
 # know (#4365).
@@ -96,6 +104,15 @@ if [ "${PR_BODY_SECTION:-}" = "proof" ]; then
     exit 1
   fi
   [ -z "${proof}" ] || proof_section "${proof}"
+  exit $?
+fi
+if [ "${PR_BODY_SECTION:-}" = "measurements" ]; then
+  if ! planned=$(measurements_planned <<< "${PRIOR_CONTEXTS}") \
+    || ! taken=$(measurements_taken <<< "${PRIOR_CONTEXTS}"); then
+    echo "pr-body.sh: PRIOR_CONTEXTS is not a JSON array" >&2
+    exit 1
+  fi
+  measurements_section "${planned}" "${taken}"
   exit $?
 fi
 
@@ -151,9 +168,25 @@ with_proof() {
   if [ -n "${section}" ]; then proof_splice "$1" "${section}"; else printf '%s\n' "$1"; fi
 }
 
+# with_measurements BODY — BODY with the ## Measurements section (#4522). BODY unchanged when the
+# plan lists none and no step took one, or when the section doesn't fit in the description.
+with_measurements() {
+  local planned taken section=""
+  if planned=$(measurements_planned <<< "${PRIOR_CONTEXTS}") \
+    && taken=$(measurements_taken <<< "${PRIOR_CONTEXTS}"); then
+    section=$(measurements_section "${planned}" "${taken}") || section=""
+  fi
+  if [ -n "${section}" ] && [ $((${#1} + ${#section} + 4)) -gt "${PR_BODY_LIMIT}" ]; then
+    echo "WARNING: pr-body.sh: the measurements don't fit in the description; left out" >&2
+    section=""
+  fi
+  if [ -n "${section}" ]; then measurements_splice "$1" "${section}"; else printf '%s\n' "$1"; fi
+}
+
 if pipeline_conductor pipeline pr-body; then
   [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
   if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ]; then
+    PC_OUT=$(with_measurements "${PC_OUT}")
     PC_OUT=$(with_proof "${PC_OUT}")
   fi
   if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ] && [ -n "${PR_BODY_BASE:-}" ]; then

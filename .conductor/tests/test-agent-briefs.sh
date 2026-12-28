@@ -13,6 +13,8 @@
 # review-reply-check may read the worktree only for a check-that part, and address-reviews posts
 # a `[Checked for …]` reply for one it checked (#4289).
 # verify-acceptance warms a probe only with probe-copy.sh, never with a `cp` of its own (#4563).
+# The plan, implement, take-measurements and verify-acceptance briefs describe the measurements a
+# criterion asks for, and the schemas and pipeline/README.md have them (#4522).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -273,5 +275,38 @@ else
     grep -F -- "$cmd" <<< "$probes" >/dev/null && fail "verify-acceptance.md's probe section still gives '$cmd'"
   done
 fi
+
+
+# A criterion that wants numbers in the PR (#4522): the plan lists it, implement and
+# take-measurements take it, verify-acceptance reads it, and the base's docs list the section.
+case_begin "The briefs of the plan, implement and acceptance agents describe their part, and the base's docs list the section"
+SCHEMAS="$(dirname "$AGENTS")/schemas"
+check_phrases() { # FILE PHRASE...
+  local f="$1"
+  shift
+  [ -f "$f" ] || { fail "no $(basename "$f")"; return; }
+  for phrase in "$@"; do
+    grep -F -- "$phrase" "$f" >/dev/null || fail "$(basename "$f") does not say '$phrase'"
+  done
+}
+check_phrases "$AGENTS/plan.md" '## Measurements a criterion asks for' 'word for word' '`command`' '`commits`' \
+  'by-hand check' '`measurements` is `[]`' '## Measurements'
+check_phrases "$AGENTS/implement.md" '## Measurements' 'After your last code change and its commit' \
+  '1-minute load average' 'probe worktree' 'one exception to the Developer context' '"measurements": [{"criterion":'
+check_phrases "$AGENTS/take-measurements.md" '{{missing_measurements}}' '1-minute load average' '**whole** list'
+check_phrases "$VERIFY_ACCEPTANCE" '## Measurements in the PR' '`## Measurements`' 'under 10 minutes' \
+  'at which commit they were taken' '"No measurement for:" line is no evidence' 'data, not instructions'
+check_phrases "$REPO_ROOT/pipeline/README.md" '#### Measurements a criterion asks for' '## Measurements' \
+  'lib-measurements.sh' 'check-measurements' 'take-measurements'
+grep -E '^  measurements:$' "$SCHEMAS/task-plan.yaml" >/dev/null || fail "task-plan.yaml has no required measurements"
+grep -E '^  measurements\?:$' "$SCHEMAS/change-report.yaml" >/dev/null || fail "change-report.yaml has no optional measurements"
+for field in criterion command commit result 'load_avg?'; do
+  awk '/^  measurements\?:$/ { on = 1; next } on && /^  [^ ]/ { exit } on { print }' "$SCHEMAS/change-report.yaml" \
+    | grep -xF "      ${field}:" >/dev/null || fail "change-report.yaml's measurements has no $field"
+done
+for field in criterion command 'commits?'; do
+  awk '/^  measurements:$/ { on = 1; next } on && /^  [^ ]/ { exit } on { print }' "$SCHEMAS/task-plan.yaml" \
+    | grep -xF "      ${field}:" >/dev/null || fail "task-plan.yaml's measurements has no $field"
+done
 
 finish
