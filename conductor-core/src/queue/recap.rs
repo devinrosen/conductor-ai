@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, RunnerStore};
-use runkon_stats::{interval, run_set_times, HistorySource, Interval, StatsOptions};
+use runkon_flow::types::RunSummary;
+use runkon_stats::{interval, run_set_times_of, HistorySource, Interval, StatsOptions};
 use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
@@ -300,7 +301,7 @@ fn recap_with(
     )?;
     let events = events(&stores, &rows, window, in_window)?;
 
-    let run_ms = run_time(&stores, &rows, window, now)?;
+    let run_ms = run_time(&history(&stores)?, &rows, window, now)?;
     let costs = load_repo_run_costs(conn, since, repo_id)?;
     let totals = RecapTotals {
         cost_usd: round_cents(cost_between(&costs, since, now)),
@@ -754,12 +755,13 @@ fn events(
 /// count once.
 ///
 /// Only the runs going at some time in the window are read: started before its end, and ended
-/// after its start or not ended. A run whose times can't be read is kept, so `run_set_times`
-/// handles it as it would without the filter. The kept runs go to `run_set_times` in parts of
-/// its limit of roots, and the parts' running spans are joined before they are cut to the
-/// window, so a queue with a long history, or a window with more runs than the limit, works.
+/// after its start or not ended. A run whose times can't be read is kept, so `run_set_times_of`
+/// handles it as it would without the filter. The summaries of the kept runs, read once from
+/// `history`, go to `run_set_times_of` in parts of its limit of roots, so they aren't read again,
+/// and the parts' running spans are joined before they are cut to the window, so a queue with a
+/// long history, or a window with more runs than the limit, works.
 fn run_time(
-    stores: &Stores<'_>,
+    history: &dyn HistorySource,
     rows: &[Row],
     window: Interval,
     now: DateTime<Utc>,
@@ -773,24 +775,16 @@ fn run_time(
     if runs.is_empty() {
         return Ok(0);
     }
-    let history = history(stores)?;
-    let summaries = history.runs(&runs)?;
-    let in_window: Vec<String> = runs
-        .into_iter()
-        .filter(|id| {
-            if !summaries.contains_key(id) {
-                return false; // a run that no longer exists has no time
-            }
-            let Some(started) = summaries
-                .get(id)
-                .and_then(|run| parse_time(&run.started_at))
-            else {
+    let mut summaries = history.runs(&runs)?;
+    let in_window: Vec<RunSummary> = runs
+        .iter()
+        // A run that no longer exists has no summary, and no time.
+        .filter_map(|id| summaries.remove(id))
+        .filter(|run| {
+            let Some(started) = parse_time(&run.started_at) else {
                 return true;
             };
-            let ended = summaries
-                .get(id)
-                .and_then(|run| run.ended_at.as_deref())
-                .and_then(parse_time);
+            let ended = run.ended_at.as_deref().and_then(parse_time);
             started < window.end && ended.is_none_or(|ended| ended > window.start)
         })
         .collect();
@@ -800,7 +794,7 @@ fn run_time(
     let opts = StatsOptions::default();
     let mut running: Vec<Interval> = Vec::new();
     for part in in_window.chunks(opts.max_set_roots) {
-        running.extend(run_set_times(&history, part, &opts, now)?.running);
+        running.extend(run_set_times_of(history, part.to_vec(), &opts, now)?.running);
     }
     Ok(interval::clip(&interval::union(running), window)
         .iter()
