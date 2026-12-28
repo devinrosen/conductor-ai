@@ -8,7 +8,8 @@
 # The ready check holds both kinds of timing and load criterion, and verify-acceptance caps the
 # load it adds and stops what it started (#4230).
 # resolve-base-merge carries the migration-version rule (#4143), and takes the conflicts from git,
-# diffs git's automatic merge against its result and names every removal outside a conflict (#4407).
+# diffs git's automatic merge against its result and names every removal outside a conflict (#4407),
+# except a migration of this branch it renames within its folder (#4539).
 # review-reply-check may read the worktree only for a check-that part, and address-reviews posts
 # a `[Checked for …]` reply for one it checked (#4289).
 # verify-acceptance warms a probe only with probe-copy.sh, never with a `cp` of its own (#4563).
@@ -145,6 +146,21 @@ else
     'git merge-tree --write-tree HEAD MERGE_HEAD | head -n 1' 'git diff "$auto"' \
     '**Name every removal outside a conflict.**' 'name every removal outside a conflict: the file and what was removed' \
     'more than 20 lines outside the conflicts in one file'; do
+    grep -F -- "$phrase" "$RESOLVE" >/dev/null \
+      || fail "resolve-base-merge.md does not say '$phrase'"
+  done
+fi
+
+# The check accepts this branch's migration renamed for its new version, so the brief's sentence
+# on what the next step refuses names that exception (#4539).
+case_begin "resolve-base-merge says a migration of this branch renamed within its folder is not a deletion (#4539)"
+if [ ! -f "$RESOLVE" ]; then
+  fail "no resolve-base-merge brief at $RESOLVE"
+else
+  for phrase in 'A migration of this branch renumbered under *Migration versions* is not a deletion' \
+    'a file this branch added that you rename within its folder goes on, with the rename named in that list' \
+    'as long as no more than 20 lines are lost between the old and the new file' \
+    'Rename a migration file in place, in the same folder (`git mv`)'; do
     grep -F -- "$phrase" "$RESOLVE" >/dev/null \
       || fail "resolve-base-merge.md does not say '$phrase'"
   done
