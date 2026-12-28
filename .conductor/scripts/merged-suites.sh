@@ -49,6 +49,8 @@
 # Also always emits verified_sha_script, the path of verified-sha.sh (#4022): a repo's
 # verify-recipe.md may run it, the verify-acceptance agent gets no CONDUCTOR_PIPELINE_BASE, and
 # in a repo that pins the pipeline base the script is only in the base cache.
+# Also always emits probe_copy_script, the path of probe-copy.sh (#4563), for the same reason:
+# the verify-acceptance brief runs it to warm a probe worktree ("" when it isn't found).
 # A long suite blocks the step: give the step a timeout (in seconds) that fits it.
 #
 # DEVICE_ON_BASE "true" (merge-prepared, device-on-base.sh's output, #4492): the entries with
@@ -88,6 +90,7 @@ DEVICE_LEFT=0
 
 # Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
 VERIFIED_SHA_SCRIPT=$(lib_path verified-sha) || VERIFIED_SHA_SCRIPT=""
+PROBE_COPY_SCRIPT=$(lib_path probe-copy) || PROBE_COPY_SCRIPT=""
 
 # Read here: the unset loop below keeps them, but the record names the step's own run.
 RUN_ID="${CONDUCTOR_WORKFLOW_RUN_ID:-}"
@@ -97,7 +100,8 @@ STEP_NAME="${CONDUCTOR_STEP:-}"
 emit() {
   local out
   out=$(jq -n --arg helper "${VERIFIED_SHA_SCRIPT}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" --arg record "${6:-}" \
-    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, suites_passed_record: $record, verified_sha_script: $helper}') \
+    --arg probe "${PROBE_COPY_SCRIPT}" \
+    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, suites_passed_record: $record, verified_sha_script: $helper, probe_copy_script: $probe}') \
     || fail "could not write the suites result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
