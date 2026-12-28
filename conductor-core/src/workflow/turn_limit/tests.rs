@@ -237,6 +237,22 @@ fn limits_replaced_by_a_refused_change_are_put_back() {
 }
 
 #[test]
+fn a_retrys_limit_is_written_and_the_replaced_ones_returned() {
+    let conn = create_test_conn();
+    set_step_turn_limit(&conn, "r1", "implement", 500, SET_BY_AGENT, t0()).unwrap();
+    let before = step_turn_limits(&conn, "r1").unwrap();
+
+    // No limit: the run's limits are cleared, and the old ones come back to put back.
+    let previous = give_retry_turns(&conn, "r1", None, SET_BY_PERSON, t0())
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous, before);
+    assert!(step_turn_limits(&conn, "r1").unwrap().is_empty());
+    restore_step_turn_limits(&conn, "r1", &previous).unwrap();
+    assert_eq!(step_turn_limits(&conn, "r1").unwrap(), before);
+}
+
+#[test]
 fn every_surface_reads_max_turns_the_same_way() {
     use serde_json::json;
 

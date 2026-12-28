@@ -599,17 +599,39 @@ pub(super) fn retry_loaded(
         _ => false,
     };
     // The run's turn limits, written before the retry is stored (#4089): the runner is another
-    // process and can start the resumed step as soon as it is. Finishing the retry leaves them.
-    if let Some(run) = item.workflow_run_id.as_deref() {
-        let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
-        let by = if caller.is_limited() {
-            crate::workflow::turn_limit::SET_BY_AGENT
-        } else {
-            crate::workflow::turn_limit::SET_BY_PERSON
-        };
-        crate::workflow::turn_limit::replace_step_turn_limit(conn, run, limit, by, now)?;
-    }
-    let ops = command_at(conn, Some(item), Some(action), now)?;
+    // process and can start the resumed step as soon as it is. Finishing the retry leaves them. A
+    // retry that is refused puts back the limits it replaced.
+    let replaced = match item.workflow_run_id.as_deref() {
+        Some(run) => {
+            let limit = max_turns.zip(step.as_deref()).map(|(n, step)| (step, n));
+            let by = if caller.is_limited() {
+                crate::workflow::turn_limit::SET_BY_AGENT
+            } else {
+                crate::workflow::turn_limit::SET_BY_PERSON
+            };
+            let previous =
+                crate::workflow::turn_limit::give_retry_turns(conn, run, limit, by, now)?
+                    .map_err(unavailable)?;
+            Some((run, previous))
+        }
+        None => None,
+    };
+    let put_back = |replaced: &Option<(&str, Vec<crate::workflow::turn_limit::StepLimit>)>| {
+        if let Some((run, previous)) = replaced {
+            if let Err(e) =
+                crate::workflow::turn_limit::restore_step_turn_limits(conn, run, previous)
+            {
+                tracing::warn!("a refused queue retry left the turn limits changed: {e}");
+            }
+        }
+    };
+    let ops = match command_at(conn, Some(item), Some(action), now) {
+        Ok(ops) => ops,
+        Err(e) => {
+            put_back(&replaced);
+            return Err(e);
+        }
+    };
     ops.keep_turn_limit();
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
@@ -623,7 +645,10 @@ pub(super) fn retry_loaded(
         ),
         None => ops.retry(&item.id, Some(option), now),
     };
-    retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
+    if let Err(e) = retried {
+        put_back(&replaced);
+        return Err(not_retried(item, action, issue_closed, e));
+    }
     record_retry(
         conn,
         item,

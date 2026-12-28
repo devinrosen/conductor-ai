@@ -802,6 +802,43 @@ async fn a_retry_with_max_turns_gives_its_step_the_limit() {
     assert_eq!(step_turn_limit(&server.conn, &run, "review").unwrap(), None);
 }
 
+/// A retry with `max_turns` that runkon refuses after the limit was written (the option belongs
+/// to another item) leaves the run's limits as they were (#4089).
+#[tokio::test]
+async fn a_refused_retry_with_max_turns_leaves_the_limits_as_they_were() {
+    use conductor_core::workflow::turn_limit::{
+        set_step_turn_limit, step_turn_limits, SET_BY_PERSON,
+    };
+
+    let server = Server::new();
+    let parked = server.item(fx::FAILED).await;
+    let mut option = parked["detail"]["retry"]["options"][0]["option"].clone();
+    assert_eq!(option["option"], "resume_from", "{parked}");
+    let run = option["run_id"].as_str().unwrap().to_string();
+    option["step"] = json!("verify");
+    set_step_turn_limit(
+        &server.conn,
+        &run,
+        "implement",
+        300,
+        SET_BY_PERSON,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let limits = step_turn_limits(&server.conn, &run).unwrap();
+    let before = stored(&server.conn);
+
+    // The failed item's option, on an item that isn't failed.
+    let path = server.item_path(fx::READY, "/retry");
+    let body = json!({"option": option, "max_turns": 500});
+    let (status, answer) = server
+        .json("POST", &path, LOCALHOST, &body.to_string())
+        .await;
+    assert_ne!(status, 200, "{answer}");
+    assert_eq!(stored(&server.conn), before, "{answer}");
+    assert_eq!(step_turn_limits(&server.conn, &run).unwrap(), limits);
+}
+
 #[tokio::test]
 async fn a_retrys_answer_has_a_message() {
     let mut goldens = goldens();

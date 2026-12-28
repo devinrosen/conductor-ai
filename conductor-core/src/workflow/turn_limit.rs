@@ -129,27 +129,61 @@ pub fn step_turn_limits(conn: &Connection, run_id: &str) -> Result<Vec<StepLimit
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Make `limits` the limits of the steps of run `run_id` again, in place of any it has now.
+/// Make `limits` the limits of the steps of run `run_id` again, in place of any it has now. All or
+/// nothing: a failure leaves the limits as they were, and names the run.
 pub fn restore_step_turn_limits(
     conn: &Connection,
     run_id: &str,
     limits: &[StepLimit],
 ) -> Result<()> {
-    clear_step_turn_limits(conn, run_id)?;
-    for limit in limits {
-        conn.execute(
-            "INSERT INTO step_turn_limits (workflow_run_id, step_name, max_turns, set_by, set_at) \
-             VALUES (:run, :step, :max, :by, :at)",
-            named_params! {
-                ":run": run_id,
-                ":step": limit.step_name,
-                ":max": limit.max_turns,
-                ":by": limit.set_by,
-                ":at": limit.set_at,
-            },
-        )?;
+    let put = || -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        clear_step_turn_limits(&tx, run_id)?;
+        for limit in limits {
+            tx.execute(
+                "INSERT INTO step_turn_limits (workflow_run_id, step_name, max_turns, set_by, \
+                 set_at) VALUES (:run, :step, :max, :by, :at)",
+                named_params! {
+                    ":run": run_id,
+                    ":step": limit.step_name,
+                    ":max": limit.max_turns,
+                    ":by": limit.set_by,
+                    ":at": limit.set_at,
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    };
+    put().map_err(|e| {
+        crate::error::ConductorError::Workflow(format!(
+            "putting back the turn limits of run {run_id}: {e}"
+        ))
+    })
+}
+
+/// What a retry with `--max-turns` does to run `run_id` before the retry is stored (#4089): checks
+/// `limit` (a step and its turns) against the run's definition, then replaces the run's limits
+/// with it, or clears them when there is none, and returns the limits it replaced, to put back
+/// ([`restore_step_turn_limits`]) if the retry is refused. The one write the queue's retry and the
+/// API's share. The inner `Err` is a refusal in words for the caller.
+pub fn give_retry_turns(
+    conn: &Connection,
+    run_id: &str,
+    limit: Option<(&str, u32)>,
+    set_by: &str,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<Vec<StepLimit>, String>> {
+    if let Some((step, n)) = limit {
+        if let Err(message) = check_max_turns_for_run(conn, run_id, Some(step), n)? {
+            return Ok(Err(message));
+        }
     }
-    Ok(())
+    let tx = conn.unchecked_transaction()?;
+    let previous = step_turn_limits(&tx, run_id)?;
+    replace_step_turn_limit(&tx, run_id, limit, set_by, now)?;
+    tx.commit()?;
+    Ok(Ok(previous))
 }
 
 /// The limit given to step `step_name` of run `run_id`, when it has one.

@@ -310,9 +310,12 @@ async fn take_retry_max_turns(
         None | Some(serde_json::Value::Null) => {
             return Ok((rebuilt(bytes.to_vec()), None));
         }
-        Some(value) => conductor_core::workflow::turn_limit::parse_max_turns(Some(&value))
-            .map_err(|message| Box::new(refusal(&message)))?
-            .ok_or_else(|| Box::new(refusal("`max_turns` must be a number")))?,
+        // A non-null value is a number or a refusal: `parse_max_turns` has no `None` for it.
+        Some(value) => match conductor_core::workflow::turn_limit::parse_max_turns(Some(&value)) {
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok((rebuilt(bytes.to_vec()), None)),
+            Err(message) => return Err(Box::new(refusal(&message))),
+        },
     };
     let option = fields.get("option");
     let resume = option
@@ -338,24 +341,25 @@ async fn take_retry_max_turns(
     let checked_run = run_id.clone();
     let written = crate::state::on_database(state.db_path.clone(), move |conn| {
         use conductor_core::workflow::turn_limit as limits;
-        if let Err(message) =
-            limits::check_max_turns_for_run(conn, &checked_run, Some(&step), max_turns)?
-        {
-            return Ok(Err(message));
-        }
         if !may_change {
-            return Ok(Ok(None));
+            // Runkon refuses a caller who may not change the queue; only check what is asked.
+            return Ok(limits::check_max_turns_for_run(
+                conn,
+                &checked_run,
+                Some(&step),
+                max_turns,
+            )?
+            .map(|()| None));
         }
-        let previous = limits::step_turn_limits(conn, &checked_run)?;
-        limits::set_step_turn_limit(
+        // The web's callers are people; the same write as the queue's retry makes.
+        limits::give_retry_turns(
             conn,
             &checked_run,
-            &step,
-            max_turns,
+            Some((&step, max_turns)),
             limits::SET_BY_PERSON,
             chrono::Utc::now(),
-        )?;
-        Ok(Ok(Some(previous)))
+        )
+        .map(|written| written.map(Some))
     })
     .await;
     match written {
