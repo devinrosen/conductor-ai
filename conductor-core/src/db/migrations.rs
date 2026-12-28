@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 122;
+pub const LATEST_SCHEMA_VERSION: u32 = 123;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -486,6 +486,7 @@ const LATER_MIGRATIONS: &[LaterMigration] = &[
     (120, add_queue_branch_suites),
     (121, add_push_devices),
     (122, add_turn_limits),
+    (123, add_agent_stuck_signs),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -521,6 +522,13 @@ fn add_push_devices(tx: &Connection) -> Result<()> {
 /// (`turn_limit_stops`).
 fn add_turn_limits(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/122_turn_limits.sql"))?;
+    Ok(())
+}
+
+/// Migration 123 (#4090): the signs that an agent step is stuck, once per step occurrence and
+/// sign (`agent_stuck_signs`).
+fn add_agent_stuck_signs(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/123_agent_stuck_signs.sql"))?;
     Ok(())
 }
 
@@ -668,7 +676,7 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
 /// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
 /// adds any other foreign key violation; one that was there before is left alone. A table that is
-/// missing (a partial schema, in a test) is skipped. Migrations 118 to 122 add no foreign key to
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 123 add no foreign key to
 /// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
@@ -6818,7 +6826,7 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 122);
+        assert_eq!(read_schema_version(&conn).unwrap(), 123);
     }
 
     #[test]
@@ -6856,7 +6864,34 @@ mod tests {
                 assert!(column_exists(&conn, table, column).unwrap(), "{column}");
             }
         }
-        assert_eq!(read_schema_version(&conn).unwrap(), 122);
+        assert_eq!(read_schema_version(&conn).unwrap(), 123);
+    }
+
+    #[test]
+    fn migration_123_adds_the_stuck_signs_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert!(!table_exists(&conn, "agent_stuck_signs").unwrap());
+        run(&conn).expect("123 must migrate a database of 0.42.0");
+        assert!(table_exists(&conn, "agent_stuck_signs").unwrap());
+        for column in [
+            "workflow_run_id",
+            "step_name",
+            "iteration",
+            "sign",
+            "step_id",
+            "agent_run_id",
+            "detail",
+            "turn",
+            "seen_at",
+            "reported_at",
+        ] {
+            assert!(
+                column_exists(&conn, "agent_stuck_signs", column).unwrap(),
+                "{column}"
+            );
+        }
+        assert_eq!(read_schema_version(&conn).unwrap(), 123);
     }
 }
 

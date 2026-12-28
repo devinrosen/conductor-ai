@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (121 migrations)
+%% Entity-relationship diagram for conductor.db (122 migrations)
 erDiagram
 
     _conductor_meta {
@@ -67,6 +67,19 @@ erDiagram
         text tmux_pane
         text transcript_path
         int transcript_offset
+    }
+
+    agent_stuck_signs {
+        text workflow_run_id PK
+        text step_name PK
+        int iteration PK
+        text sign PK
+        text step_id
+        text agent_run_id
+        text detail
+        int turn
+        text seen_at
+        text reported_at
     }
 
     conductor_milestone_trends {

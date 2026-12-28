@@ -5363,6 +5363,13 @@
             "$ref": "#/components/schemas/QueueState",
             "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. An\n`approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the\nmerge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without\n`merge-prepared` goes from `approved` straight to `merging`. A client shows a state it\ndoesn't know through `stage` and `display`. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
           },
+          "stuck_signs": {
+            "description": "The signs that an agent step of the item's runs, or of a run below one, is stuck (#4090),\nsuch as `no_change`: no change to its worktree in `[agents] stuck_no_change_turns` turns.\nThe first seen first; left out when there is none. A sign only warns: `state` and\n`needs_person` don't change for it.",
+            "items": {
+              "$ref": "#/components/schemas/StuckSignSeen"
+            },
+            "type": "array"
+          },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
             "type": "string"
@@ -8152,6 +8159,70 @@
         ],
         "type": "object"
       },
+      "StuckSign": {
+        "description": "A sign that an agent step is stuck.",
+        "enum": [
+          "no_change"
+        ],
+        "type": "string"
+      },
+      "StuckSignSeen": {
+        "description": "A sign seen on a step occurrence, as it is stored and shown.",
+        "properties": {
+          "agent_run_id": {
+            "description": "That attempt's agent run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "What was seen, such as `no change to the worktree in 20 turns (turns 1–20)`.",
+            "type": "string"
+          },
+          "iteration": {
+            "description": "The step's iteration in its loop; 0 outside one.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "description": "The run that has the step (a child's, maybe).",
+            "type": "string"
+          },
+          "seen_at": {
+            "description": "When it was seen (RFC 3339).",
+            "type": "string"
+          },
+          "sign": {
+            "$ref": "#/components/schemas/StuckSign",
+            "description": "`no_change`: no change to the worktree in `[agents] stuck_no_change_turns` turns."
+          },
+          "step_id": {
+            "description": "The attempt (step row) that saw it.",
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "turn": {
+            "description": "The agent's turn when it was seen.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sign",
+          "run_id",
+          "step_name",
+          "iteration",
+          "step_id",
+          "detail",
+          "turn",
+          "seen_at"
+        ],
+        "type": "object"
+      },
       "Subject": {
         "description": "The work that waits: its type and its id.",
         "oneOf": [
@@ -8873,6 +8944,13 @@
                     "description": "What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its\noldest gate waiting for a person (with the queue item as subject when the run is a queue\nitem's), else the oldest pending agent question in its tree. `null` when there is none."
                   }
                 ]
+              },
+              "stuck_signs": {
+                "description": "The signs that an agent step of the run, or of a child run, is stuck (#4090), the first\nseen first: `no_change` when a step meant to change files took\n`[agents] stuck_no_change_turns` turns and its worktree stayed the same. Each is seen once\nper step occurrence. A sign only warns; the run's status doesn't change for it. Left out\nwhen there is none.",
+                "items": {
+                  "$ref": "#/components/schemas/StuckSignSeen"
+                },
+                "type": "array"
               },
               "wait": {
                 "oneOf": [

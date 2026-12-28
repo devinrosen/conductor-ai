@@ -1681,6 +1681,11 @@ pub fn handle_workflow(
                     }
 
                     let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
+                    // The stuck signs of the run's steps (#4090), read once.
+                    let stuck_signs =
+                        conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(
+                            conn, &run.id,
+                        );
                     // The pool of each running or waiting step (#4189), read once.
                     let pools = StepPools::now_if(conn, steps.iter().any(is_active_step))?;
                     if !steps.is_empty() {
@@ -1707,6 +1712,9 @@ pub fn handle_workflow(
                                 println!("{line}");
                             }
                             if let Some(line) = step_gate_line(step) {
+                                println!("{line}");
+                            }
+                            for line in step_stuck_lines(step, &stuck_signs) {
                                 println!("{line}");
                             }
                             if step.retry_count > 0 {
@@ -2467,6 +2475,17 @@ fn step_header_line_as(
     )
 }
 
+/// `stuck: <what was seen>` for each stuck sign the attempt `step` saw (#4090): a warning, not a
+/// state.
+fn step_stuck_lines(
+    step: &conductor_core::workflow::WorkflowRunStep,
+    signs: &[conductor_core::workflow::stuck_signs::StuckSignSeen],
+) -> Vec<String> {
+    conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
+        .map(|s| format!("        {}", s.line()))
+        .collect()
+}
+
 /// `child run: <id>` detail line for steps whose `child_run_id` is not a workflow run.
 fn step_child_run_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<String> {
     match &step.child_run_id {
@@ -2536,6 +2555,27 @@ mod render_tests {
             Some("        gate: human_review (waiting, step ID s)")
         );
         assert_eq!(step_gate_line(&step("actor", None)), None);
+    }
+
+    #[test]
+    fn a_stuck_sign_is_a_line_of_the_attempt_that_saw_it() {
+        let s = step("actor", None);
+        let seen = |step_id: &str| conductor_core::workflow::stuck_signs::StuckSignSeen {
+            sign: conductor_core::workflow::stuck_signs::StuckSign::NoChange,
+            run_id: "r".into(),
+            step_name: "build".into(),
+            iteration: 0,
+            step_id: step_id.into(),
+            agent_run_id: None,
+            detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".into(),
+            turn: 20,
+            seen_at: "2026-01-01T00:00:02Z".into(),
+        };
+        assert_eq!(
+            step_stuck_lines(&s, &[seen("s")]),
+            ["        stuck (no_change): no change to the worktree in 20 turns (turns 1\u{2013}20)"]
+        );
+        assert!(step_stuck_lines(&s, &[seen("other")]).is_empty());
     }
 
     #[test]

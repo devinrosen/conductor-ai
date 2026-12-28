@@ -1022,6 +1022,13 @@ pub(crate) fn render_status_text_with(
         for warning in &e.blocker_warnings {
             out.push_str(&format!("     Warning: {warning}\n"));
         }
+        // A sign that an agent step of its runs is stuck (#4090): a warning, not a state.
+        for sign in e.stuck_signs.iter().filter(|_| !i.state.is_finished()) {
+            out.push_str(&format!(
+                "     Stuck: {}\n",
+                truncate_str(&sign.describe(), 110)
+            ));
+        }
         // A ticket moved to another milestone while queued (#3819): flagged, not moved.
         if let Some(milestone) = i.milestone_mismatch.as_deref() {
             out.push_str(&format!(
@@ -1642,6 +1649,7 @@ mod tests {
             delayed_step: None,
             running_step: None,
             waiting_external: None,
+            stuck_signs: Vec::new(),
             cost_usd: None,
             waiting_for_release: None,
             needs_conductor: None,
@@ -1820,6 +1828,32 @@ mod tests {
             text.ends_with(&format!("stalled: {WHY}, no change for 14 min")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_text_shows_a_stuck_sign_under_the_item() {
+        let mut e = entry(QueueState::Running, None);
+        e.stuck_signs = vec![conductor_core::workflow::stuck_signs::StuckSignSeen {
+            sign: conductor_core::workflow::stuck_signs::StuckSign::NoChange,
+            run_id: "TICKETRUN1".into(),
+            step_name: "implement".into(),
+            iteration: 0,
+            step_id: "s".into(),
+            agent_run_id: None,
+            detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".into(),
+            turn: 20,
+            seen_at: "2026-12-16T11:20:00Z".into(),
+        }];
+        let text = plain_text(std::slice::from_ref(&e));
+        assert!(
+            text.ends_with(
+                "\n     Stuck: implement: no change to the worktree in 20 turns (turns 1\u{2013}20)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(" running   main"), "the state stays: {text}");
+        e.stuck_signs.clear();
+        assert!(!plain_text(&[e]).contains("Stuck:"));
     }
 
     fn merging_at_a_gate() -> StatusEntry {

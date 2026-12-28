@@ -395,6 +395,36 @@ fn a_second_stop_in_a_row_records_what_changed_since_the_first() {
 }
 
 #[test]
+fn the_reason_of_a_stop_names_the_stuck_sign_seen_on_the_step() {
+    let conn = create_test_conn();
+    insert_test_wf_run(&conn, "r1", "ship", "failed", None);
+    stopped_attempt(&conn, "a0", 0, "2026-01-01T00:00:01Z");
+    let step = crate::workflow::get_step_by_id(&conn, "a0")
+        .unwrap()
+        .unwrap();
+    let plain = describe_step(&conn, &step).unwrap();
+    assert!(!plain.contains("seen:"), "{plain}");
+
+    let seen = crate::workflow::stuck_signs::StuckSignSeen {
+        sign: crate::workflow::stuck_signs::StuckSign::NoChange,
+        run_id: "r1".to_string(),
+        step_name: "implement".to_string(),
+        iteration: 0,
+        step_id: "a0".to_string(),
+        agent_run_id: None,
+        detail: "no change to the worktree in 20 turns (turns 61\u{2013}80)".to_string(),
+        turn: 80,
+        seen_at: "2026-01-01T00:00:05Z".to_string(),
+    };
+    assert!(crate::workflow::stuck_signs::record(&conn, &seen).unwrap());
+    let text = describe_step(&conn, &step).unwrap();
+    assert_eq!(
+        text,
+        format!("{plain}; seen: no change to the worktree in 20 turns (turns 61\u{2013}80)")
+    );
+}
+
+#[test]
 fn an_attempt_that_went_on_is_continued_not_failed() {
     let conn = create_test_conn();
     insert_test_wf_run(&conn, "r1", "ship", "completed", None);
@@ -426,4 +456,32 @@ fn an_attempt_that_went_on_is_continued_not_failed() {
     // Alone, the stop is the failure it is.
     let only: Vec<_> = steps.iter().filter(|s| s.id == "a0").cloned().collect();
     assert_eq!(continued_after(&only[0], &only), None);
+}
+
+#[test]
+fn the_snapshot_seeded_from_the_real_index_matches_one_from_head() {
+    let dir = repo();
+    let p = dir.path();
+    // A staged change, an unstaged one and an untracked file: the tree is the worktree either way.
+    std::fs::write(p.join("a.txt"), "one\ntwo\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    std::fs::write(p.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(p.join("new.rs"), "fn main() {}\n").unwrap();
+    let seeded = worktree_tree(p).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let index = tmp.path().join("index");
+    git_in(p, Some(&index), &["read-tree", "HEAD"]).unwrap();
+    git_in(p, Some(&index), &["add", "-A"]).unwrap();
+    let from_head = git_in(p, Some(&index), &["write-tree"]).unwrap();
+    assert_eq!(seeded, from_head.trim());
+}
+
+#[test]
+fn a_repository_without_a_commit_still_has_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-q"]);
+    std::fs::write(p.join("a.txt"), "one\n").unwrap();
+    assert!(worktree_tree(p).is_some());
 }

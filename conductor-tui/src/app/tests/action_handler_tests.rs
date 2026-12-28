@@ -224,6 +224,7 @@ workflow my-wf {
             step_agent_run: None,
             all_run_steps: Some(std::collections::HashMap::new()),
             fan_out_items: std::collections::HashMap::new(),
+            workflow_stuck_signs: vec![],
         },
     )));
 
@@ -3717,6 +3718,7 @@ fn refresh_sends_no_poll() {
             step_agent_run: None,
             all_run_steps: None,
             fan_out_items: std::collections::HashMap::new(),
+            workflow_stuck_signs: vec![],
         },
     )));
     assert_eq!(rx.try_iter().count(), 0);
@@ -3753,6 +3755,7 @@ fn refresh_without_run_steps_keeps_cache() {
             step_agent_run: None,
             all_run_steps: None,
             fan_out_items: std::collections::HashMap::new(),
+            workflow_stuck_signs: vec![],
         },
     )));
     assert!(app.state.data.workflow_run_steps.contains_key("run-1"));

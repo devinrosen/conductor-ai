@@ -17,6 +17,7 @@ pub const WORKFLOW_RUN_COST_SPIKE: &str = "workflow_run.cost_spike";
 pub const WORKFLOW_RUN_DURATION_SPIKE: &str = "workflow_run.duration_spike";
 pub const AGENT_RUN_COMPLETED: &str = "agent_run.completed";
 pub const AGENT_RUN_FAILED: &str = "agent_run.failed";
+pub const AGENT_RUN_STUCK_SIGN: &str = "agent_run.stuck_sign";
 pub const GATE_WAITING: &str = "gate.waiting";
 pub const GATE_PENDING_TOO_LONG: &str = "gate.pending_too_long";
 pub const FEEDBACK_REQUESTED: &str = "feedback.requested";
@@ -229,6 +230,26 @@ const AGENT_FAILED_FIELDS: &[EventField] = &[
     TICKET_URL,
     TIMESTAMP,
     maybe("error", "Error message; set only when the run recorded one"),
+];
+
+const AGENT_STUCK_SIGN_FIELDS: &[EventField] = &[
+    f("run_id", "The step's agent run ID; empty when unknown"),
+    f(
+        "workflow_run_id",
+        "The run that has the step (a child run's, maybe)",
+    ),
+    WORKFLOW_NAME,
+    f("step_name", "The agent step's name"),
+    f("sign", "The sign: `no_change`"),
+    f(
+        "detail",
+        "What was seen, e.g. `no change to the worktree in 20 turns (turns 1–20)`",
+    ),
+    f("turn", "The agent's turn when it was seen"),
+    REPO_SLUG,
+    BRANCH,
+    URL,
+    TIMESTAMP,
 ];
 
 const GATE_WAITING_FIELDS: &[EventField] = &[
@@ -719,6 +740,12 @@ pub const EVENTS: &[EventSpec] = &[
         description: "A standalone agent run failed",
         is_workflow: false,
         fields: AGENT_FAILED_FIELDS,
+    },
+    EventSpec {
+        name: AGENT_RUN_STUCK_SIGN,
+        description: "An agent step shows a sign of being stuck, such as no change to its worktree in `[agents] stuck_no_change_turns` turns; once per step and sign, and the agent goes on",
+        is_workflow: false,
+        fields: AGENT_STUCK_SIGN_FIELDS,
     },
     EventSpec {
         name: GATE_WAITING,

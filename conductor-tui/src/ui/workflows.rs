@@ -844,6 +844,18 @@ fn script_progress_text(step: &WorkflowRunStep) -> Option<String> {
     })
 }
 
+/// What the step row of `step` says of the stuck signs seen by that attempt (#4090), such as
+/// `⚠ no change to the worktree in 20 turns (turns 1–20)`; `None` when it saw none.
+fn stuck_sign_text(
+    step: &conductor_core::workflow::WorkflowRunStep,
+    signs: &[conductor_core::workflow::stuck_signs::StuckSignSeen],
+) -> Option<String> {
+    let seen: Vec<&str> = conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
+        .map(|s| s.detail.as_str())
+        .collect();
+    (!seen.is_empty()).then(|| format!("\u{26a0} {}", seen.join("; ")))
+}
+
 fn render_step_list(
     frame: &mut Frame,
     area: Rect,
@@ -940,6 +952,13 @@ fn render_step_list(
                     conductor_core::workflow::turn_limit::continued_label(turns)
                 ),
                 Style::default().fg(state.theme.label_accent),
+            ));
+        }
+        // A sign that the step is stuck (#4090): a warning, not a state.
+        if let Some(text) = stuck_sign_text(step, &state.data.workflow_stuck_signs) {
+            spans.push(Span::styled(
+                format!("  {text}"),
+                Style::default().fg(state.theme.label_warning),
             ));
         }
 
@@ -1458,5 +1477,43 @@ fn push_iteration_badge(spans: &mut Vec<Span<'static>>, max_iteration: i64, acce
             format!("  {}{} iteration", n, ordinal_suffix(n)),
             Style::default().fg(accent_color),
         ));
+    }
+}
+
+#[cfg(test)]
+mod stuck_sign_tests {
+    use conductor_core::workflow::stuck_signs::{StuckSign, StuckSignSeen};
+    use conductor_core::workflow::WorkflowRunStep;
+
+    use super::stuck_sign_text;
+
+    fn seen(step_id: &str) -> StuckSignSeen {
+        StuckSignSeen {
+            sign: StuckSign::NoChange,
+            run_id: "run-1".into(),
+            step_name: "implement".into(),
+            iteration: 0,
+            step_id: step_id.into(),
+            agent_run_id: None,
+            detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".into(),
+            turn: 20,
+            seen_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_step_row_shows_the_sign_its_attempt_saw() {
+        let step = WorkflowRunStep {
+            id: "step-1".into(),
+            step_name: "implement".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            stuck_sign_text(&step, &[seen("step-1")]).as_deref(),
+            Some("\u{26a0} no change to the worktree in 20 turns (turns 1\u{2013}20)")
+        );
+        // Another attempt's sign, and none, show nothing.
+        assert_eq!(stuck_sign_text(&step, &[seen("step-2")]), None);
+        assert_eq!(stuck_sign_text(&step, &[]), None);
     }
 }

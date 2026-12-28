@@ -798,6 +798,7 @@ impl App {
                 self.state.data.workflow_runs = payload.workflow_runs;
                 self.state.data.workflow_steps = collapse_loop_iterations(payload.workflow_steps);
                 self.state.data.workflow_step_attempts = payload.workflow_step_attempts;
+                self.state.data.workflow_stuck_signs = payload.workflow_stuck_signs;
                 self.state.data.step_agent_events = payload.step_agent_events;
                 self.state.data.step_agent_run = payload.step_agent_run;
                 if let Some(all_run_steps) = payload.all_run_steps {
