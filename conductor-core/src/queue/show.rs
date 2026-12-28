@@ -368,11 +368,7 @@ fn running_of(conn: &Connection, item: &QueueStatusItem, now: DateTime<Utc>) -> 
     chain
         .into_iter()
         .map(|link| ShowRunLevel {
-            running_secs: link
-                .started_at
-                .as_deref()
-                .and_then(|since| crate::waits::waited_for(since, now))
-                .map(|d| d.num_seconds()),
+            running_secs: link.running_secs(now),
             run_id: link.run_id,
             workflow: link.workflow,
             step_id: link.step_id,

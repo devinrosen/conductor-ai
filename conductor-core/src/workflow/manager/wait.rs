@@ -1290,6 +1290,16 @@ pub struct RunningLink {
     pub started_at: Option<String>,
 }
 
+impl RunningLink {
+    /// Seconds the step has run at `now`; `None` when it has no readable start time.
+    pub fn running_secs(&self, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+        self.started_at
+            .as_deref()
+            .and_then(|since| crate::waits::waited_for(since, now))
+            .map(|d| d.num_seconds())
+    }
+}
+
 /// The step at work in `run_id`, then, through each running `call workflow` step, the one at
 /// work in its child run, from the root down. Of several running steps in a run, the latest
 /// started. Empty when nothing runs.
@@ -1333,15 +1343,9 @@ pub fn running_step_chain(conn: &Connection, run_id: &str) -> Result<Vec<Running
 /// Returns the step names from the root down, plus seconds since the deepest step started.
 fn running_step_path(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Option<i64>)> {
     let chain = running_step_chain(conn, run_id)?;
-    // Never compare timestamp strings; normalize with datetime() (#3076).
-    let running_secs = match chain.last().and_then(|link| link.started_at.as_deref()) {
-        Some(ts) => conn.query_row(
-            "SELECT CAST((julianday('now') - julianday(datetime(:ts))) * 86400 AS INTEGER)",
-            named_params![":ts": ts],
-            |row| row.get::<_, Option<i64>>(0),
-        )?,
-        None => None,
-    };
+    let running_secs = chain
+        .last()
+        .and_then(|link| link.running_secs(chrono::Utc::now()));
     Ok((
         chain.into_iter().map(|link| link.step_name).collect(),
         running_secs,
