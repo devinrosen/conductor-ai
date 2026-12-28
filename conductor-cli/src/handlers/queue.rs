@@ -172,6 +172,15 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             )?;
             print!("{shown}");
         }
+        QueueCommands::Show { ticket, json } => {
+            // Read only: no actor, and no refresh that would ask GitHub.
+            let shown = queue::show_item(conn, config, &ticket, Utc::now())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&queue::show_json(&shown))?);
+            } else {
+                println!("{}", queue::format_show(&shown));
+            }
+        }
         QueueCommands::Wait {
             repo,
             timeout,

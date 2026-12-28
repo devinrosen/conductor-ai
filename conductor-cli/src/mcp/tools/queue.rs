@@ -544,6 +544,28 @@ pub(super) fn tool_queue_recheck(
     }
 }
 
+/// Everything about one queue item (#4515), read only: the same JSON `conductor queue show
+/// <ticket> --json` prints, through the same [`queue::show_json`].
+pub(super) fn tool_queue_show(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    let shown = match queue::show_item(
+        &conductor.conn,
+        &conductor.config,
+        ticket,
+        chrono::Utc::now(),
+    ) {
+        Ok(shown) => shown,
+        Err(e) => return tool_err(e),
+    };
+    match serde_json::to_string_pretty(&queue::show_json(&shown)) {
+        Ok(json) => tool_ok(json),
+        Err(e) => tool_err(e),
+    }
+}
+
 /// Answer a ticket its ready check held as not ready (#4519): post the text on its GitHub issue,
 /// sync the issue and its blockers, and check it again. Same path as `conductor queue answer`.
 pub(super) fn tool_queue_answer(

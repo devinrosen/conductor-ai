@@ -53,7 +53,9 @@ use super::failure_chain::{
 };
 use super::helpers::waiting_gate_step_row_mapper;
 use super::lease::{engine_lease_ttl_secs, lease_confirm_window};
-use super::queries::{find_waiting_gate, get_workflow_run, get_workflow_steps};
+use super::queries::{
+    find_waiting_gate, get_workflow_run, get_workflow_run_unenriched, get_workflow_steps,
+};
 
 /// How often the wait loop re-checks the run.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -208,6 +210,14 @@ impl WaitGateSummary {
     pub fn approve_command(&self) -> String {
         format!(
             "conductor workflow gate-approve {} --step-id {}",
+            self.run_id, self.step_id
+        )
+    }
+
+    /// The command that rejects this gate.
+    pub fn reject_command(&self) -> String {
+        format!(
+            "conductor workflow gate-reject {} --step-id {}",
             self.run_id, self.step_id
         )
     }
@@ -1266,12 +1276,25 @@ pub fn classify_run_at(
     })
 }
 
-/// Names the step currently running, following `call workflow` steps into child runs.
-///
-/// Returns the step names from the root down, plus seconds since the deepest step started.
-fn running_step_path(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Option<i64>)> {
-    let mut path = Vec::new();
-    let mut running_secs = None;
+/// One level of the path of running steps (#4515): a run and the step at work in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunningLink {
+    /// The run that has the step.
+    pub run_id: String,
+    /// That run's workflow.
+    pub workflow: String,
+    pub step_id: String,
+    pub step_name: String,
+    /// `script`, `workflow` for a `call workflow` step, or `actor` or `reviewer` for an agent.
+    pub role: String,
+    pub started_at: Option<String>,
+}
+
+/// The step at work in `run_id`, then, through each running `call workflow` step, the one at
+/// work in its child run, from the root down. Of several running steps in a run, the latest
+/// started. Empty when nothing runs.
+pub fn running_step_chain(conn: &Connection, run_id: &str) -> Result<Vec<RunningLink>> {
+    let mut chain = Vec::new();
     let mut current = run_id.to_string();
     for _ in 0..MAX_STEP_PATH_DEPTH {
         let steps = get_workflow_steps(conn, &current)?;
@@ -1286,22 +1309,43 @@ fn running_step_path(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Op
         let Some(step) = pick else {
             break;
         };
-        path.push(step.step_name.clone());
-        // Never compare timestamp strings; normalize with datetime() (#3076).
-        running_secs = match &step.started_at {
-            Some(ts) => conn.query_row(
-                "SELECT CAST((julianday('now') - julianday(datetime(:ts))) * 86400 AS INTEGER)",
-                named_params![":ts": ts],
-                |row| row.get::<_, Option<i64>>(0),
-            )?,
-            None => None,
-        };
+        let workflow = get_workflow_run_unenriched(conn, &current)?
+            .map(|run| run.workflow_name)
+            .unwrap_or_default();
+        chain.push(RunningLink {
+            run_id: current.clone(),
+            workflow,
+            step_id: step.id.clone(),
+            step_name: step.step_name.clone(),
+            role: step.role.clone(),
+            started_at: step.started_at.clone(),
+        });
         match (&step.child_run_id, is_workflow_call_step(step)) {
             (Some(child), true) => current = child.clone(),
             _ => break,
         }
     }
-    Ok((path, running_secs))
+    Ok(chain)
+}
+
+/// Names the step currently running, following `call workflow` steps into child runs.
+///
+/// Returns the step names from the root down, plus seconds since the deepest step started.
+fn running_step_path(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Option<i64>)> {
+    let chain = running_step_chain(conn, run_id)?;
+    // Never compare timestamp strings; normalize with datetime() (#3076).
+    let running_secs = match chain.last().and_then(|link| link.started_at.as_deref()) {
+        Some(ts) => conn.query_row(
+            "SELECT CAST((julianday('now') - julianday(datetime(:ts))) * 86400 AS INTEGER)",
+            named_params![":ts": ts],
+            |row| row.get::<_, Option<i64>>(0),
+        )?,
+        None => None,
+    };
+    Ok((
+        chain.into_iter().map(|link| link.step_name).collect(),
+        running_secs,
+    ))
 }
 
 fn format_minutes(secs: u64) -> String {

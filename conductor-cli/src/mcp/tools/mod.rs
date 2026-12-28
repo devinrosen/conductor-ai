@@ -36,6 +36,8 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_queue_pool_list",
     "conductor_queue_milestone_report",
     "conductor_queue_recap",
+    // Reads the queue from the database alone, never asking GitHub.
+    "conductor_queue_show",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -1403,6 +1405,31 @@ fn all_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_queue_show",
+            "Everything about one queue item in one call, read only: `shown_state` (the word \
+             `queue status` shows), `item` (the item exactly as conductor_queue_status has it, \
+             with `agent_may`), `waits` (what it waits for, by `kind`: `check` with the ready \
+             check's questions in full, `gate` with the runs down to the gate (`path`), its \
+             `prompt`, `run_id`, `step_id` and `agent_may`, `blockers`, or `other` with the \
+             `detail` text), `failure` (`chain`: each run from the one that failed down to the \
+             failed step, and that step's full `error`), `running` (each run from the item's \
+             run down to the deepest, with its current step and `running_secs`), `review` (the \
+             newest finished review's verdict, `commit` and `blocking` findings with file, line \
+             and text) and `next` (the commands that can come next: the retry options, the gate's \
+             approve and reject commands with its run and step IDs, or answer, recheck and \
+             approve). Nothing is cut. It reads the local database without asking GitHub, so \
+             blockers are as the runner last stored them, and it records nothing. Call it for a \
+             gate, a failed item or a held ticket instead of combining conductor_queue_status, \
+             conductor_get_run and conductor_get_review. Same JSON as `conductor queue show \
+             <ticket> --json`.",
+            schema_typed(&[(
+                "ticket",
+                "string",
+                "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                true,
+            )]),
+        ),
+        Tool::new(
             "conductor_queue_recheck",
             "Check a queued ticket that hasn't started again, whatever its ready check said \
              (`check.state` `passed`, `held`, `failed` or `overridden` in \
@@ -2286,6 +2313,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_move" => queue::tool_queue_move(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
+        "conductor_queue_show" => queue::tool_queue_show(conductor, args),
         "conductor_queue_recheck" => queue::tool_queue_recheck(conductor, args),
         "conductor_queue_answer" => queue::tool_queue_answer(conductor, args),
         "conductor_queue_branch_suites" => queue::tool_queue_branch_suites(conductor, args),

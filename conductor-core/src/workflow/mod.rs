@@ -172,9 +172,9 @@ pub use manager::steps::{
 pub(crate) use manager::wait::person_gates_in_tree;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
-    list_person_waiting_gates, open_gates, review_line, wait_for_workflow_run,
-    wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
-    WaitProgress, WaitStepSummary, WaitSummary,
+    list_person_waiting_gates, open_gates, review_line, running_step_chain, wait_for_workflow_run,
+    wait_for_workflow_run_with_progress, RunClass, RunningLink, WaitGateSummary, WaitOptions,
+    WaitOutcome, WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
     person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, waiting_gates_in_trees,

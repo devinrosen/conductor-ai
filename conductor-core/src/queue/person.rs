@@ -164,8 +164,8 @@ fn gate_actions(gate: &WaitGateSummary) -> Vec<RequestAction> {
             action: ActionKind::Reject,
             does: format!(
                 "Rejects the gate, which fails the run unless the gate continues on a rejection: \
-                 `conductor workflow gate-reject {} --step-id {}`.",
-                gate.run_id, gate.step_id
+                 `{}`.",
+                gate.reject_command()
             ),
         },
     ]

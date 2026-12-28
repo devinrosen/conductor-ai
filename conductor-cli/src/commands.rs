@@ -500,6 +500,23 @@ pub enum QueueCommands {
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
     },
+    /// Show everything about one queue item, in this order and leaving out what doesn't apply:
+    /// its state with the base branch, PR and cost; what it waits for (the ready check's
+    /// questions in full, the gate's prompt, run ID and step ID and whether an agent may answer
+    /// it, or the blockers); why it failed (each run from the item's run down to the failed step,
+    /// and that step's error); the step at work in each run from the item's run down; its newest
+    /// review's verdict, commit and blocking findings; and the commands that can come next.
+    /// Read only: it reads the local database, doesn't ask GitHub (blockers are as the runner
+    /// last stored them) and records nothing. The text cuts the error at 4,000 characters
+    Show {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+        /// Output JSON, with nothing cut: `shown_state`, `item` (the item as `queue status
+        /// --json` has it), `waits`, `failure`, `running`, `review` and `next`. The same as the
+        /// MCP tool `conductor_queue_show`
+        #[arg(long)]
+        json: bool,
+    },
     /// Block until a queue item needs a person (a gate, a failure or a sign-off), an item costs
     /// more than --cost-cap, a step takes longer than usual (slow) or stopped making progress
     /// (stalled), the runner holds new starts for the usage limit, nothing is left to run, the
@@ -3224,6 +3241,25 @@ mod tests {
             _ => panic!("expected approve"),
         }
         assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_show_parses() {
+        match queue_command(&["show", "alpha#7"]) {
+            QueueCommands::Show { ticket, json } => {
+                assert_eq!(ticket, "alpha#7");
+                assert!(!json);
+            }
+            _ => panic!("expected show"),
+        }
+        match queue_command(&["show", "7", "--json"]) {
+            QueueCommands::Show { ticket, json } => {
+                assert_eq!(ticket, "7");
+                assert!(json);
+            }
+            _ => panic!("expected show"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "show"]).is_err());
     }
 
     #[test]
