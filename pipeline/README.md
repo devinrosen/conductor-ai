@@ -23,9 +23,9 @@ conductor-ai's copies; they are expected overrides.
 Excluded, and why:
 
 - the schema diagram script and its test (built from conductor-ai's SQLite migrations);
-- the DB Migrations and Doc Accuracy reviewers, Doc Accuracy's detect script and its test
-  (it hardcodes `docs/workflow/**`); DB Migrations has no detect script, since conductor-ai
-  declares it in its `pipeline.toml` (`[[review.reviewers]]`);
+- the Doc Accuracy reviewer, its detect script and its test (it hardcodes `docs/workflow/**`).
+  DB Migrations is in the base, generic (#4065): conductor-ai declares it in its `pipeline.toml`
+  (`[[review.reviewers]]`) and gives it its rules through `repo-context.md`;
 - conductor-ai's fillings of the hook points (`hook-before-push`, `hook-before-push-review`,
   `hook-after-rebase`, `hook-reviewers`);
 - `cargo-audit.sh`, which hardcodes cargo, and the workflow that runs it, with the agent only
@@ -1369,7 +1369,7 @@ is passed and the host variables, so `hook-reviewers` declares all seven inputs 
 `default = ""`. `scope_paths` (0.40.0, a JSON array of the files an incremental review is limited to, see
 [Re-review after a conflict](#re-review-after-a-conflict)) goes to the detect scripts as `SCOPE_PATHS`; a hook that
 doesn't declare it still runs, and its reviewers then see the incremental diff without the limit. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it), `hook-after-rebase` (the schema diagram again, after a base taken in) and
-`hook-reviewers` (the DB Migrations reviewer, declared in `[[review.reviewers]]`, and Doc Accuracy with its detect script);
+`hook-reviewers` (the base's DB Migrations reviewer, declared in `[[review.reviewers]]` and given conductor-ai's `### Database migrations` rules with `with = ["repo-context"]`, and Doc Accuracy with its detect script);
 those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
 the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
 an optional hook call, so a repo with only `pipeline.toml` can run them all.
@@ -1701,6 +1701,29 @@ conductor pipeline changed --paths changed.txt --reviewers   # --repo DIR picks 
 
 It exits 0 whether or not anything matched, and 1 with a message for an invalid `pipeline.toml`,
 an unreadable paths file or a blank or absolute glob. A path containing a newline is read as two.
+
+**The base's migration reviewer.** The base ships one reviewer to declare, `review-db-migrations`
+(#4065). It names no path, language or database: it reviews the files its declaration's `paths`
+matched, as migrations, for irreversible changes, data loss, locking on large tables, changes that
+break older binaries reading the same database, new non-null columns without a default and code
+that still reads a dropped or renamed column. Declare it with the repo's migration paths, call it in
+`hook-reviewers` with the repo context, and put the stack's rules (the database, where the
+migrations live, the tables that must never go) under `### Database migrations` in
+`repo-context.md` ([Repository context for reviewers](#repository-context-for-reviewers)):
+
+```toml
+# .conductor/pipeline.toml
+[[review.reviewers]]
+agent = "review-db-migrations"
+paths = ["db/migrations/**"]
+```
+
+```
+    call review-db-migrations { retries = 1  with = ["repo-context"]  if = "detect-declared-reviewers.run_review_db_migrations" }
+```
+
+A repo's own `agents/review-db-migrations.md` still wins over the base's, by the usual
+[lookup order](#layered-resolution).
 
 **Upgrade first, then declare.** This needs conductor and base 0.35.0 or later. An older conductor
 refuses a `pipeline.toml` with `[[review.reviewers]]`, and every agent step reads that file, so
@@ -3101,8 +3124,11 @@ error handling) are generic. What is specific to a repo goes in one file,
 (`with = [..., "repo-context"]`). The base ships a neutral one. A repo writes its own under a
 `## Repository context` heading with one section per reviewer: `### All reviewers` (stack and
 layout), `### Architecture`, `### Security`, `### Test coverage`,
-`### Duplication and abstraction`, `### Performance` and `### Error handling`. Each reviewer
-applies the All reviewers section and its own. Override this one file instead of the briefs, so
+`### Duplication and abstraction`, `### Performance` and `### Error handling`, and
+`### Database migrations` for the base's `review-db-migrations`. Each reviewer applies the All
+reviewers section and its own. `review-db-migrations` isn't a swarm reviewer: it gets the file
+only when the repo's `hook-reviewers` call passes it (`with = ["repo-context"]`, see
+[Reviewers triggered by paths](#reviewers-triggered-by-paths-reviewreviewers)). Override this one file instead of the briefs, so
 later fixes to the briefs reach the repo. The file goes to every reviewer, so keep it to checks,
 not instructions for people. A change to it changes what the reviewers are told, so it is a
 review-pipeline change: its PR's review withholds the approval and a person signs off (#4082).
