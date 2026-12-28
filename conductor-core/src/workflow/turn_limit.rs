@@ -162,6 +162,14 @@ pub fn restore_step_turn_limits(
     })
 }
 
+/// [`restore_step_turn_limits`], for a retry that is refused: the failure is logged (it names the
+/// run), as the run isn't retried and the next retry sets its limits anyway.
+pub fn put_back_turns(conn: &Connection, run_id: &str, previous: &[StepLimit]) {
+    if let Err(e) = restore_step_turn_limits(conn, run_id, previous) {
+        tracing::warn!("a refused retry left the turn limits changed: {e}");
+    }
+}
+
 /// What a retry with `--max-turns` does to run `run_id` before the retry is stored (#4089): checks
 /// `limit` (a step and its turns) against the run's definition, then replaces the run's limits
 /// with it, or clears them when there is none, and returns the limits it replaced, to put back

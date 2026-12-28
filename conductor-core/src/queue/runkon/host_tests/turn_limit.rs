@@ -235,6 +235,35 @@ fn a_retry_with_max_turns_goes_on_in_the_same_run_with_that_limit_for_its_step_o
 }
 
 #[test]
+fn a_refused_retry_puts_back_the_turn_limits_it_replaced() {
+    use crate::queue::change::retry_loaded;
+    use crate::workflow::turn_limit::step_turn_limits;
+
+    let f = parked_at_the_limit(Some(changes()));
+    let run = f.run_of(1);
+    // The item as a caller loaded it, before another retry changed it.
+    let seen = f.item(1);
+    retry_with_turns(&f, Some(500), Actor::Person).unwrap();
+    let limits = step_turn_limits(&f.conn, &run).unwrap();
+    assert_eq!(limits.len(), 1, "{limits:?}");
+
+    // Refused by the guarded write after the limits were replaced: the stored item has changed.
+    let request = RetryRequest::new(None, Some("implement".into())).unwrap();
+    let err = retry_loaded(
+        &f.conn,
+        &seen,
+        &request,
+        &NoClose,
+        RetryOptions::max_turns(800),
+        f.now.get(),
+        Actor::Person.into(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConductorError::QueueRetryRefused(_)), "{err:?}");
+    assert_eq!(step_turn_limits(&f.conn, &run).unwrap(), limits);
+}
+
+#[test]
 fn a_retry_without_max_turns_gives_the_usual_limit_again() {
     let f = parked_at_the_limit(Some(changes()));
     let run = f.run_of(1);

@@ -378,15 +378,14 @@ async fn take_retry_max_turns(
 async fn put_back_turns(turns: RetryTurns, db_path: std::path::PathBuf) {
     let run_id = turns.run_id.clone();
     let put = crate::state::on_database(db_path, move |conn| {
-        conductor_core::workflow::turn_limit::restore_step_turn_limits(
-            conn,
-            &turns.run_id,
-            &turns.previous,
-        )
+        conductor_core::workflow::turn_limit::put_back_turns(conn, &turns.run_id, &turns.previous);
+        Ok(())
     })
     .await;
     if let Err(e) = put {
-        tracing::warn!("/api/queue: putting back the turn limits of run {run_id}: {e}");
+        tracing::warn!(
+            "/api/queue: opening the database to put back the turn limits of run {run_id}: {e}"
+        );
     }
 }
 

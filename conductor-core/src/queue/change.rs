@@ -616,22 +616,12 @@ pub(super) fn retry_loaded(
         }
         None => None,
     };
-    let put_back = |replaced: &Option<(&str, Vec<crate::workflow::turn_limit::StepLimit>)>| {
-        if let Some((run, previous)) = replaced {
-            if let Err(e) =
-                crate::workflow::turn_limit::restore_step_turn_limits(conn, run, previous)
-            {
-                tracing::warn!("a refused queue retry left the turn limits changed: {e}");
-            }
+    let put_back = || {
+        if let Some((run, previous)) = &replaced {
+            crate::workflow::turn_limit::put_back_turns(conn, run, previous);
         }
     };
-    let ops = match command_at(conn, Some(item), Some(action), now) {
-        Ok(ops) => ops,
-        Err(e) => {
-            put_back(&replaced);
-            return Err(e);
-        }
-    };
+    let ops = command_at(conn, Some(item), Some(action), now).inspect_err(|_| put_back())?;
     ops.keep_turn_limit();
     let retried = match &target {
         // A target that is done already is accepted: the runner makes the retry at its next poll,
@@ -646,7 +636,7 @@ pub(super) fn retry_loaded(
         None => ops.retry(&item.id, Some(option), now),
     };
     if let Err(e) = retried {
-        put_back(&replaced);
+        put_back();
         return Err(not_retried(item, action, issue_closed, e));
     }
     record_retry(
