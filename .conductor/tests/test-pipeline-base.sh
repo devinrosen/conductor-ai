@@ -259,6 +259,29 @@ if ! grep -q 'cargo' "$REPO_ROOT/.conductor/prompts/developer-context.md" 2>/dev
   fail "conductor-ai's own developer-context.md lost its cargo rules"
 fi
 
+# The base's migration reviewer is generic: conductor-ai's stack and paths reach it through its
+# repo-context.md's Database migrations section, which its hook-reviewers call passes (#4065).
+case_begin "the base ships review-db-migrations with no conductor-ai path, product or stack in it"
+b="$ex/.conductor/agents/review-db-migrations.md"
+if [ ! -f "$b" ]; then
+  fail "review-db-migrations.md is not in the base"
+else
+  if grep -qiE 'conductor-ai|conductor-(core|cli|tui|server)|sqlite|\brust\b' "$b" || grep -qw 'WAL' "$b"; then
+    fail "review-db-migrations.md names conductor-ai or its stack: $(grep -niE 'conductor-ai|conductor-(core|cli|tui|server)|sqlite|\brust\b|\bWAL\b' "$b" | head -2)"
+  fi
+  if ! grep -q '### Database migrations' "$b"; then
+    fail "review-db-migrations.md does not point at the Repository context's Database migrations section"
+  fi
+fi
+ctx="$REPO_ROOT/.conductor/prompts/repo-context.md"
+if ! grep -q '^### Database migrations' "$ctx" || ! grep -q 'conductor-core/src/db/migrations/' "$ctx" \
+    || ! grep -q 'Rust struct' "$ctx" || ! grep -q 'agent_runs.conversation_id' "$ctx"; then
+  fail "conductor-ai's repo-context.md lost its Database migrations rules"
+fi
+if ! grep -qE 'call review-db-migrations \{[^}]*with = \["repo-context"\]' "$REPO_ROOT/.conductor/workflows/hook-reviewers.wf"; then
+  fail "conductor-ai's hook-reviewers doesn't pass repo-context to review-db-migrations"
+fi
+
 # script_exists PATH — PATH exists, or (#4127) PATH has no ending and exactly one PATH.<ending>
 # file exists, the way a workflow's `run` and lib_path find a script named without its ending.
 script_exists() {

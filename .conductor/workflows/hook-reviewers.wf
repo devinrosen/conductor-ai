@@ -1,7 +1,7 @@
 workflow hook-reviewers {
   meta {
     title       = "Hook: extra reviewers (conductor-ai)"
-    description = "conductor-ai's reviewers for review-pr: DB Migrations, Setting Names and Doc Accuracy. Base hook point; not part of the pipeline base."
+    description = "conductor-ai's reviewers for review-pr: DB Migrations (the base's agent, with conductor-ai's repo context), Setting Names and Doc Accuracy. Base hook point; not part of the pipeline base."
     trigger     = "manual"
     targets     = ["pr", "worktree"]
     group       = "Hooks"
@@ -62,12 +62,13 @@ workflow hook-reviewers {
   }
 
   // The step names must start with review-: aggregate-reviews.sh finds reviewers by that
-  // convention, and each reviewer emits the review-findings schema.
+  // convention, and each reviewer emits the review-findings schema. DB Migrations is the base's
+  // generic agent (#4065); its call adds repo-context for conductor-ai's Database migrations rules.
   parallel {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings"]
     fail_fast = false
-    call review-db-migrations { retries = 1  if = "detect-declared-reviewers.run_review_db_migrations" }
+    call review-db-migrations { retries = 1  with = ["repo-context"]  if = "detect-declared-reviewers.run_review_db_migrations" }
     call review-setting-names { retries = 1  if = "detect-declared-reviewers.run_review_setting_names" }
     call review-doc-accuracy  { retries = 1  if = "select-hook-reviewers.run_review_doc_accuracy" }
   }
