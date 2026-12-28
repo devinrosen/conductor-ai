@@ -6,7 +6,8 @@ pr_json=$(gh pr view "${PR_NUMBER}" --json title,body,labels,author,milestone,cl
 
 # Fetch PR diff, truncated to avoid overwhelming downstream context
 max_diff_chars=50000
-pr_diff=$(gh pr diff "${PR_NUMBER}" | head -c "$max_diff_chars")
+# cat reads the rest: head alone would stop early and end gh with SIGPIPE on a long diff (#4543).
+pr_diff=$(gh pr diff "${PR_NUMBER}" | { head -c "$max_diff_chars"; cat > /dev/null; })
 
 # Build context string and emit FLOW_OUTPUT with proper JSON escaping
 context=$(printf '## PR Metadata\n```json\n%s\n```\n\n## PR Diff\n```diff\n%s\n```' "$pr_json" "$pr_diff")

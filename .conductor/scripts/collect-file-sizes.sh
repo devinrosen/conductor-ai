@@ -35,7 +35,8 @@ if [ -z "$filtered" ]; then
   exit 0
 fi
 
-# Count lines per file using wc -l, sort descending, cap at 200
+# Count lines per file using wc -l, sort descending, cap at 200. awk reads to the end: head
+# would stop early and end sort with SIGPIPE on a repo with many files (#4543).
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 
@@ -43,7 +44,7 @@ while IFS= read -r file; do
   [ -f "$file" ] || continue
   lines=$(wc -l < "$file" 2>/dev/null || echo 0)
   printf '%d\t%s\n' "$lines" "$file"
-done <<< "$filtered" | sort -rn | head -200 > "$tmp"
+done <<< "$filtered" | sort -rn | awk 'NR <= 200' > "$tmp"
 
 row_count=$(wc -l < "$tmp" | tr -d ' ')
 
