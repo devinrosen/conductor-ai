@@ -23,7 +23,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The pool routes (`pools`).
-runkon-http = { version = "0.27.0-alpha", features = ["utoipa"] }
+runkon-http = { version = "0.28.0-alpha", features = ["utoipa"] }
 tower = { version = "0.5", features = ["util"] }
 # `compression-gzip`: answers of 1 KB or more are gzipped for a client that asks (`checks`).
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
