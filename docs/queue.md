@@ -1933,11 +1933,14 @@ a place at once, and nobody waits for one. It only shows who waits on what.
 - **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks`, `wait-for-ci-merged-checks` and
   `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
   `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
-  `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and `wait-for-acceptance-checks`
-  (prepare-merge), `wait-for-fixed-checks` (reverify-acceptance-fix), `wait-for-approval-checks`
+  `wait-for-rereview-checks`, `wait-for-start-conflict-checks`, `wait-for-acceptance-checks`
+  and `wait-for-criterion-checks` (prepare-merge), `wait-for-fixed-checks` and
+  `wait-for-fixed-criterion-checks` (reverify-acceptance-fix), `wait-for-approval-checks`
   (ci-at-approval) and `wait-for-release-checks` (release). `wait-for-acceptance-checks` and
   `wait-for-fixed-checks` wait for the CI results their checks step would use (#4400), and end at
-  once when there is nothing to wait for. A step that asks GitHub once, or retries a `gh` call, isn't one.
+  once when there is nothing to wait for. `wait-for-criterion-checks` and
+  `wait-for-fixed-criterion-checks` wait for the checks an acceptance criterion depends on (#4521),
+  after the acceptance agent, and end at once when no criterion does. A step that asks GitHub once, or retries a `gh` call, isn't one.
 - **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
   and can move one of the steps above to another pool. Which pool wins is as for
   [`compute`](#the-compute-pool).

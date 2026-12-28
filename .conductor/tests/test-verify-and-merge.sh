@@ -4374,6 +4374,31 @@ run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT" "$BAD_REPORT"
 assert_exit 1
 assert_stderr_contains "verification failed: it does not work"
 
+case_begin "post-verification: the criterion checks wait after verify-acceptance is the report: the waited check is pass with its link (#4521)"
+new_case
+WAIT_LINK=https://github.com/o/r/actions/runs/9/job/99
+NEEDS_CHECK_REPORT='{"verified":true,"issues":[1],"criteria":[{"criterion":"CI passes","status":"needs_check","check":"Pipeline Scripts","proven_by":"none","evidence":"Open the PR checks and see Pipeline Scripts pass."}],"checks":[],"run_ids":[],"summary":"ok"}'
+WAITED_REPORT=$(jq -c --arg l "$WAIT_LINK" '.criteria[0] += {status: "pass", proven_by: "own_check", evidence: "`Pipeline Scripts` passed on `0123456`: \($l)."}
+  | .checks += [{command: "ci-check-result.sh 0123456 Pipeline Scripts", result: "pass", excerpt: "result=pass", link: $l}]
+  | .markers = ["verified"]' <<< "$NEEDS_CHECK_REPORT")
+ctx=$(va_contexts "$NEEDS_CHECK_REPORT" | jq -c --arg w "$WAITED_REPORT" '
+  (map(.step) | index("verify-acceptance")) as $i
+  | .[:$i + 1] + [{step: "wait-for-criterion-checks", iteration: 0, context: "waited", markers: ["verified"], structured_output: $w}] + .[$i + 1:]')
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$ctx"
+assert_exit 0
+assert_marker verified
+assert_comment_has "$WAIT_LINK"
+assert_comment_has '| CI passes | pass |'
+grep -qF "needs a person" "$stub/comment" && fail "the waited criterion is shown as needing a person: $(cat "$stub/comment")"
+# A dry-run wait wrote no report: verify-acceptance's is used, and its needs_check needs a person.
+new_case
+ctx=$(va_contexts "$NEEDS_CHECK_REPORT" | jq -c '
+  (map(.step) | index("verify-acceptance")) as $i
+  | .[:$i + 1] + [{step: "wait-for-criterion-checks", iteration: 0, context: "dry", markers: [], structured_output: "{\"markers\":[],\"context\":\"[dry run]\"}"}] + .[$i + 1:]')
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$ctx"
+assert_exit 0
+assert_comment_has "needs a person"
+
 case_begin "post-verification: a structured_output that is an object is read too (#4187)"
 new_case
 run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT" | jq -c 'map(if .step == "verify-acceptance" then .structured_output |= fromjson else . end)')"
@@ -6768,13 +6793,13 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.13.0 since #4492, the device suites left to the base branch (1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.14.0 since #4521, the wait for a check a criterion depends on (1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.5.0 since #4595, the build before the suites (1.1.0 was #4269, the retry after
 # a refused merge; 1.2.0 #4367, the branch where CI tests the merged head; 1.3.0 #4410, each suite
 # once, and nothing after a failed one; 1.4.0 #4492, the device suites left to the base branch).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.13.0 merge-prepared:1.5.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.14.0 merge-prepared:1.5.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -7012,7 +7037,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.13.0 merge-prepared:1.5.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.14.0 merge-prepared:1.5.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

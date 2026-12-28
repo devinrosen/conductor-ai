@@ -89,6 +89,19 @@ fi
 grep -F 'see *Load on the machine*' "$VERIFY_ACCEPTANCE" >/dev/null \
   || fail "verify-acceptance.md's statuses and rules do not point at *Load on the machine*"
 
+# A criterion that is only a GitHub check still running on the head (#4521): the brief and the
+# schema give it needs_check with the check's name, and a script, never the agent, decides it.
+case_begin "verify-acceptance gives a still-running check needs_check with its name, and doesn't predict it (#4521)"
+for phrase in '`needs_check`' 'Set `check` to the check' 'Never predict the result' \
+  '`needs_person` and `needs_check` do not make it false'; do
+  grep -F -- "$phrase" "$VERIFY_ACCEPTANCE" >/dev/null \
+    || fail "verify-acceptance.md does not say '$phrase'"
+done
+for phrase in 'needs_check (only that the GitHub check named in `check` passes' '      check?:'; do
+  grep -F -- "$phrase" "$(dirname "$AGENTS")/schemas/verify-acceptance.yaml" >/dev/null \
+    || fail "schemas/verify-acceptance.yaml does not say '$phrase'"
+done
+
 # The checks a script ran before the agent (#4364): the brief shows them with their commit, says the
 # agent runs no suite, and keeps the evidence for a criterion possible.
 case_begin "verify-acceptance runs no suite when the pipeline ran the checks (#4364)"

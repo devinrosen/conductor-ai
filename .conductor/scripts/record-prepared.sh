@@ -14,9 +14,10 @@
 #                                             signed_off_sha, accepted_unverified,
 #                                             accepted_findings_sha, accepted_findings (a count),
 #                                             asked_person, verdict, criteria: [{criterion, status}], run_id}
-# The verdict and criteria are the last verify-acceptance report in PRIOR_CONTEXTS (the second
-# one after a fix, which has the same step name); none (a dry-run smoke) records verdict
-# "unknown" and no criteria. squash-merge's commit body comes from `## Summary` only and drops
+# The verdict and criteria are the last verification report in PRIOR_CONTEXTS (the second
+# one after a fix, which has the same step name): verify-acceptance's, or the criterion checks
+# wait's after it, which settled its needs_check criteria (lib-criteria.sh's crit_report_entry,
+# #4521); none (a dry-run smoke) records verdict "unknown" and no criteria. squash-merge's commit body comes from `## Summary` only and drops
 # HTML comments, so none of this reaches the commit.
 #
 # Refuses (FLOW_STOP) when the PR head, the local HEAD and HEAD_SHA differ, or the working tree
@@ -49,6 +50,8 @@ source "$(lib_path lib-dirty-tree.sh)"
 source "$(lib_path lib-check-text.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
+# shellcheck source=lib-criteria.sh
+source "$(lib_path lib-criteria.sh)"
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -88,15 +91,15 @@ PREPARED_BASE=$(git merge-base HEAD "origin/${BASE_BRANCH}" 2>/dev/null) \
 
 # The last verification report: its verdict and each criterion's status. A verify-acceptance
 # entry whose report can't be read fails the record; no entry at all (a dry-run smoke) is null.
-REPORT=$(jq -c '
-  [ .[]? | select(type == "object" and .step == "verify-acceptance") ] | last
+REPORT=$(jq -c "${CRITERIA_JQ_DEFS}"'
+  [ .[]? | select(crit_report_entry) ] | last
   | if . == null then null else
       [ .structured_output, .context ] | map(strings | try fromjson catch empty | objects) | first
     end
   | if type == "object" then . else null end
 ' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || fail "PRIOR_CONTEXTS is not readable JSON, so the verification report can't be recorded"
 [ -n "${REPORT}" ] || REPORT=null
-if [ "${REPORT}" = "null" ] && jq -e '[ .[]? | select(type == "object" and .step == "verify-acceptance") ] | length > 0' \
+if [ "${REPORT}" = "null" ] && jq -e "${CRITERIA_JQ_DEFS}"'[ .[]? | select(crit_report_entry) ] | length > 0' \
   <<< "${PRIOR_CONTEXTS:-[]}" >/dev/null 2>&1; then
   fail "the verify-acceptance report in PRIOR_CONTEXTS can't be read, so its verdict can't be recorded"
 fi
