@@ -2436,6 +2436,7 @@ fn step_gate_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<St
 ///
 /// The child run ID is shown only for `call workflow` steps; other steps' `child_run_id`
 /// is an agent run ID (see [`step_child_run_line`]).
+#[cfg(test)]
 fn step_header_line(step: &conductor_core::workflow::WorkflowRunStep) -> String {
     step_header_line_as(step, None)
 }

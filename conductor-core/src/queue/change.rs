@@ -559,6 +559,7 @@ pub fn retry_item_by_id_with_turns(
 ///
 /// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
 /// nothing; the item is then closed by the same guarded write as any retry.
+#[cfg(test)]
 pub(super) fn retry_loaded(
     conn: &Connection,
     item: &QueueItem,

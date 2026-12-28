@@ -523,6 +523,7 @@ pub(super) enum RunEnd {
 
 /// How the ticket run `run_id`, which is in `class`, ended. Whether a dead engine brings it back
 /// is the caller's to say: here it failed.
+#[cfg(test)]
 pub(super) fn run_end(
     conn: &Connection,
     run_id: &str,
