@@ -7,7 +7,13 @@
 # With neither, the generic step: close the milestone if it is still open. The worktree the
 # run used is always last, since the run itself is still in it.
 #
-# Env: VERSION, PR_NUMBER, PR_URL, MERGE_COMMIT, DEFAULT_BRANCH, MILESTONE (resolved, "" for
+# First, unless it is a dry run, it runs `conductor tickets sync <REPO_SLUG>` (#4574): the
+# hook-release-after-merge has run, which is where a repo closes its milestone, and the sync also
+# asks the API server to sync the milestones, so the apps stop showing it as ready to release. A
+# failed sync, or no conductor on PATH, prints a warning and the release still succeeds. Without
+# REPO_SLUG (an older caller) there is no sync.
+#
+# Env: REPO_SLUG (conductor's slug of the repo), VERSION, PR_NUMBER, PR_URL, MERGE_COMMIT, DEFAULT_BRANCH, MILESTONE (resolved, "" for
 #      none), AFTER_MERGE (newline-separated), PRIOR_CONTEXTS, DRY_RUN.
 set -euo pipefail
 
@@ -28,9 +34,19 @@ DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
 MILESTONE=$(clean MILESTONE)
 AFTER_MERGE=$(clean AFTER_MERGE)
 DRY_RUN=$(clean DRY_RUN)
+REPO_SLUG=$(clean REPO_SLUG)
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || { echo "release: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read" >&2; exit 1; }
+
+# stdout stays the checklist and the FLOW_OUTPUT: the sync writes to stderr.
+if [ -n "${REPO_SLUG}" ]; then
+  if [ "${DRY_RUN}" = "true" ]; then
+    echo "[dry run] would run: conductor tickets sync ${REPO_SLUG}" >&2
+  elif ! conductor tickets sync "${REPO_SLUG}" >&2; then
+    echo "warning: conductor tickets sync ${REPO_SLUG} failed; the apps may show the milestone as open for up to 5 minutes" >&2
+  fi
+fi
 
 STEPS=""
 add() { [[ "$1" =~ [^[:space:]] ]] && STEPS="${STEPS:+${STEPS}

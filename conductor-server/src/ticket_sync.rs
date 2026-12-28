@@ -370,6 +370,28 @@ mod tests {
         timer.abort();
     }
 
+    #[tokio::test]
+    async fn a_background_round_asks_for_no_milestone_sync() {
+        use conductor_core::milestones::{repos_to_sync, SyncReason};
+
+        let (_db, state) = empty_state();
+        let fetch = Arc::new(
+            StubTicketFetch::default()
+                .with_tickets("acme/a", &["1"])
+                .with_tickets("acme/b", &["1"]),
+        );
+        let state = state.with_ticket_fetch(fetch.clone());
+        let conn = Connection::open(&state.db_path).unwrap();
+        two_repos(&conn);
+
+        round(state.clone(), SyncErrorLog::default()).await;
+
+        assert_eq!(fetch.fetches(), 2, "both GitHub repos were synced");
+        // It runs every few minutes, so asking would undo the milestones' 5-minute limit.
+        let requested = repos_to_sync(&conn, SyncReason::Requested, chrono::Utc::now()).unwrap();
+        assert_eq!(requested, Vec::<String>::new());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_syncs_of_one_repo_at_once_fetch_once_and_both_get_the_result() {
         let (_db, state) = empty_state();
