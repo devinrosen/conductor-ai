@@ -272,7 +272,7 @@ fn a_report_of_a_sign_is_claimed_once() {
     assert!(record(&conn, &seen).unwrap());
     assert_eq!(
         unreported_of_run_tree(&conn, "run1").unwrap(),
-        [seen.clone()]
+        std::slice::from_ref(&seen)
     );
     let now = crate::test_helpers::t0();
     assert!(claim(&conn, &seen, now).unwrap());
@@ -291,7 +291,10 @@ fn a_child_runs_signs_are_the_parents_too() {
     link_child(&conn, "parent", "child");
     let seen = seen_on("child", "implement", 0, "step-a");
     assert!(record(&conn, &seen).unwrap());
-    assert_eq!(signs_of_run_tree(&conn, "parent").unwrap(), [seen.clone()]);
+    assert_eq!(
+        signs_of_run_tree(&conn, "parent").unwrap(),
+        std::slice::from_ref(&seen)
+    );
     let by_root = signs_of_runs(&conn, &["parent", "other"]).unwrap();
     assert_eq!(by_root.get("parent"), Some(&vec![seen]));
     assert!(!by_root.contains_key("other"));
