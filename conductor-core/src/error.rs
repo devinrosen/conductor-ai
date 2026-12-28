@@ -160,6 +160,16 @@ pub enum ConductorError {
     #[error("{}", .0.message)]
     QueueAgentRefused(Box<crate::queue::watch::AgentRefusal>),
 
+    /// `queue answer` refused the answer before posting it (#4519): the item isn't held as not
+    /// ready, its ticket isn't a GitHub issue, or the text is empty. Nothing was posted or changed.
+    #[error("{}", .0.message)]
+    QueueAnswerRefused(Box<crate::queue::AnswerRefusal>),
+
+    /// `queue answer` posted the comment, then the sync or the recheck failed (#4519). The comment
+    /// stays; the message says so and names the command to run next.
+    #[error("{}", .0.message)]
+    QueueAnswerUnfinished(Box<crate::queue::AnswerUnfinished>),
+
     /// The server's service couldn't be installed, restarted or read (#4325).
     #[error("{0}")]
     Service(String),
@@ -232,6 +242,8 @@ impl ConductorError {
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
+    ///   70-79  = notifications, refusals and partial outcomes of their own (75 = `queue answer`
+    ///            refused, 76 = `queue answer` posted its comment but didn't finish)
     ///
     /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
     /// Don't reuse them.
@@ -277,6 +289,8 @@ impl ConductorError {
             Self::RunNotDismissable(_) => 72,
             Self::ScriptLogGone(_) => 73,
             Self::QueueAgentRefused(_) => 74,
+            Self::QueueAnswerRefused(_) => 75,
+            Self::QueueAnswerUnfinished(_) => 76,
         }
     }
 }
@@ -346,6 +360,16 @@ mod tests {
                 by: crate::queue::watch::RefusedBy::Mode,
                 repo: None,
                 message: "refused".into(),
+            })),
+            ConductorError::QueueAnswerRefused(Box::new(crate::queue::AnswerRefusal {
+                reason: crate::queue::AnswerRefusalReason::NotHeld,
+                message: "refused".into(),
+            })),
+            ConductorError::QueueAnswerUnfinished(Box::new(crate::queue::AnswerUnfinished {
+                comment_url: None,
+                failed: crate::queue::AnswerStep::Sync,
+                next: "conductor queue recheck alpha#1".into(),
+                message: "posted".into(),
             })),
             ConductorError::PrivateNamesInText(Box::new(
                 crate::private_names::PrivateNamesRefusal {

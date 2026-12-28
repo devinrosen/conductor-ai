@@ -1349,6 +1349,66 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
     })
 }
 
+/// Post `body` as a comment on a GitHub issue with the `gh` account in use (`queue answer`,
+/// #4519). The body goes on stdin (`--body-file -`), so its length and quoting don't matter.
+/// Returns the comment's URL when `gh` printed one.
+///
+/// An error that is a [`ConductorError::TicketSync`] means nothing was posted (`gh` didn't run or
+/// exited non-zero). An [`ConductorError::Io`] error means the outcome is unknown.
+pub fn comment_on_issue(
+    owner: &str,
+    repo: &str,
+    issue_number: &str,
+    body: &str,
+) -> Result<Option<String>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let repo_slug = repo_slug(owner, repo);
+    let args = [
+        "issue",
+        "comment",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--body-file",
+        "-",
+    ];
+    let mut child = build_gh_cmd(&args, None)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
+    // A failed write usually means gh exited early; its stderr says why, so read it either way.
+    let write = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(body.as_bytes()));
+    // Once gh has run, an error that leaves its outcome unknown is an `Io` error: the comment may
+    // have been posted. Every `TicketSync` error from here on means that nothing was posted.
+    let output = child.wait_with_output().map_err(ConductorError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let why = if stderr.is_empty() {
+            "it printed nothing".to_string()
+        } else {
+            stderr
+        };
+        return Err(ConductorError::TicketSync(format!(
+            "gh issue comment on {repo_slug}#{issue_number} failed ({}): {why}",
+            output.status
+        )));
+    }
+    write.map_err(ConductorError::Io)?;
+    let url = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://"))
+        .map(str::to_string);
+    Ok(url)
+}
+
 /// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
 pub fn close_issue_with_comment(
     owner: &str,

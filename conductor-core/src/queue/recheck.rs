@@ -182,7 +182,9 @@ fn recheck_loaded(
     Ok(outcome)
 }
 
-fn recheck_unrecorded(
+/// The recheck itself, without the agent's permission or the record: [`recheck_item`] and
+/// `queue answer` ([`super::answer`]) do those.
+pub(super) fn recheck_unrecorded(
     conn: &Connection,
     config: &Config,
     item: &QueueItem,
@@ -238,7 +240,7 @@ fn recheck_unrecorded(
 
 /// What a recheck of `item` does, or why it is refused. `check_on`: its repo's tickets are checked.
 /// `claimed`: the runner has a claim on it, so it is starting something for it now.
-fn judge(item: &QueueItem, check_on: bool, claimed: bool) -> Result<RecheckStatus> {
+pub(super) fn judge(item: &QueueItem, check_on: bool, claimed: bool) -> Result<RecheckStatus> {
     use CheckState::{Checking, Due, Failed, Held, Overridden, Passed, Skipped};
     use RecheckRefusalReason as Reason;
 
