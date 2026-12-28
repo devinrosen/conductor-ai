@@ -470,7 +470,7 @@ pub fn fire_gate_pending_too_long_notification(
 
 /// What the `agent_run.stuck_sign` event says (#4090).
 pub struct StuckSignArgs<'a> {
-    pub seen: &'a crate::agent::stuck_signs::StuckSignSeen,
+    pub seen: &'a crate::workflow::stuck_signs::StuckSignSeen,
     pub workflow_name: &'a str,
     pub target_label: Option<&'a str>,
     pub repo_slug: &'a str,

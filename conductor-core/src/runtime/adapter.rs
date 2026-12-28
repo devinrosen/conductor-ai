@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use std::time::Duration;
 
 use crate::agent::log_parsing::try_recover_running_from_log_at;
-use crate::agent::stuck_signs::{StuckNotify, StuckWatch};
+use crate::workflow::stuck_signs::{StuckNotify, StuckWatch};
 use crate::agent::types::LogResult;
 use crate::agent::{AgentManager, AgentRunStatus};
 use crate::db::open_database_compat;
@@ -106,6 +106,9 @@ impl SqliteHostAdapter {
             return;
         };
         let Ok(mut stuck) = stuck.lock() else {
+            tracing::warn!(
+                "stuck watch of run {run_id}: its mutex is poisoned, no sign is looked for"
+            );
             return;
         };
         if stuck.watch.agent_run_id() != run_id {
@@ -119,10 +122,16 @@ impl SqliteHostAdapter {
             .lock()
             .map_err(|e| ConductorError::Agent(format!("database mutex poisoned: {e}")))
             .and_then(|conn| {
-                crate::agent::stuck_signs::note_seen(&conn, &seen, stuck.notify.as_ref())
+                crate::workflow::stuck_signs::note_seen(&conn, &seen, stuck.notify.as_ref())
             });
         if let Err(e) = noted {
-            tracing::debug!("stuck sign of run {run_id}: recording it failed: {e}");
+            // Not recorded: the watch gives it again at its next poll, so the warning isn't lost.
+            tracing::warn!(
+                step = stuck.watch.occurrence().step_name.as_str(),
+                sign = %seen.sign,
+                "stuck sign of run {run_id}: recording it failed, will retry: {e}"
+            );
+            stuck.watch.retry();
         }
     }
 
@@ -883,7 +892,7 @@ mod tests {
         let watch = StuckWatch::for_step(
             true,
             &agents,
-            crate::agent::stuck_signs::StepOccurrence {
+            crate::workflow::stuck_signs::StepOccurrence {
                 workflow_run_id: "wf-run".to_string(),
                 step_id: "step-1".to_string(),
                 step_name: "implement".to_string(),
@@ -929,9 +938,9 @@ mod tests {
         );
     }
 
-    fn stuck_rows(db: &TestDb) -> Vec<crate::agent::stuck_signs::StuckSignSeen> {
+    fn stuck_rows(db: &TestDb) -> Vec<crate::workflow::stuck_signs::StuckSignSeen> {
         let conn = open_database_compat(db.path()).unwrap();
-        crate::agent::stuck_signs::signs_of_occurrence(&conn, "wf-run", "implement", 0).unwrap()
+        crate::workflow::stuck_signs::signs_of_occurrence(&conn, "wf-run", "implement", 0).unwrap()
     }
 
     fn init_event() -> RuntimeEvent {

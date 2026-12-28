@@ -848,13 +848,12 @@ fn script_progress_text(step: &WorkflowRunStep) -> Option<String> {
 /// `⚠ no change to the worktree in 20 turns (turns 1–20)`; `None` when it saw none.
 fn stuck_sign_text(
     step: &conductor_core::workflow::WorkflowRunStep,
-    signs: &[conductor_core::agent::stuck_signs::StuckSignSeen],
+    signs: &[conductor_core::workflow::stuck_signs::StuckSignSeen],
 ) -> Option<String> {
-    let seen: Vec<&str> = signs
-        .iter()
-        .filter(|s| s.step_id == step.id)
-        .map(|s| s.detail.as_str())
-        .collect();
+    let seen: Vec<&str> =
+        conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
+            .map(|s| s.detail.as_str())
+            .collect();
     (!seen.is_empty()).then(|| format!("\u{26a0} {}", seen.join("; ")))
 }
 
@@ -1484,7 +1483,7 @@ fn push_iteration_badge(spans: &mut Vec<Span<'static>>, max_iteration: i64, acce
 
 #[cfg(test)]
 mod stuck_sign_tests {
-    use conductor_core::agent::stuck_signs::{StuckSign, StuckSignSeen};
+    use conductor_core::workflow::stuck_signs::{StuckSign, StuckSignSeen};
     use conductor_core::workflow::WorkflowRunStep;
 
     use super::stuck_sign_text;

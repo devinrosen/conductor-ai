@@ -34,7 +34,7 @@ use super::watch::KnownGateReasons;
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
 };
-use crate::agent::stuck_signs::StuckSignSeen;
+use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -1397,7 +1397,7 @@ pub(super) fn stuck_signs(conn: &Connection, item: &QueueItem) -> Vec<StuckSignS
     let mut signs: Vec<StuckSignSeen> = item
         .run_ids()
         .iter()
-        .flat_map(|run| crate::agent::stuck_signs::signs_of_run_tree_or_none(conn, run))
+        .flat_map(|run| crate::workflow::stuck_signs::signs_of_run_tree_or_none(conn, run))
         .collect();
     signs.sort_by(|a, b| a.seen_at.cmp(&b.seen_at));
     signs

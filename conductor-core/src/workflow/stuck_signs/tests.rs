@@ -295,9 +295,18 @@ fn a_child_runs_signs_are_the_parents_too() {
         signs_of_run_tree(&conn, "parent").unwrap(),
         std::slice::from_ref(&seen)
     );
-    let by_root = signs_of_runs(&conn, &["parent", "other"]).unwrap();
-    assert_eq!(by_root.get("parent"), Some(&vec![seen]));
-    assert!(!by_root.contains_key("other"));
+    assert!(signs_of_run_tree(&conn, "other").unwrap().is_empty());
+}
+
+#[test]
+fn a_steps_signs_are_those_of_its_attempt_and_have_one_line() {
+    let a = seen_on("run", "implement", 0, "step-a");
+    let b = seen_on("run", "implement", 0, "step-b");
+    let all = [a.clone(), b];
+    let of_a: Vec<_> = signs_for_step(&all, "step-a").collect();
+    assert_eq!(of_a, vec![&a]);
+    assert_eq!(signs_for_step(&all, "step-c").count(), 0);
+    assert_eq!(a.line(), format!("stuck (no_change): {}", a.detail));
 }
 
 /// A watch on a log file in a temporary directory, read with no wait between polls.
@@ -373,4 +382,17 @@ fn the_watch_reads_the_log_at_most_once_a_second() {
     append(&log, &format!("{}\n", assistant("msg_001")));
     assert_eq!(watch.poll_with(start, &mut tree), None, "too soon");
     assert!(watch.poll_with(start + POLL_INTERVAL, &mut tree).is_some());
+}
+
+#[test]
+fn a_sign_that_could_not_be_recorded_is_given_again() {
+    let mut watch = NoChangeWatch::new(3);
+    let first = drive(&mut watch, 3, same_tree).expect("a sign");
+    assert!(!watch.wants_sample(), "given once, it isn't asked for again");
+
+    watch.retry();
+    assert!(watch.wants_sample(), "after a retry the worktree is read again");
+    let again = watch.on_sample(Some("tree-a")).expect("the sign again");
+    assert_eq!(again, first);
+    assert_eq!(watch.on_sample(Some("tree-a")), None, "and then once more only");
 }

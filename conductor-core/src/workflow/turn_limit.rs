@@ -294,13 +294,27 @@ fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// Copy the real index of the worktree in `dir` to `dest`. `false` when it has none or the copy
+/// failed. The real index is only read.
+fn seed_index_from_real(dir: &Path, dest: &Path) -> bool {
+    let Some(path) = git_in(dir, None, &["rev-parse", "--git-path", "index"]) else {
+        return false;
+    };
+    let src = dir.join(path.trim());
+    std::fs::copy(src, dest).is_ok()
+}
+
 /// The worktree in `dir` as a git tree object: its committed files with every change on top,
 /// untracked files that aren't ignored included. Made through a temporary index, so the real
 /// index is untouched. `None` when git couldn't make it, for example outside a repository.
 pub fn worktree_tree(dir: &Path) -> Option<String> {
     let tmp = tempfile::tempdir().ok()?;
     let index = tmp.path().join("index");
-    if git_in(dir, Some(&index), &["read-tree", "HEAD"]).is_none() {
+    // A copy of the real index has its stat cache warm, so `add -A` hashes only the files whose
+    // stat changed, not the whole tree. Without one (or when it can't be copied), start from HEAD.
+    if !seed_index_from_real(dir, &index)
+        && git_in(dir, Some(&index), &["read-tree", "HEAD"]).is_none()
+    {
         // A repository without a commit yet.
         git_in(dir, Some(&index), &["read-tree", "--empty"])?;
     }
@@ -623,7 +637,7 @@ pub fn describe_step(conn: &Connection, step: &WorkflowRunStep) -> Option<String
         None
     });
     let mut text = stop_text(&step.step_name, turns, limit, stop.as_ref());
-    let signs = crate::agent::stuck_signs::signs_of_occurrence(
+    let signs = crate::workflow::stuck_signs::signs_of_occurrence(
         conn,
         &step.workflow_run_id,
         &step.step_name,

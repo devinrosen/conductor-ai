@@ -141,8 +141,8 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
         }
         catalog::AGENT_RUN_STUCK_SIGN => {
             // Share the production event definition so the test notification cannot drift.
-            let seen = crate::agent::stuck_signs::StuckSignSeen {
-                sign: crate::agent::stuck_signs::StuckSign::NoChange,
+            let seen = crate::workflow::stuck_signs::StuckSignSeen {
+                sign: crate::workflow::stuck_signs::StuckSign::NoChange,
                 run_id: "01TESTWORKFLOWRUN000000000".into(),
                 step_name: "implement".into(),
                 iteration: 0,

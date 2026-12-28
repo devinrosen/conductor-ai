@@ -1682,7 +1682,7 @@ pub fn handle_workflow(
 
                     let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
                     // The stuck signs of the run's steps (#4090), read once.
-                    let stuck_signs = conductor_core::agent::stuck_signs::signs_of_run_tree_or_none(
+                    let stuck_signs = conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(
                         conn, &run.id,
                     );
                     // The pool of each running or waiting step (#4189), read once.
@@ -2478,12 +2478,10 @@ fn step_header_line_as(
 /// state.
 fn step_stuck_lines(
     step: &conductor_core::workflow::WorkflowRunStep,
-    signs: &[conductor_core::agent::stuck_signs::StuckSignSeen],
+    signs: &[conductor_core::workflow::stuck_signs::StuckSignSeen],
 ) -> Vec<String> {
-    signs
-        .iter()
-        .filter(|s| s.step_id == step.id)
-        .map(|s| format!("        stuck ({}): {}", s.sign, s.detail))
+    conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
+        .map(|s| format!("        {}", s.line()))
         .collect()
 }
 
@@ -2561,8 +2559,8 @@ mod render_tests {
     #[test]
     fn a_stuck_sign_is_a_line_of_the_attempt_that_saw_it() {
         let s = step("actor", None);
-        let seen = |step_id: &str| conductor_core::agent::stuck_signs::StuckSignSeen {
-            sign: conductor_core::agent::stuck_signs::StuckSign::NoChange,
+        let seen = |step_id: &str| conductor_core::workflow::stuck_signs::StuckSignSeen {
+            sign: conductor_core::workflow::stuck_signs::StuckSign::NoChange,
             run_id: "r".into(),
             step_name: "build".into(),
             iteration: 0,

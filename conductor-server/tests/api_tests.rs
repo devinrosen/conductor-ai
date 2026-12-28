@@ -1092,8 +1092,8 @@ async fn contract_workflow_run_detail_shows_its_stuck_signs() {
             [&run_id],
         )
         .unwrap();
-        let seen = conductor_core::agent::stuck_signs::StuckSignSeen {
-            sign: conductor_core::agent::stuck_signs::StuckSign::NoChange,
+        let seen = conductor_core::workflow::stuck_signs::StuckSignSeen {
+            sign: conductor_core::workflow::stuck_signs::StuckSign::NoChange,
             run_id: "child".to_string(),
             step_name: "implement".to_string(),
             iteration: 0,
@@ -1103,7 +1103,7 @@ async fn contract_workflow_run_detail_shows_its_stuck_signs() {
             turn: 20,
             seen_at: "2026-01-01T00:10:00+00:00".to_string(),
         };
-        assert!(conductor_core::agent::stuck_signs::record(conn, &seen).unwrap());
+        assert!(conductor_core::workflow::stuck_signs::record(conn, &seen).unwrap());
     })
     .await;
     let runs = format!("{}/api/workflows/runs", server.base);

@@ -1833,8 +1833,8 @@ mod tests {
     #[test]
     fn status_text_shows_a_stuck_sign_under_the_item() {
         let mut e = entry(QueueState::Running, None);
-        e.stuck_signs = vec![conductor_core::agent::stuck_signs::StuckSignSeen {
-            sign: conductor_core::agent::stuck_signs::StuckSign::NoChange,
+        e.stuck_signs = vec![conductor_core::workflow::stuck_signs::StuckSignSeen {
+            sign: conductor_core::workflow::stuck_signs::StuckSign::NoChange,
             run_id: "TICKETRUN1".into(),
             step_name: "implement".into(),
             iteration: 0,

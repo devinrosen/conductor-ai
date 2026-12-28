@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use conductor_core::agent::stuck_signs::StuckSignSeen;
+use conductor_core::workflow::stuck_signs::StuckSignSeen;
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
@@ -817,7 +817,7 @@ pub async fn get_workflow_run(
     let active_steps = with_pools(&db, &pools, steps)?;
     let wait = run_wait_for_with(&db, &reads, &run);
     let person_request = person_of(&wait);
-    let stuck_signs = conductor_core::agent::stuck_signs::signs_of_run_tree(&db, &id)?;
+    let stuck_signs = conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(&db, &id);
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,

@@ -88,7 +88,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent::stuck_signs::StuckSignSeen;
+use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};

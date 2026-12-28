@@ -24,7 +24,7 @@
 //! [`StuckWatch`] drives it from the log file while the step runs, and [`note_seen`] records a sign
 //! and sends its notification. All SQL on `agent_stuck_signs` is here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,6 +114,12 @@ pub struct StuckSignSeen {
 }
 
 impl StuckSignSeen {
+    /// `stuck (no_change): no change to the worktree in 20 turns (turns 1–20)`: the line a view
+    /// shows under the step, which adds its own indentation.
+    pub fn line(&self) -> String {
+        format!("stuck ({}): {}", self.sign, self.detail)
+    }
+
     /// `implement: no change to the worktree in 20 turns (turns 1–20)`.
     pub fn describe(&self) -> String {
         format!("{}: {}", self.step_name, self.detail)
@@ -259,6 +265,12 @@ impl NoChangeWatch {
             || (self.turns > last && self.turns >= self.since_turn + self.threshold)
     }
 
+    /// The sign it gave couldn't be recorded: give it again, at the next read of the worktree.
+    pub fn retry(&mut self) {
+        self.fired = false;
+        self.last_sample_turn = None;
+    }
+
     /// Take the worktree's state now, `None` when it couldn't be read. Gives the sign when the
     /// worktree has stayed the same for the threshold's turns, once.
     pub fn on_sample(&mut self, tree: Option<&str>) -> Option<SignSeen> {
@@ -353,6 +365,11 @@ impl StuckWatch {
     /// The agent run whose events drive the watch.
     pub fn agent_run_id(&self) -> &str {
         &self.agent_run_id
+    }
+
+    /// The sign this watch gave couldn't be recorded: it gives it again at the next poll.
+    pub fn retry(&mut self) {
+        self.watch.retry();
     }
 
     pub fn occurrence(&self) -> &StepOccurrence {
@@ -588,19 +605,12 @@ fn select_in_tree(conn: &Connection, root: &str, filter: &str) -> Result<Vec<Stu
     Ok(rows.into_iter().flatten().collect())
 }
 
-/// [`signs_of_run_tree`] of each of `roots`, by root; a root without a sign is left out.
-pub fn signs_of_runs(
-    conn: &Connection,
-    roots: &[&str],
-) -> Result<HashMap<String, Vec<StuckSignSeen>>> {
-    let mut by_root = HashMap::new();
-    for root in roots {
-        let signs = signs_of_run_tree(conn, root)?;
-        if !signs.is_empty() {
-            by_root.insert((*root).to_string(), signs);
-        }
-    }
-    Ok(by_root)
+/// The signs of `signs` that the attempt (step row) `step_id` saw.
+pub fn signs_for_step<'a>(
+    signs: &'a [StuckSignSeen],
+    step_id: &'a str,
+) -> impl Iterator<Item = &'a StuckSignSeen> + 'a {
+    signs.iter().filter(move |s| s.step_id == step_id)
 }
 
 /// The signs of the step occurrence `step_name`, `iteration` of run `run_id`.

@@ -1,4 +1,4 @@
--- Signs that an agent step is stuck (#4090). agent/stuck_signs.rs has all SQL on this table.
+-- Signs that an agent step is stuck (#4090). workflow/stuck_signs.rs has all SQL on this table.
 --
 -- One row per step occurrence (run, step name, iteration) and sign, the first time the sign was
 -- seen. A sign only warns: the agent goes on. An attempt that goes on after a stop at the turn

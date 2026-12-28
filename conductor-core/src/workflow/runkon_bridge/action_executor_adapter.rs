@@ -428,14 +428,14 @@ impl RkActionExecutorAdapter {
         agent_def: Option<&runkon_runtimes::agent_def::AgentDef>,
         runtime_override: Option<&str>,
         child_run_id: &str,
-    ) -> Option<crate::agent::stuck_signs::StuckWatch> {
+    ) -> Option<crate::workflow::stuck_signs::StuckWatch> {
         let agent_def = agent_def?;
         let runtime = runtime_override.unwrap_or(agent_def.runtime.as_str());
         if params.dry_run || info.step_id.is_empty() || runtime != "claude" {
             return None;
         }
         // Checked before the step row is read: most steps have no watch.
-        crate::agent::stuck_signs::NoChangeWatch::for_step(
+        crate::workflow::stuck_signs::NoChangeWatch::for_step(
             agent_def.can_commit,
             &self.config.agents,
         )?;
@@ -447,10 +447,10 @@ impl RkActionExecutorAdapter {
         )
         .flatten()?;
         let log_path = crate::config::agent_log_path(child_run_id).ok()?;
-        crate::agent::stuck_signs::StuckWatch::for_step(
+        crate::workflow::stuck_signs::StuckWatch::for_step(
             agent_def.can_commit,
             &self.config.agents,
-            crate::agent::stuck_signs::StepOccurrence {
+            crate::workflow::stuck_signs::StepOccurrence {
                 workflow_run_id: step.workflow_run_id,
                 step_id: step.id,
                 step_name: step.step_name,
@@ -581,7 +581,7 @@ impl RkActionExecutorAdapter {
         let host_adapter = std::sync::Arc::new(match stuck_watch {
             Some(watch) => host.with_stuck_watch(
                 watch,
-                Some(crate::agent::stuck_signs::StuckNotify {
+                Some(crate::workflow::stuck_signs::StuckNotify {
                     config: self.config.clone(),
                     db_path: self.db_path.clone(),
                 }),

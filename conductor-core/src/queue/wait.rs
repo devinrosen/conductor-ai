@@ -21,7 +21,7 @@
 //! The loop writes these: which slow and stalled steps it has reported (#4003), so that the
 //! next wait, and any other watcher, doesn't return for them again
 //! ([`crate::workflow::step_delay`]), which stuck signs it has returned (#4090,
-//! [`crate::agent::stuck_signs::claim`]), likewise, and the reset time of the last usage hold it reported
+//! [`crate::workflow::stuck_signs::claim`]), likewise, and the reset time of the last usage hold it reported
 //! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits, and the
 //! start of the last disk space hold it reported ([`claim_disk_hold`]), likewise. It
 //! records a report only when it returns it, so a wait that returns a gate uses up no report. It
@@ -100,7 +100,7 @@ use super::{
     find_repo, item_left_to_run, list_live_items, ParkedFrom, QueueItem, QueueState,
     QueueStatusAfter, QueueStatusDelay, QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
-use crate::agent::stuck_signs::{self, StuckSignSeen};
+use crate::workflow::stuck_signs::{self, StuckSignSeen};
 use crate::config::{Config, QueueConfig};
 use crate::error::{ConductorError, Result};
 use crate::waits::{admission_hold, PersonRequest, ResourceWait};
@@ -2599,12 +2599,12 @@ mod tests {
     }
 
     /// A stuck sign on an agent step of a child run of the item's run (#4090).
-    fn stuck_sign_on(f: &Fixture, run: &str) -> crate::agent::stuck_signs::StuckSignSeen {
+    fn stuck_sign_on(f: &Fixture, run: &str) -> crate::workflow::stuck_signs::StuckSignSeen {
         let child = format!("{run}-child");
         insert_test_wf_run(&f.conn, &child, "implement-wf", "running", None);
         link_child(&f.conn, run, &child);
-        let seen = crate::agent::stuck_signs::StuckSignSeen {
-            sign: crate::agent::stuck_signs::StuckSign::NoChange,
+        let seen = crate::workflow::stuck_signs::StuckSignSeen {
+            sign: crate::workflow::stuck_signs::StuckSign::NoChange,
             run_id: child,
             step_name: "implement".to_string(),
             iteration: 0,
@@ -2614,7 +2614,7 @@ mod tests {
             turn: 20,
             seen_at: t0().to_rfc3339(),
         };
-        assert!(crate::agent::stuck_signs::record(&f.conn, &seen).unwrap());
+        assert!(crate::workflow::stuck_signs::record(&f.conn, &seen).unwrap());
         seen
     }
 

@@ -1367,8 +1367,8 @@ fn every_produced_event_matches_registry() {
         ),
         "gate_pending_too_long_event",
     );
-    let stuck = crate::agent::stuck_signs::StuckSignSeen {
-        sign: crate::agent::stuck_signs::StuckSign::NoChange,
+    let stuck = crate::workflow::stuck_signs::StuckSignSeen {
+        sign: crate::workflow::stuck_signs::StuckSign::NoChange,
         run_id: "r".into(),
         step_name: "implement".into(),
         iteration: 0,

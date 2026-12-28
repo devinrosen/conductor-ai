@@ -2235,8 +2235,8 @@ fn status_json_shows_the_stuck_signs_of_an_items_runs() {
     crate::test_helpers::insert_test_wf_run(&f.conn, "crun", "implement-wf", "running", None);
     crate::queue::cost::tests::link_child(&f.conn, "trun", "crun");
     set_run(&f.conn, &item.id, "trun").unwrap();
-    let seen = crate::agent::stuck_signs::StuckSignSeen {
-        sign: crate::agent::stuck_signs::StuckSign::NoChange,
+    let seen = crate::workflow::stuck_signs::StuckSignSeen {
+        sign: crate::workflow::stuck_signs::StuckSign::NoChange,
         run_id: "crun".to_string(),
         step_name: "implement".to_string(),
         iteration: 0,
@@ -2246,7 +2246,7 @@ fn status_json_shows_the_stuck_signs_of_an_items_runs() {
         turn: 20,
         seen_at: "2026-01-01T00:10:00+00:00".to_string(),
     };
-    assert!(crate::agent::stuck_signs::record(&f.conn, &seen).unwrap());
+    assert!(crate::workflow::stuck_signs::record(&f.conn, &seen).unwrap());
 
     let entries = refresh(&f.conn, &f.config, &FakeLookup::default()).unwrap();
     let json = status_json(&entries, &runner::RunnerStatus::default());
