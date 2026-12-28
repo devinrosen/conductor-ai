@@ -1271,6 +1271,11 @@ fn poll_workflow_data(
             }
         };
 
+    // The stuck signs of the selected run's steps and its child runs' (#4090).
+    let stuck_signs = selected_run_id
+        .map(|run_id| conductor_core::agent::stuck_signs::signs_of_run_tree_or_none(conn, run_id))
+        .unwrap_or_default();
+
     // Load agent events for the selected step's child run
     let agent_mgr = AgentManager::new(conn);
     let (step_agent_events, step_agent_run) =
@@ -1291,6 +1296,7 @@ fn poll_workflow_data(
             step_agent_run,
             all_run_steps,
             fan_out_items,
+            workflow_stuck_signs: stuck_signs,
         },
     )))
 }

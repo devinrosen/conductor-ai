@@ -88,6 +88,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent::stuck_signs::StuckSignSeen;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
@@ -2009,6 +2010,12 @@ pub struct QueueStatusItem {
     /// (#4003); the worst one when there are several, `null` when there is none. `state` and
     /// `needs_person` don't change for it.
     pub delayed_step: Option<QueueStatusDelay>,
+    /// The signs that an agent step of the item's runs, or of a run below one, is stuck (#4090),
+    /// such as `no_change`: no change to its worktree in `[agents] stuck_no_change_turns` turns.
+    /// The first seen first; left out when there is none. A sign only warns: `state` and
+    /// `needs_person` don't change for it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stuck_signs: Vec<StuckSignSeen>,
     pub sign_off: Option<SignOff>,
     pub parked_from: Option<ParkedFrom>,
     /// The parked item a `dependency` park waits on.
@@ -2339,6 +2346,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             wait,
             run_status,
             delayed_step,
+            stuck_signs,
             running_step,
             // Shown in `display.detail`.
             waiting_external: _,
@@ -2426,6 +2434,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             run_status: run_status.clone(),
             running_step: running_step.as_ref().map(QueueStatusRunningStep::from),
             delayed_step: delayed_step.as_ref().map(QueueStatusDelay::from),
+            stuck_signs: stuck_signs.clone(),
             sign_off,
             parked_from,
             parked_on,

@@ -73,6 +73,7 @@ fn entry(repo: &str, n: usize, base: &str, state: QueueState) -> StatusEntry {
         delayed_step: None,
         running_step: None,
         waiting_external: None,
+        stuck_signs: Vec::new(),
         cost_usd: None,
         waiting_for_release: None,
         needs_conductor: None,

@@ -6,7 +6,8 @@
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
 //! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
 //! `parked`), nothing is left to run, an item is over the cost cap (`over_cost`, #3998), a step is
-//! stalled or slow, the runner holds new starts for the usage limit (`usage_hold`, #3998), the
+//! stalled or slow, an agent step shows a sign of being stuck (`stuck`, #4090), the runner holds
+//! new starts for the usage limit (`usage_hold`, #3998), the
 //! runner holds new work for disk space (`disk_hold`, #4449), the runner is gone. A gate goes before a park because a live run, and the gate's own
 //! timeout, wait on it. A delayed step goes before a gone runner, which every call returns and which would hide
 //! it.
@@ -17,9 +18,10 @@
 //! is recorded of it either, so the next wait returns it again at once, as it does a failed item,
 //! until the item is retried, removed or the cap is raised.
 //!
-//! The loop writes two things: which slow and stalled steps it has reported (#4003), so that the
+//! The loop writes these: which slow and stalled steps it has reported (#4003), so that the
 //! next wait, and any other watcher, doesn't return for them again
-//! ([`crate::workflow::step_delay`]), and the reset time of the last usage hold it reported
+//! ([`crate::workflow::step_delay`]), which stuck signs it has returned (#4090,
+//! [`crate::agent::stuck_signs::claim`]), likewise, and the reset time of the last usage hold it reported
 //! ([`claim_usage_hold`]), so that a hold is reported once per reset time, whoever waits, and the
 //! start of the last disk space hold it reported ([`claim_disk_hold`]), likewise. It
 //! records a report only when it returns it, so a wait that returns a gate uses up no report. It
@@ -98,6 +100,7 @@ use super::{
     find_repo, item_left_to_run, list_live_items, ParkedFrom, QueueItem, QueueState,
     QueueStatusAfter, QueueStatusDelay, QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
+use crate::agent::stuck_signs::{self, StuckSignSeen};
 use crate::config::{Config, QueueConfig};
 use crate::error::{ConductorError, Result};
 use crate::waits::{admission_hold, PersonRequest, ResourceWait};
@@ -126,6 +129,9 @@ pub enum QueueWaitOutcome {
     /// The device suites failed twice on a base branch, so the queue merges nothing more into it
     /// until a person runs them again or accepts the failure (#4491).
     BranchSuitesFailed,
+    /// An agent step shows a sign of being stuck (#4090), such as no change to its worktree in
+    /// many turns. It only warns: the agent goes on. Each sign is returned once, whoever waits.
+    Stuck,
     /// A running step is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -147,6 +153,7 @@ impl QueueWaitOutcome {
             Self::UsageHold => 9,
             Self::DiskHold => 10,
             Self::BranchSuitesFailed => 11,
+            Self::Stuck => 12,
         }
     }
 
@@ -162,6 +169,7 @@ impl QueueWaitOutcome {
             Self::UsageHold => "usage_hold",
             Self::DiskHold => "disk_hold",
             Self::BranchSuitesFailed => "branch_suites_failed",
+            Self::Stuck => "stuck",
         }
     }
 }
@@ -192,10 +200,12 @@ pub enum QueueWaitEvent {
     DiskHold,
     /// [`QueueWaitOutcome::BranchSuitesFailed`].
     BranchSuitesFailed,
+    /// [`QueueWaitOutcome::Stuck`].
+    Stuck,
 }
 
 impl QueueWaitEvent {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Gate,
         Self::Parked,
         Self::Stalled,
@@ -206,6 +216,7 @@ impl QueueWaitEvent {
         Self::UsageHold,
         Self::DiskHold,
         Self::BranchSuitesFailed,
+        Self::Stuck,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -220,6 +231,7 @@ impl QueueWaitEvent {
             Self::UsageHold => "usage-hold",
             Self::DiskHold => "disk-hold",
             Self::BranchSuitesFailed => "branch-suites-failed",
+            Self::Stuck => "stuck",
         }
     }
 
@@ -361,6 +373,8 @@ pub enum QueueWaitCause {
     RunPaused,
     /// Its runs have cost more than the wait's cap (#3998).
     OverCost,
+    /// An agent step of its run shows a sign of being stuck (#4090).
+    Stuck,
     /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
     #[serde(untagged)]
     Delayed(DelayLevel),
@@ -440,6 +454,8 @@ pub struct QueueWaitItem {
     pub waiting_for_slot: Option<WaitingForSlot>,
     /// The reported step, for [`QueueWaitCause::Delayed`].
     pub delayed_step: Option<StepDelay>,
+    /// The returned stuck sign, for [`QueueWaitCause::Stuck`] (#4090).
+    pub stuck_sign: Option<StuckSignSeen>,
     /// It still needs a person only for what the wait was told to ignore (#4302), so it isn't
     /// behind the outcome.
     pub ignored: bool,
@@ -474,6 +490,9 @@ impl QueueWaitItem {
         // An ignored item (#4302) can have both, and is then listed for its step.
         if let Some(delay) = &self.delayed_step {
             return Some(&delay.run_id);
+        }
+        if let Some(sign) = &self.stuck_sign {
+            return Some(&sign.run_id);
         }
         if let Some(gate) = &self.waiting_gate {
             return Some(&gate.run_id);
@@ -563,6 +582,9 @@ struct Evaluation {
     /// before `outcome` when one of them can still be reported ([`claim_delays`]). Empty when a
     /// person is needed, nothing is left to run or an item is over the cost cap, which go first.
     delayed: Vec<(QueueWaitItem, Vec<StepDelay>)>,
+    /// The items with stuck signs no wait has returned yet (#4090), each with those signs. They
+    /// go after the delayed steps, under the same conditions.
+    stuck: Vec<(QueueWaitItem, Vec<StuckSignSeen>)>,
 }
 
 /// How long the machine has been awake ([`crate::process_utils::awake_for`]).
@@ -633,6 +655,7 @@ fn evaluate(
                 run_status,
                 waiting_for_slot,
                 delayed_step: None,
+                stuck_sign: None,
                 ignored: false,
                 seen: false,
                 cost_usd: None,
@@ -686,12 +709,13 @@ fn evaluate(
             QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
                 &mut need_person
             }
-            // `QueueWaitCause::of` gives neither of the last two: see `claim_delays`.
+            // `QueueWaitCause::of` gives none of the last three: see `claim_delays`.
             QueueWaitCause::Dependency
             | QueueWaitCause::LeftToRun
             | QueueWaitCause::Paused
             | QueueWaitCause::RunPaused
             | QueueWaitCause::Delayed(_)
+            | QueueWaitCause::Stuck
             | QueueWaitCause::OverCost => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
@@ -704,6 +728,7 @@ fn evaluate(
             run_status,
             waiting_for_slot,
             delayed_step: None,
+            stuck_sign: None,
             ignored,
             seen: seen_item,
             cost_usd: None,
@@ -750,6 +775,7 @@ fn evaluate(
             }
         }
     }
+    let mut stuck = Vec::new();
     if need_person.is_empty() && over_cost.is_empty() && !at_work.is_empty() {
         let awake = awake();
         for w in at_work {
@@ -757,6 +783,12 @@ fn evaluate(
             steps.retain(|step| on(QueueWaitEvent::of_delay(step.level)));
             if !steps.is_empty() {
                 delayed.push((w.clone(), steps));
+            }
+            if on(QueueWaitEvent::Stuck) {
+                let signs = unreported_stuck_signs(conn, &w.item);
+                if !signs.is_empty() {
+                    stuck.push((w.clone(), signs));
+                }
             }
         }
     }
@@ -793,7 +825,49 @@ fn evaluate(
         cost_notes,
         remaining,
         delayed,
+        stuck,
     })
+}
+
+/// The stuck signs of `item`'s own run and the runs below it that no wait has returned yet
+/// (#4090). A failed lookup is logged and gives none.
+fn unreported_stuck_signs(conn: &Connection, item: &QueueItem) -> Vec<StuckSignSeen> {
+    let Some(run_id) = item.own_run_id() else {
+        return Vec::new();
+    };
+    stuck_signs::unreported_of_run_tree(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!(run_id, "lookup of the stuck signs failed: {e}");
+        Vec::new()
+    })
+}
+
+/// Claim one stuck sign for each item of `stuck` ([`stuck_signs::claim`]): the first seen that no
+/// other wait claimed first. Returns the items with a claimed sign. A failed claim is logged and
+/// returns nothing.
+fn claim_stuck(
+    conn: &Connection,
+    stuck: Vec<(QueueWaitItem, Vec<StuckSignSeen>)>,
+    now: DateTime<Utc>,
+) -> Vec<QueueWaitItem> {
+    let mut reported = Vec::new();
+    for (mut item, signs) in stuck {
+        let sign = signs.into_iter().find(|sign| {
+            stuck_signs::claim(conn, sign, now).unwrap_or_else(|e| {
+                tracing::warn!(
+                    step_id = sign.step_id.as_str(),
+                    "could not record that a stuck sign was returned: {e}"
+                );
+                false
+            })
+        });
+        let Some(sign) = sign else { continue };
+        item.cause = QueueWaitCause::Stuck;
+        item.stuck_sign = Some(sign);
+        item.ignored = false;
+        item.seen = false;
+        reported.push(item);
+    }
+    reported
 }
 
 /// Claim one report for each item of `delayed`: its worst step that has something new to report
@@ -1016,7 +1090,11 @@ fn wait_with(
             opts.cost_cap,
             now,
         )?;
-        let reported = claim_delays(conn, &config.queue, evaluation.delayed, now);
+        let mut reported = claim_delays(conn, &config.queue, evaluation.delayed, now);
+        // A stuck sign goes after a delayed step, whose wait doesn't use up its report (#4090).
+        if reported.is_empty() {
+            reported = claim_stuck(conn, evaluation.stuck, now);
+        }
         let silent = !runner.running && runner.pid.is_some_and(alive);
         let held = if silent {
             silent_since.get_or_insert_with(Instant::now).elapsed() < opts.silent_grace
@@ -1027,8 +1105,11 @@ fn wait_with(
         let timed_out = opts.timeout.is_some_and(|t| started.elapsed() >= t);
         let (mut outcome, mut items) = match evaluation.outcome {
             _ if !reported.is_empty() => {
-                let level = reported[0].delayed_step.as_ref().map(|d| d.level);
-                (level.map(QueueWaitOutcome::Delayed), reported)
+                let outcome = match reported[0].delayed_step.as_ref() {
+                    Some(d) => QueueWaitOutcome::Delayed(d.level),
+                    None => QueueWaitOutcome::Stuck,
+                };
+                (Some(outcome), reported)
             }
             Some(outcome) if !held || outcome != QueueWaitOutcome::RunnerGone => {
                 (Some(outcome), evaluation.items)
@@ -1227,7 +1308,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
         .iter()
         .map(|w| {
             let i = &w.item;
-            json!({
+            let mut item = json!({
                 "id": i.id,
                 "repo": i.repo_slug,
                 "ticket": i.ticket_source_id,
@@ -1257,7 +1338,12 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "check": i.check,
                 "cost_usd": w.cost_usd,
                 "agent_may": w.agent_may,
-            })
+            });
+            // The returned stuck sign (#4090), only on an item returned for one.
+            if let (Some(sign), Some(fields)) = (&w.stuck_sign, item.as_object_mut()) {
+                fields.insert("stuck_sign".to_string(), json!(sign));
+            }
+            item
         })
         .collect();
     json!({
@@ -1358,6 +1444,20 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                         d.step_id,
                         d.run_id,
                         d.step_name
+                    ));
+                }
+            }
+            (QueueWaitCause::Stuck, _) => {
+                // It always has its sign.
+                if let Some(sign) = &w.stuck_sign {
+                    out.push_str(&format!(
+                        "stuck: {label} ({}): {}\n{run}  step ID: {}\n  next: conductor workflow \
+                         step-log {} {}; it goes on, nothing was stopped\n",
+                        w.item.state,
+                        sign.describe(),
+                        sign.step_id,
+                        sign.run_id,
+                        sign.step_name
                     ));
                 }
             }
@@ -1640,6 +1740,8 @@ mod tests {
             (QueueWaitOutcome::OverCost, 8),
             (QueueWaitOutcome::UsageHold, 9),
             (QueueWaitOutcome::DiskHold, 10),
+            (QueueWaitOutcome::BranchSuitesFailed, 11),
+            (QueueWaitOutcome::Stuck, 12),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -2494,6 +2596,86 @@ mod tests {
             .map(|i| i["delayed_step"]["level"].as_str())
             .collect();
         assert_eq!(levels, [None, Some("slow"), None, None]);
+    }
+
+    /// A stuck sign on an agent step of a child run of the item's run (#4090).
+    fn stuck_sign_on(f: &Fixture, run: &str) -> crate::agent::stuck_signs::StuckSignSeen {
+        let child = format!("{run}-child");
+        insert_test_wf_run(&f.conn, &child, "implement-wf", "running", None);
+        link_child(&f.conn, run, &child);
+        let seen = crate::agent::stuck_signs::StuckSignSeen {
+            sign: crate::agent::stuck_signs::StuckSign::NoChange,
+            run_id: child,
+            step_name: "implement".to_string(),
+            iteration: 0,
+            step_id: format!("{run}-implement"),
+            agent_run_id: None,
+            detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".to_string(),
+            turn: 20,
+            seen_at: t0().to_rfc3339(),
+        };
+        assert!(crate::agent::stuck_signs::record(&f.conn, &seen).unwrap());
+        seen
+    }
+
+    #[test]
+    fn a_stuck_sign_ends_the_wait_once() {
+        let f = Fixture::new();
+        working(&f, "alpha#2", "run2", "script", 5);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+        stuck_sign_on(&f, "run2");
+        // A wait that leaves it out neither returns it nor uses it up.
+        let s = wait_for(&f, &[QueueWaitEvent::Gate, QueueWaitEvent::Parked]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Stuck);
+        assert_eq!(s.outcome.exit_code(), 12);
+        assert_eq!(
+            causes(&s),
+            [("alpha#2".to_string(), QueueWaitCause::Stuck)]
+        );
+        assert_eq!(s.items[0].run_id(), Some("run2-child"));
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "stuck");
+        assert_eq!(json["items"][0]["cause"], "stuck");
+        assert_eq!(json["items"][0]["state"], "running", "it only warns");
+        let sign = &json["items"][0]["stuck_sign"];
+        assert_eq!(sign["sign"], "no_change");
+        assert_eq!(sign["step_name"], "implement");
+        assert_eq!(sign["run_id"], "run2-child");
+        let text = format_queue_wait(&s);
+        assert!(text.starts_with("outcome: stuck\n"), "{text}");
+        assert!(
+            text.contains(
+                "stuck: alpha#2 (running): implement: no change to the worktree in 20 turns"
+            ),
+            "{text}"
+        );
+
+        // Returned once, whoever waits; `queue status` still shows it.
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+        let entries = crate::queue::snapshot_at(&f.conn, &f.config, t0()).unwrap();
+        let json = crate::queue::status_json(&entries, &RunnerStatus::default());
+        let shown = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i.get("stuck_signs").is_some())
+            .count();
+        assert_eq!(shown, 1, "{json}");
+    }
+
+    #[test]
+    fn a_slow_step_goes_before_a_stuck_sign_and_leaves_it_for_the_next_wait() {
+        let f = Fixture::new();
+        working(&f, "alpha#1", "run1", "script", 600);
+        working(&f, "alpha#2", "run2", "script", 5);
+        stuck_sign_on(&f, "run2");
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
+        assert!(wait_json(&s)["items"][0].get("stuck_sign").is_none());
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Stuck);
     }
 
     #[test]

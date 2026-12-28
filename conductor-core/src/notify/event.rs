@@ -139,6 +139,32 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 ticket_url: Some(ticket_url),
             })
         }
+        catalog::AGENT_RUN_STUCK_SIGN => {
+            // Share the production event definition so the test notification cannot drift.
+            let seen = crate::agent::stuck_signs::StuckSignSeen {
+                sign: crate::agent::stuck_signs::StuckSign::NoChange,
+                run_id: "01TESTWORKFLOWRUN000000000".into(),
+                step_name: "implement".into(),
+                iteration: 0,
+                step_id: "test-step".into(),
+                agent_run_id: Some(run_id.clone()),
+                detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".into(),
+                turn: 20,
+                seen_at: now.clone(),
+            };
+            anomalies::stuck_sign_event(
+                None,
+                &anomalies::StuckSignArgs {
+                    seen: &seen,
+                    workflow_name: "test-workflow",
+                    target_label: Some("test-repo/main"),
+                    repo_slug: "test-repo",
+                    branch: "main",
+                    repo_id: None,
+                    worktree_id: None,
+                },
+            )
+        }
         catalog::GATE_WAITING => gates::gate_event(&gates::GateNotificationParams {
             workflow_run_id: "01TESTWORKFLOWRUN000000000",
             step_id: &run_id,

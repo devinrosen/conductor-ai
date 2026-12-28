@@ -3,6 +3,7 @@ pub(crate) mod db;
 pub(crate) mod log_parsing;
 pub(crate) mod manager;
 pub(crate) mod status;
+pub mod stuck_signs;
 pub(crate) mod timeline;
 pub(crate) mod types;
 

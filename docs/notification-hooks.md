@@ -27,6 +27,7 @@ flowchart TD
     subgraph AG["agent_run domain"]
         ARC["agent_run.completed"]
         ARF["agent_run.failed"]
+        ARS["agent_run.stuck_sign"]
     end
 
     subgraph GT["gate domain"]
@@ -446,6 +447,24 @@ A standalone agent run failed.
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_ERROR` | no | Error message; set only when the run recorded one |
 
+#### `agent_run.stuck_sign`
+
+An agent step shows a sign of being stuck, such as no change to its worktree in `[agents] stuck_no_change_turns` turns; once per step and sign, and the agent goes on.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The step's agent run ID; empty when unknown |
+| `RUNKON_NOTIFY_FIELD_WORKFLOW_RUN_ID` | yes | The run that has the step (a child run's, maybe) |
+| `RUNKON_NOTIFY_FIELD_WORKFLOW_NAME` | yes | Workflow name |
+| `RUNKON_NOTIFY_FIELD_STEP_NAME` | yes | The agent step's name |
+| `RUNKON_NOTIFY_FIELD_SIGN` | yes | The sign: `no_change` |
+| `RUNKON_NOTIFY_FIELD_DETAIL` | yes | What was seen, e.g. `no change to the worktree in 20 turns (turns 1–20)` |
+| `RUNKON_NOTIFY_FIELD_TURN` | yes | The agent's turn when it was seen |
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 #### `gate.waiting`
 
 A workflow gate waits for a person (a plan, review, merge or release gate); `kind` names which. PR checks and approvals don't send it.
@@ -785,6 +804,10 @@ A request told of with `needs_you.waiting` was answered or is gone, wherever tha
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
 <!-- END GENERATED: notify-events -->
+
+### `agent_run.stuck_sign`
+
+Sent while an agent step runs, when it shows a sign of being stuck (#4090). The one sign so far is `no_change`: a step whose agent has `can_commit: true` took `[agents] stuck_no_change_turns` turns (default 20, `0` turns it off) and its worktree stayed the same. The engine sends it from the agent's event drain, the first time the sign is seen on a step occurrence (run, step and iteration); an attempt that goes on after a stop at the turn limit doesn't send it again. It never stops the agent. `queue wait` returns the sign once as `stuck`, and the run's API, `queue status` and the run view show it. Why only this sign, and its threshold: [the report](perf/stuck-signs-report.md).
 
 ### Queue events
 

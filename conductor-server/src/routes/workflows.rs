@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use conductor_core::agent::stuck_signs::StuckSignSeen;
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
@@ -121,6 +122,13 @@ pub struct WorkflowRunDetail {
     /// `usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still
     /// name the answered gate.
     wait: Option<Wait>,
+    /// The signs that an agent step of the run, or of a child run, is stuck (#4090), the first
+    /// seen first: `no_change` when a step meant to change files took
+    /// `[agents] stuck_no_change_turns` turns and its worktree stayed the same. Each is seen once
+    /// per step occurrence. A sign only warns; the run's status doesn't change for it. Left out
+    /// when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stuck_signs: Vec<StuckSignSeen>,
 }
 
 /// A running or waiting step of a run, with the pool it is in (#4189).
@@ -809,12 +817,14 @@ pub async fn get_workflow_run(
     let active_steps = with_pools(&db, &pools, steps)?;
     let wait = run_wait_for_with(&db, &reads, &run);
     let person_request = person_of(&wait);
+    let stuck_signs = conductor_core::agent::stuck_signs::signs_of_run_tree(&db, &id)?;
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,
         active_steps,
         person_request,
         wait,
+        stuck_signs,
     }))
 }
 

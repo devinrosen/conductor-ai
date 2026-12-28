@@ -395,6 +395,36 @@ fn a_second_stop_in_a_row_records_what_changed_since_the_first() {
 }
 
 #[test]
+fn the_reason_of_a_stop_names_the_stuck_sign_seen_on_the_step() {
+    let conn = create_test_conn();
+    insert_test_wf_run(&conn, "r1", "ship", "failed", None);
+    stopped_attempt(&conn, "a0", 0, "2026-01-01T00:00:01Z");
+    let step = crate::workflow::get_step_by_id(&conn, "a0")
+        .unwrap()
+        .unwrap();
+    let plain = describe_step(&conn, &step).unwrap();
+    assert!(!plain.contains("seen:"), "{plain}");
+
+    let seen = crate::agent::stuck_signs::StuckSignSeen {
+        sign: crate::agent::stuck_signs::StuckSign::NoChange,
+        run_id: "r1".to_string(),
+        step_name: "implement".to_string(),
+        iteration: 0,
+        step_id: "a0".to_string(),
+        agent_run_id: None,
+        detail: "no change to the worktree in 20 turns (turns 61\u{2013}80)".to_string(),
+        turn: 80,
+        seen_at: "2026-01-01T00:00:05Z".to_string(),
+    };
+    assert!(crate::agent::stuck_signs::record(&conn, &seen).unwrap());
+    let text = describe_step(&conn, &step).unwrap();
+    assert_eq!(
+        text,
+        format!("{plain}; seen: no change to the worktree in 20 turns (turns 61\u{2013}80)")
+    );
+}
+
+#[test]
 fn an_attempt_that_went_on_is_continued_not_failed() {
     let conn = create_test_conn();
     insert_test_wf_run(&conn, "r1", "ship", "completed", None);

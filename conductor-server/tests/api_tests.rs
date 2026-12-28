@@ -1077,6 +1077,67 @@ async fn contract_cancel_and_live_event() {
     assert_eq!(status, 404);
 }
 
+/// The run shows the stuck signs seen on its agent steps and on a child run's, as a field (#4090);
+/// a run without one has no such field.
+#[tokio::test]
+async fn contract_workflow_run_detail_shows_its_stuck_signs() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_check_run(conn, "running");
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, parent_run_id, parent_workflow_run_id, status, dry_run, \
+              trigger, started_at) \
+             SELECT 'child', 'child-wf', parent_run_id, id, 'running', 0, 'manual', started_at \
+             FROM workflow_runs WHERE id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+        let seen = conductor_core::agent::stuck_signs::StuckSignSeen {
+            sign: conductor_core::agent::stuck_signs::StuckSign::NoChange,
+            run_id: "child".to_string(),
+            step_name: "implement".to_string(),
+            iteration: 0,
+            step_id: "s1".to_string(),
+            agent_run_id: Some("a1".to_string()),
+            detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".to_string(),
+            turn: 20,
+            seen_at: "2026-01-01T00:10:00+00:00".to_string(),
+        };
+        assert!(conductor_core::agent::stuck_signs::record(conn, &seen).unwrap());
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?top_level_only=true")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, run) = get_json(format!("{runs}/{run_id}")).await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(
+        run["stuck_signs"],
+        json!([{
+            "sign": "no_change",
+            "run_id": "child",
+            "step_name": "implement",
+            "iteration": 0,
+            "step_id": "s1",
+            "agent_run_id": "a1",
+            "detail": "no change to the worktree in 20 turns (turns 1\u{2013}20)",
+            "turn": 20,
+            "seen_at": "2026-01-01T00:10:00+00:00",
+        }]),
+        "{run}"
+    );
+    let (status, child) = get_json(format!("{runs}/child")).await;
+    assert_eq!(status, 200, "{child}");
+    assert_eq!(child["stuck_signs"][0]["sign"], "no_change", "{child}");
+    server
+        .conn()
+        .execute("DELETE FROM agent_stuck_signs", [])
+        .unwrap();
+    let (_, run) = get_json(format!("{runs}/{run_id}")).await;
+    assert!(run.get("stuck_signs").is_none(), "{run}");
+}
+
 /// The run names its waiting gates with the step ID an answer needs, a child run's too, and an
 /// ended run names none (#3822).
 #[tokio::test]

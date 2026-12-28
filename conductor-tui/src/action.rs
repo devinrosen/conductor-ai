@@ -38,6 +38,8 @@ pub struct WorkflowDataPayload {
     pub all_run_steps: Option<HashMap<String, Vec<WorkflowRunStep>>>,
     /// Fan-out items for foreach steps (step_run_id → ordered items).
     pub fan_out_items: HashMap<String, Vec<FanOutItemRow>>,
+    /// The stuck signs seen in the selected run and its child runs (#4090).
+    pub workflow_stuck_signs: Vec<conductor_core::agent::stuck_signs::StuckSignSeen>,
 }
 
 /// Payload for the DataRefreshed action (boxed to keep Action enum small).

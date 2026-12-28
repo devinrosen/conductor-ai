@@ -207,6 +207,7 @@ impl App {
         } else {
             self.state.data.workflow_steps.clear();
             self.state.data.workflow_step_attempts.clear();
+            self.state.data.workflow_stuck_signs.clear();
         }
         // Clear stale agent event cache; the background poller will refresh it.
         self.state.data.step_agent_events.clear();

@@ -1367,6 +1367,32 @@ fn every_produced_event_matches_registry() {
         ),
         "gate_pending_too_long_event",
     );
+    let stuck = crate::agent::stuck_signs::StuckSignSeen {
+        sign: crate::agent::stuck_signs::StuckSign::NoChange,
+        run_id: "r".into(),
+        step_name: "implement".into(),
+        iteration: 0,
+        step_id: "s".into(),
+        agent_run_id: Some("a".into()),
+        detail: "no change to the worktree in 20 turns (turns 1\u{2013}20)".into(),
+        turn: 20,
+        seen_at: "2026-01-01T00:00:00Z".into(),
+    };
+    check(
+        anomalies::stuck_sign_event(
+            None,
+            &anomalies::StuckSignArgs {
+                seen: &stuck,
+                workflow_name: "wf",
+                target_label: Some("repo/main"),
+                repo_slug: "repo",
+                branch: "main",
+                repo_id: None,
+                worktree_id: None,
+            },
+        ),
+        "stuck_sign_event",
+    );
     check(
         session_idle::session_idle_event(&session_idle::IdleSession {
             run_id: "r".into(),

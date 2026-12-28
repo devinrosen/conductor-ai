@@ -396,10 +396,25 @@ pub struct AgentsConfig {
     /// Defaults to `true` to preserve existing safety behavior.
     #[serde(default = "default_enforce_turn_limit")]
     pub enforce_turn_limit: bool,
+
+    /// The turns an agent step that is meant to change files (`can_commit: true`) may take
+    /// without a change to its worktree before it gets the stuck sign `no_change` (#4090). The
+    /// sign only warns: once per step, and the agent goes on. `0` turns the sign off. Default
+    /// [`DEFAULT_STUCK_NO_CHANGE_TURNS`], from the report in `docs/perf/stuck-signs-report.md`.
+    #[serde(default = "default_stuck_no_change_turns")]
+    pub stuck_no_change_turns: u32,
 }
+
+/// The default of `[agents] stuck_no_change_turns`: the threshold the report over past agent
+/// steps chose (`docs/perf/stuck-signs-report.md`).
+pub const DEFAULT_STUCK_NO_CHANGE_TURNS: u32 = 20;
 
 fn default_enforce_turn_limit() -> bool {
     true
+}
+
+fn default_stuck_no_change_turns() -> u32 {
+    DEFAULT_STUCK_NO_CHANGE_TURNS
 }
 
 impl Default for AgentsConfig {
@@ -408,11 +423,18 @@ impl Default for AgentsConfig {
             stall_threshold_secs: None,
             max_turns: None,
             enforce_turn_limit: true,
+            stuck_no_change_turns: DEFAULT_STUCK_NO_CHANGE_TURNS,
         }
     }
 }
 
 impl AgentsConfig {
+    /// The turns without a change to the worktree after which an agent step gets the stuck sign
+    /// `no_change` (#4090); `None` when `stuck_no_change_turns = 0` turns the sign off.
+    pub fn stuck_no_change_turns(&self) -> Option<u32> {
+        (self.stuck_no_change_turns > 0).then_some(self.stuck_no_change_turns)
+    }
+
     pub fn stall_threshold(&self) -> std::time::Duration {
         self.stall_threshold_secs
             .map(std::time::Duration::from_secs)
@@ -3756,6 +3778,23 @@ bot_name = "my-bot"
     fn agents_config_default_enforce_turn_limit_is_true() {
         let cfg = AgentsConfig::default();
         assert!(cfg.enforce_turn_limit);
+    }
+
+    #[test]
+    fn stuck_no_change_turns_defaults_to_the_reports_threshold_and_zero_turns_it_off() {
+        let absent: Config = toml::from_str("[agents]\nmax_turns = 50\n").unwrap();
+        assert_eq!(
+            absent.agents.stuck_no_change_turns(),
+            Some(DEFAULT_STUCK_NO_CHANGE_TURNS)
+        );
+        assert_eq!(
+            Config::default().agents.stuck_no_change_turns(),
+            Some(DEFAULT_STUCK_NO_CHANGE_TURNS)
+        );
+        let set: Config = toml::from_str("[agents]\nstuck_no_change_turns = 35\n").unwrap();
+        assert_eq!(set.agents.stuck_no_change_turns(), Some(35));
+        let off: Config = toml::from_str("[agents]\nstuck_no_change_turns = 0\n").unwrap();
+        assert_eq!(off.agents.stuck_no_change_turns(), None);
     }
 
     // -----------------------------------------------------------------------

@@ -612,15 +612,32 @@ pub fn workflow_resume_command(run_id: &str, step: &str, limit: u32) -> String {
     )
 }
 
-/// The reason of `step`, when it failed at its turn limit ([`stop_text`] with its recorded stop).
-/// `None` for any other step. A failed read of the stop is logged and leaves the diff out.
+/// The reason of `step`, when it failed at its turn limit ([`stop_text`] with its recorded stop),
+/// followed by `; seen: <what>` for each stuck sign seen on its step occurrence (#4090). `None`
+/// for any other step. A failed read of the stop is logged and leaves the diff out; one of the
+/// signs leaves them out.
 pub fn describe_step(conn: &Connection, step: &WorkflowRunStep) -> Option<String> {
     let (turns, limit) = turn_limit_cause(step)?;
     let stop = stop_for_step(conn, &step.id).unwrap_or_else(|e| {
         tracing::warn!("turn limit: reading the stop of step {}: {e}", step.id);
         None
     });
-    Some(stop_text(&step.step_name, turns, limit, stop.as_ref()))
+    let mut text = stop_text(&step.step_name, turns, limit, stop.as_ref());
+    let signs = crate::agent::stuck_signs::signs_of_occurrence(
+        conn,
+        &step.workflow_run_id,
+        &step.step_name,
+        step.iteration,
+    )
+    .unwrap_or_else(|e| {
+        tracing::warn!("turn limit: reading the stuck signs of step {}: {e}", step.id);
+        Vec::new()
+    });
+    for sign in signs {
+        text.push_str("; seen: ");
+        text.push_str(&sign.detail);
+    }
+    Some(text)
 }
 
 // ---------------------------------------------------------------------------------------

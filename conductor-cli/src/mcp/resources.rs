@@ -652,6 +652,8 @@ fn format_run_detail(
     let attempts = conductor_core::workflow::step_attempts_or_empty(conn, &run.id, steps);
     // The pool of each running or waiting step (#4189), read once.
     let pools = read_step_pools(conn, steps.iter().any(is_active_step));
+    // The stuck signs of the run's steps (#4090), read once.
+    let stuck_signs = conductor_core::agent::stuck_signs::signs_of_run_tree_or_none(conn, &run.id);
     for step in steps {
         let attempt = attempts
             .get(&step.id)
@@ -677,6 +679,9 @@ fn format_run_detail(
         }
         if let Some(line) = conductor_core::workflow::script_progress_line(step, now) {
             out.push_str(&format!("    progress: {line}\n"));
+        }
+        for sign in stuck_signs.iter().filter(|s| s.step_id == step.id) {
+            out.push_str(&format!("    stuck ({}): {}\n", sign.sign, sign.detail));
         }
         // Reads the step's log, so only for running agent steps.
         if let Some(progress) =

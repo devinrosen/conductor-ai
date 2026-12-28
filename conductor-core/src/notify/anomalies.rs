@@ -7,8 +7,8 @@ use crate::config::NotificationConfig;
 use super::NotifyHooks;
 
 use super::catalog::{
-    GATE_PENDING_TOO_LONG, WORKFLOW_RUN_COST_SPIKE, WORKFLOW_RUN_DURATION_SPIKE,
-    WORKFLOW_RUN_ORPHAN_RESUMED, WORKFLOW_RUN_REAPED,
+    AGENT_RUN_STUCK_SIGN, GATE_PENDING_TOO_LONG, WORKFLOW_RUN_COST_SPIKE,
+    WORKFLOW_RUN_DURATION_SPIKE, WORKFLOW_RUN_ORPHAN_RESUMED, WORKFLOW_RUN_REAPED,
 };
 use super::{build_workflow_deep_link, notification_body, parse_target_label};
 
@@ -466,4 +466,72 @@ pub fn fire_gate_pending_too_long_notification(
     super::sources::runner_from(&hooks)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.step_id, "gate.pending_too_long");
+}
+
+/// What the `agent_run.stuck_sign` event says (#4090).
+pub struct StuckSignArgs<'a> {
+    pub seen: &'a crate::agent::stuck_signs::StuckSignSeen,
+    pub workflow_name: &'a str,
+    pub target_label: Option<&'a str>,
+    pub repo_slug: &'a str,
+    pub branch: &'a str,
+    pub repo_id: Option<&'a str>,
+    pub worktree_id: Option<&'a str>,
+}
+
+/// Build the `agent_run.stuck_sign` event. `web_url` is `[notifications] web_url`.
+pub(crate) fn stuck_sign_event(web_url: Option<&str>, params: &StuckSignArgs<'_>) -> Event {
+    let seen = params.seen;
+    let label = notification_body(params.workflow_name, params.target_label);
+    let deep_link =
+        build_workflow_deep_link(web_url, params.repo_id, params.worktree_id, &seen.run_id);
+    Event {
+        kind: AGENT_RUN_STUCK_SIGN.into(),
+        title: "Conductor \u{2014} Agent Step May Be Stuck".into(),
+        body: format!("{label}: {}", seen.describe()),
+        severity: Severity::Warning,
+        fields: [
+            ("run_id".into(), seen.agent_run_id.clone().unwrap_or_default()),
+            ("workflow_run_id".into(), seen.run_id.clone()),
+            ("workflow_name".into(), params.workflow_name.into()),
+            ("step_name".into(), seen.step_name.clone()),
+            ("sign".into(), seen.sign.as_str().into()),
+            ("detail".into(), seen.detail.clone()),
+            ("turn".into(), seen.turn.to_string()),
+            ("repo_slug".into(), params.repo_slug.into()),
+            ("branch".into(), params.branch.into()),
+            ("url".into(), deep_link.unwrap_or_default()),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// Send the `agent_run.stuck_sign` notification of a sign seen on an agent step (#4090). The
+/// caller sends it once, when the sign is first recorded; it is deduped on the step occurrence
+/// and the sign besides.
+pub fn fire_stuck_sign_notification(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    params: &StuckSignArgs<'_>,
+) {
+    if !super::notification_sink_configured(config, notify_hooks) {
+        return;
+    }
+    let seen = params.seen;
+    let event = stuck_sign_event(config.web_url.as_deref(), params);
+    let entity = format!(
+        "{}:{}:{}:{}",
+        seen.run_id,
+        seen.step_name,
+        seen.iteration,
+        seen.sign.as_str()
+    );
+    notify_hooks
+        .runner_for(conn, &event)
+        .with_dedup_store(dedup_store)
+        .fire_with_dedup(&event, &entity, AGENT_RUN_STUCK_SIGN);
 }

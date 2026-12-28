@@ -416,6 +416,52 @@ impl RkActionExecutorAdapter {
         );
     }
 
+    /// The watch for the stuck signs of this attempt (#4090), or `None` when none applies: a dry
+    /// run, an agent not meant to change files (`can_commit` false) or one that isn't Claude's
+    /// (only Claude's log is read), `[agents] stuck_no_change_turns = 0`, or a step row or log
+    /// path that can't be had.
+    fn stuck_watch(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        info: &runkon_flow::traits::action_executor::StepInfo,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+        agent_def: Option<&runkon_runtimes::agent_def::AgentDef>,
+        runtime_override: Option<&str>,
+        child_run_id: &str,
+    ) -> Option<crate::agent::stuck_signs::StuckWatch> {
+        let agent_def = agent_def?;
+        let runtime = runtime_override.unwrap_or(agent_def.runtime.as_str());
+        if params.dry_run || info.step_id.is_empty() || runtime != "claude" {
+            return None;
+        }
+        // Checked before the step row is read: most steps have no watch.
+        crate::agent::stuck_signs::NoChangeWatch::for_step(
+            agent_def.can_commit,
+            &self.config.agents,
+        )?;
+        let step = with_conn_best_effort(
+            &self.conn,
+            &params.name,
+            "read its row for the stuck signs",
+            |conn| crate::workflow::get_step_by_id(conn, &info.step_id),
+        )
+        .flatten()?;
+        let log_path = crate::config::agent_log_path(child_run_id).ok()?;
+        crate::agent::stuck_signs::StuckWatch::for_step(
+            agent_def.can_commit,
+            &self.config.agents,
+            crate::agent::stuck_signs::StepOccurrence {
+                workflow_run_id: step.workflow_run_id,
+                step_id: step.id,
+                step_name: step.step_name,
+                iteration: step.iteration,
+            },
+            child_run_id,
+            log_path,
+            ctx.working_dir().to_path_buf(),
+        )
+    }
+
     /// Run one agent attempt against the pre-created `child_run_id` agent run. `model` is the
     /// step's model from [`RkActionExecutorAdapter::step_model`], used in place of `params.model`.
     fn run_attempt(
@@ -492,10 +538,8 @@ impl RkActionExecutorAdapter {
             options,
         });
 
-        let host_adapter = std::sync::Arc::new(
-            crate::runtime::adapter::SqliteHostAdapter::new(self.db_path.clone())
-                .map_err(|e| EngineError::Workflow(e.to_string()))?,
-        );
+        let host = crate::runtime::adapter::SqliteHostAdapter::new(self.db_path.clone())
+            .map_err(|e| EngineError::Workflow(e.to_string()))?;
 
         // Resolve the runtime the executor should use:
         //   1. The workflow-run-level explicit override (set by the host when
@@ -524,6 +568,26 @@ impl RkActionExecutorAdapter {
                 );
             }
         }
+
+        // The stuck signs of a step meant to change files (#4090): they only warn.
+        let stuck_watch = self.stuck_watch(
+            ctx,
+            info,
+            params,
+            agent_def.as_ref(),
+            runtime_override.as_deref(),
+            &child_run_id,
+        );
+        let host_adapter = std::sync::Arc::new(match stuck_watch {
+            Some(watch) => host.with_stuck_watch(
+                watch,
+                Some(crate::agent::stuck_signs::StuckNotify {
+                    config: self.config.clone(),
+                    db_path: self.db_path.clone(),
+                }),
+            ),
+            None => host,
+        });
 
         let tree_clean_before = !params.dry_run
             && agent_def.as_ref().is_some_and(|d| d.can_commit)
