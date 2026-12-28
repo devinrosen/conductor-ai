@@ -1048,7 +1048,7 @@ fn last_step_name<'a, T: Ord>(
         .into_iter()
         .flatten()
         .filter(|s| keep(s))
-        .max_by(|a, b| (when(*a), a.position).cmp(&(when(*b), b.position)))
+        .max_by(|a, b| (when(a), a.position).cmp(&(when(b), b.position)))
         .map(|s| s.step_name.clone())
 }
 
