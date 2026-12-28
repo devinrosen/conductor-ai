@@ -1233,6 +1233,39 @@ assert_exit 0
 assert_marker needs_rereview
 assert_jq ".rereview_since == \"$head\""
 
+# The list of pipeline files is capped at five names by a reader that reads to the end: one that
+# stopped early could end the check with exit 141 when the names fill more than a pipe (#4543).
+case_begin "a fix after blocking findings that changes 230 KB of review-pipeline file names: approved, 20 runs exit 0; unapproved, the refusal names five (#4543)"
+new_case
+long_name=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "x" }')
+mkdir -p .conductor/agents
+for ((i = 0; i < 1000; i++)); do
+  echo "agent $i" > ".conductor/agents/review-$(printf '%04d' "$i")-${long_name}.md"
+done
+git add -A && git commit -q -m "many reviewers" && git push -q origin feature
+fix=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$fix\""
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+names_bytes=$(git diff-tree --no-commit-id --name-only -r "$fix" | wc -c | tr -d ' ')
+assert_eq "yes" "$([ "$names_bytes" -ge 204800 ] && echo yes || echo no)" "names of at least 200 KB (got $names_bytes bytes)"
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stop_marker
+five=""
+for ((i = 0; i < 5; i++)); do
+  five="${five}${five:+, }.conductor/agents/review-$(printf '%04d' "$i")-${long_name}.md"
+done
+assert_stderr_contains "review pipeline changed in commits after the last review (${five}); a person must approve"
+set_pr '.reviewDecision = "APPROVED"'
+good_runs=0
+for ((i = 0; i < 20; i++)); do
+  run_ready AUTO_REREVIEW=true
+  [ "$EXIT" -eq 0 ] && good_runs=$((good_runs + 1))
+done
+assert_eq "20" "$good_runs" "runs of 20 that exit 0"
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\" and .head_sha == \"$fix\""
+
 case_begin "the recheck after a blocking review: still blocking refuses with its findings, All Clear is pr_ready"
 new_commit_case
 CARRIED=$(jq -c '.message = "Still open from the previous review: neither fixed nor answered."' <<< "$BF1")
@@ -6129,6 +6162,15 @@ commit_file "$repo" a.txt a "later"
 run_summary
 assert_exit 0
 assert_marker summary_current
+
+case_begin "check-summary: a Summary with no section after it: the whole Summary, to the end of the body (#4543)"
+new_case
+set_pr '.body = "## Summary\n\nDoes a thing.\n\nA second paragraph, the last line of the body."'
+set_created "2000-01-01T00:00:00Z"
+run_summary
+assert_exit 0
+assert_marker summary_stale
+assert_context_contains $'Current Summary:\nDoes a thing.\n\nA second paragraph, the last line of the body.\n\nCommits since the PR opened'
 
 case_begin "check-summary: a long body after the Summary: never cut off, only the first Summary counts (#4543)"
 new_case
