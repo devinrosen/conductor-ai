@@ -10,8 +10,10 @@
 # It also compares the merge with git's own merge of the two parents (#4407): more than
 # MAX_LOST_LINES lines that git's merge has outside the conflicts it reported, lost in one file,
 # or a file deleted outside a conflict, is refused. Smaller changes outside the conflicts go on,
-# and outside_conflicts lists their files for the review. Anything else refuses, and nothing is
-# pushed. Safe to run twice: the second push has nothing to do.
+# and outside_conflicts lists their files for the review. A file this branch added that the merge
+# renamed within its folder, a renumbered migration (#4539), is not a deletion: it goes on and is
+# listed as "<old> (renamed to <new>)", unless more than MAX_LOST_LINES lines are lost between the
+# two. Anything else refuses, and nothing is pushed. Safe to run twice: the second push has nothing to do.
 #
 # Env vars: HEAD_SHA (the head before the merge, from sync-base or check-pr-ready), PR_NUMBER,
 # BASE_BRANCH, DRY_RUN, and two optional ones (#3869):
@@ -135,6 +137,16 @@ while IFS=$'\t' read -r path lost; do
     TOO_MANY="${TOO_MANY}${TOO_MANY:+, }${path} (${lost} lines)"
   fi
 done <<<"${OUTSIDE_LOST}"
+# A renamed file of this branch (#4539): the lines lost between the old and the new file count.
+RENAMED=""
+while IFS=$'\t' read -r path new lost; do
+  [ -n "${path}" ] || continue
+  if [ "${lost}" -gt "${MAX_LOST_LINES}" ]; then
+    TOO_MANY="${TOO_MANY}${TOO_MANY:+, }${path} (renamed to ${new}, ${lost} lines)"
+  else
+    RENAMED="${RENAMED}${RENAMED:+, }${path} (renamed to ${new})"
+  fi
+done <<<"${OUTSIDE_RENAMED}"
 [ -z "${TOO_MANY}" ] \
   || refuse "the merge of ${BASE_BRANCH} removes lines outside the conflicts git reported: ${TOO_MANY}${IN_FILES}; ${BY_HAND}"
 OUTSIDE=""
@@ -146,6 +158,7 @@ while IFS=$'\t' read -r path lost; do
     *) OUTSIDE="${OUTSIDE}${OUTSIDE:+, }${path} (${lost} lines removed)" ;;
   esac
 done <<<"${OUTSIDE_CHANGED}"
+[ -z "${RENAMED}" ] || OUTSIDE="${OUTSIDE}${OUTSIDE:+, }${RENAMED}"
 
 PR=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefName,headRefOid) \
   || fail "could not read PR #${PR_NUMBER}"
