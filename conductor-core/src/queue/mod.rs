@@ -131,6 +131,7 @@ pub(crate) mod run_ops;
 pub mod run_wait;
 pub mod runkon;
 pub mod runner;
+pub mod status_view;
 pub mod step_pools;
 pub(crate) mod store;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -204,6 +205,7 @@ pub use run_ops::{
 };
 pub use run_wait::{paused_wait, run_wait_for, run_wait_for_with, RunPage};
 pub use runner::{DiskHold, RunnerStatus};
+pub use status_view::{BriefItem, ResolvedFilter, StatusFilter, StatusParts, StatusView};
 pub(crate) use store::{
     find_item, forget_deleted_tickets, list_done_since, list_live_items, live_item_for_ticket,
     live_run_ids,

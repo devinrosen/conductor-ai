@@ -137,40 +137,40 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             let report = add(conn, config, &options, &GhMergeLookup::new(), &LiveFetch)?;
             println!("{}", render_add_report(&report));
         }
-        QueueCommands::Status { json, all, color } => {
+        QueueCommands::Status {
+            json,
+            all,
+            color,
+            repo,
+            base,
+            open,
+            brief,
+        } => {
+            let filter = queue::StatusFilter {
+                repos: repo,
+                base,
+                open,
+            };
+            // An unknown repo fails before the queue is read.
+            let request = StatusRequest {
+                json,
+                all,
+                brief,
+                filter: filter.resolve(conn, config)?,
+            };
             let read = queue::refresh_queue(conn, config, &GhMergeLookup::new())?;
             let (entries, runner) = (read.entries, read.runner?);
             let mode = config.current_watch_mode(conn, Utc::now())?;
-            // Whether an agent may answer each item's request now (#4514); without it the items
-            // are listed all the same.
-            let agent_may = queue::agent_may_of_entries(conn, config, &entries, Utc::now());
-            if json {
-                // Whether an agent handles each item's request (#4473); without it the items
-                // are listed all the same.
-                let handling = conductor_core::needs_you::agent_handling_by_item_or_empty(
-                    conn,
-                    config,
-                    Utc::now(),
-                );
-                let mut status =
-                    queue::status_json_with(&entries, &runner, &mode, &handling, &agent_may);
-                queue::branch_suites::add_to_status_json(conn, &mut status)?;
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
-                println!("{}", render_runner(&runner, Utc::now()));
-                println!("Watch mode: {}", mode.line());
-                println!(
-                    "{}",
-                    render_status_text_with(&entries, all, &agent_may, Painter::stdout(color))
-                );
-                let suites = queue::branch_suites::status_rows(conn)?;
-                if !suites.is_empty() {
-                    println!("\nDevice suites on base branches:");
-                    for row in &suites {
-                        print!("{}", queue::branch_suites::format_status(row));
-                    }
-                }
-            }
+            let shown = render_status(
+                conn,
+                config,
+                &request,
+                entries,
+                &runner,
+                &mode,
+                Painter::stdout(color),
+            )?;
+            print!("{shown}");
         }
         QueueCommands::Wait {
             repo,
@@ -569,6 +569,106 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
     }
 }
 
+/// What `conductor queue status` was asked to show.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StatusRequest {
+    pub json: bool,
+    pub all: bool,
+    pub brief: bool,
+    pub filter: queue::ResolvedFilter,
+}
+
+/// What `conductor queue status` prints for `request`, from the read `entries`, the runner and
+/// the watch mode in force. Without `--repo`, `--base`, `--open` and `--brief` it is the full JSON
+/// or the runner, the watch mode, the table and the bases on record, as before them (#4516).
+pub(crate) fn render_status(
+    conn: &Connection,
+    config: &Config,
+    request: &StatusRequest,
+    mut entries: Vec<StatusEntry>,
+    runner: &RunnerStatus,
+    mode: &queue::watch::WatchModeStatus,
+    painter: Painter,
+) -> Result<String> {
+    let now = Utc::now();
+    let view = queue::StatusView {
+        filter: request.filter.clone(),
+        brief: request.brief,
+        count_hidden: false,
+    };
+    if request.json {
+        let status = view.json_for_read(conn, config, entries, runner, mode, now)?;
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
+    }
+    let mut out = format!(
+        "{}\nWatch mode: {}\n",
+        render_runner(runner, now),
+        mode.line()
+    );
+    if request.brief {
+        let hidden = view.keep(&mut entries);
+        out.push_str(&render_brief_text(&entries, hidden, painter, now));
+    } else {
+        // The table hides the finished items itself, so `--open` changes nothing here.
+        request.filter.apply_place(&mut entries);
+        let agent_may = queue::agent_may_of_entries(conn, config, &entries, now);
+        out.push_str(&render_status_text_with(
+            &entries,
+            request.all,
+            &agent_may,
+            painter,
+        ));
+    }
+    out.push('\n');
+    let suites = request.filter.suite_rows(conn)?;
+    if !suites.is_empty() {
+        out.push_str("\nDevice suites on base branches:\n");
+        for row in &suites {
+            out.push_str(&queue::branch_suites::format_status(row));
+        }
+    }
+    Ok(out)
+}
+
+/// `queue status --brief`: one line per unfinished item of `entries` (place, ticket, state, the
+/// current step and its time, and the reason or question), then how many finished items were
+/// left out (`hidden`).
+pub(crate) fn render_brief_text(
+    entries: &[StatusEntry],
+    hidden: usize,
+    painter: Painter,
+    now: DateTime<Utc>,
+) -> String {
+    let mut lines: Vec<String> = entries
+        .iter()
+        .filter(|e| !e.item.state.is_finished())
+        .map(|e| {
+            let brief = queue::BriefItem::of(e, now);
+            let (label, style) = state_label(e, now);
+            format!(
+                "{:<4} {:<22} {} {:<24} {}",
+                e.item.position,
+                truncate_str(&brief.ticket, 22),
+                // Padded before it is painted, so the codes don't count toward the width.
+                painter.paint(&format!("{label:<9}"), style),
+                brief.step_text(),
+                brief.reason.as_deref().unwrap_or("-")
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("No unfinished items in the queue.".to_string());
+    }
+    match hidden {
+        0 => {}
+        1 => lines.push("1 finished item left out".to_string()),
+        n => lines.push(format!("{n} finished items left out")),
+    }
+    lines.join("\n")
+}
+
 /// The runner's lines above the status table.
 pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
     let age = |t: &Option<String>| {
@@ -765,8 +865,8 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 /// fixed, `already-fixed` (a person confirms it with `queue retry --close-as-fixed`), or `held`
 /// (a person merges its PR, `[[queue.hold_merge]]`, #3920; muted, it needs nothing). The style
 /// goes with it.
-fn state_label(e: &StatusEntry) -> (&'static str, Style) {
-    let shown = e.shown_state();
+fn state_label(e: &StatusEntry, now: DateTime<Utc>) -> (&'static str, Style) {
+    let shown = e.shown_state_at(now);
     // The color follows `needs_person` first (#3867), which follows the item's person request
     // (#3924): an open person gate or an already-fixed item to confirm is yellow, a failure or a
     // sign-off red. Anything else only waits or is in progress.
@@ -867,7 +967,7 @@ pub(crate) fn render_status_text_with(
         if agent_may.get(&i.id).is_some_and(|may| !may.allowed) {
             waits.push_str(" (a person's)");
         }
-        let (label, style) = state_label(e);
+        let (label, style) = state_label(e, Utc::now());
         out.push_str(&format!(
             "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
             i.position,
@@ -2285,5 +2385,212 @@ mod tests {
             ..AddReport::default()
         };
         assert_eq!(render_add_report(&report), "Nothing to queue.");
+    }
+
+    /// alpha#7 pending on main, alpha#8 merged on main and beta#9 failed on release/1.0, in a
+    /// database that knows both repos.
+    fn two_repos() -> (Connection, Config, Vec<StatusEntry>) {
+        let conn = create_test_conn();
+        insert_test_repo(&conn, "r1", "alpha", "/tmp/cli-status-alpha");
+        insert_test_repo(&conn, "r2", "beta", "/tmp/cli-status-beta");
+        let pending = entry(QueueState::Pending, None);
+        let mut merged = entry(QueueState::Merged, None);
+        merged.item.ticket_source_id = "8".into();
+        merged.item.position = 1;
+        let mut failed = entry(QueueState::Parked, None);
+        failed.item.parked_from = Some(ParkedFrom::Run);
+        failed.item.parked_reason = Some("step implement failed".into());
+        failed.item.repo_slug = "beta".into();
+        failed.item.ticket_source_id = "9".into();
+        failed.item.base_branch = "release/1.0".into();
+        failed.item.position = 2;
+        (
+            conn,
+            Config::default(),
+            vec![pending, merged, settle(failed)],
+        )
+    }
+
+    /// `queue status` with `request` over `entries`, without color.
+    fn status_of(
+        conn: &Connection,
+        config: &Config,
+        request: &StatusRequest,
+        entries: &[StatusEntry],
+    ) -> String {
+        render_status(
+            conn,
+            config,
+            request,
+            entries.to_vec(),
+            &RunnerStatus::default(),
+            &queue::watch::WatchModeStatus::off(),
+            Painter::new(false),
+        )
+        .unwrap()
+    }
+
+    fn request(
+        conn: &Connection,
+        config: &Config,
+        json: bool,
+        filter: queue::StatusFilter,
+    ) -> StatusRequest {
+        StatusRequest {
+            json,
+            filter: filter.resolve(conn, config).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// The `repo#ticket` of each item of `queue status --json` for `filter`.
+    fn json_items(
+        conn: &Connection,
+        config: &Config,
+        filter: queue::StatusFilter,
+        entries: &[StatusEntry],
+    ) -> Vec<String> {
+        let text = status_of(conn, config, &request(conn, config, true, filter), entries);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let field = |key: &str| item[key].as_str().unwrap().to_string();
+                format!("{}#{}", field("repo"), field("ticket"))
+            })
+            .collect()
+    }
+
+    fn status_filter(repos: &[&str], base: Option<&str>, open: bool) -> queue::StatusFilter {
+        queue::StatusFilter {
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            base: base.map(str::to_string),
+            open,
+        }
+    }
+
+    #[test]
+    fn without_the_new_options_the_status_text_and_json_are_as_before() {
+        let (conn, config, entries) = two_repos();
+        let runner = RunnerStatus::default();
+        let mode = queue::watch::WatchModeStatus::off();
+        for all in [false, true] {
+            let request = StatusRequest {
+                all,
+                ..Default::default()
+            };
+            // What the handler printed before the options: the runner, the watch mode and the
+            // table, each on its own line.
+            let before = format!(
+                "{}\nWatch mode: {}\n{}\n",
+                render_runner(&runner, Utc::now()),
+                mode.line(),
+                render_status_text(&entries, all, Painter::new(false))
+            );
+            assert_eq!(status_of(&conn, &config, &request, &entries), before);
+        }
+
+        let request = StatusRequest {
+            json: true,
+            ..Default::default()
+        };
+        let handling =
+            conductor_core::needs_you::agent_handling_by_item_or_empty(&conn, &config, Utc::now());
+        let agent_may = queue::agent_may_of_entries(&conn, &config, &entries, Utc::now());
+        let mut before = queue::status_json_with(&entries, &runner, &mode, &handling, &agent_may);
+        queue::branch_suites::add_to_status_json(&conn, &mut before).unwrap();
+        let before = format!("{}\n", serde_json::to_string_pretty(&before).unwrap());
+        assert_eq!(status_of(&conn, &config, &request, &entries), before);
+        // Every item, the merged one too.
+        assert_eq!(
+            json_items(&conn, &config, queue::StatusFilter::default(), &entries),
+            ["alpha#7", "alpha#8", "beta#9"]
+        );
+    }
+
+    #[test]
+    fn repo_base_and_open_each_keep_the_right_items_alone_and_together() {
+        let (conn, config, entries) = two_repos();
+        let items = |filter| json_items(&conn, &config, filter, &entries);
+        assert_eq!(items(status_filter(&["beta"], None, false)), ["beta#9"]);
+        assert_eq!(
+            items(status_filter(&["alpha", "beta"], None, false)),
+            ["alpha#7", "alpha#8", "beta#9"]
+        );
+        assert_eq!(
+            items(status_filter(&[], Some("main"), false)),
+            ["alpha#7", "alpha#8"]
+        );
+        assert_eq!(items(status_filter(&[], None, true)), ["alpha#7", "beta#9"]);
+        assert_eq!(
+            items(status_filter(&["alpha"], Some("main"), true)),
+            ["alpha#7"]
+        );
+        assert_eq!(
+            items(status_filter(&["beta"], Some("main"), false)),
+            Vec::<String>::new()
+        );
+
+        // The text table keeps the repo's items only.
+        let text = status_of(
+            &conn,
+            &config,
+            &request(&conn, &config, false, status_filter(&["beta"], None, false)),
+            &entries,
+        );
+        assert!(text.contains("beta#9"), "{text}");
+        assert!(!text.contains("alpha#7"), "{text}");
+
+        let unknown = status_filter(&["nope"], None, false)
+            .resolve(&conn, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("nope"), "{unknown}");
+    }
+
+    #[test]
+    fn brief_text_has_one_line_per_unfinished_item() {
+        let (conn, config, entries) = two_repos();
+        let request = StatusRequest {
+            brief: true,
+            ..Default::default()
+        };
+        let text = status_of(&conn, &config, &request, &entries);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("Queue runner:"), "{text}");
+        assert!(lines[1].starts_with("Watch mode:"), "{text}");
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(lines[2].starts_with("0    alpha#7"), "{text}");
+        assert!(lines[2].contains("pending"), "{text}");
+        assert!(lines[3].starts_with("2    beta#9"), "{text}");
+        assert!(lines[3].contains("failed"), "{text}");
+        assert!(lines[3].contains("step implement failed"), "{text}");
+        assert_eq!(lines[4], "1 finished item left out");
+        assert!(!text.contains("alpha#8"), "{text}");
+    }
+
+    #[test]
+    fn brief_json_has_the_unfinished_items_with_the_brief_fields() {
+        let (conn, config, entries) = two_repos();
+        let request = StatusRequest {
+            json: true,
+            brief: true,
+            ..Default::default()
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&status_of(&conn, &config, &request, &entries)).unwrap();
+        let tickets: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["ticket"].as_str().unwrap())
+            .collect();
+        assert_eq!(tickets, ["alpha#7", "beta#9"]);
+        assert_eq!(json["items"][1]["state"], "failed");
+        assert_eq!(json["items"][1]["reason"], "step implement failed");
+        assert_eq!(json["runner"]["running"], false);
+        assert!(json.get("watch_mode").is_some(), "{json}");
     }
 }
