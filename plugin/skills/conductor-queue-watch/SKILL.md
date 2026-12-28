@@ -31,7 +31,8 @@ What an agent may do with queue items comes from the machine's **watch mode** (`
   | A `queue fixing` mark | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
   | `queue approve` of a ticket held as not ready (start it anyway) | always a person |
 
-- **The repo's policy** (`[queue.agent]`) can only narrow the mode, and a repo without one allows nothing. `queue status` doesn't show it: you learn of it from a refusal. Don't try to predict it.
+- **The repo's policy** (`[queue.agent]`) can only narrow the mode, and a repo without one allows nothing.
+- **Read `agent_may` first.** Each gate, sign-off, held check and failed item in `queue status` and `queue wait` (and their MCP tools) has `agent_may`: `allowed`, `kinds` and `reason`, on the item and on its `waiting_gate`. It comes from the same check that refuses a call, under the mode in force and the repo's policy. Read it before you act on the item or read any diff or log for it. When `allowed` is false, do nothing with it: tell the owner the `reason` and pass `--ignore` for it. In the text, such a request ends in `(a person's)`.
 - **The cost cap** for the wait is `limits.cost_cap_usd`: pass it as `--cost-cap` (`cost_cap` over MCP). When it is null, leave the flag out.
 - **A refused call is final.** The CLI exits 74 and an MCP tool's error starts with `agent_not_allowed:`; the message names the mode, the key and what refused it. Change nothing else: report it to the owner with the key it names, and pass `--ignore` for the item from then on. Never work around it: no `--actor person`, no unsetting or changing `CLAUDECODE`, not through the TUI or the API server's routes, and don't ask another session to do it.
 
@@ -51,14 +52,14 @@ The owner's own instructions win where they are stricter than the rules below. A
 
 ### Rules for each outcome
 
-A row applies only when the mode and the policy allow its action. Otherwise the item waits for the owner. "Leave it" means: tell the owner, and pass `--ignore` for it, as under [What stays with the owner](#what-stays-with-the-owner).
+A row applies only when the item's `agent_may.allowed` is true. Otherwise the item waits for the owner. "Leave it" means: tell the owner, and pass `--ignore` for it, as under [What stays with the owner](#what-stays-with-the-owner).
 
 | Outcome | Needs | Do | Leave it when |
 |---|---|---|---|
 | Not ready (`not_ready`) | `answer_holds` | Post the check's suggested answers with `conductor_queue_answer` (`queue answer <ticket> --body-file <file>`), which posts, syncs and checks again in one call, when you agree with all of them and they stay inside the ticket's scope. | An answer would change the scope, is a design choice, or you would answer differently |
 | Failed run or merge (`parked`) | `retry`; to fix, `fix_attempts` and `fix_hours` | A cause outside the ticket (a flaky check, a full disk that has space again): retry from the failed step, `conductor_queue_retry` with `resume` and `from_step` (`queue retry <ticket> --from-step <step>`), or `merge_again` for a merge (`queue retry <ticket>`). Else, with a fix attempt left: mark it with `conductor_queue_fixing` (`queue fixing <ticket> --note <text> --for <hours>`, at most `fix_hours`), fix within the ticket's scope in the item's worktree, run the repo's build and lint, then retry from the failed step. A retry ends the mark. | The time of the attempt has passed (the mark ran out and the item is `parked` again) or the `fix_attempts` are used up: clear the mark (`conductor_queue_fixing` with `clear: true`, `queue fixing <ticket> --clear`) and leave it |
 | Review stop at a gate (`gate_waiting`) | `review_stop` | Check each finding against the code on the PR's branch. Approve (`conductor_approve_gate`) when it is wrong, handled or not worth a round. Reject once (`conductor_reject_gate` with `feedback`) when it is clearly real. | It comes back after that one rejection |
-| Pipeline-change sign-off (a `pipeline` gate, or `sign_off: needed`) | `pipeline` | Read the whole diff (`gh pr diff`). Approve when there is no problem: `conductor_approve_gate`, or `conductor_queue_approve` (`queue approve <ticket>`) for `sign_off: needed`. | Any doubt about what it changes for other repos |
+| Pipeline-change sign-off (a `pipeline` gate, or `sign_off: needed`) | `pipeline` | First check that `agent_may.allowed` is true: a gate that also has a criterion only a person can check is the owner's. Then read the whole diff (`gh pr diff`). Approve when there is no problem: `conductor_approve_gate`, or `conductor_queue_approve` (`queue approve <ticket>`) for `sign_off: needed`. | Any doubt about what it changes for other repos |
 | Removed or changed tests (a `removed_tests` gate) | `removed_tests` | Approve (`conductor_approve_gate`) when the ticket asks for the behaviour change, or another test covers the same thing. | Neither is clearly true |
 | Already fixed (`already fixed:`) | `retry` | Check the evidence against the item's base branch (`origin/<base>`), then `conductor_queue_retry` with `close_as_fixed` (`queue retry <ticket> --close-as-fixed`), else `start_over` (`--start-over`). | The evidence covers only some criteria |
 | A criterion only a person can check | a person | Nothing. | At once |
@@ -135,9 +136,10 @@ Several items can need a person at once (a gate goes first in `outcome`, but `it
 
 An iterate-pr review stop, or a pushback on a finding, waits for a person.
 
-1. Read the findings: `conductor_get_review` with the item's `run_id` (it resolves to the latest review). Read `waiting_gate.prompt`.
-2. Read the PR diff: `gh pr diff <n> --repo <owner>/<repo>`, and the code the findings name on the PR's branch.
-3. Check each blocking finding against the code. Then answer the gate with `waiting_gate.run_id` and `waiting_gate.step_id`:
+1. Read `waiting_gate.agent_may`. When `allowed` is false, leave it to the owner with its `reason`, and pass `--ignore` for it; read nothing more.
+2. Read the findings: `conductor_get_review` with the item's `run_id` (it resolves to the latest review). Read `waiting_gate.prompt`.
+3. Read the PR diff: `gh pr diff <n> --repo <owner>/<repo>`, and the code the findings name on the PR's branch.
+4. Check each blocking finding against the code. Then answer the gate with `waiting_gate.run_id` and `waiting_gate.step_id`:
    - **Approve** with `conductor_approve_gate` when the findings are wrong, already handled or not worth another round.
    - **Reject** with `conductor_reject_gate` and `feedback` a fix agent can act on: the file, what is wrong, what to change. Not "please fix the findings". On iterate-pr's review stop (`on_reject = continue`) the rejection runs another round with the feedback; on another gate it fails the run.
 
@@ -145,9 +147,10 @@ An iterate-pr review stop, or a pushback on a finding, waits for a person.
 
 The merge asks a person: the review posted as a COMMENT and needs a sign-off, or a criterion only a person can check.
 
-1. Read `waiting_gate.prompt` and the PR diff.
-2. If the criterion is one the owner keeps (a check on a device, say), it stays with the owner (see below).
-3. Otherwise, approve with `conductor_approve_gate` and tell the owner what you signed off on and why. Reject (`conductor_reject_gate` with a reason) only when the PR shouldn't merge: it fails the item.
+1. Read `waiting_gate.agent_may` first. When `allowed` is false (a criterion only a person can check makes it so), leave it to the owner with its `reason` and pass `--ignore` for it, without reading the diff.
+2. Read `waiting_gate.prompt` and the PR diff.
+3. If the criterion is one the owner keeps (a check on a device, say), it stays with the owner (see below).
+4. Otherwise, approve with `conductor_approve_gate` and tell the owner what you signed off on and why. Reject (`conductor_reject_gate` with a reason) only when the PR shouldn't merge: it fails the item.
 
 ### `parked`: a failed item
 

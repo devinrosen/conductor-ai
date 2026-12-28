@@ -97,7 +97,7 @@ Usage: conductor queue status [OPTIONS]
 
 Options:
       --json
-          Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or `--brief` leaves some out. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when. The `runner` object and `watch_mode` are in every form
+          Output JSON, never with color: every item, unless `--repo`, `--base`, `--open` or `--brief` leaves some out. An item with a request has `agent_handling`: whether an agent is handling it, why, and until when; and one whose request is a gate, a sign-off, a held check or a failure has `agent_may`: whether an agent may answer it now, and why not. The `runner` object and `watch_mode` are in every form
 
       --all
           Show finished (merged, closed and cancelled) items too; `--json` has them unless `--open` or `--brief` is given

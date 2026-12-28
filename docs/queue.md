@@ -1265,9 +1265,30 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
   `limited`). A longer `--for` is cut to `fix_hours`. Clearing a mark isn't limited.
 - **A refusal** changes nothing. The CLI exits 74 (`QueueAgentRefused`), and an MCP tool's error
   starts with `agent_not_allowed:`. The message names the mode, the key, and whether the mode, the
-  repo's policy or the rule that only a person takes the action refused it.
+  repo's policy or the rule that only a person takes the action refused it. A gate only a person
+  answers says why: `this gate is a person's: it has 1 criterion only a person can check (it also
+  asks for pipeline)`, `it is a release's gate`, `it only asks for a confirmation`, `its kind isn't
+  plan, review_stop, pipeline or removed_tests` or `its kind can't be told`.
 - `queue add`, `remove`, `pause`, `move` and `pool` aren't checked. Merging outside the queue,
   starting or approving releases and force-pushing are never an agent's; no key allows them.
+
+**Whether an agent may answer it now** (#4514). An agent needn't learn it by trying: in the JSON of
+`queue status`, `queue wait` and their MCP tools, each item whose request is a waiting gate, a
+sign-off, a held check or a failure has `agent_may`, and a `waiting_gate` has the same value:
+
+| Field | Is |
+|---|---|
+| `allowed` | true when an agent's call would be taken now |
+| `kinds` | the gate kinds the answer gives: a gate's (a gate only a person answers lists what it also asks for), `["pipeline"]` for a sign-off, `[]` for a recheck or a retry |
+| `reason` | `null` when allowed, else the refusal's own text: the mode, the key and who refused |
+
+It is worked out by the same check as the refusal, under the mode in force at the time of the call
+and the repo's `[queue.agent]`, so the two can't differ. A gate is checked as its approval, a
+sign-off as `queue approve`, a held check as `queue recheck` (starting it anyway is a person's in
+every mode), and a failed or already-fixed item as `queue retry`. An item with none of these has no
+`agent_may`, and `GET /api/queue` doesn't set it. The text of `queue status` (in WAITS ON) and of
+`queue wait` (on the request's first line) adds `(a person's)` to a request no agent may answer now,
+which in `off` is every one.
 
 The queue runner and the run engines are neither a person nor an agent: `queue run --foreground`,
 `workflow run --background`'s engine and `workflow launch-detached` remove `CLAUDECODE` from their

@@ -156,6 +156,9 @@ are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, 
         // Whether an agent handles a request (#4473): `handling` in `GET /api/needs-you`.
         conductor_core::queue::watch::AgentHandling,
         conductor_core::queue::watch::HandlingReason,
+        // Whether an agent may answer an item's request now (#4514): `agent_may` on a queue item
+        // and its waiting gate.
+        conductor_core::queue::watch::AgentMay,
         conductor_core::queue::watch::NotifyMode,
         crate::routes::workflows::ActiveStep,
     ))
@@ -1490,6 +1493,24 @@ mod tests {
         );
         for schema in ["QueueStage", "DisplayTone", "DisplayIcon"] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
+        }
+    }
+
+    #[test]
+    fn agent_may_is_documented_on_items_and_gates() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        for field in ["allowed", "kinds", "reason"] {
+            assert!(
+                schemas["AgentMay"]["properties"].get(field).is_some(),
+                "AgentMay.{field}"
+            );
+        }
+        for schema in ["QueueStatusItem", "QueueStatusGate"] {
+            assert!(
+                schemas[schema]["properties"].get("agent_may").is_some(),
+                "{schema}.agent_may"
+            );
         }
     }
 

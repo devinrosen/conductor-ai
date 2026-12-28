@@ -14,20 +14,20 @@
 //! A request outside the queue has no watcher, so it is always the person's. [`decide_handling`]
 //! is the rule over the facts, and [`handling_for`] reads them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::authorize::{decide, repo_policy, AgentAction, RefusedBy};
-use super::modes::{current_mode, GateKind, WatchModeStatus};
+use super::modes::{current_mode, WatchModeStatus};
 use super::watchers::{agent_watches, QueueWatch};
 use crate::config::Config;
 use crate::error::Result;
 use crate::pipeline::AgentPolicy;
 use crate::queue::QueueItem;
-use crate::waits::gate_kind::reasons_with_preceding;
+use crate::waits::gate_kind::{ask_with_preceding, GateAsk, PersonGate};
 use crate::waits::{parse_since, PersonRequest, PersonRequestKind, Subject};
 use crate::workflow::manager::wait::{preceding_step_outputs, PrecedingOutput};
 use crate::workflow::WorkflowRunStep;
@@ -213,56 +213,75 @@ pub fn decide_handling(f: &HandlingFacts<'_>, now: DateTime<Utc>) -> AgentHandli
     }
 }
 
-/// The reasons of gates whose source read them with the gate (#4494), by the gate's step ID: what
-/// an agent answering the gate has to give, as `reasons_with_preceding` gives it (`None`: the gate
-/// asks for none). A crate-internal carrier next to the requests, so the public request has no
-/// hidden field.
-pub(crate) type KnownGateReasons = HashMap<String, Option<BTreeSet<GateKind>>>;
+/// What gates whose source read it with the gate ask (#4494), by the gate's step ID: what an
+/// agent answering the gate has to give, as `ask_with_preceding` gives it. A crate-internal
+/// carrier next to the requests, so the public request has no hidden field.
+pub(crate) type KnownGateReasons = HashMap<String, GateAsk>;
 
-/// The agent's action that answers each of `requests`, in their order: a gate's answer with the
-/// reasons it asks for, a sign-off, a retry or a recheck. `None` for one only a person answers.
-/// The gates' steps, runs and the outputs before them are read in three queries for all of them,
-/// for the gates whose requests don't carry their reasons.
+/// What each of the gates `gates` (step ID, run ID) asks, and the repo of its run when the run
+/// has one, by step ID, read in three queries for all of them: their steps, their runs and the
+/// outputs before them. A gate whose step or run can't be found asks what a gate of a kind that
+/// can't be told does.
+pub(crate) fn gate_asks(
+    conn: &Connection,
+    gates: &[(&str, &str)],
+) -> Result<HashMap<String, (GateAsk, Option<String>)>> {
+    let step_ids: Vec<&str> = gates.iter().map(|(step, _)| *step).collect();
+    let run_ids: Vec<&str> = gates.iter().map(|(_, run)| *run).collect();
+    let steps = crate::workflow::get_steps_by_ids(conn, &step_ids)?;
+    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
+    let classified: Vec<&WorkflowRunStep> = gates
+        .iter()
+        .filter(|(_, run)| runs.contains_key(*run))
+        .filter_map(|(step, _)| steps.get(*step))
+        .collect();
+    let preceding = preceding_step_outputs(conn, &classified)?;
+    let none = PrecedingOutput::default();
+    Ok(gates
+        .iter()
+        .map(|(step_id, run_id)| {
+            let read = match (steps.get(*step_id), runs.get(*run_id)) {
+                (Some(step), Some(run)) => (
+                    ask_with_preceding(
+                        step,
+                        &run.workflow_name,
+                        preceding.get(&step.id).unwrap_or(&none),
+                    ),
+                    run.repo_id.clone(),
+                ),
+                _ => (GateAsk::persons(PersonGate::Unreadable), None),
+            };
+            (step_id.to_string(), read)
+        })
+        .collect())
+}
+
+/// The agent's action that answers each of `requests`, in their order: a gate's answer with what
+/// it asks, a sign-off, a retry or a recheck. `None` for one only a person answers. The gates
+/// whose requests don't carry what they ask are read in three queries for all of them.
 fn actions_for(
     conn: &Connection,
     requests: &[&PersonRequest],
     known: &KnownGateReasons,
 ) -> Result<Vec<Option<AgentAction>>> {
-    // A gate whose source read its reasons with it needs no lookup (#4494).
-    let gates: Vec<_> = requests
+    // A gate whose source read what it asks with it needs no lookup (#4494).
+    let gates: Vec<(&str, &str)> = requests
         .iter()
         .filter_map(|r| r.gate.as_ref())
         .filter(|g| !known.contains_key(&g.step_id))
+        .map(|g| (g.step_id.as_str(), g.run_id.as_str()))
         .collect();
-    let step_ids: Vec<&str> = gates.iter().map(|g| g.step_id.as_str()).collect();
-    let run_ids: Vec<&str> = gates.iter().map(|g| g.run_id.as_str()).collect();
-    let steps = crate::workflow::get_steps_by_ids(conn, &step_ids)?;
-    let runs = crate::workflow::get_workflow_runs_unenriched(conn, &run_ids)?;
-    let classified: Vec<&WorkflowRunStep> = gates
-        .iter()
-        .filter(|g| runs.contains_key(&g.run_id))
-        .filter_map(|g| steps.get(&g.step_id))
-        .collect();
-    let preceding = preceding_step_outputs(conn, &classified)?;
-    let none = PrecedingOutput::default();
+    let read = gate_asks(conn, &gates)?;
     Ok(requests
         .iter()
         .map(|request| {
             if let Some(gate) = &request.gate {
-                if let Some(reasons) = known.get(&gate.step_id) {
-                    return Some(AgentAction::Gate {
-                        reasons: reasons.clone(),
-                    });
-                }
-                let reasons = match (steps.get(&gate.step_id), runs.get(&gate.run_id)) {
-                    (Some(step), Some(run)) => reasons_with_preceding(
-                        step,
-                        &run.workflow_name,
-                        preceding.get(&step.id).unwrap_or(&none),
-                    ),
-                    _ => None,
-                };
-                return Some(AgentAction::Gate { reasons });
+                let ask = known
+                    .get(&gate.step_id)
+                    .or_else(|| read.get(&gate.step_id).map(|(ask, _)| ask))
+                    .cloned()
+                    .unwrap_or_else(|| GateAsk::persons(PersonGate::Unreadable));
+                return Some(AgentAction::Gate(ask));
             }
             match request.kind {
                 PersonRequestKind::MergeSignOff { .. } => Some(AgentAction::SignOff),
@@ -395,8 +414,6 @@ pub(crate) fn handling_with_items(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use crate::queue::watch::{GateKind, Limits, ModeOverride, NotifyMode};
     use crate::queue::Actor;
@@ -454,9 +471,7 @@ mod tests {
     }
 
     fn plan_gate() -> AgentAction {
-        AgentAction::Gate {
-            reasons: Some([GateKind::Plan].into_iter().collect::<BTreeSet<_>>()),
-        }
+        AgentAction::gate([GateKind::Plan])
     }
 
     /// The facts of a failed item of repo `r1` that began to wait at minute 0, which an agent may
@@ -599,7 +614,7 @@ mod tests {
     fn a_kind_only_a_person_answers_and_one_outside_the_queue_are_the_persons() {
         let got = decide_at(&[running(0)], None, &night(), &allowing(), None, 5);
         assert_eq!(got, AgentHandling::persons(HandlingReason::PersonOnly));
-        let release_gate = AgentAction::Gate { reasons: None };
+        let release_gate = AgentAction::Gate(GateAsk::persons(PersonGate::Release));
         let got = decide_at(
             &[running(0)],
             Some(release_gate),

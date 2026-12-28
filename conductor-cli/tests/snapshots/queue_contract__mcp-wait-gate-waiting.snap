@@ -7,6 +7,13 @@
       "disk_hold": null,
       "items": [
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [
+              "plan"
+            ],
+            "reason": "refused for an agent: `answering a gate` needs `answer_gates` to have plan, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "gate",
           "check": null,
@@ -31,6 +38,13 @@
           "url": "https://example.test/alpha/issues/6",
           "waiting_after": null,
           "waiting_gate": {
+            "agent_may": {
+              "allowed": false,
+              "kinds": [
+                "plan"
+              ],
+              "reason": "refused for an agent: `answering a gate` needs `answer_gates` to have plan, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+            },
             "gate_type": "human_review",
             "prompt": "Check it, then approve.",
             "run_id": "<run alpha#6>",
@@ -41,6 +55,13 @@
           "workflow_run_id": "<run alpha#6>"
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [
+              "pipeline"
+            ],
+            "reason": "refused for an agent: this gate is a person's: it has 2 criteria only a person can check (it also asks for pipeline), in every watch mode (now `off`); a person has to do it"
+          },
           "being_fixed": null,
           "cause": "gate",
           "check": null,
@@ -65,6 +86,13 @@
           "url": "https://example.test/alpha/issues/11",
           "waiting_after": null,
           "waiting_gate": {
+            "agent_may": {
+              "allowed": false,
+              "kinds": [
+                "pipeline"
+              ],
+              "reason": "refused for an agent: this gate is a person's: it has 2 criteria only a person can check (it also asks for pipeline), in every watch mode (now `off`); a person has to do it"
+            },
             "gate_type": "human_review",
             "prompt": "Check it, then approve.",
             "run_id": "<merge run alpha#11>",
@@ -75,6 +103,11 @@
           "workflow_run_id": null
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [],
+            "reason": "refused for an agent: `queue retry` needs `retry`, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "parked",
           "check": null,
@@ -123,6 +156,11 @@
           "workflow_run_id": "<run alpha#14>"
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [],
+            "reason": "refused for an agent: `queue retry` needs `retry`, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "parked",
           "check": null,
@@ -161,6 +199,13 @@
           "workflow_run_id": null
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [
+              "pipeline"
+            ],
+            "reason": "refused for an agent: `queue approve (a sign-off)` needs `answer_gates` to have pipeline, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "parked",
           "check": null,
@@ -188,6 +233,11 @@
           "workflow_run_id": null
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [],
+            "reason": "refused for an agent: `queue retry` needs `retry`, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "parked",
           "check": null,
@@ -232,6 +282,11 @@
           "workflow_run_id": "<run alpha#18>"
         },
         {
+          "agent_may": {
+            "allowed": false,
+            "kinds": [],
+            "reason": "refused for an agent: `queue recheck` needs `answer_holds`, which watch mode `off` doesn't allow (the mode refuses it); besides, alpha has no `[queue.agent]` in the `.conductor/pipeline.toml` of its registered checkout, so agents may do nothing there. A person can do it, or set another mode with `conductor queue watch-mode`."
+          },
           "being_fixed": null,
           "cause": "not_ready",
           "check": {

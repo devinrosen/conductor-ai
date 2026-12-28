@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::branch_suites::{self, BranchSuitesStatus};
-use super::watch::{AgentHandling, WatchModeStatus};
+use super::watch::{AgentHandling, AgentMay, WatchModeStatus};
 use super::{find_repo, status_json_with, QueueState, QueueStatusItem, RunnerStatus, StatusEntry};
 use crate::config::Config;
 use crate::error::Result;
@@ -79,17 +79,6 @@ impl ResolvedFilter {
             && self.base.as_deref().is_none_or(|b| b == base)
     }
 
-    /// Whether the entry is kept: in scope and, with `open`, not finished.
-    pub fn keeps(&self, e: &StatusEntry) -> bool {
-        self.keeps_place(&e.item.repo_slug, &e.item.base_branch)
-            && !(self.open && e.item.state.is_finished())
-    }
-
-    /// Leave out of `entries` what [`Self::keeps`] doesn't keep.
-    pub fn apply(&self, entries: &mut Vec<StatusEntry>) {
-        entries.retain(|e| self.keeps(e));
-    }
-
     /// Leave out of `entries` the items out of scope, finished or not.
     pub fn apply_place(&self, entries: &mut Vec<StatusEntry>) {
         entries.retain(|e| self.keeps_place(&e.item.repo_slug, &e.item.base_branch));
@@ -131,6 +120,8 @@ pub struct StatusParts<'a> {
     pub watch_mode: &'a WatchModeStatus,
     /// Whether an agent handles each item's request, by item ID (#4473).
     pub handling: &'a HashMap<String, AgentHandling>,
+    /// Whether an agent may answer each item's request now, by item ID (#4514).
+    pub agent_may: &'a HashMap<String, AgentMay>,
 }
 
 impl StatusView {
@@ -153,22 +144,31 @@ impl StatusView {
         &self,
         conn: &Connection,
         config: &Config,
-        entries: Vec<StatusEntry>,
+        mut entries: Vec<StatusEntry>,
         runner: &RunnerStatus,
         watch_mode: &WatchModeStatus,
         now: DateTime<Utc>,
     ) -> Result<Value> {
+        let hidden = self.keep(&mut entries);
         let handling = if self.brief {
             HashMap::new()
         } else {
             crate::needs_you::agent_handling_by_item_or_empty(conn, config, now)
         };
+        // Whether an agent may answer each item's request now (#4514), which the brief form
+        // doesn't show either.
+        let agent_may = if self.brief {
+            HashMap::new()
+        } else {
+            super::agent_may_of_entries(conn, config, &entries, now)
+        };
         let parts = StatusParts {
             runner,
             watch_mode,
             handling: &handling,
+            agent_may: &agent_may,
         };
-        self.json(conn, entries, &parts, now)
+        self.json_kept(conn, &entries, hidden, &parts, now)
     }
 
     /// The status JSON of `entries`, as the view shows it. With nothing asked for it is
@@ -182,10 +182,29 @@ impl StatusView {
         now: DateTime<Utc>,
     ) -> Result<Value> {
         let hidden = self.keep(&mut entries);
+        self.json_kept(conn, &entries, hidden, parts, now)
+    }
+
+    /// [`Self::json`] for `entries` that [`Self::keep`] already filtered, with the `hidden` count
+    /// it returned.
+    fn json_kept(
+        &self,
+        conn: &Connection,
+        entries: &[StatusEntry],
+        hidden: usize,
+        parts: &StatusParts<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
         let mut json = if self.brief {
-            status_brief_json(&entries, parts.runner, parts.watch_mode, now)
+            status_brief_json(entries, parts.runner, parts.watch_mode, now)
         } else {
-            status_json_with(&entries, parts.runner, parts.watch_mode, parts.handling)
+            status_json_with(
+                entries,
+                parts.runner,
+                parts.watch_mode,
+                parts.handling,
+                parts.agent_may,
+            )
         };
         if self.count_hidden {
             json["finished_hidden"] = hidden.into();
