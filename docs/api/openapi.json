@@ -7979,6 +7979,40 @@
         ],
         "type": "object"
       },
+      "StepFailureCause": {
+        "description": "Why a step attempt failed, when the failure has a cause of its own.\n\nStored as JSON on the failed step row ([`WorkflowRunStep::failure_cause`]), for example\n`{\"kind\":\"turn_limit\",\"turns\":40,\"limit\":40}`, and carried on the run's failure\n([`RunFailureCause::cause`](crate::extensions::RunFailureCause::cause)). New causes may\nbe added, so match with a wildcard arm.",
+        "oneOf": [
+          {
+            "description": "The agent was stopped at its turn limit (the call's `max_turns`).\n\nThe engine retries such a stop once in a row at most: when the next attempt of the\nstep stops at the limit too, the step fails with this cause whatever retries are\nleft. An attempt that fails for another reason in between starts the count again.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "turn_limit"
+                ],
+                "type": "string"
+              },
+              "limit": {
+                "description": "The turn limit in effect. Equal to `turns` with today's runtimes; kept apart\nso the cause keeps its shape if a runtime counts differently.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "turns": {
+                "description": "The whole turns the runtime counted before it stopped the agent.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "turns",
+              "limit",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "StepFailures": {
         "description": "A step that failed on its own: the step at the end of a failure chain.",
         "properties": {
@@ -9052,6 +9086,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "failure_cause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StepFailureCause",
+                "description": "Why this attempt failed, when the failure has a cause of its own, such as an agent\nstopped at its turn limit ([`StepFailureCause::TurnLimit`]). `None` for any other\nfailure and for a row that didn't fail. Written with the failed status; a row\nreopened on resume starts without one, and the rows of earlier attempts keep theirs."
+              }
             ]
           },
           "fan_out_completed": {

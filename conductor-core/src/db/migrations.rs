@@ -4412,7 +4412,8 @@ mod tests {
          AFTER DELETE ON agent_runs BEGIN \
          DELETE FROM workflow_runs WHERE parent_run_id = OLD.id; END;";
 
-    /// Builds a DB shaped like schema version 86 (agent_runs without 'idle').
+    /// Builds a DB shaped like schema version 86 (agent_runs without 'idle'). `workflow_runs` has a
+    /// `workflow_name`, so migration 117 rebuilds it in full, as runkon-flow's migration needs.
     fn fixture_086(with_trigger: bool) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -4439,7 +4440,11 @@ mod tests {
                  runtime TEXT NOT NULL DEFAULT 'claude'
              );
              CREATE INDEX idx_agent_runs_parent ON agent_runs(parent_run_id);
-             CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, parent_run_id TEXT NOT NULL);
+             CREATE TABLE workflow_runs (
+                 id TEXT PRIMARY KEY,
+                 workflow_name TEXT NOT NULL,
+                 parent_run_id TEXT NOT NULL
+             );
              CREATE TABLE feedback_requests (
                  id TEXT PRIMARY KEY,
                  run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
@@ -4448,7 +4453,7 @@ mod tests {
              INSERT INTO conversations VALUES ('c1');
              INSERT INTO agent_runs (id, prompt, status, started_at, session_id, subprocess_pid, runtime, conversation_id)
                  VALUES ('r1', 'hello', 'running', '2026-01-01T00:00:00Z', 'sess-1', 4242, 'claude', 'c1');
-             INSERT INTO workflow_runs VALUES ('w1', 'r1');
+             INSERT INTO workflow_runs VALUES ('w1', 'flow', 'r1');
              INSERT INTO feedback_requests VALUES ('f1', 'r1', 'q');",
         )
         .unwrap();
@@ -4549,6 +4554,8 @@ mod tests {
             1,
             "trigger must be replayed after the swap"
         );
+        // Migration 117 gives workflow_runs a foreign key that cascades too: only the trigger may.
+        conn.pragma_update(None, "foreign_keys", "off").unwrap();
         conn.execute("DELETE FROM agent_runs WHERE id='r1'", [])
             .unwrap();
         let n: i64 = conn
@@ -6081,16 +6088,20 @@ mod tests {
         assert_eq!(read_schema_version(&conn).unwrap(), 108);
         assert!(!table_exists(&conn, "workflow_step_usage").unwrap());
         assert!(!table_exists(&conn, "runkon_flow_schema_versions").unwrap());
-        // Migration 115 adds columns to it.
+        // Migration 115 and runkon-flow's own migration add columns to them.
         let run_columns = column_list(&conn, "workflow_runs");
+        let step_columns = column_list(&conn, "workflow_run_steps");
         let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
-        let steps_before = rows_of(&conn, "workflow_run_steps", "*");
+        let steps_before = rows_of(&conn, "workflow_run_steps", &step_columns);
         assert_eq!((runs_before.len(), steps_before.len()), (1, 1));
 
         run(&conn).expect("109 must migrate a database of 0.40.1");
         assert_schema(&conn);
         assert_eq!(rows_of(&conn, "workflow_runs", &run_columns), runs_before);
-        assert_eq!(rows_of(&conn, "workflow_run_steps", "*"), steps_before);
+        assert_eq!(
+            rows_of(&conn, "workflow_run_steps", &step_columns),
+            steps_before
+        );
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 0);
 
         // Again on a complete schema, and with a usage row: nothing changes.
@@ -6236,10 +6247,11 @@ mod tests {
             let open: Vec<bool> = waits.iter().map(|w| w.5.is_none()).collect();
             assert_eq!(open, [false, true], "a closed wait and an open one");
         }
-        // Migration 115 adds columns to it.
+        // Migration 115 and runkon-flow's own migration add columns to them.
         let run_columns = column_list(&conn, "workflow_runs");
+        let step_columns = column_list(&conn, "workflow_run_steps");
         let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
-        let steps_before = rows_of(&conn, "workflow_run_steps", "*");
+        let steps_before = rows_of(&conn, "workflow_run_steps", &step_columns);
         assert_eq!((runs_before.len(), steps_before.len()), (2, 2));
 
         let assert_kept = |conn: &Connection| {
@@ -6253,7 +6265,10 @@ mod tests {
             let with_step = "SELECT COUNT(*) FROM workflow_run_waits WHERE step_id IS NOT NULL";
             assert_eq!(count(conn, with_step), 0);
             assert_eq!(rows_of(conn, "workflow_runs", &run_columns), runs_before);
-            assert_eq!(rows_of(conn, "workflow_run_steps", "*"), steps_before);
+            assert_eq!(
+                rows_of(conn, "workflow_run_steps", &step_columns),
+                steps_before
+            );
         };
         run(&conn).expect("110 must migrate a database of 0.41.0");
         assert_kept(&conn);
@@ -6446,13 +6461,26 @@ mod tests {
         set_version(&conn, 111);
         run(&conn).expect("112 must tolerate what is there");
         assert_schema_112(&conn);
-        assert_eq!(schema(&conn), schema_after);
+        // Migration 117 runs again too, and quotes the name of the column it keeps from
+        // runkon-flow's own migration.
+        let schema_again: Vec<_> = schema_after
+            .into_iter()
+            .map(|(name, sql)| {
+                let sql = if name == "workflow_run_steps" {
+                    sql.map(|s| s.replace(", failure_cause TEXT", ", \"failure_cause\" TEXT"))
+                } else {
+                    sql
+                };
+                (name, sql)
+            })
+            .collect();
+        assert_eq!(schema(&conn), schema_again);
         conn.execute_batch("DROP INDEX idx_agent_runs_started;")
             .unwrap();
         set_version(&conn, 111);
         run(&conn).expect("112 must add what is missing");
         assert_schema_112(&conn);
-        assert_eq!(schema(&conn), schema_after);
+        assert_eq!(schema(&conn), schema_again);
         assert_eq!(rows(&conn), rows_before);
     }
 

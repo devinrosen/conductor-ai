@@ -258,7 +258,25 @@ pub(in crate::workflow) fn row_to_workflow_step(
         last_output_at: row.get("last_output_at")?,
         script_file: row.get("script_file")?,
         script_layer: row.get("script_layer")?,
+        failure_cause: parse_failure_cause(
+            row.get::<_, Option<String>>("failure_cause")?.as_deref(),
+            &row.get::<_, String>("id")?,
+        ),
     })
+}
+
+/// The stored `failure_cause` of step `step_id`, as runkon's store reads it: a value that doesn't
+/// parse, or a cause this build doesn't know, is logged and reads as none.
+fn parse_failure_cause(
+    json: Option<&str>,
+    step_id: &str,
+) -> Option<runkon_flow::types::StepFailureCause> {
+    let json = json?;
+    let cause = runkon_flow::types::StepFailureCause::from_json(json);
+    if cause.is_none() {
+        tracing::warn!("Unreadable failure_cause JSON in step {step_id}: {json}");
+    }
+    cause
 }
 
 /// The stored `progress` of step `step_id`, as runkon's store reads it: a value that doesn't parse is
