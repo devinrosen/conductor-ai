@@ -1664,6 +1664,18 @@ mod tests {
         let (f, conductor) = make_test_conductor();
         let run_id = make_workflow_run_with_status(f.path(), WorkflowRunStatus::Failed);
         make_resumable(&conductor, &run_id);
+        conductor_core::test_helpers::insert_test_wf_step(
+            &conductor.conn,
+            "check-step",
+            &run_id,
+            "check",
+            "actor",
+            "failed",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
         let text = |extra: Value| {
             let mut args = args_with("run_id", &run_id);
             args.extend(extra.as_object().unwrap().clone());

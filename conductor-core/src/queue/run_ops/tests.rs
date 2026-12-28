@@ -696,6 +696,18 @@ fn invalid(conn: &Connection, options: &ResumeOptions) -> String {
 fn a_resume_with_max_turns_gives_that_step_the_limit_and_one_without_clears_it() {
     let conn = with_run("failed");
     with_agent_step(&conn);
+    insert_test_wf_step(
+        &conn,
+        "run1-implement",
+        "run1",
+        "implement",
+        "actor",
+        "failed",
+        0,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    );
     let start = allowed(&conn, "run1", &with_turns(Some("implement"), 500));
     assert_eq!(start.options.max_turns, Some(500));
     assert_eq!(start.options.step.as_deref(), Some("implement"));
