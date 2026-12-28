@@ -1526,7 +1526,7 @@ fn is_redundant_db_override(custom: &Path, home: &Path) -> bool {
 
 /// `path` with symlinks resolved. The file may not exist yet, so fall back to resolving its
 /// directory, then to `path` as written.
-fn resolve_db_file(path: &Path) -> PathBuf {
+pub(crate) fn resolve_db_file(path: &Path) -> PathBuf {
     path.canonicalize()
         .ok()
         .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))

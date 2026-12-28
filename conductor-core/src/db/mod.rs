@@ -1,3 +1,4 @@
+mod dev_guard;
 pub mod migrations;
 #[cfg(feature = "test-helpers")]
 pub mod query_plan;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{ConductorError, Result};
+use dev_guard::{DevGuard, GuardSettings};
 
 /// How long a connection waits for a conflicting lock before returning `SQLITE_BUSY`.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -134,10 +136,21 @@ pub(crate) fn install_profilers(conn: &mut Connection) {
 
 /// Open (or create) the SQLite database with WAL mode enabled and a 5 s busy
 /// timeout. Migrations run at `synchronous = FULL` and the connection is at `NORMAL` afterward.
+///
+/// A debug build refuses, before migrating anything, the default database of the user's home
+/// when a schema in it is older than the build's, unless `CONDUCTOR_ALLOW_DEV_MIGRATION=1` is set
+/// (#4601, [`dev_guard`]).
 pub fn open_database(path: &Path) -> Result<Connection> {
+    open_database_with(path, &GuardSettings::from_env())
+}
+
+/// [`open_database`] with the given settings of the debug build's guard.
+fn open_database_with(path: &Path, guard: &GuardSettings) -> Result<Connection> {
+    let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);
     configure_connection(&conn, BUSY_TIMEOUT)?;
+    guard.check(&conn)?;
     // synchronous=FULL: the migrations, runkon's store migrations in `migrations::run` included,
     // commit at FULL so that a power cut can't lose a schema change.
     set_synchronous(&conn, Synchronous::Full)?;
@@ -208,6 +221,9 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
 /// a DB schema version ahead of this binary as a warning rather than a fatal
 /// error.  Use this in headless subprocesses and drain threads that must keep
 /// running after an `implement` agent step has applied a newer migration.
+///
+/// A debug build refuses the default database of the user's home with an older schema, as
+/// [`open_database`] does.
 pub fn open_database_compat(path: &Path) -> Result<Connection> {
     open_compat(path, BUSY_TIMEOUT, false)
 }
@@ -222,6 +238,9 @@ pub fn open_database_compat(path: &Path) -> Result<Connection> {
 /// would otherwise checkpoint the whole WAL under an exclusive lock on close, making
 /// a concurrent hook get busy and spool. The WAL is still checkpointed by the
 /// auto-checkpoint after a later commit in any process, so it stays bounded.
+///
+/// A debug build refuses the default database of the user's home with an older schema, as
+/// [`open_database`] does.
 pub fn open_database_compat_with_busy_timeout(
     path: &Path,
     busy_timeout: Duration,
@@ -236,12 +255,30 @@ fn open_compat(
     busy_timeout: Duration,
     skip_close_checkpoint: bool,
 ) -> Result<Connection> {
+    open_compat_with(
+        path,
+        busy_timeout,
+        skip_close_checkpoint,
+        &GuardSettings::from_env(),
+    )
+}
+
+/// [`open_compat`] with the given settings of the debug build's guard. The guard is checked
+/// before [`migrations::run_compat`], which would create `_conductor_meta`.
+fn open_compat_with(
+    path: &Path,
+    busy_timeout: Duration,
+    skip_close_checkpoint: bool,
+    guard: &GuardSettings,
+) -> Result<Connection> {
+    let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);
     if skip_close_checkpoint {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     configure_connection(&conn, busy_timeout)?;
+    guard.check(&conn)?;
     // synchronous=FULL for the migrations, as in `open_database`.
     set_synchronous(&conn, Synchronous::Full)?;
     migrations::run_compat(&conn)?;

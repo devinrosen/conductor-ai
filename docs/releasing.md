@@ -290,6 +290,8 @@ It then unloads the job and loads it again. `upgrade-remote.sh` runs it when a h
 1. Run `./install-cli.sh`. It covers the API server too; restart a running one afterwards (`conductor dev processes` flags it as stale). Coming from 0.42 or older, see [Moving from conductor-web](user-guides/getting-started-web.md#moving-from-conductor-web).
 2. Reconnect the conductor MCP server (`/mcp`) to pick up new MCP tools.
 
+When the release has a migration, run `./install-cli.sh` before `./restart.sh`: the TUI that `restart.sh` builds is a debug build, which refuses to migrate the real database ([schema compatibility](architecture.md#schema-compatibility)).
+
 What runs which build:
 
 - The installed `conductor` in `~/.cargo/bin` is also the MCP server and the API server.
