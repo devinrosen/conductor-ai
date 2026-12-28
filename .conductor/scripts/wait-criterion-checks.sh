@@ -145,7 +145,14 @@ read_setting() {
     note "could not fetch origin/${BASE_BRANCH} to read [acceptance] max_check_wait, so waiting at most 30m: $(printf '%s' "${err}" | head -c 300)"
     return 0
   fi
-  text=$(git show "origin/${BASE_BRANCH}:.conductor/pipeline.toml" 2>/dev/null) || return 0
+  if ! text=$(git show "origin/${BASE_BRANCH}:.conductor/pipeline.toml" 2>&1); then
+    # A pipeline.toml that isn't on the base branch sets nothing: that is not a failure.
+    case "${text}" in
+      *"does not exist in"* | *"exists on disk, but not in"*) ;;
+      *) note "could not read .conductor/pipeline.toml on origin/${BASE_BRANCH}, so [acceptance] max_check_wait isn't read; waiting at most 30m: $(printf '%s' "${text}" | tr '\r\n\t' '   ' | head -c 300)" ;;
+    esac
+    return 0
+  fi
   awk '
     { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line) }
     line ~ /^\[/ { in_t = (line ~ /^\[[ \t]*acceptance[ \t]*\][ \t]*(#.*)?$/); next }
@@ -187,23 +194,26 @@ GRACE="${CRITERION_CHECK_GRACE:-120}"
 CHECK_SCRIPT=$(lib_path ci-check-result) || fail "ci-check-result was not found, so the checks can't be read"
 
 # One line per waiting criterion, by its place in WAITING: "<outcome>\t<url>". The outcomes:
-# waiting, pass, fail, skipped, missing (no such check run so far), ran_out, moved, off.
+# waiting, pass, fail, skipped, missing (no such check run so far), unreadable (the last read
+# failed; a third field holds why), ran_out, unreadable_final, missing_final, moved, off.
 STATE_FILE=$(mktemp "${TMPDIR:-/tmp}/criterion_checks.XXXXXX")
-trap 'rm -f "${STATE_FILE}"' EXIT
+ERR_FILE="${STATE_FILE}.err"
+trap 'rm -f "${STATE_FILE}" "${STATE_FILE}.new" "${ERR_FILE}"' EXIT
 for ((k = 0; k < COUNT; k++)); do printf 'waiting\t\n' >> "${STATE_FILE}"; done
 
 state_of() { sed -n "$(($1 + 1))p" "${STATE_FILE}" | cut -f1; }
 url_of() { sed -n "$(($1 + 1))p" "${STATE_FILE}" | cut -f2; }
-set_state() { # K OUTCOME URL
+err_of() { sed -n "$(($1 + 1))p" "${STATE_FILE}" | cut -f3; }
+set_state() { # K OUTCOME URL [ERROR]
   local tmp="${STATE_FILE}.new"
-  awk -v k="$(($1 + 1))" -v line="$(printf '%s\t%s' "$2" "$3")" 'NR == k { print line; next } { print }' "${STATE_FILE}" > "${tmp}"
+  awk -v k="$(($1 + 1))" -v line="$(printf '%s\t%s\t%s' "$2" "$3" "${4:-}")" 'NR == k { print line; next } { print }' "${STATE_FILE}" > "${tmp}"
   mv "${tmp}" "${STATE_FILE}"
 }
 open_left() { # print the places still waiting (or missing, inside the grace)
   local k s
   for ((k = 0; k < COUNT; k++)); do
     s=$(state_of "${k}")
-    case "${s}" in waiting | missing) echo "${k}" ;; esac
+    case "${s}" in waiting | missing | unreadable) echo "${k}" ;; esac
   done
 }
 
@@ -220,7 +230,7 @@ else
     for k in $(open_left); do
       check=$(jq -r --argjson k "${k}" '.[$k].check' <<< "${WAITING}")
       rc=0
-      line=$(lib_run "${CHECK_SCRIPT}" "${HEAD_SHA}" "${check}" 2>/dev/null) || rc=$?
+      line=$(lib_run "${CHECK_SCRIPT}" "${HEAD_SHA}" "${check}" 2> "${ERR_FILE}") || rc=$?
       result=$(sed -n -E 's/^result=([a-z]+) .*/\1/p' <<< "${line}" | head -1)
       url=$(sed -n -E 's/.* url=([^ ]*)$/\1/p' <<< "${line}" | head -1)
       case "${rc}:${result}" in
@@ -229,7 +239,11 @@ else
         3:skipped) set_state "${k}" skipped "${url}"; SETTLED_NOW="${SETTLED_NOW} ${k}" ;;
         3:missing) set_state "${k}" missing "" ;;
         3:pending) set_state "${k}" waiting "${url}" ;;
-        *) note "could not read '${check}' on ${SHA7} (exit ${rc}); reading it again" ;;
+        *)
+          why=$(tr '\r\n\t' '   ' < "${ERR_FILE}" | head -c 200)
+          [ -n "${why}" ] || why="exit ${rc}, no message"
+          set_state "${k}" unreadable "$(url_of "${k}")" "${why}"
+          note "could not read '${check}' on ${SHA7} (exit ${rc}): ${why}; reading it again" ;;
       esac
       note "'${check}' on ${SHA7}: $(state_of "${k}")"
     done
@@ -254,6 +268,8 @@ else
       for k in ${left}; do
         if [ "$(state_of "${k}")" = "missing" ]; then
           set_state "${k}" missing_final ""
+        elif [ "$(state_of "${k}")" = "unreadable" ]; then
+          set_state "${k}" unreadable_final "$(url_of "${k}")" "$(err_of "${k}")"
         else
           set_state "${k}" ran_out "$(url_of "${k}")"
         fi
@@ -278,7 +294,7 @@ WAITED=$(( $(date +%s) - START ))
 
 RESULTS=$(jq -cR --argjson waiting "${WAITING}" '
   [ ., inputs ] | to_entries
-  | map((.value | split("\t")) as $f | $waiting[.key] + {outcome: $f[0], url: ($f[1] // "")})
+  | map((.value | split("\t")) as $f | $waiting[.key] + {outcome: $f[0], url: ($f[1] // ""), error: ($f[2] // "")})
 ' < "${STATE_FILE}")
 
 OUTPUT=$(jq -c --argjson results "${RESULTS}" --arg sha7 "${SHA7}" --arg pr "${PR_NUMBER}" \
@@ -287,6 +303,7 @@ OUTPUT=$(jq -c --argjson results "${RESULTS}" --arg sha7 "${SHA7}" --arg pr "${P
   def where($r): if $r.url != "" then $r.url else "the checks of PR #\($pr) (gh pr checks \($pr))" end;
   def reason($r):
     if $r.outcome == "ran_out" then "the wait ran out after \($limit) with the check still running"
+    elif $r.outcome == "unreadable_final" then "the check could not be read from GitHub (last error: \($r.error))"
     elif $r.outcome == "missing_final" then "no check named `\($r.check)` is on `\($sha7)`"
     elif $r.outcome == "skipped" then "the check was skipped on `\($sha7)`, so it shows nothing"
     elif $r.outcome == "moved" then "the PR head moved to `\($moved)` during the wait, so no result on `\($sha7)` was counted"

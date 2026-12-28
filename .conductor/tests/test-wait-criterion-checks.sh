@@ -281,4 +281,28 @@ EXIT=$(head -1 "$TEST_TMP/out"); STDERR=$(sed -n 2p "$TEST_TMP/out")
 assert_exit 0
 assert_stderr_contains "waiting up to 10m"
 
+case_begin "Fixture: a check that can't be read until the limit says so, not that it is still running"
+new_case
+mkdir -p "$stub/checks/Pipeline%20Scripts"
+echo 'not json' > "$stub/checks/Pipeline%20Scripts/1.json"
+run_wait "$(report "$(criterion needs_check "$CI_PASSES" "Pipeline Scripts")")" CRITERION_CHECK_WAIT=1s CRITERION_CHECK_POLL=1
+assert_exit 0
+assert_jq '.criteria[0].status == "needs_person"'
+assert_jq '.criteria[0].evidence | contains("the check could not be read from GitHub (last error: ")'
+assert_jq '.criteria[0].evidence | contains("still running") | not'
+assert_stderr_contains "could not read 'Pipeline Scripts'"
+
+case_begin "Fixture: a base branch without the settings file is not a failure"
+origin=$(scratch_repo)
+commit_file "$origin" README.md "x" "readme"
+work=$(scratch_dir)
+rm -rf "$work" && git clone -q "$origin" "$work"
+new_case
+check_seq "Pipeline Scripts" success
+(cd "$work" && run_wait "$(report "$(criterion needs_check "$CI_PASSES" "Pipeline Scripts")")" BASE_BRANCH=main CRITERION_CHECK_WAIT= \
+  && printf '%s\n%s\n' "$EXIT" "$(printf '%s' "$STDERR" | tr '\n' ' ')" > "$TEST_TMP/out")
+EXIT=$(head -1 "$TEST_TMP/out"); STDERR=$(sed -n 2p "$TEST_TMP/out")
+assert_exit 0
+assert_stderr_contains "waiting up to 30m"
+case "$STDERR" in *"could not read .conductor/pipeline.toml"*) fail "an absent pipeline.toml was reported as unreadable" ;; esac
 finish

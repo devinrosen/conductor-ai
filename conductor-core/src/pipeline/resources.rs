@@ -92,6 +92,8 @@ pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     // reverify-acceptance-fix.wf
     "wait-for-fixed-checks",
     "wait-for-fixed-criterion-checks",
+    // reverify-resolved-base.wf
+    "wait-for-resolved-criterion-checks",
     // release.wf
     "wait-for-release-checks",
 ];
@@ -708,6 +710,10 @@ mod tests {
         for (name, wait) in [
             ("prepare-merge", "wait-for-criterion-checks"),
             ("reverify-acceptance-fix", "wait-for-fixed-criterion-checks"),
+            (
+                "reverify-resolved-base",
+                "wait-for-resolved-criterion-checks",
+            ),
         ] {
             let def = real_workflow(name);
             assert_eq!(pool_in(&def, &base, wait), EXTERNAL_POOL, "{name}: {wait}");
