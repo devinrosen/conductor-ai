@@ -1,3 +1,7 @@
+use std::sync::Mutex;
+
+use runkon_flow::types::WorkflowRunStep;
+use runkon_stats::{run_set_times, EndedRuns, HistoryQuery, StatsError, WaitRecord};
 use rusqlite::params;
 use serde_json::json;
 
@@ -10,6 +14,7 @@ use crate::queue::{
 use crate::test_helpers::{at, create_test_conn, insert_test_repo, insert_test_wf_step};
 use crate::waits::test_support::{gate, run};
 use crate::waits::PersonRequestKind;
+use crate::workflow::stats_history::MemoHistory;
 
 /// The recap is made at 2026-12-25 08:00 UTC, of the 12 hours before.
 const NOW: &str = "2026-12-25T08:00:00Z";
@@ -756,4 +761,144 @@ fn the_batched_reading_gives_the_recap_of_the_one_by_one_reading() {
         every.not_recorded
     );
     assert!(!every.waiting.is_empty(), "the fixture's items wait");
+}
+
+/// The recap's history, counting each run id that `run` or `runs` is asked for. Every method
+/// forwards to the history, so none falls back to a default body.
+struct CountingHistory {
+    inner: MemoHistory,
+    asked: Mutex<HashMap<String, usize>>,
+}
+
+impl CountingHistory {
+    fn new(inner: MemoHistory) -> Self {
+        CountingHistory {
+            inner,
+            asked: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn count(&self, ids: &[String]) {
+        let mut asked = self.asked.lock().unwrap();
+        for id in ids {
+            *asked.entry(id.clone()).or_default() += 1;
+        }
+    }
+
+    fn asked(&self, id: &str) -> usize {
+        self.asked.lock().unwrap().get(id).copied().unwrap_or(0)
+    }
+}
+
+impl HistorySource for CountingHistory {
+    fn ended_runs(&self, q: &HistoryQuery) -> std::result::Result<EndedRuns, StatsError> {
+        self.inner.ended_runs(q)
+    }
+
+    fn run(&self, run_id: &str) -> std::result::Result<Option<RunSummary>, StatsError> {
+        self.count(&[run_id.to_string()]);
+        self.inner.run(run_id)
+    }
+
+    fn runs(
+        &self,
+        run_ids: &[String],
+    ) -> std::result::Result<HashMap<String, RunSummary>, StatsError> {
+        self.count(run_ids);
+        self.inner.runs(run_ids)
+    }
+
+    fn steps(&self, run_id: &str) -> std::result::Result<Vec<WorkflowRunStep>, StatsError> {
+        self.inner.steps(run_id)
+    }
+
+    fn children(&self, run_id: &str) -> std::result::Result<Vec<RunSummary>, StatsError> {
+        self.inner.children(run_id)
+    }
+
+    fn children_of(
+        &self,
+        run_ids: &[String],
+    ) -> std::result::Result<HashMap<String, Vec<RunSummary>>, StatsError> {
+        self.inner.children_of(run_ids)
+    }
+
+    fn steps_of(
+        &self,
+        run_ids: &[String],
+    ) -> std::result::Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
+        self.inner.steps_of(run_ids)
+    }
+
+    fn waits(&self, run_ids: &[String]) -> std::result::Result<Vec<WaitRecord>, StatsError> {
+        self.inner.waits(run_ids)
+    }
+
+    fn records_waits(&self) -> bool {
+        self.inner.records_waits()
+    }
+
+    fn costs(&self, run_ids: &[String]) -> std::result::Result<HashMap<String, f64>, StatsError> {
+        self.inner.costs(run_ids)
+    }
+
+    fn usage_holds(
+        &self,
+        pool: &PoolKey,
+        span: Interval,
+    ) -> std::result::Result<Vec<Interval>, StatsError> {
+        self.inner.usage_holds(pool, span)
+    }
+
+    fn records_usage_holds(&self) -> bool {
+        self.inner.records_usage_holds()
+    }
+}
+
+#[test]
+fn run_time_reads_each_runs_summary_once() {
+    let conn = bare();
+    queued_run(
+        &conn,
+        "inside",
+        at("2026-12-24T21:00:00Z"),
+        Some(at("2026-12-24T22:00:00Z")),
+    );
+    queued_run(
+        &conn,
+        "edge",
+        at("2026-12-24T19:00:00Z"),
+        Some(at("2026-12-24T20:30:00Z")),
+    );
+    queued_run(
+        &conn,
+        "old",
+        at("2026-12-23T00:00:00Z"),
+        Some(at("2026-12-23T01:00:00Z")),
+    );
+    queued_run(
+        &conn,
+        "gone",
+        at("2026-12-24T22:00:00Z"),
+        Some(at("2026-12-24T23:00:00Z")),
+    );
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute("DELETE FROM workflow_runs WHERE id = 'run-gone'", [])
+        .unwrap();
+
+    let stores = Stores::on(&conn).unwrap();
+    let rows = stores.rows(&conn).unwrap();
+    let counting = CountingHistory::new(history(&stores).unwrap());
+    let run_ms = run_time(&counting, &rows, Interval::new(at(SINCE), at(NOW)), at(NOW)).unwrap();
+
+    for id in ["run-inside", "run-edge"] {
+        assert_eq!(counting.asked(id), 1, "the summary of {id} is read once");
+    }
+    // 21:00 to 22:00, and 20:00 to 20:30.
+    assert_eq!(run_ms, 90 * 60_000);
+    assert_eq!(
+        run_ms,
+        recap_of(&conn, None).totals.run_ms,
+        "the same answer"
+    );
 }
