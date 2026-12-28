@@ -1090,10 +1090,11 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
         ]
     );
     let mut after = KEPT_OF_0_36.map(|table| dump(&conn, table));
-    // Migration 108 adds four step columns at the end, NULL on every row of 0.36.
+    // Migration 108 adds four step columns at the end and runkon-flow's schema 11 one more
+    // (`failure_cause`), NULL on every row of 0.36.
     for row in &mut after[8] {
         let added = row.split_off(step_columns);
-        assert_eq!(added, vec![Value::Null; 4]);
+        assert_eq!(added, vec![Value::Null; 5]);
     }
     // Migration 115 adds three run columns at the end, NULL on every row of 0.36.
     for row in &mut after[7] {

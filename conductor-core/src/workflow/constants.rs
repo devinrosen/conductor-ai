@@ -47,7 +47,7 @@ mod tests {
              s.gate_type, s.gate_prompt, s.gate_timeout, s.gate_approved_by, s.gate_approved_at, \
              s.gate_feedback, s.structured_output, s.output_file, s.gate_options, s.gate_selections, \
              s.fan_out_total, s.fan_out_completed, s.fan_out_failed, s.fan_out_skipped, s.step_error, \
-             s.progress, s.last_output_at, s.script_file, s.script_layer"
+             s.progress, s.last_output_at, s.script_file, s.script_layer, s.failure_cause"
         );
 
         let cols: Vec<&str> = STEP_COLUMNS_WITH_PREFIX.split(", ").collect();
@@ -62,6 +62,6 @@ mod tests {
 
         // Spot-check first and last known columns.
         assert_eq!(cols.first().copied(), Some("s.id"));
-        assert_eq!(cols.last().copied(), Some("s.script_layer"));
+        assert_eq!(cols.last().copied(), Some("s.failure_cause"));
     }
 }

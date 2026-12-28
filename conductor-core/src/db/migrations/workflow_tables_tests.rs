@@ -47,6 +47,31 @@ fn workflow_rows(conn: &Connection) -> Vec<BTreeMap<String, BTreeMap<String, Val
     WORKFLOW_TABLES.iter().map(|t| rows(conn, t)).collect()
 }
 
+/// [`workflow_rows`] of a migrated database, without the columns that the rows `before` lack.
+/// runkon-flow's migration added those, so each must be NULL.
+fn migrated_workflow_rows(
+    conn: &Connection,
+    before: &[BTreeMap<String, BTreeMap<String, Value>>],
+) -> Vec<BTreeMap<String, BTreeMap<String, Value>>> {
+    let mut after = workflow_rows(conn);
+    for ((table, rows), old_rows) in WORKFLOW_TABLES.iter().zip(&mut after).zip(before) {
+        for (id, row) in rows {
+            let Some(old) = old_rows.get(id) else {
+                continue;
+            };
+            row.retain(|column, value| {
+                let kept = old.contains_key(column);
+                assert!(
+                    kept || *value == Value::Null,
+                    "{table}.{column} of {id} is new and has the value {value:?}"
+                );
+                kept
+            });
+        }
+    }
+    after
+}
+
 /// The names of the indexes and triggers on `table` that have SQL, sorted.
 fn dependents(conn: &Connection, table: &str, kind: &str) -> Vec<(String, String)> {
     let mut stmt = conn
@@ -130,7 +155,7 @@ fn a_database_of_0_46_1_keeps_its_rows_columns_triggers_and_indexes() {
     );
     assert_eq!(flow_version(&conn), FLOW_SCHEMA_VERSION);
     // Every row, with every column it had, is unchanged.
-    assert_eq!(workflow_rows(&conn), rows_before);
+    assert_eq!(migrated_workflow_rows(&conn, &rows_before), rows_before);
     for (table, before) in WORKFLOW_TABLES.iter().zip(&columns_before) {
         let after = column_names(&conn, table).unwrap();
         for column in before {
@@ -543,7 +568,7 @@ fn runs_whose_repo_ticket_worktree_and_parent_agent_run_are_gone_migrate_with_th
     for (column, _) in DANGLING_LINKS {
         child.insert(column.to_string(), Value::Null);
     }
-    assert_eq!(workflow_rows(&conn), expected);
+    assert_eq!(migrated_workflow_rows(&conn, &expected), expected);
     assert_eq!(
         row_counts(&conn),
         counts_before,
@@ -571,7 +596,7 @@ fn a_database_whose_runs_have_no_foreign_keys_and_no_dangling_links_migrates_unc
         read_schema_version(&conn).unwrap(),
         i64::from(LATEST_SCHEMA_VERSION)
     );
-    assert_eq!(workflow_rows(&conn), rows_before);
+    assert_eq!(migrated_workflow_rows(&conn, &rows_before), rows_before);
     assert_eq!(fk_violations(&conn), 0);
 }
 
