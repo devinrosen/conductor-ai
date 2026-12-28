@@ -273,6 +273,7 @@ fn a_limit_given_to_a_step_holds_for_it_and_not_for_the_step_after() {
     let e = env();
     worker(&e);
     write(&e, "agents/checker.md", "---\nrole: actor\n---\nCheck.\n");
+    write(&e, "agents/waiter.md", "---\nrole: actor\n---\nWait.\n");
     let stubs = tempfile::tempdir().unwrap();
     // Every run takes 3 turns.
     let agent = stub_agent(
@@ -288,7 +289,9 @@ fn a_limit_given_to_a_step_holds_for_it_and_not_for_the_step_after() {
     let agent = gated(stubs.path(), &agent, &go);
     let (succeeded, run) = run_with_slot(
         &e,
-        "call worker { max_turns = 1 }\n call checker { max_turns = 1 }",
+        // `waiter` runs first and starts only once the limit is given, so `worker` reads it
+        // after, not while the thread that gives it is still on its way.
+        "call waiter { max_turns = 10 }\n call worker { max_turns = 1 }\n call checker { max_turns = 1 }",
         agent,
         Some(slot),
     );
