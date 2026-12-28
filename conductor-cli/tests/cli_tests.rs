@@ -8043,3 +8043,91 @@ fn github_check_text_exit_codes() {
     check("secret-app", "Seen in secret-app").code(0);
     check("no-such-repo", "anything").code(2);
 }
+
+/// A debug build refuses to migrate the default database of the user's home, however the
+/// command names it (#4601): through `CONDUCTOR_HOME`, `CONDUCTOR_DB_PATH`, a symlink, or no
+/// setting at all. `CONDUCTOR_ALLOW_DEV_MIGRATION=1` lets it migrate. `cargo test` builds the
+/// binary in the test's profile, so this holds only for a debug build.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn a_debug_build_refuses_to_migrate_the_default_database_of_the_home() {
+    let home = tempfile::tempdir().unwrap();
+    let real = home.path().join(".conductor");
+    std::fs::create_dir_all(&real).unwrap();
+    let db = real.join("conductor.db");
+    let elsewhere = tempfile::tempdir().unwrap();
+
+    // The default database doesn't exist yet: the build creates and migrates it.
+    conductor_cmd(home.path())
+        .env("CONDUCTOR_HOME", &real)
+        .args(["repo", "list"])
+        .assert()
+        .success();
+    assert!(db.exists());
+
+    // Then only runkon-pool's schema is behind.
+    let versions = || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let read = |sql: &str| -> Option<i64> { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        (
+            read("SELECT CAST(value AS INTEGER) FROM _conductor_meta WHERE key = 'schema_version'"),
+            read("SELECT MAX(version) FROM runkon_pool_schema_versions"),
+        )
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "DELETE FROM runkon_pool_schema_versions \
+             WHERE version = (SELECT MAX(version) FROM runkon_pool_schema_versions)",
+            [],
+        )
+        .unwrap();
+    }
+    let before = versions();
+
+    let link = elsewhere.path().join("linked.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let named = |cmd: &mut Command, how: &str| {
+        match how {
+            "CONDUCTOR_HOME" => cmd.env("CONDUCTOR_HOME", &real),
+            "CONDUCTOR_DB_PATH" => cmd
+                .env("CONDUCTOR_HOME", elsewhere.path())
+                .env("CONDUCTOR_DB_PATH", &db),
+            "a symlink" => cmd
+                .env("CONDUCTOR_HOME", elsewhere.path())
+                .env("CONDUCTOR_DB_PATH", &link),
+            "no setting" => cmd.env_remove("CONDUCTOR_HOME"),
+            other => panic!("unknown way {other}"),
+        };
+    };
+    for how in [
+        "CONDUCTOR_HOME",
+        "CONDUCTOR_DB_PATH",
+        "a symlink",
+        "no setting",
+    ] {
+        let mut cmd = conductor_cmd(home.path());
+        named(&mut cmd, how);
+        cmd.args(["repo", "list"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("refusing to migrate"))
+            .stderr(predicate::str::contains("Nothing was changed"))
+            .stderr(predicate::str::contains(
+                "env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME=",
+            ));
+        assert_eq!(versions(), before, "{how}: the database changed");
+    }
+
+    let mut cmd = conductor_cmd(home.path());
+    named(&mut cmd, "no setting");
+    cmd.env("CONDUCTOR_ALLOW_DEV_MIGRATION", "1")
+        .args(["repo", "list"])
+        .assert()
+        .success();
+    assert_ne!(
+        versions(),
+        before,
+        "the override must let the migration run"
+    );
+}
