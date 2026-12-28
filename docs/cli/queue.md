@@ -19,6 +19,7 @@ Commands:
   approve           Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again. On a `pending` item that waits only for blockers that aren't synced tickets (their repo isn't registered, or they were never synced), it starts the item without them and prints them; a blocker added later holds it again
   retry             Retry a failed item: a failed ticket run resumes from the step `queue status` recommends, keeping its finished steps, or from --from-step; --start-over starts it over with a new run instead. A run that can't be resumed is refused with the reason, and nothing changes: start it over with --start-over. An item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note. An item parked in its ticket run whose own run completed after the park, with its PR open, is taken on from that run's result (--use-finished-run, the default then): with an approved or accepted review it goes on to preparing the merge, and no new run starts
   recheck           Check a ticket that hasn't started again, whatever its ready check said: passed, not ready, failed to run or overridden. The check is due at once and the ticket doesn't start before it ends; it keeps its place in the queue and its blockers. If the check finds it not ready, it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket shown as `not-ready` again. Refused for a ticket that started or finished, that was added with --no-check or whose check was skipped, and in a repo with `queue_check = false`. Changes nothing, and says so, when the check is already due or running
+  answer            Answer a ticket its ready check held as not ready, in one command: post the text as a comment on its GitHub issue with the `gh` account in use, sync the issue (its comments are read live, its "blocked by" links and the state of each blocker are stored, and each blocker that is a synced ticket is read again), then check it again as `queue recheck` does. Refused, posting nothing, for a ticket that isn't held as not ready, one that isn't a GitHub issue, an empty text, a text that names a private registered repo (as `github check-text` finds it) and whatever `queue recheck` refuses; an agent needs `answer_holds`. If the sync or the check fails after the post, the comment stays: the error says it was posted and which command to run next, so don't post it again
   branch-suites     The device suites on a base branch (`[queue.branch_suites]` in the repo's `.conductor/pipeline.toml`): the setting, the merges counted since the last good commit, the run going on, the last run and its result, and the hold of the queue's merges after two failures. With --run, run the suites again on the base's newest commit: a pass lifts the hold. With --accept, lift the hold without a pass, for example to let the fix's PR merge; the suites run again after the next merge. --accept is a person's decision: an agent is refused in every watch mode
   fixing            Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
   watch-mode        Show or set the watch mode: what an agent may do with queue items on this machine (#3999). Without a mode it shows the one in force, until when, what it allows and the modes there are. With one it sets it, for --for when given, else until it is changed; when the time is up the mode is `off` again. `off` (the default) lets an agent do nothing, `day` lets it answer holds (`queue recheck`) and retry, and `night` also lets it answer plan, review_stop, pipeline and removed_tests gates and set one `queue fixing` mark of an hour; `day` and `night` cap an item's cost at $20. `[queue.watch_modes.<name>]` in config.toml changes them or adds others. A repo's `[queue.agent]` in .conductor/pipeline.toml sets the most any mode allows there; without it an agent may do nothing in that repo. Only a person sets the mode: the call is refused (exit 74) in an agent's shell (CLAUDECODE=1), also with --actor person
@@ -379,6 +380,31 @@ Arguments:
           The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
 
 Options:
+      --actor <ACTOR>
+          Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
+
+  -h, --help
+          Print help
+```
+
+## conductor queue answer
+
+```text
+Answer a ticket its ready check held as not ready, in one command: post the text as a comment on its GitHub issue with the `gh` account in use, sync the issue (its comments are read live, its "blocked by" links and the state of each blocker are stored, and each blocker that is a synced ticket is read again), then check it again as `queue recheck` does. Refused, posting nothing, for a ticket that isn't held as not ready, one that isn't a GitHub issue, an empty text, a text that names a private registered repo (as `github check-text` finds it) and whatever `queue recheck` refuses; an agent needs `answer_holds`. If the sync or the check fails after the post, the comment stays: the error says it was posted and which command to run next, so don't post it again
+
+Usage: conductor queue answer [OPTIONS] <--body <BODY>|--body-file <PATH>> <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+      --body <BODY>
+          The answer to post
+
+      --body-file <PATH>
+          Read the answer from this file (`-` reads stdin)
+
       --actor <ACTOR>
           Record the action as a person's or an agent's [default: agent when CLAUDECODE=1, which Claude Code sets in its shells, else person]
 

@@ -25,7 +25,7 @@ What an agent may do with queue items comes from the machine's **watch mode** (`
 
   | Action | Needs |
   |---|---|
-  | `queue recheck`, and posting answers to a held ticket | `answer_holds` |
+  | `queue answer` and `queue recheck` (answering a held ticket) | `answer_holds` |
   | A gate answer (approve or reject), `queue approve` of a sign-off | the gate's kind in `answer_gates` (`plan`, `review_stop`, `pipeline`, `removed_tests`) |
   | Any `queue retry`, also `--after` and `--close-as-fixed` | `retry` |
   | A `queue fixing` mark | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
@@ -56,7 +56,7 @@ A row applies only when the item's `agent_may.allowed` is true. Otherwise the it
 
 | Outcome | Needs | Do | Leave it when |
 |---|---|---|---|
-| Not ready (`not_ready`) | `answer_holds` | Post the check's suggested answers (`gh issue comment`, after `conductor github check-text`) when you agree with all of them and they stay inside the ticket's scope, then `conductor_queue_recheck` (`queue recheck <ticket>`). | An answer would change the scope, is a design choice, or you would answer differently |
+| Not ready (`not_ready`) | `answer_holds` | Post the check's suggested answers with `conductor_queue_answer` (`queue answer <ticket> --body-file <file>`), which posts, syncs and checks again in one call, when you agree with all of them and they stay inside the ticket's scope. | An answer would change the scope, is a design choice, or you would answer differently |
 | Failed run or merge (`parked`) | `retry`; to fix, `fix_attempts` and `fix_hours` | A cause outside the ticket (a flaky check, a full disk that has space again): retry from the failed step, `conductor_queue_retry` with `resume` and `from_step` (`queue retry <ticket> --from-step <step>`), or `merge_again` for a merge (`queue retry <ticket>`). Else, with a fix attempt left: mark it with `conductor_queue_fixing` (`queue fixing <ticket> --note <text> --for <hours>`, at most `fix_hours`), fix within the ticket's scope in the item's worktree, run the repo's build and lint, then retry from the failed step. A retry ends the mark. | The time of the attempt has passed (the mark ran out and the item is `parked` again) or the `fix_attempts` are used up: clear the mark (`conductor_queue_fixing` with `clear: true`, `queue fixing <ticket> --clear`) and leave it |
 | Review stop at a gate (`gate_waiting`) | `review_stop` | Check each finding against the code on the PR's branch. Approve (`conductor_approve_gate`) when it is wrong, handled or not worth a round. Reject once (`conductor_reject_gate` with `feedback`) when it is clearly real. | It comes back after that one rejection |
 | Pipeline-change sign-off (a `pipeline` gate, or `sign_off: needed`) | `pipeline` | First check that `agent_may.allowed` is true: a gate that also has a criterion only a person can check is the owner's. Then read the whole diff (`gh pr diff`). Approve when there is no problem: `conductor_approve_gate`, or `conductor_queue_approve` (`queue approve <ticket>`) for `sign_off: needed`. | Any doubt about what it changes for other repos |
@@ -180,7 +180,11 @@ The run found the ticket already fixed (the text says `already fixed:`; `retry.o
 `check.questions` lists what the check found unclear.
 
 1. Check each question's claim against the item's **base branch** (`git show origin/<base>:<path>`, `git grep … origin/<base>`), not the main checkout, which may be on another branch.
-2. If the owner's instructions let you answer: post the answer on the ticket (`gh issue comment <n> --repo <owner>/<repo> --body …`), or edit the ticket, after passing the text through `conductor github check-text --repo <owner>/<repo>` (on stdin). Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`. Then run `conductor_queue_recheck` to check it again at once. Without it, the runner sees the change and checks again by itself after the edits settle. A ticket that passed isn't checked again after an edit: run `conductor_queue_recheck` on it too, while it hasn't started.
+2. If the owner's instructions let you answer: run `conductor_queue_answer` with the ticket and the answer as `body` (`conductor queue answer <ticket> --body-file <file>`). In one call it refuses a text that names a private registered repo, posts the comment with the `gh` account in use, syncs the issue with its "blocked by" links and their state, and checks the ticket again at once. Don't post with `gh issue comment` and recheck by hand.
+   - **Refused for a private name** (exit 29; the matched names are in the error): nothing was posted. Reword it generically, for example "a downstream iOS repo, run `01…`", and call again; never post the matched names. Run IDs are fine. See `docs/private-names.md`.
+   - **Refused otherwise** (exit 75 or a `queue recheck` refusal): nothing was posted; the error says why. A ticket that isn't a GitHub issue is answered in its tracker, then `conductor_queue_recheck`.
+   - **Posted, then the sync or the check failed** (exit 76): the comment is on the issue. Don't post it again; run the command the error names (`conductor tickets sync <repo>`, then `conductor queue recheck <ticket>`).
+   - **To edit the ticket instead** of commenting, pass the text through `conductor github check-text --repo <owner>/<repo>` (on stdin; exit 1 is a private name, as above), edit it, then run `conductor_queue_recheck`. Without it, the runner sees the change and checks again by itself after the edits settle. A ticket that passed isn't checked again after an edit: run `conductor_queue_recheck` on it too, while it hasn't started.
 3. If the ticket is fine as it is and the check is wrong, `conductor_queue_approve` starts it anyway, without checking again. Do that only when the owner's rules allow it.
 4. When the answer is a scope or design call, ask the owner (see [What stays with the owner](#what-stays-with-the-owner)). Remove the ticket (`conductor_queue_remove`) only if the owner says so.
 
@@ -256,6 +260,7 @@ The same steps work from the CLI:
 | `conductor_queue_retry` with `after` | `conductor queue retry <ticket> --after <other>` |
 | `conductor_queue_fixing` | `conductor queue fixing <ticket> --note <text> [--for <hours>]` |
 | `conductor_queue_fixing` with `clear: true` | `conductor queue fixing <ticket> --clear` |
+| `conductor_queue_answer` (`ticket`, `body`) | `conductor queue answer <ticket> --body-file <file>` (or `--body <text>`) |
 | `conductor_queue_recheck` | `conductor queue recheck <ticket>` |
 | `conductor_queue_approve` | `conductor queue approve <ticket>` |
 | `conductor_queue_remove` | `conductor queue remove <ticket>...` |
