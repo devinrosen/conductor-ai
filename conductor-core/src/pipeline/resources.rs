@@ -88,8 +88,10 @@ pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     "wait-for-rereview-checks",
     "wait-for-start-conflict-checks",
     "wait-for-acceptance-checks",
+    "wait-for-criterion-checks",
     // reverify-acceptance-fix.wf
     "wait-for-fixed-checks",
+    "wait-for-fixed-criterion-checks",
     // release.wf
     "wait-for-release-checks",
 ];
@@ -695,6 +697,40 @@ mod tests {
         assert_eq!(pool(&prepare, "wait-for-acceptance-checks"), EXTERNAL_POOL);
         assert_eq!(pool(&reverify, "wait-for-fixed-checks"), "y");
         assert_eq!(pool(&reverify, "fixed-checks"), COMPUTE_POOL);
+    }
+
+    /// The wait for the checks a criterion depends on (`needs_check`, #4521) is a script step of
+    /// its own after the verify-acceptance agent, in `external`: it holds no agent slot. The agent
+    /// call is not a pool step.
+    #[test]
+    fn the_criterion_checks_wait_is_a_script_in_external_after_the_agent() {
+        let base = base_step_resources();
+        for (name, wait) in [
+            ("prepare-merge", "wait-for-criterion-checks"),
+            ("reverify-acceptance-fix", "wait-for-fixed-criterion-checks"),
+        ] {
+            let def = real_workflow(name);
+            assert_eq!(pool_in(&def, &base, wait), EXTERNAL_POOL, "{name}: {wait}");
+            let mut names = StepNames::default();
+            names.add(&def);
+            assert!(names.scripts.contains(wait), "{name}: {wait} is a script step");
+            assert!(
+                names.agents.contains("verify-acceptance"),
+                "{name}: verify-acceptance is an agent call"
+            );
+            assert!(
+                !names.scripts.contains("verify-acceptance"),
+                "{name}: verify-acceptance is no script step"
+            );
+            let mut applied = def.clone();
+            apply_step_resources(&mut applied, &base);
+            assert!(
+                pools(&applied.body)
+                    .iter()
+                    .all(|(step, _)| step != "verify-acceptance"),
+                "{name}: verify-acceptance takes no pool place"
+            );
+        }
     }
 
     #[test]

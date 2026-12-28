@@ -6,9 +6,10 @@
 #
 # PRIOR_CONTEXTS: the run's prior_contexts. In verify-and-merge the wait for still-running checks
 # and its recheck come after verify-acceptance (#4187), so prior_output is then the recheck's
-# output, not the report. When PRIOR_CONTEXTS is a JSON array with an entry for the step
-# verify-acceptance, the last such entry's structured_output is the report, used instead of
-# PRIOR_OUTPUT. Unset, an unfilled `{{...}}` placeholder, not an array, or no such entry (the
+# output, not the report. When PRIOR_CONTEXTS is a JSON array with a report entry (lib-criteria.sh's
+# crit_report_entry: verify-acceptance, or the criterion checks wait after it, which rewrote its
+# needs_check criteria, #4521), the last such entry's structured_output is the report, used
+# instead of PRIOR_OUTPUT. Unset, an unfilled `{{...}}` placeholder, not an array, or no such entry (the
 # child workflows' post steps, an older workflow copy) keeps PRIOR_OUTPUT. SUITE_REPORT still wins.
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
@@ -143,16 +144,16 @@ if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]];
     || fail "could not read the criteria accepted unverified at human_review; nothing was merged"
 fi
 
-# The step name is fixed here, as in merge-gate.sh. A structured_output that isn't a JSON object
-# becomes null, which the report check below refuses. Too large for the environment, the history
+# The step names are fixed in lib-criteria.sh's crit_report_entry, shared with merge-gate.sh. A
+# structured_output that isn't a JSON object becomes null, which the report check below refuses. Too large for the environment, the history
 # arrives as PRIOR_CONTEXTS_FILE (#4413); a file that can't be read is an error.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
 if [ -n "${PRIOR_CONTEXTS:-}" ] && [[ "${PRIOR_CONTEXTS}" != "{{"* ]] \
-  && jq -e 'type == "array" and any(.[]; type == "object" and .step == "verify-acceptance")' \
+  && jq -e "${CRITERIA_JQ_DEFS}"'type == "array" and any(.[]; crit_report_entry)' \
     <<< "${PRIOR_CONTEXTS}" >/dev/null 2>&1; then
-  PRIOR_OUTPUT=$(jq -c '
-    [ .[] | select(type == "object" and .step == "verify-acceptance") ] | last
+  PRIOR_OUTPUT=$(jq -c "${CRITERIA_JQ_DEFS}"'
+    [ .[] | select(crit_report_entry) ] | last
     | .structured_output
     | if type == "string" then (try fromjson catch null) else . end
   ' <<< "${PRIOR_CONTEXTS}" 2>/dev/null) || PRIOR_OUTPUT=""

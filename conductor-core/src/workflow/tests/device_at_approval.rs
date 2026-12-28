@@ -709,6 +709,14 @@ echo '{"markers": [], "context": "posted"}'
 echo '<<<END_FLOW_OUTPUT>>>'
 "#;
 
+/// The stub wait-criterion-checks.sh (#4521): logs that it ran, after the agent.
+const STUB_CRITERION_CHECKS: &str = r#"#!/bin/sh
+echo "criterion-checks" >> '@S/log'
+echo '<<<FLOW_OUTPUT>>>'
+echo '{"markers": [], "context": "waited"}'
+echo '<<<END_FLOW_OUTPUT>>>'
+"#;
+
 /// reverify-acceptance-fix.wf as it was before its checks were split into a wait step and a
 /// checks step (#4400), without its comments: a run created then has this definition stored.
 const ONE_STEP_REVERIFY: &str = r#"workflow reverify-acceptance-fix {
@@ -805,6 +813,10 @@ fn reverify_fixture(version: &str, state: &[&str]) -> Device {
             STUB_POST_VERIFICATION.replace("@S", &s),
         ),
         (
+            "scripts/wait-criterion-checks.sh",
+            STUB_CRITERION_CHECKS.replace("@S", &s),
+        ),
+        (
             "agents/verify-acceptance.md",
             "---\nrole: actor\n---\n\nStub: the test's agent_bin answers.\n".to_string(),
         ),
@@ -890,6 +902,7 @@ fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_on
             "checks:checks:run",
             "proof:listed",
             "agent",
+            "criterion-checks",
             "post:"
         ]
     );
@@ -901,6 +914,7 @@ fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_on
             "checks:device:",
             "proof:listed",
             "agent",
+            "criterion-checks",
             "post:"
         ]
     );
@@ -928,7 +942,13 @@ fn with_every_check_covered_the_checks_step_is_skipped() {
     assert_completed(&d, &run);
     assert_eq!(
         d.log(),
-        ["checks:checks:wait", "proof:listed", "agent", "post:"]
+        [
+            "checks:checks:wait",
+            "proof:listed",
+            "agent",
+            "criterion-checks",
+            "post:"
+        ]
     );
     let steps = d.completed(&run.id);
     assert!(!steps.contains(&"fixed-checks".to_string()), "{steps:?}");
@@ -940,6 +960,7 @@ fn with_every_check_covered_the_checks_step_is_skipped() {
             "checks:device:",
             "proof:listed",
             "agent",
+            "criterion-checks",
             "post:"
         ]
     );
@@ -1178,6 +1199,14 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
         );
         assert!(
             checks < suites && suites < proof && proof < acceptance,
+            "{file}"
+        );
+        // The wait for the checks a criterion depends on comes after the agent, before the
+        // report is posted (#4521).
+        let criterion_checks = pos(&src, "script wait-for-criterion-checks {");
+        let post = pos(&src, "script post-verification {");
+        assert!(
+            acceptance < criterion_checks && criterion_checks < post,
             "{file}"
         );
         let recheck_env = &src[recheck..checks];

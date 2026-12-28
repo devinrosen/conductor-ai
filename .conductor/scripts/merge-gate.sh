@@ -13,7 +13,7 @@
 # A failed report gets here only on the path where the fix agent declined `unclear` (#4171):
 # acceptance-fix.sh's check-acceptance-fix emitted accept_unverified and the rest of the fix was
 # skipped. It is accepted only when the last check-acceptance-fix entry comes after the last
-# verify-acceptance entry, has the accept_unverified marker and a readable unverified_criterion,
+# report entry (verify-acceptance or its criterion checks wait), has the accept_unverified marker and a readable unverified_criterion,
 # the report has exactly one criterion `fail` and it is that criterion (crit_key), every check
 # in the report is `pass` and it is no suite report. Then the gate always asks, and the prompt
 # shows the criterion, the verifier's evidence and the agent's reason, with any criteria that
@@ -25,7 +25,9 @@
 #
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array. The report is the latest
-#                   verify-acceptance entry; prior_output may be refresh-summary's by now. The
+#                   verify-acceptance entry, or the criterion checks wait after it when that
+#                   rewrote the report (lib-criteria.sh's crit_report_entry, #4521);
+#                   prior_output may be refresh-summary's by now. The
 #                   sign-off findings are in it too (above).
 #   CONFIRM         the workflow's confirm input, true or false
 #   PR_NUMBER       from check-pr-ready
@@ -116,8 +118,8 @@ if [ "$(jq '.findings | length' <<< "${SIGN_OFF}")" -gt 0 ] || [ -n "${SIGN_OFF_
 fi
 
 UNREADABLE="could not read a verified report from verify-acceptance to decide whether a person must check something; nothing was merged"
-REPORT=$(jq -ce '
-  [ .[] | select(type == "object" and .step == "verify-acceptance") ] | last
+REPORT=$(jq -ce "${CRITERIA_JQ_DEFS}"'
+  [ .[] | select(crit_report_entry) ] | last
   | [ .structured_output, .context ]
   | map(strings | try fromjson catch empty | objects) | first
   | select((.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object"))
@@ -130,7 +132,7 @@ if [ "$(jq -r '.verified' <<< "${REPORT}")" != "true" ]; then
   UNVERIFIED=$(jq -ce --argjson report "${REPORT}" "${CRITERIA_JQ_DEFS}"'
     def obj: [ .structured_output, .context ] | map(strings | try fromjson catch empty | objects) | first;
     [ to_entries[] | select(.value | type == "object") ] as $e
-    | ([ $e[] | select(.value.step == "verify-acceptance") | .key ] | last) as $va
+    | ([ $e[] | select(.value | crit_report_entry) | .key ] | last) as $va
     | ([ $e[] | select(.value.step == "check-acceptance-fix") ] | last) as $fix
     | select($va != null and $fix != null and $fix.key > $va)
     | $fix.value
