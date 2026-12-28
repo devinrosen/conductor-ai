@@ -594,19 +594,7 @@ pub(crate) fn render_status(
         count_hidden: false,
     };
     if request.json {
-        // Whether an agent handles each item's request (#4473); without it the items are listed
-        // all the same. The brief form doesn't show it.
-        let handling = if request.brief {
-            Default::default()
-        } else {
-            conductor_core::needs_you::agent_handling_by_item_or_empty(conn, config, now)
-        };
-        let parts = queue::StatusParts {
-            runner,
-            watch_mode: mode,
-            handling: &handling,
-        };
-        let status = view.json(conn, entries, &parts, now)?;
+        let status = view.json_for_read(conn, config, entries, runner, mode, now)?;
         return Ok(format!("{}\n", serde_json::to_string_pretty(&status)?));
     }
     let mut out = format!(
@@ -647,7 +635,7 @@ pub(crate) fn render_brief_text(
         .filter(|e| !e.item.state.is_finished())
         .map(|e| {
             let brief = queue::BriefItem::of(e, now);
-            let (label, style) = state_label(e);
+            let (label, style) = state_label(e, now);
             format!(
                 "{:<4} {:<22} {} {:<24} {}",
                 e.item.position,
@@ -868,8 +856,8 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 /// fixed, `already-fixed` (a person confirms it with `queue retry --close-as-fixed`), or `held`
 /// (a person merges its PR, `[[queue.hold_merge]]`, #3920; muted, it needs nothing). The style
 /// goes with it.
-fn state_label(e: &StatusEntry) -> (&'static str, Style) {
-    let shown = e.shown_state();
+fn state_label(e: &StatusEntry, now: DateTime<Utc>) -> (&'static str, Style) {
+    let shown = e.shown_state_at(now);
     // The color follows `needs_person` first (#3867), which follows the item's person request
     // (#3924): an open person gate or an already-fixed item to confirm is yellow, a failure or a
     // sign-off red. Anything else only waits or is in progress.
@@ -955,7 +943,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .unwrap_or_else(|| "-".into());
         // The same text as the item's `display.detail` in the JSON (#4264).
         let waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
-        let (label, style) = state_label(e);
+        let (label, style) = state_label(e, Utc::now());
         out.push_str(&format!(
             "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
             i.position,

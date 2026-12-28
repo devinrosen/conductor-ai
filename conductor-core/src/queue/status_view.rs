@@ -103,20 +103,14 @@ impl ResolvedFilter {
     /// The bases on record that are in scope, as the text form lists them.
     pub fn suite_rows(&self, conn: &Connection) -> Result<Vec<BranchSuitesStatus>> {
         let mut rows = branch_suites::status_rows(conn)?;
-        if self.is_scoped() {
-            rows.retain(|row| self.keeps_suite(row));
-        }
+        rows.retain(|row| self.keeps_suite(row));
         Ok(rows)
     }
 
-    /// Add the bases in scope to `json` as `branch_suites`, when there are some. Unscoped it is
-    /// [`branch_suites::add_to_status_json`].
+    /// Add the bases in scope to `json` as `branch_suites`, when there are some. Unscoped it
+    /// keeps every base, as [`branch_suites::add_to_status_json`] does.
     pub fn add_suites_to_json(&self, conn: &Connection, json: &mut Value) -> Result<()> {
-        if self.is_scoped() {
-            branch_suites::add_to_status_json_where(conn, json, |row| self.keeps_suite(row))
-        } else {
-            branch_suites::add_to_status_json(conn, json)
-        }
+        branch_suites::add_to_status_json_where(conn, json, |row| self.keeps_suite(row))
     }
 }
 
@@ -150,6 +144,31 @@ impl StatusView {
             entries.retain(|e| !e.item.state.is_finished());
         }
         in_scope - entries.len()
+    }
+
+    /// [`Self::json`] for a queue read, with the agent handling looked up the way both
+    /// `queue status --json` and `conductor_queue_status` do: whether an agent handles each
+    /// item's request (#4473), which the brief form doesn't show, so it isn't looked up there.
+    pub fn json_for_read(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        entries: Vec<StatusEntry>,
+        runner: &RunnerStatus,
+        watch_mode: &WatchModeStatus,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
+        let handling = if self.brief {
+            HashMap::new()
+        } else {
+            crate::needs_you::agent_handling_by_item_or_empty(conn, config, now)
+        };
+        let parts = StatusParts {
+            runner,
+            watch_mode,
+            handling: &handling,
+        };
+        self.json(conn, entries, &parts, now)
     }
 
     /// The status JSON of `entries`, as the view shows it. With nothing asked for it is

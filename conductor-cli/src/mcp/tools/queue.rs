@@ -72,28 +72,19 @@ fn queue_status(
         Ok(mode) => mode,
         Err(e) => return tool_err(e),
     };
-    // Whether an agent handles each item's request (#4473); without it the items are listed all
-    // the same. The brief form doesn't show it.
-    let handling = if options.brief {
-        Default::default()
-    } else {
-        conductor_core::needs_you::agent_handling_by_item_or_empty(
-            &conductor.conn,
-            &conductor.config,
-            now,
-        )
-    };
     let view = queue::StatusView {
         filter,
         brief: options.brief,
         count_hidden: true,
     };
-    let parts = queue::StatusParts {
-        runner: &runner,
-        watch_mode: &mode,
-        handling: &handling,
-    };
-    let json = match view.json(&conductor.conn, entries, &parts, now) {
+    let json = match view.json_for_read(
+        &conductor.conn,
+        &conductor.config,
+        entries,
+        &runner,
+        &mode,
+        now,
+    ) {
         Ok(json) => json,
         Err(e) => return tool_err(e),
     };
