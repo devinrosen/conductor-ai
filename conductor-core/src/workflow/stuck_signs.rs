@@ -265,12 +265,6 @@ impl NoChangeWatch {
             || (self.turns > last && self.turns >= self.since_turn + self.threshold)
     }
 
-    /// The sign it gave couldn't be recorded: give it again, at the next read of the worktree.
-    pub fn retry(&mut self) {
-        self.fired = false;
-        self.last_sample_turn = None;
-    }
-
     /// Take the worktree's state now, `None` when it couldn't be read. Gives the sign when the
     /// worktree has stayed the same for the threshold's turns, once.
     pub fn on_sample(&mut self, tree: Option<&str>) -> Option<SignSeen> {
@@ -365,11 +359,6 @@ impl StuckWatch {
     /// The agent run whose events drive the watch.
     pub fn agent_run_id(&self) -> &str {
         &self.agent_run_id
-    }
-
-    /// The sign this watch gave couldn't be recorded: it gives it again at the next poll.
-    pub fn retry(&mut self) {
-        self.watch.retry();
     }
 
     pub fn occurrence(&self) -> &StepOccurrence {

@@ -32,7 +32,15 @@ pub struct SqliteHostAdapter {
 struct StuckWatcher {
     watch: StuckWatch,
     notify: Option<StuckNotify>,
+    /// A sign the watch gave that couldn't be recorded yet, and how many writes failed. It is
+    /// written again at the next poll, without another read of the worktree.
+    pending: Option<(crate::workflow::stuck_signs::StuckSignSeen, u32)>,
+    /// The poisoned-mutex warning was logged.
+    poison_logged: bool,
 }
+
+/// How many times a failed write of a stuck sign is tried before the sign is given up.
+const STUCK_RECORD_ATTEMPTS: u32 = 5;
 
 /// Sleeps between retries of a terminal write that hit a busy or locked database.
 const TERMINAL_WRITE_BACKOFF: [Duration; 3] = [
@@ -94,7 +102,12 @@ impl SqliteHostAdapter {
         watch: StuckWatch,
         notify: Option<StuckNotify>,
     ) -> Self {
-        self.stuck = Some(Mutex::new(StuckWatcher { watch, notify }));
+        self.stuck = Some(Mutex::new(StuckWatcher {
+            watch,
+            notify,
+            pending: None,
+            poison_logged: false,
+        }));
         self
     }
 
@@ -105,17 +118,30 @@ impl SqliteHostAdapter {
         let Some(stuck) = &self.stuck else {
             return;
         };
-        let Ok(mut stuck) = stuck.lock() else {
-            tracing::warn!(
-                "stuck watch of run {run_id}: its mutex is poisoned, no sign is looked for"
-            );
-            return;
+        let mut stuck = match stuck.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // Logged once: the lock stays poisoned, so every later event would repeat it.
+                let mut guard = poisoned.into_inner();
+                if !guard.poison_logged {
+                    guard.poison_logged = true;
+                    tracing::warn!(
+                        "stuck watch of run {run_id}: its mutex is poisoned, signs may be missed"
+                    );
+                }
+                guard
+            }
         };
         if stuck.watch.agent_run_id() != run_id {
             return;
         }
-        let Some(seen) = stuck.watch.poll() else {
-            return;
+        let (seen, failed) = match stuck.pending.take() {
+            // Only the write is tried again: the worktree isn't read for it.
+            Some(pending) => pending,
+            None => match stuck.watch.poll() {
+                Some(seen) => (seen, 0),
+                None => return,
+            },
         };
         let noted = self
             .conn
@@ -125,13 +151,22 @@ impl SqliteHostAdapter {
                 crate::workflow::stuck_signs::note_seen(&conn, &seen, stuck.notify.as_ref())
             });
         if let Err(e) = noted {
-            // Not recorded: the watch gives it again at its next poll, so the warning isn't lost.
-            tracing::warn!(
-                step = stuck.watch.occurrence().step_name.as_str(),
-                sign = %seen.sign,
-                "stuck sign of run {run_id}: recording it failed, will retry: {e}"
-            );
-            stuck.watch.retry();
+            let failed = failed + 1;
+            let step = stuck.watch.occurrence().step_name.clone();
+            if failed < STUCK_RECORD_ATTEMPTS {
+                tracing::warn!(
+                    step = step.as_str(),
+                    sign = %seen.sign,
+                    "stuck sign of run {run_id}: recording it failed ({failed} of {STUCK_RECORD_ATTEMPTS}), will retry: {e}"
+                );
+                stuck.pending = Some((seen, failed));
+            } else {
+                tracing::warn!(
+                    step = step.as_str(),
+                    sign = %seen.sign,
+                    "stuck sign of run {run_id}: recording it failed {failed} times, giving up: {e}"
+                );
+            }
         }
     }
 
@@ -958,6 +993,35 @@ mod tests {
         git(dir.path(), &["add", "a.txt"]);
         git(dir.path(), &["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn a_stuck_sign_that_could_not_be_recorded_is_written_again_without_reading_the_worktree() {
+        let wt = worktree();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("run-stuck.log");
+        let (db, adapter) = stuck_adapter(2, wt.path(), logs.path());
+        adapter.on_event("run-stuck", init_event());
+        let conn = open_database_compat(db.path()).unwrap();
+        conn.execute_batch("ALTER TABLE agent_stuck_signs RENAME TO agent_stuck_signs_away")
+            .unwrap();
+        agent_turn(&adapter, &log, 1);
+        agent_turn(&adapter, &log, 2);
+        // The write failed; the sign waits.
+        conn.execute_batch("ALTER TABLE agent_stuck_signs_away RENAME TO agent_stuck_signs")
+            .unwrap();
+        // A broken worktree can't be read any more, so only the waiting sign can be written.
+        std::fs::remove_dir_all(wt.path().join(".git")).unwrap();
+        adapter.on_event(
+            "run-stuck",
+            RuntimeEvent::Tokens {
+                input: 1,
+                output: 1,
+                cache_read: 0,
+                cache_create: 0,
+            },
+        );
+        assert_eq!(stuck_rows(&db).len(), 1);
     }
 
     #[test]

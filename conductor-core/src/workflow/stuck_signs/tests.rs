@@ -383,26 +383,3 @@ fn the_watch_reads_the_log_at_most_once_a_second() {
     assert_eq!(watch.poll_with(start, &mut tree), None, "too soon");
     assert!(watch.poll_with(start + POLL_INTERVAL, &mut tree).is_some());
 }
-
-#[test]
-fn a_sign_that_could_not_be_recorded_is_given_again() {
-    let mut watch = NoChangeWatch::new(3);
-    let first = drive(&mut watch, 3, same_tree).expect("a sign");
-    assert!(
-        !watch.wants_sample(),
-        "given once, it isn't asked for again"
-    );
-
-    watch.retry();
-    assert!(
-        watch.wants_sample(),
-        "after a retry the worktree is read again"
-    );
-    let again = watch.on_sample(Some("tree-a")).expect("the sign again");
-    assert_eq!(again, first);
-    assert_eq!(
-        watch.on_sample(Some("tree-a")),
-        None,
-        "and then once more only"
-    );
-}
