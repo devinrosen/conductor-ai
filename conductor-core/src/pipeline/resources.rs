@@ -713,7 +713,10 @@ mod tests {
             assert_eq!(pool_in(&def, &base, wait), EXTERNAL_POOL, "{name}: {wait}");
             let mut names = StepNames::default();
             names.add(&def);
-            assert!(names.scripts.contains(wait), "{name}: {wait} is a script step");
+            assert!(
+                names.scripts.contains(wait),
+                "{name}: {wait} is a script step"
+            );
             assert!(
                 names.agents.contains("verify-acceptance"),
                 "{name}: verify-acceptance is an agent call"
