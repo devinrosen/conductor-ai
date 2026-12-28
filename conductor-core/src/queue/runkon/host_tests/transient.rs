@@ -3,24 +3,14 @@
 //! whose step logged `lib-gh-retry.sh`'s gave-up line.
 
 use super::*;
-use crate::queue::{
-    needs_person, retry_item, snapshot, status_json, IssueCloser, RetryRequest, RunnerStatus,
-};
+use crate::queue::test_support::NoClose;
+use crate::queue::{needs_person, retry_item, snapshot, status_json, RetryRequest, RunnerStatus};
 use crate::workflow::GH_RETRY_GAVE_UP_MARKER;
 
 /// The reason the failed step gives, which the park keeps.
 const REASON: &str = "verify-and-merge: could not read the comments of PR #7";
 /// The note on the reason of the park after two automatic retries.
 const NOTE: &str = " (retried automatically 2 times after a transient GitHub error)";
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 impl Fixture {
     /// The merge run of item `n` fails at `read-prepared` with [`REASON`]. Its step's stderr log

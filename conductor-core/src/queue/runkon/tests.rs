@@ -576,6 +576,11 @@ fn every_state_and_check_state_round_trips() {
             item.workflow_run_id = some("run-a");
             item.resume_from_step = some("verify");
         },
+        // A retry that goes on where the run paused, with no step (#4561).
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Ready;
+            item.workflow_run_id = some("run-x");
+        },
         // A step without a run to resume.
         &|item: &mut QueueItem| {
             item.state = QueueState::Ready;
@@ -797,6 +802,42 @@ fn a_run_going_without_a_recorded_run_starts_its_phase_again() {
             assert_eq!(back.check_state(), Some(CheckState::Due));
         }
     }
+}
+
+/// A retry of a paused run keeps its run and no step (#4561): runkon resumes it where it paused,
+/// instead of starting the ticket over. A start over has no run, and starts fresh.
+#[test]
+fn a_ready_item_with_a_run_and_no_step_resumes_the_run_where_it_paused() {
+    let db = Db::with_matrix_repo();
+    let paused = db.copied_row("1", |item| {
+        item.state = QueueState::Ready;
+        item.workflow_run_id = some("run-x");
+    });
+    let fresh = db.copied_row("2", |item| item.state = QueueState::Ready);
+
+    let PhaseState::InPhase { name, resume, .. } = db.copied(&paused.id).phase else {
+        panic!("not in a phase");
+    };
+    assert_eq!(name.as_str(), RUN_PHASE);
+    assert_eq!(
+        resume,
+        Some(runkon_queue::ResumeFrom {
+            run_id: "run-x".into(),
+            step: None,
+        })
+    );
+    let back = db.back(&paused, false);
+    assert_eq!(back.workflow_run_id.as_deref(), Some("run-x"));
+    assert_eq!(back.resume_from_step, None);
+
+    let phase = db.copied(&fresh.id).phase;
+    assert!(
+        matches!(
+            phase,
+            PhaseState::Pending | PhaseState::InPhase { resume: None, .. }
+        ),
+        "{phase:?}"
+    );
 }
 
 #[test]

@@ -8,20 +8,12 @@ use crate::queue::runner::{
     MERGE_PREPARED_WORKFLOW, PREPARED_OUTCOME_STEP, PREPARE_AGAIN_MARKER, PREPARE_WORKFLOW,
     SENT_BACK_INPUT,
 };
-use crate::queue::{clear_hold, hold_item, needs_person, retry_item, IssueCloser, RetryRequest};
+use crate::queue::test_support::NoClose;
+use crate::queue::{clear_hold, hold_item, needs_person, retry_item, RetryRequest};
 
 /// Why [`Fixture::sends_back`] sends a PR back, as the item keeps it.
 const BASE_MOVED: &str =
     "merge-prepared sent it back to prepare-merge: base_moved (files: src/a.rs)";
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 impl Fixture {
     /// Give alpha `prepare-merge` and `merge-prepared`, before anything asks whether it has them.

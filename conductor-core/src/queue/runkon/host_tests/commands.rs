@@ -9,24 +9,16 @@ use crate::queue::runner::{
     clear_holds, empty_summary, request_stop_at, runner_status, start_failure_is_transient,
     withdraw_stop_at, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
 };
+use crate::queue::test_support::NoClose;
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
     mark_fixing, needs_person, park_item, park_kind_at, parking, recommended_command, refresh,
     remove_item, retry_item, retry_item_after, retry_item_after_at, retry_item_by_id, retry_plan,
-    set_sign_off, set_state, snapshot, status_json, AlreadyFixed, IssueCloser, QueueStatusItem,
-    RetryAction, RetryOutcome, RetryRequest, RunnerStatus, StatusEntry,
+    set_sign_off, set_state, snapshot, status_json, AlreadyFixed, QueueStatusItem, RetryAction,
+    RetryOutcome, RetryRequest, RunnerStatus, StatusEntry,
 };
 use crate::waits::{PersonRequestKind, ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
-
-/// An [`IssueCloser`] for retries that never close an issue.
-struct NoClose;
-
-impl IssueCloser for NoClose {
-    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
-        panic!("closed issue {issue} unexpectedly")
-    }
-}
 
 /// `conductor queue retry <spec> [--from-step <step>]`.
 fn retry_spec(f: &Fixture, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
