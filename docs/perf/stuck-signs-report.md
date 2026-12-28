@@ -67,7 +67,7 @@ At 20 turns sign 1 warns on these steps:
 |---|---|---|---|
 | `01MA1WE2Z7SA3PAG1S5MWET8SX` | #3982 | failed (turn limit) | 20 turns |
 | `01MAERNCN2PNCTGSKK73727S9B` | #4217 | failed (turn limit) | 20 turns |
-| `01MAMBGZZW2AA4RKM35NCA9AZ4` | #447 | failed (turn limit) | 21 turns |
+| `01MAMBGZZW2AA4RKM35NCA9AZ4` | [runkon #447](https://github.com/runkon/runkon/issues/447) | failed (turn limit) | 21 turns |
 | `01MABGGBQKYN4N4K1NRZCR4103` | #4130 | completed | 25 turns |
 
 ## #4021's implement step
