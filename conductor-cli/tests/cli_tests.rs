@@ -8100,7 +8100,12 @@ fn a_debug_build_refuses_to_migrate_the_default_database_of_the_home() {
             other => panic!("unknown way {other}"),
         };
     };
-    for how in ["CONDUCTOR_HOME", "CONDUCTOR_DB_PATH", "a symlink", "no setting"] {
+    for how in [
+        "CONDUCTOR_HOME",
+        "CONDUCTOR_DB_PATH",
+        "a symlink",
+        "no setting",
+    ] {
         let mut cmd = conductor_cmd(home.path());
         named(&mut cmd, how);
         cmd.args(["repo", "list"])
@@ -8120,5 +8125,9 @@ fn a_debug_build_refuses_to_migrate_the_default_database_of_the_home() {
         .args(["repo", "list"])
         .assert()
         .success();
-    assert_ne!(versions(), before, "the override must let the migration run");
+    assert_ne!(
+        versions(),
+        before,
+        "the override must let the migration run"
+    );
 }

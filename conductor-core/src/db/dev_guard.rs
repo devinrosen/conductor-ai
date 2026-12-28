@@ -83,7 +83,9 @@ impl DevGuard {
         if older.is_empty() {
             return Ok(());
         }
-        Err(ConductorError::Schema(refusal_message(path, default_db, &older)))
+        Err(ConductorError::Schema(refusal_message(
+            path, default_db, &older,
+        )))
     }
 }
 
@@ -93,7 +95,9 @@ fn refusal_message(path: &Path, default_db: &Path, older: &[OlderSchema]) -> Str
     let schemas = older
         .iter()
         .map(|s| {
-            let stored = s.stored.map_or_else(|| "none".to_string(), |v| v.to_string());
+            let stored = s
+                .stored
+                .map_or_else(|| "none".to_string(), |v| v.to_string());
             format!("{} {stored} (this build {})", s.name, s.known)
         })
         .collect::<Vec<_>>()
@@ -275,7 +279,12 @@ mod tests {
         let db = home.default_db();
         one_conductor_migration_behind(&db);
         let before = snapshot(&db);
-        assert_refused("open_database", open_database_with, &db, &home.settings(false));
+        assert_refused(
+            "open_database",
+            open_database_with,
+            &db,
+            &home.settings(false),
+        );
         assert_eq!(before.conductor, i64::from(LATEST_SCHEMA_VERSION) - 1);
     }
 
@@ -286,7 +295,12 @@ mod tests {
         only_runkon_pool_behind(&db);
         let before = snapshot(&db);
         assert_eq!(before.conductor, i64::from(LATEST_SCHEMA_VERSION));
-        assert_refused("open_database", open_database_with, &db, &home.settings(false));
+        assert_refused(
+            "open_database",
+            open_database_with,
+            &db,
+            &home.settings(false),
+        );
     }
 
     #[test]
@@ -297,8 +311,15 @@ mod tests {
         std::fs::create_dir_all(home.root().join("x")).unwrap();
         let settings = home.settings(false);
         for path in [
-            home.root().join(".conductor").join(".").join("conductor.db"),
-            home.root().join("x").join("..").join(".conductor").join("conductor.db"),
+            home.root()
+                .join(".conductor")
+                .join(".")
+                .join("conductor.db"),
+            home.root()
+                .join("x")
+                .join("..")
+                .join(".conductor")
+                .join("conductor.db"),
         ] {
             assert_refused("open_database", open_database_with, &path, &settings);
         }
@@ -434,8 +455,12 @@ mod tests {
         let home = Home::new();
         let db = home.default_db();
         one_conductor_migration_behind(&db);
-        let message =
-            assert_refused("open_database", open_database_with, &db, &home.settings(false));
+        let message = assert_refused(
+            "open_database",
+            open_database_with,
+            &db,
+            &home.settings(false),
+        );
         let latest = i64::from(LATEST_SCHEMA_VERSION);
         for expected in [
             db.display().to_string(),
@@ -444,21 +469,31 @@ mod tests {
             "CONDUCTOR_ALLOW_DEV_MIGRATION=1".to_string(),
             "Nothing was changed".to_string(),
         ] {
-            assert!(message.contains(&expected), "{expected:?} missing from: {message}");
+            assert!(
+                message.contains(&expected),
+                "{expected:?} missing from: {message}"
+            );
         }
 
         let home = Home::new();
         let db = home.default_db();
         only_runkon_pool_behind(&db);
         let stored = snapshot(&db).runkon[1];
-        let message =
-            assert_refused("open_database", open_database_with, &db, &home.settings(false));
+        let message = assert_refused(
+            "open_database",
+            open_database_with,
+            &db,
+            &home.settings(false),
+        );
         let stored = stored.map_or_else(|| "none".to_string(), |v| v.to_string());
         let expected = format!(
             "runkon-pool {stored} (this build {})",
             runkon_pool::POOL_SCHEMA_VERSION
         );
-        assert!(message.contains(&expected), "{expected:?} missing from: {message}");
+        assert!(
+            message.contains(&expected),
+            "{expected:?} missing from: {message}"
+        );
         assert!(!message.contains("this build's: conductor"), "{message}");
     }
 }
