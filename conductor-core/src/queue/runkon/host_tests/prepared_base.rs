@@ -4,8 +4,8 @@
 //! or parked by another merge's base check.
 
 use super::*;
-use crate::queue::test_support::NoClose;
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
+use crate::queue::test_support::NoClose;
 use crate::queue::{retry_item, RetryRequest};
 
 /// The conflict two PRs that add a row to the same table make (as #4206's did).

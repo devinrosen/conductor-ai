@@ -2,12 +2,12 @@
 //! that run's result (`use_finished_run`) instead of only starting over.
 
 use super::*;
-use crate::queue::test_support::NoClose;
 use crate::queue::runner::PREPARE_WORKFLOW;
+use crate::queue::test_support::NoClose;
 use crate::queue::{
     default_retry_refusal, retry_item, retry_item_after, retry_plan, snapshot, status_json,
-    wait_for_queue, wait_json, Actor, QueueWaitEvent, QueueWaitOptions,
-    QueueWaitOutcome, RetryAction, RetryOutcome, RetryRequest, RunnerStatus,
+    wait_for_queue, wait_json, Actor, QueueWaitEvent, QueueWaitOptions, QueueWaitOutcome,
+    RetryAction, RetryOutcome, RetryRequest, RunnerStatus,
 };
 
 impl Fixture {

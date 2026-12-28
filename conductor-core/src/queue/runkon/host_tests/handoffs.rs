@@ -4,12 +4,12 @@
 //! (#4077), which are handed off the same way.
 
 use super::*;
-use crate::queue::test_support::NoClose;
 use crate::queue::display::display;
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
+use crate::queue::test_support::NoClose;
 use crate::queue::{
-    approve_item, get_item, remove_item, retry_item, snapshot, status_json,
-    QueueStage, RetryRequest, RunnerStatus,
+    approve_item, get_item, remove_item, retry_item, snapshot, status_json, QueueStage,
+    RetryRequest, RunnerStatus,
 };
 use crate::waits::{ResourceWait, Wait};
 

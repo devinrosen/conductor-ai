@@ -4,11 +4,11 @@
 use runkon_pool::PoolKey;
 
 use super::*;
-use crate::queue::test_support::NoClose;
 use crate::queue::runner::{
     MERGE_PREPARED_WORKFLOW, PREPARED_OUTCOME_STEP, PREPARE_AGAIN_MARKER, PREPARE_WORKFLOW,
     SENT_BACK_INPUT,
 };
+use crate::queue::test_support::NoClose;
 use crate::queue::{clear_hold, hold_item, needs_person, retry_item, RetryRequest};
 
 /// Why [`Fixture::sends_back`] sends a PR back, as the item keeps it.

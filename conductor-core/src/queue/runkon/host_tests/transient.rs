@@ -4,9 +4,7 @@
 
 use super::*;
 use crate::queue::test_support::NoClose;
-use crate::queue::{
-    needs_person, retry_item, snapshot, status_json, RetryRequest, RunnerStatus,
-};
+use crate::queue::{needs_person, retry_item, snapshot, status_json, RetryRequest, RunnerStatus};
 use crate::workflow::GH_RETRY_GAVE_UP_MARKER;
 
 /// The reason the failed step gives, which the park keeps.

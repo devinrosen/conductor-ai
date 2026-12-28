@@ -4,13 +4,11 @@
 //! (#4561), and without stopping it again at the same cap.
 
 use super::*;
-use crate::queue::test_support::{assert_recommends_going_on, NoClose};
 use crate::queue::cost::tests::spend;
 use crate::queue::ops::{ItemFilter, SettledQueue};
+use crate::queue::test_support::{assert_recommends_going_on, NoClose};
 use crate::queue::watch::cost_cap::COST_CAP_BY;
-use crate::queue::{
-    retry_item, retry_item_after_at, Actor, RetryAction, RetryPlan, RetryRequest,
-};
+use crate::queue::{retry_item, retry_item_after_at, Actor, RetryAction, RetryPlan, RetryRequest};
 use crate::workflow::{get_workflow_run, StepLimits, WaitingOn};
 
 /// alpha#1 running, whose run cost `cost` so far.
