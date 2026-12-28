@@ -2147,8 +2147,9 @@ the matching suites on the merged head itself (#3980):
 - **Before the acceptance criteria,** `acceptance-checks.sh` runs them with every other check, with
   or without a base merge ([What CI already ran](#what-ci-already-ran), #4364).
 - **After the merge gate and after a resolved conflict,** `merged-suites.sh` runs them alone:
-  `merged-base-suites`, after `merge-prepared`'s `sync-base` clean merge and before `verify` and the
-  squash-merge (#4216), and `resolved-suites`. The rest of this list is about that script.
+  `merged-base-suites`, after `merge-prepared`'s `sync-base` clean merge and its build of the
+  merged head (`merged-build`, #4595), and before `verify` and the squash-merge (#4216), and
+  `resolved-suites`. The rest of this list is about that script.
 - **What matches.** A suite runs when the PR's own diff touches its `paths`, **or** when the
   merge brought in changes under them: the diff to the merged head from the head before the
   branch's first base merge (check-pr-ready's `merged_from`, read from the history) or from the
@@ -3030,9 +3031,11 @@ quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device`
   `run_early` runs `run` and its pass is remembered. An override that ignores `VERIFY_EARLY`, or
   a conductor older than 0.47.0 (it warns), runs `run` before the PR, as before.
 
-**Suites an earlier step of the run passed** (conductor 0.45.0+, #4410). merge-prepared runs
-the `[[test_when]]` suites as `merged-base-suites` (`merged-suites.sh`) and then `verify` on the
-same merged head, with `VERIFY_PASSED_SUITES = "{{suites_passed_record}}"`. merged-suites.sh's
+**Suites an earlier step of the run passed** (conductor 0.45.0+, #4410). merge-prepared builds
+the merged head first (`merged-build`, verify.sh's build stage, #4595; `verify` then reports that
+build as passed on the same clean head without running it again), runs the `[[test_when]]` suites
+as `merged-base-suites` (`merged-suites.sh`) when it built, and then `verify` on the same merged
+head, with `VERIFY_PASSED_SUITES = "{{suites_passed_record}}"`. merged-suites.sh's
 `suites_passed_record` is JSON, `{"run", "step", "head", "suites"}`: the run and the step from
 `CONDUCTOR_WORKFLOW_RUN_ID` and `CONDUCTOR_STEP`, the full head and the names of the suites that
 passed, empty unless the tree is still clean on that head. `verify.sh` passes it on as
