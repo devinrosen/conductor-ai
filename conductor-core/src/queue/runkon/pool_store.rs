@@ -671,6 +671,11 @@ mod tests {
 
         assert!(!pools.is_empty());
         let report = db::statement_report(&log);
-        assert_eq!(specs_and_begins(&log), (1, 1), "{} statements: {report}", log.len());
+        assert_eq!(
+            specs_and_begins(&log),
+            (1, 1),
+            "{} statements: {report}",
+            log.len()
+        );
     }
 }

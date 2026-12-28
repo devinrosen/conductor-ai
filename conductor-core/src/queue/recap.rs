@@ -9,9 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
+use runkon_flow::types::RunSummary;
 use runkon_pool::PoolKey;
 use runkon_queue::{AttemptEnd, RunnerStore};
-use runkon_flow::types::RunSummary;
 use runkon_stats::{interval, run_set_times_of, HistorySource, Interval, StatsOptions};
 use rusqlite::{named_params, Connection};
 use serde::Serialize;

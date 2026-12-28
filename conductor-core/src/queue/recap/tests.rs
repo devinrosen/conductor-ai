@@ -889,18 +889,16 @@ fn run_time_reads_each_runs_summary_once() {
     let stores = Stores::on(&conn).unwrap();
     let rows = stores.rows(&conn).unwrap();
     let counting = CountingHistory::new(history(&stores).unwrap());
-    let run_ms = run_time(
-        &counting,
-        &rows,
-        Interval::new(at(SINCE), at(NOW)),
-        at(NOW),
-    )
-    .unwrap();
+    let run_ms = run_time(&counting, &rows, Interval::new(at(SINCE), at(NOW)), at(NOW)).unwrap();
 
     for id in ["run-inside", "run-edge"] {
         assert_eq!(counting.asked(id), 1, "the summary of {id} is read once");
     }
     // 21:00 to 22:00, and 20:00 to 20:30.
     assert_eq!(run_ms, 90 * 60_000);
-    assert_eq!(run_ms, recap_of(&conn, None).totals.run_ms, "the same answer");
+    assert_eq!(
+        run_ms,
+        recap_of(&conn, None).totals.run_ms,
+        "the same answer"
+    );
 }
