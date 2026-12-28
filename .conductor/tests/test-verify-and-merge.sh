@@ -5485,6 +5485,90 @@ assert_stderr_contains "could not compare the merge of $BASE with git's own"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 rm "$stub/bin/git"
 
+# --- push-base-merge.sh: a renumbered migration (#4539) ---
+
+# migration_sql VERSION TABLE [DROP] — a migration of 64 lines: its version in a comment and a
+# pragma, and a table of 60 columns, without the first DROP of them. Big enough that git's
+# rename detection pairs it with its renumbered copy.
+migration_sql() {
+  local i
+  printf -- '-- Migration %s\n' "$1"
+  printf 'CREATE TABLE %s (\n' "$2"
+  for ((i = 1; i <= 60; i++)); do [ "$i" -le "${3:-0}" ] || echo "  column_$i TEXT,"; done
+  printf '%s\n' '  id TEXT PRIMARY KEY' ');' "PRAGMA user_version = $1;"
+}
+# migration_case — sync_case where feature adds db/migrations/119_mine.sql and the base adds
+# db/migrations/119_base.sql, the same version, besides a conflict in shared.txt. Sets $head to
+# feature's reviewed head.
+migration_case() {
+  sync_case
+  mkdir -p db/migrations
+  migration_sql 119 mine > db/migrations/119_mine.sql
+  git add -A && git commit -q -m "feature: migration 119"
+  review_head
+  git checkout -q main
+  mkdir -p db/migrations
+  migration_sql 119 base > db/migrations/119_base.sql
+  echo base > shared.txt
+  git add -A && git commit -q -m "base: migration 119" && git push -q origin main:release/0.22.2 \
+    && git checkout -q feature || die "migration_case failed"
+}
+# resolve_migration COMMAND — merge origin's base into feature, resolve shared.txt keeping both
+# sides, run COMMAND (what the resolution does to the migrations) and commit.
+resolve_migration() {
+  git fetch -q origin
+  git merge -q --no-commit --no-ff "origin/$BASE" >/dev/null 2>&1
+  echo both > shared.txt
+  eval "$1"
+  git add -A && git commit -q --no-edit || die "resolve_migration failed"
+}
+
+case_begin "push-base-merge: this branch's migration renumbered after the base took its version is pushed, and outside_conflicts names the old and new file (#4539)"
+migration_case
+resolve_migration 'git mv db/migrations/119_mine.sql db/migrations/120_mine.sql
+  migration_sql 120 mine > db/migrations/120_mine.sql'
+run_push_merge
+assert_exit 0
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+assert_jq '.outside_conflicts == "db/migrations/119_mine.sql (renamed to db/migrations/120_mine.sql)"'
+assert_context_contains "db/migrations/119_mine.sql (renamed to db/migrations/120_mine.sql)"
+assert_pushed
+
+case_begin "push-base-merge: still refused: this branch's migration deleted with no new file (#4539)"
+migration_case
+resolve_migration 'git rm -q db/migrations/119_mine.sql'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: db/migrations/119_mine.sql (deleted)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: still refused: a renamed migration that came from the base branch (#4539)"
+migration_case
+resolve_migration 'git mv db/migrations/119_base.sql db/migrations/120_base.sql
+  migration_sql 120 base > db/migrations/120_base.sql'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: db/migrations/119_base.sql (deleted)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: still refused: a renamed migration that loses more than MAX_LOST_LINES lines (#4539)"
+migration_case
+resolve_migration 'git mv db/migrations/119_mine.sql db/migrations/120_mine.sql
+  migration_sql 120 mine 21 > db/migrations/120_mine.sql'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: db/migrations/119_mine.sql (renamed to db/migrations/120_mine.sql, 23 lines)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: still refused: this branch's migration moved to a new file in another folder (#4539)"
+migration_case
+resolve_migration 'mkdir -p db/other && git mv db/migrations/119_mine.sql db/other/120_mine.sql
+  migration_sql 120 mine > db/other/120_mine.sql'
+run_push_merge
+assert_refused
+assert_stderr_contains "removes lines outside the conflicts git reported: db/migrations/119_mine.sql (deleted)"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
 case_begin "hand_changed_files: a failing diff-tree keeps its exit code in BASE_MERGE_ERROR (#4407)"
 hc=$(mktemp -d "${TMPDIR:-/tmp}/hand_changed_case.XXXXXX")
 (

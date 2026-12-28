@@ -1044,7 +1044,9 @@ rereview_after_conflict = "full"   # "resolution" (the default): only what chang
 Either way the reviewers also get `push-base-merge`'s `outside_conflicts`: the files the resolution
 changed outside the conflicts git reported, which they check change by change. A resolution that
 loses more than 20 such lines in one file, or deletes a file outside a conflict, is refused before
-the review (#4407).
+the review (#4407). A file the branch added that the resolution renames within its folder, a
+renumbered migration, is not a deletion: it is listed as `<old> (renamed to <new>)` and refused
+only when more than 20 lines are lost between the two (#4539).
 
 **One fix round.** When that review has a blocking finding, `prepare-merge` calls
 `iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the

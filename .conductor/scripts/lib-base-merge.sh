@@ -39,6 +39,12 @@
 #     conflicted file both parents have loses all its lines outside the conflicts when it goes.
 #   - OUTSIDE_CHANGED: every file changed outside a conflict, with the lines it lost (0 when it
 #     only gained some, or is binary, or new).
+#   - OUTSIDE_RENAMED (#4539): `old<TAB>new<TAB>N` per file this branch added that the merge
+#     renamed, with the lines lost between the two (0 for a binary file). A pair counts when the
+#     old file isn't conflicted and isn't in the base's parent (the second), the new one is in
+#     neither parent and in the same folder, and git's rename detection pairs them: a renumbered
+#     migration. Such a pair is in neither list above; the caller decides how many lost lines
+#     it accepts.
 #   Returns 1 when git can't tell (before 2.38, or not two parents); BASE_MERGE_ERROR says why.
 
 BASE_MERGES=""
@@ -46,6 +52,7 @@ BASE_MERGE_ERROR=""
 HAND_CHANGED_FILES=""
 OUTSIDE_LOST=""
 OUTSIDE_CHANGED=""
+OUTSIDE_RENAMED=""
 
 is_ancestor() {
   local out rc=0
@@ -188,19 +195,76 @@ _outside_count() {
     }' "$4" "${5:-/dev/null}"
 }
 
+# _folder PATH — the folder of PATH, "." for one at the top.
+_folder() {
+  case "$1" in
+    */*) printf '%s' "${1%/*}" ;;
+    *) printf '.' ;;
+  esac
+}
+
+# _outside_renames COMMIT TREE CONFLICTED P1 P2 SCRATCH — the pairs of outside_conflict_changes'
+# OUTSIDE_RENAMED, from git's rename detection between git's merge (TREE) and COMMIT. Sets
+# OUTSIDE_RENAMED, and RENAMED_FROM and RENAMED_TO (the old and new names, one per line), or
+# BASE_MERGE_ERROR and returns 1.
+_outside_renames() {
+  local commit="$1" tree="$2" conflicted="$3" p1="$4" p2="$5" scratch="$6"
+  local nl=$'\n' tab=$'\t' status old new old_name new_name lost binary rc=0
+  RENAMED_FROM=""
+  RENAMED_TO=""
+  git diff-tree -r -z -M --name-status --diff-filter=R "${tree}" "${commit}^{tree}" \
+    > "${scratch}/renames" 2>/dev/null || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    BASE_MERGE_ERROR="git diff-tree exited ${rc}"
+    return 1
+  fi
+  while IFS= read -r -d '' status && IFS= read -r -d '' old && IFS= read -r -d '' new; do
+    case "${status}" in R*) ;; *) continue ;; esac
+    old_name=$(printf '%s' "${old}" | tr '\n' '?')
+    new_name=$(printf '%s' "${new}" | tr '\n' '?')
+    case "${nl}${conflicted}${nl}" in *"${nl}${old_name}${nl}"*) continue ;; esac
+    ! git cat-file -e "${p2}:${old}" 2>/dev/null || continue
+    ! git cat-file -e "${p1}:${new}" 2>/dev/null || continue
+    ! git cat-file -e "${p2}:${new}" 2>/dev/null || continue
+    [ "$(_folder "${old}")" = "$(_folder "${new}")" ] || continue
+    if ! git diff -U0 --no-color --no-ext-diff --no-textconv "${tree}:${old}" "${commit}:${new}" \
+        > "${scratch}/rename_diff" 2>/dev/null; then
+      BASE_MERGE_ERROR="git diff of ${old_name} and ${new_name} failed"
+      return 1
+    fi
+    read -r lost _ binary <<<"$(_outside_count "${p1}" "${p2}" diff /dev/null "${scratch}/rename_diff")"
+    if ! [[ "${lost}" =~ ^[0-9]+$ && "${binary}" =~ ^[01]$ ]]; then
+      BASE_MERGE_ERROR="could not compare ${old_name} with ${new_name}"
+      return 1
+    fi
+    [ "${binary}" -eq 0 ] || lost=0
+    OUTSIDE_RENAMED="${OUTSIDE_RENAMED}${old_name}${tab}${new_name}${tab}${lost}${nl}"
+    RENAMED_FROM="${RENAMED_FROM}${old_name}${nl}"
+    RENAMED_TO="${RENAMED_TO}${new_name}${nl}"
+  done < "${scratch}/renames"
+}
+
 outside_conflict_changes() {
   local parents tree conflicted status path name blob diff lost changed binary
   local nl=$'\n' tab=$'\t' scratch
   OUTSIDE_LOST=""
   OUTSIDE_CHANGED=""
+  OUTSIDE_RENAMED=""
   _merge_of "$1" || return 1
   parents=("${MERGE_PARENTS[@]}")
   tree="${MERGE_TREE}"
   conflicted="${MERGE_CONFLICTED}"
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/outside_conflicts.XXXXXX") || { BASE_MERGE_ERROR="mktemp failed"; return 1; }
+  _outside_renames "$1" "${tree}" "${conflicted}" "${parents[1]}" "${parents[2]}" "${scratch}" \
+    || { rm -rf "${scratch}"; return 1; }
   _merge_diff_z --name-status "$1" > "${scratch}/status" || { rm -rf "${scratch}"; return 1; }
   while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     name=$(printf '%s' "${path}" | tr '\n' '?')
+    # A renamed file of this branch is in OUTSIDE_RENAMED only.
+    case "${status}" in
+      D) case "${nl}${RENAMED_FROM}" in *"${nl}${name}${nl}"*) continue ;; esac ;;
+      A) case "${nl}${RENAMED_TO}" in *"${nl}${name}${nl}"*) continue ;; esac ;;
+    esac
     lost=0 changed=0 binary=0
     blob=/dev/null
     case "${nl}${conflicted}${nl}" in
@@ -254,4 +318,5 @@ outside_conflict_changes() {
   rm -rf "${scratch}"
   OUTSIDE_LOST="${OUTSIDE_LOST%$'\n'}"
   OUTSIDE_CHANGED="${OUTSIDE_CHANGED%$'\n'}"
+  OUTSIDE_RENAMED="${OUTSIDE_RENAMED%$'\n'}"
 }
