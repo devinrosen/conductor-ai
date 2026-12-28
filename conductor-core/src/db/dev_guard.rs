@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use super::migrations::{self, OlderSchema};
-use crate::config::resolve_db_file;
+use crate::config::{default_db_path_in_real_home, resolve_db_file};
 use crate::error::{ConductorError, Result};
 
 /// The environment variable that lets a debug build migrate the real database anyway, when set to
@@ -39,7 +39,7 @@ impl GuardSettings {
     pub(crate) fn from_env() -> Self {
         Self {
             enabled: cfg!(debug_assertions),
-            default_db: dirs::home_dir().map(|home| home.join(".conductor").join("conductor.db")),
+            default_db: default_db_path_in_real_home(),
             allow: allow_from(std::env::var_os(ALLOW_DEV_MIGRATION_VAR)),
         }
     }
