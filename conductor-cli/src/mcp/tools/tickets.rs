@@ -52,6 +52,15 @@ pub(super) fn tool_sync_tickets(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
+    sync_tickets_with(conductor, args, &conductor_core::tickets::LiveFetch)
+}
+
+/// [`tool_sync_tickets`] with `fetch` for the full sync, so a test can sync without `gh`.
+fn sync_tickets_with(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    fetch: &dyn conductor_core::tickets::TicketFetch,
+) -> CallToolResult {
     use conductor_core::issue_source::IssueSourceManager;
     use conductor_core::repo::RepoManager;
     use conductor_core::ticket_source::TicketSource;
@@ -113,49 +122,34 @@ pub(super) fn tool_sync_tickets(
         ));
     }
 
-    // Full-sync path. Heal a GitHub rename first, then re-read the sources so a
+    // Full-sync path. `sync_repo` heals a GitHub rename first, then re-reads the sources so a
     // GitHub source that pointed at the old name syncs under the new one.
-    conductor_core::tickets::heal_github_rename_or_keep(
-        conn,
-        &repo.id,
-        &repo.slug,
-        &repo.remote_url,
-        None,
-    );
-    let sources = match source_mgr.list(&repo.id) {
-        Ok(s) => s,
-        Err(e) => return tool_err(e),
-    };
+    let synced = conductor_core::tickets::sync_repo(conn, config, &repo, fetch);
     let mut total_synced = 0usize;
     let mut total_closed = 0usize;
     let mut errors = Vec::new();
-
-    for source in sources {
-        let ts = match TicketSource::from_issue_source(&source) {
-            Ok(t) => t,
-            Err(e) => {
-                errors.push(e.to_string());
-                continue;
+    for sync in synced {
+        match sync.result {
+            Ok(counts) => {
+                total_synced += counts.synced;
+                total_closed += counts.closed;
             }
-        };
-        let fetch_result = ts.sync(None);
-        match fetch_result {
-            Ok(tickets) => {
-                let (synced, closed) =
-                    syncer.sync_and_close_tickets(&repo.id, &source.source_type, &tickets);
-                total_synced += synced;
-                total_closed += closed;
-            }
-            Err(e) => errors.push(format!("{}: {e}", source.source_type)),
+            Err(e) => errors.push(format!("{}: {e}", sync.source_type)),
         }
     }
+    // Ask the API server to sync the milestones too, so one a release closed leaves the apps at
+    // once rather than after the 5-minute limit.
+    let warn = match conductor_core::milestones::request_sync_if_github(conn, &repo.id) {
+        Ok(_) => String::new(),
+        Err(e) => format!(" Warning: asking for a milestone sync failed: {e}"),
+    };
     if errors.is_empty() {
         tool_ok(format!(
-            "Synced {total_synced} tickets, {total_closed} closed for {repo_slug}."
+            "Synced {total_synced} tickets, {total_closed} closed for {repo_slug}.{warn}"
         ))
     } else {
         let mut msg = format!(
-            "Sync failed for {repo_slug}. Synced {total_synced} tickets, {total_closed} closed."
+            "Sync failed for {repo_slug}. Synced {total_synced} tickets, {total_closed} closed.{warn}"
         );
         for err in errors {
             msg.push_str(&format!("\nerror: {err}"));
@@ -423,6 +417,58 @@ mod tests {
             Some(true),
             "no sources should yield is_error=true"
         );
+    }
+
+    /// The repos a milestone sync was asked for since their last one.
+    fn requested_milestone_syncs(conductor: &Conductor) -> Vec<String> {
+        use conductor_core::milestones::{repos_to_sync, SyncReason};
+        repos_to_sync(&conductor.conn, SyncReason::Requested, chrono::Utc::now()).unwrap()
+    }
+
+    #[test]
+    fn a_full_sync_of_a_github_repo_asks_for_a_milestone_sync() {
+        use conductor_core::issue_source::IssueSourceManager;
+        use conductor_core::repo::RepoManager;
+        use conductor_core::test_helpers::StubTicketFetch;
+
+        let (_f, conductor) = make_test_conductor();
+        let url = "https://github.com/o/gh-repo";
+        let repo = RepoManager::new(&conductor.conn, &conductor.config)
+            .register("gh-repo", "/tmp/gh-repo", url, None)
+            .expect("register repo");
+        let source = r#"{"owner": "o", "repo": "gh-repo"}"#;
+        IssueSourceManager::new(&conductor.conn)
+            .add(&repo.id, "github", source, "gh-repo")
+            .expect("add source");
+        let fetch = StubTicketFetch::default().with_tickets("o/gh-repo", &["1"]);
+
+        let result = sync_tickets_with(&conductor, &args_with("repo", "gh-repo"), &fetch);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert_eq!(text, "Synced 1 tickets, 0 closed for gh-repo.");
+        assert_eq!(requested_milestone_syncs(&conductor), [repo.id]);
+    }
+
+    #[test]
+    fn a_full_sync_of_a_repo_without_github_asks_for_no_milestone_sync() {
+        use conductor_core::issue_source::IssueSourceManager;
+        use conductor_core::repo::RepoManager;
+        use conductor_core::test_helpers::StubTicketFetch;
+
+        let (_f, conductor) = make_test_conductor();
+        let url = "https://github.com/o/jira-repo";
+        let repo = RepoManager::new(&conductor.conn, &conductor.config)
+            .register("jira-repo", "/tmp/jira-repo", url, None)
+            .expect("register repo");
+        let jira = r#"{"jql": "project = X", "url": "https://x.example"}"#;
+        IssueSourceManager::new(&conductor.conn)
+            .add(&repo.id, "jira", jira, "jira-repo")
+            .expect("add source");
+
+        let fetch = StubTicketFetch::default();
+        let result = sync_tickets_with(&conductor, &args_with("repo", "jira-repo"), &fetch);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        assert_eq!(requested_milestone_syncs(&conductor), Vec::<String>::new());
     }
 
     #[test]

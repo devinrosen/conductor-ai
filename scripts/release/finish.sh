@@ -22,6 +22,9 @@
 #      (conductor-pipeline-base-X.Y.Z.tar.gz and its .sha256; missing ones are reported at
 #      the end, not fatal).
 #   2. Close the X.Y.Z milestone (left open, and reported, if it still has open issues).
+#      Right after closing it, `conductor tickets sync <repo>`, which also asks the API server
+#      to sync the milestones, so the apps stop showing it as ready to release at once. A
+#      failed sync is a warning: the server catches up within 5 minutes.
 #   3. For every later `release/*` branch with no `v` tag, fast-forward it to main when it
 #      has no commits of its own (a plain, non-force push). Otherwise print that main needs
 #      merging in; this script never merges or force-pushes.
@@ -560,10 +563,14 @@ else
     gh issue list --repo "$repo" --milestone "$v" --state open
     leftover "milestone $v has $ms_open open issue(s); move them, then close it"
   elif [[ $dry == 1 ]]; then
-    echo "[dry-run] would close milestone $v (#$ms_num)"
+    echo "[dry-run] would close milestone $v (#$ms_num) and run conductor tickets sync ${repo##*/}"
   else
     gh api -X PATCH "repos/$repo/milestones/$ms_num" -f state=closed >/dev/null
     echo "closed milestone $v"
+    # conductor's slug of the repo is its GitHub name.
+    if ! conductor tickets sync "${repo##*/}"; then
+      echo "warning: conductor tickets sync ${repo##*/} failed; the apps may show milestone $v as open for up to 5 minutes"
+    fi
   fi
 fi
 

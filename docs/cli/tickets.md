@@ -8,7 +8,7 @@ Manage tickets
 Usage: conductor tickets <COMMAND>
 
 Commands:
-  sync    Sync tickets from configured sources
+  sync    Sync tickets from configured sources, and ask the API server to sync the milestones of each GitHub repo synced
   list    List cached tickets
   get     Get a single ticket by ID (ULID or issue number)
   link    Link a ticket to a worktree
@@ -26,7 +26,9 @@ Options:
 ## conductor tickets sync
 
 ```text
-Sync tickets from configured sources
+Sync tickets from configured sources, and ask the API server to sync the milestones of each GitHub repo synced
+
+The API server, when one runs, fetches the milestones within seconds; otherwise the next one to start does.
 
 Usage: conductor tickets sync [REPO]
 
@@ -36,7 +38,7 @@ Arguments:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## conductor tickets list

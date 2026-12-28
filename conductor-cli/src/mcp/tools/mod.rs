@@ -316,7 +316,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_sync_tickets",
             "Sync tickets from the configured issue source (GitHub/Jira) for a repo. \
-             When ticket_id is provided, re-fetches only that one ticket without closing others.",
+             When ticket_id is provided, re-fetches only that one ticket without closing others. \
+             A full sync also asks the API server to sync the repo's milestones when it is on GitHub.",
             schema(&[
                 ("repo", "Repo slug", true),
                 (

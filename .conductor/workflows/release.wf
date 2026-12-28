@@ -205,9 +205,12 @@ workflow release {
       }
     }
 
+    // The checklist, after a `conductor tickets sync` of the repo (not in a dry run), which also
+    // asks the API server to sync the milestones, so the apps stop showing this one as ready to
+    // release. A failed sync only warns.
     script release-done {
       run = ".conductor/scripts/release-done"
-      env = { VERSION = "{{release_version}}" PR_NUMBER = "{{release_pr_number}}" PR_URL = "{{release_pr_url}}" MERGE_COMMIT = "{{release_merge_commit}}" DEFAULT_BRANCH = "{{release_default_branch}}" MILESTONE = "{{release_milestone}}" AFTER_MERGE = "{{release_after_merge}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
+      env = { REPO_SLUG = "{{repo_name}}" VERSION = "{{release_version}}" PR_NUMBER = "{{release_pr_number}}" PR_URL = "{{release_pr_url}}" MERGE_COMMIT = "{{release_merge_commit}}" DEFAULT_BRANCH = "{{release_default_branch}}" MILESTONE = "{{release_milestone}}" AFTER_MERGE = "{{release_after_merge}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
     }
   }
 }

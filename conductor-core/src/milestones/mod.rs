@@ -3,7 +3,9 @@
 //!
 //! [`sync_repo`] fetches those of one repo from GitHub and stores them. [`list_milestones`] and
 //! [`milestone_ticket`] read what is stored and never ask GitHub. The API server decides with
-//! [`repos_to_sync`] when to sync, and the queue asks for a sync with [`request_sync`].
+//! [`repos_to_sync`] when to sync. The queue asks for a sync with [`request_sync`] when it merges
+//! an item, and a person's or agent's full ticket sync (`conductor tickets sync` and the MCP tool
+//! `conductor_sync_tickets`) asks with [`request_sync_if_github`].
 //!
 //! This is only for display. What the queue holds and starts comes from `ticket_dependencies` and
 //! the unresolved blockers, which the ticket sync writes ([`crate::tickets`]).
@@ -488,6 +490,25 @@ fn parse_time(time: &Option<String>) -> Option<DateTime<Utc>> {
 /// process, and one that starts later still does it.
 pub fn request_sync(conn: &Connection, repo_id: &str) -> Result<()> {
     store::request(conn, repo_id, Utc::now())
+}
+
+/// [`request_sync`] when the repo's tickets come from GitHub, by the rule of [`repos_to_sync`]:
+/// `true` when it asked. A repo that isn't registered, or whose tickets come from elsewhere, gets
+/// no request.
+///
+/// A person's or agent's full ticket sync calls this, so that a milestone closed by a release
+/// leaves the apps within seconds. The background ticket syncs of the API server, the TUI and the
+/// queue don't: they run often, and would undo [`MAX_AGE`].
+pub fn request_sync_if_github(conn: &Connection, repo_id: &str) -> Result<bool> {
+    let repo = store::repos(conn)?.into_iter().find(|r| r.id == repo_id);
+    let Some(repo) = repo else {
+        return Ok(false);
+    };
+    if github_source_of(conn, &repo)?.is_none() {
+        return Ok(false);
+    }
+    request_sync(conn, repo_id)?;
+    Ok(true)
 }
 
 /// Fetch the open milestones of a repo from GitHub and store them. `true` when a client should
