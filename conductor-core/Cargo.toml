@@ -46,6 +46,8 @@ plist = "1"
 regex-lite = "0.1"
 tempfile = "3"
 sha2 = "0.10"
+# The cursor of `queue wait` (`queue::wait::since`).
+base64 = "0.22"
 getrandom = "0.2"
 flate2 = "1"
 tar = "0.4"

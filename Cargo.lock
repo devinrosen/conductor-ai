@@ -456,6 +456,7 @@ dependencies = [
 name = "conductor-core"
 version = "0.47.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "conductor-core",
  "ctor",
