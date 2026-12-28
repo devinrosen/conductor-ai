@@ -653,7 +653,8 @@ fn format_run_detail(
     // The pool of each running or waiting step (#4189), read once.
     let pools = read_step_pools(conn, steps.iter().any(is_active_step));
     // The stuck signs of the run's steps (#4090), read once.
-    let stuck_signs = conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(conn, &run.id);
+    let stuck_signs =
+        conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(conn, &run.id);
     for step in steps {
         let attempt = attempts
             .get(&step.id)

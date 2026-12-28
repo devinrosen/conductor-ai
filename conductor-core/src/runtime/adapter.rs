@@ -8,11 +8,11 @@ use rusqlite::Connection;
 use std::time::Duration;
 
 use crate::agent::log_parsing::try_recover_running_from_log_at;
-use crate::workflow::stuck_signs::{StuckNotify, StuckWatch};
 use crate::agent::types::LogResult;
 use crate::agent::{AgentManager, AgentRunStatus};
 use crate::db::open_database_compat;
 use crate::error::ConductorError;
+use crate::workflow::stuck_signs::{StuckNotify, StuckWatch};
 
 /// Host adapter that implements both `RunTracker` and `RunEventSink` over SQLite.
 ///

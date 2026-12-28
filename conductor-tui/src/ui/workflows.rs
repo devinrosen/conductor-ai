@@ -850,10 +850,9 @@ fn stuck_sign_text(
     step: &conductor_core::workflow::WorkflowRunStep,
     signs: &[conductor_core::workflow::stuck_signs::StuckSignSeen],
 ) -> Option<String> {
-    let seen: Vec<&str> =
-        conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
-            .map(|s| s.detail.as_str())
-            .collect();
+    let seen: Vec<&str> = conductor_core::workflow::stuck_signs::signs_for_step(signs, &step.id)
+        .map(|s| s.detail.as_str())
+        .collect();
     (!seen.is_empty()).then(|| format!("\u{26a0} {}", seen.join("; ")))
 }
 

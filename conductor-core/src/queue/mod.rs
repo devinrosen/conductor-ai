@@ -88,13 +88,13 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{LiveFetch, RepoSyncSummary, Ticket, TicketFetch, TicketInput, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
 use crate::workflow::step_delay::RunningStep;
+use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::workflow::{
     DelayLevel, LimitSource, StepDelay, StepProgress, WaitGateSummary, WorkflowRunStatus,
 };

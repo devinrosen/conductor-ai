@@ -34,7 +34,6 @@ use super::watch::KnownGateReasons;
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
 };
-use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -49,6 +48,7 @@ use crate::waits::{
     ResourceWait, Wait,
 };
 use crate::workflow::step_delay::{running_steps, RunningStep, StepDelay, StepDelays, StepLimits};
+use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::workflow::{
     waiting_gates_in_tree, waiting_gates_in_trees, GateType, WaitGateSummary, WorkflowRun,
     WorkflowRunStatus,
