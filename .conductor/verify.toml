@@ -58,8 +58,9 @@ conductor-core = "test(/^tool_versions::/) | test(/^pipeline::(ci_steps|after_re
 [path_tests."conductor-server/"]
 conductor-cli = "binary(server)"
 
-# Warm probes (#4194, #4197): verify-acceptance copies the worktree's cargo target/ into a probe
-# worktree before building there, so a probe doesn't compile the workspace from cold.
+# Warm probes (#4194, #4197): verify-acceptance clones the worktree's cargo target/ into a probe
+# worktree before building there, where the file system can clone (probe-copy.sh, #4563), so a
+# probe doesn't compile the workspace from cold. On ext4 nothing is copied.
 [acceptance]
 probe_copy = ["target"]
 

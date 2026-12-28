@@ -16,6 +16,7 @@ mod disk_hold;
 mod failures;
 mod finished_run;
 mod handoffs;
+mod held_runs;
 mod holds;
 mod merged_cleanup;
 mod merges;
