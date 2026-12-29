@@ -79,9 +79,17 @@ The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` 
   starts from `conductor queue recap`.
   It needs the conductor MCP server, or uses the CLI equivalents it lists.
 
+- **`/conductor-report-bug`** (#4599): files one bug report in `devinrosen/conductor-ai` from any
+  account or machine, by the rules in `docs/reporting-bugs.md`. It collects the versions and the
+  evidence, searches open and closed issues and offers a comment on one already filed, checks the
+  title and body with `conductor github check-text` and rewords on a refusal, and posts only after
+  a person's clear yes; with no person to ask, it leaves the files and says where. It files with the
+  label `needs-triage`, or without it when the account can't set labels. It needs an authenticated
+  `gh`.
+
 ## Scope
 
-Session hooks and the `conductor-postmortem`, `conductor-queue-reset` and `conductor-queue-watch` skills. The MCP server is still registered by
+Session hooks and the `conductor-postmortem`, `conductor-queue-reset`, `conductor-queue-watch` and `conductor-report-bug` skills. The MCP server is still registered by
 `conductor setup install`, and the workflow authoring skills (`conductor-workflow-create`,
 `conductor-workflow-update`) stay project-scoped.
 
