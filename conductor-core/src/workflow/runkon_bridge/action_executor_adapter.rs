@@ -667,26 +667,48 @@ impl RkActionExecutorAdapter {
                 schema,
                 || turn_completion::assess(&log_path, &working_dir, tree_clean_before),
                 || {
-                    let session = {
-                        crate::agent::log_parsing::read_log_result(&log_path)
-                            .and_then(|r| r.session_id)
-                            .or_else(|| {
-                                with_conn_best_effort(
-                                    &self.conn,
-                                    &params.name,
-                                    &format!("look up session for run {child_run_id}"),
-                                    |conn| {
-                                        Ok(crate::agent::AgentManager::new(conn)
-                                            .get_run(&child_run_id)?
-                                            .and_then(|r| r.session_id))
-                                    },
-                                )
-                                .flatten()
+                    // The session and the cost it last reported come from the same place:
+                    // the log's last `result` (correction resumes append to it), else the
+                    // row, which still holds the last attempt's metrics here.
+                    let session = crate::agent::log_parsing::read_log_result(&log_path)
+                        .and_then(|r| {
+                            r.session_id.map(|id| turn_completion::ResumableSession {
+                                id,
+                                cost_usd: r.cost_usd,
                             })
-                    };
+                        })
+                        .or_else(|| {
+                            with_conn_best_effort(
+                                &self.conn,
+                                &params.name,
+                                &format!("look up session for run {child_run_id}"),
+                                |conn| {
+                                    Ok(crate::agent::AgentManager::new(conn)
+                                        .get_run(&child_run_id)?
+                                        .and_then(|r| {
+                                            r.session_id.map(|id| {
+                                                turn_completion::ResumableSession {
+                                                    id,
+                                                    cost_usd: r.cost_usd,
+                                                }
+                                            })
+                                        }))
+                                },
+                            )
+                            .flatten()
+                        })?;
                     // A session a human took over interactively (#3163) must not be
                     // resumed headless: `None` makes the step report its unfinished turn.
-                    headless_resumable_session(&self.conn, &params.name, &child_run_id, session)
+                    let id = headless_resumable_session(
+                        &self.conn,
+                        &params.name,
+                        &child_run_id,
+                        Some(session.id),
+                    )?;
+                    Some(turn_completion::ResumableSession {
+                        id,
+                        cost_usd: session.cost_usd,
+                    })
                 },
                 |prompt, session_id| {
                     let effective_runtime = resume_runtime
@@ -724,12 +746,14 @@ impl RkActionExecutorAdapter {
                 .metadata
                 .contains_key(turn_completion::FINISH_TURN_ATTEMPTS)
         {
-            // Runkon summed the metrics across correction attempts; the row only
-            // holds the final attempt's, so write the totals back (best-effort).
+            // Runkon merged the metrics across correction (and finish-turn) attempts: the
+            // cost counts a session once, and turns, duration and tokens are summed per
+            // attempt. The row only holds the final attempt's, so write them back
+            // (best-effort).
             with_conn_best_effort(
                 &self.conn,
                 &params.name,
-                &format!("persist summed correction metrics for run {child_run_id}"),
+                &format!("persist corrected run metrics for run {child_run_id}"),
                 |conn| persist_corrected_run_metrics(conn, &child_run_id, &output.metadata),
             );
         }
@@ -843,8 +867,9 @@ fn finalize_recovered_run(
     )
 }
 
-/// Write the metrics runkon summed across output-correction attempts onto the
-/// step's `agent_runs` row. Missing or unparseable keys leave that column as is.
+/// Write the metrics runkon merged across output-correction attempts onto the
+/// step's `agent_runs` row: each session's cost once, the per-attempt metrics
+/// summed. Missing or unparseable keys leave that column as is.
 fn persist_corrected_run_metrics(
     conn: &rusqlite::Connection,
     run_id: &str,
@@ -1014,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn persist_corrected_run_metrics_writes_summed_totals() {
+    fn persist_corrected_run_metrics_writes_the_reported_totals() {
         let conn = crate::test_helpers::setup_db();
         let mgr = crate::agent::AgentManager::new(&conn);
         let run = mgr.create_run(Some("w1"), "task", None).unwrap();

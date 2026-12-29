@@ -3,7 +3,6 @@ use std::process::{Child, Command};
 use std::thread::JoinHandle;
 
 use conductor_core::error::ConductorError;
-use conductor_core::tickets::TicketInput;
 
 /// A PR number from a bare number (`"123"`), a GitHub PR URL or `owner/repo#N`.
 /// The CLI's `--pr` and MCP's `pr` argument both parse through here.
@@ -238,57 +237,6 @@ pub(crate) fn read_and_maybe_cleanup_prompt_file(path: &str) -> anyhow::Result<S
         }
     }
     Ok(content)
-}
-
-/// Sync issues for a single repo using the given fetch closure, printing results.
-pub(crate) fn sync_repo(
-    syncer: &conductor_core::tickets::TicketSyncer,
-    repo_id: &str,
-    repo_slug: &str,
-    source_type: &str,
-    label: &str,
-    fetch: impl FnOnce() -> Result<Vec<TicketInput>, ConductorError>,
-) {
-    match fetch() {
-        Ok(tickets) => {
-            let synced_ids: Vec<&str> = tickets.iter().map(|t| t.source_id.as_str()).collect();
-            match syncer.upsert_tickets(repo_id, &tickets) {
-                Ok(count) => {
-                    let closed = syncer
-                        .close_missing_tickets(repo_id, source_type, &synced_ids)
-                        .unwrap_or_else(|e| {
-                            eprintln!("  {repo_slug} — warning: close_missing_tickets failed: {e}");
-                            0
-                        });
-                    let merged = syncer
-                        .mark_worktrees_for_closed_tickets(repo_id)
-                        .unwrap_or_else(|e| {
-                            eprintln!(
-                                "  {repo_slug} — warning: mark_worktrees_for_closed_tickets failed: {e}"
-                            );
-                            0
-                        });
-                    print!("  {} — synced {count} {label}", repo_slug);
-                    if count == 0 {
-                        print!(" (no items matched — check issue source configuration)");
-                    }
-                    if closed > 0 {
-                        print!(", {closed} marked closed");
-                    }
-                    if merged > 0 {
-                        print!(", {merged} worktrees merged");
-                    }
-                    println!();
-                }
-                Err(e) => {
-                    eprintln!("  {} — sync failed: {e}", repo_slug);
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("  {} — sync failed: {e}", repo_slug);
-        }
-    }
 }
 
 /// Read a file, or stdin for `-`. `what` names the text in the error ("the PR body").

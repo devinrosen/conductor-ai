@@ -425,7 +425,8 @@ impl<'a> AgentManager<'a> {
 
     /// Overwrite a run's metric columns with the given totals, leaving `None`
     /// fields, `status` and `result_text` untouched. Used to record the metrics
-    /// summed across output-correction attempts.
+    /// runkon merged across output-correction attempts (each session's cost once,
+    /// the per-attempt metrics summed).
     pub fn set_run_metrics(&self, run_id: &str, metrics: &RunMetrics) -> Result<()> {
         self.conn.execute(
             "UPDATE agent_runs \

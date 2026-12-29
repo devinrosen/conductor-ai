@@ -1528,6 +1528,7 @@ mod tests {
             repo_id: "r1".into(),
             repo_slug: "test-repo".into(),
             source_type: "github".into(),
+            step: conductor_core::tickets::SourceStep::Sync,
             result,
         }
     }
@@ -1538,6 +1539,8 @@ mod tests {
             synced: 3,
             added: 1,
             closed: 0,
+            merged: 0,
+            warnings: Vec::new(),
         };
         match source_sync_action(&source_sync(Ok(counts))) {
             Action::TicketSyncComplete { repo_slug, count } => {
