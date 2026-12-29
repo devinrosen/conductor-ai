@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::Extension;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateA
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
 use conductor_core::queue::{run_wait_for_with, QueueReads, RunPage};
 use conductor_core::repo::RepoManager;
+use conductor_core::server_keys::Access;
 use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::stuck_signs::StuckSignSeen;
 use conductor_core::workflow::{
@@ -1102,7 +1104,7 @@ pub struct DismissRunQuery {
     ),
     responses(
         (status = 200, description = "The run is dismissed (`status` is `dismissed`), or no longer dismissed (`undismissed`)", body = RunActionResponse),
-        (status = 400, description = "Not called from localhost, or a malformed query string", body = ErrorResponse),
+        (status = 400, description = "Without a server key, not called from localhost, or a malformed query string", body = ErrorResponse),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the run hasn't ended (it is pending, running, waiting or cancelling; `code` is `run_not_dismissable`)", body = ErrorResponse),
         (status = 500, description = "An internal error", body = ErrorResponse),
@@ -1117,14 +1119,16 @@ pub struct DismissRunQuery {
 /// The run keeps its status and history, and a dismissed run can't be resumed until the
 /// dismissal is undone. `undo=true` clears the flag, in any status.
 ///
-/// Only requests from localhost are accepted.
+/// Without a server key, only requests from localhost are accepted. With one, a key in use
+/// may call it from any machine.
 pub async fn dismiss_workflow_run(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<DismissRunQuery>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
-    super::ensure_loopback(peer, "dismissing a run")?;
+    super::ensure_local_without_key(caller.as_deref(), peer, "dismissing a run")?;
     let undo = query.undo.unwrap_or(false);
     let db = state.db.lock().await;
 
@@ -1281,7 +1285,7 @@ pub async fn resume_workflow_endpoint(
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
         (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
-        (status = 400, description = "Not called from localhost, or the body is not valid JSON", body = ErrorResponse),
+        (status = 400, description = "Without a server key, not called from localhost, or the body is not valid JSON", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
@@ -1296,14 +1300,16 @@ pub async fn resume_workflow_endpoint(
 /// The body names the gate by its step ID, so an answer can't land on a later gate, and the
 /// first answer to a gate is kept.
 ///
-/// Only requests from localhost are accepted.
+/// Without a server key, only requests from localhost are accepted. With one, a key in use
+/// may call it from any machine.
 pub async fn approve_gate(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<GateActionRequest>,
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
-    super::ensure_loopback(peer, "gate approval")?;
+    super::ensure_local_without_key(caller.as_deref(), peer, "gate approval")?;
     let db = state.db.lock().await;
 
     let approved_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
@@ -1344,7 +1350,7 @@ pub async fn approve_gate(
     ),
     responses(
         (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
-        (status = 400, description = "Not called from localhost", body = ErrorResponse),
+        (status = 400, description = "Without a server key, not called from localhost", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
         (status = 422, description = "Malformed request body, or one without a `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now); the gate is still waiting", body = ErrorResponse),
@@ -1358,14 +1364,16 @@ pub async fn approve_gate(
 /// The body names the gate by its step ID, so an answer can't land on a later gate, and the
 /// first answer to a gate is kept.
 ///
-/// Only requests from localhost are accepted.
+/// Without a server key, only requests from localhost are accepted. With one, a key in use
+/// may call it from any machine.
 pub async fn reject_gate(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    caller: Option<Extension<Access>>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
-    super::ensure_loopback(peer, "gate rejection")?;
+    super::ensure_local_without_key(caller.as_deref(), peer, "gate rejection")?;
     // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
     // clients send an empty body with `Content-Type: application/json`. An empty body names no
     // gate, so it gets the refusal that names the waiting one.

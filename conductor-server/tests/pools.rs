@@ -1113,3 +1113,81 @@ async fn a_server_that_never_had_a_key_answers_as_before() {
         assert_eq!(response.status(), expected, "{method} {path}");
     }
 }
+
+/// `method path` with `body` from another machine, with `auth` as the `Authorization`.
+async fn ask_from_another_machine(
+    app: &Router,
+    method: &Method,
+    path: &str,
+    body: &Value,
+    auth: &str,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header("host", "localhost:3000")
+        .header("content-type", "application/json")
+        .header("authorization", auth)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(other));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// On a server with keys "localhost only" is gone: a person key sets and resets a pool's size and
+/// assigns a pool from another machine. A machine key may not, from anywhere.
+#[tokio::test]
+async fn a_person_key_sets_a_pool_size_and_assigns_a_pool_from_another_machine() {
+    let db = Db::new();
+    let person = format!("Bearer {}", db.make_key("iPhone"));
+    let machine = format!(
+        "Bearer {}",
+        conductor_core::test_helpers::make_machine_key(&db.state.db_path, "Build PC")
+    );
+    let app = db.app(3000, &[], None);
+    let size = json!({"capacity": 3});
+    let assignment = json!({"workflow": "review-pr", "pool": "agent"});
+
+    let refused = json!({
+        "code": "role_not_allowed",
+        "message": "The key \"Build PC\" can only read. Use a person key for this.",
+        "ids": [],
+        "error": "The key \"Build PC\" can only read. Use a person key for this.",
+    });
+    for (method, path, body) in [
+        (Method::PUT, AGENT, &size),
+        (Method::DELETE, AGENT, &size),
+        (Method::PUT, ASSIGNMENTS, &assignment),
+    ] {
+        let (status, reply) = ask_from_another_machine(&app, &method, path, body, &machine).await;
+        assert_eq!(status, 403, "{method} {path}: {reply}");
+        assert_eq!(reply, refused, "{method} {path}");
+    }
+    assert_eq!(db.agent_places(), 1);
+    assert_eq!(db.review_pool(), None);
+
+    let (status, reply) = ask_from_another_machine(&app, &Method::PUT, AGENT, &size, &person).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["pools"][0]["capacity"], 3);
+    assert_eq!(db.agent_places(), 3);
+
+    let (status, reply) =
+        ask_from_another_machine(&app, &Method::DELETE, AGENT, &size, &person).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(db.agent_places(), 2);
+
+    let (status, reply) =
+        ask_from_another_machine(&app, &Method::PUT, ASSIGNMENTS, &assignment, &person).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(db.review_pool().as_deref(), Some("agent"));
+
+    // A machine key reads the pools from another machine.
+    let (status, reply) =
+        ask_from_another_machine(&app, &Method::GET, "/api/pools", &Value::Null, &machine).await;
+    assert_eq!(status, 200, "{reply}");
+}

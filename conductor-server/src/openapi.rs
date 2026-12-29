@@ -22,7 +22,7 @@ use conductor_core::workflow::{
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
-use crate::api_docs::LOCALHOST_ONLY;
+use crate::api_docs::{LOCALHOST_ONLY, ROLE};
 
 /// The introduction of the document: who may call the API, and what errors look like.
 const DESCRIPTION: &str = "\
@@ -36,11 +36,15 @@ token`, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts. T
 serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
 or Caddy in front of it.
 
+**Roles.** A key has a role. A `person` key may call every route. A `machine` key may only read: \
+any method but GET and HEAD gets a 403 with the code `role_not_allowed`. `x-role` names the role \
+an operation needs: `machine` for one that either kind of key may call, `person` for one only a \
+person key may. `GET /api/caller` says which key the caller holds.
+
 **Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
-from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
-localhost, so the requests it forwards are accepted. The operations that change the queue \
-(under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has never had a \
-key: with one, a request that brings a key in use may come from any machine.
+from another machine, but only while the server has never had a key. A proxy on this machine, \
+such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. \
+With a key, a request that brings a key in use may come from any machine.
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
@@ -76,12 +80,15 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
         title = "Conductor API",
         description = DESCRIPTION
     ),
-    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes, &OldRoutes),
+    // `Roles` last: it marks every operation, also those the others add.
+    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes, &OldRoutes, &Roles),
     paths(
         // Health
         crate::routes::health::health,
         // SSE events
         crate::routes::events::event_stream,
+        // Who is calling
+        crate::routes::caller::get_caller,
         // Repos
         crate::routes::repos::list_repos,
         // Worktrees
@@ -188,6 +195,74 @@ impl Modify for BearerAuth {
             "bearerAuth",
             Vec::<String>::new(),
         )]);
+    }
+}
+
+/// Marks each operation but `/health`'s with the role it needs ([`ROLE`]): `machine` for a `get`,
+/// which either kind of key may call, and `person` for any other method, whose 403 then lists
+/// `role_not_allowed`. The rule is the key check's, in front of every route ([`crate::auth`]).
+struct Roles;
+
+/// The role an operation of `method` (in lower case) needs.
+fn role_for(method: &str) -> conductor_core::server_keys::KeyRole {
+    use conductor_core::server_keys::KeyRole;
+    if method == "get" {
+        KeyRole::Machine
+    } else {
+        KeyRole::Person
+    }
+}
+
+/// What a 403 of a change says about a `machine` key.
+const ROLE_REFUSAL: &str = "a `machine` key (`role_not_allowed`)";
+
+impl Modify for Roles {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for (path, item) in openapi.paths.paths.iter_mut() {
+            if path == "/health" {
+                continue;
+            }
+            for (method, operation) in operations_of(item) {
+                let role = role_for(method);
+                let mark = ExtensionsBuilder::new().add(ROLE, role.name()).build();
+                operation
+                    .extensions
+                    .get_or_insert_with(Default::default)
+                    .merge(mark);
+                if role == conductor_core::server_keys::KeyRole::Machine {
+                    continue;
+                }
+                let responses = &mut operation.responses.responses;
+                match responses.get_mut("403") {
+                    Some(RefOr::T(forbidden)) => {
+                        let said = forbidden.description.trim_end_matches('.');
+                        forbidden.description = format!("{said}, or {ROLE_REFUSAL}");
+                    }
+                    Some(RefOr::Ref(_)) => {}
+                    None => {
+                        let forbidden = utoipa::openapi::ResponseBuilder::new()
+                            .description(capitalized(ROLE_REFUSAL))
+                            .content(
+                                "application/json",
+                                utoipa::openapi::ContentBuilder::new()
+                                    .schema(Some(Ref::from_schema_name("ErrorResponse")))
+                                    .build(),
+                            )
+                            .build();
+                        responses.insert("403".to_string(), RefOr::T(forbidden));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

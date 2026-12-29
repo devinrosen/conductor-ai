@@ -234,11 +234,23 @@ impl TestDb {
 /// A person key named `name` in the database file `db`, made as `conductor server key create`
 /// makes it. Returns the secret.
 pub fn make_person_key(db: &Path, name: &str) -> String {
+    make_key(db, name, crate::server_keys::KeyRole::Person)
+}
+
+/// A machine key named `name` in the database file `db`. The first key in use must be a person
+/// key, so make one of those first. Returns the secret.
+pub fn make_machine_key(db: &Path, name: &str) -> String {
+    make_key(db, name, crate::server_keys::KeyRole::Machine)
+}
+
+/// A key named `name` with `role` in the database file `db`, made as `conductor server key
+/// create` makes it. Returns the secret.
+pub fn make_key(db: &Path, name: &str, role: crate::server_keys::KeyRole) -> String {
     let conn = db::open_database(db).unwrap();
     crate::server_keys::create(
         &conn,
         name,
-        crate::server_keys::KeyRole::Person,
+        role,
         &crate::queue::Caller::person(),
         chrono::Utc::now(),
     )

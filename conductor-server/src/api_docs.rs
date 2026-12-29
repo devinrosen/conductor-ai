@@ -10,8 +10,6 @@ use utoipa::OpenApi;
 
 use crate::error::{NO_SUCH_ROUTE, STATUS_CODES};
 use crate::openapi::ApiDoc;
-use crate::queue_routes;
-use crate::routes::tickets;
 
 /// The command that writes both files.
 pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
@@ -20,8 +18,13 @@ pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
 /// it out of date.
 const PLACEHOLDER_VERSION: &str = "unversioned";
 
-/// The extension that marks an operation that accepts only requests from localhost.
+/// The extension that marks an operation that accepts only requests from localhost, on a server
+/// that never had a key.
 pub const LOCALHOST_ONLY: &str = "x-localhost-only";
+
+/// The extension that names the role an operation needs: `machine` for one that either kind of
+/// key may call, `person` for one only a person key may. `/health` has none.
+pub const ROLE: &str = "x-role";
 
 /// The committed files, as `(path, content)`.
 pub fn generated_files() -> [(PathBuf, String); 2] {
@@ -81,18 +84,22 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
          The routes of `conductor server run`. Parameters, bodies and errors are in \
          [openapi.json](openapi.json). Both files are generated with `{REGENERATE}`.\n\
          \n\
-         - **No login:** anyone who can reach the server's port can call the API while the server \
-         has never had a server key. Once it has had one, every route but `/health` needs a key \
-         in use (`Authorization: Bearer <key>`). By default the server listens on 127.0.0.1 only.\n\
-         - **Localhost only:** the route refuses a request whose connection comes from another \
-         machine. A proxy on the same machine, such as `tailscale serve`, connects from \
-         localhost, so the requests it forwards are accepted.\n\
-         - **Localhost only without a key:** the same while the server has never had a key. Once \
-         it has one (`conductor server key create <name>`), a request that brings a key in use may \
+         - **No login until the first key:** anyone who can reach the server's port can call the \
+         API while the server has never had a server key. By default the server listens on \
+         127.0.0.1 only.\n\
+         - **A key:** once the server has had one (`conductor server key create <name>`), every \
+         route but `/health` needs a key in use (`Authorization: Bearer <key>`).\n\
+         - **Role:** a `person` key may call every route. A `machine` key may only read (`GET`), \
+         and gets a 403 with the code `role_not_allowed` on any other method. `GET /api/caller` \
+         says which key a caller holds.\n\
+         - **Without a key:** who may call the route while the server has never had a key. \
+         **Localhost only** refuses a request whose connection comes from another machine; a \
+         proxy on the same machine, such as `tailscale serve`, connects from localhost, so the \
+         requests it forwards are accepted. With a key, a request that brings a key in use may \
          come from any machine.\n\
          \n\
-         | Method | Path | What it does | Effect | Who may call it |\n\
-         |---|---|---|---|---|\n"
+         | Method | Path | What it does | Effect | Role | Without a key |\n\
+         |---|---|---|---|---|---|\n"
     );
     let doc = to_value(openapi);
     for op in operations(&doc) {
@@ -102,16 +109,19 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
         } else {
             "**changes**"
         };
+        let role = match op.value[ROLE].as_str() {
+            Some("machine") => "`machine` or `person`",
+            Some("person") => "`person`",
+            _ => "no key",
+        };
         let callers = if op.value[LOCALHOST_ONLY] != true {
             "anyone who can reach the server"
-        } else if op.path.starts_with(queue_routes::LIST) || op.path == tickets::SYNC {
-            "**localhost only** without a key"
         } else {
             "**localhost only**"
         };
         writeln!(
             out,
-            "| {} | `{}` | {} | {effect} | {callers} |",
+            "| {} | `{}` | {} | {effect} | {role} | {callers} |",
             op.method.to_uppercase(),
             op.path,
             summary.replace('|', "\\|"),
@@ -233,18 +243,62 @@ mod tests {
         };
         let read = row("| GET | `/api/repos` |");
         assert!(
-            read.ends_with("| reads | anyone who can reach the server |"),
+            read.ends_with(
+                "| reads | `machine` or `person` | anyone who can reach the server |"
+            ),
             "{read}"
         );
         let local = row("| POST | `/api/workflows/runs/{id}/gate/approve` |");
         assert!(
-            local.ends_with("| **changes** | **localhost only** |"),
+            local.ends_with("| **changes** | `person` | **localhost only** |"),
             "{local}"
         );
         let queue = row("| PUT | `/api/queue/pause` |");
         assert!(
-            queue.ends_with("| **changes** | **localhost only** without a key |"),
+            queue.ends_with("| **changes** | `person` | **localhost only** |"),
             "{queue}"
         );
+        let push = row("| POST | `/api/push/devices` |");
+        assert!(
+            push.ends_with("| **changes** | `person` | anyone who can reach the server |"),
+            "{push}"
+        );
+        let health = row("| GET | `/health` |");
+        assert!(
+            health.ends_with("| reads | no key | anyone who can reach the server |"),
+            "{health}"
+        );
+    }
+
+    /// Every operation but `/health`'s names the role it needs, by its method: the rule of the
+    /// key check in front of every route. A change also lists `role_not_allowed` under its 403.
+    #[test]
+    fn every_operation_names_the_role_its_method_needs() {
+        let doc = to_value(&ApiDoc::openapi());
+        let mut checked = 0;
+        for op in operations(&doc) {
+            let name = format!("{} {}", op.method, op.path);
+            if op.path == "/health" {
+                assert!(op.value.get(ROLE).is_none(), "{name}");
+                continue;
+            }
+            let expected = if op.method == "get" {
+                "machine"
+            } else {
+                "person"
+            };
+            assert_eq!(op.value[ROLE], expected, "{name}");
+            let forbidden = &op.value["responses"]["403"];
+            if op.method != "get" {
+                let said = forbidden["description"].as_str().unwrap_or_default();
+                assert!(said.contains("`role_not_allowed`"), "{name}: {said}");
+                assert!(
+                    forbidden["content"]["application/json"]["schema"]["$ref"].is_string(),
+                    "{name}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }
