@@ -1,3 +1,4 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ pub use runkon_runtimes::config::RuntimeConfig;
 /// so the portable runtime crate stays vendor-neutral. Convert to the opaque
 /// [`runkon_runtimes::permission::PermissionMode`] via
 /// [`Self::to_runtime_permission_mode`] when constructing a `RuntimeRequest`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentPermissionMode {
     /// `--enable-auto-mode` (may prompt for permissions in headless agents).
@@ -90,7 +91,7 @@ impl AgentPermissionMode {
 }
 
 /// Controls whether the TUI offers the workflow picker after creating a worktree from a ticket.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoStartAgent {
     /// Offer the workflow picker after creating a worktree (default)
@@ -112,7 +113,7 @@ impl AutoStartAgent {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NotificationConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -142,7 +143,7 @@ pub struct NotificationConfig {
 
 /// `[notifications.apns]`: the APNs token key the API server signs its pushes with, and the app
 /// they go to. Keep the key file outside any repo; only its path is in the config.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApnsConfig {
     /// The `.p8` token key downloaded from the Apple developer account.
     pub key_path: PathBuf,
@@ -174,7 +175,7 @@ impl Default for NotificationConfig {
 /// `[notifications.session_idle]`: when an interactive session that finished a turn
 /// notifies. Hooks choose `session.idle` with their own `on` filter; there is no
 /// separate on/off switch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionIdleNotificationConfig {
     /// Seconds a session must stay idle before `session.idle` fires. `0` fires immediately.
     #[serde(default = "default_session_idle_delay_secs")]
@@ -193,7 +194,7 @@ impl Default for SessionIdleNotificationConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkflowNotificationConfig {
     #[serde(default)]
     pub on_success: bool,
@@ -237,7 +238,7 @@ impl Default for WorkflowNotificationConfig {
 /// headers = { Authorization = "$CONDUCTOR_HOOK_TOKEN" }
 /// timeout_ms = 5000
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct HookConfig {
     /// Glob pattern for event names, e.g. `"*"`, `"workflow_run.*"`, `"gate.waiting"`.
     pub on: String,
@@ -371,14 +372,14 @@ pub fn hooks_as_runkon(hooks: &[HookConfig]) -> Vec<runkon_notify::HookConfig> {
 }
 
 /// Top-level `[notify]` section containing user-configured notification hooks.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct NotifyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
 }
 
 /// Per-agent execution settings (global, not per-run).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentsConfig {
     /// Seconds without JSONL output before the agent run is marked failed with
     /// `stall_timeout`. When unset, falls back to
@@ -457,18 +458,35 @@ impl AgentsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// `~/.conductor/config.toml`: the settings of this machine's conductor, which every
+/// conductor binary reads (the CLI, the TUI, the MCP server and the API server). Every table
+/// is optional, and a key left out takes its default. `CONDUCTOR_HOME` moves the file with the
+/// rest of the conductor home.
+///
+/// A table without a fixed list of keys accepts an unknown key, which conductor ignores; the
+/// tables that refuse one (`[queue.priority]`, `[queue.watch_modes.<name>]`) say so. Some rules
+/// go across keys and stay in the reader, such as `[queue] stall_min_samples` at most
+/// `stall_max_samples` and the queue's own pools in `[queue.pools]`: `conductor` names the key
+/// when it reads the file. Its JSON Schema is `conductor pipeline schema config`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(transform = add_refused_web_section)]
 pub struct Config {
+    /// `[general]`: workspaces, ticket sync, agent runs and the TUI's choices.
     #[serde(default)]
     pub general: GeneralConfig,
+    /// `[defaults]`: the default branch and the worktree name prefixes.
     #[serde(default)]
     pub defaults: DefaultsConfig,
+    /// `[github]`: GitHub App identities that post as a bot.
     #[serde(default)]
     pub github: GitHubSettings,
+    /// `[notifications]`: idle notices, deep links and Apple push.
     #[serde(default)]
     pub notifications: NotificationConfig,
+    /// `[notify]`: the notification hooks, `[[notify.hooks]]` (see `docs/notification-hooks.md`).
     #[serde(default)]
     pub notify: NotifyConfig,
+    /// `[agents]`: limits of every agent run.
     #[serde(default)]
     pub agents: AgentsConfig,
     /// `[sessions]`: launching interactive Claude Code sessions in tmux (RFC 021).
@@ -483,14 +501,72 @@ pub struct Config {
     /// `[server]`: the API server, `conductor server run`.
     #[serde(default)]
     pub server: ServerConfig,
-    /// Named runtime configurations for non-Claude agent runtimes (RFC 007).
-    /// The built-in "claude" runtime does not require an entry here.
+    /// `[runtimes.<name>]`: named runtime configurations for non-Claude agent runtimes (RFC
+    /// 007). The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[schemars(with = "HashMap<String, RuntimeConfigSchema>")]
     pub runtimes: HashMap<String, RuntimeConfig>,
     /// `[repos.<slug>]`: the user's own per-repo settings, such as whether to run the
     /// `[[notify.hooks]]` a repo commits (see `docs/notification-hooks.md`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub repos: HashMap<String, RepoUserSettings>,
+}
+
+/// `[web]` in the schema of `config.toml`: the section of an older conductor, now `[server]`,
+/// which [`refuse_old_server_section`] refuses when it has a setting. Empty, or with only
+/// `[web.push]`, it loads with a warning.
+fn add_refused_web_section(schema: &mut schemars::Schema) {
+    let web = serde_json::json!({
+        "description": "Refused: the [web] section of conductor before 0.42 is now [server]. \
+            Move its settings there. An empty [web], or one with only [web.push], loads with a \
+            warning and can be removed.",
+        "deprecated": true,
+        "type": "object",
+        "properties": { "push": { "description": "No longer used: can be removed." } },
+        "additionalProperties": false,
+    });
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.insert("web".to_string(), web);
+    }
+}
+
+/// The schema of a `[runtimes.<name>]` table: the keys of [`RuntimeConfig`], which comes from
+/// runkon-runtimes. Only its schema is used; the reader is `RuntimeConfig` itself, which ignores
+/// an unknown key, so this accepts one too.
+#[derive(JsonSchema)]
+#[schemars(rename = "RuntimeConfig")]
+#[allow(dead_code)] // never built: only its schema is used
+struct RuntimeConfigSchema {
+    /// `"cli"`, `"api"`, `"script"` or `"claude"`. Defaults to `"cli"`.
+    #[serde(rename = "type")]
+    runtime_type: Option<String>,
+    /// For `"cli"`: binary name (e.g. `"gemini"`). Must be on `PATH`.
+    binary: Option<String>,
+    /// For `"cli"`: arg template. `{{prompt}}` and `{{model}}` are substituted.
+    args: Option<Vec<String>>,
+    /// For `"cli"`: how to pass the prompt, `"arg"` (default) or `"stdin"`.
+    prompt_via: Option<String>,
+    /// Default model ID passed as `{{model}}`. Overridden by agent frontmatter `model:`.
+    default_model: Option<String>,
+    /// Dot-path into JSON stdout to extract the result text (e.g. `"response"`).
+    result_field: Option<String>,
+    /// Dot-path into JSON stdout to extract the total token count.
+    token_fields: Option<String>,
+    /// For `"api"`: the name of the environment variable that holds the API key (never the key).
+    api_key_env: Option<String>,
+    /// For `"script"`: the shell command to run.
+    command: Option<String>,
+    /// For `"script"`: the name of the environment variable that carries the prompt to
+    /// `command`. Defaults to `FLOW_PROMPT`. A shell variable name.
+    prompt_env: Option<String>,
+    /// Environment variables added to the spawned subprocess's environment; these win on
+    /// conflict.
+    env: Option<HashMap<String, String>>,
+    /// When non-empty, agent frontmatter `model:` must be one of these values.
+    supported_models: Option<Vec<String>>,
 }
 
 /// `[server]` in `~/.conductor/config.toml`: the API server, which reads it when it starts. Until
@@ -502,7 +578,7 @@ pub struct Config {
 /// tailscale_hosts = false
 /// slow_request_ms = 500
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServerConfig {
     /// More host names under which the pool routes (`/api/pools`) answer, such as a proxy's or a
     /// custom name. Always allowed: `localhost`, `127.0.0.1`, `[::1]`, the address the server is
@@ -579,7 +655,7 @@ impl ServerConfig {
 /// review = 1
 /// max_wait = "10m"
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RepoUserSettings {
     /// Run the `[[notify.hooks]]` this repo commits to its default branch's
     /// `.conductor/config.toml`. Off unless set here.
@@ -623,7 +699,7 @@ pub struct RepoUserSettings {
 }
 
 /// `[repos.<slug>.queue]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RepoQueueSettings {
     /// `[repos.<slug>.queue.priority]`: the ranks of this repo's pool waiters (#4227), key by key
     /// over `[queue.priority]`.
@@ -644,19 +720,29 @@ pub struct RepoQueueSettings {
 /// implement = 3   # a ticket run before its PR, and ready checks
 /// max_wait = "30m"  # a waiter older than this moves up one rank; "0" turns it off
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PriorityConfig {
+    /// The rank, 0-9, of the merge phase: verify-and-merge, merge-prepared. Default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9))]
     pub merge: Option<u8>,
+    /// The rank, 0-9, of prepare-merge. Default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9))]
     pub prepare: Option<u8>,
+    /// The rank, 0-9, of a ticket run once its PR is open, and of iterate-pr. Default 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9))]
     pub review: Option<u8>,
+    /// The rank, 0-9, of a ticket run before its PR, and of ready checks. Default 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9))]
     pub implement: Option<u8>,
-    /// `"0"` or a whole number with `s`, `m` or `h`.
+    /// A waiter older than this moves up one rank: `"0"` (off) or a whole number with `s`, `m`
+    /// or `h`, such as `"30m"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = crate::queue::priority::MAX_WAIT_PATTERN))]
     pub max_wait: Option<String>,
 }
 
@@ -779,7 +865,7 @@ impl Config {
 /// workflow = "review-pr"
 /// pool = "agent"
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct QueueConfig {
     /// Most agent steps of queued ticket runs going at once. A run gives its slot back between its
     /// agent steps and while it waits at a human gate, and waits for a free one when it needs it
@@ -816,27 +902,35 @@ pub struct QueueConfig {
     /// A running step is `slow` once it takes longer than the p95 of its recent runs times this
     /// (#4003, [`crate::workflow::step_delay`]).
     #[serde(default = "default_stall_margin")]
+    #[schemars(range(min = 1.0))]
     pub stall_margin: f64,
     /// A step's limit is never below this. An agent step past its limit that made no progress for
     /// this long is `stalled`, and so is a script step that reported progress and then printed
     /// nothing for this long (#4123).
     #[serde(default = "default_stall_floor_minutes")]
+    #[schemars(range(min = 1))]
     pub stall_floor_minutes: u32,
     /// Only runs that started in this many days count toward a step's usual time.
     #[serde(default = "default_stall_window_days")]
+    #[schemars(range(min = 1))]
     pub stall_window_days: u32,
     /// At most this many of a step's latest runs count.
     #[serde(default = "default_stall_max_samples")]
+    #[schemars(range(min = 1))]
     pub stall_max_samples: u32,
     /// With fewer runs than this in its repo, a step is compared with its runs in all repos; with
-    /// fewer there too, `stall_default_minutes` applies.
+    /// fewer there too, `stall_default_minutes` applies. At most `stall_max_samples`, a rule the
+    /// reader checks.
     #[serde(default = "default_stall_min_samples")]
+    #[schemars(range(min = 1))]
     pub stall_min_samples: u32,
     /// The limit of a step with too little history.
     #[serde(default = "default_stall_default_minutes")]
+    #[schemars(range(min = 1))]
     pub stall_default_minutes: u32,
     /// `queue wait` reports a step that stays stalled again after this long.
     #[serde(default = "default_stall_repeat_minutes")]
+    #[schemars(range(min = 1))]
     pub stall_repeat_minutes: u32,
     /// `[[queue.pool_assignments]]`: which pool a workflow's runs take their places in (#4086),
     /// instead of the built-in one. Each entry has a `workflow` (or `*`), a `pool` (or `none`),
@@ -1015,7 +1109,7 @@ impl Default for QueueConfig {
 /// default_run_cost_usd = 5.0
 /// default_run_minutes = 60
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UsageConfig {
     /// Run a minimal `claude -p` probe when the latest reading is older than
     /// `probe_after_secs`. `conductor usage --refresh` probes regardless.
@@ -1125,7 +1219,7 @@ impl Default for UsageConfig {
 ///
 /// Templates use `{{var}}` placeholders: `key`, `title`, `url`, `source`, `branch`,
 /// `base`, `worktree_path`. A repo's `.conductor/config.toml` `[sessions]` overrides them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionsConfig {
     /// Name of the tmux session that holds the launched windows.
     #[serde(default = "default_tmux_session")]
@@ -1157,7 +1251,7 @@ impl Default for SessionsConfig {
 /// Supports a single `[github.app]` identity (original) and a named map
 /// `[github.apps.<name>]` for multiple bot identities. Both forms can coexist;
 /// named apps take precedence when looked up by name.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GitHubSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<GitHubAppConfig>,
@@ -1179,7 +1273,7 @@ pub struct GitHubSettings {
 /// The `client_id` (found on the GitHub App settings page) is used as the JWT
 /// `iss` claim. Newer GitHub Apps require it; older apps can omit it and
 /// `app_id` will be used as a fallback.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GitHubAppConfig {
     pub app_id: u64,
     /// Client ID from the GitHub App settings page (e.g. "Iv23li...").
@@ -1191,12 +1285,16 @@ pub struct GitHubAppConfig {
     /// Deprecated: installation IDs are now discovered automatically per owner.
     /// If set, this field is ignored and a deprecation warning is logged at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("deprecated" = true))]
     pub installation_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GeneralConfig {
+    /// Where conductor creates worktrees: `<workspace_root>/<repo-slug>/<worktree-slug>`. Default
+    /// `~/.conductor/workspaces`, in the conductor home.
     #[serde(default = "default_workspace_root")]
+    #[schemars(default = "schema_default_workspace_root")]
     pub workspace_root: PathBuf,
     /// Minutes between the timed ticket syncs of every repo; 15 by default, and 0 turns the
     /// timer off. The API server runs the timer; the TUI's runs only while no server runs on
@@ -1261,7 +1359,7 @@ pub struct GeneralConfig {
     pub default_runtime: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DefaultsConfig {
     #[serde(default = "default_branch")]
     pub default_branch: String,
@@ -1273,6 +1371,11 @@ pub struct DefaultsConfig {
 
 fn default_workspace_root() -> PathBuf {
     conductor_dir().join("workspaces")
+}
+
+/// The default of `[general] workspace_root` as the schema shows it: not this machine's path.
+fn schema_default_workspace_root() -> &'static str {
+    "~/.conductor/workspaces"
 }
 
 fn default_sync_interval() -> u32 {
@@ -1812,15 +1915,33 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
         return Ok(Config::default());
     }
     let contents = std::fs::read_to_string(path)?;
+    let mut config = parse_config_text(&contents, path)?;
+
+    // Migrate legacy general.custom_models → runtimes.claude.supported_models.
+    if migrate_custom_models_into_claude_runtime(&mut config) {
+        if let Err(e) = save_config_to(&config, path) {
+            tracing::warn!(
+                "failed to persist custom_models migration to {}: {e}",
+                path.display()
+            );
+        }
+    }
+
+    Ok(config)
+}
+
+/// Read the text of a `config.toml`, `contents`, with every check [`load_config_from`] makes
+/// before its migration. `path` names the file in errors and warnings. Writes nothing.
+pub(crate) fn parse_config_text(contents: &str, path: &std::path::Path) -> Result<Config> {
     // Parse raw TOML once for migration checks and github.app validation.
     let raw: toml::Value =
-        toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
+        toml::from_str(contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     // Before the typed parse, so that an error names the table and the key (#4227).
     validate_priority_tables(&raw)?;
     crate::queue::watch::validate_watch_modes(&raw)?;
-    refuse_old_server_section(&raw, &contents, path)?;
-    let mut config: Config =
-        toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
+    refuse_old_server_section(&raw, contents, path)?;
+    let config: Config =
+        toml::from_str(contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     config.queue.validate_pools()?;
     config.queue.validate_stall()?;
 
@@ -1917,16 +2038,6 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
                         })?;
                 }
             }
-        }
-    }
-
-    // Migrate legacy general.custom_models → runtimes.claude.supported_models.
-    if migrate_custom_models_into_claude_runtime(&mut config) {
-        if let Err(e) = save_config_to(&config, path) {
-            tracing::warn!(
-                "failed to persist custom_models migration to {}: {e}",
-                path.display()
-            );
         }
     }
 
@@ -2104,6 +2215,47 @@ impl RepoConfig {
 
 #[cfg(test)]
 mod tests {
+    /// `RuntimeConfigSchema` copies the keys of runkon's `RuntimeConfig`; a key added there and
+    /// not to the copy would be accepted without a schema entry (#4425).
+    #[test]
+    fn runtime_config_schema_has_every_key_of_runtime_config() {
+        use std::collections::HashMap;
+        let full = super::RuntimeConfig {
+            runtime_type: Some("cli".into()),
+            binary: Some("b".into()),
+            args: Some(vec!["a".into()]),
+            prompt_via: Some("arg".into()),
+            default_model: Some("m".into()),
+            result_field: Some("r".into()),
+            token_fields: Some("t".into()),
+            api_key_env: Some("K".into()),
+            command: Some("c".into()),
+            prompt_env: Some("P".into()),
+            env: HashMap::from([("A".to_string(), "B".to_string())]),
+            supported_models: vec!["m".into()],
+        };
+        let keys: Vec<String> = serde_json::to_value(&full)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let schema = schemars::schema_for!(super::RuntimeConfigSchema).to_value();
+        let properties = schema["properties"].as_object().expect("properties");
+        for key in &keys {
+            assert!(
+                properties.contains_key(key),
+                "RuntimeConfigSchema lacks the key `{key}` of RuntimeConfig"
+            );
+        }
+        assert_eq!(
+            keys.len(),
+            properties.len(),
+            "a key of the copy isn't in RuntimeConfig"
+        );
+    }
+
     #[test]
     fn keep_awake_defaults_true_and_parses_false() {
         let c: super::Config = toml::from_str("").unwrap();

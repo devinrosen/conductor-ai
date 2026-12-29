@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::changed::check_path_glob;
@@ -18,7 +19,9 @@ use crate::workflow::reviewer_convention::{BASE_REVIEWERS, NON_REVIEWER_REVIEW_S
 
 /// One `[[review.reviewers]]` entry. Both fields default, so that [`validate_reviewers`] reports
 /// a missing one with the entry's number and agent, which serde's own error can't name.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// `agent` (named `review-<name>`) and a non-empty `paths` are required: rules the reader checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredReviewer {
     /// The reviewer agent, `review-<name>`. Also its step name.

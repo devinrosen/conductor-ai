@@ -1,0 +1,75 @@
+# Every key of .conductor/pipeline.toml, for settings_schema's tests: it must fit the schema and
+# be read without an error, and every property of the schema must be in it. A key added to the
+# types that read the file goes here too. Old names (#4605) are in the schema's RENAMES test.
+base = "0.48.0"
+
+[models]
+implement = "claude-opus-5-5"
+
+[review]
+delivery = "comment"
+warnings_block = false
+rereview_after_conflict = "full"
+skipped_reviewers = true
+since_last_review = false
+coverage = true
+
+[[review.reviewers]]
+agent = "review-db-schema"
+paths = ["db/**"]
+
+[agents]
+isolate = true
+short_cache = false
+
+[cache_ttl]
+implement = "1h"
+
+[ci]
+runs_on_prs = false
+
+[pr_body]
+workflow_diagrams = false
+
+[release]
+milestone = "{version}"
+merge_method = "squash"
+check_before_merge = "the notes"
+after_merge = ["Install {version}"]
+tag = "v{version}"
+
+[queue]
+give_back_slot_after = "2m"
+
+[[queue.hold_merge]]
+source_type = "jira"
+base_branch = "release/*"
+reason = "QA merges this PR"
+
+[[queue.finish_on_approve]]
+source_type = "github"
+base_branch = "mobile/*"
+reason = "QA merges MOB ticket PRs after TestFlight testing"
+workflow = "hand-off"
+
+[queue.agent]
+answer_holds = true
+answer_gates = ["plan", "review_stop"]
+retry = true
+fix_attempts = 1
+fix_hours = 1
+cost_cap_usd = 20
+
+[queue.branch_suites]
+merges_between_runs = 3
+runs_only_at_release = false
+base_branch = "main"
+
+[step_pools]
+ui-test = "simulator"
+
+[scripts]
+extensions = ["kts"]
+
+[acceptance]
+max_check_wait = "20m"

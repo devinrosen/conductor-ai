@@ -16,6 +16,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::{PoolKey, PoolSpec};
 use rusqlite::{named_params, Connection, OptionalExtension};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::check::CHECK_WORKFLOW;
@@ -82,7 +83,7 @@ impl FromStr for Runs {
 
 /// `--runs`: which runs a command or a config entry is about. `all` is kept as one assignment of
 /// each kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunsChoice {
@@ -241,7 +242,7 @@ fn shown_workflow(workflow: &str) -> &str {
 }
 
 /// `[[queue.pool_assignments]]`: the pool of a workflow's runs, unless another is set live.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AssignmentConfig {
     /// The workflow's name, or `*` for every workflow without an assignment of its own.
     pub workflow: String,

@@ -68,6 +68,7 @@ pub mod schema_config;
 pub mod server_service;
 pub mod server_token;
 pub mod session;
+pub mod settings_schema;
 pub mod statusline;
 pub mod text_util;
 pub mod ticket_source;

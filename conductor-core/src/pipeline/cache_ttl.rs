@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::models::agent_keys;
@@ -34,7 +35,7 @@ use crate::error::{ConductorError, Result};
 pub const SHORT_CACHE_ENV: (&str, &str) = ("FORCE_PROMPT_CACHING_5M", "1");
 
 /// A prompt-cache lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 pub enum CacheTtl {
     /// Five minutes (`5m`), written with [`SHORT_CACHE_ENV`].
     #[serde(rename = "5m")]

@@ -22,12 +22,13 @@ use std::time::Duration;
 
 use runkon_flow::LongToolCalls;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::error::Result;
 
 /// `[queue]` in `pipeline.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueConfig {
     /// `[[queue.hold_merge]]`: the PRs the queue must not merge, because a person does.
@@ -39,8 +40,9 @@ pub struct QueueConfig {
     pub finish_on_approve: Vec<FinishOnApproveRule>,
     /// `give_back_slot_after = "2m"`: an agent step gives its agent-pool place back while every
     /// open tool call of its agent has run longer than this. Off when unset. At least
-    /// [`MIN_GIVE_BACK_SLOT_AFTER`].
+    /// [`MIN_GIVE_BACK_SLOT_AFTER`] (`"10s"`), a rule the reader checks.
     #[serde(default)]
+    #[schemars(regex(pattern = DURATION_PATTERN))]
     pub give_back_slot_after: Option<String>,
     /// `[queue.agent]`: the most that any watch mode may let an agent do with this repo's queue
     /// items (#3999). Read from the registered checkout ([`read_agent_policy`]). Without it an
@@ -56,7 +58,10 @@ pub struct QueueConfig {
 
 /// `[queue.branch_suites]` (#4491). Validated by [`QueueConfig::validate`], so every value read
 /// through [`read_branch_suites`] is good.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// `merges_between_runs` and `runs_only_at_release = true` exclude each other, and one of them
+/// and `base_branch` are required: rules the reader checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BranchSuitesConfig {
     /// After how many of the queue's merges into the same base the suites run: a whole number,
@@ -76,6 +81,21 @@ pub struct BranchSuitesConfig {
 /// the value as written, refused by validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WholeNumber(pub std::result::Result<u32, String>);
+
+/// A whole number of at least 1, which is what the reader accepts.
+impl JsonSchema for WholeNumber {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "WholeNumber".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": u32::MAX,
+        })
+    }
+}
 
 impl<'de> Deserialize<'de> for WholeNumber {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -205,7 +225,7 @@ pub const MIN_GIVE_BACK_SLOT_AFTER: Duration = Duration::from_secs(10);
 
 /// One `[[queue.hold_merge]]` rule. An item matches when its ticket's tracker is `source_type`
 /// (any tracker when unset) and its base branch matches the `base_branch` glob.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HoldMergeRule {
     /// The ticket tracker: `github`, `jira`, … `None` matches any tracker.
@@ -220,7 +240,7 @@ pub struct HoldMergeRule {
 }
 
 /// One `[[queue.finish_on_approve]]` rule (#4076). It matches as a [`HoldMergeRule`] does.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishOnApproveRule {
     /// The ticket tracker: `github`, `jira`, … `None` matches any tracker.
@@ -349,6 +369,11 @@ impl QueueConfig {
             .and_then(parse_duration)
     }
 }
+
+/// The JSON Schema pattern of what [`parse_duration`] accepts. Change the two together.
+/// A number too large for `u64` fits the pattern but the parser refuses it for overflow, which a
+/// pattern can't say.
+pub(crate) const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
 
 /// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
 /// No space, no fraction, no other unit.
@@ -664,6 +689,23 @@ mod tests {
             Some(Duration::from_secs(120))
         );
         assert_eq!(QueueConfig::default().give_back_slot_after(), None);
+    }
+
+    /// `DURATION_PATTERN` (the schema) and `parse_duration` (the reader) accept the same strings.
+    /// A number too large for u64 is left out: the parser refuses it for overflow.
+    #[test]
+    fn the_duration_pattern_matches_what_parse_duration_accepts() {
+        let pattern = regex_lite::Regex::new(DURATION_PATTERN).unwrap();
+        for s in [
+            "90s", "2m", "1h", "0s", "", "s", "2", "2 m", " 2m", "2M", "1.5m", "-2m", "2d", "abc",
+            "m2", "2é", "2m\n",
+        ] {
+            assert_eq!(
+                pattern.is_match(s),
+                parse_duration(s).is_some(),
+                "{s:?}: pattern and parser differ"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use crate::commands::{
     ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
-    RemovedTestsFormat, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+    RemovedTestsFormat, ReviewStateFormat, SchemaFileArg, VerifyConfigFormat, VerifyPlanFormat,
     VerifyResultAction, VerifyStageArg,
 };
 
@@ -223,6 +223,16 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             for s in conductor_core::db::migrations::supported_schemas() {
                 println!("{}\t{}\t{}", s.name, s.table, s.version);
             }
+            Ok(0)
+        }
+        PipelineCommands::Schema { file } => {
+            use conductor_core::settings_schema::{render, SettingsSchema};
+            let kind = match file {
+                SchemaFileArg::Pipeline => SettingsSchema::Pipeline,
+                SchemaFileArg::Verify => SettingsSchema::Verify,
+                SchemaFileArg::Config => SettingsSchema::Config,
+            };
+            print!("{}", render(kind));
             Ok(0)
         }
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {

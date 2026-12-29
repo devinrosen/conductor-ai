@@ -201,7 +201,23 @@ downloads the release asset into `~/.conductor/pipeline-base/<version>/` (the ve
 conductor pipeline bump <version> [--repo <slug>] [--ticket <id>] [--from <branch>] [--dry-run] [--keep-stale] [--json]
 ```
 
-moves a registered repo from its pinned base to a newer one and opens the PR (MCP: `conductor_pipeline_bump`). In a worktree `chore-pipeline-base-X-Y-Z` it rewrites the pin, deletes every `.conductor/` file identical to the new base's copy and every unchanged copy of the old base (listed separately; `--keep-stale` keeps those as overrides marked stale), warns about each deleted path named under `.github/`, and lists the overrides that remain with their line counts (never deleted). It then runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`. Any failure stops before the commit, push and PR and leaves the changes in the worktree; otherwise it commits `.conductor/`, pushes and opens a PR with the deleted files, the overrides kept, the checks, `## Smokes` and the release notes of every version skipped. `--ticket` links the worktree so the `ticket-to-pr` and `quick-fix-pr` smokes find their ticket (without it they are skipped, not failed). `--dry-run` only prints what would be deleted and kept. Exit status: 0 when the PR was opened, 1 on an error or a failed check. See `pipeline/README.md`.
+moves a registered repo from its pinned base to a newer one and opens the PR (MCP: `conductor_pipeline_bump`). In a worktree `chore-pipeline-base-X-Y-Z` it rewrites the pin, deletes every `.conductor/` file identical to the new base's copy and every unchanged copy of the old base (listed separately; `--keep-stale` keeps those as overrides marked stale), warns about each deleted path named under `.github/`, and lists the overrides that remain with their line counts (never deleted). It then runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`. Any failure stops before the commit, push and PR and leaves the changes in the worktree; otherwise it commits `.conductor/`, pushes and opens a PR with the deleted files, the overrides kept, the checks, `## Smokes` and the release notes of every version skipped. `--ticket` links the worktree so the `ticket-to-pr` and `quick-fix-pr` smokes find their ticket (without it they are skipped, not failed). `--dry-run` only prints what would be deleted and kept. Exit status: 0 when the PR was opened, 1 on an error or a failed check. A `#:schema` first line in `pipeline.toml` or `verify.toml` (below) gets the new version too; a file without one gets none. See `pipeline/README.md`.
+
+## Editor completion for the settings files
+
+conductor has a JSON Schema for each of its settings files (#4425, conductor 0.49.0+): `~/.conductor/config.toml`, and a repo's `.conductor/pipeline.toml` and `.conductor/verify.toml`. Each is made from the code that reads the file, with every key's description, default and allowed values, so an editor completes a key and marks a misspelled one or a value of the wrong type before conductor reads the file. The TOML language server [Taplo](https://taplo.tamasfe.dev/), and the editor extensions built on it such as Even Better TOML for VS Code, find the schema by a first line in the file. For `~/.conductor/config.toml`, with your conductor's version:
+
+```toml
+#:schema https://raw.githubusercontent.com/devinrosen/conductor-ai/v0.49.0/docs/schemas/config.json
+```
+
+or, without the network, a copy of your installed conductor's schema:
+
+```bash
+conductor pipeline schema config > ~/.conductor/config.schema.json
+```
+
+and `#:schema ./config.schema.json` as the first line (a path is read from the file's own folder). `conductor pipeline schema` takes `pipeline`, `verify` or `config`, and reads no settings file, so its output holds no value of yours, such as a token. When conductor saves `config.toml` itself (a setting it changes for you, or a migration), it writes the file without its comments, so the `#:schema` line goes too: add it again, or give the schema to the editor in its own settings instead. A table without a fixed list of keys, such as `[general]`, accepts a key the schema doesn't know, as conductor does; the tables conductor checks (`[queue.priority]`, `[queue.watch_modes.<name>]`) refuse one. For the two repo files, see "Editor completion: `#:schema`" in `pipeline/README.md`.
 
 ## Monitoring runs
 

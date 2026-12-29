@@ -28,6 +28,7 @@ Commands:
   review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), or at prepare-merge's merge gate (#4301), as one line of JSON
   accepted-tests     Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of JSON
   schema-versions    Print the database schema versions this conductor supports, one per line (#4110), for lib-branch-home.sh
+  schema             Print the JSON Schema of a settings file, as this conductor reads it (#4425)
   help               Print this message or the help of the given subcommand(s)
 
 Options:
@@ -756,6 +757,31 @@ Each line is `<name>`, `<table>` and `<version>`, separated by tabs: conductor's
 Reads no database and no config, and creates nothing.
 
 Usage: conductor pipeline schema-versions
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline schema
+
+```text
+Print the JSON Schema of a settings file, as this conductor reads it (#4425).
+
+`pipeline` is .conductor/pipeline.toml, `verify` .conductor/verify.toml and `config` ~/.conductor/config.toml. An editor that reads a `#:schema` first line (Taplo and the extensions built on it) completes and checks the file with it. The same schemas are committed in conductor-ai's docs/schemas/.
+
+Reads no settings file, no database and no config, so it never prints a value from one.
+
+Usage: conductor pipeline schema <FILE>
+
+Arguments:
+  <FILE>
+          The settings file
+
+          Possible values:
+          - pipeline: .conductor/pipeline.toml
+          - verify:   .conductor/verify.toml
+          - config:   ~/.conductor/config.toml
 
 Options:
   -h, --help

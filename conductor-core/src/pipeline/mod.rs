@@ -26,6 +26,7 @@ pub mod resolve;
 pub mod resources;
 pub mod review_reviewers;
 pub mod review_state;
+pub mod schema_line;
 pub mod script_extensions;
 pub mod setting_names;
 pub mod smoke;

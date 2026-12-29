@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use super::base::{check_min_conductor, fetch_base, Downloader, FetchedBase};
 use super::pin::{
-    compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
+    compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version, PIN_FILE,
 };
+use super::schema_line::rewrite_schema_line;
+use super::verify_config::VERIFY_CONFIG_PATH;
 use super::{
     base_changed_first, drift_against_base, mark_base_changes, read_repo_tree, FileTree, Override,
     BASE_OWNER, BASE_REPO,
@@ -1162,6 +1164,16 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
             pin_file.display(),
             ctx.to
         )));
+    }
+    // A `#:schema` first line (#4425) follows the version; a file without one gets none.
+    for file in [PIN_FILE, VERIFY_CONFIG_PATH] {
+        let path = wt.join(file);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(moved) = rewrite_schema_line(&text, ctx.to) {
+            std::fs::write(&path, moved).map_err(|e| io_err("write", &path, e))?;
+        }
     }
 
     let mut plan = plan_bump(wt, &new, old.as_ref(), ctx.keep_stale)?;
@@ -2650,6 +2662,63 @@ mod tests {
     fn commit_count(wt: &Path) -> usize {
         let out = check_output(git_in(wt).args(["rev-list", "--count", "HEAD"])).unwrap();
         String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// The `#:schema` line (#4425) of `name`'s schema at version `v`.
+    fn schema_line(name: &str, v: &str) -> String {
+        format!(
+            "#:schema https://raw.githubusercontent.com/{BASE_OWNER}/{BASE_REPO}/v{v}/docs/schemas/{name}.json"
+        )
+    }
+
+    #[test]
+    fn bump_moves_the_schema_line_of_pipeline_toml_and_verify_toml() {
+        let f = fixture();
+        let pin = |v: &str| format!("{}\n# pin\nbase = \"{v}\"\n", schema_line("pipeline", v));
+        let verify = |v: &str| format!("{}\r\ncrates = [\"a\"]\r\n", schema_line("verify", v));
+        write_fixture(&f.wt, PIN_FILE, pin("0.25.0"));
+        write_fixture(&f.wt, VERIFY_CONFIG_PATH, verify("0.25.0"));
+        git_fixture(&f.wt, &["add", "-A"]);
+        git_fixture(&f.wt, &["commit", "-q", "-m", "schema lines"]);
+
+        let report = run(&f, all_pass(), &calls()).unwrap();
+
+        assert_eq!(report.stopped, None);
+        let read = |file: &str| std::fs::read_to_string(f.wt.join(file)).unwrap();
+        assert_eq!(read(PIN_FILE), pin("0.26.0"));
+        assert_eq!(read(VERIFY_CONFIG_PATH), verify("0.26.0"));
+        // The bump's commit has both.
+        let files =
+            check_output(git_in(&f.wt).args(["show", "--name-only", "--format=", "HEAD"])).unwrap();
+        let files = String::from_utf8_lossy(&files.stdout).to_string();
+        assert!(files.contains(PIN_FILE), "{files}");
+        assert!(files.contains(VERIFY_CONFIG_PATH), "{files}");
+    }
+
+    #[test]
+    fn bump_adds_no_schema_line_to_a_file_without_one() {
+        let f = fixture();
+        let verify = "crates = [\"a\"]\n";
+        write_fixture(&f.wt, VERIFY_CONFIG_PATH, verify);
+        git_fixture(&f.wt, &["add", "-A"]);
+        git_fixture(&f.wt, &["commit", "-q", "-m", "verify"]);
+
+        let report = run(&f, all_pass(), &calls()).unwrap();
+
+        assert_eq!(report.stopped, None);
+        // Only `base` changed.
+        assert_eq!(
+            std::fs::read_to_string(f.wt.join(PIN_FILE)).unwrap(),
+            "# pin\nbase = \"0.26.0\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.wt.join(VERIFY_CONFIG_PATH)).unwrap(),
+            verify
+        );
+        let files =
+            check_output(git_in(&f.wt).args(["show", "--name-only", "--format=", "HEAD"])).unwrap();
+        let files = String::from_utf8_lossy(&files.stdout).to_string();
+        assert!(!files.contains(VERIFY_CONFIG_PATH), "{files}");
     }
 
     #[test]

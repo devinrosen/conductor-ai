@@ -1,0 +1,66 @@
+# Every cargo-mode key of .conductor/verify.toml, with [review]'s allow list, for
+# settings_schema's tests. With verify-all-keys-commands.toml it holds every key of the schema:
+# a key added to schema_model.rs goes in one of them. Old names (#4605) are in the RENAMES test.
+conductor = "cargo run -q --bin conductor --"
+crates = ["core", "cli"]
+clippy_args = ["--all-features"]
+templates = "core/templates"
+checks_after_review = "quick"
+
+[prebuild]
+command = "cd web && npm run build"
+creates = "web/dist"
+requires_tool = "npm"
+crates = ["web"]
+
+[features]
+core = ["test-helpers"]
+
+[smoke_inputs]
+analyze-ux = ["repo=my-repo"]
+
+[path_crates]
+".config/" = ["core", "cli"]
+
+[path_tests]
+"pipeline/" = { cli = "binary(cli_tests)" }
+
+[review]
+code_extensions = ["swift", "py"]
+code_names = ["Package.resolved"]
+pick_reviewers_from = "full-diff"
+files_are_code = "if-listed"
+include_conductor = true
+
+[fix]
+run_checks = false
+
+[acceptance]
+probe_copy = ["target"]
+
+[stages]
+order = ["build", "lint", "test", "device"]
+timeout = "30m"
+
+[flaky]
+enabled = true
+reruns = 5
+max_tests = 50
+budget = "120s"
+
+[output]
+context_chars = 6000
+max_failures = 200
+
+[[test_when]]
+paths = ["ios/**"]
+run = "scripts/ui-tests.sh"
+run_early = "scripts/ui-smoke.sh"
+repeat = 2
+stage = "device"
+reader = "exit-code"
+timeout = 600
+
+[[test_pattern]]
+paths = ["**/*.kt"]
+pattern = '^\s*@Test\s+fun\s+(\w+)'
