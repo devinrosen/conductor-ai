@@ -266,35 +266,36 @@ fn cases() -> Vec<Case> {
                         [&fixed.ticket_id],
                     )
                     .unwrap();
-                (s.item_path(fx::ALREADY_FIXED, "/close-as-fixed"), String::new())
+                (
+                    s.item_path(fx::ALREADY_FIXED, "/close-as-fixed"),
+                    String::new(),
+                )
             },
         ),
-        case(
-            "post",
-            "/api/queue/{item_id}/fix-from-note",
-            "retry",
-            |s| {
-                // A person rejected its gate with a note.
-                let noted = queue::get_item(&s.conn, s.fixture.item(fx::MERGE_FAILED)).unwrap();
-                let at = "2026-01-01T00:30:00Z";
-                insert_test_pushback_gate(
-                    &s.conn,
-                    "rejected-gate",
-                    &noted.prepare_run_id.unwrap(),
-                    1,
-                    at,
-                    "failed",
-                    Some("someone"),
-                    Some(at),
-                    Some("say why in the log"),
-                );
-                queue::edit_item_at(&s.conn, &noted.id, s.now, |item| {
-                    item.parked_reason = Some("not merged: rejected at human_review".to_string());
-                })
-                .unwrap();
-                (s.item_path(fx::MERGE_FAILED, "/fix-from-note"), String::new())
-            },
-        ),
+        case("post", "/api/queue/{item_id}/fix-from-note", "retry", |s| {
+            // A person rejected its gate with a note.
+            let noted = queue::get_item(&s.conn, s.fixture.item(fx::MERGE_FAILED)).unwrap();
+            let at = "2026-01-01T00:30:00Z";
+            insert_test_pushback_gate(
+                &s.conn,
+                "rejected-gate",
+                &noted.prepare_run_id.unwrap(),
+                1,
+                at,
+                "failed",
+                Some("someone"),
+                Some(at),
+                Some("say why in the log"),
+            );
+            queue::edit_item_at(&s.conn, &noted.id, s.now, |item| {
+                item.parked_reason = Some("not merged: rejected at human_review".to_string());
+            })
+            .unwrap();
+            (
+                s.item_path(fx::MERGE_FAILED, "/fix-from-note"),
+                String::new(),
+            )
+        }),
         // The fixture has no ticket run that completed after its park, so this one is refused.
         // It answers through the same handler as close-as-fixed and fix-from-note, whose rows the
         // cases above check.
@@ -308,7 +309,10 @@ fn cases() -> Vec<Case> {
             (s.item_path(fx::NOT_READY, "/recheck"), String::new())
         }),
         case("put", "/api/queue/watch-mode", "watch_mode", |_| {
-            ("/api/queue/watch-mode".into(), body(json!({"mode": "night"})))
+            (
+                "/api/queue/watch-mode".into(),
+                body(json!({"mode": "night"})),
+            )
         }),
         // A merge hold of an item that isn't parked: the hold of a parked one is its retry, which
         // core records.
@@ -325,9 +329,12 @@ fn cases() -> Vec<Case> {
             let mark = json!({"note": "on it again", "until": until});
             (s.item_path(fx::BEING_FIXED, "/fixing"), body(mark))
         }),
-        case("delete", "/api/queue/{item_id}/fixing", "fixing_clear", |s| {
-            (s.item_path(fx::BEING_FIXED, "/fixing"), body(json!({})))
-        }),
+        case(
+            "delete",
+            "/api/queue/{item_id}/fixing",
+            "fixing_clear",
+            |s| (s.item_path(fx::BEING_FIXED, "/fixing"), body(json!({}))),
+        ),
         case("put", "/api/queue/pause", "pause", |_| {
             let pause = json!({"reason": "release", "allow": "started_runs_and_finish_phases"});
             ("/api/queue/pause".into(), body(pause))
@@ -371,7 +378,10 @@ fn cases() -> Vec<Case> {
         }),
         case("delete", "/api/pool-assignments", "pool_unassign", |s| {
             fx::assignments_at(&s.conn, s.now);
-            ("/api/pool-assignments?workflow=review-pr".into(), String::new())
+            (
+                "/api/pool-assignments?workflow=review-pr".into(),
+                String::new(),
+            )
         }),
         case("post", "/api/push/devices", "push_device_add", |_| {
             let device = json!({"token": PUSH_TOKEN, "environment": "production"});
@@ -464,10 +474,18 @@ fn agent_question(s: &Server) -> String {
     let repo = queue::get_item(&s.conn, s.fixture.item(fx::FAILED))
         .unwrap()
         .repo_id;
-    insert_test_worktree(&s.conn, "wt-agent", &repo, "wt-agent", "/nonexistent/wt-agent");
+    insert_test_worktree(
+        &s.conn,
+        "wt-agent",
+        &repo,
+        "wt-agent",
+        "/nonexistent/wt-agent",
+    );
     let mgr = AgentManager::new(&s.conn);
     let run = mgr.create_run(Some("wt-agent"), "a prompt", None).unwrap();
-    mgr.request_feedback(&run.id, "Which one?", None).unwrap().id
+    mgr.request_feedback(&run.id, "Which one?", None)
+        .unwrap()
+        .id
 }
 
 /// The changing operations of the API's document: every method but GET, with its path.
@@ -536,7 +554,9 @@ async fn every_change_over_the_api_adds_one_row_with_its_key_and_a_refused_one_n
 #[tokio::test]
 async fn a_change_the_route_refuses_adds_no_row() {
     let refused: [(&str, Call); 5] = [
-        ("POST", |s| (s.item_path(fx::READY, "/retry"), body(json!({})))),
+        ("POST", |s| {
+            (s.item_path(fx::READY, "/retry"), body(json!({})))
+        }),
         ("POST", |s| {
             s.gate();
             let path = format!("/api/workflows/runs/{GATE_RUN}/gate/approve");

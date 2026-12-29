@@ -21,9 +21,7 @@ use axum::{Json, Router};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::ops::{QueueSummary, SettledQueue};
 use conductor_core::queue::pools::PoolOps;
-use conductor_core::queue::{
-    find_repo, not_found_after_sync, unknown_tickets, Caller, ItemFilter,
-};
+use conductor_core::queue::{find_repo, not_found_after_sync, unknown_tickets, Caller, ItemFilter};
 use runkon_http::{with_changes, HttpConfig, Ops};
 use serde::Deserialize;
 use tower::ServiceExt;

@@ -556,7 +556,11 @@ fn an_action_with_a_key_names_it_beside_the_actor_and_a_persons_is_still_not_lis
         at("2026-12-25T05:00:00Z"),
     );
     let recap = recap_of(&conn, None);
-    assert_eq!(recap.agent_actions.len(), 3, "the person's move isn't listed");
+    assert_eq!(
+        recap.agent_actions.len(),
+        3,
+        "the person's move isn't listed"
+    );
     let keyed = &recap.agent_actions[1];
     assert_eq!(keyed.kind, QueueActionKind::Recheck);
     assert_eq!(keyed.key.as_ref(), Some(&key));

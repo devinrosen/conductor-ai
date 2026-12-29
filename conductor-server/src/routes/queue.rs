@@ -361,13 +361,8 @@ async fn retry(
     caller: queue::Caller,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::retry_item_by_id(
-            conn,
-            &item_id,
-            &request,
-            &queue::GhIssueCloser,
-            caller,
-        )?;
+        let outcome =
+            queue::retry_item_by_id(conn, &item_id, &request, &queue::GhIssueCloser, caller)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),

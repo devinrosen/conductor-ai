@@ -93,8 +93,7 @@ pub async fn register_device(
         )?;
         // Never the token (#4536): the environment alone.
         let mut record = ActionRecord::default();
-        if let Ok(serde_json::Value::String(environment)) = serde_json::to_value(body.environment)
-        {
+        if let Ok(serde_json::Value::String(environment)) = serde_json::to_value(body.environment) {
             record = record.with_detail(environment);
         }
         crate::recorded::record_on(&conn, &caller, QueueActionKind::PushDeviceAdd, record);

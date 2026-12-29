@@ -258,14 +258,12 @@ async fn capacity_change(
         )),
         Method::PUT => {
             let (head, body) = request.into_parts();
-            let bytes = to_bytes(body, LIST_LIMIT)
-                .await
-                .map_err(|e| {
-                    tracing::warn!("{} {}: reading the body: {e}", Method::PUT, pool);
-                    let status = StatusCode::INTERNAL_SERVER_ERROR;
-                    let body = ErrorResponse::for_status(status, "reading the body failed".into());
-                    Box::new((status, Json(body)).into_response())
-                })?;
+            let bytes = to_bytes(body, LIST_LIMIT).await.map_err(|e| {
+                tracing::warn!("{} {}: reading the body: {e}", Method::PUT, pool);
+                let status = StatusCode::INTERNAL_SERVER_ERROR;
+                let body = ErrorResponse::for_status(status, "reading the body failed".into());
+                Box::new((status, Json(body)).into_response())
+            })?;
             // Read loosely: runkon refuses a body it can't read.
             let capacity = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -275,7 +273,10 @@ async fn capacity_change(
                 None => pool,
             };
             let request = Request::from_parts(head, Body::from(bytes));
-            Ok((request, Some((caller, QueueActionKind::PoolCapacity, detail))))
+            Ok((
+                request,
+                Some((caller, QueueActionKind::PoolCapacity, detail)),
+            ))
         }
         _ => Ok((request, None)),
     }
