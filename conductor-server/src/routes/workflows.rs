@@ -279,14 +279,15 @@ pub struct ResumeWorkflowRequest {
     pub max_turns: Option<u32>,
 }
 
-/// A usage admission refusal as a 409 with `{error, admission}`; other errors
+/// A usage admission refusal as a 409 with `admission` beside the message; other errors
 /// pass through.
 fn admission_api_error(e: ConductorError) -> ApiError {
     match e {
-        ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(Box::new(ErrorResponse {
-            admission: Some((*d).clone()),
-            ..ErrorResponse::new(d.message)
-        })),
+        ConductorError::UsageAdmissionRefused(d) => {
+            let body = ErrorResponse::for_status(StatusCode::CONFLICT, d.message.clone())
+                .with_admission(*d);
+            ApiError::Conflict(Box::new(body))
+        }
         e => ApiError::Core(e),
     }
 }
@@ -312,10 +313,7 @@ fn resume_api_error(run_id: &str, e: ResumeError) -> ApiError {
         | ResumeRefusal::NoSnapshot
         | ResumeRefusal::Refused => "run_not_resumable",
     };
-    ApiError::Conflict(Box::new(ErrorResponse {
-        code: Some(code),
-        ..ErrorResponse::new(message)
-    }))
+    ApiError::Conflict(Box::new(ErrorResponse::new(code, message)))
 }
 
 /// Check the resume of `run_id` and return what to start, with the run it starts; `None` when the
@@ -466,8 +464,7 @@ fn default_include_inactive(
                     filter that was asked for and isn't named was ignored by an older server.")
             )
         ),
-        (status = 400, description = "Unknown or empty status or a `min_percentile` outside 0 to 100 (JSON), or malformed query string (plain text)",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "Unknown or empty status or a `min_percentile` outside 0 to 100, or a malformed query string", body = ErrorResponse),
         (status = 404, description = "Repo not found", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -890,7 +887,7 @@ pub struct StepLogQuery {
     ),
     responses(
         (status = 200, description = "The step's log", body = StepLogResponse),
-        (status = 400, description = "Malformed query string, answered as plain text", body = String, content_type = "text/plain"),
+        (status = 400, description = "Malformed query string", body = ErrorResponse),
         (status = 404, description = "Workflow run not found, or the log recorded for an ended script step is gone", body = ErrorResponse),
         (status = 500, description = "The run has no such step, the step has no log, the `mode` is unknown, or an internal error", body = ErrorResponse),
     ),
@@ -1083,10 +1080,10 @@ pub async fn pause_workflow_run(
     match paused {
         Ok(paused) => Ok(Json(paused)),
         Err(conductor_core::queue::PauseError::Refused { message, .. }) => {
-            Err(ApiError::Conflict(Box::new(ErrorResponse {
-                code: Some("run_not_pausable"),
-                ..ErrorResponse::new(message)
-            })))
+            Err(ApiError::Conflict(Box::new(ErrorResponse::new(
+                "run_not_pausable",
+                message,
+            ))))
         }
         Err(conductor_core::queue::PauseError::Failed(e)) => Err(ApiError::Core(e)),
     }
@@ -1108,8 +1105,7 @@ pub struct DismissRunQuery {
     ),
     responses(
         (status = 200, description = "The run is dismissed (`status` is `dismissed`), or no longer dismissed (`undismissed`)", body = RunActionResponse),
-        (status = 400, description = "Not called from localhost, or a malformed query string",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "Not called from localhost, or a malformed query string", body = ErrorResponse),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the run hasn't ended (it is pending, running, waiting or cancelling; `code` is `run_not_dismissable`)", body = ErrorResponse),
         (status = 500, description = "An internal error", body = ErrorResponse),
@@ -1136,10 +1132,9 @@ pub async fn dismiss_workflow_run(
     let db = state.db.lock().await;
 
     let run = conductor_core::workflow::dismiss_run(&db, &id, !undo).map_err(|e| match e {
-        ConductorError::RunNotDismissable(message) => ApiError::Conflict(Box::new(ErrorResponse {
-            code: Some("run_not_dismissable"),
-            ..ErrorResponse::new(message)
-        })),
+        ConductorError::RunNotDismissable(message) => ApiError::Conflict(Box::new(
+            ErrorResponse::new("run_not_dismissable", message),
+        )),
         other => ApiError::Core(other),
     })?;
 
@@ -1165,11 +1160,11 @@ pub async fn dismiss_workflow_run(
     request_body(content = ResumeWorkflowRequest, description = "Resume parameters"),
     responses(
         (status = 202, description = "Workflow resume started, by the queue runner when the run is a queue item's", body = RunActionResponse),
-        (status = 400, description = "The body is not valid JSON (text), or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step (an `ErrorResponse`)", body = String, content_type = "text/plain"),
+        (status = 400, description = "The body is not valid JSON, or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step", body = ErrorResponse),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `max_turns`, `restart` or `force`), or the run was refused on purpose, such as by a verify recipe (also `run_not_resumable`: its `refused` field gives the reason, and a resume would refuse again), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
-        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
-        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
+        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = ErrorResponse),
         (status = 500, description = "A process still runs the run, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
@@ -1289,13 +1284,11 @@ pub async fn resume_workflow_endpoint(
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
         (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
-        (status = 400, description = "Not called from localhost (JSON), or the body is not valid JSON (plain text)",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "Not called from localhost, or the body is not valid JSON", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
-        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
-        (status = 422, description = "The body has no `step_id` (JSON, `code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type (plain text)",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = ErrorResponse),
+        (status = 422, description = "The body has no `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type", body = ErrorResponse),
         (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",

@@ -48,14 +48,20 @@ tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = fal
 OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is \
 `foreign_origin`, from every route.
 
-**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web \
-framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
-or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
-with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
-those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
-decide by its `code`, show its `message`, and find what it is about in `ids`. Eight queue routes \
-are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path \
-`/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, and `close-as-fixed`, \
+**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, \
+which is stable, show `message`, whose wording may change, and find what the error is about in \
+`ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as \
+`message`. `error` is deprecated: a later release removes it. An error that has no code of its \
+own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 \
+`not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 \
+`not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with \
+the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, \
+413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no \
+body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the \
+queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no \
+`error`. Nine queue routes are conductor's own and have an `ErrorResponse`: \
+`/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), \
+`/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, \
 `fix-from-note`, `use-finished-run` and `recheck` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
@@ -683,7 +689,12 @@ mod tests {
         of_queue && !OWN_QUEUE_PATHS.contains(&path)
     }
 
-    /// What the document leaves out about its operations, one line per problem.
+    /// The fields every error body has.
+    const ERROR_FIELDS: [&str; 3] = ["code", "message", "ids"];
+
+    /// What the document leaves out about its operations, one line per problem. Every error with
+    /// a body must be JSON, an `ErrorResponse` or runkon's `ErrorBody`, that requires
+    /// [`ERROR_FIELDS`]: a new route's errors are checked as it is documented.
     fn problems(doc: &Value) -> Vec<String> {
         let mut out = Vec::new();
         for op in operations(doc) {
@@ -726,11 +737,37 @@ mod tests {
                     } else {
                         "ErrorResponse"
                     };
-                    if is_error
-                        && content_type == "application/json"
-                        && schema["$ref"] != format!("#/components/schemas/{error}")
-                    {
+                    if !is_error {
+                        continue;
+                    }
+                    if content_type != "application/json" {
+                        problem(format!("{status} {content_type} isn't JSON"));
+                        continue;
+                    }
+                    if schema["$ref"] != format!("#/components/schemas/{error}") {
                         problem(format!("{status} isn't an {error}"));
+                    }
+                    // Every error body has runkon's fields, which a client decides by.
+                    let resolved = match schema["$ref"].as_str() {
+                        Some(reference) => {
+                            let name = reference.trim_start_matches("#/components/schemas/");
+                            &doc["components"]["schemas"][name]
+                        }
+                        None => schema,
+                    };
+                    let required = resolved["required"].as_array();
+                    let lacks: Vec<String> = ERROR_FIELDS
+                        .iter()
+                        .filter(|field| {
+                            !required.is_some_and(|required| required.contains(&json!(field)))
+                        })
+                        .map(|field| format!("`{field}`"))
+                        .collect();
+                    if !lacks.is_empty() {
+                        problem(format!(
+                            "{status}'s body doesn't require {}",
+                            lacks.join(", ")
+                        ));
                     }
                 }
             }
@@ -749,45 +786,80 @@ mod tests {
     #[test]
     fn incomplete_operations_are_reported() {
         let text = json!({"schema": {"type": "string"}});
-        let doc = json!({"paths": {
-            "/bare": {"get": {"responses": {}}},
-            "/echo": {"get": {
-                "summary": "GET /echo",
-                "responses": {"200": {"description": "ok"}, "204": {"description": "ok"}},
+        let doc = json!({
+            "components": {"schemas": {
+                // An error body without `ids`.
+                "ErrorResponse": {"type": "object", "required": ["code", "message"]},
             }},
-            "/long": {"post": {
-                "summary": "Two\nlines",
-                "responses": {
-                    "200": {"content": {"application/json": {}}},
-                    "400": {"content": {"text/plain": text}},
-                    "404": {"content": {"application/json": text}},
-                },
-            }},
-            "/api/pools": {"get": {
-                "summary": "Pools",
-                "responses": {
-                    "200": {"content": {"text/plain": text}},
-                    "403": {"content": {"application/json": {
-                        "schema": {"$ref": "#/components/schemas/ErrorResponse"},
-                    }}},
-                },
-            }},
-        }});
+            "paths": {
+                "/bare": {"get": {"responses": {}}},
+                "/echo": {"get": {
+                    "summary": "GET /echo",
+                    "responses": {"200": {"description": "ok"}, "204": {"description": "ok"}},
+                }},
+                "/long": {"post": {
+                    "summary": "Two\nlines",
+                    "responses": {
+                        "200": {"content": {"application/json": {}}},
+                        "400": {"content": {"text/plain": text}},
+                        "404": {"content": {"application/json": text}},
+                    },
+                }},
+                "/api/pools": {"get": {
+                    "summary": "Pools",
+                    "responses": {
+                        "200": {"content": {"text/plain": text}},
+                        "403": {"content": {"application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                        }}},
+                    },
+                }},
+            },
+        });
         let expected = [
             "get /api/pools: 403 isn't an ErrorBody",
+            "get /api/pools: 403's body doesn't require `ids`",
             "get /bare: no summary",
             "get /bare: no 2xx response",
             "get /echo: the summary repeats the path",
             "get /echo: 200 has no body described",
             "post /long: the summary (the doc comment's first paragraph) isn't one line",
             "post /long: 200 application/json has no schema",
+            "post /long: 400 text/plain isn't JSON",
             "post /long: 404 isn't an ErrorResponse",
+            "post /long: 404's body doesn't require `code`, `message`, `ids`",
         ];
         let problems = problems(&doc);
         assert_eq!(problems.len(), expected.len(), "{problems:#?}");
         for (problem, start) in problems.iter().zip(expected) {
             assert!(problem.starts_with(start), "{problem:?} isn't {start:?}");
         }
+    }
+
+    /// conductor's error body has runkon's fields, all required, and the old `error` beside them,
+    /// deprecated.
+    #[test]
+    fn error_response_has_runkons_fields_and_a_deprecated_error() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schema = &doc["components"]["schemas"]["ErrorResponse"];
+        let required: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            required,
+            BTreeSet::from(["code", "message", "ids", "error"]),
+            "{schema:#}"
+        );
+        assert_eq!(schema["properties"]["error"]["deprecated"], true, "{schema:#}");
+        assert_eq!(
+            schema["properties"]["ids"]["items"]["$ref"],
+            "#/components/schemas/RefusedId",
+            "{schema:#}"
+        );
+        assert_ne!(schema["properties"]["code"]["deprecated"], true);
     }
 
     #[test]

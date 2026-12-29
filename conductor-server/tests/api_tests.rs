@@ -163,7 +163,10 @@ async fn test_unknown_api_route_returns_json_404() {
     let ct = resp.headers()["content-type"].to_str().unwrap().to_string();
     assert!(ct.starts_with("application/json"), "content-type: {ct}");
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "no such API route: GET /api/notifications");
+    assert_eq!(
+        body,
+        error_body("no_such_route", "no such API route: GET /api/notifications")
+    );
 }
 
 #[tokio::test]
@@ -620,6 +623,29 @@ fn assert_keys(value: &Value, groups: &[&[&str]]) {
     assert_eq!(actual, expected);
 }
 
+/// The fields of every error body of conductor's own routes.
+const ERROR_FIELDS: &[&str] = &["code", "message", "ids", "error"];
+
+/// The code of an error that has no code of its own, by its status.
+fn code_of_status(status: u16) -> &'static str {
+    match status {
+        400 | 413 | 415 | 422 => "invalid_request",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        409 => "conflict",
+        500 => "internal_error",
+        501 => "not_configured",
+        502 => "upstream_failed",
+        _ => panic!("{status} isn't in the table of codes"),
+    }
+}
+
+/// The whole body of an error of conductor's own routes.
+fn error_body(code: &str, message: &str) -> Value {
+    json!({"code": code, "message": message, "ids": [], "error": message})
+}
+
 async fn get_json(url: String) -> (u16, Value) {
     let resp = reqwest::get(url).await.unwrap();
     (resp.status().as_u16(), resp.json().await.unwrap())
@@ -816,7 +842,9 @@ async fn contract_agent_runs() {
     // An unknown id is a 400, not a 404: clients may rely on it.
     let (status, body) = get_json(format!("{url}/nope")).await;
     assert_eq!(status, 400);
-    assert_keys(&body, &[&["error"]]);
+    assert_keys(&body, &[ERROR_FIELDS]);
+    assert_eq!(body["code"], "invalid_request");
+    assert_eq!(body["message"], body["error"]);
 }
 
 #[tokio::test]
@@ -1304,10 +1332,10 @@ async fn contract_resume_cancelled_run_is_refused() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(
         body,
-        json!({
-            "error": "Cannot resume a cancelled workflow run.",
-            "code": "run_not_resumable",
-        })
+        error_body(
+            "run_not_resumable",
+            "Cannot resume a cancelled workflow run."
+        )
     );
     assert_eq!(stored_run_status(&server.conn(), run_id), "cancelled");
 }
@@ -1325,7 +1353,8 @@ async fn contract_resume_running_run_keeps_500() {
 
     let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
     assert_eq!(status, 500, "{body}");
-    assert!(body.get("code").is_none(), "{body}");
+    // Not a refusal with a code of its own: the code of its status.
+    assert_eq!(body["code"], "internal_error", "{body}");
     assert!(
         body["error"].as_str().unwrap().contains("already running"),
         "{body}"
@@ -1351,7 +1380,8 @@ async fn contract_resume_waiting_run_with_a_live_engine_is_refused() {
 
     let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
     assert_eq!(status, 500, "{body}");
-    assert!(body.get("code").is_none(), "{body}");
+    // Not a refusal with a code of its own: the code of its status.
+    assert_eq!(body["code"], "internal_error", "{body}");
     assert!(
         body["error"].as_str().unwrap().contains("still alive"),
         "{body}"
@@ -1572,8 +1602,10 @@ async fn contract_gate_answer_is_refused_when_it_is_late_or_names_no_gate() {
         assert_eq!(
             body,
             json!({
-                "error": format!("already approved by devin at {at}"),
                 "code": "gate_already_answered",
+                "message": format!("already approved by devin at {at}"),
+                "ids": [],
+                "error": format!("already approved by devin at {at}"),
                 "waiting_gates": waiting,
             })
         );
@@ -3435,19 +3467,19 @@ async fn documented_errors_match_the_server() {
     // (documented path, query, IDs in the path's order, status, content type)
     let gets: &[(&str, &str, Ids, u16, &str)] = &[
         (WORKTREES, "", &["nope"], 404, JSON),
-        (WORKTREES, "?show_completed=maybe", &["r1"], 400, TEXT),
+        (WORKTREES, "?show_completed=maybe", &["r1"], 400, JSON),
         ("/api/worktrees/{id}", "", &["nope"], 404, JSON),
         ("/api/agent/runs", "?status=bogus", &[], 400, JSON),
-        ("/api/agent/runs", "?status=a&status=b", &[], 400, TEXT),
+        ("/api/agent/runs", "?status=a&status=b", &[], 400, JSON),
         ("/api/agent/runs/{id}", "", &["nope"], 400, JSON),
         (TIMELINE, "", &["nope"], 404, JSON),
         // Not a ULID, so it has no valid log path.
         (TIMELINE, "", &["ar1"], 400, JSON),
         (RUNS, "?status=bogus", &[], 400, JSON),
-        (RUNS, "?limit=many", &[], 400, TEXT),
+        (RUNS, "?limit=many", &[], 400, JSON),
         (RUNS, "?repo=nope", &[], 404, JSON),
         ("/api/workflows/runs/{id}", "", &["nope"], 404, JSON),
-        (LOG, "?lines=many", &[run, "check"], 400, TEXT),
+        (LOG, "?lines=many", &[run, "check"], 400, JSON),
         (LOG, "", &["nope", "check"], 404, JSON),
         (LOG, "", &[run, "nope"], 500, JSON),
         (LOG, "?mode=bogus", &[run, "check"], 500, JSON),
@@ -3458,22 +3490,22 @@ async fn documented_errors_match_the_server() {
         (RESPOND, &["w1", "nope"], JSON, ANSWER, 404, JSON),
         (RESPOND, &["w2", answered], JSON, ANSWER, 400, JSON),
         (RESPOND, &["w1", answered], JSON, ANSWER, 500, JSON),
-        (RESPOND, &["w1", answered], JSON, "{", 400, TEXT),
-        (RESPOND, &["w1", answered], JSON, "{}", 422, TEXT),
-        (RESPOND, &["w1", answered], TEXT, "{}", 415, TEXT),
+        (RESPOND, &["w1", answered], JSON, "{", 400, JSON),
+        (RESPOND, &["w1", answered], JSON, "{}", 422, JSON),
+        (RESPOND, &["w1", answered], TEXT, "{}", 415, JSON),
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
         (RESUME, &[run], JSON, "{}", 409, JSON),
-        (RESUME, &[run], JSON, "{", 400, TEXT),
-        (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, TEXT),
-        (RESUME, &[run], TEXT, "{}", 415, TEXT),
+        (RESUME, &[run], JSON, "{", 400, JSON),
+        (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, JSON),
+        (RESUME, &[run], TEXT, "{}", 415, JSON),
         (APPROVE, &[run], JSON, "{}", 422, JSON),
         (APPROVE, &[run], JSON, STEP, 409, JSON),
         (APPROVE, &["nope"], JSON, STEP, 404, JSON),
-        (APPROVE, &[run], JSON, "{", 400, TEXT),
-        (APPROVE, &[run], JSON, r#"{"selections":1}"#, 422, TEXT),
-        (APPROVE, &[run], TEXT, "{}", 415, TEXT),
+        (APPROVE, &[run], JSON, "{", 400, JSON),
+        (APPROVE, &[run], JSON, r#"{"selections":1}"#, 422, JSON),
+        (APPROVE, &[run], TEXT, "{}", 415, JSON),
         (REJECT, &[run], JSON, "", 422, JSON),
         (REJECT, &[run], JSON, STEP, 409, JSON),
         (REJECT, &["nope"], JSON, STEP, 404, JSON),
@@ -3500,18 +3532,18 @@ async fn documented_errors_match_the_server() {
     let mut cases = Vec::new();
     for (path, query, ids, status, content_type) in gets {
         let request = client.get(format!("{base}{}{query}", fill(path, ids)));
-        cases.push(("get", *path, request, *status, *content_type));
+        cases.push(("get", *path, request, "", *status, *content_type));
     }
     for (path, ids, sent_type, body, status, content_type) in posts {
         let request = client
             .post(format!("{base}{}", fill(path, ids)))
             .header("content-type", *sent_type)
             .body(body.to_string());
-        cases.push(("post", *path, request, *status, *content_type));
+        cases.push(("post", *path, request, *body, *status, *content_type));
     }
 
     let doc = api_document();
-    for (method, path, request, status, content_type) in cases {
+    for (method, path, request, sent, status, content_type) in cases {
         let case = format!("{method} {path}: {request:?}");
         let resp = request.send().await.unwrap();
         assert_eq!(resp.status().as_u16(), status, "{case}");
@@ -3526,23 +3558,24 @@ async fn documented_errors_match_the_server() {
             documented["content"][content_type].is_object(),
             "{status} {content_type} isn't documented for {case}"
         );
-        if content_type == JSON {
-            let body: Value = resp.json().await.unwrap();
-            let refused_answer = path == APPROVE || path == REJECT;
-            if refused_answer && body.get("code").is_some() {
-                assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if path == CLOSE_ITEM
-                || path == FIX_ITEM
-                || path == USE_RUN_ITEM
-                || path == RECHECK_ITEM
-                || (path == RESUME && status == 409)
-            {
-                assert_keys(&body, &[&["error", "code"]]);
-            } else {
-                assert_keys(&body, &[&["error"]]);
-            }
-            assert!(body["error"].is_string(), "{case}: {body}");
+        let body: Value = resp.json().await.unwrap();
+        // The refusals keep the codes they had; every other error has its status's.
+        let code = match (path, status, sent) {
+            (CLOSE_ITEM | FIX_ITEM | USE_RUN_ITEM | RECHECK_ITEM, 404, _) => "queue_item_not_found",
+            (RESUME, 409, _) => "run_not_resumable",
+            (APPROVE | REJECT, 409, _) => "gate_not_waiting",
+            (APPROVE | REJECT, 422, "{}" | "") => "gate_step_id_required",
+            _ => code_of_status(status),
+        };
+        assert_eq!(body["code"], code, "{case}: {body}");
+        if code.starts_with("gate_") {
+            assert_keys(&body, &[ERROR_FIELDS, &["waiting_gates"]]);
+        } else {
+            assert_keys(&body, &[ERROR_FIELDS]);
         }
+        assert!(body["error"].is_string(), "{case}: {body}");
+        assert_eq!(body["message"], body["error"], "{case}");
+        assert_eq!(body["ids"], json!([]), "{case}");
     }
 }
 
@@ -3582,7 +3615,7 @@ async fn documented_assignment_errors_match_the_server() {
             404,
             "application/json",
         ),
-        ("delete", delete(""), 400, "text/plain"),
+        ("delete", delete(""), 400, "application/json"),
         (
             "delete",
             delete("?workflow=w&repo=nope"),
@@ -3831,7 +3864,8 @@ async fn removed_routes_answer_the_json_404() {
             .unwrap();
         assert_eq!(resp.status(), 404, "{method} {path}");
         let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["error"], format!("no such API route: {method} {path}"));
+        let message = format!("no such API route: {method} {path}");
+        assert_eq!(body, error_body("no_such_route", &message));
     }
 }
 
@@ -3854,6 +3888,16 @@ async fn removed_methods_on_kept_paths_answer_405() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 405, "{method} {path}");
+        assert!(resp.headers().contains_key("allow"), "{method} {path}");
+        if path.starts_with("/api/queue/") {
+            // runkon's routes: their 405 stays empty.
+            continue;
+        }
+        let body: Value = resp.json().await.unwrap();
+        let message = body["message"].as_str().unwrap_or_default();
+        let start = format!("{method} isn't allowed on {path}. Allowed: ");
+        assert!(message.starts_with(&start), "{method} {path}: {body}");
+        assert_eq!(body, error_body("method_not_allowed", message));
     }
 
     let moved = format!("{}/api/queue/some-item/move", server.base);
@@ -3861,6 +3905,222 @@ async fn removed_methods_on_kept_paths_answer_405() {
     assert_eq!(status, 404, "{body}");
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("no such API route"), "{body}");
+}
+
+/// A method the path doesn't have: the whole body names the methods it has, and `Allow` stays.
+#[tokio::test]
+async fn a_wrong_method_answers_the_error_shape_and_keeps_allow() {
+    let server = TestServer::spawn(|_| {}).await;
+    let resp = reqwest::Client::new()
+        .put(format!("{}/api/repos", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers()["allow"], "GET,HEAD");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        error_body(
+            "method_not_allowed",
+            "PUT isn't allowed on /api/repos. Allowed: GET, HEAD."
+        )
+    );
+}
+
+/// A run that doesn't exist: a 404 with the code of its status.
+#[tokio::test]
+async fn a_missing_run_is_not_found() {
+    let server = TestServer::spawn(|_| {}).await;
+    let id = "01MB0A7Q2M";
+    let (status, body) = get_json(format!("{}/api/workflows/runs/{id}", server.base)).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        body,
+        error_body("not_found", "workflow run not found: 01MB0A7Q2M")
+    );
+}
+
+/// A body that can't be read keeps the status and the text axum gives it, in the error shape.
+#[tokio::test]
+async fn a_body_that_cant_be_read_answers_the_error_shape() {
+    let server = TestServer::spawn(|conn| seed_check_run(conn, "completed")).await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=completed")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+    let url = format!("{runs}/{run_id}/resume");
+    let client = reqwest::Client::new();
+    let send = |content_type: Option<&str>, body: &str| {
+        let mut request = client.post(&url).body(body.to_string());
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        request.send()
+    };
+
+    let resp = send(Some("application/json"), "{").await.unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        error_body(
+            "invalid_request",
+            "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1"
+        )
+    );
+
+    let resp = send(None, "{}").await.unwrap();
+    assert_eq!(resp.status(), 415);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        error_body(
+            "invalid_request",
+            "Expected request with `Content-Type: application/json`"
+        )
+    );
+
+    let resp = send(Some("application/json"), r#"{"restart":"yes"}"#)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["message"].as_str().unwrap_or_default();
+    let start = "Failed to deserialize the JSON body into the target type: restart: ";
+    assert!(message.starts_with(start), "{body}");
+    assert_eq!(body, error_body("invalid_request", message));
+}
+
+/// A body over axum's limit of 2 MB is a 413, in the error shape. Sent without a socket, so the
+/// server's early answer can't cut the upload off.
+#[tokio::test]
+async fn a_body_too_large_answers_the_error_shape() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let tmp = TestDb::new();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let app = app_over(tmp.path(), conn);
+    let body = format!(r#"{{"from_step":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+    let request = Request::post("/api/workflows/runs/nope/resume")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 413);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        error_body(
+            "invalid_request",
+            "Failed to buffer the request body: length limit exceeded"
+        )
+    );
+}
+
+/// `POST /api/push/devices` keeps its 422 for a body it can't read, in the error shape.
+#[tokio::test]
+async fn a_push_device_body_that_cant_be_read_is_a_422() {
+    let server = push_server().await;
+    let url = format!("{}/api/push/devices", server.base);
+    let (status, body) = post_json(url.clone(), json!({})).await;
+    assert_eq!(status, 422);
+    assert_eq!(
+        body,
+        error_body(
+            "invalid_request",
+            "Failed to deserialize the JSON body into the target type: missing field `token` at line 1 column 2"
+        )
+    );
+    let resp = reqwest::Client::new()
+        .post(url)
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("Failed to parse the request body as JSON"), "{body}");
+    assert_eq!(body, error_body("invalid_request", message));
+}
+
+/// A query and a path value that can't be read are 400s, in the error shape.
+#[tokio::test]
+async fn a_query_or_path_value_that_cant_be_read_answers_the_error_shape() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, body) = get_json(format!("{}/api/workflows/runs?limit=many", server.base)).await;
+    assert_eq!(status, 400);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("Failed to deserialize query string"),
+        "{body}"
+    );
+    assert_eq!(body, error_body("invalid_request", message));
+
+    // Not UTF-8 once decoded.
+    let (status, body) = get_json(format!("{}/api/worktrees/%FF", server.base)).await;
+    assert_eq!(status, 400);
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("Invalid URL"), "{body}");
+    assert_eq!(body, error_body("invalid_request", message));
+}
+
+/// Push without `[notifications.apns]`: a 501 with the code of its status.
+#[tokio::test]
+async fn push_not_configured_is_not_configured() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, body) = post_json(
+        format!("{}/api/push/devices", server.base),
+        json!({"token": PUSH_TOKEN, "environment": "production"}),
+    )
+    .await;
+    assert_eq!(status, 501);
+    assert_eq!(
+        body,
+        error_body(
+            "not_configured",
+            "Apple push isn't configured: set [notifications.apns] in config.toml"
+        )
+    );
+}
+
+/// A change of the queue from another machine, refused by conductor's own route: a 403 with
+/// today's text and the code of its status.
+#[tokio::test]
+async fn a_queue_change_from_another_machine_is_forbidden() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let tmp = TestDb::new();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let app = app_over(tmp.path(), conn);
+    let mut request = Request::post("/api/queue/nope/close-as-fixed")
+        .header("host", "localhost:3000")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(other_machine));
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 403);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        error_body(
+            "forbidden",
+            "without a server token, a queue change is only permitted from localhost; set one \
+             with `conductor server token`"
+        )
+    );
 }
 
 // ── Bearer token ────────────────────────────────────────────────────────

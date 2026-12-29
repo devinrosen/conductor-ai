@@ -17,13 +17,14 @@ use conductor_core::queue::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
+use crate::error_shape::with_error_shape;
 use crate::pools::WebAccess;
 use crate::state::AppState;
 
 /// The three retries, the recheck and the setting of the watch mode, which need `token` when there is one, by the rule of the queue's other changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
     let access = Arc::new(WebAccess::to_queue(token));
-    retries().route_layer(middleware::from_fn_with_state(access, check))
+    with_error_shape(retries().route_layer(middleware::from_fn_with_state(access, check)))
 }
 
 fn retries() -> Router<AppState> {
@@ -74,8 +75,7 @@ pub struct QueueReportQuery {
     params(QueueReportQuery),
     responses(
         (status = 200, description = "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`", body = QueueReport),
-        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug, or the queue has no item and no run for the milestone", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -109,8 +109,7 @@ pub async fn get_queue_milestone_report(
     params(QueueReportQuery),
     responses(
         (status = 200, description = "The report, as `/api/queue/milestone-report` gives it", body = QueueReport),
-        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug, or the queue has no item and no run for the milestone", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -144,8 +143,7 @@ pub struct QueueTrendsQuery {
     params(QueueTrendsQuery),
     responses(
         (status = 200, description = "Each repo's finished milestones, newest last merge first, with the totals over their merged tickets, and the steps that failed on their own in the last 30 days", body = QueueTrends),
-        (status = 400, description = "`limit` isn't from 1 to 50, or there is an unknown parameter",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "`limit` isn't from 1 to 50, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -207,8 +205,7 @@ pub struct QueueRecapQuery {
     params(QueueRecapQuery),
     responses(
         (status = 200, description = "What happened in the window. `not_recorded` has the gate answers from before conductor recorded who answered", body = QueueRecap),
-        (status = 400, description = "`since` isn't a duration or a time, or is in the future, or there is an unknown parameter",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "`since` isn't a duration or a time, or is in the future, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -465,7 +462,7 @@ pub struct WatchModeRequest {
         (status = 200, description = "The mode is set and in force at once", body = queue::watch::WatchModeStatus),
         (status = 400, description = "An unknown mode, which `error` names with the modes there are, or a `for` that isn't a duration", body = ErrorResponse),
         (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
-        (status = 422, description = "The body isn't a mode, or has an unknown field", body = String, content_type = "text/plain"),
+        (status = 422, description = "The body isn't a mode, or has an unknown field", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",

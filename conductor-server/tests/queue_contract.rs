@@ -715,7 +715,9 @@ async fn the_report_is_still_its_own_route() {
     let (status, body) = server.json("GET", path, LOCALHOST, "").await;
     assert_eq!(status, 404, "{body}");
     assert!(body["error"].is_string(), "{body}");
-    assert!(body["code"].is_null(), "{body}");
+    // Conductor's own answer, with the code of its status, not one of runkon's.
+    assert_eq!(body["code"], "not_found", "{body}");
+    assert_eq!(body["message"], body["error"], "{body}");
 }
 
 /// The queue that 0.35 left shows the same after the upgrade that drops the tables of 0.34 (#4033).

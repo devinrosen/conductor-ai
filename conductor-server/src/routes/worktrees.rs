@@ -25,7 +25,7 @@ pub struct WorktreeListQuery {
     ),
     responses(
         (status = 200, description = "List of worktrees for repo", body = Vec<WorktreeWithStatus>),
-        (status = 400, description = "Malformed query string, answered as plain text", body = String, content_type = "text/plain"),
+        (status = 400, description = "Malformed query string", body = ErrorResponse),
         (status = 404, description = "Repo not found", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),

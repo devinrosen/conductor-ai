@@ -526,6 +526,8 @@ async fn only_the_pool_paths_are_runkons() {
         assert_eq!(response.status(), 404, "{path}");
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"], format!("no such API route: GET {path}"));
+        assert_eq!(body["message"], body["error"], "{path}");
+        assert_eq!(body["code"], "no_such_route", "{path}");
     }
     let lane = get("/api/pools/merge:alpha~2Fmain").await.unwrap();
     let lane: Value = lane.json().await.unwrap();

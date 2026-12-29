@@ -232,16 +232,16 @@ A refused retry changes nothing. `retry` answers with `code`, `message` and `ids
 | 409 | `changed_meanwhile` | another process kept writing the item: fetch the queue again |
 | 422 | `invalid_item_id`, `invalid_body` | the ID or the body can't be read |
 
-`close-as-fixed`, `fix-from-note` and `use-finished-run` answer with `error`, the sentence to show, and a `code`:
+`close-as-fixed`, `fix-from-note` and `use-finished-run` answer with a `code`, the sentence to show in `message`, and an empty `ids`. `error` repeats `message` and is deprecated:
 
 | Status | `code` | Why |
 |---|---|---|
 | 404 | `queue_item_not_found` | no queue item has this ID |
 | 409 | `queue_item_not_failed` | the item is in another state, for example because it was already retried |
-| 409 | `queue_item_waiting` | it waits behind another item, which `error` names |
+| 409 | `queue_item_waiting` | it waits behind another item, which `message` names |
 | 409 | `queue_item_needs_sign_off` | it needs `conductor queue approve` |
 | 409 | `queue_retry_unavailable` | the action doesn't apply, such as `close-as-fixed` for an item that wasn't found already fixed |
-| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close-as-fixed` the issue may already be closed, which `error` says |
+| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close-as-fixed` the issue may already be closed, which `message` says |
 | 502 | (none) | `close-as-fixed` couldn't close the GitHub issue; nothing changed |
 
 #### Changing the queue
@@ -271,7 +271,7 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 
 `POST /api/queue/{item_id}/recheck` (since 0.45.0) runs the [ready check](../queue.md#checking-tickets-before-they-start) again on a ticket that hasn't started, also on one that passed. It takes no body, and follows the same rule on who may change the queue. The answer has `status`, `item_id`, `runner_running` and a `message` to show. `status` is `due` when the ticket is checked again, and `already_due` or `checking` when nothing had to change.
 
-`/recheck` answers a refusal with `error`, the sentence to show, and `code`. Nothing was changed:
+`/recheck` answers a refusal with `code`, the sentence to show in `message`, and an empty `ids`; `error` repeats `message` and is deprecated. Nothing was changed:
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -299,8 +299,8 @@ The routes of 0.42 are gone:
 `GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. Beside `pools` it has `unpooled`: the running steps in no pool, so that a view by pool can show every running ticket ([Every running step's pool](../queue.md#every-running-steps-pool)). `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
 
 - **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. Both are accepted only from localhost (403 otherwise).
-- **Errors** have `code`, `message` and `ids`, unlike those of the other routes: decide by `code`, show `message`.
-- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes (`error`).
+- **Errors** have `code`, `message` and `ids`, as those of every route: decide by `code`, show `message`.
+- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes, which also have `error`, the same as `message` and deprecated.
 - **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
 - **The `external` pool** ([The external pool](../queue.md#the-external-pool)) holds the steps that wait on GitHub's CI or another outside source. It has `external: true`, `unlimited: true` and `capacity: null`, and its size can't be set: `PUT` and `DELETE` on its capacity answer 422 with the code `pool_unlimited`. `capacity` can be `null` since `api` 3.

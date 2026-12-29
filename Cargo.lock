@@ -546,6 +546,7 @@ dependencies = [
  "libc",
  "reqwest",
  "runkon-http",
+ "runkon-ops",
  "rusqlite",
  "serde",
  "serde_json",
