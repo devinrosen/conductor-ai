@@ -6,11 +6,13 @@ use conductor_core::server_service::environment::{Caller, InstallOptions};
 use conductor_core::server_service::{log, system_manager, Service, Started, Status, LABEL};
 use conductor_core::server_token;
 
-use crate::commands::{Commands, DevCommands, ServerCommands};
+use crate::commands::{Commands, DevCommands, ServerCommands, ServerKeyCommands};
 
-/// `conductor server …`. None of it opens the database, except `run`.
+/// `conductor server …`. None of it opens the database, except `run`. `key` isn't dispatched here
+/// but from `run()` in main.rs, with the database open ([`handle_key`]).
 pub fn handle_server(command: ServerCommands) -> Result<()> {
     match command {
+        ServerCommands::Key { .. } => unreachable!("server key is dispatched in run()"),
         ServerCommands::Run {
             host,
             port,
@@ -213,6 +215,82 @@ fn print_token(rotate: bool) -> Result<()> {
 
 /// Fail for a command or option that went when the server moved into `conductor`, naming the new
 /// one.
+/// `conductor server key …` (#4533). `create` and `revoke` are a person's: in an agent's shell
+/// (`CLAUDECODE=1`) core refuses them, and main.rs exits 74.
+pub fn handle_key(
+    command: ServerKeyCommands,
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+) -> Result<()> {
+    use conductor_core::server_keys::{self, KeyList};
+    let caller = conductor_core::queue::Caller::from_cli(None, config);
+    let now = chrono::Utc::now();
+    match command {
+        ServerKeyCommands::Create { name, role } => {
+            let created = server_keys::create(conn, &name, role, &caller, now)?;
+            // The key alone on stdout, so `| pbcopy` keeps it off the screen.
+            println!("{}", created.secret);
+            eprintln!(
+                "Made the {} key \"{}\". It isn't shown again.",
+                created.key.role, created.key.name
+            );
+        }
+        ServerKeyCommands::List { json } => {
+            let keys = server_keys::list(conn)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&KeyList { keys })?);
+            } else if keys.is_empty() {
+                println!("No server keys. Make one with `conductor server key create <name>`.");
+            } else {
+                print!("{}", key_table(&keys));
+            }
+        }
+        ServerKeyCommands::Revoke { name } => {
+            let key = server_keys::revoke(conn, &name, &caller, now)?;
+            println!(
+                "Revoked the {} key \"{}\" ({}).",
+                key.role, key.name, key.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `server key list` as a table: id, name, role, created, last used and revoked.
+fn key_table(keys: &[conductor_core::server_keys::ServerKey]) -> String {
+    let rows: Vec<[String; 6]> = keys
+        .iter()
+        .map(|k| {
+            [
+                k.id.clone(),
+                k.name.clone(),
+                k.role.to_string(),
+                k.created_at.clone(),
+                k.last_used_at.clone().unwrap_or_else(|| "never".into()),
+                k.revoked_at.clone().unwrap_or_else(|| "in use".into()),
+            ]
+        })
+        .collect();
+    let header = ["ID", "NAME", "ROLE", "CREATED", "LAST USED", "REVOKED"].map(String::from);
+    let mut widths = header.clone().map(|h| h.chars().count());
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in std::iter::once(&header).chain(&rows) {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 pub fn refuse_old_names(command: &Commands) -> Result<()> {
     match command {
         Commands::Web { .. } => bail!(
