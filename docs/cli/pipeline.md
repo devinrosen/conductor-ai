@@ -301,7 +301,7 @@ Say whether the merge of the PR checked out here may leave its device suites to 
 
 The pipeline's device-on-base.sh calls it in prepare-merge and merge-prepared. It says yes only when all of these hold: `[queue.branch_suites]` in the registered checkout's .conductor/pipeline.toml (never the PR's own tree) matches `--base`; a full device run passed on the PR's own changes (verify's kept device pass; an early check doesn't count); no file in `--proof-files` is covered by the device stage; the tree is clean; and every commit since that pass on HEAD's first-parent line is a clean merge of origin/<base> (`git merge-tree --write-tree`, git 2.38) or touches no path the device stage covers. Any doubt says no.
 
-The object has `on_base`, `reason`, `passed_on` (the commit the device suites last passed on), `merges_between_runs`, `base_pattern` and `note`, the text the merge's steps show when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
+The object has `on_base`, `reason`, `passed_on` (the commit the device suites last passed on), `merges_between_runs`, `runs_only_at_release`, `base_pattern` and `note`, the text the merge's steps show when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
 
 Exit status: 0 with an answer, yes or no; 1 when `--proof-files` can't be read.
 

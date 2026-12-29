@@ -1,4 +1,4 @@
-// Generated from template: merge-prepared v1.5.0
+// Generated from template: merge-prepared v1.6.0
 //
 // The second part of verify-and-merge (#4216): merge a PR that prepare-merge prepared. It has no
 // gate and calls no workflow, so it never waits for a person and no agent commits anything here.
@@ -51,8 +51,10 @@ workflow merge-prepared {
     // stands across a base merge.
     if sync-base.base_synced {
       // The device suites on the base branch (#4492): with [queue.branch_suites] matching this
-      // base, device-on-base asks conductor whether they may be left to the queue's runs on the
-      // base branch, as in prepare-merge, now for the merged head. With device_on_base
+      // base, device-on-base asks conductor whether they may be left to the runs on the base
+      // branch, as in prepare-merge, now for the merged head, without the proof rule
+      // (PROOF_RULE = "false", #4594): the proof tests were checked at the prepared head, and
+      // nothing here reads them again. With device_on_base
       // merged-base-suites runs no device-stage [[test_when]] entry (DEVICE_ON_BASE), verify
       // leaves its device stage out after asking again itself (VERIFY_DEVICE_ON_BASE, conductor
       // 0.47.0), and with after_review = "quick" merged-suites doesn't run. The build, lint, the
@@ -60,7 +62,7 @@ workflow merge-prepared {
       // didn't run on the merged head (DEVICE_ON_BASE_NOTE). Without the marker everything runs.
       script device-on-base {
         run = ".conductor/scripts/device-on-base"
-        env = { BASE_BRANCH = "{{base_branch}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+        env = { BASE_BRANCH = "{{base_branch}}" PR_NUMBER = "{{pr_number}}" PROOF_RULE = "false" DRY_RUN = "{{dry_run}}" }
       }
 
       // With after_review = "quick" in verify.toml (#4367) CI runs the tests on the merged head,

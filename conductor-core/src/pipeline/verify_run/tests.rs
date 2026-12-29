@@ -1274,6 +1274,69 @@ fn what_each_stage_covers_in_command_mode() {
 }
 
 #[test]
+fn device_paths_narrow_the_code_the_device_stage_covers() {
+    let mut cfg = VerifyConfig {
+        commands: Some(CommandSettings {
+            test: s(&["make test"]),
+            device: s(&["./sim.sh"]),
+            device_paths: s(&["ios/App/**"]),
+            ..CommandSettings::default()
+        }),
+        test_when: vec![tw(&["ios/Snapshots/"], Stage::Device)],
+        ..VerifyConfig::default()
+    };
+    let code = [Stage::Build, Stage::Lint, Stage::Test];
+    // Code outside the globs: not the device stage's.
+    assert_eq!(covering("src/x.c", &cfg), code);
+    assert_eq!(covering("ios/MacTests/FooTests.swift", &cfg), code);
+    // Code inside them, and the paths of a `stage = "device"` entry: the device stage's.
+    assert_eq!(covering("ios/App/Card.swift", &cfg), DEFAULT_ORDER);
+    assert!(covering("ios/Snapshots/a.png", &cfg).contains(&Stage::Device));
+    assert_eq!(memo::covers_key(Stage::Device, &cfg), "ios/App/**");
+    assert_eq!(memo::covers_key(Stage::Test, &cfg), "");
+    // Without the setting, all code, and the key of a memo kept before it existed.
+    cfg.commands.as_mut().unwrap().device_paths.clear();
+    assert_eq!(covering("src/x.c", &cfg), DEFAULT_ORDER);
+    assert_eq!(memo::covers_key(Stage::Device, &cfg), "");
+    let old: Memo =
+        serde_json::from_str(r#"{"passed_on":"abc","deciders":"d","plan_key":"k"}"#).unwrap();
+    assert_eq!(old.covers_key, "");
+}
+
+#[test]
+fn last_pass_covering_skips_a_pass_kept_under_other_device_paths() {
+    let sc = Scratch::new();
+    sc.run(Stage::Device);
+    let rec = sc.record(Stage::Device);
+    let d = tempfile::tempdir().unwrap();
+    let st = Store::at(d.path().to_path_buf());
+    let kept = |sha: &str, covers_key: &str| {
+        let m = Memo {
+            covers_key: covers_key.to_string(),
+            passed_on: sha.to_string(),
+            ..rec.memo.clone().unwrap()
+        };
+        st.write(sha, Stage::Device, &rec.result, true, Some(&m))
+            .unwrap();
+    };
+    let older = "1".repeat(40);
+    kept(&older, "ios/App/**");
+    std::thread::sleep(Duration::from_millis(20));
+    let newer = "2".repeat(40);
+    kept(&newer, "ios/**");
+    assert_eq!(memo::last_pass(&st, Stage::Device), Some(newer.clone()));
+    assert_eq!(
+        memo::last_pass_covering(&st, Stage::Device, "ios/**"),
+        Some(newer)
+    );
+    assert_eq!(
+        memo::last_pass_covering(&st, Stage::Device, "ios/App/**"),
+        Some(older)
+    );
+    assert_eq!(memo::last_pass_covering(&st, Stage::Device, ""), None);
+}
+
+#[test]
 fn deciders_change_with_the_version_the_base_the_config_and_the_scripts() {
     let d = tempfile::tempdir().unwrap();
     let config = d.path().join("verify.toml");
@@ -1809,6 +1872,7 @@ fn a_different_plan_key_or_deciders_finds_no_pass() {
         passed_on: "0".repeat(40),
         deciders: deciders.clone(),
         plan_key: plan_key.clone(),
+        covers_key: String::new(),
     };
     let d2 = tempfile::tempdir().unwrap();
     let st2 = Store::at(d2.path().to_path_buf());

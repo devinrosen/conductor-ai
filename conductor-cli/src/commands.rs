@@ -781,8 +781,9 @@ pub enum QueueCommands {
     /// the run going on, the last run and its result, and the hold of the queue's merges after
     /// two failures. With --run, run the suites again on the base's newest commit: a pass lifts
     /// the hold. With --accept, lift the hold without a pass, for example to let the fix's PR
-    /// merge; the suites run again after the next merge. --accept is a person's decision: an agent
-    /// is refused in every watch mode
+    /// merge; the suites run again at the next run: after the next merge, or at the release with
+    /// `runs_only_at_release = true`. --accept is a person's decision: an agent is refused in
+    /// every watch mode
     BranchSuites {
         /// The repo's slug
         repo: String,
@@ -2246,8 +2247,8 @@ pub enum PipelineCommands {
     /// Any doubt says no.
     ///
     /// The object has `on_base`, `reason`, `passed_on` (the commit the device suites last passed
-    /// on), `merges_between_runs`, `base_pattern` and `note`, the text the merge's steps show
-    /// when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
+    /// on), `merges_between_runs`, `runs_only_at_release`, `base_pattern` and `note`, the text
+    /// the merge's steps show when `on_base` is true. Reads verify.toml, the pipeline.toml and git; no database.
     ///
     /// Exit status: 0 with an answer, yes or no; 1 when `--proof-files` can't be read.
     DeviceOnBase {
