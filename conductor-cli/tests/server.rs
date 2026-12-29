@@ -585,11 +585,23 @@ fn server_key_list_shows_every_key_without_key_or_digest() {
     let keys = listed["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 3, "{listed}");
     for key in keys {
-        let mut fields: Vec<&str> = key.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let mut fields: Vec<&str> = key
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
         fields.sort_unstable();
         assert_eq!(
             fields,
-            ["created_at", "id", "last_used_at", "name", "revoked_at", "role"],
+            [
+                "created_at",
+                "id",
+                "last_used_at",
+                "name",
+                "revoked_at",
+                "role"
+            ],
             "{key}"
         );
         assert!(key["created_at"].as_str().is_some_and(|t| t.ends_with('Z')));
@@ -606,7 +618,10 @@ fn server_key_list_shows_every_key_without_key_or_digest() {
     assert_ne!(builds[0]["id"], builds[1]["id"]);
     assert!(builds.iter().all(|k| k["role"] == "machine"));
     assert_eq!(
-        builds.iter().filter(|k| k["revoked_at"].is_string()).count(),
+        builds
+            .iter()
+            .filter(|k| k["revoked_at"].is_string())
+            .count(),
         1,
         "one is revoked, one in use"
     );
@@ -616,7 +631,10 @@ fn server_key_list_shows_every_key_without_key_or_digest() {
     let table = text(&table.stdout);
     for key in keys {
         assert!(table.contains(key["id"].as_str().unwrap()), "{table}");
-        assert!(table.contains(key["created_at"].as_str().unwrap()), "{table}");
+        assert!(
+            table.contains(key["created_at"].as_str().unwrap()),
+            "{table}"
+        );
     }
     for word in ["iPhone", "Build PC", "person", "machine", "never", "in use"] {
         assert!(table.contains(word), "{word}: {table}");
@@ -643,7 +661,11 @@ fn assert_refused(home: &Path, args: &[&str], part: &str) {
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{args:?} succeeded");
     assert!(stderr.contains(part), "{args:?}: {stderr}");
-    assert!(text(&out.stdout).is_empty(), "{args:?} printed {:?}", out.stdout);
+    assert!(
+        text(&out.stdout).is_empty(),
+        "{args:?} printed {:?}",
+        out.stdout
+    );
 }
 
 #[test]
@@ -677,7 +699,13 @@ fn server_key_refuses_bad_names_roles_and_a_machine_key_first() {
         &["create", "iPhone", "--role", "machine"],
         "a key in use is named \"iPhone\"",
     );
-    assert_eq!(listed_keys(home.path(), false)["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed_keys(home.path(), false)["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -712,7 +740,10 @@ fn server_key_create_and_revoke_exit_74_in_an_agents_shell_and_list_works() {
         let out = key_cmd(home.path(), true, args);
         let stderr = text(&out.stderr);
         assert_eq!(out.status.code(), Some(74), "{args:?}: {stderr}");
-        assert!(stderr.contains("refused for an agent"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("refused for an agent"),
+            "{args:?}: {stderr}"
+        );
         assert!(stderr.contains("server key"), "{args:?}: {stderr}");
         assert!(text(&out.stdout).is_empty(), "{args:?} printed a key");
     }

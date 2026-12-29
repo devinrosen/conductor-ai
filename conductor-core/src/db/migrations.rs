@@ -584,7 +584,9 @@ fn add_server_keys(tx: &Connection) -> Result<()> {
     if table_exists(tx, "queue_actions")? {
         for column in ["key_id", "key_name"] {
             if !column_exists(tx, "queue_actions", column)? {
-                tx.execute_batch(&format!("ALTER TABLE queue_actions ADD COLUMN {column} TEXT"))?;
+                tx.execute_batch(&format!(
+                    "ALTER TABLE queue_actions ADD COLUMN {column} TEXT"
+                ))?;
             }
         }
     }
@@ -6889,7 +6891,10 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 
     #[test]
@@ -6927,7 +6932,10 @@ mod tests {
                 assert!(column_exists(&conn, table, column).unwrap(), "{column}");
             }
         }
-        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 
     #[test]
@@ -6977,10 +6985,16 @@ mod tests {
             "last_used_at",
             "revoked_at",
         ] {
-            assert!(column_exists(&conn, "server_keys", column).unwrap(), "{column}");
+            assert!(
+                column_exists(&conn, "server_keys", column).unwrap(),
+                "{column}"
+            );
         }
         for column in ["key_id", "key_name"] {
-            assert!(column_exists(&conn, "queue_actions", column).unwrap(), "{column}");
+            assert!(
+                column_exists(&conn, "queue_actions", column).unwrap(),
+                "{column}"
+            );
         }
         assert_eq!(read_schema_version(&conn).unwrap(), 124);
         // Again with the table and the columns there.

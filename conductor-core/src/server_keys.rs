@@ -295,7 +295,10 @@ mod tests {
     fn create_stores_the_digest_and_not_the_key() {
         let conn = create_test_conn();
         let created = make(&conn, "iPhone", KeyRole::Person).unwrap();
-        let hex = created.secret.strip_prefix(KEY_PREFIX).expect("cdk_ prefix");
+        let hex = created
+            .secret
+            .strip_prefix(KEY_PREFIX)
+            .expect("cdk_ prefix");
         assert_eq!(hex.len(), 64);
         assert!(hex
             .chars()
@@ -368,7 +371,10 @@ mod tests {
     fn a_machine_key_first_is_refused() {
         let conn = create_test_conn();
         let msg = invalid(make(&conn, "Build PC", KeyRole::Machine));
-        assert!(msg.contains("first key in use must be a person key"), "{msg}");
+        assert!(
+            msg.contains("first key in use must be a person key"),
+            "{msg}"
+        );
         assert_eq!(count(&conn), 0);
 
         // Allowed once a person key is in use.
@@ -382,7 +388,10 @@ mod tests {
         make(&conn, "iPhone", KeyRole::Person).unwrap();
         revoke(&conn, "iPhone", &person(), t0()).unwrap();
         let msg = invalid(make(&conn, "Build PC", KeyRole::Machine));
-        assert!(msg.contains("first key in use must be a person key"), "{msg}");
+        assert!(
+            msg.contains("first key in use must be a person key"),
+            "{msg}"
+        );
     }
 
     #[test]
