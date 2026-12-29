@@ -110,9 +110,6 @@ impl AgentAction {
 
     /// The key that refuses it under `limits`, or `None` when they allow it.
     fn refused_by(&self, limits: &Limits) -> Option<String> {
-        if self.is_person_only() {
-            return Some("person".to_string());
-        }
         match self {
             AgentAction::Recheck => (!limits.answer_holds).then(|| "answer_holds".to_string()),
             AgentAction::Retry => (!limits.retry).then(|| "retry".to_string()),
@@ -134,8 +131,13 @@ impl AgentAction {
                     .collect();
                 (!missing.is_empty() || kinds.is_empty()).then(|| "answer_gates".to_string())
             }
-            // The person-only actions returned above.
-            _ => None,
+            // The person-only actions (see `is_person_only`). Named, not `_`, so a new action
+            // has to get a limit decision here instead of being allowed by default.
+            AgentAction::StartAnyway
+            | AgentAction::SetMode
+            | AgentAction::BranchSuitesAccept
+            | AgentAction::ServerKeyCreate
+            | AgentAction::ServerKeyRevoke => Some("person".to_string()),
         }
     }
 
