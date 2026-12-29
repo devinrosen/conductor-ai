@@ -1,7 +1,27 @@
-use std::fs;
-use std::path::Path;
+//! `conductor setup install|uninstall`: register the conductor MCP server with Claude Code.
+//!
+//! Claude Code reads user-scoped MCP servers from its own `.claude.json`, which it manages
+//! itself, so registration goes through `claude mcp add --scope user` and is checked with
+//! `claude mcp get`. Older conductors wrote `mcpServers.conductor` into Claude Code's
+//! `settings.json`, where Claude Code never read it; both commands remove that entry.
 
-use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use anyhow::{bail, Context, Result};
+
+/// The name the server is registered under.
+const SERVER_NAME: &str = "conductor";
+/// The arguments Claude Code runs the binary with.
+const SERVE_ARGS: &str = "mcp serve";
+
+/// Commands that install the session-tracking Claude Code plugin.
+const PLUGIN_MARKETPLACE_CMD: &str = "claude plugin marketplace add devinrosen/conductor-ai";
+const PLUGIN_INSTALL_CMD: &str = "claude plugin install conductor@conductor-ai";
+const PLUGIN_UNINSTALL_LIVELY_CMD: &str = "claude plugin uninstall conductor@lively-video";
 
 /// Read and parse a JSON settings file, returning `Value::Object({})` if the
 /// file does not exist.
@@ -24,52 +44,226 @@ fn write_settings(path: &Path, value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// Commands that install the session-tracking Claude Code plugin.
-const PLUGIN_MARKETPLACE_CMD: &str = "claude plugin marketplace add devinrosen/conductor-ai";
-const PLUGIN_INSTALL_CMD: &str = "claude plugin install conductor@conductor-ai";
-const PLUGIN_UNINSTALL_LIVELY_CMD: &str = "claude plugin uninstall conductor@lively-video";
+/// Remove the `mcpServers.conductor` entry older conductors wrote, dropping `mcpServers` when
+/// it becomes empty. The file is rewritten only when it has that entry, so nothing else in it
+/// changes. Returns whether the entry was there.
+fn remove_legacy_entry(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut value = read_settings(path)?;
+    if !value.is_object() {
+        bail!(
+            "{} contains valid JSON but is not an object; refusing to modify it",
+            path.display()
+        );
+    }
+    let Some(servers) = value
+        .get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    if servers.remove(SERVER_NAME).is_none() {
+        return Ok(false);
+    }
+    if servers.is_empty() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("mcpServers");
+        }
+    }
+    write_settings(path, &value)?;
+    Ok(true)
+}
 
-/// Core install logic, parameterised for testability.
-fn install_to(settings_path: &Path) -> Result<()> {
-    // Ensure parent directory exists
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+/// A server registration as `claude mcp get` prints it.
+#[derive(Debug, PartialEq, Eq)]
+struct Registration {
+    user_scope: bool,
+    command: String,
+    args: String,
+}
+
+/// Parse the text output of `claude mcp get <name>`. `None` when it has no `Scope:` or
+/// `Command:` line, so a format this code doesn't know is never taken for a match.
+fn parse_get(stdout: &str) -> Option<Registration> {
+    let mut scope = None;
+    let mut command = None;
+    let mut args = String::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Scope:") {
+            scope = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Command:") {
+            command = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Args:") {
+            args = rest.trim().to_string();
+        }
+    }
+    Some(Registration {
+        user_scope: scope?.to_ascii_lowercase().starts_with("user"),
+        command: command?,
+        args,
+    })
+}
+
+/// Runs `claude`, with `CLAUDE_CONFIG_DIR` set only when conductor's `claude_config_dir` is.
+struct ClaudeCli {
+    program: OsString,
+    config_dir: Option<PathBuf>,
+}
+
+impl ClaudeCli {
+    fn new(config_dir: Option<PathBuf>) -> Self {
+        Self {
+            program: OsString::from("claude"),
+            config_dir,
+        }
     }
 
-    let mut value = read_settings(settings_path)?;
+    /// Run `claude <args>` and return its output, whatever its exit status. Only a failure to
+    /// start it is an error.
+    fn output(&self, args: &[&str]) -> Result<Output> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args).stdin(Stdio::null());
+        if let Some(dir) = &self.config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        cmd.output().map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                anyhow::anyhow!("`claude` not found on PATH")
+            } else {
+                anyhow::anyhow!("failed to run `claude {}`: {e}", args.join(" "))
+            }
+        })
+    }
 
-    if !value.is_object() {
-        anyhow::bail!(
-            "{} contains valid JSON but is not an object; refusing to modify it",
+    /// Run `claude <args>` and fail on a non-zero exit, with the command line and its stderr.
+    fn run(&self, args: &[&str]) -> Result<Output> {
+        let out = self.output(args)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                stderr.trim().to_string()
+            };
+            bail!("`claude {}` failed ({}): {detail}", args.join(" "), out.status);
+        }
+        Ok(out)
+    }
+
+    /// `claude mcp get conductor`: `Ok(None)` when it exits non-zero (nothing registered),
+    /// `Ok(Some(stdout))` otherwise.
+    fn get(&self) -> Result<Option<String>> {
+        let out = self.output(&["mcp", "get", SERVER_NAME])?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    }
+
+    /// `CLAUDE_CONFIG_DIR=<dir> ` when it is set for the `claude` commands, else empty.
+    fn env_prefix(&self) -> String {
+        match &self.config_dir {
+            Some(dir) => format!("CLAUDE_CONFIG_DIR={} ", dir.display()),
+            None => String::new(),
+        }
+    }
+
+    fn manual_add_command(&self, exe: &Path) -> String {
+        format!(
+            "{}claude mcp add --scope user {SERVER_NAME} -- {} {SERVE_ARGS}",
+            self.env_prefix(),
+            exe.display()
+        )
+    }
+
+    fn manual_remove_command(&self) -> String {
+        format!(
+            "{}claude mcp remove --scope user {SERVER_NAME}",
+            self.env_prefix()
+        )
+    }
+}
+
+/// Register `exe mcp serve` as the user-scoped `conductor` MCP server, then confirm it with
+/// `claude mcp get`. Every error carries the command to run by hand.
+fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<()> {
+    let manual = claude.manual_add_command(exe);
+    let with_manual = |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nRegister it by hand:\n  {manual}");
+
+    let removed_legacy = remove_legacy_entry(settings_path)?;
+    let exe_str = exe.display().to_string();
+
+    let existing = claude.get().map_err(with_manual)?;
+    let same = match existing.as_deref().map(parse_get) {
+        // Registered, but in a format this code can't read: replace it.
+        Some(None) => {
+            let _ = claude.output(&["mcp", "remove", "--scope", "user", SERVER_NAME]);
+            false
+        }
+        Some(Some(reg)) if reg.user_scope => {
+            if reg.command == exe_str && reg.args == SERVE_ARGS {
+                true
+            } else {
+                claude
+                    .run(&["mcp", "remove", "--scope", "user", SERVER_NAME])
+                    .map_err(with_manual)?;
+                false
+            }
+        }
+        // Not registered, or registered at another scope only.
+        Some(Some(_)) | None => false,
+    };
+
+    if !same {
+        claude
+            .run(&[
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                SERVER_NAME,
+                "--",
+                &exe_str,
+                "mcp",
+                "serve",
+            ])
+            .map_err(with_manual)?;
+    }
+
+    let confirmed = claude
+        .run(&["mcp", "get", SERVER_NAME])
+        .map_err(with_manual)?;
+    let confirmed = String::from_utf8_lossy(&confirmed.stdout).into_owned();
+    if let Some(reg) = parse_get(&confirmed) {
+        if reg.command != exe_str {
+            return Err(with_manual(anyhow::anyhow!(
+                "`claude mcp get {SERVER_NAME}` shows command {} instead of {exe_str}",
+                reg.command
+            )));
+        }
+    }
+
+    if same {
+        println!("Conductor MCP server already registered in Claude Code.");
+    } else {
+        println!("Conductor MCP server registered in Claude Code.");
+    }
+    println!("  {exe_str} {SERVE_ARGS} (user scope)");
+    if removed_legacy {
+        println!(
+            "  Removed the old mcpServers.conductor entry from {}",
             settings_path.display()
         );
     }
-
-    // Set mcpServers.conductor
-    {
-        let mcp_servers = value["mcpServers"]
-            .as_object_mut()
-            .cloned()
-            .unwrap_or_default();
-        let mut mcp_servers = mcp_servers;
-        mcp_servers.insert(
-            "conductor".to_string(),
-            serde_json::json!({
-                "command": "conductor",
-                "args": ["mcp", "serve"]
-            }),
-        );
-        value["mcpServers"] = serde_json::Value::Object(mcp_servers);
+    println!();
+    println!("`claude mcp get {SERVER_NAME}`:");
+    for line in confirmed.lines() {
+        println!("  {line}");
     }
-
-    write_settings(settings_path, &value)?;
-
-    println!("Conductor MCP server registered in Claude Code.");
-    println!(
-        "  Setting: {} → mcpServers.conductor",
-        settings_path.display()
-    );
     println!();
     println!("Restart Claude Code to activate the MCP server.");
     println!();
@@ -82,138 +276,148 @@ fn install_to(settings_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Core uninstall logic, parameterised for testability.
-fn uninstall_from(settings_path: &Path) -> Result<()> {
-    if !settings_path.exists() {
+/// Remove the user-scoped `conductor` MCP server. Succeeds when nothing is registered there.
+fn uninstall_with(claude: &ClaudeCli, settings_path: &Path) -> Result<()> {
+    let manual = claude.manual_remove_command();
+    let with_manual =
+        |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nUnregister it by hand:\n  {manual}");
+
+    let removed_legacy = remove_legacy_entry(settings_path)?;
+    if removed_legacy {
         println!(
-            "Nothing to uninstall: {} not found.",
+            "Removed the old mcpServers.conductor entry from {}",
             settings_path.display()
         );
-        return Ok(());
     }
 
-    let mut value = read_settings(settings_path)?;
-
-    let has_mcp = value
-        .get("mcpServers")
-        .and_then(|v| v.get("conductor"))
-        .is_some();
-
-    if !has_mcp {
-        println!(
-            "Nothing to uninstall: conductor keys not found in {}.",
-            settings_path.display()
-        );
-        return Ok(());
-    }
-
-    // Remove mcpServers.conductor; drop the whole mcpServers key if empty.
-    if let Some(mcp_obj) = value["mcpServers"].as_object_mut() {
-        mcp_obj.remove("conductor");
-        if mcp_obj.is_empty() {
-            if let Some(obj) = value.as_object_mut() {
-                obj.remove("mcpServers");
+    match claude.run(&["mcp", "remove", "--scope", "user", SERVER_NAME]) {
+        Ok(_) => {
+            println!("Conductor MCP server unregistered from Claude Code.");
+            Ok(())
+        }
+        Err(remove_err) => {
+            let existing = claude.get().map_err(with_manual)?;
+            let at_user_scope = match existing.as_deref().map(parse_get) {
+                None => false,
+                Some(Some(reg)) => reg.user_scope,
+                // Registered, in a format this code can't read: don't claim it's gone.
+                Some(None) => true,
+            };
+            if at_user_scope {
+                return Err(with_manual(remove_err));
             }
+            println!("Nothing registered at user scope: conductor MCP server not found.");
+            Ok(())
         }
     }
-
-    write_settings(settings_path, &value)?;
-
-    println!("Conductor MCP server unregistered.");
-    println!("  Removed conductor keys from {}", settings_path.display());
-
-    Ok(())
 }
 
-fn claude_settings_path() -> Result<std::path::PathBuf> {
+/// The installed binary, with symlinks resolved.
+fn current_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot determine the conductor binary's path")?;
+    Ok(exe.canonicalize().unwrap_or(exe))
+}
+
+/// The `claude` runner and the `settings.json` that may hold the old entry: the directory the
+/// `claude` commands use (`claude_config_dir`, then `$CLAUDE_CONFIG_DIR`, then `~/.claude`).
+fn claude_and_settings() -> Result<(ClaudeCli, PathBuf)> {
     let config = conductor_core::config::load_config()?;
-    Ok(config
-        .general
-        .resolved_claude_config_dir()?
-        .join("settings.json"))
+    let claude = ClaudeCli::new(config.general.resolve_optional_claude_dir());
+    let settings = conductor_core::session::launch::claude_dir(&config)
+        .context("cannot determine Claude Code's config directory")?
+        .join("settings.json");
+    Ok((claude, settings))
 }
 
-/// Register the conductor MCP server in Claude Code's settings.json.
-///
-/// Updates `<claude_config_dir>/settings.json` to add `mcpServers.conductor`.
-/// The Claude config directory is read from conductor's config (`claude_config_dir`),
-/// defaulting to `~/.claude` when unset. Also prints the commands that install the
-/// session-tracking plugin (it does not run them).
+/// Register the conductor MCP server with Claude Code at user scope, through
+/// `claude mcp add --scope user conductor -- <this binary> mcp serve`, and confirm it with
+/// `claude mcp get conductor`. Also prints the commands that install the session-tracking
+/// plugin (it does not run them).
 pub fn install() -> Result<()> {
-    install_to(&claude_settings_path()?)
+    let (claude, settings) = claude_and_settings()?;
+    install_with(&claude, &current_exe()?, &settings)
 }
 
-/// Unregister the conductor MCP server from Claude Code's settings.json.
-///
-/// Removes `mcpServers.conductor` from `<claude_config_dir>/settings.json`.
+/// Unregister the conductor MCP server, through `claude mcp remove --scope user conductor`.
 pub fn uninstall() -> Result<()> {
-    uninstall_from(&claude_settings_path()?)
+    let (claude, settings) = claude_and_settings()?;
+    uninstall_with(&claude, &settings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    fn settings_in(dir: &tempfile::TempDir, body: &str) -> PathBuf {
+        let path = dir.path().join("settings.json");
+        fs::write(&path, body).unwrap();
+        path
+    }
 
-    fn temp_dir() -> std::path::PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("conductor_setup_test_{pid}_{n}"));
-        if dir.exists() {
-            fs::remove_dir_all(&dir).unwrap();
-        }
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn read(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
     #[test]
-    fn install_sets_mcp_server() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
-
-        install_to(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            v["mcpServers"]["conductor"]["command"].as_str().unwrap(),
-            "conductor"
+    fn legacy_entry_removed_keeping_other_servers_and_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_in(
+            &dir,
+            r#"{"mcpServers": {"conductor": {"command": "conductor"}, "other-server": {"command": "other"}}, "someOtherKey": true}"#,
         );
-        assert_eq!(
-            v["mcpServers"]["conductor"]["args"][0].as_str().unwrap(),
-            "mcp"
-        );
-        assert_eq!(
-            v["mcpServers"]["conductor"]["args"][1].as_str().unwrap(),
-            "serve"
-        );
-    }
 
-    #[test]
-    fn install_preserves_existing_settings() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
+        assert!(remove_legacy_entry(&path).unwrap());
 
-        fs::write(&settings, r#"{"someOtherKey": true}"#).unwrap();
-
-        install_to(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let v = read(&path);
+        assert!(v["mcpServers"].get("conductor").is_none());
+        assert!(v["mcpServers"]["other-server"].is_object());
         assert!(v["someOtherKey"].as_bool().unwrap());
-        assert!(v["mcpServers"]["conductor"].is_object());
     }
 
     #[test]
-    fn install_rejects_non_object_settings_json() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
+    fn legacy_entry_removal_drops_empty_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_in(
+            &dir,
+            r#"{"mcpServers": {"conductor": {"command": "conductor"}}, "theme": "dark"}"#,
+        );
 
-        fs::write(&settings, r#"["not", "an", "object"]"#).unwrap();
+        assert!(remove_legacy_entry(&path).unwrap());
 
-        let err = install_to(&settings).unwrap_err();
+        let v = read(&path);
+        assert!(
+            v.get("mcpServers").is_none(),
+            "mcpServers should have been removed (was empty)"
+        );
+        assert_eq!(v["theme"], "dark");
+    }
+
+    #[test]
+    fn legacy_entry_removal_leaves_file_without_entry_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"{"otherKey":   1}"#;
+        let path = settings_in(&dir, body);
+
+        assert!(!remove_legacy_entry(&path).unwrap());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn legacy_entry_removal_is_noop_when_file_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nonexistent_settings.json");
+
+        assert!(!remove_legacy_entry(&path).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn legacy_entry_removal_rejects_non_object_settings_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_in(&dir, r#"["not", "an", "object"]"#);
+
+        let err = remove_legacy_entry(&path).unwrap_err();
         assert!(
             err.to_string().contains("not an object"),
             "unexpected error: {err}"
@@ -221,13 +425,11 @@ mod tests {
     }
 
     #[test]
-    fn install_rejects_invalid_json_in_settings() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
+    fn legacy_entry_removal_rejects_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_in(&dir, "not json at all");
 
-        fs::write(&settings, "not json at all").unwrap();
-
-        let err = install_to(&settings).unwrap_err();
+        let err = remove_legacy_entry(&path).unwrap_err();
         assert!(
             err.to_string().contains("invalid JSON"),
             "unexpected error: {err}"
@@ -235,87 +437,29 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_removes_mcp_server() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
-
-        install_to(&settings).unwrap();
-        uninstall_from(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert!(
-            v.get("mcpServers").is_none(),
-            "mcpServers should have been removed (was empty)"
+    fn parse_get_reads_user_scope_registration() {
+        let out = "conductor:\n  Scope: User config (available in all your projects)\n  Status: ✓ Connected\n  Type: stdio\n  Command: /usr/local/bin/conductor\n  Args: mcp serve\n  Environment:\n\nTo remove this server, run: claude mcp remove \"conductor\" -s user\n";
+        assert_eq!(
+            parse_get(out),
+            Some(Registration {
+                user_scope: true,
+                command: "/usr/local/bin/conductor".to_string(),
+                args: "mcp serve".to_string(),
+            })
         );
     }
 
     #[test]
-    fn uninstall_leaves_other_mcp_servers_untouched() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
-
-        // Pre-populate with another MCP server
-        fs::write(
-            &settings,
-            r#"{"mcpServers": {"other-server": {"command": "other"}}}"#,
-        )
-        .unwrap();
-
-        install_to(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert!(v["mcpServers"]["conductor"].is_object());
-        assert!(v["mcpServers"]["other-server"].is_object());
-
-        uninstall_from(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert!(
-            v.get("mcpServers")
-                .and_then(|m| m.get("conductor"))
-                .is_none(),
-            "mcpServers.conductor should be removed"
-        );
-        assert!(
-            v["mcpServers"]["other-server"].is_object(),
-            "other-server should remain"
-        );
+    fn parse_get_reads_another_scope() {
+        let out = "conductor:\n  Scope: Local config (private to you in this project)\n  Type: stdio\n  Command: conductor\n  Args: mcp serve\n";
+        let reg = parse_get(out).unwrap();
+        assert!(!reg.user_scope);
+        assert_eq!(reg.command, "conductor");
     }
 
     #[test]
-    fn uninstall_is_idempotent_when_key_absent() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
-        fs::write(&settings, r#"{"otherKey": 1}"#).unwrap();
-
-        uninstall_from(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["otherKey"].as_i64().unwrap(), 1);
-    }
-
-    #[test]
-    fn uninstall_succeeds_when_settings_file_absent() {
-        let root = temp_dir();
-        let settings = root.join("nonexistent_settings.json");
-
-        uninstall_from(&settings).unwrap();
-    }
-
-    #[test]
-    fn install_then_reinstall_is_idempotent() {
-        let root = temp_dir();
-        let settings = root.join("settings.json");
-
-        install_to(&settings).unwrap();
-        install_to(&settings).unwrap();
-
-        let raw = fs::read_to_string(&settings).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert!(v["mcpServers"]["conductor"].is_object());
+    fn parse_get_rejects_unknown_format() {
+        assert_eq!(parse_get("something else entirely\n"), None);
+        assert_eq!(parse_get(""), None);
     }
 }
