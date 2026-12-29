@@ -111,6 +111,39 @@ fn the_third_merge_into_a_matching_base_starts_one_run_and_the_first_two_none() 
 }
 
 #[test]
+fn at_the_release_no_number_of_merges_starts_a_run_and_run_starts_one() {
+    let f = Fixture::with_suites(
+        6,
+        "[queue.branch_suites]\nruns_only_at_release = true\nbase_branch = \"main\"\n",
+    );
+    f.merge_each(1..=6);
+    f.settle();
+    assert!(f.suite_runs().is_empty(), "{:?}", f.suite_runs());
+    // The merges are still counted, for the status and the next run's base.
+    assert_eq!(f.counted("main"), 6);
+    let status = branch_suites::show(&f.conn, &f.alpha(), "main").unwrap();
+    assert!(status.runs_only_at_release);
+    assert_eq!(status.merges_between_runs, None);
+
+    let run = branch_suites::request_run(
+        &f.conn,
+        &f.config,
+        &*f.launcher,
+        &f.alpha(),
+        "main",
+        &Caller::person(),
+        f.now.get(),
+    )
+    .unwrap();
+    assert_eq!(f.suite_runs().len(), 1);
+    assert_eq!(f.last_suite_run().run, run);
+    f.end_suites(&run, &[]);
+    assert_eq!(f.counted("main"), 0, "a pass forgets the merges it covers");
+    f.settle();
+    assert_eq!(f.suite_runs().len(), 1, "a pass starts nothing more");
+}
+
+#[test]
 fn a_smaller_number_starts_a_run_at_the_next_decision_without_a_restart() {
     let f = Fixture::with_suites(2, &suites(5, "main"));
     f.merge_each([1, 2]);

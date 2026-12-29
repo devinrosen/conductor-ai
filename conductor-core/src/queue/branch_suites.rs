@@ -1,12 +1,15 @@
 //! The device suites on a base branch (#4491): `[queue.branch_suites]` in a repo's
 //! `pipeline.toml` runs verify's device stage on a base branch after every
-//! `merges_between_runs` merges the queue makes into it, instead of for each ticket.
+//! `merges_between_runs` merges the queue makes into it, instead of for each ticket. With
+//! `runs_only_at_release = true` (#4594) it never starts a run by itself: the repo's release runs
+//! the suites, and `--run` still starts one.
 //!
 //! - **Counting.** [`record_merge`] keeps one row per queue merge into a matching base in
 //!   `queue_branch_suite_merges`, so a restart keeps the count. The count is the rows: a pass
 //!   deletes those its commit contains, and `--accept` deletes them all.
 //! - **Running.** [`advance`] (the runner's pass, at each poll) settles the run on record and
-//!   starts one when the count reaches the setting, read from the registered checkout each time.
+//!   starts one when the count reaches the setting, read from the registered checkout each time;
+//!   never by the count when the suites run only at the release ([`Cadence::AtRelease`]).
 //!   The run is the base workflow [`WORKFLOW`], whose one script step [`STEP`] has verify's
 //!   device step name, so it takes the repo's pool for device suites. It is a run outside the
 //!   queue, in a worktree of its own ([`worktree_name`]), and it waits in its pool behind the
@@ -30,7 +33,7 @@ use super::watch::authorize::{authorize, AgentAction};
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
-use crate::pipeline::BranchSuitesConfig;
+use crate::pipeline::{BranchSuitesCadence as Cadence, BranchSuitesConfig};
 use crate::repo::Repo;
 use crate::waits::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
 
@@ -124,7 +127,8 @@ pub struct SuitesState {
     pub last_good_at: Option<String>,
     /// `passed` or `accepted`.
     pub last_good_kind: Option<String>,
-    /// Set by `--accept`: the suites run again after the next merge.
+    /// Set by `--accept`: the suites run again after the next merge (unless they run only at
+    /// the release).
     pub run_after_next_merge: bool,
     /// The run going on, or ended and not yet settled.
     pub run_id: Option<String>,
@@ -638,7 +642,10 @@ pub fn settle(conn: &Connection, state: &mut SuitesState, now: DateTime<Utc>) ->
 /// Whether a new run of the suites starts now, for `state` with `count` merges counted, under
 /// `setting`. Never while one is on record, while the base is held or the queue paused, or
 /// before `retry_after`. Otherwise when the count reaches `merges_between_runs`, after
-/// `--accept` at the next merge, or again for a run that never got to its checks.
+/// `--accept` at the next merge, or again for a run that never got to its checks. When the
+/// suites run only at the release ([`Cadence::AtRelease`], #4594) neither the count nor
+/// `--accept` starts one: only a run that is wanted again (a `--run` that never got to its
+/// checks).
 pub fn should_start(
     setting: &BranchSuitesConfig,
     state: &SuitesState,
@@ -658,8 +665,13 @@ pub fn should_start(
         return false;
     }
     let wanted = state.attempt > 0;
-    let n = usize::try_from(setting.merges_between_runs()).unwrap_or(usize::MAX);
-    wanted || count >= n || (state.run_after_next_merge && count >= 1)
+    match setting.cadence() {
+        Cadence::AtRelease => wanted,
+        Cadence::EveryMerges(n) => {
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            wanted || count >= n || (state.run_after_next_merge && count >= 1)
+        }
+    }
 }
 
 /// What [`advance`] did for one base.
@@ -832,8 +844,11 @@ pub struct BranchSuitesStatus {
     pub repo: String,
     pub base_branch: String,
     /// `merges_between_runs` as the registered checkout says now; `None` when the setting is
-    /// absent or doesn't cover the base.
+    /// absent, doesn't cover the base or runs the suites only at the release.
     pub merges_between_runs: Option<u32>,
+    /// The setting covers the base and says `runs_only_at_release = true` (#4594): the queue
+    /// starts no run by itself.
+    pub runs_only_at_release: bool,
     /// The `base_branch` glob of the setting, when it is there.
     pub base_glob: Option<String>,
     /// Why the setting couldn't be read, when it couldn't.
@@ -864,20 +879,21 @@ fn status_of(
     setting: std::result::Result<Option<BranchSuitesConfig>, String>,
 ) -> Result<BranchSuitesStatus> {
     let merged = merges_since_good(conn, &state.repo_id, &state.base_branch)?;
-    let (n, glob, error) = match setting {
+    let (cadence, glob, error) = match setting {
         Ok(Some(s)) => (
-            s.matches(&state.base_branch)
-                .then(|| s.merges_between_runs()),
+            s.matches(&state.base_branch).then(|| s.cadence()),
             Some(s.base_branch().to_string()),
             None,
         ),
         Ok(None) => (None, None, None),
         Err(e) => (None, None, Some(e)),
     };
+    let (n, at_release) = cadence.map_or((None, false), Cadence::fields);
     Ok(BranchSuitesStatus {
         repo: slug.to_string(),
         base_branch: state.base_branch.clone(),
         merges_between_runs: n,
+        runs_only_at_release: at_release,
         base_glob: glob,
         setting_error: error,
         merges_counted: merged.len(),
@@ -997,6 +1013,9 @@ pub fn format_hold(row: &BranchSuitesStatus) -> String {
 /// counted, the run going on, the last run and its result, and the hold.
 pub fn format_status(row: &BranchSuitesStatus) -> String {
     let setting = match (&row.merges_between_runs, &row.setting_error, &row.base_glob) {
+        (_, None, Some(glob)) if row.runs_only_at_release => {
+            format!("only at the release (base_branch = \"{glob}\")")
+        }
         (Some(n), _, Some(glob)) => format!("every {n} merges (base_branch = \"{glob}\")"),
         (_, Some(e), _) => format!("unreadable: {e}"),
         (None, None, Some(glob)) => format!("doesn't cover it (base_branch = \"{glob}\")"),
@@ -1100,7 +1119,8 @@ pub fn request_run(
 
 /// `--accept`: a person lifts the base's hold without a pass. The base's newest commit becomes
 /// the last good one, the counted merges are forgotten, and the suites run again after the next
-/// merge. `head` is that commit (`origin/<base>`). Refused for an agent in every watch mode.
+/// merge, or at the next run when they run only at the release. `head` is that commit
+/// (`origin/<base>`). Refused for an agent in every watch mode.
 pub fn accept(
     conn: &Connection,
     repo: &Repo,

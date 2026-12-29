@@ -683,6 +683,14 @@ merges_between_runs = 5      # a whole number, 1 or more
 base_branch = "release/*"    # a glob over the base branch, where `*` also matches `/`
 ```
 
+- **Only at the release** (#4594, conductor 0.49.0). A repo whose release runs the device suites
+  writes `runs_only_at_release = true` instead of `merges_between_runs`: the queue then never
+  starts a run by itself, whatever the number of merges, and not after `--accept` either. It still
+  counts the merges, `--run` still starts a run, and a merge may still leave the device suites to
+  the base branch. The merge's note says the suites run on the base branch at the repo's release,
+  with no number, and `queue status` shows `only at the release`. `runs_only_at_release = true`
+  together with `merges_between_runs` is an error naming both keys; `false` is the same as leaving
+  it out.
 - **What runs.** The base workflow `branch-suites`, in a worktree of the base's newest commit. Its
   one step, `verify-device`, runs `.conductor/scripts/verify` with `VERIFY_STAGE=device` and the
   last good commit as `FEATURE_BASE_BRANCH`: the checks of `.conductor/verify.toml`'s device stage
@@ -696,7 +704,8 @@ base_branch = "release/*"    # a glob over the base branch, where `*` also match
   to `merges_between_runs` takes effect without restarting the runner. Without the table, nothing
   is counted and nothing runs.
 - **An invalid value** is refused with a message that names the key: a `merges_between_runs` that is
-  missing, 0, negative, fractional or a string, a missing or empty `base_branch`, or an unknown key.
+  missing (without `runs_only_at_release = true`), 0, negative, fractional or a string, both
+  cadences at once, a missing or empty `base_branch`, or an unknown key.
   `[queue]` refuses it as it refuses any invalid key, so the ready check and every queue decision
   that reads `[queue]` report it.
 - **It needs conductor 0.47.0 or later on every installed binary,** and a pipeline base with the
@@ -711,9 +720,14 @@ base_branch = "release/*"    # a glob over the base branch, where `*` also match
   (`device-on-base.sh`, which asks `conductor pipeline device-on-base`) decides, and runs the stage
   as before at any doubt: a commit since the last device pass that is more than a clean merge of the
   base and touches a path the device stage covers (a review fix, a conflict resolved by hand), an
-  early check (`run_early`) as the only pass, or a proof test the PR lists in a covered file. The
-  merge gate and both PR comments say that the device suites run on the base branch every N merges,
-  with the commit they last passed on for the PR. The skip needs conductor 0.47.0 and a 0.47.0 base;
+  early check (`run_early`) as the only pass, or, in prepare-merge only, a proof test the PR lists
+  in a covered file. merge-prepared (1.6.0, #4594) leaves that proof rule out: its step passes
+  `PROOF_RULE = "false"`, because the proof tests were checked at the prepared head and it has no
+  `check-proof`. A repo whose `[commands] device` commands run only part of its code names that
+  part with `[commands] device_paths` in `verify.toml` ([below](#repo-configuration-conductorverifytoml)),
+  so a proof test or a commit in other code doesn't keep the suites at the merge. The merge gate
+  and both PR comments say that the device suites run on the base branch every N merges (or at the
+  repo's release), with the commit they last passed on for the PR. The skip needs conductor 0.47.0 and a 0.47.0 base;
   an older one runs the stage at the merge as before. The rules are in
   [docs/workflow/verify-and-merge.md](../docs/workflow/verify-and-merge.md#device-suites-on-the-base-branch).
 
@@ -2039,7 +2053,18 @@ lint = [
 ]
 fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]
 device = ["xcodebuild test -scheme AppUITests -destination 'platform=iOS Simulator,name=iPhone 16'"]
+device_paths = ["AppUITests/**", "App/Views/**"]   # optional: the code the device commands cover
 ```
+
+`device_paths` (#4594, conductor 0.49.0) says which code the `device` commands cover: globs on the
+repo-relative path, as `[[test_when]] paths` (`**` any number of folders, a trailing `/` everything
+under it). With it the device stage covers the code they match, the paths of `stage = "device"`
+`[[test_when]]` entries and the files every stage covers, and no other code, so a change elsewhere
+doesn't run the device stage again and a merge can leave it to the base branch
+([`[queue.branch_suites]`](#device-suites-on-the-base-branch-queuebranch_suites)). Without it all
+code counts, as before. It must be a non-empty array of relative globs, and it needs a `device`
+command. A kept device pass records the setting, so after a change to it an older pass no longer
+lets a merge leave the suites to the base branch.
 
 A `build`, `test`, `lint` or `device` command can also be an inline table, to choose how its
 output is read and how long it may run (conductor 0.38.0+):

@@ -1300,7 +1300,15 @@ pub fn handle_device_on_base(
     };
     let root = verify_root(repo);
     let (config, _) = verify_config_path(&root, config);
-    let decision = pipeline::device_on_base_decide(&root, &config, base, &files);
+    // prepare-merge's question (#4594); without --proof-files it is merge-prepared's answer.
+    let decision = pipeline::device_on_base_decide(
+        &root,
+        &config,
+        base,
+        pipeline::DeviceOnBaseQuestion::PrepareMerge {
+            proof_files: &files,
+        },
+    );
     println!("{}", serde_json::to_string(&decision)?);
     Ok(0)
 }

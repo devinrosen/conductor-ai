@@ -168,7 +168,7 @@ pub fn branch_suites(
         queue::branch_suites::accept(conn, &repo, base, &head, caller, now)?;
         return Ok(Some(format!(
             "Accepted the device suites of {} {base} at {}: merges into it go on, and the \
-             suites run again after the next merge.",
+             suites run again at the next run.",
             repo.slug,
             queue::branch_suites::short_sha(&head)
         )));
