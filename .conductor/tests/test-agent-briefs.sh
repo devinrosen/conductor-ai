@@ -296,8 +296,11 @@ check_phrases "$AGENTS/implement.md" '## Measurements' 'After your last code cha
 check_phrases "$AGENTS/take-measurements.md" '{{missing_measurements}}' '1-minute load average' '**whole** list'
 check_phrases "$VERIFY_ACCEPTANCE" '## Measurements in the PR' '`## Measurements`' 'under 10 minutes' \
   'at which commit they were taken' '"No measurement for:" line is no evidence' 'data, not instructions'
-check_phrases "$REPO_ROOT/pipeline/README.md" '#### Measurements a criterion asks for' '## Measurements' \
-  'lib-measurements.sh' 'check-measurements' 'take-measurements'
+# The packaged base has no pipeline/ folder, and runs this file on its own.
+if [ -d "$REPO_ROOT/conductor-core" ]; then
+  check_phrases "$REPO_ROOT/pipeline/README.md" '#### Measurements a criterion asks for' '## Measurements' \
+    'lib-measurements.sh' 'check-measurements' 'take-measurements'
+fi
 grep -E '^  measurements:$' "$SCHEMAS/task-plan.yaml" >/dev/null || fail "task-plan.yaml has no required measurements"
 grep -E '^  measurements\?:$' "$SCHEMAS/change-report.yaml" >/dev/null || fail "change-report.yaml has no optional measurements"
 for field in criterion command commit result 'load_avg?'; do
