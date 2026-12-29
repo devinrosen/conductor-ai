@@ -93,7 +93,7 @@ pub use resolve::{
 };
 pub use resources::{
     apply_step_resources, effective_step_resources, resource_call_errors, resource_warnings,
-    step_resources, BASE_COMPUTE_STEPS, BASE_EXTERNAL_STEPS,
+    step_resources, BASE_COMPUTE_STEPS, BASE_EXTERNAL_STEPS, BASE_SPLIT_COMPUTE_STEPS,
 };
 pub(crate) use resources::{clear_agent_step_resources, clear_step_resources};
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};

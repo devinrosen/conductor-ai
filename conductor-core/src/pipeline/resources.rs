@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use runkon_flow::dsl::{AgentRef, ValidationError, WorkflowDef, WorkflowNode};
+use runkon_flow::dsl::{AgentRef, ScriptNode, ValidationError, WorkflowDef, WorkflowNode};
 
 use super::pin::{read_pipeline_toml, PIN_FILE};
 use super::resolve::layered_pipeline_setting;
@@ -45,10 +45,11 @@ use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL}
 /// of verify.toml that are left with the evidence their wait step gathered, and never wait for CI
 /// (#4400): their waits, `wait-for-acceptance-checks` and `wait-for-fixed-checks`, are in
 /// [`BASE_EXTERNAL_STEPS`]. `approval-checks` (ci-at-approval) and `merged-checks`
-/// (merge-prepared) aren't here although they build and test (#4364): they may wait up to 30
-/// minutes for CI's result in the same step, and a step that waits must not hold a place.
+/// (merge-prepared) do the same since #4617, but aren't here: they are in
+/// [`BASE_SPLIT_COMPUTE_STEPS`], which gives them `compute` only when they don't wait.
 /// `merged-suites` and `fixed-suites` run what needs the device, only when it is left to run, and
-/// never wait.
+/// never wait. `merged-build` and `merged-base-suites` (merge-prepared) build and run the suites of
+/// the merged head, and never wait (#4617).
 pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "verify",
     "verify-build",
@@ -61,11 +62,24 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "quick-check",
     "acceptance-checks",
     "fixed-checks",
+    "merged-build",
+    "merged-base-suites",
     "merged-suites",
     "synced-suites",
     "fixed-suites",
     "resolved-suites",
 ];
+
+/// The pipeline base's checks steps that take a place in the `compute` pool only when the step
+/// sets `SPLIT = "run"` (#4617): `approval-checks` (ci-at-approval) and `merged-checks`
+/// (merge-prepared). Their wait for CI's results is then a step of its own
+/// (`wait-for-approval-results`, `wait-for-merged-results`, in [`BASE_EXTERNAL_STEPS`]), and the
+/// checks step never waits. Without `SPLIT`, as in a pipeline base older than 0.49.0 and in a run
+/// stored before the split, the same step may wait up to 30 minutes for CI's result, and a step
+/// that waits must not hold a compute place (#4364): it gets no default place. They aren't in
+/// [`effective_step_resources`]' table, so an entry for one there comes from the repo's
+/// `[resources]`, and wins, on both shapes ([`apply_step_resources`]).
+pub const BASE_SPLIT_COMPUTE_STEPS: &[&str] = &["approval-checks", "merged-checks"];
 
 /// The pipeline base's script steps that only wait for CI checks on GitHub. Each takes a place in
 /// the `external` pool unless the repo's `[resources]` or the workflow file names another
@@ -75,9 +89,11 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
 pub const BASE_EXTERNAL_STEPS: &[&str] = &[
     // ci-at-approval.wf
     "wait-for-approval-checks",
+    "wait-for-approval-results",
     // merge-prepared.wf
     "wait-for-merged-checks",
     "wait-for-ci-merged-checks",
+    "wait-for-merged-results",
     "wait-for-refused-checks",
     // prepare-merge.wf
     "wait-for-pr-checks",
@@ -126,8 +142,9 @@ pub fn step_resources(working_dir: &Path, repo_path: &Path) -> Result<BTreeMap<S
 
 /// The pools a run's script steps take a place in, by step name: the base defaults
 /// ([`BASE_COMPUTE_STEPS`] in `compute`, [`BASE_EXTERNAL_STEPS`] in `external`), with the repo's
-/// `[resources]` ([`step_resources`]) over them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
-/// `pipeline.toml` is an error.
+/// `[resources]` ([`step_resources`]) over them. A workflow file's own `resource` still wins, in
+/// [`apply_step_resources`], which also gives [`BASE_SPLIT_COMPUTE_STEPS`] their place. An
+/// invalid `pipeline.toml` is an error.
 pub fn effective_step_resources(
     working_dir: &Path,
     repo_path: &Path,
@@ -149,7 +166,8 @@ fn base_step_resources() -> BTreeMap<String, String> {
 }
 
 /// Give each `script` step of `def` that `resources` names its pool. A `resource` the workflow
-/// file wrote wins.
+/// file wrote wins. A step of [`BASE_SPLIT_COMPUTE_STEPS`] that `resources` doesn't name gets
+/// `compute` when it sets `SPLIT = "run"`, and no place otherwise.
 pub fn apply_step_resources(def: &mut WorkflowDef, resources: &BTreeMap<String, String>) {
     apply_to(&mut def.body, resources);
     apply_to(&mut def.always, resources);
@@ -162,7 +180,10 @@ fn apply_to(nodes: &mut [WorkflowNode], resources: &BTreeMap<String, String>) {
         let body = match node {
             WorkflowNode::Script(script) => {
                 if script.resource.is_none() {
-                    script.resource = resources.get(&script.name).cloned();
+                    script.resource = resources
+                        .get(&script.name)
+                        .cloned()
+                        .or_else(|| split_compute(script).then(|| COMPUTE_POOL.to_string()));
                 }
                 continue;
             }
@@ -181,6 +202,13 @@ fn apply_to(nodes: &mut [WorkflowNode], resources: &BTreeMap<String, String>) {
         };
         apply_to(body, resources);
     }
+}
+
+/// A checks step of [`BASE_SPLIT_COMPUTE_STEPS`] that runs what its wait step left
+/// (`SPLIT = "run"`), and so never waits for CI.
+fn split_compute(script: &ScriptNode) -> bool {
+    BASE_SPLIT_COMPUTE_STEPS.contains(&script.name.as_str())
+        && script.env.get("SPLIT").map(String::as_str) == Some("run")
 }
 
 /// Take every step's own pool away, also one the workflow file wrote: the engine then takes
@@ -519,7 +547,10 @@ mod tests {
             .scripts
             .iter()
             .map(String::as_str)
-            .filter(|name| name.starts_with("wait-for-") && name.ends_with("-checks"))
+            .filter(|name| {
+                name.starts_with("wait-for-")
+                    && (name.ends_with("-checks") || name.ends_with("-results"))
+            })
             .collect();
         let listed: BTreeSet<&str> = BASE_EXTERNAL_STEPS.iter().copied().collect();
         assert_eq!(listed, waits);
@@ -699,6 +730,221 @@ mod tests {
         assert_eq!(pool(&prepare, "wait-for-acceptance-checks"), EXTERNAL_POOL);
         assert_eq!(pool(&reverify, "wait-for-fixed-checks"), "y");
         assert_eq!(pool(&reverify, "fixed-checks"), COMPUTE_POOL);
+    }
+
+    /// The same split in ci-at-approval and merge-prepared (#4617): each wait for CI's results in
+    /// `external`, each checks step (`SPLIT = "run"`) in `compute`, and merge-prepared's build
+    /// and suites of the merged head in `compute`.
+    #[test]
+    fn the_approval_and_merged_checks_wait_in_external_and_run_in_compute() {
+        let base = base_step_resources();
+        let approval = real_workflow("ci-at-approval");
+        let merged = real_workflow("merge-prepared");
+        for (def, wait, checks) in [
+            (&approval, "wait-for-approval-results", "approval-checks"),
+            (&merged, "wait-for-merged-results", "merged-checks"),
+        ] {
+            assert_eq!(pool_in(def, &base, wait), EXTERNAL_POOL, "{wait}");
+            assert_eq!(pool_in(def, &base, checks), COMPUTE_POOL, "{checks}");
+        }
+        for step in ["merged-build", "merged-base-suites"] {
+            assert_eq!(pool_in(&merged, &base, step), COMPUTE_POOL, "{step}");
+        }
+    }
+
+    /// approval-checks of ci-at-approval.wf in the pipeline base of 0.48.0, which waits for CI's
+    /// results in the same step: no `SPLIT`.
+    const UNSPLIT_APPROVAL_CHECKS: &str = r#"script approval-checks {
+      run     = ".conductor/scripts/acceptance-checks"
+      env     = {
+        PART        = "checks"
+        HEAD_SHA    = "{{approval_head}}"
+        MERGED_FROM = "{{approval_merged_from}}"
+        PR_NUMBER   = "{{pr_number}}"
+        BASE_BRANCH = "{{feature_base_branch}}"
+        DRY_RUN     = "{{dry_run}}"
+      }
+      timeout = 9000
+    }"#;
+
+    /// merged-checks of merge-prepared.wf in the pipeline base of 0.48.0, the same.
+    const UNSPLIT_MERGED_CHECKS: &str = r#"script merged-checks {
+      run     = ".conductor/scripts/acceptance-checks"
+      env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 9000
+    }"#;
+
+    /// A step that waits holds no compute place (#4617): the unsplit approval-checks and
+    /// merged-checks of an older base, and one under the same name with `SPLIT = "wait"`.
+    #[test]
+    fn an_unsplit_approval_or_merged_checks_takes_no_pool() {
+        let base = base_step_resources();
+        for (step, src) in [
+            ("approval-checks", UNSPLIT_APPROVAL_CHECKS),
+            ("merged-checks", UNSPLIT_MERGED_CHECKS),
+        ] {
+            assert_eq!(pool_in(&def(src), &base, step), "", "{step} unsplit");
+            let waits = format!(
+                "script {step} {{ run = \"a.sh\" env = {{ PART = \"checks\" SPLIT = \"wait\" }} }}"
+            );
+            assert_eq!(
+                pool_in(&def(&waits), &base, step),
+                "",
+                "{step} with SPLIT = wait"
+            );
+            let runs = format!(
+                "script {step} {{ run = \"a.sh\" env = {{ PART = \"checks\" SPLIT = \"run\" }} }}"
+            );
+            assert_eq!(
+                pool_in(&def(&runs), &base, step),
+                COMPUTE_POOL,
+                "{step} with SPLIT = run"
+            );
+        }
+        // Another step with SPLIT = "run" isn't one of them.
+        let other = def("script my-checks { run = \"a.sh\" env = { SPLIT = \"run\" } }");
+        assert_eq!(pool_in(&other, &base, "my-checks"), "");
+    }
+
+    /// A repo's `[resources]` moves each step of #4617 to its own pool, the unsplit checks steps
+    /// too, and a workflow file's own `resource` wins over the SPLIT rule.
+    #[test]
+    fn a_repo_moves_the_approval_and_merged_steps_and_the_file_wins() {
+        let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_fixture(
+            repo.path(),
+            PIN_FILE,
+            "[resources]\napproval-checks = \"a\"\nmerged-checks = \"b\"\n\
+             merged-build = \"c\"\nmerged-base-suites = \"d\"\n\
+             wait-for-approval-results = \"e\"\nwait-for-merged-results = \"f\"\n",
+        );
+        let table = effective_step_resources(wt.path(), repo.path()).unwrap();
+        let approval = real_workflow("ci-at-approval");
+        let merged = real_workflow("merge-prepared");
+        for (def, step, pool) in [
+            (&approval, "approval-checks", "a"),
+            (&approval, "wait-for-approval-results", "e"),
+            (&merged, "merged-checks", "b"),
+            (&merged, "merged-build", "c"),
+            (&merged, "merged-base-suites", "d"),
+            (&merged, "wait-for-merged-results", "f"),
+        ] {
+            assert_eq!(pool_in(def, &table, step), pool, "{step}");
+        }
+        assert_eq!(
+            pool_in(&def(UNSPLIT_APPROVAL_CHECKS), &table, "approval-checks"),
+            "a"
+        );
+        assert_eq!(
+            pool_in(&def(UNSPLIT_MERGED_CHECKS), &table, "merged-checks"),
+            "b"
+        );
+
+        let own = def(
+            "script approval-checks { run = \"a.sh\" resource = \"x\" env = { SPLIT = \"run\" } }",
+        );
+        assert_eq!(
+            pool_in(&own, &base_step_resources(), "approval-checks"),
+            "x"
+        );
+        assert_eq!(pool_in(&own, &table, "approval-checks"), "x");
+    }
+
+    /// The base's script steps that build or test and are in neither pool on purpose, with the
+    /// reason: (workflow, step, reason). An entry must match a step, so the list can't go stale.
+    const POOL_EXCEPTIONS: &[(&str, &str, &str)] = &[];
+
+    /// The scripts that build and run checks, or wait for CI's results to skip them.
+    const CHECK_SCRIPTS: &[&str] = &["acceptance-checks", "verify", "merged-suites"];
+
+    fn script_steps<'a>(nodes: &'a [WorkflowNode], out: &mut Vec<&'a ScriptNode>) {
+        for node in nodes {
+            if let WorkflowNode::Script(s) = node {
+                out.push(s);
+            }
+            script_steps(node.body().unwrap_or_default(), out);
+        }
+    }
+
+    /// Every script step of the base workflows that runs acceptance-checks, verify or
+    /// merged-suites holds a place in `compute` or `external` by default (#4617), unless
+    /// [`POOL_EXCEPTIONS`] names it with the reason.
+    #[test]
+    fn every_base_step_that_builds_or_waits_for_ci_is_in_a_pool() {
+        let root = format!("{}/..", env!("CARGO_MANIFEST_DIR"));
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(format!("{root}/pipeline/base.toml")).unwrap())
+                .unwrap();
+        let excluded: BTreeSet<String> = manifest["exclude"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap().to_string())
+            .collect();
+        let base = base_step_resources();
+        let mut found = Vec::new();
+        let mut used = BTreeSet::new();
+        for file in std::fs::read_dir(format!("{root}/.conductor/workflows")).unwrap() {
+            let path = file.unwrap().path();
+            let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if !file_name.ends_with(".wf") || excluded.contains(&format!("workflows/{file_name}")) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let mut def = runkon_flow::dsl::parse_workflow_str(&src, &file_name).unwrap();
+            apply_step_resources(&mut def, &base);
+            let mut steps = Vec::new();
+            script_steps(&def.body, &mut steps);
+            script_steps(&def.always, &mut steps);
+            for step in steps {
+                let script = step.run.trim_end_matches(".sh");
+                let script = script.rsplit('/').next().unwrap_or(script);
+                if !CHECK_SCRIPTS.contains(&script) {
+                    continue;
+                }
+                found.push(format!("{}: {}", def.name, step.name));
+                let pooled = matches!(
+                    step.resource.as_deref(),
+                    Some(COMPUTE_POOL) | Some(EXTERNAL_POOL)
+                );
+                let excepted = POOL_EXCEPTIONS
+                    .iter()
+                    .find(|(wf, name, _)| *wf == def.name && *name == step.name);
+                if let Some((_, _, reason)) = excepted {
+                    assert!(
+                        !reason.trim().is_empty(),
+                        "{}: {}: no reason",
+                        def.name,
+                        step.name
+                    );
+                    used.insert((def.name.clone(), step.name.clone()));
+                } else {
+                    assert!(
+                        pooled,
+                        "{}: the step {} runs {script} and is in neither BASE_COMPUTE_STEPS nor \
+                         BASE_EXTERNAL_STEPS (pool {:?}): add it, or to POOL_EXCEPTIONS with the \
+                         reason",
+                        def.name, step.name, step.resource
+                    );
+                }
+            }
+        }
+        for (wf, name, _) in POOL_EXCEPTIONS {
+            assert!(
+                used.contains(&(wf.to_string(), name.to_string())),
+                "POOL_EXCEPTIONS names {wf}: {name}, which runs none of {CHECK_SCRIPTS:?}"
+            );
+        }
+        // The walk found the steps of #4617, so it reads the files it should.
+        for want in [
+            "ci-at-approval: approval-checks",
+            "ci-at-approval: wait-for-approval-results",
+            "merge-prepared: merged-checks",
+            "merge-prepared: merged-build",
+            "merge-prepared: merged-base-suites",
+        ] {
+            assert!(found.iter().any(|f| f == want), "{want}: {found:?}");
+        }
     }
 
     /// The wait for the checks a criterion depends on (`needs_check`, #4521) is a script step of
