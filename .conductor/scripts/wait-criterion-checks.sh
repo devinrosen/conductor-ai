@@ -71,7 +71,9 @@ unfilled() {
 }
 
 PRIOR_OUTPUT=$(env_value PRIOR_OUTPUT) || fail "PRIOR_OUTPUT_FILE names ${PRIOR_OUTPUT_FILE:-}, which can't be read"
-for v in PRIOR_OUTPUT HEAD_SHA PR_NUMBER BASE_BRANCH DRY_RUN CRITERION_CHECK_WAIT; do unfilled "$v"; done
+# Not PRIOR_OUTPUT: a real report may well quote double braces, and an unfilled placeholder isn't
+# JSON, so it is unreadable below anyway.
+for v in HEAD_SHA PR_NUMBER BASE_BRANCH DRY_RUN CRITERION_CHECK_WAIT; do unfilled "$v"; done
 
 # The report, with its marker set from `verified`.
 REPORT=$(jq -ce '

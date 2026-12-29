@@ -27,6 +27,22 @@ fields:
       defers?:
         type: string
         desc: "When the default would narrow or defer an acceptance item: the item as the issue words it, and where it goes (for example `runkon/runkon#209`). Omit otherwise."
+  measurements:
+    type: array
+    desc: "Each acceptance criterion that asks for a number, an output or a table in the PR (times before and after, sizes, a benchmark table, a command's output), with how it will be measured. Empty ([]) when no criterion asks for one. A criterion marked as a by-hand check is never listed"
+    items:
+      criterion:
+        type: string
+        desc: "The criterion, copied word for word from the issue"
+      command:
+        type: string
+        desc: "The command that takes the measurement, run from the worktree's root"
+      commits?:
+        type: array
+        desc: "For a before-and-after, both commits: the base's commit for before (for example `origin/<base>`) and the branch head after the change. Omit for a single measurement of HEAD"
+      note?:
+        type: string
+        desc: "What to record besides the command's output, or how to read it"
   estimated_minutes:
     type: number
     desc: "Estimated total minutes to complete the entire plan, including all tasks"

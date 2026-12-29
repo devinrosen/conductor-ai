@@ -307,4 +307,101 @@ $comment" "## Proof of the criteria
 done
 assert_eq "$NEWER" "$(proof_from_body "$(sed $'s/$/\r/' <<< "$new")")" "a body with CRLF"
 
+
+# --- ## Measurements (#4522) -----------------------------------------------------------------
+source "$SCRIPTS/lib-measurements.sh"
+MCRIT="The PR gives the time before and after"
+MPLAN=$(jq -c --arg c "$MCRIT" '. + {measurements: [{criterion: $c, command: "time ./run", commits: ["origin/main", "HEAD"]}]}' <<< "$PLAN")
+# took JSON — a change report with that measurements list.
+took() { jq -nc --argjson m "$1" '{context: "x", measurements: $m}'; }
+MTAKEN=$(jq -nc --arg c "$MCRIT" '[{criterion: $c, command: "time ./run", commit: "before abc1234, after def5678",
+  result: "## Times\n\nbefore 4.1 s, after 0.9 s <!-- x -->", load_avg: "before 1.2, after 1.4"}]')
+MSECTION='## Measurements
+
+The measurements the acceptance criteria ask for, taken after the last code change. The acceptance check reads them as evidence.
+
+**The PR gives the time before and after**
+
+- Command: `time ./run`
+- Commit: `before abc1234, after def5678`
+- 1-minute load average: before 1.2, after 1.4
+
+### Times
+
+before 4.1 s, after 0.9 s &lt;!-- x -->'
+
+case_begin "PR_BODY_SECTION=measurements prints the section alone, also with an old conductor (#4522)"
+MCTX=$(contexts "$(entry plan x "$MPLAN")" "$(entry implement 'Changed the builder.' "$(took "$MTAKEN")")" "$(entry verify PASS "$VERIFY_PASS")")
+body "$MCTX" PR_BODY_SECTION=measurements "VERIFY_CONFIG_CONDUCTOR=$OLD_DIR/conductor"
+assert_exit 0
+assert_eq "$MSECTION" "$STDOUT" "the section"
+body "$FULL" PR_BODY_SECTION=measurements
+assert_exit 0
+assert_eq "" "$STDOUT" "without measurements"
+body 'not json' PR_BODY_SECTION=measurements
+assert_exit_nonzero
+assert_stderr_contains "not a JSON array"
+
+case_begin "the measurements go before the proof and ## Verification (#4522)"
+both=$(contexts "$(entry plan x "$MPLAN")" \
+  "$(entry implement 'Changed the builder.' "$(jq -c --argjson p "$PROOF" '. + {proof: $p}' <<< "$(took "$MTAKEN")")")" \
+  "$(entry verify PASS "$VERIFY_PASS")")
+body "$both"
+assert_exit 0
+assert_eq "" "$STDERR" "stderr"
+order=$(printf '%s\n' "$STDOUT" | grep -E '^## ' | tr '\n' '|')
+assert_eq "## Summary|## Implementation|## Measurements|## Proof of the criteria|## Verification|## Risks and open questions|" "$order" "section order"
+assert_stdout_contains "$MSECTION"
+assert_eq "$PROOF" "$(proof_from_body "$STDOUT")" "the proof read back"
+
+case_begin "the last list wins: take-measurements' list replaces implement's (#4522)"
+NEWER_M=$(jq -c '.[0].result = "before 4.0 s, after 0.8 s"' <<< "$MTAKEN")
+later=$(jq -c --argjson a "$(entry take-measurements x "$(took "$NEWER_M")")" \
+  --argjson b "$(entry address-reviews x '{"context":"x","measurements":[]}')" '. + [$a, $b]' <<< "$MCTX")
+body "$later" PR_BODY_SECTION=measurements
+assert_exit 0
+assert_stdout_contains "before 4.0 s, after 0.8 s"
+assert_stdout_not_contains "before 4.1 s"
+assert_stdout_not_contains "No measurement for:"
+
+case_begin "a planned measurement no step took gets a line that names it (#4522)"
+body "$(contexts "$(entry plan x "$MPLAN")" "$(entry implement 'Changed the builder.')")" PR_BODY_SECTION=measurements
+assert_exit 0
+assert_stdout_contains "## Measurements"
+assert_stdout_contains "No measurement for: $MCRIT (the plan asked for it)."
+assert_stdout_not_contains "- Command:"
+
+case_begin "a measurements section that can't be built warns instead of vanishing silently (#4522)"
+FAKE_BIN="$TEST_TMP/fake-jq-bin"
+mkdir -p "$FAKE_BIN"
+printf '#!/usr/bin/env bash\ncase "$*" in *"have[]"*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" > "$FAKE_BIN/jq"
+chmod +x "$FAKE_BIN/jq"
+body "$both" "PATH=$FAKE_BIN:$PATH"
+assert_exit 0
+assert_stderr_contains "the measurements section could not be built"
+assert_stdout_not_contains "## Measurements"
+
+case_begin "measurements_splice: replaces the section and keeps the rest (#4522)"
+old=$'## Summary\n\ntext\n\n## Measurements\n\nold numbers\n\n## Verification\n\n- v\n\nCloses #5'
+STDOUT=$(measurements_splice "$old" "$MSECTION")
+assert_eq "## Summary
+
+text
+
+$MSECTION
+
+## Verification
+
+- v
+
+Closes #5" "$STDOUT" "the body"
+STDOUT=$(measurements_splice $'## Summary\n\ntext\n\nCloses #5' "$MSECTION")
+assert_eq "## Summary
+
+text
+
+$MSECTION
+
+Closes #5" "$STDOUT" "above Closes"
+
 finish
