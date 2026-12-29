@@ -84,7 +84,7 @@ The server closes a stream within a minute after its key was revoked.
 
 - **`queue_actions`** gets the columns `key_id` and `key_name`, in the same migration. `actor` stays `person` or `agent`. `key_name` is a copy, so the record still reads well later.
 - **Every change over the API gets a row.** Today only gate answers, approvals, retries, fixing marks and rechecks do. Pausing, moving, removing, cancelling, pool sizes and the watch mode are added.
-- **A gate's step** has `gate_approved_by`, today the server's `$USER`. It becomes `$USER (key name)`, for example `sam (iPhone)`.
+- **A gate's step** has `gate_approved_by`, today the server's `$USER`. It stays that, and the key's id and name go beside it in `gate_approved_key` ([#4536](https://github.com/devinrosen/conductor-ai/issues/4536)). Text for a person shows both: `sam (iPhone)`.
 
 ### The owner's CLI
 
