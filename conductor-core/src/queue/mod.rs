@@ -110,6 +110,7 @@ mod change;
 pub mod check;
 mod check_reason;
 mod commands;
+pub mod conflict_wait;
 pub(crate) mod cost;
 pub mod display;
 pub mod follow_up;
@@ -2038,7 +2039,9 @@ pub struct QueueStatusItem {
     /// The gate where the item's run waits for a person.
     pub waiting_gate: Option<QueueStatusGate>,
     /// The merge a `ready` item is held by, or the one that a `merging` item whose gate was
-    /// answered lets go first.
+    /// answered lets go first, or, for an `approved` item, the item ahead whose PR conflicts with
+    /// its own: it prepares once that item has merged or is no longer ahead (#4587). The item's
+    /// state tells the reasons apart.
     pub waiting_for_merge: Option<QueueStatusMerge>,
     /// The place in a pool that a `gated` item's run waits for: a free slot for its agent, or
     /// one in a pool that the repo's `[step_pools]` name (#4094). Also set for a `merging` item
@@ -2178,7 +2181,8 @@ pub struct QueueStatusMerge {
     pub repo: String,
     pub ticket: String,
     pub base_branch: String,
-    /// `approved` or `merging`.
+    /// `approved`, `preparing`, `prepared` or `merging`. For an `approved` item that waits, it is
+    /// the state of the conflicting item ahead of it (#4587).
     pub state: QueueState,
     pub pr_number: Option<i64>,
 }

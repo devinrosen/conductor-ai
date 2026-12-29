@@ -446,6 +446,17 @@ pub fn seed_releases(conn: &Connection, releases: Vec<super::release_wait::Queue
     write_notes(conn, &notes).unwrap();
 }
 
+/// The runner's last poll kept the approved item `item_id` from preparing because its PR
+/// conflicts with that of the item `ahead_id` (#4587).
+pub fn seed_conflict_wait(conn: &Connection, item_id: &str, ahead_id: &str) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.conflict_waits = vec![super::runner::ConflictWait {
+        item_id: item_id.to_string(),
+        ahead_id: ahead_id.to_string(),
+    }];
+    write_notes(conn, &notes).unwrap();
+}
+
 /// The runner's last poll failed with `error`.
 pub fn seed_runner_error(conn: &Connection, error: &str) {
     let mut notes = read_notes(conn).unwrap();

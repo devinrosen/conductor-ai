@@ -834,8 +834,10 @@ fn all_tools() -> Vec<Tool> {
              the gate a person answered, null when no gate is involved (also `run_id`, \
              `step_name`, `answered_at`); null otherwise. `waiting_for_merge` names the approved, preparing, prepared or merging item a `ready` \
              one waits for, because both have the same repo and base, or the merge that a `merging` \
-             item whose gate is answered lets go first (`repo`, `ticket`, \
-             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers five \
+             item whose gate is answered lets go first, or, for an `approved` item, the item \
+             ahead whose PR conflicts with its own: it prepares once that one has merged or is no \
+             longer ahead (`repo`, `ticket`, `base_branch`, `state`, `pr_number`); null \
+             otherwise. State `parked` covers five \
              things, with the reason in `parked_reason`, and a sixth: its check found the ticket \
              not ready (`check.state` `held`, the questions in `check.questions`): it needs a \
              person, who answers on the ticket (it is checked again once it changes), calls \

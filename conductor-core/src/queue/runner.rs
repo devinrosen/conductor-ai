@@ -272,6 +272,18 @@ pub(super) struct RunnerNotes {
     /// The branches whose pipeline base needs a newer conductor than the runner (#3819).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) needs_conductor: Vec<NeedsConductor>,
+    /// The `approved` items the last poll kept from preparing because their PR conflicts with an
+    /// item ahead of them (#4587).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) conflict_waits: Vec<ConflictWait>,
+}
+
+/// An `approved` item that waits to prepare because its PR conflicts with the PR of the item
+/// `ahead_id`, which merges first (#4587).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct ConflictWait {
+    pub(super) item_id: String,
+    pub(super) ahead_id: String,
 }
 
 /// The stored notes; notes that can't be read count as none.
