@@ -562,6 +562,7 @@ impl QueueDriver {
             disk_hold: self.host.disk_hold(),
             releases: self.releases.clone(),
             needs_conductor: self.needs_conductor.clone(),
+            conflict_waits: self.host.conflict_waits(),
         };
         if notes != self.notes {
             write_notes(conn, &notes).map_err(host_error)?;

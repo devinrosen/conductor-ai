@@ -154,7 +154,27 @@ pub fn remote_head(dir: &Path, base: &str) -> Result<Option<String>> {
 const REMOTE_HEAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Run `cmd`, returning its stdout, or an error when it fails or outlives `timeout` (it is killed).
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::result::Result<Vec<u8>, String> {
+fn run_with_timeout(cmd: Command, timeout: Duration) -> std::result::Result<Vec<u8>, String> {
+    let (status, stdout, stderr) = run_output_with_timeout(cmd, timeout)?;
+    if status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stderr = stderr.trim();
+        Err(if stderr.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr}")
+        })
+    }
+}
+
+/// Run `cmd`, returning how it exited, its stdout and its stderr, or an error when it can't start
+/// or outlives `timeout` (it is killed).
+pub(crate) fn run_output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::result::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     use std::io::Read;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -188,17 +208,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::result::Result<
     };
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
-    if status.success() {
-        Ok(stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let stderr = stderr.trim();
-        Err(if stderr.is_empty() {
-            status.to_string()
-        } else {
-            format!("{status}: {stderr}")
-        })
-    }
+    Ok((status, stdout, stderr))
 }
 
 /// The reason an item parks with whose check failed with `reason`.

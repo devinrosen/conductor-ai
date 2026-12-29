@@ -17,34 +17,44 @@ use crate::queue::{clear_hold, hold_item, needs_person, retry_item, RetryRequest
 const BASE_MOVED: &str =
     "merge-prepared sent it back to prepare-merge: base_moved (files: src/a.rs)";
 
+/// Give the checkout at `checkout` `prepare-merge` and `merge-prepared`.
+pub(super) fn write_split(checkout: &Path) {
+    write_prepare_merge_in(checkout, "\n    sent_back default = \"\"");
+    let dir = checkout.join(".conductor/workflows");
+    std::fs::write(
+        dir.join("merge-prepared.wf"),
+        "workflow merge-prepared {\n  meta {\n    description = \"test\"\n    \
+         trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  script \
+         prepared-outcome {\n    run = \"true.sh\"\n  }\n}\n",
+    )
+    .unwrap();
+}
+
+/// The `prepare-merge` of the checkout at `checkout`, with `more` inputs after `sign_off`.
+fn write_prepare_merge_in(checkout: &Path, more: &str) {
+    let dir = checkout.join(".conductor/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("prepare-merge.wf"),
+        format!(
+            "workflow prepare-merge {{\n  meta {{\n    description = \"test\"\n    \
+             trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
+             sign_off default = \"false\"{more}\n  }}\n  script check {{\n    \
+             run = \"true.sh\"\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+}
+
 impl Fixture {
     /// Give alpha `prepare-merge` and `merge-prepared`, before anything asks whether it has them.
     fn splits(&self) {
-        self.write_prepare_merge("\n    sent_back default = \"\"");
-        let dir = self.alpha_dir.path().join(".conductor/workflows");
-        std::fs::write(
-            dir.join("merge-prepared.wf"),
-            "workflow merge-prepared {\n  meta {\n    description = \"test\"\n    \
-             trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  script \
-             prepared-outcome {\n    run = \"true.sh\"\n  }\n}\n",
-        )
-        .unwrap();
+        write_split(self.alpha_dir.path());
     }
 
     /// Alpha's `prepare-merge`, with `more` inputs after `sign_off`.
     fn write_prepare_merge(&self, more: &str) {
-        let dir = self.alpha_dir.path().join(".conductor/workflows");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("prepare-merge.wf"),
-            format!(
-                "workflow prepare-merge {{\n  meta {{\n    description = \"test\"\n    \
-                 trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
-                 sign_off default = \"false\"{more}\n  }}\n  script check {{\n    \
-                 run = \"true.sh\"\n  }}\n}}\n"
-            ),
-        )
-        .unwrap();
+        write_prepare_merge_in(self.alpha_dir.path(), more);
     }
 
     /// Alpha with the split, tickets 1 to `n` queued, places for `slots` agent runs.

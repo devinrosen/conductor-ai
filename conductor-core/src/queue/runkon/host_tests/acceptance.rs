@@ -689,6 +689,11 @@ impl QueueLauncher for Engines {
     fn remote_head(&self, _: &Repo, _: &str) -> Result<Option<String>> {
         Ok(None)
     }
+
+    /// No PR heads to try a merge with (#4587): nothing waits for a conflict here.
+    fn pr_head(&self, _: &Repo, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
