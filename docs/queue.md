@@ -2211,7 +2211,10 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
   finish after a refused merge, or the PR isn't prepared) sends
   the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed, the item
   is never parked, and no person is asked. A real failure of either run parks the item, and
-  `queue retry` prepares it again.
+  `queue retry` prepares it again. A preparation that its PR started to conflict during ends
+  without a record (prepare-merge 1.15.0, #4628), and the item is sent back by itself with the
+  kind `conflict`, counted toward the limit below
+  ([how](workflow/verify-and-merge.md#a-pr-that-starts-to-conflict-during-the-preparation)).
   - **What the next run is told** (#4351). The item keeps a record of each send-back. The new
     `prepare-merge` run gets them all in its `sent_back` input, so its agents know which files
     conflicted and which checks failed
