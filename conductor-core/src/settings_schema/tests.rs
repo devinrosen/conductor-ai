@@ -45,11 +45,9 @@ fn reader_error(kind: SettingsSchema, text: &str) -> Option<String> {
         SettingsSchema::Verify => parse_verify_config(text, "verify.toml")
             .err()
             .map(|e| e.to_string()),
-        SettingsSchema::Config => {
-            crate::config::parse_config_text(text, Path::new("config.toml"))
-                .err()
-                .map(|e| e.to_string())
-        }
+        SettingsSchema::Config => crate::config::parse_config_text(text, Path::new("config.toml"))
+            .err()
+            .map(|e| e.to_string()),
     }
 }
 
@@ -95,7 +93,10 @@ fn the_schemas_are_draft_07_and_name_their_file() {
             "{kind:?}"
         );
         assert_eq!(schema["title"], kind.settings_file(), "{kind:?}");
-        assert!(schema.get("$defs").is_none(), "{kind:?}: draft-07 uses definitions");
+        assert!(
+            schema.get("$defs").is_none(),
+            "{kind:?}: draft-07 uses definitions"
+        );
         let description = schema["description"].as_str().unwrap_or_default();
         assert!(!description.is_empty(), "{kind:?} has no description");
     }
@@ -163,7 +164,10 @@ fn pipeline_toml_a_misspelled_key_and_a_wrong_type_are_refused() {
     assert_both_refuse(kind, "bse = \"0.48.0\"\n");
     assert_both_refuse(kind, "base = \"0.48.0\"\n[agents]\nisolat = true\n");
     assert_both_refuse(kind, "[agent]\nisolate = true\n");
-    assert_both_refuse(kind, "[[queue.hold_merge]]\nbase_branch = \"r/*\"\nreasn = \"QA\"\n");
+    assert_both_refuse(
+        kind,
+        "[[queue.hold_merge]]\nbase_branch = \"r/*\"\nreasn = \"QA\"\n",
+    );
     // A value of the wrong type, or one the reader refuses.
     assert_both_refuse(kind, "[agents]\nisolate = \"yes\"\n");
     assert_both_refuse(kind, "[queue]\ngive_back_slot_after = 120\n");
@@ -175,9 +179,17 @@ fn pipeline_toml_a_misspelled_key_and_a_wrong_type_are_refused() {
 #[test]
 fn pipeline_toml_a_key_under_a_table_with_free_names_fits() {
     let kind = SettingsSchema::Pipeline;
-    assert_fits_and_reads(kind, "[models]\nsome-new-agent = \"claude-opus-5-5\"\n", "models");
+    assert_fits_and_reads(
+        kind,
+        "[models]\nsome-new-agent = \"claude-opus-5-5\"\n",
+        "models",
+    );
     assert_fits_and_reads(kind, "[cache_ttl]\nsome-new-agent = \"5m\"\n", "cache_ttl");
-    assert_fits_and_reads(kind, "[step_pools]\nsome-new-step = \"gpu\"\n", "step_pools");
+    assert_fits_and_reads(
+        kind,
+        "[step_pools]\nsome-new-step = \"gpu\"\n",
+        "step_pools",
+    );
 }
 
 #[test]
@@ -187,8 +199,14 @@ fn verify_toml_a_misspelled_key_and_a_wrong_type_are_refused() {
     assert_both_refuse(kind, "crate = [\"a\"]\n");
     assert_both_refuse(kind, "[flaky]\nenabld = true\n");
     assert_both_refuse(kind, "[commands]\ntests = [\"make test\"]\n");
-    assert_both_refuse(kind, "[commands]\ntest = [{ run = \"t\", timout = \"1m\" }]\n");
-    assert_both_refuse(kind, "[[test_when]]\npaths = [\"a/**\"]\nrun = \"t\"\nrepeats = 2\n");
+    assert_both_refuse(
+        kind,
+        "[commands]\ntest = [{ run = \"t\", timout = \"1m\" }]\n",
+    );
+    assert_both_refuse(
+        kind,
+        "[[test_when]]\npaths = [\"a/**\"]\nrun = \"t\"\nrepeats = 2\n",
+    );
     // A value of the wrong type, or one the reader refuses.
     assert_both_refuse(kind, "[output]\nmax_failures = \"200\"\n");
     assert_both_refuse(kind, "[review]\ninclude_conductor = \"yes\"\n");
@@ -203,8 +221,16 @@ fn verify_toml_a_misspelled_key_and_a_wrong_type_are_refused() {
 fn verify_toml_a_key_under_a_table_with_free_names_fits() {
     let kind = SettingsSchema::Verify;
     assert_fits_and_reads(kind, "[features]\nmy-crate = [\"x\"]\n", "features");
-    assert_fits_and_reads(kind, "[smoke_inputs]\nmy-flow = [\"repo=r\"]\n", "smoke_inputs");
-    assert_fits_and_reads(kind, "[path_crates]\n\"src/\" = [\"my-crate\"]\n", "path_crates");
+    assert_fits_and_reads(
+        kind,
+        "[smoke_inputs]\nmy-flow = [\"repo=r\"]\n",
+        "smoke_inputs",
+    );
+    assert_fits_and_reads(
+        kind,
+        "[path_crates]\n\"src/\" = [\"my-crate\"]\n",
+        "path_crates",
+    );
     assert_fits_and_reads(
         kind,
         "[path_tests.\"src/\"]\nmy-crate = \"test(foo)\"\n",
@@ -234,7 +260,11 @@ fn config_toml_a_key_under_a_table_with_free_names_fits() {
     assert_fits_and_reads(kind, "[repos.any-slug]\nqueue_check = true\n", "repos");
     assert_fits_and_reads(kind, "[queue.pools]\ngpu = 2\n", "queue.pools");
     assert_fits_and_reads(kind, "[runtimes.mine]\ntype = \"script\"\n", "runtimes");
-    assert_fits_and_reads(kind, "[repos.r.models]\nimplement = \"opus\"\n", "repo models");
+    assert_fits_and_reads(
+        kind,
+        "[repos.r.models]\nimplement = \"opus\"\n",
+        "repo models",
+    );
 }
 
 #[test]
@@ -307,7 +337,12 @@ fn property_paths(root: &Value) -> Vec<Vec<String>> {
             path.pop();
         }
         for key in ["allOf", "anyOf", "oneOf"] {
-            for sub in object.get(key).and_then(Value::as_array).into_iter().flatten() {
+            for sub in object
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 walk(root, sub, path, out);
             }
         }

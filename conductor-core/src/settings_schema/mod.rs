@@ -253,7 +253,9 @@ fn old_name_schema(new: Value, new_name: &str) -> Value {
     };
     schema.insert(
         "description".to_string(),
-        json!(format!("Old name of `{new_name}`; still read. Don't set both.")),
+        json!(format!(
+            "Old name of `{new_name}`; still read. Don't set both."
+        )),
     );
     schema.insert("deprecated".to_string(), json!(true));
     Value::Object(schema)

@@ -31,9 +31,7 @@ pub fn rewrite_schema_line(text: &str, version: &str) -> Option<String> {
     let rest = url.strip_prefix(&prefix)?;
     let (old, path) = rest.split_once('/')?;
     validate_version(old).ok()?;
-    let name = path
-        .strip_prefix("docs/schemas/")?
-        .strip_suffix(".json")?;
+    let name = path.strip_prefix("docs/schemas/")?.strip_suffix(".json")?;
     if !SCHEMA_NAMES.contains(&name) || old == version {
         return None;
     }
