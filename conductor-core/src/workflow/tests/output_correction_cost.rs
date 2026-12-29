@@ -86,7 +86,10 @@ fn step_and_run_cost(e: &Env, run: &str) -> (WorkflowRunStep, Option<f64>, Optio
         .collect();
     assert_eq!(steps.len(), 1, "one attempt, corrected in its session");
     let step = steps.into_iter().next().unwrap();
-    let child = step.child_run_id.clone().expect("the step has an agent run");
+    let child = step
+        .child_run_id
+        .clone()
+        .expect("the step has an agent run");
     let cost: Option<f64> = conn(e)
         .query_row(
             "SELECT cost_usd FROM agent_runs WHERE id = ?1",
