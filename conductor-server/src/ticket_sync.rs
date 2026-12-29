@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use conductor_core::repo::{Repo, RepoManager};
 use conductor_core::tickets::{
-    sync_repo, sync_repos, sync_timer_period, LiveFetch, RepoSyncSummary, SourceSync, SyncErrorLog,
-    TicketFetch,
+    sync_repo, sync_repos, sync_timer_period, LiveFetch, RepoSyncSummary, SourceStep, SourceSync,
+    SyncErrorLog, TicketFetch,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -52,6 +52,7 @@ impl RepoSyncOutcome {
                 repo_id: repo.id.clone(),
                 repo_slug: repo.slug.clone(),
                 source_type: "tickets".to_string(),
+                step: SourceStep::Sync,
                 result: Err(format!("the sync of {} ended without a result", repo.slug)),
             }],
         }
@@ -144,6 +145,7 @@ impl TicketSyncs {
                         repo_id: repo.id.clone(),
                         repo_slug: repo.slug.clone(),
                         source_type: "database".to_string(),
+                        step: SourceStep::Sync,
                         result: Err(format!("opening the database failed: {e}")),
                     }],
                     Err(DbWorkError::Join(e)) => {

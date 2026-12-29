@@ -1,18 +1,101 @@
+use std::io::{self, Write};
+use std::ops::ControlFlow;
+
 use anyhow::Result;
 use rusqlite::Connection;
 
 use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
-use conductor_core::github;
-use conductor_core::github_app;
-use conductor_core::issue_source::IssueSourceManager;
-use conductor_core::repo::RepoManager;
-use conductor_core::ticket_source::TicketSource;
-use conductor_core::tickets::{heal_github_rename_or_keep, TicketSyncer};
+use conductor_core::repo::{Repo, RepoManager};
+use conductor_core::tickets::{
+    sync_repo_sources, LiveFetch, RepoTarget, SourceStep, SourceSync, TicketFetch, TicketSyncer,
+};
 use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::TicketCommands;
-use crate::helpers::{resolve_ticket_arg, sync_repo, truncate_str};
+use crate::helpers::{resolve_ticket_arg, truncate_str};
+
+/// The full sync of `repos` by the shared [`sync_repo_sources`], with a line for each source on
+/// `out` (or `err` for a failure) as soon as it is done. A failure to list a repo's sources stops
+/// the sync there and is the error.
+fn sync_tickets(
+    conn: &Connection,
+    config: &Config,
+    repos: &[Repo],
+    fetch: &(impl TicketFetch + ?Sized),
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    for r in repos {
+        let mut listing_failed = None;
+        let mut write_failed = None;
+        let mut on_source = |sync: &SourceSync| {
+            if let (SourceStep::ListSources, Err(e)) = (sync.step, &sync.result) {
+                listing_failed = Some(e.clone());
+                return ControlFlow::Break(());
+            }
+            if let Err(e) = write_source_sync(sync, &mut *out, &mut *err) {
+                write_failed.get_or_insert(e);
+            }
+            ControlFlow::Continue(())
+        };
+        let _ = sync_repo_sources(
+            conn,
+            config,
+            RepoTarget::from(r),
+            fetch,
+            &mut on_source,
+            &mut Vec::new(),
+        );
+        if let Some(e) = listing_failed {
+            anyhow::bail!(e);
+        }
+        if let Some(e) = write_failed {
+            return Err(e.into());
+        }
+        // Ask the API server to sync the milestones too, so one a release closed leaves the apps
+        // at once rather than after the 5-minute limit.
+        if let Err(e) = conductor_core::milestones::request_sync_if_github(conn, &r.id) {
+            writeln!(
+                err,
+                "  {} — warning: asking for a milestone sync failed: {e}",
+                r.slug
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The line of one source's sync: its counts on `out`, or its error on `err`.
+fn write_source_sync(
+    sync: &SourceSync,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    let slug = &sync.repo_slug;
+    match (&sync.result, sync.step) {
+        (Ok(c), _) => {
+            let label = match sync.source_type.as_str() {
+                "github" => "GitHub issues",
+                "jira" => "Jira issues",
+                other => other,
+            };
+            let mut line = format!("  {slug} — synced {} {label}", c.synced);
+            if c.synced == 0 {
+                line.push_str(" (no items matched — check issue source configuration)");
+            }
+            if c.closed > 0 {
+                line.push_str(&format!(", {} marked closed", c.closed));
+            }
+            if c.merged > 0 {
+                line.push_str(&format!(", {} worktrees merged", c.merged));
+            }
+            writeln!(out, "{line}")
+        }
+        (Err(e), SourceStep::Sync) => writeln!(err, "  {slug} — sync failed: {e}"),
+        (Err(e), _) => writeln!(err, "  {slug} — {e}"),
+    }
+}
 
 pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Config) -> Result<()> {
     match command {
@@ -24,65 +107,14 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 repo_mgr.list()?
             };
 
-            let syncer = TicketSyncer::new(conn).with_hooks(config.notify_hooks());
-            let source_mgr = IssueSourceManager::new(conn);
-
-            for r in repos {
-                let repo_owner = github::parse_github_remote(&r.remote_url)
-                    .map(|(o, _)| o)
-                    .unwrap_or_default();
-                let token_res = github_app::resolve_named_app_token(
-                    config,
-                    None,
-                    &repo_owner,
-                    "github-issues-sync",
-                );
-                let token = token_res.token();
-                // Heal a GitHub rename before the sources are read, so they carry the new name.
-                let remote_url =
-                    heal_github_rename_or_keep(conn, &r.id, &r.slug, &r.remote_url, token);
-                let sources = source_mgr.list(&r.id)?;
-
-                if sources.is_empty() {
-                    // Backward compat: auto-detect GitHub from remote_url
-                    if let Some((owner, name)) = github::parse_github_remote(&remote_url) {
-                        sync_repo(&syncer, &r.id, &r.slug, "github", "GitHub issues", || {
-                            github::sync_github_issues(&owner, &name, token)
-                        });
-                    }
-                } else {
-                    for source in sources {
-                        match TicketSource::from_issue_source(&source) {
-                            Ok(ts) => {
-                                let label = match ts.source_type_str() {
-                                    "github" => "GitHub issues",
-                                    "jira" => "Jira issues",
-                                    other => other,
-                                };
-                                sync_repo(
-                                    &syncer,
-                                    &r.id,
-                                    &r.slug,
-                                    ts.source_type_str(),
-                                    label,
-                                    || ts.sync(token),
-                                );
-                            }
-                            Err(e) => {
-                                eprintln!("  {} — {e}", r.slug);
-                            }
-                        }
-                    }
-                }
-                // Ask the API server to sync the milestones too, so one a release closed leaves
-                // the apps at once rather than after the 5-minute limit.
-                if let Err(e) = conductor_core::milestones::request_sync_if_github(conn, &r.id) {
-                    eprintln!(
-                        "  {} — warning: asking for a milestone sync failed: {e}",
-                        r.slug
-                    );
-                }
-            }
+            sync_tickets(
+                conn,
+                config,
+                &repos,
+                &LiveFetch,
+                &mut io::stdout(),
+                &mut io::stderr(),
+            )?;
         }
         TicketCommands::List { repo } => {
             let repo_mgr = RepoManager::new(conn, config);
@@ -349,4 +381,151 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conductor_core::issue_source::IssueSourceManager;
+    use conductor_core::test_helpers::{create_test_conn, make_ticket, StubTicketFetch};
+    use conductor_core::tickets::SourceCounts;
+
+    fn register(conn: &Connection, config: &Config, slug: &str, remote: &str) -> Repo {
+        RepoManager::new(conn, config)
+            .register(slug, &format!("/tmp/{slug}"), remote, None)
+            .expect("register repo")
+    }
+
+    fn add_source(conn: &Connection, repo: &Repo, source_type: &str, config_json: &str) {
+        IssueSourceManager::new(conn)
+            .add(&repo.id, source_type, config_json, &repo.slug)
+            .expect("add source");
+    }
+
+    #[test]
+    fn a_full_sync_prints_a_line_per_source_as_before() {
+        let conn = create_test_conn();
+        let config = Config::default();
+        // No stored source: synced from the GitHub repo of its remote.
+        let a = register(&conn, &config, "repo-a", "https://github.com/acme/a.git");
+        let b = register(&conn, &config, "repo-b", "https://github.com/acme/b.git");
+        add_source(&conn, &b, "github", r#"{"owner":"acme","repo":"b"}"#);
+        let c = register(&conn, &config, "repo-c", "https://github.com/acme/c.git");
+        add_source(&conn, &c, "github", r#"{"owner":"acme","repo":"c"}"#);
+        TicketSyncer::new(&conn)
+            .upsert_tickets(
+                &c.id,
+                &[
+                    make_ticket("1", "one"),
+                    make_ticket("2", "two"),
+                    make_ticket("3", "three"),
+                ],
+            )
+            .unwrap();
+        // A failing GitHub source, then a Jira source, which the stub answers with no tickets.
+        let d = register(&conn, &config, "repo-d", "https://github.com/acme/d.git");
+        add_source(&conn, &d, "github", r#"{"owner":"acme","repo":"broken"}"#);
+        add_source(
+            &conn,
+            &d,
+            "jira",
+            r#"{"jql":"project = D","url":"https://acme.atlassian.net"}"#,
+        );
+        let fetch = StubTicketFetch::default()
+            .with_tickets("acme/a", &["1", "2"])
+            .with_tickets("acme/c", &["1"])
+            .failing("acme/broken", "boom");
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        sync_tickets(&conn, &config, &[a, b, c, d], &fetch, &mut out, &mut err).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  repo-a — synced 2 GitHub issues\n\
+             \x20 repo-b — synced 0 GitHub issues (no items matched — check issue source configuration)\n\
+             \x20 repo-c — synced 1 GitHub issues, 2 marked closed\n\
+             \x20 repo-d — synced 0 Jira issues (no items matched — check issue source configuration)\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "  repo-d — sync failed: ticket sync error: boom\n"
+        );
+        assert_eq!(fetch.fetches(), 5);
+    }
+
+    fn built(
+        source_type: &str,
+        step: SourceStep,
+        result: Result<SourceCounts, &str>,
+    ) -> SourceSync {
+        SourceSync {
+            repo_id: "rx".into(),
+            repo_slug: "repo-x".into(),
+            source_type: source_type.into(),
+            step,
+            result: result.map_err(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_line_shows_worktrees_merged() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let counts = SourceCounts {
+            synced: 3,
+            added: 0,
+            closed: 1,
+            merged: 2,
+        };
+        let jira = SourceCounts {
+            synced: 4,
+            ..counts
+        };
+        let unmerged = SourceCounts {
+            merged: 0,
+            ..counts
+        };
+        let syncs = [
+            built("github", SourceStep::Sync, Ok(counts)),
+            built("jira", SourceStep::Sync, Ok(jira)),
+            built("linear", SourceStep::Sync, Ok(unmerged)),
+            built("vantage", SourceStep::BuildSource, Err("vantage was removed")),
+            built("github", SourceStep::Sync, Err("ticket sync error: boom")),
+        ];
+        for sync in &syncs {
+            write_source_sync(sync, &mut out, &mut err).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  repo-x — synced 3 GitHub issues, 1 marked closed, 2 worktrees merged\n\
+             \x20 repo-x — synced 4 Jira issues, 1 marked closed, 2 worktrees merged\n\
+             \x20 repo-x — synced 3 linear, 1 marked closed\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "  repo-x — vantage was removed\n\
+             \x20 repo-x — sync failed: ticket sync error: boom\n"
+        );
+    }
+
+    #[test]
+    fn a_failed_source_listing_stops_the_sync() {
+        let conn = create_test_conn();
+        let config = Config::default();
+        let a = register(&conn, &config, "repo-a", "https://github.com/acme/a.git");
+        let b = register(&conn, &config, "repo-b", "https://github.com/acme/b.git");
+        conn.execute_batch("DROP TABLE repo_issue_sources;")
+            .unwrap();
+        let fetch = StubTicketFetch::default().with_tickets("acme/b", &["1"]);
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let e = sync_tickets(&conn, &config, &[a, b], &fetch, &mut out, &mut err).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("listing issue sources of repo-a failed"),
+            "{e}"
+        );
+        assert_eq!(fetch.fetches(), 0);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "the listing error is returned, not written");
+    }
 }

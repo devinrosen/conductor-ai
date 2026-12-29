@@ -29,6 +29,19 @@ pub struct SourceCounts {
     pub added: usize,
     /// Tickets marked closed because the source no longer returned them.
     pub closed: usize,
+    /// Worktrees of closed tickets marked merged and removed.
+    pub merged: usize,
+}
+
+/// The step of a source's sync that its result is from, so a caller can tell a failure apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceStep {
+    /// Listing the repo's issue sources, which failed: no source of the repo was synced.
+    ListSources,
+    /// Building the source from its stored config, which failed: it was not fetched.
+    BuildSource,
+    /// Fetching the source's tickets and writing them.
+    Sync,
 }
 
 /// The sync of one source of one repo.
@@ -38,6 +51,8 @@ pub struct SourceSync {
     pub repo_slug: String,
     /// The source's type as stored (`github`, `jira`, …), also when it couldn't be built.
     pub source_type: String,
+    /// The step `result` is from: [`SourceStep::Sync`] for every success.
+    pub step: SourceStep,
     pub result: std::result::Result<SourceCounts, String>,
 }
 
@@ -195,6 +210,7 @@ pub fn sync_repo_sources(
                 repo_id: repo.id.to_string(),
                 repo_slug: repo.slug.to_string(),
                 source_type: "issue sources".to_string(),
+                step: SourceStep::ListSources,
                 result: Err(format!(
                     "listing issue sources of {} failed: {e}",
                     repo.slug
@@ -227,20 +243,25 @@ pub fn sync_repo_sources(
 
     let syncer = TicketSyncer::new(conn).with_hooks(config.notify_hooks());
     for (source_type, source) in sources {
-        let result = source.and_then(|ts| {
-            apply_source(
-                conn,
-                &syncer,
-                repo.id,
-                repo.slug,
-                ts.source_type_str(),
-                || fetch.fetch(&ts, token),
-            )
-        });
+        let (step, result) = match source {
+            Ok(ts) => (
+                SourceStep::Sync,
+                apply_source(
+                    conn,
+                    &syncer,
+                    repo.id,
+                    repo.slug,
+                    ts.source_type_str(),
+                    || fetch.fetch(&ts, token),
+                ),
+            ),
+            Err(e) => (SourceStep::BuildSource, Err(e)),
+        };
         let sync = SourceSync {
             repo_id: repo.id.to_string(),
             repo_slug: repo.slug.to_string(),
             source_type,
+            step,
             result,
         };
         let flow = on_source(&sync);
@@ -348,13 +369,18 @@ pub(crate) fn apply_source(
                 0
             }
         };
-        if let Err(e) = syncer.mark_worktrees_for_closed_tickets(repo_id) {
-            tracing::warn!("mark_worktrees_for_closed_tickets failed for {repo_slug}: {e}");
-        }
+        let merged = match syncer.mark_worktrees_for_closed_tickets(repo_id) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("mark_worktrees_for_closed_tickets failed for {repo_slug}: {e}");
+                0
+            }
+        };
         Ok(SourceCounts {
             synced,
             added: after.saturating_sub(before),
             closed,
+            merged,
         })
     };
     write().map_err(|e| e.to_string())
@@ -559,7 +585,8 @@ mod tests {
             SourceCounts {
                 synced: 1,
                 added: 0,
-                closed: 1
+                closed: 1,
+                merged: 0,
             }
         );
     }
@@ -620,6 +647,12 @@ mod tests {
             })
             .collect();
         assert_eq!(failed.len(), 1, "syncs: {syncs:?}");
+        assert!(
+            syncs
+                .iter()
+                .all(|s| (s.step == SourceStep::BuildSource) == s.result.is_err()),
+            "syncs: {syncs:?}"
+        );
         assert_eq!(failed[0].0, "repo-a");
         assert!(failed[0].1.contains("vantage"), "error: {}", failed[0].1);
         assert!(failed[0].1.contains("removed"), "error: {}", failed[0].1);
@@ -696,6 +729,7 @@ mod tests {
                 repo_id: repo.id.clone(),
                 repo_slug: repo.slug.clone(),
                 source_type: "github".to_string(),
+                step: SourceStep::Sync,
                 result: counts(1),
             };
             (ControlFlow::Continue(()), vec![sync.clone(), sync])
@@ -709,6 +743,7 @@ mod tests {
                 repo_id: repo.id.clone(),
                 repo_slug: repo.slug.clone(),
                 source_type: "github".to_string(),
+                step: SourceStep::Sync,
                 result: counts(1),
             };
             (ControlFlow::Break(()), vec![sync])
@@ -735,6 +770,7 @@ mod tests {
         for s in &round.sources {
             let e = s.result.as_ref().unwrap_err();
             assert!(e.contains("listing issue sources of"), "{e}");
+            assert_eq!(s.step, SourceStep::ListSources);
         }
         assert_eq!(fetch.fetches.get(), 0);
         assert_eq!(ticket_count(&conn, "ra"), 0);
@@ -879,6 +915,7 @@ mod tests {
             repo_id: "ra".into(),
             repo_slug: "repo-a".into(),
             source_type: source_type.into(),
+            step: SourceStep::Sync,
             result: result.map_err(str::to_string),
         }
     }
@@ -889,6 +926,7 @@ mod tests {
             synced,
             added,
             closed,
+            merged: 0,
         };
         let summary = RepoSyncSummary::from_sources(
             "ra",
