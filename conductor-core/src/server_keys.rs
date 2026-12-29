@@ -350,6 +350,16 @@ pub fn count_of_db(db: &Path) -> Result<KeyCount> {
     }
 }
 
+/// Whether the key with ID `id` is still in use: it exists and isn't revoked. The API server asks
+/// this of each live event stream opened with a key, to end the stream once its key is revoked.
+pub fn in_use(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM server_keys WHERE id = :id AND revoked_at IS NULL)",
+        named_params! { ":id": id },
+        |r| r.get(0),
+    )?)
+}
+
 /// Decide about a caller who presented `presented` (the `Authorization: Bearer` value, if any),
 /// at `now`. The digest is looked up through the table's unique index, so the time it takes
 /// doesn't depend on how much of a key matches. A key in use whose `last_used_at` is unset or
@@ -644,6 +654,18 @@ mod tests {
         assert_eq!(keys[1].id, second.key.id);
         assert_eq!(keys[1].revoked_at, None);
         assert!(keys.iter().all(|k| k.name == "iPhone"));
+    }
+
+    #[test]
+    fn in_use_is_false_after_a_revoke_and_for_an_unknown_id() {
+        let conn = create_test_conn();
+        let a = make(&conn, "a", KeyRole::Person).unwrap();
+        let b = make(&conn, "b", KeyRole::Person).unwrap();
+        assert!(in_use(&conn, &a.key.id).unwrap());
+        revoke(&conn, "a", &person(), t0()).unwrap();
+        assert!(!in_use(&conn, &a.key.id).unwrap());
+        assert!(in_use(&conn, &b.key.id).unwrap(), "other keys stay in use");
+        assert!(!in_use(&conn, "01NOSUCHKEY").unwrap());
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub const FEEDBACK_REQUESTED: &str = "feedback.requested";
 pub const SESSION_IDLE: &str = "session.idle";
 pub const WORKTREE_CREATED: &str = "worktree.created";
 pub const WORKTREE_REMOVED: &str = "worktree.removed";
+pub const SERVER_KEY_CREATED: &str = "server_key.created";
 pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
 pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
@@ -683,6 +684,13 @@ const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const SERVER_KEY_CREATED_FIELDS: &[EventField] = &[
+    f("key_id", "The key's ID, as `conductor server key list` shows it"),
+    f("key_name", "The key's name"),
+    f("key_role", "`person`; a machine key sends no event"),
+    f("timestamp", "RFC 3339 time the key was made, its `created_at`"),
+];
+
 /// Every event `[[notify.hooks]]` can match, in display order.
 pub const EVENTS: &[EventSpec] = &[
     EventSpec {
@@ -782,6 +790,12 @@ pub const EVENTS: &[EventSpec] = &[
         description: "A worktree's folder and branch were removed (delete, cleanup, ticket sync or purge); fires once per worktree",
         is_workflow: false,
         fields: WORKTREE_REMOVED_FIELDS,
+    },
+    EventSpec {
+        name: SERVER_KEY_CREATED,
+        description: "`conductor server key create` made a `person` key; a `machine` key, and the server's takeover of the old token, send none. It has the key's ID, name and role, never the key",
+        is_workflow: false,
+        fields: SERVER_KEY_CREATED_FIELDS,
     },
     EventSpec {
         name: QUEUE_ITEM_PARKED,

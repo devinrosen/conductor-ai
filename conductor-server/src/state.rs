@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use conductor_core::agent::TimelineCache;
 use conductor_core::config::Config;
@@ -10,6 +11,10 @@ use crate::events::EventBus;
 use crate::milestone_sync::MilestoneSyncs;
 use crate::ticket_sync::TicketSyncs;
 use crate::timings::Timings;
+
+/// How often a live event stream opened with a key checks that the key is still in use. A stream
+/// ends at the first check after a revoke, so within this and one read of the keys.
+pub const REVOKED_KEY_RECHECK: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,6 +34,9 @@ pub struct AppState {
     /// What the requests since the server started cost, which `GET /api/debug/timings` reports.
     /// The same as the measuring layer's ([`crate::checks::with_checks`]).
     pub timings: Arc<Timings>,
+    /// How often `GET /api/events` checks the key a stream was opened with:
+    /// [`REVOKED_KEY_RECHECK`], shorter in tests.
+    pub key_recheck: Duration,
 }
 
 impl AppState {
@@ -43,12 +51,20 @@ impl AppState {
             milestone_syncs: Default::default(),
             ticket_syncs: Default::default(),
             timings: Default::default(),
+            key_recheck: REVOKED_KEY_RECHECK,
         }
     }
 
     /// This state, with `timings` in place of the default (which logs at 500 ms).
     pub fn with_timings(mut self, timings: Arc<Timings>) -> Self {
         self.timings = timings;
+        self
+    }
+
+    /// This state, with live event streams that check their key every `every` instead of every
+    /// [`REVOKED_KEY_RECHECK`]: for tests.
+    pub fn with_key_recheck(mut self, every: Duration) -> Self {
+        self.key_recheck = every;
         self
     }
 

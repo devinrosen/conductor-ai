@@ -2,7 +2,8 @@
 //! `[server] hosts` entry that can't be a host, the names of 0.42 and older), a server that
 //! answers, the names it takes from a fake `tailscale`, the token file of an older conductor moving
 //! over, the rotation of the service's log, the service commands against a fake `launchctl`, and
-//! the named keys of `server key create`, `list` and `revoke`, with their refusals.
+//! the named keys of `server key create`, `list` and `revoke`, with their refusals and the
+//! `server_key.created` hook.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -843,6 +844,105 @@ fn the_first_key_isnt_asked_about_once_there_was_a_key() {
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     assert!(!text(&out.stderr).contains("first key"));
     assert_eq!(key_count(home.path()), 3);
+}
+
+// ── `server_key.created` (#4537) ────────────────────────────────────────────
+
+/// The `[[notify.hooks]]` entry on `server_key.created` that runs `run`, with `extra` lines.
+fn key_hook_config(run: &str, extra: &str) -> String {
+    format!("[[notify.hooks]]\non = \"server_key.created\"\nrun = '{run}'\n{extra}")
+}
+
+/// Write a `config.toml` to `home` whose hook appends every `RUNKON_NOTIFY_*` variable it gets,
+/// sorted, and then `END`, to a file. Returns the file's path; it doesn't exist until a hook ran.
+fn hook_writing_its_env(home: &Path) -> PathBuf {
+    let out = home.join("hook.out");
+    let run = format!(
+        "env | grep ^RUNKON_NOTIFY_ | sort >> {0}; echo END >> {0}",
+        out.display()
+    );
+    std::fs::write(home.join("config.toml"), key_hook_config(&run, "")).unwrap();
+    out
+}
+
+#[test]
+fn a_person_key_runs_the_hook_once_with_the_fields_and_without_the_key() {
+    let home = tempfile::tempdir().unwrap();
+    let out = hook_writing_its_env(home.path());
+    let stdout = create_key(home.path(), "iPhone", "person");
+    let key = stdout.trim();
+    assert!(is_key_line(key), "stdout: {stdout:?}");
+
+    let listed = listed_keys(home.path(), false);
+    let row = &listed["keys"][0];
+    let id = row["id"].as_str().unwrap();
+    let created_at = row["created_at"].as_str().unwrap();
+
+    let written = std::fs::read_to_string(&out).expect("the hook ran");
+    let expected = format!(
+        "RUNKON_NOTIFY_BODY=iPhone can now change everything on this server. Not you? Run: \
+         conductor server key revoke \"iPhone\"\n\
+         RUNKON_NOTIFY_FIELD_KEY_ID={id}\n\
+         RUNKON_NOTIFY_FIELD_KEY_NAME=iPhone\n\
+         RUNKON_NOTIFY_FIELD_KEY_ROLE=person\n\
+         RUNKON_NOTIFY_FIELD_TIMESTAMP={created_at}\n\
+         RUNKON_NOTIFY_KIND=server_key.created\n\
+         RUNKON_NOTIFY_SEVERITY=warning\n\
+         RUNKON_NOTIFY_TITLE=New person key\n\
+         END\n"
+    );
+    assert_eq!(written, expected, "one run, with every field");
+    assert!(!written.contains(key), "the hook never gets the key");
+    assert!(!written.contains(&key["cdk_".len()..]));
+
+    // A machine key adds nothing.
+    create_key(home.path(), "ci", "machine");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), expected);
+}
+
+#[test]
+fn a_failing_or_slow_hook_doesnt_undo_or_fail_create() {
+    for (name, run, extra) in [
+        ("failing", "exit 1", ""),
+        // Still running when create stops waiting: at most the 10 s default plus the grace.
+        ("slow", "sleep 60", "timeout_ms = 200\n"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), key_hook_config(run, extra)).unwrap();
+        let started = Instant::now();
+        let out = key_cmd(home.path(), false, &["create", "iPhone", "--yes"]);
+        assert!(out.status.success(), "{name} hook: stderr: {}", text(&out.stderr));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{name} hook: create waited for the hook past its deadline"
+        );
+        let key = text(&out.stdout);
+        assert!(is_key_line(key.trim()), "{name} hook: stdout: {key:?}");
+        let listed = listed_keys(home.path(), false);
+        let keys = listed["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1, "{name} hook: {listed}");
+        assert_eq!(keys[0]["name"], "iPhone");
+        assert!(keys[0]["revoked_at"].is_null(), "{name} hook: {listed}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn taking_over_the_old_token_runs_no_hook() {
+    let home = tempfile::tempdir().unwrap();
+    put_token(home.path(), "web-token", "paired");
+    let out = home.path().join("hook.out");
+    let run = format!("echo ran >> {}", out.display());
+    let config = format!(
+        "[server]\ntailscale_hosts = false\n\n{}",
+        key_hook_config(&run, "")
+    );
+    let (running, port) = start_server_with(home.path(), &config, &[], Stdio::null());
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
+    drop(running);
+
+    assert_eq!(token_keys(home.path()).len(), 1, "the token was taken over");
+    assert!(!out.exists(), "server-token sent server_key.created");
 }
 
 /// Start the server in `home` with `env`, its log in a file. Returns it, its port and the log's

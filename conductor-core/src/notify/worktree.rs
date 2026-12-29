@@ -6,22 +6,15 @@
 //! would kill. A failing hook is logged and never propagated: removing or creating a
 //! worktree never fails because of a hook.
 
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
-
 use runkon_notify::{Event, Severity};
 
 use crate::worktree::{Worktree, WorktreeStatus};
 
 use super::catalog::{WORKTREE_CREATED, WORKTREE_REMOVED};
-use super::sources::{runner_from, EffectiveHook};
 use super::{try_claim_notification, NotifyHooks};
 
 /// `notification_log.event_type` for the once-per-worktree `worktree.removed` claim.
 pub const WORKTREE_REMOVED_EVENT_TYPE: &str = "worktree_removed";
-
-const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10_000;
-const WAIT_GRACE: Duration = Duration::from_secs(2);
 
 /// What a worktree event describes.
 #[derive(Debug, Clone, Copy)]
@@ -178,62 +171,13 @@ pub fn fire_worktree_removed(
     dispatch_and_wait(conn, hooks, &worktree_removed_event(args, reason), args);
 }
 
-/// Run every hook matching `event` on its own thread and wait for them, up to the longest
-/// `timeout_ms` plus a grace period. Failures and stragglers are logged.
+/// Dispatch a worktree event and wait for its hooks, logged with `repo/worktree (id)`.
 fn dispatch_and_wait(
     conn: &rusqlite::Connection,
     hooks: NotifyHooks<'_>,
     event: &Event,
     args: &WorktreeEventArgs<'_>,
 ) {
-    let hooks: Vec<EffectiveHook> = hooks.effective(conn, args.repo_slug, &event.kind);
-    let (tx, rx) = mpsc::channel::<(usize, Result<(), String>)>();
-    let mut max_timeout = DEFAULT_HOOK_TIMEOUT_MS;
-    for (i, hook) in hooks.iter().enumerate() {
-        max_timeout = max_timeout.max(hook.hook.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS));
-        // One runner per hook: `run_test` stops after the first matching hook.
-        let runner = runner_from(std::slice::from_ref(hook));
-        let event = event.clone();
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send((i, runner.run_test(&event)));
-        });
-    }
-    drop(tx);
-
-    let deadline = Instant::now() + Duration::from_millis(max_timeout) + WAIT_GRACE;
-    let mut pending = hooks.len();
-    while pending > 0 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok((i, result)) => {
-                pending -= 1;
-                if let Err(msg) = result {
-                    tracing::warn!(
-                        event = %event.kind,
-                        repo = args.repo_slug,
-                        worktree = args.worktree_slug,
-                        worktree_id = args.worktree_id,
-                        hook_index = i,
-                        on = %hooks[i].on,
-                        source = %hooks[i].source,
-                        error = %msg,
-                        "worktree hook failed"
-                    );
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                tracing::warn!(
-                    event = %event.kind,
-                    repo = args.repo_slug,
-                    worktree = args.worktree_slug,
-                    worktree_id = args.worktree_id,
-                    still_running = pending,
-                    "worktree hooks still running at the deadline; not waiting"
-                );
-                return;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-    }
+    let context = format!("{}/{} ({})", args.repo_slug, args.worktree_slug, args.worktree_id);
+    super::wait::dispatch_and_wait(conn, hooks, event, args.repo_slug, &context);
 }
