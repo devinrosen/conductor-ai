@@ -74,6 +74,17 @@ probe_copy = ["target"]
 paths = ["**"]
 run = "scripts/check-private-names.sh"
 
+# The size check of the pipeline's bash scripts (#4426): a script in .conductor/scripts/ has at
+# most 200 lines of code, or its limit in scripts/script-size-limits.txt. A fixture test is
+# selected only by the script it names, so this runs the check whenever any pipeline script changes.
+[[test_when]]
+paths = [
+  ".conductor/scripts/**",
+  "scripts/check-script-size.sh",
+  "scripts/script-size-limits.txt",
+]
+run = "scripts/check-script-size.sh"
+
 # The query plan check (#4340) runs the whole suite a second time with its SQL recorded, so verify
 # runs it only when the check itself or its exceptions change. CI runs it for every PR.
 [[test_when]]

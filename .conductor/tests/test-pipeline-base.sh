@@ -210,7 +210,7 @@ tar -xzf "$out/conductor-pipeline-base-$real_version.tar.gz" -C "$ex"
 if [ ! -x "$ex/.conductor/tests/run.sh" ]; then
   fail "the base has no runnable tests/run.sh"
 fi
-if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep 'schema-diagram\|test-release-' >/dev/null; then
+if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep 'schema-diagram\|test-release-\|script-size' >/dev/null; then
   fail "an excluded file is in the base"
 fi
 case_end

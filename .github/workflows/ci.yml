@@ -120,6 +120,8 @@ jobs:
               - 'scripts/prune-cargo-target.sh'
               - 'scripts/check-private-names.sh'
               - 'scripts/check-test-leftovers.sh'
+              - 'scripts/check-script-size.sh'
+              - 'scripts/script-size-limits.txt'
               - 'scripts/passed-tests.py'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
