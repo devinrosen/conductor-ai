@@ -182,5 +182,5 @@ fn dispatch_and_wait(
         "{}/{} ({})",
         args.repo_slug, args.worktree_slug, args.worktree_id
     );
-    super::wait::dispatch_and_wait(conn, hooks, event, args.repo_slug, &context);
+    super::wait::dispatch_and_wait(conn, hooks, event, Some(args.repo_slug), &context);
 }

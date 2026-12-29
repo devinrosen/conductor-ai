@@ -16,18 +16,18 @@ use super::NotifyHooks;
 const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10_000;
 const WAIT_GRACE: Duration = Duration::from_secs(2);
 
-/// Run every hook matching `event` (the user's, and those of `repo_slug` when it is trusted; an
-/// empty slug gets the user's only) on its own thread and wait for them, up to the longest
+/// Run every hook matching `event` (the user's, and those of `repo_slug` when it is trusted; `None`
+/// gets the user's only) on its own thread and wait for them, up to the longest
 /// `timeout_ms` plus a grace period. Failures and stragglers are logged with `context`, which
 /// says what the event is about (for example `repo/worktree (id)`).
 pub(crate) fn dispatch_and_wait(
     conn: &rusqlite::Connection,
     hooks: NotifyHooks<'_>,
     event: &Event,
-    repo_slug: &str,
+    repo_slug: Option<&str>,
     context: &str,
 ) {
-    let hooks: Vec<EffectiveHook> = hooks.effective(conn, repo_slug, &event.kind);
+    let hooks: Vec<EffectiveHook> = hooks.effective(conn, repo_slug.unwrap_or(""), &event.kind);
     let (tx, rx) = mpsc::channel::<(usize, Result<(), String>)>();
     let mut max_timeout = DEFAULT_HOOK_TIMEOUT_MS;
     for (i, hook) in hooks.iter().enumerate() {
@@ -52,7 +52,7 @@ pub(crate) fn dispatch_and_wait(
                 if let Err(msg) = result {
                     tracing::warn!(
                         event = %event.kind,
-                        repo = repo_slug,
+                        repo = ?repo_slug,
                         context,
                         hook_index = i,
                         on = %hooks[i].on,
@@ -65,7 +65,7 @@ pub(crate) fn dispatch_and_wait(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(
                     event = %event.kind,
-                    repo = repo_slug,
+                    repo = ?repo_slug,
                     context,
                     still_running = pending,
                     "notify hooks still running at the deadline; not waiting"

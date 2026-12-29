@@ -48,5 +48,5 @@ pub fn fire_server_key_created(
         return;
     }
     let context = format!("key {} ({})", key.name, key.id);
-    super::wait::dispatch_and_wait(conn, hooks, &server_key_created_event(key), "", &context);
+    super::wait::dispatch_and_wait(conn, hooks, &server_key_created_event(key), None, &context);
 }
