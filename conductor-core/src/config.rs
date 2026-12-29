@@ -2249,7 +2249,11 @@ mod tests {
                 "RuntimeConfigSchema lacks the key `{key}` of RuntimeConfig"
             );
         }
-        assert_eq!(keys.len(), properties.len(), "a key of the copy isn't in RuntimeConfig");
+        assert_eq!(
+            keys.len(),
+            properties.len(),
+            "a key of the copy isn't in RuntimeConfig"
+        );
     }
 
     #[test]
