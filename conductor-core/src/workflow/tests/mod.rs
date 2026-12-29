@@ -16,6 +16,8 @@ mod long_tool_calls;
 mod manager;
 mod output;
 #[cfg(unix)]
+mod output_correction_cost;
+#[cfg(unix)]
 mod outside_runs;
 #[cfg(unix)]
 mod pending_runs;

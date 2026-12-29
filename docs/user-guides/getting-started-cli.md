@@ -375,11 +375,19 @@ For PR-targeted workflows using `--pr`, no registration is needed at all — con
 Conductor provides an MCP server that gives Claude Code access to repos, tickets, worktrees, and workflow runs.
 
 ```bash
-# Register the MCP server in Claude Code's settings.json:
+# Register the MCP server with Claude Code (claude mcp add --scope user):
 conductor setup install
 
-# Unregister:
+# Unregister (claude mcp remove --scope user):
 conductor setup uninstall
+```
+
+`conductor setup install` needs `claude` on `PATH`. It runs `claude mcp add --scope user conductor -- <full path of conductor> mcp serve`, then checks the result with `claude mcp get conductor`. Running it again leaves the same registration alone and replaces one with another command. When `claude_config_dir` is set in conductor's config, the `claude` commands run with `CLAUDE_CONFIG_DIR` set to it. It also removes the `mcpServers.conductor` entry that older versions of conductor wrote, where Claude Code never read it. `conductor setup uninstall` runs `claude mcp remove --scope user conductor`, and succeeds when nothing is registered.
+
+When `claude` is missing or one of its commands fails, `setup install` exits 1 and prints the command to run by hand, for example:
+
+```bash
+claude mcp add --scope user conductor -- ~/.cargo/bin/conductor mcp serve
 ```
 
 After installing, restart Claude Code. The conductor MCP server will be available for tool use.

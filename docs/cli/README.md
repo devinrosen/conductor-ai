@@ -17,7 +17,7 @@ Commands:
   agent          Run Claude agent (used internally as a headless subprocess)
   pipeline       Shared pipeline tooling: compare a repo's .conductor/ with conductor's own
   workflow       Multi-step workflow engine
-  setup          Set up Claude Code integration (MCP server registration)
+  setup          Set up Claude Code integration (registers the MCP server with `claude mcp add`)
   mcp            Model Context Protocol server (stdio transport for Claude Code integration)
   usage          Show the latest Claude usage-window reading recorded from agent runs, with an estimate
   needs-you      What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first
@@ -46,7 +46,7 @@ Options:
 | [`conductor agent`](agent.md) |  | Run Claude agent (used internally as a headless subprocess) |
 | [`conductor pipeline`](pipeline.md) |  | Shared pipeline tooling: compare a repo's .conductor/ with conductor's own |
 | [`conductor workflow`](workflow.md) |  | Multi-step workflow engine |
-| [`conductor setup`](setup.md) |  | Set up Claude Code integration (MCP server registration) |
+| [`conductor setup`](setup.md) |  | Set up Claude Code integration (registers the MCP server with `claude mcp add`) |
 | [`conductor mcp`](mcp.md) |  | Model Context Protocol server (stdio transport for Claude Code integration) |
 | [`conductor usage`](usage.md) |  | Show the latest Claude usage-window reading recorded from agent runs, with an estimate |
 | [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first |

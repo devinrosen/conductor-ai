@@ -47,6 +47,7 @@ pub mod idle;
 pub mod infer;
 pub mod issue_source;
 pub mod jira_acli;
+pub(crate) mod jira_adf;
 pub mod keep_awake;
 pub mod milestones;
 pub mod models;

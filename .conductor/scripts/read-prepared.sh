@@ -12,6 +12,13 @@
 # without a merge. A PR head that no longer contains prepared-head is left to sync-base.sh, which
 # reports it as head_moved.
 #
+# When GitHub says the PR is CONFLICTING and there is no record for its head (none, an unreadable
+# one, or one whose prepared-head isn't the PR head), the reason is conflict instead (#4628), with
+# files "": a prepare-merge that saw the PR start to conflict ends without a record
+# (conflict-ends-prepare.sh), and the queue sends it back to be prepared again, where
+# resolve-base-conflict resolves it. UNKNOWN, MERGEABLE or an unreadable value stays as above, and
+# a record for the PR head is left to sync-base, which finds the conflict itself.
+#
 # Emits pr_number, pr_url, base_branch, prepared_head, prepared_base, head_sha (= prepared_head,
 # for sync-base and squash-merge), linked_issues, required_checks, review_withheld,
 # signed_off_sha, accepted_unverified, and always prepare_again ("true" or "false"), reason and
@@ -45,7 +52,7 @@ LIST=$(gh_retry gh pr list --head "${BRANCH}" --state open --json number -q '.[0
 [[ "${LIST}" =~ ^[0-9]+$ ]] || refuse "no open PR for branch ${BRANCH}"
 PR_NUMBER="${LIST}"
 
-PR=$(gh_retry gh pr view "${PR_NUMBER}" --json number,isDraft,state,baseRefName,headRefName,headRefOid,url) \
+PR=$(gh_retry gh pr view "${PR_NUMBER}" --json number,isDraft,state,baseRefName,headRefName,headRefOid,url,mergeable) \
   || fail "could not read PR #${PR_NUMBER}"
 pr() { printf '%s' "${PR}" | jq -r "$1"; }
 [ "$(pr '.state')" = "OPEN" ] || refuse "PR #${PR_NUMBER} is not open"
@@ -54,6 +61,7 @@ BASE_BRANCH=$(pr '.baseRefName')
 HEAD_BRANCH=$(pr '.headRefName')
 PR_HEAD=$(pr '.headRefOid')
 PR_URL=$(pr '.url // ""')
+MERGEABLE=$(pr '.mergeable // ""')
 
 DEFAULT_BRANCH=$(gh_retry gh repo view --json defaultBranchRef -q .defaultBranchRef.name) \
   || fail "could not resolve the default branch"
@@ -116,7 +124,15 @@ if ! [[ "${PREPARED_HEAD}" =~ ${SHA_RE} && "${PREPARED_BASE}" =~ ${SHA_RE} ]] ||
   fi
   PREPARED_HEAD=""
   PREPARED_BASE=""
+  [ "${MERGEABLE}" != "CONFLICTING" ] \
+    || emit true conflict "PR #${PR_NUMBER} conflicts with its base ${BASE_BRANCH} and has no record of being prepared for its head; prepare it again"
   emit true not_prepared "PR #${PR_NUMBER} has no readable record of being prepared for merge (its base is now ${BASE_BRANCH}); prepare it again"
 fi
 
+if [ "${MERGEABLE}" = "CONFLICTING" ] && [ "${PREPARED_HEAD}" != "${PR_HEAD}" ] && [ "${DRY_RUN}" != "true" ]; then
+  STALE="${PREPARED_HEAD:0:7}"
+  PREPARED_HEAD=""
+  PREPARED_BASE=""
+  emit true conflict "PR #${PR_NUMBER} conflicts with its base ${BASE_BRANCH}, and its record is for ${STALE}, not its head ${PR_HEAD:0:7}; prepare it again"
+fi
 emit false "" "PR #${PR_NUMBER} was prepared at ${PREPARED_HEAD:0:7} against ${BASE_BRANCH} ${PREPARED_BASE:0:7}." "${EVIDENCE}"

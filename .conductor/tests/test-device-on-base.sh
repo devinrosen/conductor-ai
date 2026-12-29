@@ -149,12 +149,12 @@ case_begin "device-on-base: the workflows skip the device stage only under the m
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   # device-pending (and the verify-at-approval-review it calls) sits under the marker's unless.
-  block=$(awk '/^  unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  grep -qE '^    script device-pending \{' <<< "$block" || fail "$wf: device-pending isn't under unless device-on-base.device_on_base"
+  block=$(awk '/^    unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  grep -qE '^      script device-pending \{' <<< "$block" || fail "$wf: device-pending isn't under unless device-on-base.device_on_base"
   grep -qF 'call workflow verify-at-approval-review' <<< "$block" || fail "$wf: verify-at-approval-review isn't under it"
   # The device part of the checks too.
-  suites=$(awk '/^        unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^        \}/ { exit }' "$wf")
-  grep -qE '^          script merged-suites \{' <<< "$suites" || fail "$wf: merged-suites isn't under unless device-on-base.device_on_base"
+  suites=$(awk '/^          unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^          \}/ { exit }' "$wf")
+  grep -qE '^            script merged-suites \{' <<< "$suites" || fail "$wf: merged-suites isn't under unless device-on-base.device_on_base"
   grep -qF 'PART = "device"' <<< "$suites" || fail "$wf: the step under the marker isn't the device part"
   # prepare-merge's question keeps the proof rule (#4594).
   dob=$(awk '/script device-on-base \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
