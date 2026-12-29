@@ -508,7 +508,7 @@ dependencies = [
  "runkon-pool",
  "runkon-queue",
  "runkon-runtimes",
- "runkon-sql-check",
+ "runkon-sql-check 0.28.1-alpha (registry+https://github.com/rust-lang/crates.io-index)",
  "runkon-stats",
  "runkon-test-support",
  "rusqlite",
@@ -2834,8 +2834,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-anthropic"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53571092e86ccfaf3738cff599634917e5786a2a079f268614498dadb13dfc56"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2848,8 +2849,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02bdb42096513a205102d58f9e1242e24718a7c1c7aa92c117a83d56d0fb77b0"
 dependencies = [
  "chrono",
  "libc",
@@ -2870,8 +2872,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow-executors"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf869cac4cdafe0483e42016f08b01198e6d8c0d92b465e3f6277a36e500bad3"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2884,8 +2887,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-google"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c962ee1e271c175d964ca80fdc57211ed1a97d0d92563bf31f9ca769fe7c128e"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2898,8 +2902,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-http"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5169ceab44f191f2d0d5577d40dc7ca21b9cda5d40ea2892766547e8593959f9"
 dependencies = [
  "axum",
  "chrono",
@@ -2918,8 +2923,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-notify"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a26a66ebaa25483a33839d480bbaa1f45fe098209e20dca77e3b2ea120aebc1e"
 dependencies = [
  "serde",
  "serde_json",
@@ -2930,8 +2936,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-ops"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92aac3c5018a1d44c8dea12071ed785bc1c1ce03e36378c84f0f51033a749ed0"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2946,8 +2953,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-pool"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce12e3f86143c3884437f85d354527168a507e4886f56ad6f970d07273be0bb"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2959,8 +2967,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-queue"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23daef89998f3dfa26ed59f8608a4b2df9d503ba64931b7b800bbe6fb4c25e4a"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2976,8 +2985,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-runtimes"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56658f6356888243738ba412e8313e2dcf0bf57677e035ce5488daa79c56e8ad"
 dependencies = [
  "libc",
  "serde",
@@ -2989,8 +2999,22 @@ dependencies = [
 
 [[package]]
 name = "runkon-sql-check"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e0e3d561e68a72a79929bb2f3a94ff1fe7c911cb6e1a38c1108202c17278e49"
+dependencies = [
+ "regex-lite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "runkon-sql-check"
+version = "0.28.1-alpha"
+source = "git+https://github.com/runkon/runkon?tag=runkon-flow-v0.28.1-alpha#b886de329ef650658d033fa08005233f7d81a18d"
 dependencies = [
  "regex-lite",
  "rusqlite",
@@ -3002,8 +3026,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-stats"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e26d4c880d0321c2474d33ea34a2551d37e191ac3ffa758de48474a40957d66"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -3016,12 +3041,12 @@ dependencies = [
 
 [[package]]
 name = "runkon-test-support"
-version = "0.28.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.28.1-alpha#4f9650de94c1f0593eb2969830147bf06376accc"
+version = "0.28.1-alpha"
+source = "git+https://github.com/runkon/runkon?tag=runkon-flow-v0.28.1-alpha#b886de329ef650658d033fa08005233f7d81a18d"
 dependencies = [
  "chrono",
  "libc",
- "runkon-sql-check",
+ "runkon-sql-check 0.28.1-alpha (git+https://github.com/runkon/runkon?tag=runkon-flow-v0.28.1-alpha)",
  "rusqlite",
 ]
 
