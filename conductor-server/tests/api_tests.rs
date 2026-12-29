@@ -4149,8 +4149,8 @@ async fn a_queue_change_from_another_machine_is_forbidden() {
         body,
         error_body(
             "forbidden",
-            "without a server token, a queue change is only permitted from localhost; set one \
-             with `conductor server token`"
+            "without a server key, a queue change is only permitted from localhost; make one \
+             with `conductor server key create <name>`"
         )
     );
 }
