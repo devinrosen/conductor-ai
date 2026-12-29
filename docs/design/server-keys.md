@@ -37,7 +37,7 @@ A key is `cdk_` followed by 32 random bytes in hex. The prefix lets secret scann
 ```bash
 conductor server key create "iPhone"                   # role person, the default; printed once
 conductor server key create "Build PC" --role machine
-conductor server key list [--json]                     # name, role, created, last used, revoked
+conductor server key list [--json]                     # id, name, role, created, last used, revoked
 conductor server key revoke "iPhone"
 ```
 
@@ -70,7 +70,7 @@ One rule decides, in one place in front of every route: **a `machine` key may `G
 
 **"Localhost only" goes away on a server with keys.** Behind a proxy it never said who called, and the key does. The checks of the host name and the page's origin stay as they are.
 
-**`GET /api/caller`** is new and answers the key's `name` and `role`, so an app can hide the buttons its key can't use.
+**`GET /api/caller`** is new and answers the key's `name` and `role`, so an app can hide the buttons its key can't use. On a server without keys it answers `"kind": "open_server"`. The payloads are in [#4533](https://github.com/devinrosen/conductor-ai/issues/4533) and [#4535](https://github.com/devinrosen/conductor-ai/issues/4535).
 
 **No `agent` role for now.** An agent on the same machine has the CLI and the MCP server, which hold it to the watch mode. An agent on another machine should only read, which is `machine`. If agents ever have to act over the API, the role can be added without changing existing keys. It would then be limited like the CLI (`Caller::agent`).
 
