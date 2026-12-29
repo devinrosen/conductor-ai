@@ -1,0 +1,28 @@
+# The bash scripts in .conductor/scripts/ that were longer than 200 lines of code when
+# scripts/check-script-size.sh came in (#4426), each with its limit: its size then plus 20, so
+# that a small fix still fits. Lines of code don't count blank lines and comment-only lines.
+#
+# - A limit is never raised. A script that needs more goes, in part, to Python, a TOML setting
+#   or a `conductor pipeline` command.
+# - No script is added to the list. A new or growing script over 200 is shortened or moved.
+# - A script at 200 or less, or one that is gone, leaves the list: the check fails until it does.
+#
+# The rule: pipeline/README.md, "Which language a piece belongs in".
+#
+# <file name> <limit>
+submit-review.sh 889
+check-pr-ready.sh 724
+lib-ci-rerun.sh 434
+acceptance-checks.sh 427
+paired-integration.sh 384
+lib-verify-config.sh 339
+fetch-previous-round.sh 318
+release-ci-checks.sh 281
+lib-review-sections.sh 270
+post-verification.sh 269
+wait-criterion-checks.sh 268
+lib-base-merge.sh 258
+paired-unpatch.sh 257
+wait-for-pr-checks.sh 246
+acceptance-fix.sh 234
+lib-paired-release.sh 232
