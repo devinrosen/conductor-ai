@@ -1,0 +1,1235 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AgentPermissionMode": {
+      "description": "Controls which permission flag is passed to Claude Code when launching agent runs.\n\nDefined natively in conductor-core (not re-exported from runkon-runtimes)\nso the portable runtime crate stays vendor-neutral. Convert to the opaque\n[`runkon_runtimes::permission::PermissionMode`] via\n[`Self::to_runtime_permission_mode`] when constructing a `RuntimeRequest`.",
+      "oneOf": [
+        {
+          "const": "auto-mode",
+          "description": "`--enable-auto-mode` (may prompt for permissions in headless agents).",
+          "type": "string"
+        },
+        {
+          "const": "skip-permissions",
+          "description": "`--dangerously-skip-permissions` (default for headless agent runs).",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "`--permission-mode plan` (read-only mode for repo-scoped agents).",
+          "type": "string"
+        },
+        {
+          "const": "repo-safe",
+          "description": "`--dangerously-skip-permissions` + `--allowedTools` read-safe pattern.",
+          "type": "string"
+        }
+      ]
+    },
+    "AgentsConfig": {
+      "description": "Per-agent execution settings (global, not per-run).",
+      "properties": {
+        "enforce_turn_limit": {
+          "default": true,
+          "description": "When `false`, workflow steps run uncapped (no turn limit enforced).\nPer-step `.wf` `max_turns:` overrides still apply when explicit.\nDefaults to `true` to preserve existing safety behavior.",
+          "type": "boolean"
+        },
+        "max_turns": {
+          "description": "Global default turn cap for workflow-driven Claude agent steps.\nFalls back to `DEFAULT_MAX_TURNS` (100) when unset.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stall_threshold_secs": {
+          "description": "Seconds without JSONL output before the agent run is marked failed with\n`stall_timeout`. When unset, falls back to\n[`crate::agent_runtime::DEFAULT_STALL_THRESHOLD`] (300 s).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stuck_no_change_turns": {
+          "default": 20,
+          "description": "The turns an agent step that is meant to change files (`can_commit: true`) may take\nwithout a change to its worktree before it gets the stuck sign `no_change` (#4090). The\nsign only warns: once per step, and the agent goes on. `0` turns the sign off. Default\n[`DEFAULT_STUCK_NO_CHANGE_TURNS`], from the report in `docs/perf/stuck-signs-report.md`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ApnsConfig": {
+      "description": "`[notifications.apns]`: the APNs token key the API server signs its pushes with, and the app\nthey go to. Keep the key file outside any repo; only its path is in the config.",
+      "properties": {
+        "bundle_id": {
+          "description": "The iPhone app's bundle ID, the topic of every push.",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "The key's ID, 10 characters, as Apple shows it.",
+          "type": "string"
+        },
+        "key_path": {
+          "description": "The `.p8` token key downloaded from the Apple developer account.",
+          "type": "string"
+        },
+        "team_id": {
+          "description": "The Apple developer team ID, 10 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_path",
+        "key_id",
+        "team_id",
+        "bundle_id"
+      ],
+      "type": "object"
+    },
+    "AssignmentConfig": {
+      "description": "`[[queue.pool_assignments]]`: the pool of a workflow's runs, unless another is set live.",
+      "properties": {
+        "pool": {
+          "description": "One of the queue's own pools, one of `[queue.pools]`, or `none`.",
+          "type": "string"
+        },
+        "repo": {
+          "description": "The slug of one repo; left out for all.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runs": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunsChoice"
+            }
+          ],
+          "default": "outside",
+          "description": "`outside` unless said otherwise, as with `queue pool assign`."
+        },
+        "workflow": {
+          "description": "The workflow's name, or `*` for every workflow without an assignment of its own.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workflow",
+        "pool"
+      ],
+      "type": "object"
+    },
+    "AutoStartAgent": {
+      "description": "Controls whether the TUI offers the workflow picker after creating a worktree from a ticket.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Offer the workflow picker after creating a worktree (default)",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Deprecated: treated as `Ask`.",
+          "type": "string"
+        },
+        {
+          "const": "never",
+          "description": "Never offer the picker",
+          "type": "string"
+        }
+      ]
+    },
+    "DefaultsConfig": {
+      "properties": {
+        "default_branch": {
+          "default": "main",
+          "type": "string"
+        },
+        "worktree_prefix_feat": {
+          "default": "feat-",
+          "type": "string"
+        },
+        "worktree_prefix_fix": {
+          "default": "fix-",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "GateKind": {
+      "description": "The kinds of gate a mode may let an agent answer.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "A plan's approval.",
+          "type": "string"
+        },
+        {
+          "const": "review_stop",
+          "description": "An iterate-pr review stop or pushback.",
+          "type": "string"
+        },
+        {
+          "const": "pipeline",
+          "description": "A review withheld because the PR changes the pipeline: a merge's sign-off.",
+          "type": "string"
+        },
+        {
+          "const": "removed_tests",
+          "description": "A merge gate, or a review stop, for removed or changed tests.",
+          "type": "string"
+        }
+      ]
+    },
+    "GeneralConfig": {
+      "properties": {
+        "agent_permission_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AgentPermissionMode"
+            }
+          ],
+          "default": "skip-permissions",
+          "description": "Which permission flag to pass to Claude Code for agent runs.\nDefaults to `auto-mode` (`--enable-auto-mode`)."
+        },
+        "auto_cleanup_merged_branches": {
+          "default": true,
+          "description": "Automatically detect merged PRs and clean up worktrees (delete local/remote branch,\nremove worktree directory, auto-close orphaned features). Defaults to true.\n\nThe API server does it every 30 seconds, the TUI only while no server runs, and the queue\nrunner for an item's worktree right after its merge. The runner reads this when it starts.\n`conductor worktree cleanup` and `worktree leftovers` don't depend on it.",
+          "type": "boolean"
+        },
+        "auto_resume_limit": {
+          "default": 3,
+          "description": "How often the queue runner resumes a workflow run whose engine died, one started outside\nthe queue included. After that the run fails, and its queue item is parked. Set to 0 to\nfail a dead run at once. Nothing resumes dead runs while no queue runner is running.\nDefaults to 3.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_start_agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AutoStartAgent"
+            }
+          ],
+          "default": "ask"
+        },
+        "auto_use_suggested_model": {
+          "default": false,
+          "description": "Whether to auto-use the suggested model for agent runs instead of showing\nthe model picker modal. When enabled, skips the picker and uses the smart\nsuggestion based on prompt content. Defaults to false.",
+          "type": "boolean"
+        },
+        "claude_config_dir": {
+          "description": "Custom Claude Code configuration directory (e.g. `~/.claude-personal`).\nWhen set, conductor uses this directory for MCP server setup and passes\n`CLAUDE_CONFIG_DIR` to agent runs. Defaults to `~/.claude` when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_models": {
+          "description": "User-defined custom model IDs stored in insertion order.\nDisplayed in the model picker after built-in models.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default_runtime": {
+          "description": "Default runtime for workflow agent steps when the agent frontmatter omits `runtime:`.\nMust be \"claude\" (built-in) or a key in the `[runtimes]` table.\nWhen unset, runkon-flow-executors falls back to its own system default (\"claude\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inject_startup_context": {
+          "default": true,
+          "description": "Whether to auto-inject session context (worktree, ticket, prior runs, recent commits)\ninto agent prompts. Defaults to true; set to false to disable.",
+          "type": "boolean"
+        },
+        "keep_awake": {
+          "default": true,
+          "description": "macOS only: hold an idle-sleep assertion (`caffeinate -i`) while a top-level\nworkflow run's engine is active, gate waits included. The display may still\nsleep, and lid-close sleep isn't prevented. Defaults to true.",
+          "type": "boolean"
+        },
+        "model": {
+          "description": "Global default model for Claude agent runs (e.g. \"sonnet\", \"claude-opus-5-5\").\nOverridden by per-worktree and per-run model settings. Omit to use claude's default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale_workflow_minutes": {
+          "default": 60,
+          "description": "Minutes a workflow step can run without progress before a \"stale\" alert fires.\nSet to 0 to disable stale workflow detection. Defaults to 60.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sync_interval_minutes": {
+          "default": 15,
+          "description": "Minutes between the timed ticket syncs of every repo; 15 by default, and 0 turns the\ntimer off. The API server runs the timer; the TUI's runs only while no server runs on\nthis home. The manual syncs are not affected.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workspace_root": {
+          "default": "~/.conductor/workspaces",
+          "description": "Where conductor creates worktrees: `<workspace_root>/<repo-slug>/<worktree-slug>`. Default\n`~/.conductor/workspaces`, in the conductor home.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "GitHubAppConfig": {
+      "description": "Configuration for posting comments as a GitHub App bot identity.\n\n```toml\n[github.app]\napp_id = 123456\nclient_id = \"Iv23liXXXXXXXXXXXXXX\"  # from App settings — required for newer apps\nprivate_key_path = \"~/.conductor/conductor-ai.pem\"\n# installation_id is deprecated; installations are now discovered automatically per owner\n```\n\nThe `client_id` (found on the GitHub App settings page) is used as the JWT\n`iss` claim. Newer GitHub Apps require it; older apps can omit it and\n`app_id` will be used as a fallback.",
+      "properties": {
+        "app_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "client_id": {
+          "description": "Client ID from the GitHub App settings page (e.g. \"Iv23li...\").\nUsed as the JWT `iss` claim. Required for newer GitHub Apps;\nfalls back to `app_id` when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installation_id": {
+          "deprecated": true,
+          "description": "Deprecated: installation IDs are now discovered automatically per owner.\nIf set, this field is ignored and a deprecation warning is logged at startup.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "private_key_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "app_id",
+        "private_key_path"
+      ],
+      "type": "object"
+    },
+    "GitHubSettings": {
+      "description": "Top-level `[github]` section.\n\nSupports a single `[github.app]` identity (original) and a named map\n`[github.apps.<name>]` for multiple bot identities. Both forms can coexist;\nnamed apps take precedence when looked up by name.",
+      "properties": {
+        "app": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitHubAppConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "apps": {
+          "additionalProperties": {
+            "$ref": "#/definitions/GitHubAppConfig"
+          },
+          "description": "Named GitHub App identities, e.g. `[github.apps.developer]`.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "HookConfig": {
+      "description": "Configuration for a single notification hook (shell or HTTP).\n\n```toml\n[[notify.hooks]]\non = \"workflow_run.*\"\nrun = \"~/.conductor/hooks/notify.sh\"\n\n[[notify.hooks]]\non = \"gate.waiting\"\nurl = \"https://hooks.example.com/conductor\"\nheaders = { Authorization = \"$CONDUCTOR_HOOK_TOKEN\" }\ntimeout_ms = 5000\n```",
+      "properties": {
+        "branch": {
+          "description": "Only fire for events from this branch (glob pattern, e.g. `\"release/*\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_pending_ms": {
+          "description": "For `gate.pending_too_long`: fire after gate has been waiting this many ms.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "HTTP headers; values starting with `$` are resolved from environment.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Glob pattern for event names, e.g. `\"*\"`, `\"workflow_run.*\"`, `\"gate.waiting\"`.",
+          "type": "string"
+        },
+        "repo": {
+          "description": "Only fire for events from this repo (exact match on repo_slug).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root_workflows_only": {
+          "description": "When `true`, only fire for root workflow runs (`parent_workflow_run_id` is `None`).\n`None` or `false` fires for all workflows (backwards compatible default).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "run": {
+          "description": "Shell command to run (passed to `sh -c`). Receives `RUNKON_NOTIFY_*` env vars\n(`conductor notify events` lists each event's fields).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "step": {
+          "description": "For gate events: only fire for this step name (exact match).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threshold_multiple": {
+          "description": "For `cost_spike` / `duration_spike`: minimum multiple over baseline to trigger.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "description": "Request/process timeout in milliseconds. Defaults to 10 000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "URL to POST JSON payload to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow": {
+          "description": "Optional workflow name filter: only fire for events from this workflow.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "on"
+      ],
+      "type": "object"
+    },
+    "NotificationConfig": {
+      "properties": {
+        "apns": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApnsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[notifications.apns]`: Apple push from the API server to the iPhone app (#4045). Without\nit nothing is pushed and `POST`/`DELETE /api/push/devices` answer `501`."
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "idle_after_secs": {
+          "default": 180,
+          "description": "Seconds conductor must stay idle (no run and no queue item doing work) before the idle\nspell counts: `conductor.idle` fires, `GET /api/idle` reports it and the status line\nshows it (#4044). The gap between one item ending and the next starting stays under it.\n`0` counts the spell at the first idle poll.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_idle": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionIdleNotificationConfig"
+            }
+          ],
+          "description": "`session.idle` notification settings for interactive sessions."
+        },
+        "web_url": {
+          "description": "Base URL used to build deep links in notification events (e.g.\n`https://conductor.myhost.ts.net`). conductor's API server serves no pages, so set it\nonly when something else answers these links. Trailing slash is trimmed\nautomatically. When set, workflow completion/failure notifications include a\n`url` field of the form `{web_url}/repos/{repo_id}/worktrees/{worktree_id}/workflows/runs/{run_id}`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflows": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WorkflowNotificationConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NotifyConfig": {
+      "description": "Top-level `[notify]` section containing user-configured notification hooks.",
+      "properties": {
+        "hooks": {
+          "items": {
+            "$ref": "#/definitions/HookConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "NotifyMode": {
+      "description": "What a person is told of while a mode is in force (#4473): `notify` in\n`[queue.watch_modes.<name>]`, a key of the machine's modes only.",
+      "oneOf": [
+        {
+          "const": "unhandled",
+          "description": "What is not in an agent's hands. The default, in every built-in mode.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Every request, at once.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Nothing; when the mode ends, one notice says how many requests wait.",
+          "type": "string"
+        }
+      ]
+    },
+    "PriorityConfig": {
+      "additionalProperties": false,
+      "description": "`[queue.priority]`, and `[repos.<slug>.queue.priority]`: who gets the next free place in a\npool (#4227, `docs/queue.md` \"Who gets the next place\"). Lower ranks go first; within a rank\nthe queue's order. A key left out comes from the repo's table, then `[queue.priority]`, then\nthe default shown.\n\n```toml\n[queue.priority]\nmerge = 0       # the merge phase: verify-and-merge, merge-prepared\nprepare = 1     # prepare-merge\nreview = 2      # a ticket run once its PR is open, and iterate-pr\nimplement = 3   # a ticket run before its PR, and ready checks\nmax_wait = \"30m\"  # a waiter older than this moves up one rank; \"0\" turns it off\n```",
+      "properties": {
+        "implement": {
+          "description": "The rank, 0-9, of a ticket run before its PR, and of ready checks. Default 3.",
+          "format": "uint8",
+          "maximum": 9,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wait": {
+          "description": "A waiter older than this moves up one rank: `\"0\"` (off) or a whole number with `s`, `m`\nor `h`, such as `\"30m\"`.",
+          "pattern": "^(0|[0-9]+[smh])$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge": {
+          "description": "The rank, 0-9, of the merge phase: verify-and-merge, merge-prepared. Default 0.",
+          "format": "uint8",
+          "maximum": 9,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prepare": {
+          "description": "The rank, 0-9, of prepare-merge. Default 1.",
+          "format": "uint8",
+          "maximum": 9,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "review": {
+          "description": "The rank, 0-9, of a ticket run once its PR is open, and of iterate-pr. Default 2.",
+          "format": "uint8",
+          "maximum": 9,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "QueueConfig": {
+      "description": "`[queue]`: the milestone queue runner (#3495).\n\n```toml\n[queue]\nmax_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs\npoll_secs = 10  # the longest wait between polls; it polls sooner when something happens\nrecheck_after_seconds = 90  # a held ticket that changed is checked again once unchanged this long\nmin_free_disk_gb = 20  # below this, on the worktrees' or the temp folder's disk, nothing new starts (#4449)\nstall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)\n\n[queue.pools]\ncompute = 2    # builds and test suites (#4189); 2 places when unset\nsimulator = 1\n\n[queue.priority]   # who gets the next free place (#4227): see [`PriorityConfig`]\nmerge = 0\nprepare = 1\nreview = 2\nimplement = 3\nmax_wait = \"30m\"\n\n[[queue.pool_assignments]]\nworkflow = \"review-pr\"\npool = \"agent\"\n```",
+      "properties": {
+        "agent_minutes": {
+          "default": 15,
+          "description": "How long a request may wait in an agent's hands (#4473): the minutes from when it began to\nwait, unless a `queue fixing` mark lasts longer, and the minutes after an agent's `queue\nwait` returned while the agent counts as watching still. Then the person is told. 0 is\nread as 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_concurrent": {
+          "default": 1,
+          "description": "Most agent steps of queued ticket runs going at once. A run gives its slot back between its\nagent steps and while it waits at a human gate, and waits for a free one when it needs it\nagain. `0` is treated as `1`. The runner reads it when it starts.\n`conductor queue pool set agent <n>` changes the size live (#4038), and wins over this one\nuntil it is reset.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_free_disk_gb": {
+          "default": 20,
+          "description": "The least free space, in whole GB, on the file system of `[general] workspace_root` and on\nthat of the runner's temp folder (#4449). Below it on either one the runner starts no new\nticket run and gives no new `compute` place; what runs goes on, and it starts again by\nitself once there is room. `0` turns it off. A failed reading is logged and holds nothing.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "poll_secs": {
+          "default": 10,
+          "description": "The longest wait, in seconds, between the runner's polls. The runner polls sooner, at most\nevery half second, when something is written that can let work start: a run ends, a place\nis given back, a gate is answered (#4130). This covers what has no event: leases and time\nlimits that run out, usage holds that end by themselves.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pool_assignments": {
+          "description": "`[[queue.pool_assignments]]`: which pool a workflow's runs take their places in (#4086),\ninstead of the built-in one. Each entry has a `workflow` (or `*`), a `pool` (or `none`),\nand maybe a `repo` and `runs` (`outside` when left out, `queue` or `all`). Read when a\nprocess starts; `conductor queue pool assign` changes one live and wins over this.",
+          "items": {
+            "$ref": "#/definitions/AssignmentConfig"
+          },
+          "type": "array"
+        },
+        "pools": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "`[queue.pools]`: how many places each pool has that a repo's steps take turns in\n(`[step_pools]` in its `pipeline.toml`, #4094). A pool without a size has one place, except\n`compute`, which always exists and has 2 (#4189), and `0` is treated as `1`. The runner\nreads it when it starts, and `conductor queue pool set` changes a size live (#4038). The\nqueue's own pools (`agent`, `check`, `merge`) are refused; `compute` may be sized here.",
+          "type": "object"
+        },
+        "priority": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PriorityConfig"
+            }
+          ],
+          "description": "`[queue.priority]`: the rank of each stage among a pool's waiters, and `max_wait` (#4227).\nA repo's `[repos.<slug>.queue.priority]` overrides it key by key."
+        },
+        "recheck_after_seconds": {
+          "default": 90,
+          "description": "How long, in seconds, a held (not ready) ticket that changed must stay unchanged before\nits check runs again (#4005). Each change seen in that time starts it over, so a burst of\nedits gets one check. `0` checks it again at once, and more than a year counts as a year.\nA person's check-again isn't delayed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stall_default_minutes": {
+          "default": 45,
+          "description": "The limit of a step with too little history.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stall_floor_minutes": {
+          "default": 10,
+          "description": "A step's limit is never below this. An agent step past its limit that made no progress for\nthis long is `stalled`, and so is a script step that reported progress and then printed\nnothing for this long (#4123).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stall_margin": {
+          "default": 2.0,
+          "description": "A running step is `slow` once it takes longer than the p95 of its recent runs times this\n(#4003, [`crate::workflow::step_delay`]).",
+          "format": "double",
+          "minimum": 1.0,
+          "type": "number"
+        },
+        "stall_max_samples": {
+          "default": 50,
+          "description": "At most this many of a step's latest runs count.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stall_min_samples": {
+          "default": 20,
+          "description": "With fewer runs than this in its repo, a step is compared with its runs in all repos; with\nfewer there too, `stall_default_minutes` applies. At most `stall_max_samples`, a rule the\nreader checks.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stall_repeat_minutes": {
+          "default": 30,
+          "description": "`queue wait` reports a step that stays stalled again after this long.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "stall_window_days": {
+          "default": 90,
+          "description": "Only runs that started in this many days count toward a step's usual time.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "watch_modes": {
+          "additionalProperties": {
+            "$ref": "#/definitions/WatchModeTable"
+          },
+          "description": "`[queue.watch_modes.<name>]`: the owner's changes to the built-in watch modes (`day`,\n`night`) and modes of their own (#3999). A built-in keeps its values for the keys a table\nleaves out, and a new mode takes `off`'s. `off` can't be changed. Which mode is in force is\nstored in the database (`conductor queue watch-mode`).\n\nA table may also set `notify` (#4473): what a person is told of while the mode is in force\n(`unhandled`, the default, `all` or `none`).",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "RepoQueueSettings": {
+      "description": "`[repos.<slug>.queue]`.",
+      "properties": {
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PriorityConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[repos.<slug>.queue.priority]`: the ranks of this repo's pool waiters (#4227), key by key\nover `[queue.priority]`."
+        }
+      },
+      "type": "object"
+    },
+    "RepoUserSettings": {
+      "description": "`[repos.<slug>]` in `~/.conductor/config.toml`: settings the user makes for one\nregistered repo. A repo can't set these itself.\n\n```toml\n[repos.ios-app]\ntrust_hooks = true\nisolate_agents = false\nshort_agent_cache = false\nqueue_check = false\nstart_during_merges = true\nticket_prefixes = [\"ABC\"]\n\n[repos.conductor-ai.models]\nimplement = \"claude-opus-5-5\"\n\n[repos.ios-app.queue.priority]  # only the keys set here; the others come from [queue.priority]\nreview = 1\nmax_wait = \"10m\"\n```",
+      "properties": {
+        "isolate_agents": {
+          "description": "Whether this repo's agent runs are launched isolated from the user's Claude setup (no\nMCP servers, user plugins, user settings or auto-memory, #3729). Unset: the repo's\n`.conductor/pipeline.toml` `[agents] isolate` decides, and isolation is on when that\nis unset too. Set here, it wins over `pipeline.toml`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "models": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "`[repos.<slug>.models]`: per-agent model overrides (agent name → model) for local\nexperiments that shouldn't be committed. They win over the repo's\n`.conductor/pipeline.toml` `[models]`; a run-level model wins over both (#3646).",
+          "type": "object"
+        },
+        "queue": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepoQueueSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[repos.<slug>.queue]`: the queue's settings for this repo's items."
+        },
+        "queue_check": {
+          "description": "Whether the queue checks this repo's tickets are ready before it starts them (#3872,\n`docs/queue.md`). Unset or `true`: checked, unless `queue add --no-check`; `false`: never.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "short_agent_cache": {
+          "description": "Whether this repo's short workflow agent steps write the five-minute prompt cache\n(#3730). `false` puts every agent step on the one-hour cache; `true` lets the per-agent\nchoice (`[cache_ttl]`, `cache_ttl:` frontmatter, role) decide even when the repo's\n`.conductor/pipeline.toml` sets `[agents] short_cache = false`. Unset: `pipeline.toml`\ndecides, and the per-agent choice applies when that is unset too.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "start_during_merges": {
+          "description": "Whether the queue starts this repo's ready tickets while a merge into their base is\npending, and has `ticket-to-pr` merge the base before its verify (#4188, `docs/queue.md`\n\"Starting while a merge is pending\"). Off unless set to `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ticket_prefixes": {
+          "description": "Ticket prefixes of this repo's issue tracker, such as `[\"ABC\"]`. When the repo is\nprivate, `ABC-<n>` counts as one of its names, and text containing it is refused before\nit is posted to a public repo (#4176, `docs/private-names.md`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trust_hooks": {
+          "default": false,
+          "description": "Run the `[[notify.hooks]]` this repo commits to its default branch's\n`.conductor/config.toml`. Off unless set here.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "RunsChoice": {
+      "description": "`--runs`: which runs a command or a config entry is about. `all` is kept as one assignment of\neach kind.",
+      "enum": [
+        "queue",
+        "outside",
+        "all"
+      ],
+      "type": "string"
+    },
+    "RuntimeConfig": {
+      "description": "The schema of a `[runtimes.<name>]` table: the keys of [`RuntimeConfig`], which comes from\nrunkon-runtimes. Only its schema is used; the reader is `RuntimeConfig` itself, which ignores\nan unknown key, so this accepts one too.",
+      "properties": {
+        "api_key_env": {
+          "description": "For `\"api\"`: the name of the environment variable that holds the API key (never the key).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "args": {
+          "description": "For `\"cli\"`: arg template. `{{prompt}}` and `{{model}}` are substituted.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "binary": {
+          "description": "For `\"cli\"`: binary name (e.g. `\"gemini\"`). Must be on `PATH`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "For `\"script\"`: the shell command to run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_model": {
+          "description": "Default model ID passed as `{{model}}`. Overridden by agent frontmatter `model:`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Environment variables added to the spawned subprocess's environment; these win on\nconflict.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "prompt_env": {
+          "description": "For `\"script\"`: the name of the environment variable that carries the prompt to\n`command`. Defaults to `FLOW_PROMPT`. A shell variable name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt_via": {
+          "description": "For `\"cli\"`: how to pass the prompt, `\"arg\"` (default) or `\"stdin\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result_field": {
+          "description": "Dot-path into JSON stdout to extract the result text (e.g. `\"response\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported_models": {
+          "description": "When non-empty, agent frontmatter `model:` must be one of these values.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "token_fields": {
+          "description": "Dot-path into JSON stdout to extract the total token count.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "`\"cli\"`, `\"api\"`, `\"script\"` or `\"claude\"`. Defaults to `\"cli\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ServerConfig": {
+      "description": "`[server]` in `~/.conductor/config.toml`: the API server, which reads it when it starts. Until\n0.42 the section was `[web]` ([`refuse_old_server_section`]).\n\n```toml\n[server]\nhosts = [\"proxy.example.com\"]\ntailscale_hosts = false\nslow_request_ms = 500\n```",
+      "properties": {
+        "hosts": {
+          "description": "More host names under which the pool routes (`/api/pools`) answer, such as a proxy's or a\ncustom name. Always allowed: `localhost`, `127.0.0.1`, `[::1]`, the address the server is\nbound to and, unless `tailscale_hosts` is off, this machine's Tailscale name and tailnet\nIPs. A name or address as in a URL, without a scheme; with a port, only that port. Under\nanother name the routes answer 403, which keeps a web page that points its own domain at\nthis machine out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "slow_request_ms": {
+          "description": "A request that takes this many milliseconds or more is logged at `warn`, with its route,\nstatus, time, bytes and statements. Default 500. 0 is refused when the server starts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tailscale_hosts": {
+          "description": "Whether the server, when it starts, adds this machine's Tailscale MagicDNS name and\ntailnet IPs (from `tailscale status --json`) to the host names the pool routes answer\nunder. Default `true`. Without a working `tailscale` nothing is added.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SessionIdleNotificationConfig": {
+      "description": "`[notifications.session_idle]`: when an interactive session that finished a turn\nnotifies. Hooks choose `session.idle` with their own `on` filter; there is no\nseparate on/off switch.",
+      "properties": {
+        "delay_secs": {
+          "default": 30,
+          "description": "Seconds a session must stay idle before `session.idle` fires. `0` fires immediately.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "SessionsConfig": {
+      "description": "`[sessions]`: how `conductor session open` launches interactive sessions.\n\n```toml\n[sessions]\ntmux_session = \"work\"\nopener_template = \"Work on {{key}} ({{title}}). Read {{url}} first.\"\nresume_template = \"Check where things stand and continue.\"\n```\n\nTemplates use `{{var}}` placeholders: `key`, `title`, `url`, `source`, `branch`,\n`base`, `worktree_path`. A repo's `.conductor/config.toml` `[sessions]` overrides them.",
+      "properties": {
+        "opener_template": {
+          "description": "Start prompt for a fresh session on a worktree with a linked ticket.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resume_template": {
+          "description": "Prompt for a resumed session. Unset means no prompt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tmux_session": {
+          "default": "work",
+          "description": "Name of the tmux session that holds the launched windows.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "UsageConfig": {
+      "description": "`[usage]`: automatic probing for `conductor usage`.\n\n```toml\n[usage]\nprobe = true\nprobe_after_secs = 600\nenabled = true          # admission check before a run starts (#3491)\nfive_hour_max = 90.0\nseven_day_max = 95.0\nsize_runs = 10\ndefault_run_cost_usd = 5.0\ndefault_run_minutes = 60\n```",
+      "properties": {
+        "auto_resume": {
+          "default": false,
+          "description": "Resume a run that failed on a usage limit with a detached waiter after the\nwindow resets (#3492). Off by default.",
+          "type": "boolean"
+        },
+        "auto_resume_jitter_secs": {
+          "default": 60,
+          "description": "Random delay, up to this many seconds, added to the reset time before an\nautomatic resume.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_resume_max": {
+          "default": 3,
+          "description": "Most automatic resumes per run.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "default_run_cost_usd": {
+          "default": 5.0,
+          "description": "Run cost assumed when there is no history to size a run from.",
+          "format": "double",
+          "type": "number"
+        },
+        "default_run_minutes": {
+          "default": 60,
+          "description": "Run duration assumed when there is no history to size a run from.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Check that a run fits in the usage windows before it starts. `false`\nskips the check.",
+          "type": "boolean"
+        },
+        "five_hour_max": {
+          "default": 90.0,
+          "description": "Refuse a run whose projected 5-hour usage (percent) is over this.",
+          "format": "double",
+          "type": "number"
+        },
+        "probe": {
+          "default": true,
+          "description": "Run a minimal `claude -p` probe when the latest reading is older than\n`probe_after_secs`. `conductor usage --refresh` probes regardless.",
+          "type": "boolean"
+        },
+        "probe_after_secs": {
+          "default": 600,
+          "description": "Age in seconds after which a reading counts as stale.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seven_day_max": {
+          "default": 95.0,
+          "description": "Refuse a run when the 7-day usage estimate (percent) is over this.",
+          "format": "double",
+          "type": "number"
+        },
+        "size_runs": {
+          "default": 10,
+          "description": "How many recent completed runs of a workflow its size is the median of.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "WatchModeTable": {
+      "additionalProperties": false,
+      "description": "`[queue.watch_modes.<name>]` in config.toml: the keys of a [`ModeOverride`], and `notify`,\nwhich a repo's `[queue.agent]` doesn't have (#4473).",
+      "properties": {
+        "answer_gates": {
+          "description": "The kinds of gate an agent may approve or reject.",
+          "items": {
+            "$ref": "#/definitions/GateKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "answer_holds": {
+          "description": "Whether an agent may let a held item go on (`queue recheck`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cost_cap_usd": {
+          "description": "The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap\nwhen unset.",
+          "exclusiveMinimum": 0,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fix_attempts": {
+          "description": "How many `queue fixing` marks an agent may set on an item since it was queued.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fix_hours": {
+          "description": "The longest a mark an agent sets lasts, in hours.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "notify": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NotifyMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a person is told of while the mode is in force; `unhandled` when left out."
+        },
+        "retry": {
+          "description": "Whether an agent may start a failed item again (`queue retry`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WorkflowNotificationConfig": {
+      "properties": {
+        "on_failure": {
+          "default": true,
+          "type": "boolean"
+        },
+        "on_gate_ci": {
+          "default": false,
+          "type": "boolean"
+        },
+        "on_gate_human": {
+          "default": true,
+          "type": "boolean"
+        },
+        "on_gate_pr_review": {
+          "default": true,
+          "type": "boolean"
+        },
+        "on_stale": {
+          "default": true,
+          "description": "Fire a notification when a workflow step has been running longer than\n`general.stale_workflow_minutes`. Defaults to true.",
+          "type": "boolean"
+        },
+        "on_success": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "`~/.conductor/config.toml`: the settings of this machine's conductor, which every\nconductor binary reads (the CLI, the TUI, the MCP server and the API server). Every table\nis optional, and a key left out takes its default. `CONDUCTOR_HOME` moves the file with the\nrest of the conductor home.\n\nA table without a fixed list of keys accepts an unknown key, which conductor ignores; the\ntables that refuse one (`[queue.priority]`, `[queue.watch_modes.<name>]`) say so. Some rules\ngo across keys and stay in the reader, such as `[queue] stall_min_samples` at most\n`stall_max_samples` and the queue's own pools in `[queue.pools]`: `conductor` names the key\nwhen it reads the file. Its JSON Schema is `conductor pipeline schema config`.",
+  "properties": {
+    "agents": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AgentsConfig"
+        }
+      ],
+      "description": "`[agents]`: limits of every agent run."
+    },
+    "defaults": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/DefaultsConfig"
+        }
+      ],
+      "description": "`[defaults]`: the default branch and the worktree name prefixes."
+    },
+    "general": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GeneralConfig"
+        }
+      ],
+      "description": "`[general]`: workspaces, ticket sync, agent runs and the TUI's choices."
+    },
+    "github": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/GitHubSettings"
+        }
+      ],
+      "description": "`[github]`: GitHub App identities that post as a bot."
+    },
+    "notifications": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/NotificationConfig"
+        }
+      ],
+      "description": "`[notifications]`: idle notices, deep links and Apple push."
+    },
+    "notify": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/NotifyConfig"
+        }
+      ],
+      "description": "`[notify]`: the notification hooks, `[[notify.hooks]]` (see `docs/notification-hooks.md`)."
+    },
+    "queue": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/QueueConfig"
+        }
+      ],
+      "description": "`[queue]`: the milestone queue runner (#3495)."
+    },
+    "repos": {
+      "additionalProperties": {
+        "$ref": "#/definitions/RepoUserSettings"
+      },
+      "description": "`[repos.<slug>]`: the user's own per-repo settings, such as whether to run the\n`[[notify.hooks]]` a repo commits (see `docs/notification-hooks.md`).",
+      "type": "object"
+    },
+    "runtimes": {
+      "additionalProperties": {
+        "$ref": "#/definitions/RuntimeConfig"
+      },
+      "description": "`[runtimes.<name>]`: named runtime configurations for non-Claude agent runtimes (RFC\n007). The built-in \"claude\" runtime does not require an entry here.",
+      "type": "object"
+    },
+    "server": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServerConfig"
+        }
+      ],
+      "description": "`[server]`: the API server, `conductor server run`."
+    },
+    "sessions": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SessionsConfig"
+        }
+      ],
+      "description": "`[sessions]`: launching interactive Claude Code sessions in tmux (RFC 021)."
+    },
+    "usage": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/UsageConfig"
+        }
+      ],
+      "description": "`[usage]`: probing Claude's usage windows when the latest reading is stale (#3490)."
+    },
+    "web": {
+      "additionalProperties": false,
+      "deprecated": true,
+      "description": "Refused: the [web] section of conductor before 0.42 is now [server]. Move its settings there. An empty [web], or one with only [web.push], loads with a warning and can be removed.",
+      "properties": {
+        "push": {
+          "description": "No longer used: can be removed."
+        }
+      },
+      "type": "object"
+    }
+  },
+  "title": "~/.conductor/config.toml",
+  "type": "object"
+}

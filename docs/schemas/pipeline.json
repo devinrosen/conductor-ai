@@ -1,0 +1,713 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "resources",
+          "step_pools"
+        ]
+      }
+    }
+  ],
+  "definitions": {
+    "AcceptanceConfig": {
+      "additionalProperties": false,
+      "description": "`[acceptance]` in `pipeline.toml` (#4521). `wait-criterion-checks.sh` reads it from the PR's\nbase branch; conductor parses it here so that a bad value or an unknown key is refused like\nany other `pipeline.toml` error.",
+      "properties": {
+        "max_check_wait": {
+          "default": "30m",
+          "description": "`[acceptance] max_check_wait`: how long, in all, the acceptance check waits for the GitHub\nchecks its criteria depend on (a criterion `needs_check`), as `\"30m\"`. Unset means\n[`DEFAULT_MAX_CHECK_WAIT`]; `\"0s\"` doesn't wait, so each such criterion asks a person.\nAt most `\"45m\"`, a rule the reader checks.",
+          "pattern": "^[0-9]+[smh]$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AgentsConfig": {
+      "additionalProperties": false,
+      "description": "`[agents]` in `pipeline.toml` (#3729).",
+      "properties": {
+        "isolate": {
+          "default": true,
+          "description": "`[agents] isolate`: launch agent runs without the user's MCP servers, user plugins,\nuser settings and auto-memory. `true`, the default; `false` is the opt-out for a repo\nwhose agents need an MCP server or a user plugin. A TOML bool only.",
+          "type": "boolean"
+        },
+        "short_cache": {
+          "default": true,
+          "description": "`[agents] short_cache`: let short agent steps write the five-minute prompt cache\n(#3730). `true`, the default, lets each agent's `[cache_ttl]` entry, `cache_ttl:`\nfrontmatter or role decide; `false` puts every agent step on the one-hour cache. A TOML\nbool only.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BranchSuitesConfig": {
+      "additionalProperties": false,
+      "description": "`[queue.branch_suites]` (#4491). Validated by [`QueueConfig::validate`], so every value read\nthrough [`read_branch_suites`] is good.\n\n`merges_between_runs` and `runs_only_at_release = true` exclude each other, and one of them\nand `base_branch` are required: rules the reader checks.",
+      "properties": {
+        "base_branch": {
+          "description": "A glob over base branches, as `base` in `[[queue.hold_merge]]`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merges_between_runs": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WholeNumber"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "After how many of the queue's merges into the same base the suites run: a whole number,\nat least 1. Kept as written until validated, so the error names the key and the value."
+        },
+        "runs_only_at_release": {
+          "description": "`true` (#4594): the queue never starts a run by itself, because the repo's release runs\nthe suites. Instead of `merges_between_runs`; `false` or absent needs it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CacheTtl": {
+      "description": "A prompt-cache lifetime.",
+      "oneOf": [
+        {
+          "const": "5m",
+          "description": "Five minutes (`5m`), written with [`SHORT_CACHE_ENV`].",
+          "type": "string"
+        },
+        {
+          "const": "1h",
+          "description": "One hour (`1h`), Claude Code's default.",
+          "type": "string"
+        }
+      ]
+    },
+    "CiConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "pr_checks",
+              "runs_on_prs"
+            ]
+          }
+        }
+      ],
+      "description": "`[ci]` in `pipeline.toml` (#3812).",
+      "properties": {
+        "pr_checks": {
+          "default": true,
+          "deprecated": true,
+          "description": "Old name of `runs_on_prs`; still read. Don't set both.",
+          "type": "boolean"
+        },
+        "runs_on_prs": {
+          "default": true,
+          "description": "`[ci] runs_on_prs`: whether checks run on the repo's PRs. `true`, the default, makes\nverify-and-merge wait for them to register; with `false` it doesn't wait when none are\nreported. The scripts read it from the PR's base branch (`lib-pr-checks.sh`). A TOML\nbool only. `pr_checks` is its old name (#4605).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "DeclaredReviewer": {
+      "additionalProperties": false,
+      "description": "One `[[review.reviewers]]` entry. Both fields default, so that [`validate_reviewers`] reports\na missing one with the entry's number and agent, which serde's own error can't name.\n\n`agent` (named `review-<name>`) and a non-empty `paths` are required: rules the reader checks.",
+      "properties": {
+        "agent": {
+          "default": "",
+          "description": "The reviewer agent, `review-<name>`. Also its step name.",
+          "type": "string"
+        },
+        "paths": {
+          "default": [],
+          "description": "Globs on the repo-relative path, matched by `path_glob_matches` as in `[[test_when]]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "FinishOnApproveRule": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "base",
+              "base_branch"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "base_branch"
+              ]
+            },
+            {
+              "required": [
+                "base"
+              ]
+            }
+          ]
+        }
+      ],
+      "description": "One `[[queue.finish_on_approve]]` rule (#4076). It matches as a [`HoldMergeRule`] does.",
+      "properties": {
+        "base": {
+          "deprecated": true,
+          "description": "Old name of `base_branch`; still read. Don't set both.",
+          "type": "string"
+        },
+        "base_branch": {
+          "description": "`base_branch`: a glob over the item's base branch, as in [`HoldMergeRule::base_branch`].\n`base` is its old name (#4605).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the queue doesn't merge it, shown on the handed-off item: \"QA merges MOB ticket PRs\nafter TestFlight testing\".",
+          "type": "string"
+        },
+        "source_type": {
+          "description": "The ticket tracker: `github`, `jira`, … `None` matches any tracker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow": {
+          "description": "The workflow to run on the item's worktree before it is handed off. None when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "GateKind": {
+      "description": "The kinds of gate a mode may let an agent answer.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "A plan's approval.",
+          "type": "string"
+        },
+        {
+          "const": "review_stop",
+          "description": "An iterate-pr review stop or pushback.",
+          "type": "string"
+        },
+        {
+          "const": "pipeline",
+          "description": "A review withheld because the PR changes the pipeline: a merge's sign-off.",
+          "type": "string"
+        },
+        {
+          "const": "removed_tests",
+          "description": "A merge gate, or a review stop, for removed or changed tests.",
+          "type": "string"
+        }
+      ]
+    },
+    "HoldMergeRule": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "base",
+              "base_branch"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "base_branch"
+              ]
+            },
+            {
+              "required": [
+                "base"
+              ]
+            }
+          ]
+        }
+      ],
+      "description": "One `[[queue.hold_merge]]` rule. An item matches when its ticket's tracker is `source_type`\n(any tracker when unset) and its base branch matches the `base_branch` glob.",
+      "properties": {
+        "base": {
+          "deprecated": true,
+          "description": "Old name of `base_branch`; still read. Don't set both.",
+          "type": "string"
+        },
+        "base_branch": {
+          "description": "`base_branch`: a glob over the item's base branch: `*` is any run of characters\n(including `/`), `?` is one character, anything else is literal. `base` is its old name\n(#4605), read through [`super::setting_names`].",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the queue doesn't merge it, shown on the held item: \"QA merges this PR\".",
+          "type": "string"
+        },
+        "source_type": {
+          "description": "The ticket tracker: `github`, `jira`, … `None` matches any tracker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ModeOverride": {
+      "additionalProperties": false,
+      "description": "A table of keys, each optional: `[queue.watch_modes.<name>]` in config.toml, or `[queue.agent]`\nin a repo's pipeline.toml. A key left out keeps the value it is laid over.",
+      "properties": {
+        "answer_gates": {
+          "description": "The kinds of gate an agent may approve or reject.",
+          "items": {
+            "$ref": "#/definitions/GateKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "answer_holds": {
+          "description": "Whether an agent may let a held item go on (`queue recheck`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cost_cap_usd": {
+          "description": "The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap\nwhen unset.",
+          "exclusiveMinimum": 0,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fix_attempts": {
+          "description": "How many `queue fixing` marks an agent may set on an item since it was queued.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fix_hours": {
+          "description": "The longest a mark an agent sets lasts, in hours.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retry": {
+          "description": "Whether an agent may start a failed item again (`queue retry`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PrBodyConfig": {
+      "additionalProperties": false,
+      "description": "`[pr_body]` in `pipeline.toml`: the PR description the pipeline writes.",
+      "properties": {
+        "workflow_diagrams": {
+          "default": true,
+          "description": "`[pr_body] workflow_diagrams`: whether the PR description gets a `## Workflow\ndiagrams` section for the workflows and templates the PR changes. `true`, the default,\nadds it; `false` leaves it out. `workflow-diagrams.sh` reads it from the working tree.\nA TOML bool only.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "QueueConfig": {
+      "additionalProperties": false,
+      "description": "`[queue]` in `pipeline.toml`.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModeOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[queue.agent]`: the most that any watch mode may let an agent do with this repo's queue\nitems (#3999). Read from the registered checkout ([`read_agent_policy`]). Without it an\nagent may do nothing here."
+        },
+        "branch_suites": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BranchSuitesConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[queue.branch_suites]`: run the device suites on the base branch after every so many of\nthe queue's merges into it (#4491). Off when absent. Read from the registered checkout at\neach decision ([`read_branch_suites`])."
+        },
+        "finish_on_approve": {
+          "description": "`[[queue.finish_on_approve]]`: the PRs whose queue work ends at the approved review, as a\nperson merges them later (#4076).",
+          "items": {
+            "$ref": "#/definitions/FinishOnApproveRule"
+          },
+          "type": "array"
+        },
+        "give_back_slot_after": {
+          "description": "`give_back_slot_after = \"2m\"`: an agent step gives its agent-pool place back while every\nopen tool call of its agent has run longer than this. Off when unset. At least\n[`MIN_GIVE_BACK_SLOT_AFTER`] (`\"10s\"`), a rule the reader checks.",
+          "pattern": "^[0-9]+[smh]$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hold_merge": {
+          "description": "`[[queue.hold_merge]]`: the PRs the queue must not merge, because a person does.",
+          "items": {
+            "$ref": "#/definitions/HoldMergeRule"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ReleaseConfig": {
+      "additionalProperties": false,
+      "description": "`[release]` in `pipeline.toml` (#3842): the plain values the pipeline base's `release`\nworkflow reads. The scripts read the table from the release branch\n(`lib-release-config.sh`); conductor parses it here so that a bad value or an unknown key\nis refused like any other `pipeline.toml` error.",
+      "properties": {
+        "after_merge": {
+          "default": [],
+          "description": "`[release] after_merge`: the steps left to do by hand after the merge, printed by the\nlast step, with `{version}` replaced.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "check_before_merge": {
+          "description": "`[release] check_before_merge`: what a person must check before approving, shown at\nthe gate. Unset: \"the notes and the test results\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merge_method": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ReleaseMergeMethod"
+            }
+          ],
+          "default": "rebase",
+          "description": "`[release] merge_method`: how the base `release-merge` merges the release PR."
+        },
+        "milestone": {
+          "default": "{version}",
+          "description": "`[release] milestone`: the GitHub milestone title whose issues must all be closed, with\n`{version}` replaced by the release's version. Unset means `\"{version}\"`; `\"\"` skips the\nmilestone check (a repo that tracks releases elsewhere, such as Jira).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": "v{version}",
+          "description": "`[release] tag`: the tag a release ships with, with `{version}` replaced. Unset means\n`\"v{version}\"`. The queue reads it from the repo's registered checkout to tell that a\nrelease has shipped (#4476); a repo that tags per crate names one crate's tag, such as\n`\"runkon-flow-v{version}\"`. It must contain `{version}`, a rule the reader checks.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReleaseMergeMethod": {
+      "description": "`[release] merge_method`: rebase (the default), squash or merge.",
+      "oneOf": [
+        {
+          "const": "rebase",
+          "description": "Rebase the release branch onto the base: each commit lands as it is.",
+          "type": "string"
+        },
+        {
+          "const": "squash",
+          "description": "One squashed commit.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "A merge commit.",
+          "type": "string"
+        }
+      ]
+    },
+    "RereviewAfterConflict": {
+      "description": "`[review] rereview_after_conflict`: the scope of the re-review after a base conflict was\nresolved (#4211), read by `check-pr-ready.sh` through `lib-review-delivery.sh`.",
+      "oneOf": [
+        {
+          "const": "resolution",
+          "description": "The resolution and the PR's files the base changed, since the last review.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "The whole PR.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReviewConfig": {
+      "additionalProperties": false,
+      "description": "`[review]` in `pipeline.toml`.",
+      "properties": {
+        "coverage": {
+          "default": true,
+          "description": "`[review] coverage`: whether the review body has the `**Scope:**` line (#3665). `true` when\nunset. `submit-review.sh` reads it. A TOML bool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "delivery": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ReviewDelivery"
+            }
+          ],
+          "default": "review",
+          "description": "`[review] delivery`: how `submit-review.sh` posts the review, `review` (the default) or\n`comment`."
+        },
+        "rereview_after_conflict": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RereviewAfterConflict"
+            }
+          ],
+          "default": "resolution",
+          "description": "`[review] rereview_after_conflict`: what the review after an agent resolved a base\nconflict covers in `verify-and-merge` (#4211). `resolution`, the default, reviews only\nwhat changed since the last review in the PR's files; `full` reviews the whole PR."
+        },
+        "reviewers": {
+          "description": "`[[review.reviewers]]`: the paths that trigger each reviewer called from the repo's\n`hook-reviewers` workflow (#3899).",
+          "items": {
+            "$ref": "#/definitions/DeclaredReviewer"
+          },
+          "type": "array"
+        },
+        "since_last_review": {
+          "default": true,
+          "description": "`[review] since_last_review`: whether the review body says how each blocking finding of the\nprevious round ended (#3665). `true` when unset. `submit-review.sh` reads it. A TOML bool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "skipped_reviewers": {
+          "default": true,
+          "description": "`[review] skipped_reviewers`: whether the review body has the \"Skipped reviewers\" section\nand the partial / Incomplete heading (#3665). `true` when unset. `submit-review.sh` reads\nit; conductor only accepts it. A TOML bool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "warnings_block": {
+          "default": true,
+          "description": "`[review] warnings_block`: whether warning findings block approval (#3722). `true`, the\ndefault, keeps them blocking; with `false`, `aggregate-reviews.sh` lists them as not\nblocking and only critical findings stop the review from approving. A TOML bool only.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ReviewDelivery": {
+      "description": "`[review] delivery`: a formal PR review (the default) or a marked PR issue comment, for a\nrepo whose reviews are posted under the PR author's own identity, where GitHub refuses an\napproval or a change request.",
+      "oneOf": [
+        {
+          "const": "review",
+          "description": "A formal PR review, which approves or requests changes.",
+          "type": "string"
+        },
+        {
+          "const": "comment",
+          "description": "A marked PR issue comment.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScriptsConfig": {
+      "additionalProperties": false,
+      "description": "`[scripts]` in `pipeline.toml` (#4162).",
+      "properties": {
+        "extensions": {
+          "default": [],
+          "description": "`[scripts] extensions`: endings added to runkon's default list, without the dot.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "WholeNumber": {
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "description": "`.conductor/pipeline.toml`: the pipeline base version a repo pins, and the repo's pipeline\nsettings. Every table is optional; `base` is required unless the file has a settings table.\nIts JSON Schema (`settings_schema`) is made from this type.",
+  "properties": {
+    "acceptance": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AcceptanceConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[acceptance]`: the acceptance check's settings, such as how long it waits for a check a\ncriterion depends on (#4521)."
+    },
+    "agents": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AgentsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[agents]`: how agent runs are launched (#3729)."
+    },
+    "base": {
+      "description": "The pipeline base version the repo pins, `X.Y.Z` (digits only), such as `\"0.48.0\"`.\n`conductor pipeline bump` moves it. Required unless the file has a settings table.",
+      "pattern": "^[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cache_ttl": {
+      "additionalProperties": {
+        "$ref": "#/definitions/CacheTtl"
+      },
+      "description": "`[cache_ttl]`: per-agent prompt-cache lifetime, agent name → `\"5m\"` or `\"1h\"` (#3730).\nThe keys are agent names, so any key is allowed inside the table.",
+      "type": "object"
+    },
+    "ci": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CiConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[ci]`: whether the repo's PRs run any CI (#3812)."
+    },
+    "models": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Per-agent model overrides: agent name → model (#3646). The keys are agent names, so\nany key is allowed inside the table.",
+      "type": "object"
+    },
+    "pr_body": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PrBodyConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[pr_body]`: what the PR description the pipeline writes has."
+    },
+    "queue": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/QueueConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[queue]`: the milestone queue's settings, such as merges a person makes (#3920)."
+    },
+    "release": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReleaseConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[release]`: the `release` workflow's settings (#3842)."
+    },
+    "resources": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "deprecated": true,
+      "description": "Old name of `step_pools`; still read. Don't set both.",
+      "type": "object"
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReviewConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[review]`: how the review swarm's verdict reaches the PR (#3626), whether warning\nfindings block it (#3722) and which paths trigger the repo's own reviewers (#3899)."
+    },
+    "scripts": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ScriptsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`[scripts]`: the script endings the repo adds (#4162)."
+    },
+    "step_pools": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "`[step_pools]`: the pool a script step takes a place in, step name → pool (#4094). The\nkeys are step names, so any key is allowed inside the table. `[resources]` is its old\nname (#4605).",
+      "type": "object"
+    }
+  },
+  "title": ".conductor/pipeline.toml",
+  "type": "object"
+}

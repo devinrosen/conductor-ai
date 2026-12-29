@@ -2682,6 +2682,30 @@ pub enum PipelineCommands {
     ///
     /// Reads no database and no config, and creates nothing.
     SchemaVersions {},
+    /// Print the JSON Schema of a settings file, as this conductor reads it (#4425).
+    ///
+    /// `pipeline` is .conductor/pipeline.toml, `verify` .conductor/verify.toml and `config`
+    /// ~/.conductor/config.toml. An editor that reads a `#:schema` first line (Taplo and the
+    /// extensions built on it) completes and checks the file with it. The same schemas are
+    /// committed in conductor-ai's docs/schemas/.
+    ///
+    /// Reads no settings file, no database and no config, so it never prints a value from one.
+    Schema {
+        /// The settings file
+        #[arg(value_enum)]
+        file: SchemaFileArg,
+    },
+}
+
+/// The settings file whose schema `pipeline schema` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SchemaFileArg {
+    /// .conductor/pipeline.toml
+    Pipeline,
+    /// .conductor/verify.toml
+    Verify,
+    /// ~/.conductor/config.toml
+    Config,
 }
 
 /// The output of `workflow diagram`.

@@ -228,6 +228,9 @@ impl PoolRanking for TableRanking {
     }
 }
 
+/// The JSON Schema pattern of what [`parse_max_wait`] accepts. Change the two together.
+pub const MAX_WAIT_PATTERN: &str = r"^(0|[0-9]+[smh])$";
+
 /// A `max_wait` setting: `"0"` (no move-up, `None`) or a whole number with `s`, `m` or `h`.
 /// `Err` with the setting when it is neither.
 pub fn parse_max_wait(value: &str) -> std::result::Result<Option<Duration>, String> {
@@ -439,6 +442,21 @@ mod tests {
         assert_eq!(parse_max_wait("0m"), Ok(None));
         for bad in ["", "30", "1.5h", "30 m", "2d", "-1m"] {
             assert_eq!(parse_max_wait(bad), Err(bad.to_string()));
+        }
+    }
+
+    /// `MAX_WAIT_PATTERN` (the schema) and `parse_max_wait` (the reader) accept the same strings.
+    #[test]
+    fn the_max_wait_pattern_matches_what_parse_max_wait_accepts() {
+        let pattern = regex_lite::Regex::new(MAX_WAIT_PATTERN).unwrap();
+        for s in [
+            "0", "0m", "30m", "90s", "1h", "", "30", "1.5h", "30 m", "2d", "-1m",
+        ] {
+            assert_eq!(
+                pattern.is_match(s),
+                parse_max_wait(s).is_ok(),
+                "{s:?}: pattern and parser differ"
+            );
         }
     }
 
