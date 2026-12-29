@@ -9,7 +9,6 @@ use rusqlite::Connection;
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::github::IssueStartFacts;
 use crate::queue::base_check::{self, ThreadCheck};
 use crate::queue::conflict_wait::{self, TrialMerge};
 use crate::queue::follow_up::PendingCheck;
@@ -114,10 +113,6 @@ pub trait QueueLauncher: Send + Sync {
     /// The fingerprint ([`crate::queue::check::fingerprint`]) of `item`'s ticket as its tracker
     /// has it now.
     fn ticket_fingerprint(&self, repo: &Repo, item: &QueueItem) -> Result<String>;
-
-    /// The labels, author and text of `item`'s GitHub issue now (#4600), which decide whether it
-    /// is held before it starts ([`crate::queue::start_hold`]).
-    fn ticket_start_facts(&self, repo: &Repo, item: &QueueItem) -> Result<IssueStartFacts>;
 
     /// Fetch `branch` from `origin` before a fingerprint is read (#4011). A warning when it
     /// failed.

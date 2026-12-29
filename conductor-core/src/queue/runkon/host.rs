@@ -309,6 +309,8 @@ pub(super) struct HostState {
     settling: HashMap<ItemId, Settling>,
     /// The parked tickets read again in this poll.
     rereads: usize,
+    /// The tickets whose labels and author were read from GitHub in this poll (#4600).
+    start_reads_made: usize,
     base_fetched: HashMap<(String, String), DateTime<Utc>>,
     checkout_synced: HashMap<String, DateTime<Utc>>,
     blockers_input_missing_logged: HashSet<String>,
@@ -392,6 +394,18 @@ struct StartRead {
     /// Why the last read failed; `None` when it succeeded.
     failed: Option<String>,
 }
+
+/// What a [`StartRead`] says of a ticket.
+struct StartJudgement {
+    holds: Vec<start_hold::TicketHold>,
+    /// Why the read failed, when it did.
+    failed: Option<String>,
+}
+
+/// How many tickets' labels and authors the runner reads from GitHub in one poll (#4600). A
+/// ticket past it waits for the next poll, so that a long queue doesn't start dozens of `gh`
+/// calls in one.
+pub(super) const MAX_START_READS_PER_TICK: usize = 10;
 
 /// How long a PR head that was read is used before it is read again, because a push to the
 /// branch moves it without any change the queue sees.
@@ -832,6 +846,7 @@ impl ConductorQueueHost {
             state.merge_admitted.clear();
             state.admitted.clear();
             state.rereads = 0;
+            state.start_reads_made = 0;
             // The trials of heads the last poll used are kept (#4587).
             let used = std::mem::take(&mut state.heads_used);
             let heads: HashSet<String> = state
@@ -2636,7 +2651,14 @@ impl ConductorQueueHost {
     /// author isn't trusted. Only a GitHub ticket of an item that hasn't started is held, before
     /// its check or its ticket run. Its labels and author are read every [`READINESS_EVERY`]
     /// while it waits, and every [`CHECK_REFRESH_EVERY`], or when a sync saw the ticket, while it
-    /// is held. The holds found are written to the payload when they change.
+    /// is held, at most [`MAX_START_READS_PER_TICK`] tickets per poll: one past that waits for
+    /// the next poll, as an unread ticket never starts. A ticket a person approved is read again
+    /// in the poll that would start it, so that the approval is checked against the text of that
+    /// moment. The holds found are written to the payload when they change.
+    ///
+    /// The issue is read with the REST call of [`MergeLookup::issue_start_facts`] and not with
+    /// the ready check's `gh issue view`, which has no `authorAssociation`; the check's own read
+    /// shares the parsing of labels and the author's login (`crate::github`).
     ///
     /// A ticket that was never read, or whose holds just ended, doesn't start in this poll: it
     /// starts at the next, so that runkon claims what was written. A failed read never lets a
@@ -2651,11 +2673,19 @@ impl ConductorQueueHost {
         if item.is_parked() || !before_start(item) {
             return Ok(None);
         }
-        let source = crate::queue::retry::ticket_source_type(conn, view).map_err(host_error)?;
-        if source.as_deref() != Some("github") {
-            return Ok(None);
+        // A read is kept only of a GitHub ticket, so one that has it needs no lookup of its source.
+        if !self.state().start_reads.contains_key(&item.id) {
+            let source = crate::queue::retry::ticket_source_type(conn, view).map_err(host_error)?;
+            if source.as_deref() != Some("github") {
+                return Ok(None);
+            }
         }
-        let stored = item.payload.start_holds().to_vec();
+        let stored = item.payload.start_holds();
+        let approval = item
+            .payload
+            .start_hold
+            .as_ref()
+            .and_then(|r| r.approval.as_ref());
         let every = if stored.is_empty() {
             READINESS_EVERY
         } else {
@@ -2663,18 +2693,42 @@ impl ConductorQueueHost {
         };
         let every = chrono::Duration::seconds(every.as_secs() as i64);
         let synced = check::ticket_synced_at(conn, &item.payload.ticket_id).map_err(host_error)?;
-        let known = self.state().start_reads.get(&item.id).cloned();
-        let fresh = known
-            .as_ref()
+        // Judged on a borrow of the kept read: its text is copied only when a new read replaces it.
+        let kept = self
+            .state()
+            .start_reads
+            .get(&item.id)
             .filter(|read| read.synced == synced && now - read.at < every)
-            .cloned();
-        let read = match fresh {
-            Some(read) => read,
+            .map(|read| (self.judge_start_read(read, stored, approval), read.at))
+            // The approval is for the text of the moment it starts: a ticket it would let
+            // start is read once more in this poll.
+            .filter(|(judged, at)| !(judged.holds.is_empty() && approval.is_some() && *at < now))
+            .map(|(judged, _)| judged);
+        let judged = match kept {
+            Some(judged) => judged,
             None => {
+                {
+                    let mut state = self.state();
+                    if state.start_reads_made >= MAX_START_READS_PER_TICK {
+                        return Ok(Some("its ticket is read in a later poll".into()));
+                    }
+                    state.start_reads_made += 1;
+                }
                 let asked = self
                     .repo(conn, &view.repo_id)
-                    .and_then(|repo| self.launcher.ticket_start_facts(&repo, view));
-                let earlier = known.and_then(|k| k.facts);
+                    .and_then(|repo| {
+                        self.with_lookup(|l| l.issue_start_facts(&repo, &item.ticket_source_id))
+                    })
+                    .and_then(|facts| {
+                        facts.ok_or_else(|| {
+                            ConductorError::TicketSync("GitHub isn't asked for it".into())
+                        })
+                    });
+                let earlier = self
+                    .state()
+                    .start_reads
+                    .remove(&item.id)
+                    .and_then(|k| k.facts);
                 let read = match asked {
                     Ok(facts) => StartRead {
                         at: now,
@@ -2695,40 +2749,50 @@ impl ConductorQueueHost {
                         }
                     }
                 };
-                self.state().start_reads.insert(item.id, read.clone());
-                read
+                let judged = self.judge_start_read(&read, stored, approval);
+                self.state().start_reads.insert(item.id, read);
+                judged
             }
         };
-        let approval = item
-            .payload
-            .start_hold
-            .as_ref()
-            .and_then(|r| r.approval.as_ref());
+        let StartJudgement { holds, failed } = judged;
+        if holds != stored {
+            self.edit(&item.id, |payload| {
+                StartHoldRecord::set_holds(&mut payload.start_hold, &holds);
+            })?;
+        }
+        if let Some(reason) = start_hold::reason(&holds) {
+            // The cause of a failed read is shown with the hold it left.
+            return Ok(Some(match &failed {
+                Some(failed) => format!("{reason}: {failed}"),
+                None => reason,
+            }));
+        }
+        if let Some(failed) = &failed {
+            return Ok(Some(format!("its ticket couldn't be read: {failed}")));
+        }
+        Ok((holds != stored).then(|| "its ticket was read; it starts at the next poll".into()))
+    }
+
+    /// The holds `read` gives a ticket that has `stored` and `approval`.
+    fn judge_start_read(
+        &self,
+        read: &StartRead,
+        stored: &[start_hold::TicketHold],
+        approval: Option<&start_hold::StartApproval>,
+    ) -> StartJudgement {
         let holds = match (&read.facts, &read.failed) {
             (Some(facts), None) => {
                 start_hold::evaluate(facts, &self.config.queue.trusted_authors, approval)
             }
             // Read before, but not now: the holds stay as they were.
-            (Some(_), Some(_)) => stored.clone(),
+            (Some(_), Some(_)) => stored.to_vec(),
             // Never read: its author couldn't be read.
-            (None, _) => start_hold::unread(&stored),
+            (None, _) => start_hold::unread(stored),
         };
-        if holds != stored {
-            self.edit(&item.id, |payload| {
-                let record = payload.start_hold.get_or_insert_with(Default::default);
-                record.holds = holds.clone();
-                if *record == StartHoldRecord::default() {
-                    payload.start_hold = None;
-                }
-            })?;
+        StartJudgement {
+            holds,
+            failed: read.failed.clone(),
         }
-        if let Some(reason) = start_hold::reason(&holds) {
-            return Ok(Some(reason));
-        }
-        if let Some(failed) = &read.failed {
-            return Ok(Some(format!("its ticket couldn't be read: {failed}")));
-        }
-        Ok((holds != stored).then(|| "its ticket was read; it starts at the next poll".into()))
     }
 
     fn merge_order(&self, conn: &Connection, item: &RunkonItem) -> HostResult<Option<String>> {

@@ -1377,16 +1377,34 @@ pub fn add_to_queue(
 /// Read the labels and author of each added GitHub ticket (#4600), store the holds they give, so
 /// that `queue status` shows them before the runner's first poll, and tell in `report` which
 /// tickets will be held, and why. A failed read is logged and noted nowhere: the runner holds
-/// such a ticket until it can read it.
+/// such a ticket until it can read it. The repo and the tickets' sources are read once for the
+/// whole add; each GitHub ticket is one read of its issue.
 pub fn note_start_holds(
     conn: &Connection,
     config: &Config,
     lookup: &dyn MergeLookup,
     report: &mut AddReport,
 ) {
+    let Some(first) = report.added.first() else {
+        return;
+    };
+    let (repo, sources) = match start_hold_inputs(conn, config, &report.added, &first.repo_id) {
+        Ok(inputs) => inputs,
+        Err(e) => {
+            tracing::warn!("queue: reading the repo of the added tickets: {e}");
+            return;
+        }
+    };
+    // Without a GitHub remote nothing can be read now; the runner holds them until it can.
+    if crate::github::parse_github_remote(&repo.remote_url).is_none() {
+        return;
+    }
     let mut held = Vec::new();
     for item in &mut report.added {
-        match note_start_hold(conn, config, lookup, item) {
+        if sources.get(&item.ticket_id).map(String::as_str) != Some("github") {
+            continue;
+        }
+        match note_start_hold(conn, config, lookup, &repo, item) {
             Ok(Some(reason)) => held.push(Skipped {
                 ticket: item.label(),
                 reason,
@@ -1401,23 +1419,28 @@ pub fn note_start_holds(
     report.will_be_held = held;
 }
 
-/// [`note_start_holds`] for one added `item`, which is shown again as it is stored. Why it will be
-/// held, or `None` when it won't be or GitHub wasn't asked.
+/// The repo `repo_id` and the source of each of `items`' tickets, each in one query.
+fn start_hold_inputs(
+    conn: &Connection,
+    config: &Config,
+    items: &[QueueItem],
+    repo_id: &str,
+) -> Result<(Repo, HashMap<String, String>)> {
+    let repo = RepoManager::new(conn, config).get_by_id(repo_id)?;
+    let ids: Vec<&str> = items.iter().map(|i| i.ticket_id.as_str()).collect();
+    Ok((repo, retry::ticket_source_types(conn, &ids)?))
+}
+
+/// [`note_start_holds`] for one added GitHub `item` of `repo`, which is shown again as it is
+/// stored. Why it will be held, or `None` when it won't be or GitHub wasn't asked.
 fn note_start_hold(
     conn: &Connection,
     config: &Config,
     lookup: &dyn MergeLookup,
+    repo: &Repo,
     item: &mut QueueItem,
 ) -> Result<Option<String>> {
-    if retry::ticket_source_type(conn, item)?.as_deref() != Some("github") {
-        return Ok(None);
-    }
-    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-    // Without a GitHub remote nothing can be read now; the runner holds it until it can.
-    if crate::github::parse_github_remote(&repo.remote_url).is_none() {
-        return Ok(None);
-    }
-    let Some(facts) = lookup.issue_start_facts(&repo, &item.ticket_source_id)? else {
+    let Some(facts) = lookup.issue_start_facts(repo, &item.ticket_source_id)? else {
         return Ok(None);
     };
     let holds = start_hold::evaluate(&facts, &config.queue.trusted_authors, None);
@@ -1426,11 +1449,7 @@ fn note_start_hold(
     }
     store::Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
         if runkon::mapping::before_start(stored) {
-            let record = stored
-                .payload
-                .start_hold
-                .get_or_insert_with(Default::default);
-            record.holds = holds.clone();
+            start_hold::StartHoldRecord::set_holds(&mut stored.payload.start_hold, &holds);
         }
         Ok(())
     })?;

@@ -1277,6 +1277,17 @@ pub fn current_user_login() -> Result<String> {
     Ok(LOGIN.get_or_init(|| login).clone())
 }
 
+/// One label of an issue, as both `gh issue view --json labels` and the REST API give it.
+#[derive(Deserialize)]
+struct IssueLabel {
+    name: String,
+}
+
+/// The names of `labels`.
+fn label_names(labels: Vec<IssueLabel>) -> Vec<String> {
+    labels.into_iter().map(|l| l.name).collect()
+}
+
 /// An issue's title, body, label names and comments, oldest comment first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueText {
@@ -1315,10 +1326,6 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
         body: String,
     }
     #[derive(Deserialize)]
-    struct Label {
-        name: String,
-    }
-    #[derive(Deserialize)]
     struct Issue {
         #[serde(default)]
         title: String,
@@ -1327,7 +1334,7 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
         #[serde(default)]
         comments: Vec<Comment>,
         #[serde(default)]
-        labels: Vec<Label>,
+        labels: Vec<IssueLabel>,
     }
     let issue: Issue = serde_json::from_slice(stdout).map_err(|e| {
         ConductorError::TicketSync(format!(
@@ -1337,7 +1344,7 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
     Ok(IssueText {
         title: issue.title,
         body: issue.body,
-        labels: issue.labels.into_iter().map(|l| l.name).collect(),
+        labels: label_names(issue.labels),
         comments: issue
             .comments
             .into_iter()
@@ -1350,7 +1357,9 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
 }
 
 /// What the queue reads of an issue before it starts anything for it (#4600): its text, labels
-/// and who wrote it.
+/// and who wrote it. [`fetch_issue_text`] can't give it: `gh issue view --json` has no
+/// `authorAssociation`, so this is read with the REST call, and the two share the parsing of
+/// the labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueStartFacts {
     pub title: String,
@@ -1384,17 +1393,13 @@ fn parse_issue_start_facts(stdout: &[u8], issue_number: &str) -> Result<IssueSta
         login: Option<String>,
     }
     #[derive(Deserialize)]
-    struct Label {
-        name: String,
-    }
-    #[derive(Deserialize)]
     struct Issue {
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
         body: Option<String>,
         #[serde(default)]
-        labels: Vec<Label>,
+        labels: Vec<IssueLabel>,
         #[serde(default)]
         user: Option<User>,
         #[serde(default)]
@@ -1408,7 +1413,7 @@ fn parse_issue_start_facts(stdout: &[u8], issue_number: &str) -> Result<IssueSta
     Ok(IssueStartFacts {
         title: issue.title.unwrap_or_default(),
         body: issue.body.unwrap_or_default(),
-        labels: issue.labels.into_iter().map(|l| l.name).collect(),
+        labels: label_names(issue.labels),
         author: issue
             .user
             .and_then(|u| u.login)

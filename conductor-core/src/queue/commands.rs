@@ -8,7 +8,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
-use super::start_hold::{self, StartApproval};
+use super::start_hold::{self, StartApproval, StartHoldRecord};
 use super::store::{Row, Stores};
 use super::watch::{authorize, AgentAction};
 use super::{
@@ -394,12 +394,10 @@ fn approve_start_hold(
     };
     let holds = start_hold::evaluate(&facts, &config.queue.trusted_authors, Some(&approval));
     Stores::on(conn)?.update(&item.id, now, |stored| {
-        let record = stored
-            .payload
-            .start_hold
-            .get_or_insert_with(Default::default);
-        record.approval = Some(approval.clone());
-        record.holds = holds.clone();
+        StartHoldRecord::edit(&mut stored.payload.start_hold, |record| {
+            record.approval = Some(approval.clone());
+            record.holds = holds.clone();
+        });
         Ok(())
     })?;
     // Its dependents were parked behind it; they wait on it as a ticket that starts now.

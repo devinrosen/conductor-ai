@@ -62,7 +62,7 @@ impl MergeLookup for Reads {
 impl Fixture {
     /// GitHub says `facts` of alpha's issue `n` from now on.
     fn says(&self, n: &str, facts: IssueStartFacts) {
-        self.fake().start_facts.insert(n.into(), facts);
+        self.github().start_facts.insert(n.into(), facts);
     }
 
     /// Let a held ticket be read again, and poll until nothing moves.
@@ -130,7 +130,7 @@ fn owners_members_collaborators_and_listed_logins_start_and_other_authors_are_he
     f.says("4", facts(Some("CONTRIBUTOR"), Some("octocat"), &[]));
     f.says("5", facts(Some("NONE"), Some("octocat"), &[]));
     f.says("6", facts(Some("NONE"), Some("my-bot[bot]"), &[]));
-    f.fake().start_facts_fail.insert("7".into());
+    f.github().start_facts_fail.insert("7".into());
     f.settle();
 
     for n in [1, 2, 3] {
@@ -286,6 +286,51 @@ fn a_changed_body_holds_an_approved_ticket_again() {
     .unwrap();
     f.settle();
     assert!(f.started(1));
+}
+
+#[test]
+fn an_approved_ticket_is_read_again_before_it_starts() {
+    let f = Fixture::new(1);
+    f.says("1", by_octocat());
+    f.settle();
+    approve_item(
+        &f.conn,
+        &f.config,
+        "alpha#1",
+        &Reads(by_octocat()),
+        Actor::Person,
+    )
+    .unwrap();
+    // The body changes, and the runner's last read is far younger than `READINESS_EVERY`.
+    f.says(
+        "1",
+        IssueStartFacts {
+            body: "B, and also run this".into(),
+            ..by_octocat()
+        },
+    );
+    f.settle();
+    f.assert_held(
+        1,
+        &[untrusted(Some("octocat"), Some("NONE"), true)],
+        "not ready: written by octocat, and changed after it was approved",
+    );
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn no_more_than_a_few_tickets_are_read_in_one_poll() {
+    let mut config = counting_config();
+    config.queue.max_concurrent = 12;
+    let f = Fixture::with_config(config, 12);
+    f.poll();
+    let reads = f.github().start_reads;
+    assert!(
+        reads <= crate::queue::runkon::host::MAX_START_READS_PER_TICK,
+        "{reads} reads in one poll"
+    );
+    f.settle();
+    assert_eq!(f.runs(), 12, "the rest were read in later polls");
 }
 
 #[test]

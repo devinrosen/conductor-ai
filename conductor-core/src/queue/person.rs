@@ -58,7 +58,8 @@ pub fn person_request(
             vec![RequestAction {
                 action: ActionKind::Approve,
                 does: format!(
-                    "Signs off the PR, so the queue merges it: `conductor queue approve {label}`."
+                    "Signs off the PR, so the queue merges it: `{}`.",
+                    super::start_hold::approve_command(&label)
                 ),
             }],
             None,
@@ -110,7 +111,8 @@ pub fn person_request(
                 RequestAction {
                     action: ActionKind::StartAnyway,
                     does: format!(
-                        "Starts the ticket without the check: `conductor queue approve {label}`."
+                        "Starts the ticket without the check: `{}`.",
+                        super::start_hold::approve_command(&label)
                     ),
                 },
             ],
@@ -133,8 +135,8 @@ pub fn person_request(
                 RequestAction {
                     action: ActionKind::StartAnyway,
                     does: format!(
-                        "Starts the ticket once you have read it: `conductor queue approve \
-                         {label}`."
+                        "Starts the ticket once you have read it: `{}`.",
+                        super::start_hold::approve_command(&label)
                     ),
                 }
             };
@@ -313,14 +315,15 @@ pub fn recommended_command(
     };
     let label = item.label();
     Ok(match kind {
-        PersonRequestKind::MergeSignOff { .. } => Some(format!("conductor queue approve {label}")),
+        PersonRequestKind::MergeSignOff { .. } => Some(super::start_hold::approve_command(&label)),
         // Held before it starts (#4600): take the label off, or start it once read.
         PersonRequestKind::NotReady if !item.start_holds.is_empty() => {
             super::start_hold::next_command(&label, &item.ticket_source_id, &item.start_holds)
         }
         PersonRequestKind::NotReady => Some(format!(
-            "answer on the ticket ({}), or conductor queue approve {label}",
-            item.ticket_url
+            "answer on the ticket ({}), or {}",
+            item.ticket_url,
+            super::start_hold::approve_command(&label)
         )),
         PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => {
             Some(match super::retry::retry_plan_or_none(conn, &item) {

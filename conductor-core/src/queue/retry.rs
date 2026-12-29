@@ -882,7 +882,10 @@ pub(super) fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<
 
 /// The source of each of the tickets `ids`, in one query: ticket ID → source. A ticket whose
 /// row is gone is absent.
-fn ticket_source_types(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+pub(super) fn ticket_source_types(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, String>> {
     let rows: Vec<(String, String)> = crate::db::query_by_ids(
         conn,
         "SELECT id, source_type FROM tickets WHERE id IN (SELECT value FROM json_each(:ids))",
@@ -1248,7 +1251,10 @@ pub(super) fn start_hold_next(label: &str, item: &QueueItem) -> String {
             super::start_hold::triage_command(&item.ticket_source_id)
         )
     } else {
-        format!("start it once you have read it: `conductor queue approve {label}`")
+        format!(
+            "start it once you have read it: `{}`",
+            super::start_hold::approve_command(label)
+        )
     }
 }
 

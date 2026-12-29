@@ -427,7 +427,7 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
                 recommended: false,
             },
             ShowCommand {
-                command: format!("conductor queue approve {label}"),
+                command: super::start_hold::approve_command(&label),
                 does: "Starts it anyway, without the answers.".to_string(),
                 recommended: false,
             },
@@ -435,7 +435,7 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
     }
     if entry.needs_person_reason_at(now) == Some(NeedsPerson::SignOff) {
         return vec![ShowCommand {
-            command: format!("conductor queue approve {label}"),
+            command: super::start_hold::approve_command(&label),
             does: "Signs the PR off, so its merge goes on.".to_string(),
             recommended: true,
         }];

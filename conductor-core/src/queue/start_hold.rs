@@ -80,6 +80,21 @@ impl StartHoldRecord {
     pub fn holds_any(&self) -> bool {
         !self.holds.is_empty()
     }
+
+    /// Change the record in `slot` with `change`, making it if there is none. A record left
+    /// with nothing in it is dropped, so that every writer leaves `None` for "nothing held, no
+    /// approval".
+    pub fn edit(slot: &mut Option<Self>, change: impl FnOnce(&mut Self)) {
+        change(slot.get_or_insert_with(Default::default));
+        if slot.as_ref() == Some(&Self::default()) {
+            *slot = None;
+        }
+    }
+
+    /// Store `holds` in `slot` ([`Self::edit`]).
+    pub fn set_holds(slot: &mut Option<Self>, holds: &[TicketHold]) {
+        Self::edit(slot, |record| record.holds = holds.to_vec());
+    }
 }
 
 /// Read the labels, author and text of issue `issue_number` of `repo` from GitHub now.
@@ -215,8 +230,9 @@ pub fn add_reason(label: &str, holds: &[TicketHold]) -> Option<String> {
     Some(match first {
         TicketHold::NeedsTriage => format!("it has the label {NEEDS_TRIAGE_LABEL}"),
         TicketHold::UntrustedAuthor { .. } => format!(
-            "{}. Once you have read it: conductor queue approve {label}",
-            hold_text(first)
+            "{}. Once you have read it: {}",
+            hold_text(first),
+            approve_command(label)
         ),
     })
 }
@@ -231,8 +247,13 @@ pub fn next_command(label: &str, number: &str, holds: &[TicketHold]) -> Option<S
     let first = holds.first()?;
     Some(match first {
         TicketHold::NeedsTriage => triage_command(number),
-        TicketHold::UntrustedAuthor { .. } => format!("conductor queue approve {label}"),
+        TicketHold::UntrustedAuthor { .. } => approve_command(label),
     })
+}
+
+/// The command a person runs to start the ticket `label` (`<repo>#<n>`) with `queue approve`.
+pub fn approve_command(label: &str) -> String {
+    format!("conductor queue approve {label}")
 }
 
 /// The command that takes the label off issue `number`.
@@ -269,6 +290,35 @@ mod tests {
             author_association: association.map(str::to_string),
             changed_since_approval: changed,
         }
+    }
+
+    #[test]
+    fn the_approve_command_is_spelled_once() {
+        assert_eq!(
+            approve_command("alpha#2"),
+            "conductor queue approve alpha#2"
+        );
+        assert_eq!(
+            next_command("alpha#2", "2", &[untrusted(Some("o"), None, false)]).as_deref(),
+            Some("conductor queue approve alpha#2")
+        );
+    }
+
+    #[test]
+    fn a_record_left_with_nothing_is_dropped_by_every_writer() {
+        let mut slot = None;
+        StartHoldRecord::set_holds(&mut slot, &[TicketHold::NeedsTriage]);
+        assert_eq!(slot.as_ref().map(|r| r.holds.len()), Some(1));
+        StartHoldRecord::set_holds(&mut slot, &[]);
+        assert_eq!(slot, None, "no holds and no approval is `None`");
+
+        let approval = StartApproval {
+            text_hash: "h".into(),
+            at: "t".into(),
+        };
+        StartHoldRecord::edit(&mut slot, |r| r.approval = Some(approval.clone()));
+        StartHoldRecord::set_holds(&mut slot, &[]);
+        assert_eq!(slot.and_then(|r| r.approval), Some(approval), "kept");
     }
 
     #[test]
