@@ -52,6 +52,7 @@ use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
+use crate::queue::conflict_wait::{ahead_of, conflict_reason, pair_key, TrialMerge};
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
 use crate::queue::priority::{
     combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
@@ -63,8 +64,8 @@ use crate::queue::run_ops::{tree_hold, tree_is_held, TreeHold};
 use crate::queue::runner::{
     approved_ending, finish_workflow, handoff_end, handoff_inputs, held_until, merge_end,
     merge_inputs, note_fix_inputs, run_end_of, run_inputs, start_failure_is_transient,
-    unreadable_merge_holds, ApprovedEnding, DiskHold, HandoffEnd, MergeEnd, PrepareAgain, RunEnd,
-    DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
+    unreadable_merge_holds, ApprovedEnding, ConflictWait, DiskHold, HandoffEnd, MergeEnd,
+    PrepareAgain, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::transient_retry;
@@ -350,6 +351,29 @@ pub(super) struct HostState {
     disk_hold: Option<DiskHold>,
     /// The failed free-space reading logged last, per path, so that one that lasts is logged once.
     disk_errors: HashMap<PathBuf, String>,
+    /// What each trial merge of two PR heads found (#4587), by [`pair_key`], kept across polls so
+    /// that unchanged heads are never tried again. A poll keeps only the pairs whose heads the
+    /// poll before it read.
+    trials: HashMap<(String, String), Trial>,
+    /// Each item's PR head as this poll read it, by item id; `None` when it has none.
+    heads: HashMap<String, Option<String>>,
+    /// The items whose missing PR head was logged, so that one that lasts is logged once.
+    headless_logged: HashSet<String>,
+    /// The `approved` items this poll kept from preparing because their PR conflicts with an item
+    /// ahead (#4587), with that item, by item id. The driver notes them for `queue status`.
+    conflict_waits: HashMap<String, String>,
+    /// How many failed trial merges were logged, for the tests.
+    #[cfg(test)]
+    trial_warnings: usize,
+}
+
+/// What a trial merge of two PR heads found (#4587). One that failed holds nothing, and is
+/// remembered so that it is logged once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Clean,
+    Conflicts,
+    Failed,
 }
 
 /// The shortest time between two forgets of the GitHub lookups after an item moved: the default
@@ -762,6 +786,14 @@ impl ConductorQueueHost {
             state.merge_admitted.clear();
             state.admitted.clear();
             state.rereads = 0;
+            // The trials of heads the last poll still read are kept (#4587); the heads are read
+            // again.
+            let heads: HashSet<String> = std::mem::take(&mut state.heads)
+                .into_values()
+                .flatten()
+                .collect();
+            state.trials.retain(|(a, b), _| heads.contains(a) && heads.contains(b));
+            state.conflict_waits.clear();
             // A moved item makes the lookups old, but polls the wake signal starts must not ask
             // GitHub more often than polls every `poll_secs` did (#4130): `moved` waits for the
             // gap.
@@ -797,7 +829,31 @@ impl ConductorQueueHost {
         state.settling.retain(|id, _| known.contains(id));
         state.failed_steps.retain(|id, _| known.contains(id));
         state.split.retain(|id, _| known.contains(id));
+        let views: HashSet<&str> = snapshot.views.iter().map(|v| v.id.as_str()).collect();
+        state.headless_logged.retain(|id| views.contains(id.as_str()));
         Ok(())
+    }
+
+    /// The `approved` items the last poll kept from preparing because their PR conflicts with an
+    /// item ahead (#4587), in a stable order, for the runner's notes.
+    pub(super) fn conflict_waits(&self) -> Vec<ConflictWait> {
+        let mut waits: Vec<ConflictWait> = self
+            .state()
+            .conflict_waits
+            .iter()
+            .map(|(item_id, ahead_id)| ConflictWait {
+                item_id: item_id.clone(),
+                ahead_id: ahead_id.clone(),
+            })
+            .collect();
+        waits.sort();
+        waits
+    }
+
+    /// How many failed trial merges were logged (#4587).
+    #[cfg(test)]
+    pub(super) fn trial_warnings(&self) -> usize {
+        self.state().trial_warnings
     }
 
     /// Read what [`QueueHost::pool_priority`] needs about the items of `snapshot`: whose ticket
@@ -2324,6 +2380,7 @@ impl ConductorQueueHost {
     fn prepare_waits(
         &self,
         conn: &Connection,
+        snapshot: &Snapshot,
         item: &RunkonItem,
         view: &QueueItem,
         now: DateTime<Utc>,
@@ -2337,7 +2394,135 @@ impl ConductorQueueHost {
         if self.state().base_check_lanes.contains(&lane_key(view)) {
             return Ok(Some(base_check_wait(view)));
         }
+        // Its preparation would be thrown away when that PR merges (#4587).
+        if let Some(ahead) = self.conflict_ahead(conn, snapshot, view) {
+            return Ok(Some(conflict_reason(&ahead)));
+        }
         self.merge_refused(conn, &view.repo_id, now)
+    }
+
+    /// The first item ahead of the approved `view` ([`ahead_of`]) whose PR conflicts with its own
+    /// (#4587), noted for `queue status`. Heads are read only when an item is ahead, and a pair of
+    /// heads is tried only once. A head that can't be read and a trial that fails hold nothing:
+    /// each is logged once.
+    fn conflict_ahead(
+        &self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        view: &QueueItem,
+    ) -> Option<QueueItem> {
+        let ahead = ahead_of(&snapshot.views, view, |o| self.never_ahead(conn, snapshot, o));
+        if ahead.is_empty() {
+            return None;
+        }
+        let repo = match self.repo(conn, &view.repo_id) {
+            Ok(repo) => repo,
+            Err(e) => {
+                tracing::warn!(
+                    "queue: reading {}'s repo to try a merge with the PRs ahead: {e}",
+                    view.label()
+                );
+                return None;
+            }
+        };
+        let own = self.pr_head_of(conn, &repo, view)?;
+        let found = ahead.into_iter().find(|other| {
+            self.pr_head_of(conn, &repo, other).is_some_and(|theirs| {
+                theirs != own && self.trial(&repo, &own, &theirs, view, other) == Trial::Conflicts
+            })
+        })?;
+        let ahead_id = found.id.clone();
+        self.state().conflict_waits.insert(view.id.clone(), ahead_id);
+        Some(found.clone())
+    }
+
+    /// Whether nothing waits for `other`, which is ahead by its state and place (#4587): its merge
+    /// waits for a person at a gate, or is held (`queue hold --after`, a `[[queue.hold_merge]]` or
+    /// `[[queue.finish_on_approve]]` rule, a hand-off).
+    fn never_ahead(&self, conn: &Connection, snapshot: &Snapshot, other: &QueueItem) -> bool {
+        if snapshot.merge_at_gate(&other.id) || !other.may_finish() {
+            return true;
+        }
+        let Some((item, _)) = snapshot.pairs().find(|(_, view)| view.id == other.id) else {
+            return true;
+        };
+        self.held_for_person(conn, item, other).is_some()
+    }
+
+    /// `view`'s PR head: the commit of its worktree's branch, read once per poll. `None` when it
+    /// has none or it can't be read, which is logged once while it lasts.
+    fn pr_head_of(&self, conn: &Connection, repo: &Repo, view: &QueueItem) -> Option<String> {
+        if let Some(head) = self.state().heads.get(&view.id) {
+            return head.clone();
+        }
+        let branch = match view.worktree_id.as_deref() {
+            Some(worktree) => worktree_branch(conn, worktree),
+            None => Ok(None),
+        };
+        let read = branch.and_then(|branch| match branch {
+            Some(branch) => self
+                .launcher
+                .pr_head(repo, &branch)
+                .map(|head| head.ok_or_else(|| format!("its branch {branch} has no commit"))),
+            None => Ok(Err("it has no worktree branch".to_string())),
+        });
+        let (head, why) = match read {
+            Ok(Ok(head)) => (Some(head), None),
+            Ok(Err(why)) => (None, Some(why)),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let mut state = self.state();
+        match why {
+            Some(why) => {
+                if state.headless_logged.insert(view.id.clone()) {
+                    tracing::warn!(
+                        "queue: no PR head of {} to try a merge with ({why}); it makes nothing \
+                         wait",
+                        view.label()
+                    );
+                }
+            }
+            None => {
+                state.headless_logged.remove(&view.id);
+            }
+        }
+        state.heads.insert(view.id.clone(), head.clone());
+        head
+    }
+
+    /// What the trial merge of `view`'s head `own` with `other`'s head `theirs` found, tried only
+    /// when the pair is new. A failure is logged when it is first found.
+    fn trial(
+        &self,
+        repo: &Repo,
+        own: &str,
+        theirs: &str,
+        view: &QueueItem,
+        other: &QueueItem,
+    ) -> Trial {
+        let key = pair_key(own, theirs);
+        if let Some(trial) = self.state().trials.get(&key) {
+            return *trial;
+        }
+        let trial = match self.launcher.trial_merge(repo, own, theirs) {
+            Ok(TrialMerge::Clean) => Trial::Clean,
+            Ok(TrialMerge::Conflicts) => Trial::Conflicts,
+            Err(e) => {
+                tracing::warn!(
+                    "queue: trying a merge of {}'s PR with {}'s failed, so it prepares without \
+                     waiting: {e}",
+                    view.label(),
+                    other.label()
+                );
+                #[cfg(test)]
+                {
+                    self.state().trial_warnings += 1;
+                }
+                Trial::Failed
+            }
+        };
+        self.state().trials.insert(key, trial);
+        trial
     }
 
     /// Why `item`, which waits to merge, doesn't yet: one stored before the `prepare` phase, in a
@@ -2543,7 +2728,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                     waits => waits,
                 }
             }
-            PREPARE_PHASE => self.prepare_waits(&conn, item, &view, now)?,
+            PREPARE_PHASE => self.prepare_waits(&conn, &snapshot, item, &view, now)?,
             // The workflow of a hand-off (#4076) is admitted as a ticket run is.
             HANDOFF_PHASE => match handoff_workflow(item) {
                 Some(workflow) => self.run_refused(&conn, item, workflow, now)?,

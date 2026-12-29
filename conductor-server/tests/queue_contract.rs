@@ -297,6 +297,47 @@ async fn an_unreadable_item_is_listed_without_a_detail() {
     assert!(item["detail"].is_null(), "{item}");
 }
 
+/// An approved item that waits to prepare because its PR conflicts with an item ahead of it
+/// (#4587) names that item in `waiting_for_merge`, as the runner noted it, and waits on its merge.
+/// A note about an item that is no longer ahead shows nothing.
+#[tokio::test]
+async fn an_approved_item_names_the_conflicting_item_ahead_of_it() {
+    let server = Server::new();
+    let approved = server.fixture.item(fx::APPROVED).to_string();
+    let detail = |queue: &Value| -> Value {
+        let items = queue["items"].as_array().unwrap();
+        let item = items.iter().find(|i| i["id"] == approved.as_str()).unwrap();
+        item["detail"].clone()
+    };
+
+    queue::seed_conflict_wait(&server.conn, &approved, server.fixture.item(fx::MERGING));
+    let (status, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{queue}");
+    let shown = detail(&queue);
+    assert_eq!(shown["state"], "approved");
+    assert_eq!(
+        shown["waiting_for_merge"],
+        json!({
+            "repo": "alpha",
+            "ticket": "10",
+            "base_branch": "main",
+            "state": "merging",
+            "pr_number": 110,
+        })
+    );
+    assert_eq!(
+        shown["wait"],
+        json!({"resource": {"kind": "merge", "pr": 110, "ticket": "alpha#10"}})
+    );
+    let path = format!("/api/queue/{approved}");
+    let (_, one) = server.json("GET", &path, LOCALHOST, "").await;
+    assert_eq!(one["detail"]["waiting_for_merge"], shown["waiting_for_merge"]);
+
+    queue::seed_conflict_wait(&server.conn, &approved, server.fixture.item(fx::MERGED));
+    let (_, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(detail(&queue)["waiting_for_merge"], Value::Null);
+}
+
 /// A queue that can't be read is an error, never a shorter queue.
 #[tokio::test]
 async fn a_failing_database_is_an_error() {

@@ -5415,7 +5415,7 @@
               },
               {
                 "$ref": "#/components/schemas/QueueStatusMerge",
-                "description": "The merge a `ready` item is held by, or the one that a `merging` item whose gate was\nanswered lets go first."
+                "description": "The merge a `ready` item is held by, or the one that a `merging` item whose gate was\nanswered lets go first, or, for an `approved` item, the item ahead whose PR conflicts with\nits own: it prepares once that item has merged or is no longer ahead (#4587). The item's\nstate tells the reasons apart."
               }
             ]
           },
@@ -5511,7 +5511,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`approved` or `merging`."
+            "description": "`approved`, `preparing`, `prepared` or `merging`. For an `approved` item that waits, it is\nthe state of the conflicting item ahead of it (#4587)."
           },
           "ticket": {
             "type": "string"
