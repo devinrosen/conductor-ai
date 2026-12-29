@@ -184,6 +184,7 @@ conductor-core/src/workflow/tests/device_at_approval.rs
 conductor-core/src/workflow/tests/gates.rs
 conductor-core/src/workflow/tests/hooks.rs
 conductor-core/src/workflow/tests/manager.rs
+conductor-core/src/workflow/tests/output_correction_cost.rs
 conductor-core/src/workflow/tests/outside_runs.rs
 conductor-core/src/workflow/tests/pending_runs.rs
 conductor-core/src/workflow/tests/pipeline_base.rs
