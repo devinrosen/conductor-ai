@@ -145,11 +145,12 @@ fn route_methods() -> &'static HashMap<String, Vec<&'static str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::error_body;
     use axum::body::Body;
     use axum::extract::{DefaultBodyLimit, Path, Query};
     use axum::routing::{get, post};
     use serde::Deserialize;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use tower::ServiceExt;
 
     #[derive(Debug, Deserialize)]
@@ -212,11 +213,6 @@ mod tests {
         axum::http::Request::get(uri).body(Body::empty()).unwrap()
     }
 
-    /// The whole body of an error whose code is its status's.
-    fn shaped(code: &str, message: &str) -> Value {
-        json!({"code": code, "message": message, "ids": [], "error": message})
-    }
-
     async fn assert_shaped(
         request: axum::http::Request<Body>,
         status: StatusCode,
@@ -227,7 +223,7 @@ mod tests {
         assert_eq!(given, status, "{}", String::from_utf8_lossy(&bytes));
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body, shaped(code, message));
+        assert_eq!(body, error_body(code, message));
     }
 
     #[tokio::test]
@@ -242,7 +238,7 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             body,
-            shaped(
+            error_body(
                 "method_not_allowed",
                 "PUT isn't allowed on /api/repos. Allowed: GET, HEAD."
             )
@@ -306,7 +302,7 @@ mod tests {
             message.starts_with("Failed to deserialize query string"),
             "{message}"
         );
-        assert_eq!(body, shaped("invalid_request", message));
+        assert_eq!(body, error_body("invalid_request", message));
     }
 
     #[tokio::test]
@@ -316,7 +312,7 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         let message = body["message"].as_str().unwrap();
         assert!(message.starts_with("Invalid URL"), "{message}");
-        assert_eq!(body, shaped("invalid_request", message));
+        assert_eq!(body, error_body("invalid_request", message));
     }
 
     #[tokio::test]

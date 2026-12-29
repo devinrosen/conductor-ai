@@ -59,6 +59,13 @@ pub(crate) const STATUS_CODES: &[(StatusCode, &str)] = &[
     (StatusCode::BAD_GATEWAY, "upstream_failed"),
 ];
 
+/// The whole body of an error of conductor's own routes, for the tests of this crate to compare
+/// with.
+#[cfg(test)]
+pub(crate) fn error_body(code: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({"code": code, "message": message, "ids": [], "error": message})
+}
+
 /// The code of a 404 for a path under `/api` that no route has.
 pub(crate) const NO_SUCH_ROUTE: &str = "no_such_route";
 
@@ -277,23 +284,18 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
-    /// The whole body of an error with `code`, on conductor's own routes.
-    fn shaped(code: &str, message: &str) -> Value {
-        json!({"code": code, "message": message, "ids": [], "error": message})
-    }
-
     #[tokio::test]
     async fn plain_error_body_has_the_code_of_its_status_and_the_message() {
         let (status, body) = body_json(ApiError::NotFound("no such thing".into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body, shaped("not_found", "no such thing"));
+        assert_eq!(body, error_body("not_found", "no such thing"));
     }
 
     #[tokio::test]
     async fn not_implemented_is_a_501_with_the_message() {
         let (status, body) = body_json(ApiError::NotImplemented("not set up".into())).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(body, shaped("not_configured", "not set up"));
+        assert_eq!(body, error_body("not_configured", "not set up"));
     }
 
     /// Each status of the table, with the code it gives and the message as `message` and `error`.
@@ -319,7 +321,7 @@ mod tests {
         assert_eq!(table, expected);
         for (status, code) in STATUS_CODES {
             let body = serde_json::to_value(ErrorResponse::for_status(*status, "why".into()));
-            assert_eq!(body.unwrap(), shaped(code, "why"), "{status}");
+            assert_eq!(body.unwrap(), error_body(code, "why"), "{status}");
         }
     }
 
@@ -344,32 +346,32 @@ mod tests {
             (
                 ApiError::Internal("it broke".into()),
                 StatusCode::INTERNAL_SERVER_ERROR,
-                shaped("internal_error", "it broke"),
+                error_body("internal_error", "it broke"),
             ),
             (
                 ApiError::Core(sync),
                 StatusCode::BAD_GATEWAY,
-                shaped("upstream_failed", &sync_message),
+                error_body("upstream_failed", &sync_message),
             ),
             (
                 ApiError::Core(not_allowed),
                 StatusCode::FORBIDDEN,
-                shaped("forbidden", &forbidden_message),
+                error_body("forbidden", &forbidden_message),
             ),
             (
                 ApiError::Core(ConductorError::InvalidInput("bad".into())),
                 StatusCode::BAD_REQUEST,
-                shaped("invalid_request", "invalid input: bad"),
+                error_body("invalid_request", "invalid input: bad"),
             ),
             (
                 ApiError::UnprocessableEntity("no token".into()),
                 StatusCode::UNPROCESSABLE_ENTITY,
-                shaped("invalid_request", "no token"),
+                error_body("invalid_request", "no token"),
             ),
             (
                 ApiError::Core(ConductorError::TicketAlreadyLinked),
                 StatusCode::CONFLICT,
-                shaped("conflict", &ConductorError::TicketAlreadyLinked.to_string()),
+                error_body("conflict", &ConductorError::TicketAlreadyLinked.to_string()),
             ),
         ];
         for (err, status, expected) in cases {
@@ -383,7 +385,7 @@ mod tests {
         let message = "no such API route: GET /api/nope";
         let (status, body) = body_json(ApiError::NoSuchRoute(message.into())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body, shaped("no_such_route", message));
+        assert_eq!(body, error_body("no_such_route", message));
     }
 
     #[tokio::test]
@@ -419,75 +421,99 @@ mod tests {
         );
     }
 
+    /// Check that a refusal answers with `code` and `status`, and that the OpenAPI document of
+    /// `route`, the `ErrorResponse.code` description and the web `guide` all list that code.
+    async fn assert_refusal_documented(
+        err: ConductorError,
+        code: &str,
+        expected: StatusCode,
+        route: &str,
+        guide: &str,
+    ) {
+        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let responses = &doc["paths"][route]["post"]["responses"];
+        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
+
+        let (status, body) = body_json(ApiError::Core(err)).await;
+        assert_eq!(body, error_body(code, "why"));
+        assert_eq!(status, expected, "{code}");
+
+        let quoted = format!("`{code}`");
+        let status = status.as_str();
+        for description in [&responses[status]["description"], &field["description"]] {
+            let description = description.as_str().unwrap();
+            assert!(description.contains(&quoted), "{code}: {description}");
+        }
+        let row = format!("| {status} | {quoted} |");
+        assert!(guide.contains(&row), "the web guide lacks {row}");
+    }
+
+    const WEB_GUIDE: &str = include_str!("../../docs/user-guides/getting-started-web.md");
+
     /// The status each reason answers with is the one that the OpenAPI document and the web
     /// guide list its code under.
     #[tokio::test]
     async fn every_retry_refusal_answers_as_documented() {
-        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
-        let guide = include_str!("../../docs/user-guides/getting-started-web.md");
-        let responses = &doc["paths"]["/api/queue/{item_id}/fix-from-note"]["post"]["responses"];
-        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
-
         for &reason in RetryRefusalReason::ALL {
             let refusal = RetryRefusal {
                 reason,
                 message: "why".into(),
             };
-            let err = ConductorError::QueueRetryRefused(Box::new(refusal));
-            let (status, body) = body_json(ApiError::Core(err)).await;
-            let code = reason.code();
-            assert_eq!(body, shaped(code, "why"));
-
             let expected = match reason {
                 RetryRefusalReason::NotFound => StatusCode::NOT_FOUND,
                 _ => StatusCode::CONFLICT,
             };
-            assert_eq!(status, expected, "{code}");
-
-            let quoted = format!("`{code}`");
-            let status = status.as_str();
-            for description in [&responses[status]["description"], &field["description"]] {
-                let description = description.as_str().unwrap();
-                assert!(description.contains(&quoted), "{code}: {description}");
-            }
-            let row = format!("| {status} | {quoted} |");
-            assert!(guide.contains(&row), "the web guide lacks {row}");
+            let err = ConductorError::QueueRetryRefused(Box::new(refusal));
+            let route = "/api/queue/{item_id}/fix-from-note";
+            assert_refusal_documented(err, reason.code(), expected, route, WEB_GUIDE).await;
         }
     }
 
     /// The same for a recheck, whose codes the web guide lists in a table of their own.
     #[tokio::test]
     async fn every_recheck_refusal_answers_as_documented() {
-        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
-        let guide = include_str!("../../docs/user-guides/getting-started-web.md");
-        let (_, guide) = guide.split_once("/recheck` answers").unwrap();
-        let responses = &doc["paths"]["/api/queue/{item_id}/recheck"]["post"]["responses"];
-        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
-
+        let (_, guide) = WEB_GUIDE.split_once("/recheck` answers").unwrap();
         for &reason in RecheckRefusalReason::ALL {
             let refusal = RecheckRefusal {
                 reason,
                 message: "why".into(),
             };
-            let err = ConductorError::QueueRecheckRefused(Box::new(refusal));
-            let (status, body) = body_json(ApiError::Core(err)).await;
-            let code = reason.code();
-            assert_eq!(body, shaped(code, "why"));
-
             let expected = match reason {
                 RecheckRefusalReason::NotFound => StatusCode::NOT_FOUND,
                 _ => StatusCode::CONFLICT,
             };
-            assert_eq!(status, expected, "{code}");
+            let err = ConductorError::QueueRecheckRefused(Box::new(refusal));
+            let route = "/api/queue/{item_id}/recheck";
+            assert_refusal_documented(err, reason.code(), expected, route, guide).await;
+        }
+    }
 
-            let quoted = format!("`{code}`");
-            let status = status.as_str();
-            for description in [&responses[status]["description"], &field["description"]] {
-                let description = description.as_str().unwrap();
-                assert!(description.contains(&quoted), "{code}: {description}");
+    /// The prose lists of the status codes follow `STATUS_CODES`: a row that changes or is added
+    /// has to change in the `ErrorResponse.code` description and in the API description too.
+    #[test]
+    fn the_documented_status_codes_follow_the_table() {
+        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
+        let texts = [
+            ("ErrorResponse.code", field["description"].as_str().unwrap()),
+            (
+                "API description",
+                doc["info"]["description"].as_str().unwrap(),
+            ),
+        ];
+        for (name, text) in texts {
+            // The prose wraps lines, so compare on single spaces.
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for (status, code) in STATUS_CODES {
+                let quoted = format!("`{code}`");
+                assert!(text.contains(&quoted), "{name} lacks {quoted}");
+                let status = status.as_str();
+                let listed = text.split(&quoted).next().unwrap();
+                assert!(
+                    listed.contains(status),
+                    "{name} lacks {status} before {quoted}"
+                );
             }
-            let row = format!("| {status} | {quoted} |");
-            assert!(guide.contains(&row), "the web guide lacks {row}");
         }
     }
 

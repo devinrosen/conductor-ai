@@ -67,15 +67,7 @@ mod tests {
         );
         let body = body_json(resp).await;
         let message = "no such API route: GET /api/notifications";
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "code": "no_such_route",
-                "message": message,
-                "ids": [],
-                "error": message,
-            })
-        );
+        assert_eq!(body, crate::error::error_body("no_such_route", message));
     }
 
     #[tokio::test]
