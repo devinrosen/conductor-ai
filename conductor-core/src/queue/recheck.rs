@@ -160,14 +160,16 @@ fn recheck_loaded(
     now: DateTime<Utc>,
     caller: Caller,
 ) -> Result<RecheckOutcome> {
-    // Before the check is made due, so a refusal changes nothing (#3999).
-    authorize(
-        conn,
-        &caller,
-        Some(&item.repo_id),
-        &AgentAction::Recheck,
-        now,
-    )?;
+    // Before the check is made due, so a refusal changes nothing (#3999). Only a person acts on
+    // a ticket held before it starts (#4600).
+    let action = if park_kind(item) == Some(ParkKind::StartHeld) {
+        AgentAction::StartHeldTicket {
+            triage: crate::queue::start_hold::has_triage(&item.start_holds),
+        }
+    } else {
+        AgentAction::Recheck
+    };
+    authorize(conn, &caller, Some(&item.repo_id), &action, now)?;
     let outcome = recheck_unrecorded(conn, config, item, now)?;
     let detail = Some(outcome.status.name());
     record_on_item(
@@ -305,7 +307,7 @@ fn started(item: &QueueItem) -> Option<String> {
     let waits_to_start = matches!(item.state, QueueState::Pending | QueueState::Ready)
         || matches!(
             kind,
-            Some(ParkKind::NotReady | ParkKind::Settling | ParkKind::Waiting)
+            Some(ParkKind::NotReady | ParkKind::Settling | ParkKind::Waiting | ParkKind::StartHeld)
         );
     if !waits_to_start {
         return Some(format!("{label} is {}, and {ONLY}", item.shown_state()));

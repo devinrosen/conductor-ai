@@ -914,10 +914,12 @@ pub fn held_questions(items: &[QueueItem]) -> Vec<(String, String, String)> {
     items
         .iter()
         .map(|i| {
-            let questions = i
-                .check
-                .as_ref()
-                .and_then(|c| c.questions.clone())
+            // A ticket held before it starts (#4600) says why, and has no questions.
+            let held = Some(i)
+                .filter(|i| !i.start_holds.is_empty())
+                .and_then(|i| i.parked_reason.clone());
+            let questions = held
+                .or_else(|| i.check.as_ref().and_then(|c| c.questions.clone()))
                 .or_else(|| i.parked_reason.clone())
                 .unwrap_or_default();
             (i.label(), i.ticket_url.clone(), questions)

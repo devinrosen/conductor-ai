@@ -311,8 +311,22 @@ pub fn approve(
         item: approved,
         check_overridden,
         passed_over,
+        author_approved,
     } = queue::approve_item(conn, config, spec, &lookup, actor)?;
     let runner = runner::runner_status(conn)?;
+    // Held for its author (#4600): the approval is for the text that was read.
+    if author_approved {
+        let next = if runner.running {
+            "The queue runner starts it at its next poll."
+        } else {
+            "The queue runner isn't running; start it with `conductor queue run`."
+        };
+        return Ok(format!(
+            "Starting {}: you read it, so its author doesn't hold it. If its title or body \
+             changes before it starts, it is held again. {next}",
+            approved.label()
+        ));
+    }
     if check_overridden || !passed_over.is_empty() {
         let mut message = format!("Starting {} anyway", approved.label());
         if check_overridden {

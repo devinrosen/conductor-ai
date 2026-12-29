@@ -868,6 +868,10 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     for s in &report.blocker_warnings {
         lines.push(format!("Warning: {}: {}", s.ticket, s.reason));
     }
+    // Held before it starts (#4600): nobody has read it, or its author isn't trusted.
+    for s in &report.will_be_held {
+        lines.push(queue::start_hold::add_note(&s.ticket, &s.reason));
+    }
     match report.checking.len() {
         0 => {}
         1 => lines.push(
@@ -1043,7 +1047,7 @@ pub(crate) fn render_status_text_with(
             out.push_str(&format!("     {}\n", truncate_str(&line, 110)));
         }
         // A held ticket's questions, a few lines under its row.
-        if label == ParkKind::NotReady.as_str() {
+        if label == ParkKind::NotReady.as_str() && i.start_holds.is_empty() {
             if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
                 let lines: Vec<&str> =
                     conductor_core::queue::check::question_lines(questions).collect();
@@ -1635,6 +1639,7 @@ mod tests {
                 after_release: None,
                 milestone_mismatch: None,
                 finished_run: None,
+                start_holds: Vec::new(),
             },
             waiting_on: vec![],
             blocker_warnings: vec![],
@@ -2448,6 +2453,40 @@ mod tests {
                 "files": ["src/a.rs"],
                 "checks": [],
             }])
+        );
+    }
+
+    #[test]
+    fn an_add_report_says_which_tickets_will_be_held_and_why() {
+        let holds = [
+            (
+                "conductor-ai#12",
+                vec![queue::start_hold::TicketHold::UntrustedAuthor {
+                    author: Some("octocat".into()),
+                    author_association: Some("NONE".into()),
+                    changed_since_approval: false,
+                }],
+            ),
+            (
+                "conductor-ai#13",
+                vec![queue::start_hold::TicketHold::NeedsTriage],
+            ),
+        ];
+        let report = AddReport {
+            will_be_held: holds
+                .iter()
+                .map(|(label, holds)| queue::Skipped {
+                    ticket: label.to_string(),
+                    reason: queue::start_hold::add_reason(label, holds).unwrap(),
+                })
+                .collect(),
+            ..AddReport::default()
+        };
+        assert_eq!(
+            render_add_report(&report),
+            "conductor-ai#12 will be held: written by octocat, who isn't a trusted author of \
+             this repo. Once you have read it: conductor queue approve conductor-ai#12\n\
+             conductor-ai#13 will be held: it has the label needs-triage"
         );
     }
 

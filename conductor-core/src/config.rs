@@ -849,6 +849,7 @@ impl Config {
 /// recheck_after_seconds = 90  # a held ticket that changed is checked again once unchanged this long
 /// min_free_disk_gb = 20  # below this, on the worktrees' or the temp folder's disk, nothing new starts (#4449)
 /// stall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)
+/// trusted_authors = ["my-bot[bot]"]  # issues by these logins start as a collaborator's (#4600)
 ///
 /// [queue.pools]
 /// compute = 2    # builds and test suites (#4189); 2 places when unset
@@ -957,6 +958,13 @@ pub struct QueueConfig {
     /// read as 1.
     #[serde(default = "default_agent_minutes")]
     pub agent_minutes: u32,
+    /// Logins of GitHub accounts whose issues the queue starts as if GitHub called them a
+    /// `COLLABORATOR` (#4600), such as a repo's own conductor apps (`my-bot[bot]`). Compared
+    /// without regard to case. Issues by any other author who isn't an `OWNER`, `MEMBER` or
+    /// `COLLABORATOR` are held until a person runs `conductor queue approve`. It lives here, not in
+    /// a repo, so that a PR can't add an author.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_authors: Vec<String>,
 }
 
 impl QueueConfig {
@@ -1092,6 +1100,7 @@ impl Default for QueueConfig {
             priority: PriorityConfig::default(),
             watch_modes: BTreeMap::new(),
             agent_minutes: default_agent_minutes(),
+            trusted_authors: Vec::new(),
         }
     }
 }

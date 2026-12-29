@@ -468,6 +468,7 @@ mod tests {
             after_release: None,
             milestone_mismatch: None,
             finished_run: None,
+            start_holds: Vec::new(),
         }
     }
 
