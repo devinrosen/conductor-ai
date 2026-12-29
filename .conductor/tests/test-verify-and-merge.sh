@@ -7241,6 +7241,7 @@ case_begin "wait: head matches, CONFLICTING, a required check not registered: en
 new_case
 set_pr '.mergeable = "CONFLICTING"'
 seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
 run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
 assert_exit 0
 assert_marker base_conflict
@@ -7265,6 +7266,7 @@ new_case
 set_pr '.mergeable = "CONFLICTING"'
 printf 'Clippy\nTest\n' > "$stub/rules.contexts"
 seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
 run_wait ON_CONFLICT=report
 assert_exit 0
 assert_marker base_conflict
@@ -7295,6 +7297,9 @@ case "$STDERR" in *"conflicts with its base"*) fail "named a conflict after one 
 new_case
 mergeable_seq CONFLICTING MERGEABLE CONFLICTING
 seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 2 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 3 '[{"name":"Clippy","bucket":"pending"}]' 8
 run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
 assert_exit 0
 assert_marker base_conflict
