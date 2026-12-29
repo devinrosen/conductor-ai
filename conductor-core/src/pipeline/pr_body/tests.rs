@@ -1063,3 +1063,45 @@ fn the_approval_shows_what_ran_where_and_the_device_stage() {
     let v = verification_at(&[quick, failed], Some(TESTED));
     assert!(v.contains("The quick check after"), "{v}");
 }
+
+/// The split checks at the approval (#4617): when CI left nothing to run, the wait step
+/// `wait-for-approval-results` ends the checks with the same report, and the section is written
+/// from its entry as it was from the unsplit `approval-checks`.
+#[test]
+fn the_approval_section_comes_from_the_wait_step_when_nothing_was_left() {
+    let quick = quick_check(TESTED, true, clippy_passed());
+    let unsplit = verification_at(&[quick.clone(), approval(TESTED, json!([]))], Some(TESTED));
+    let mut waited = approval(TESTED, json!([]));
+    waited["step"] = json!("wait-for-approval-results");
+    let device = entry("verify-device", "PASS", Some(json!({"passed": true})));
+    assert_eq!(
+        verification_at(&[quick.clone(), waited.clone()], Some(TESTED)),
+        unsplit
+    );
+    let v = verification_at(&[quick, waited, device], Some(TESTED));
+    assert!(v.contains("`verify-device` passed on it too"), "{v}");
+}
+
+/// After a hand-over (`checks_left`) the wait step's entry has no report, and the section is the
+/// checks step's, the same as the unsplit step's.
+#[test]
+fn the_approval_section_comes_from_the_checks_step_after_a_hand_over() {
+    let quick = quick_check(TESTED, true, clippy_passed());
+    let unsplit = verification_at(&[quick.clone(), approval(TESTED, json!([]))], Some(TESTED));
+    let hand_over = entry(
+        "wait-for-approval-results",
+        "x",
+        Some(json!({
+            "markers": ["checks_left"],
+            "checks_report": "",
+            "checks_evidence": "",
+            "ci_evidence": json!({"head": TESTED}).to_string(),
+        })),
+    );
+    let split = [quick.clone(), hand_over.clone(), approval(TESTED, json!([]))];
+    assert_eq!(verification_at(&split, Some(TESTED)), unsplit);
+    // A hand-over whose checks failed says nothing about the commit: the quick check stays.
+    let failed = [quick, hand_over, approval(TESTED, json!(["suites_failed"]))];
+    let v = verification_at(&failed, Some(TESTED));
+    assert!(v.contains("The quick check after"), "{v}");
+}

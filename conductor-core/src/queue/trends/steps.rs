@@ -55,8 +55,14 @@ const TESTS: &[Pattern] = &[
     "resolved-suites",
 ];
 
-/// The script steps that are `ci`: they wait for GitHub's checks.
-const CI: &[Pattern] = &["wait-for-*-checks"];
+/// The script steps that are `ci`: they wait for GitHub's checks, or for CI's results before
+/// approval-checks and merged-checks run what is left (#4617). Those checks steps stay `other`,
+/// as acceptance-checks does: a run stored before the split waited for CI in the same step.
+const CI: &[Pattern] = &[
+    "wait-for-*-checks",
+    "wait-for-approval-results",
+    "wait-for-merged-results",
+];
 
 /// The steps that count together in the totals per step, with the group's name: the build, test
 /// and lint steps of `verify` are `verify`, and so is merge-prepared's `merged-build` (#4595), its
@@ -141,6 +147,18 @@ mod tests {
         }
         assert_eq!(class("wait-for--checks", "script"), Part::Other);
         assert_eq!(class("wait-for-checks", "script"), Part::Other);
+    }
+
+    /// The waits for CI's results split from approval-checks and merged-checks (#4617) are `ci`;
+    /// the checks steps stay `other`, on both shapes.
+    #[test]
+    fn the_wait_for_ci_s_results_is_ci_and_the_checks_are_other() {
+        for name in ["wait-for-approval-results", "wait-for-merged-results"] {
+            assert_eq!(class(name, "script"), Part::Ci, "{name}");
+        }
+        for name in ["approval-checks", "merged-checks", "wait-for-other-results"] {
+            assert_eq!(class(name, "script"), Part::Other, "{name}");
+        }
     }
 
     #[test]

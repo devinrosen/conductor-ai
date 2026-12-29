@@ -4,10 +4,12 @@
 #
 # It reads the entries after the last read-prepared one: read-prepared, sync-base, merged-build,
 # merged-base-suites, verify, wait-for-merged-checks and wait-for-refused-checks, and with
-# after_review = "quick" (#4367) verify-build, merged-checks and merged-suites (the last of each).
+# after_review = "quick" (#4367) verify-build, wait-for-merged-results, merged-checks and
+# merged-suites (the last of each).
 #   - read-prepared or sync-base said prepare_again: passes their reason and files on
 #     (not_prepared, conflict, head_moved).
-#   - merged-base-suites, merged-checks or merged-suites has suites_failed, merged-build, verify or
+#   - merged-base-suites, wait-for-merged-results, merged-checks or merged-suites has
+#     suites_failed, merged-build, verify or
 #     verify-build has has_failures, or wait-for-merged-checks
 #     has checks_failed: reason failed_after_base, with checks naming the failing suites, verify
 #     checks and CI checks. Any failure after the base moved counts, whatever caused it: prepare
@@ -16,7 +18,12 @@
 #     #4410): their entries are missing and the outcome comes from the suites alone. After a
 #     failure in merged-build, the build before the suites (merge-prepared 1.5.0, #4595), no
 #     suites, verify or wait entry exists: the outcome names the failing build check, as it does
-#     for a build that fails in verify.
+#     for a build that fails in verify. The checks are split in two steps since merge-prepared
+#     1.7.0 (#4617): wait-for-merged-results ends them itself when CI left nothing to run, and
+#     merged-checks runs what is left otherwise. A failure in either is named as merged-checks'
+#     (its failing checks, or "merged-checks"), so it reads the same on both paths; a hand-over
+#     (checks_left) without a merged-checks entry counts as a failed merged-checks, since the
+#     checks left didn't run. A run stored before the split has only merged-checks.
 #   - wait-for-refused-checks has checks_failed (merge-prepared runs it, and this script a second
 #     time, after squash-merge reported merge_refused, #4269): reason checks_failed, with its
 #     failed_checks in checks, unless the above already gave failed_after_base. The base may not
@@ -69,6 +76,7 @@ OUT=$(jq -c '
   | last_of("merged-base-suites") as $suites
   | last_of("verify") as $verify
   | last_of("verify-build") as $build
+  | last_of("wait-for-merged-results") as $ciwait
   | last_of("merged-checks") as $checks
   | last_of("merged-suites") as $device
   | ([ $e[] | select(.step == "wait-for-merged-checks" or .step == "wait-for-ci-merged-checks") ] | last) as $wait
@@ -87,6 +95,10 @@ OUT=$(jq -c '
          ($build | failed_verify("verify-build")),
          (if $wait != null and ($wait | marked("checks_failed")) then
             ($wait | failed_names | if length == 0 then ["required checks"] else . end)
+          else [] end),
+         ($ciwait | failed_suites("merged-checks")),
+         (if $ciwait != null and ($ciwait | marked("checks_left")) and $checks == null then
+            ["merged-checks"]
           else [] end),
          ($checks | failed_suites("merged-checks")),
          ($device | failed_suites("merged-suites"))
