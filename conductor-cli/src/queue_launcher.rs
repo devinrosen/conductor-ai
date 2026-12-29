@@ -100,6 +100,14 @@ impl QueueLauncher for CliQueueLauncher {
         queue::check::github_fingerprint(repo, &item.ticket_source_id, &item.base_branch)
     }
 
+    fn ticket_start_facts(
+        &self,
+        repo: &Repo,
+        item: &QueueItem,
+    ) -> CoreResult<conductor_core::github::IssueStartFacts> {
+        queue::start_hold::github_start_facts(repo, &item.ticket_source_id)
+    }
+
     // The release watch (#3819): `gh` and `git` from the repo's checkout.
 
     fn release_pr(&self, repo: &Repo, version: &str) -> CoreResult<release_wait::ReleasePr> {

@@ -663,6 +663,14 @@ impl QueueLauncher for Engines {
         Ok(format!("fp-{}", item.ticket_source_id))
     }
 
+    fn ticket_start_facts(
+        &self,
+        _: &Repo,
+        _: &QueueItem,
+    ) -> Result<crate::github::IssueStartFacts> {
+        Ok(super::trusted_facts())
+    }
+
     fn fetch_base(&self, _: &Repo, _: &str) -> Option<String> {
         None
     }

@@ -93,6 +93,17 @@ pub trait MergeLookup {
     /// of this tick find them. A lookup that doesn't ask GitHub ignores it.
     fn prefetch_issue_states(&self, _issues: &[IssueKey]) {}
 
+    /// The labels, author and text of issue `ticket_source_id` of `repo` as GitHub has them now
+    /// (#4600), for a person's `queue approve` of a ticket held before it starts. `None` when
+    /// GitHub isn't asked.
+    fn issue_start_facts(
+        &self,
+        _repo: &Repo,
+        _ticket_source_id: &str,
+    ) -> Result<Option<crate::github::IssueStartFacts>> {
+        Ok(None)
+    }
+
     /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
     /// it once per tick: a merge made outside the queue must show up (#3880).
     fn forget(&self) {}
@@ -261,6 +272,15 @@ impl MergeLookup for GhMergeLookup {
             answer
         });
         answer.map(Some).map_err(ConductorError::TicketSync)
+    }
+
+    fn issue_start_facts(
+        &self,
+        repo: &Repo,
+        ticket_source_id: &str,
+    ) -> Result<Option<crate::github::IssueStartFacts>> {
+        // Asked once per approval: no cache, so the text is the one GitHub has now.
+        crate::queue::start_hold::github_start_facts(repo, ticket_source_id).map(Some)
     }
 
     fn closed_unmerged_pr(&self, repo: &Repo, pr: i64) -> Result<bool> {
@@ -1518,7 +1538,11 @@ fn is_held(item: &QueueItem) -> bool {
     item.after.is_none()
         && matches!(
             super::park_kind(item),
-            Some(super::ParkKind::NotReady | super::ParkKind::Settling)
+            Some(
+                super::ParkKind::NotReady
+                    | super::ParkKind::Settling
+                    | super::ParkKind::StartHeld
+            )
         )
 }
 

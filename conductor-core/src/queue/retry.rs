@@ -1175,6 +1175,17 @@ pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
         )),
+        // Nothing started (#4600): the label comes off, or a person approves it.
+        Some(ParkKind::StartHeld) => Err(refusal(
+            RetryRefusalReason::NotFailed,
+            format!(
+                "{label} wasn't started: {}; {}",
+                super::start_hold::reason(&item.start_holds)
+                    .unwrap_or_default()
+                    .trim_start_matches(super::check::NOT_READY_PREFIX),
+                start_hold_next(&label, item)
+            ),
+        )),
         // Nothing failed: a person merges its PR (#3920).
         Some(ParkKind::Held) => Err(refusal(
             RetryRefusalReason::NotFailed,
@@ -1226,6 +1237,18 @@ pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             };
             Err(refusal(RetryRefusalReason::NotFailed, message))
         }
+    }
+}
+
+/// What ends the start hold of `item` (#4600), in words, for a refusal.
+pub(super) fn start_hold_next(label: &str, item: &QueueItem) -> String {
+    if super::start_hold::has_triage(&item.start_holds) {
+        format!(
+            "take the label off once you have read it: `{}`",
+            super::start_hold::triage_command(&item.ticket_source_id)
+        )
+    } else {
+        format!("start it once you have read it: `conductor queue approve {label}`")
     }
 }
 

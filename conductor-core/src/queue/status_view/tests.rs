@@ -59,6 +59,7 @@ fn entry(repo: &str, n: usize, base: &str, state: QueueState) -> StatusEntry {
             after_release: None,
             milestone_mismatch: None,
             finished_run: None,
+            start_holds: Vec::new(),
         },
         waiting_on: vec![],
         blocker_warnings: vec![],

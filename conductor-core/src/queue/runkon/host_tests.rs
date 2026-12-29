@@ -28,6 +28,7 @@ mod prepares;
 mod releases;
 mod retries;
 mod scenarios;
+mod start_holds;
 mod ticket_runs;
 mod transient;
 mod turn_limit;
@@ -160,6 +161,24 @@ struct Fake {
     trial_calls: Vec<(String, String)>,
     /// How many PR heads were read from git.
     head_reads: usize,
+    /// What GitHub says of each issue's labels and author (#4600), by its number; one missing
+    /// here is by an `OWNER`, with no labels.
+    start_facts: HashMap<String, crate::github::IssueStartFacts>,
+    /// The issues whose labels and author can't be read.
+    start_facts_fail: HashSet<String>,
+    /// How often an issue's labels and author were read.
+    start_reads: usize,
+}
+
+/// What GitHub says of an issue by an `OWNER`, with no labels: it starts.
+pub(super) fn trusted_facts() -> crate::github::IssueStartFacts {
+    crate::github::IssueStartFacts {
+        title: "T".into(),
+        body: "B".into(),
+        labels: Vec::new(),
+        author: Some("owner".into()),
+        author_association: Some("OWNER".into()),
+    }
 }
 
 /// What happens while a worktree is made.
@@ -462,6 +481,23 @@ impl QueueLauncher for FakeLauncher {
         }
         let known = fake.fingerprints.get(&item.ticket_source_id).cloned();
         Ok(known.unwrap_or_else(|| format!("fp-{}", item.ticket_source_id)))
+    }
+
+    fn ticket_start_facts(
+        &self,
+        _: &Repo,
+        item: &QueueItem,
+    ) -> Result<crate::github::IssueStartFacts> {
+        let mut fake = self.fake();
+        fake.start_reads += 1;
+        if fake.start_facts_fail.contains(&item.ticket_source_id) {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(fake
+            .start_facts
+            .get(&item.ticket_source_id)
+            .cloned()
+            .unwrap_or_else(trusted_facts))
     }
 
     fn fetch_base(&self, _: &Repo, branch: &str) -> Option<String> {

@@ -366,6 +366,12 @@ pub struct ConductorItem {
     /// Cleared when a retry or an approve takes the item out of its park.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_run: Option<FinishedRun>,
+    /// Why the queue doesn't start the ticket yet (#4600): it has the label `needs-triage`, or
+    /// its author isn't trusted, as the runner (or `queue add`) last read it, and a person's
+    /// approval of its text. The host writes the holds; only a person's `queue approve` writes
+    /// the approval. A command keeps both ([`crate::queue::store::remap`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_hold: Option<crate::queue::start_hold::StartHoldRecord>,
 }
 
 /// An item's own ticket run that completed after the item was parked in it, with its PR open,
@@ -419,7 +425,16 @@ impl ConductorItem {
             milestone_mismatch: None,
             cost_capped_cents: None,
             finished_run: None,
+            start_hold: None,
         }
+    }
+
+    /// The holds of the last evaluation of the ticket's start (#4600); empty when there are none.
+    pub fn start_holds(&self) -> &[crate::queue::start_hold::TicketHold] {
+        self.start_hold
+            .as_ref()
+            .map(|r| r.holds.as_slice())
+            .unwrap_or_default()
     }
 }
 

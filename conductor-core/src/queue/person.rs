@@ -116,6 +116,30 @@ pub fn person_request(
             ],
             None,
         ),
+        // Held before it starts (#4600): a person takes the label off, or starts a ticket by an
+        // untrusted author once they read it.
+        ParkKind::StartHeld => {
+            let action = if super::start_hold::has_triage(&item.start_holds) {
+                RequestAction {
+                    action: ActionKind::AnswerOnTicket {
+                        url: item.ticket_url.clone(),
+                    },
+                    does: format!(
+                        "Read the ticket, then take the label off: `{}`.",
+                        super::start_hold::triage_command(&item.ticket_source_id)
+                    ),
+                }
+            } else {
+                RequestAction {
+                    action: ActionKind::StartAnyway,
+                    does: format!(
+                        "Starts the ticket once you have read it: `conductor queue approve \
+                         {label}`."
+                    ),
+                }
+            };
+            (PersonRequestKind::NotReady, vec![action], None)
+        }
         // A person merges its PR (#3920), which needs nothing from the queue: no request. A
         // settling item (#4220) waits for the runner's re-check, and a retrying one (#4265) for
         // the runner's retry of its merge, not for a person.
@@ -290,6 +314,10 @@ pub fn recommended_command(
     let label = item.label();
     Ok(match kind {
         PersonRequestKind::MergeSignOff { .. } => Some(format!("conductor queue approve {label}")),
+        // Held before it starts (#4600): take the label off, or start it once read.
+        PersonRequestKind::NotReady if !item.start_holds.is_empty() => {
+            super::start_hold::next_command(&label, &item.ticket_source_id, &item.start_holds)
+        }
         PersonRequestKind::NotReady => Some(format!(
             "answer on the ticket ({}), or conductor queue approve {label}",
             item.ticket_url

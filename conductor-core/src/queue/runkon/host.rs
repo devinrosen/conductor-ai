@@ -39,13 +39,14 @@ use super::item::{
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    check_fingerprint, finish_handoff, forget_preparation, has_prepare, RowFacts, RunkonItem,
-    SendBackDetails, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
+    before_start, check_fingerprint, finish_handoff, forget_preparation, has_prepare, RowFacts,
+    RunkonItem, SendBackDetails, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
 };
 use crate::config::{Config, QueueConfig};
 use crate::db;
 use crate::disk::{gb_of, FreeSpace, GB};
 use crate::error::{ConductorError, Result};
+use crate::github::IssueStartFacts;
 use crate::queue::assignments::{resolve, Runs};
 use crate::queue::base_check::{lane_key, with_base_conflict_note};
 use crate::queue::check::{
@@ -69,6 +70,7 @@ use crate::queue::runner::{
     unreadable_merge_holds, ApprovedEnding, ConflictWait, DiskHold, HandoffEnd, MergeEnd,
     PrepareAgain, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
+use crate::queue::start_hold::{self, StartHoldRecord};
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::transient_retry;
 use crate::queue::{
@@ -373,6 +375,22 @@ pub(super) struct HostState {
     /// How many failed trial merges were logged, for the tests.
     #[cfg(test)]
     trial_warnings: usize,
+    /// What was last read of each unstarted ticket's labels and author (#4600), for its start
+    /// holds.
+    start_reads: HashMap<ItemId, StartRead>,
+}
+
+/// What was last read of a ticket's labels and author (#4600).
+#[derive(Debug, Clone)]
+struct StartRead {
+    /// When it was last asked.
+    at: DateTime<Utc>,
+    /// The ticket's `synced_at` then: a sync that saw it since reads it again.
+    synced: Option<String>,
+    /// The last read that succeeded, if any.
+    facts: Option<IssueStartFacts>,
+    /// Why the last read failed; `None` when it succeeded.
+    failed: Option<String>,
 }
 
 /// How long a PR head that was read is used before it is read again, because a push to the
@@ -2614,6 +2632,105 @@ impl ConductorQueueHost {
             .cloned()
     }
 
+    /// Why `item`'s ticket doesn't start yet (#4600): it has the label `needs-triage`, or its
+    /// author isn't trusted. Only a GitHub ticket of an item that hasn't started is held, before
+    /// its check or its ticket run. Its labels and author are read every [`READINESS_EVERY`]
+    /// while it waits, and every [`CHECK_REFRESH_EVERY`], or when a sync saw the ticket, while it
+    /// is held. The holds found are written to the payload when they change.
+    ///
+    /// A ticket that was never read, or whose holds just ended, doesn't start in this poll: it
+    /// starts at the next, so that runkon claims what was written. A failed read never lets a
+    /// ticket start.
+    fn start_held(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        if item.is_parked() || !before_start(item) {
+            return Ok(None);
+        }
+        let source = crate::queue::retry::ticket_source_type(conn, view).map_err(host_error)?;
+        if source.as_deref() != Some("github") {
+            return Ok(None);
+        }
+        let stored = item.payload.start_holds().to_vec();
+        let every = if stored.is_empty() {
+            READINESS_EVERY
+        } else {
+            CHECK_REFRESH_EVERY
+        };
+        let every = chrono::Duration::seconds(every.as_secs() as i64);
+        let synced = check::ticket_synced_at(conn, &item.payload.ticket_id).map_err(host_error)?;
+        let known = self.state().start_reads.get(&item.id).cloned();
+        let fresh = known
+            .as_ref()
+            .filter(|read| read.synced == synced && now - read.at < every)
+            .cloned();
+        let read = match fresh {
+            Some(read) => read,
+            None => {
+                let asked = self
+                    .repo(conn, &view.repo_id)
+                    .and_then(|repo| self.launcher.ticket_start_facts(&repo, view));
+                let earlier = known.and_then(|k| k.facts);
+                let read = match asked {
+                    Ok(facts) => StartRead {
+                        at: now,
+                        synced,
+                        facts: Some(facts),
+                        failed: None,
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            "queue: reading the author and labels of {}: {e}",
+                            view.label()
+                        );
+                        StartRead {
+                            at: now,
+                            synced,
+                            facts: earlier,
+                            failed: Some(e.to_string()),
+                        }
+                    }
+                };
+                self.state().start_reads.insert(item.id, read.clone());
+                read
+            }
+        };
+        let approval = item
+            .payload
+            .start_hold
+            .as_ref()
+            .and_then(|r| r.approval.as_ref());
+        let holds = match (&read.facts, &read.failed) {
+            (Some(facts), None) => {
+                start_hold::evaluate(facts, &self.config.queue.trusted_authors, approval)
+            }
+            // Read before, but not now: the holds stay as they were.
+            (Some(_), Some(_)) => stored.clone(),
+            // Never read: its author couldn't be read.
+            (None, _) => start_hold::unread(&stored),
+        };
+        if holds != stored {
+            self.edit(&item.id, |payload| {
+                let record = payload.start_hold.get_or_insert_with(Default::default);
+                record.holds = holds.clone();
+                if *record == StartHoldRecord::default() {
+                    payload.start_hold = None;
+                }
+            })?;
+        }
+        if let Some(reason) = start_hold::reason(&holds) {
+            return Ok(Some(reason));
+        }
+        if let Some(failed) = &read.failed {
+            return Ok(Some(format!("its ticket couldn't be read: {failed}")));
+        }
+        Ok((holds != stored).then(|| "its ticket was read; it starts at the next poll".into()))
+    }
+
     fn merge_order(&self, conn: &Connection, item: &RunkonItem) -> HostResult<Option<String>> {
         if has_prepare(item) || !self.has_split(conn, item)? {
             return Ok(None);
@@ -2758,6 +2875,13 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let pause = self.pause_now(&conn, now);
         if let Some(reason) = held_by_except_pause(pause, &view, phase) {
             return Ok(StartGate::NotYet { reason });
+        }
+        // A ticket nobody has read, or by an untrusted author (#4600): neither its check's agent
+        // nor its ticket run starts, and it takes no place and no usage admission.
+        if matches!(phase.name.as_str(), CHECK_PHASE | RUN_PHASE) {
+            if let Some(reason) = self.start_held(&conn, item, &view, now)? {
+                return Ok(StartGate::NotYet { reason });
+            }
         }
         let wait = match phase.name.as_str() {
             CHECK_PHASE => match self.check_waits(&conn, &snapshot, item, phase, &view, now)? {

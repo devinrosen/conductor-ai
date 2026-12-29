@@ -43,6 +43,10 @@ pub enum AgentAction {
     ServerKeyCreate,
     /// `server key revoke` (#4533): revoking a key of the API server. Only a person does that.
     ServerKeyRevoke,
+    /// `queue approve`, `queue recheck` or `queue retry` of a ticket held before it starts
+    /// (#4600): `triage` when it has the label `needs-triage`, else its author isn't trusted.
+    /// Only a person reads such a ticket and starts it.
+    StartHeldTicket { triage: bool },
 }
 
 impl AgentAction {
@@ -59,6 +63,7 @@ impl AgentAction {
             AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
             AgentAction::ServerKeyCreate => "server key create",
             AgentAction::ServerKeyRevoke => "server key revoke",
+            AgentAction::StartHeldTicket { .. } => "queue approve (a ticket held before it starts)",
         }
     }
 
@@ -94,7 +99,8 @@ impl AgentAction {
             | AgentAction::SetMode
             | AgentAction::BranchSuitesAccept
             | AgentAction::ServerKeyCreate
-            | AgentAction::ServerKeyRevoke => true,
+            | AgentAction::ServerKeyRevoke
+            | AgentAction::StartHeldTicket { .. } => true,
             AgentAction::Recheck
             | AgentAction::Retry
             | AgentAction::Fixing { .. }
@@ -137,7 +143,8 @@ impl AgentAction {
             | AgentAction::SetMode
             | AgentAction::BranchSuitesAccept
             | AgentAction::ServerKeyCreate
-            | AgentAction::ServerKeyRevoke => Some("person".to_string()),
+            | AgentAction::ServerKeyRevoke
+            | AgentAction::StartHeldTicket { .. } => Some("person".to_string()),
         }
     }
 
@@ -235,6 +242,14 @@ pub fn decide(
             message,
         })
     };
+    // The interface's own words (#4600): `agent_may.reason` shows them as they are.
+    if let AgentAction::StartHeldTicket { triage } = action {
+        return Err(refusal(
+            "person".to_string(),
+            RefusedBy::Person,
+            crate::queue::start_hold::agent_refusal(*triage).to_string(),
+        ));
+    }
     if action.is_persons() {
         let what = match action {
             AgentAction::Gate(GateAsk {

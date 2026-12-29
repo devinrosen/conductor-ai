@@ -138,6 +138,7 @@ pub mod run_wait;
 pub mod runkon;
 pub mod runner;
 pub mod show;
+pub mod start_hold;
 pub mod status_view;
 pub mod step_pools;
 pub(crate) mod store;
@@ -562,6 +563,10 @@ pub struct QueueItem {
     /// (`use_finished_run`). Not in the JSON: the retry options show it.
     #[serde(skip_serializing)]
     pub finished_run: Option<runkon::item::FinishedRun>,
+    /// Why the queue doesn't start the ticket yet (#4600): it has the label `needs-triage`, or its
+    /// author isn't trusted. Filled only while the item hasn't started; empty when nothing holds
+    /// it. Always in the JSON.
+    pub start_holds: Vec<start_hold::TicketHold>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -796,6 +801,11 @@ pub struct AddReport {
     /// it ships and the runner has created or accepted `base_branch`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_release: Option<String>,
+    /// The added tickets the runner holds before it starts them (#4600), each with why and what
+    /// ends it: one has the label `needs-triage`, or its author isn't trusted. Filled by
+    /// [`note_start_holds`]; a ticket whose labels and author couldn't be read isn't listed, and
+    /// the runner holds it anyway until they are read.
+    pub will_be_held: Vec<Skipped>,
 }
 
 /// Where a placed add put its items: `before` or `after` the queue item `anchor`
@@ -1360,7 +1370,69 @@ pub fn add_to_queue(
     };
     let mut report = enqueue_listing(conn, config, &repo, &listing, io)?;
     note_unresolved_blockers(conn, config, io.lookup, &mut report);
+    note_start_holds(conn, config, io.lookup, &mut report);
     Ok(report)
+}
+
+/// Read the labels and author of each added GitHub ticket (#4600), store the holds they give, so
+/// that `queue status` shows them before the runner's first poll, and tell in `report` which
+/// tickets will be held, and why. A failed read is logged and noted nowhere: the runner holds
+/// such a ticket until it can read it.
+pub fn note_start_holds(
+    conn: &Connection,
+    config: &Config,
+    lookup: &dyn MergeLookup,
+    report: &mut AddReport,
+) {
+    let mut held = Vec::new();
+    for item in &mut report.added {
+        match note_start_hold(conn, config, lookup, item) {
+            Ok(Some(reason)) => held.push(Skipped {
+                ticket: item.label(),
+                reason,
+            }),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                "queue: reading the author and labels of {}: {e}",
+                item.label()
+            ),
+        }
+    }
+    report.will_be_held = held;
+}
+
+/// [`note_start_holds`] for one added `item`, which is shown again as it is stored. Why it will be
+/// held, or `None` when it won't be or GitHub wasn't asked.
+fn note_start_hold(
+    conn: &Connection,
+    config: &Config,
+    lookup: &dyn MergeLookup,
+    item: &mut QueueItem,
+) -> Result<Option<String>> {
+    if retry::ticket_source_type(conn, item)?.as_deref() != Some("github") {
+        return Ok(None);
+    }
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    // Without a GitHub remote nothing can be read now; the runner holds it until it can.
+    if crate::github::parse_github_remote(&repo.remote_url).is_none() {
+        return Ok(None);
+    }
+    let Some(facts) = lookup.issue_start_facts(&repo, &item.ticket_source_id)? else {
+        return Ok(None);
+    };
+    let holds = start_hold::evaluate(&facts, &config.queue.trusted_authors, None);
+    if holds.is_empty() {
+        return Ok(None);
+    }
+    store::Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
+        if runkon::mapping::before_start(stored) {
+            let record = stored.payload.start_hold.get_or_insert_with(Default::default);
+            record.holds = holds.clone();
+        }
+        Ok(())
+    })?;
+    *item = get_item(conn, &item.id)?;
+    Ok(start_hold::add_reason(&item.label(), &holds))
 }
 
 /// Refuse an `--after-release` add that can't wait for that release (#3819): an unsafe or
@@ -2094,6 +2166,14 @@ pub struct QueueStatusItem {
     /// still targets its base: remove and add it again if the move was meant. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_mismatch: Option<String>,
+    /// Why the queue doesn't start the ticket yet (#4600), the label's first: `needs_triage` (it
+    /// has the label `needs-triage`; taking it off ends the hold at the runner's next read) or
+    /// `untrusted_author` (`author` and GitHub's `author_association`, both `null` when the
+    /// author couldn't be read, and `changed_since_approval`, true when a person had approved the
+    /// ticket and its title or body changed after that; a person's `conductor queue approve` ends
+    /// it). While it has any, the item is `parked` as `not-ready` and needs a person. Empty when
+    /// nothing holds it, and for an item that started.
+    pub start_holds: Vec<start_hold::TicketHold>,
     /// Whether an agent is handling the item's request (`person_request`), and until when
     /// (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. Only `queue status
     /// --json` and `conductor_queue_status` set it, for an item with a request; absent otherwise.
@@ -2410,6 +2490,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             milestone_mismatch,
             // Shown as the `use_finished_run` retry option.
             finished_run: _,
+            start_holds,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -2461,6 +2542,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_release: waiting_for_release.clone(),
             needs_conductor: needs_conductor.clone(),
             milestone_mismatch,
+            start_holds,
             agent_handling: None,
             agent_may: None,
         }

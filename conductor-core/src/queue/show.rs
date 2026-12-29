@@ -398,6 +398,23 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
     if let Some(gate) = &entry.waiting_gate {
         return gate_commands(gate);
     }
+    // Held before it starts (#4600): a person reads it, then takes the label off or starts it.
+    if let Some(command) =
+        super::start_hold::next_command(&label, &item.ticket, &item.start_holds)
+    {
+        let does = if super::start_hold::has_triage(&item.start_holds) {
+            "Takes the label needs-triage off, once you have read the ticket; it starts at the \
+             runner's next read."
+        } else {
+            "Starts the ticket by an untrusted author, once you have read it. A change of its \
+             title or body holds it again."
+        };
+        return vec![ShowCommand {
+            command,
+            does: does.to_string(),
+            recommended: true,
+        }];
+    }
     if held_by_check(item) {
         return vec![
             ShowCommand {
