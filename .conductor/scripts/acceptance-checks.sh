@@ -27,9 +27,10 @@
 #
 # SPLIT splits part checks into two steps (#4400), so the wait for CI can hold a place in the
 # `external` pool and the checks one in `compute`:
-#   (empty) both, in one step, as before: runs stored before the split, merged-checks of
-#           merge-prepared.wf, approval-checks of ci-at-approval.wf and hand runs.
-#   wait    wait-for-acceptance-checks / wait-for-fixed-checks: reads verify's record and waits
+#   (empty) both, in one step, as before: runs stored before the split, the unsplit
+#           merged-checks and approval-checks of an older pipeline base, and hand runs.
+#   wait    wait-for-acceptance-checks / wait-for-fixed-checks / wait-for-approval-results /
+#           wait-for-merged-results (#4617): reads verify's record and waits
 #           for CI as above, then asks the command again what is left with CI's results. When
 #           nothing is left it does the whole step itself (its run runs nothing), with the same
 #           outputs and markers, and emits no checks_left, so the workflow skips the checks step.
@@ -38,7 +39,7 @@
 #           step under the git dir, in conductor-acceptance-ci/<HEAD>, which it clears first. It
 #           hands over at once for a PR from a fork, without a PR number, with a conductor older
 #           than 0.44.0, or when the PR lists a Rust test as proof: answering it can build.
-#   run     acceptance-checks / fixed-checks: takes the wait step's evidence (CI_EVIDENCE) as it
+#   run     acceptance-checks / fixed-checks / approval-checks / merged-checks: takes the wait step's evidence (CI_EVIDENCE) as it
 #           is, never waits for CI again, and runs what is left. Evidence it can't use (none, for
 #           another commit, or naming a file that is gone) is read again once: verify's record and
 #           CI, retrying an unreadable answer but taking a pending one as it is.
@@ -59,8 +60,10 @@
 # `unknown`. The list never changes which checks run or their result.
 #
 # With checks_after_review = "quick" in verify.toml (#4367) ci-at-approval.wf runs part checks on the
-# approved commit (approval-checks), and merge-prepared.wf both parts on the head a base merge made
-# (merged-checks and merged-suites), after CI passed: only what CI has no result for runs.
+# approved commit (wait-for-approval-results, then approval-checks), and merge-prepared.wf both
+# parts on the head a base merge made (wait-for-merged-results, then merged-checks and
+# merged-suites), after CI passed: only what CI has no result for runs. Both split the wait from
+# the checks as above (#4617).
 #
 # Does nothing (empty outputs, no marker) in a dry run or when the repo has no verify.toml.
 # Refuses a working tree with changes, and fails when HEAD is not HEAD_SHA. A config error, or a

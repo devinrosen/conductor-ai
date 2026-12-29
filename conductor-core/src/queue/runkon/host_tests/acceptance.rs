@@ -1757,10 +1757,9 @@ fn five_runs_hold_an_external_place_at_once() {
     assert_eq!(w.item(merges).state, QueueState::Merged);
 }
 
-/// The pool the pipeline base gives the script step `step` of the real
-/// `.conductor/workflows/<wf>.wf`, as a run's snapshot gets it: the base defaults, with no
-/// `[step_pools]` of a repo.
-fn base_pool_of(wf: &str, step: &str) -> PoolKey {
+/// The pool the pipeline base gives the script step `step` of the workflow source `src`, as a
+/// run's snapshot gets it: the base defaults, with no `[step_pools]` of a repo. `None`: no pool.
+fn base_pool_in(src: &str, step: &str) -> Option<PoolKey> {
     use crate::pipeline::{apply_step_resources, effective_step_resources};
     use runkon_flow::dsl::WorkflowNode;
 
@@ -1771,24 +1770,31 @@ fn base_pool_of(wf: &str, step: &str) -> PoolKey {
         })
     }
 
+    let mut def = runkon_flow::dsl::parse_workflow_str(src, "<test>").unwrap();
+    let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let resources = effective_step_resources(wt.path(), repo.path()).unwrap();
+    apply_step_resources(&mut def, &resources);
+    find(&def.body, step)
+        .unwrap_or_else(|| panic!("{} has no script step {step}", def.name))
+        .map(PoolKey::new)
+}
+
+/// The pool the pipeline base gives the script step `step` of the real
+/// `.conductor/workflows/<wf>.wf`, as a run's snapshot gets it: the base defaults, with no
+/// `[resources]` of a repo.
+fn base_pool_of(wf: &str, step: &str) -> PoolKey {
     let src = std::fs::read_to_string(format!(
         "{}/../.conductor/workflows/{wf}.wf",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap();
-    let mut def = runkon_flow::dsl::parse_workflow_str(&src, wf).unwrap();
-    let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let resources = effective_step_resources(wt.path(), repo.path()).unwrap();
-    apply_step_resources(&mut def, &resources);
-    let pool = find(&def.body, step)
-        .unwrap_or_else(|| panic!("{wf}.wf has no script step {step}"))
-        .unwrap_or_else(|| panic!("{wf}.wf's {step} has no pool"));
-    PoolKey::new(pool)
+    base_pool_in(&src, step).unwrap_or_else(|| panic!("{wf}.wf's {step} has no pool"))
 }
 
-/// acceptance-checks' wait for CI and its checks are two steps (#4400): a queued run at the wait
+/// A step's wait for CI and its checks are two steps (#4400, #4617): a queued run at the wait
 /// step holds an `external` place and no `compute` one, and at the checks step the other way
-/// round. The same for reverify-acceptance-fix's wait-for-fixed-checks and fixed-checks.
+/// round. For prepare-merge's acceptance-checks, reverify-acceptance-fix's fixed-checks,
+/// ci-at-approval's approval-checks and merge-prepared's merged-checks.
 #[test]
 fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
     let w = World::new(1);
@@ -1796,18 +1802,30 @@ fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
     let id = w.add("1");
     w.settle();
     let run = w.run_of(&id);
-    for (wf, kind) in [
-        ("prepare-merge", "acceptance"),
-        ("reverify-acceptance-fix", "fixed"),
+    for (wf, wait, checks) in [
+        (
+            "prepare-merge",
+            "wait-for-acceptance-checks",
+            "acceptance-checks",
+        ),
+        (
+            "reverify-acceptance-fix",
+            "wait-for-fixed-checks",
+            "fixed-checks",
+        ),
+        (
+            "ci-at-approval",
+            "wait-for-approval-results",
+            "approval-checks",
+        ),
+        ("merge-prepared", "wait-for-merged-results", "merged-checks"),
     ] {
-        let wait = format!("wait-for-{kind}-checks");
-        let checks = format!("{kind}-checks");
-        let wait_pool = base_pool_of(wf, &wait);
-        let checks_pool = base_pool_of(wf, &checks);
+        let wait_pool = base_pool_of(wf, wait);
+        let checks_pool = base_pool_of(wf, checks);
         assert_eq!(wait_pool, external, "{wf}: {wait}");
         assert_eq!(checks_pool, compute, "{wf}: {checks}");
 
-        let entered = w.engines.enter_pool(&run, &wait, Some(&wait_pool));
+        let entered = w.engines.enter_pool(&run, wait, Some(&wait_pool));
         assert!(entered, "{wait}");
         w.settle();
         assert_eq!(w.engines.holders(&external), [run.as_str()], "{wait}");
@@ -1815,7 +1833,7 @@ fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
         let says = crate::queue::display::waits_on(&w.entry(&id));
         assert_eq!(says, Some(format!("waiting on GitHub: {wait}")));
 
-        let entered = w.engines.enter_pool(&run, &checks, Some(&checks_pool));
+        let entered = w.engines.enter_pool(&run, checks, Some(&checks_pool));
         assert!(entered, "{checks}");
         w.settle();
         assert_eq!(w.engines.holders(&compute), [run.as_str()], "{checks}");
@@ -1824,6 +1842,64 @@ fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
         w.engines.leave(&run);
         w.settle();
     }
+}
+
+/// merge-prepared's build and suites of the merged head never wait (#4617): a queued run at
+/// either holds a `compute` place, and no `external` one.
+#[test]
+fn a_run_builds_and_tests_the_merged_head_in_compute() {
+    let w = World::new(1);
+    let (external, compute) = (PoolKey::new(EXTERNAL_POOL), compute());
+    let id = w.add("1");
+    w.settle();
+    let run = w.run_of(&id);
+    for step in ["merged-build", "merged-base-suites"] {
+        let pool = base_pool_of("merge-prepared", step);
+        assert_eq!(pool, compute, "{step}");
+        assert!(w.engines.enter_pool(&run, step, Some(&pool)), "{step}");
+        w.settle();
+        assert_eq!(w.engines.holders(&compute), [run.as_str()], "{step}");
+        assert!(w.engines.holders(&external).is_empty(), "{step}");
+        w.engines.leave(&run);
+        w.settle();
+    }
+}
+
+/// The unsplit checks steps of the pipeline base of 0.48.0, which wait for CI's results in the
+/// same step (no `SPLIT`): ci-at-approval's approval-checks and merge-prepared's merged-checks.
+const UNSPLIT_CHECKS_0_48_0: &str = r#"workflow unsplit {
+  meta { trigger = "manual" targets = ["worktree"] }
+  script approval-checks {
+    run     = ".conductor/scripts/acceptance-checks"
+    env     = {
+      PART        = "checks"
+      HEAD_SHA    = "{{approval_head}}"
+      MERGED_FROM = "{{approval_merged_from}}"
+      PR_NUMBER   = "{{pr_number}}"
+      BASE_BRANCH = "{{feature_base_branch}}"
+      DRY_RUN     = "{{dry_run}}"
+    }
+    timeout = 9000
+  }
+  script merged-checks {
+    run     = ".conductor/scripts/acceptance-checks"
+    env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 9000
+  }
+}
+"#;
+
+/// A step that waits holds no compute place (#4617): in a run's snapshot of an older base, the
+/// unsplit approval-checks and merged-checks have no pool, so a queued run at either takes no
+/// place in `compute` (a script step without a pool takes none), while the split steps of the
+/// same names do.
+#[test]
+fn an_unsplit_checks_step_of_an_older_base_holds_no_compute_place() {
+    for step in ["approval-checks", "merged-checks"] {
+        assert_eq!(base_pool_in(UNSPLIT_CHECKS_0_48_0, step), None, "{step}");
+    }
+    assert_eq!(base_pool_of("ci-at-approval", "approval-checks"), compute());
+    assert_eq!(base_pool_of("merge-prepared", "merged-checks"), compute());
 }
 
 /// A run started by hand neither waits for a slot nor takes one, also when the runner resumes it.

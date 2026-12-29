@@ -7,7 +7,7 @@
 //      it merges it (`git merge --no-edit`, as check-pr-ready does) and pushes the merge as the
 //      developer, so CI runs once, on the head prepare-merge will find, instead of once here and
 //      again after check-pr-ready's merge. Every later step uses that head (approval_head), and
-//      approval-checks counts the files the merge brought in as changed (approval_merged_from).
+//      the checks count the files the merge brought in as changed (approval_merged_from).
 //      A conflict (aborted; prepare-merge resolves it, as before), a base already in the branch, a
 //      failed fetch, uncommitted changes, a refused push (undone) and a dry run merge and push
 //      nothing: the log line says why, and the run goes on with the approved commit. The step isn't
@@ -18,7 +18,12 @@
 //   1. it waits for the required CI checks;
 //   2. it runs here what CI has no result for on this commit (acceptance-checks.sh): the checks
 //      without a passed `ran:` step and the tests missing from CI's list. Verify's record for the
-//      commit counts too, so a clean first review runs nothing twice;
+//      commit counts too, so a clean first review runs nothing twice. Two steps run the script
+//      (#4617), as in prepare-merge: wait-for-approval-results (the `external` pool) waits up to
+//      30 minutes for CI's results, and approval-checks (the `compute` pool) runs what is left
+//      with the evidence the wait gathered (ci_evidence), without waiting again. When nothing is
+//      left the wait step ends the checks itself, with the same report, and approval-checks is
+//      skipped;
 //   3. it runs the device stage when it is pending. The pass is kept, so prepare-merge doesn't run
 //      it again;
 //   4. on any failure the fix-ci-failures agent gets the failed checks and tests, the fix gets the
@@ -77,35 +82,59 @@ workflow ci-at-approval {
   }
 
   if wait-for-approval-checks.checks_green {
-    // It may wait for CI's checks that aren't required, so it holds no pool.
-    script approval-checks {
+    // The wait for CI's results, which may wait for checks that aren't required: see step 2 at
+    // the top of this file. The timeouts (seconds) must fit the wait, and the slowest run of the
+    // checks.
+    script wait-for-approval-results {
       run     = ".conductor/scripts/acceptance-checks"
       env     = {
         PART        = "checks"
+        SPLIT       = "wait"
         HEAD_SHA    = "{{approval_head}}"
         MERGED_FROM = "{{approval_merged_from}}"
         PR_NUMBER   = "{{pr_number}}"
         BASE_BRANCH = "{{feature_base_branch}}"
         DRY_RUN     = "{{dry_run}}"
       }
-      timeout = 9000
+      timeout = 3000
     }
 
-    unless approval-checks.suites_failed {
-      script device-pending {
-        run = ".conductor/scripts/device-pending"
-        env = {
-          FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
-          DRY_RUN             = "{{dry_run}}"
+    if wait-for-approval-results.checks_left {
+      script approval-checks {
+        run     = ".conductor/scripts/acceptance-checks"
+        env     = {
+          PART        = "checks"
+          SPLIT       = "run"
+          CI_EVIDENCE = "{{ci_evidence}}"
+          HEAD_SHA    = "{{approval_head}}"
+          MERGED_FROM = "{{approval_merged_from}}"
+          PR_NUMBER   = "{{pr_number}}"
+          BASE_BRANCH = "{{feature_base_branch}}"
+          DRY_RUN     = "{{dry_run}}"
         }
+        timeout = 7200
       }
+    }
 
-      if device-pending.device_pending {
-        script verify-device {
-          run = ".conductor/scripts/verify"
+    // A failure when nothing was left is the wait step's; approval-checks.suites_failed is false
+    // when it was skipped.
+    unless wait-for-approval-results.suites_failed {
+      unless approval-checks.suites_failed {
+        script device-pending {
+          run = ".conductor/scripts/device-pending"
           env = {
-            VERIFY_STAGE        = "device"
             FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+            DRY_RUN             = "{{dry_run}}"
+          }
+        }
+
+        if device-pending.device_pending {
+          script verify-device {
+            run = ".conductor/scripts/verify"
+            env = {
+              VERIFY_STAGE        = "device"
+              FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+            }
           }
         }
       }

@@ -1,4 +1,4 @@
-// Generated from template: merge-prepared v1.6.0
+// Generated from template: merge-prepared v1.7.0
 //
 // The second part of verify-and-merge (#4216): merge a PR that prepare-merge prepared. It has no
 // gate and calls no workflow, so it never waits for a person and no agent commits anything here.
@@ -108,8 +108,8 @@ workflow merge-prepared {
         }
       }
 
-      // A build here, while CI runs. Then only what CI has no result for: merged-checks counts the
-      // files the merge brought in as changed too, so it covers the suites that only the incoming
+      // A build here, while CI runs. Then only what CI has no result for: the checks count the
+      // files the merge brought in as changed too, so they cover the suites that only the incoming
       // base touches, and merged-suites takes the device pool only when a device check is left.
       // Each step runs only when the one before it passed; prepared-outcome names the failure.
       if after-base-mode.ci_after_base {
@@ -126,19 +126,37 @@ workflow merge-prepared {
           }
 
           if wait-for-ci-merged-checks.checks_green {
-            script merged-checks {
+            // Two steps run the script (#4617), as in prepare-merge: wait-for-merged-results (the
+            // `external` pool) waits up to 30 minutes for CI's results, and merged-checks (the
+            // `compute` pool) runs what is left with the evidence the wait gathered
+            // (ci_evidence), without waiting again. When nothing is left the wait step ends the
+            // checks itself, with the same report, and merged-checks is skipped. The timeouts
+            // (seconds) must fit the wait, and the slowest run of the checks.
+            script wait-for-merged-results {
               run     = ".conductor/scripts/acceptance-checks"
-              env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
-              timeout = 9000
+              env     = { PART = "checks" SPLIT = "wait" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+              timeout = 3000
             }
 
-            unless merged-checks.suites_failed {
-              if merged-checks.device_checks_left {
-                unless device-on-base.device_on_base {
-                  script merged-suites {
-                    run     = ".conductor/scripts/acceptance-checks"
-                    env     = { PART = "device" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
-                    timeout = 5400
+            if wait-for-merged-results.checks_left {
+              script merged-checks {
+                run     = ".conductor/scripts/acceptance-checks"
+                env     = { PART = "checks" SPLIT = "run" CI_EVIDENCE = "{{ci_evidence}}" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+                timeout = 7200
+              }
+            }
+
+            // A failure when nothing was left is the wait step's; merged-checks.suites_failed is
+            // false when it was skipped. device_checks_left is the wait step's on both paths.
+            unless wait-for-merged-results.suites_failed {
+              unless merged-checks.suites_failed {
+                if wait-for-merged-results.device_checks_left {
+                  unless device-on-base.device_on_base {
+                    script merged-suites {
+                      run     = ".conductor/scripts/acceptance-checks"
+                      env     = { PART = "device" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+                      timeout = 5400
+                    }
                   }
                 }
               }

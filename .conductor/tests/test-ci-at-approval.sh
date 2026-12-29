@@ -106,9 +106,25 @@ outcome() { # ROUNDS ENTRY...
   run_script approval-outcome.sh PATH="$STUB/bin:$PATH" GH_RETRY_DELAYS=0 HEAD_SHA="$HEAD_SHA" \
     CI_FIX_ROUNDS="$rounds" PRIOR_CONTEXTS="$(printf '%s\n' "$@" | jq -sc .)"
 }
-approval_checks() {
+approval_checks() { # [ENV=VAL...]
   run_script acceptance-checks.sh PATH="$STUB/bin:$PATH" GH_RETRY_DELAYS=0 PART=checks HEAD_SHA="$HEAD_SHA" \
-    PR_NUMBER=7 BASE_BRANCH=main DRY_RUN=false ACCEPTANCE_CI_WAIT=0 ACCEPTANCE_CI_POLL=1
+    PR_NUMBER=7 BASE_BRANCH=main DRY_RUN=false ACCEPTANCE_CI_WAIT=0 ACCEPTANCE_CI_POLL=1 "$@"
+}
+# split_checks [ENV=VAL...] — the checks as ci-at-approval.wf runs them since #4617: the wait step
+# wait-for-approval-results (SPLIT=wait), then, on checks_left, approval-checks (SPLIT=run) with
+# the wait's ci_evidence. SPLIT_ENTRIES: their prior_contexts entries, one per line; HANDED_OVER:
+# 1 when approval-checks ran.
+split_checks() {
+  approval_checks SPLIT=wait "$@"
+  [ "$EXIT" -eq 0 ] || fail "wait-for-approval-results failed: $STDERR"
+  SPLIT_ENTRIES=$(as_entry wait-for-approval-results)
+  HANDED_OVER=0
+  flow_output | jq -e '.markers | index("checks_left")' > /dev/null 2>&1 || return 0
+  HANDED_OVER=1
+  approval_checks SPLIT=run CI_EVIDENCE="$(flow_output | jq -r .ci_evidence)" "$@"
+  [ "$EXIT" -eq 0 ] || fail "approval-checks failed: $STDERR"
+  SPLIT_ENTRIES="$SPLIT_ENTRIES
+$(as_entry approval-checks)"
 }
 assert_failures() { # TEXT — ci_failures holds TEXT
   flow_output | jq -e --arg t "$1" '.ci_failures | contains($t)' > /dev/null \
@@ -214,6 +230,106 @@ outcome 0 "$GREEN" "$CHECKED" "$PENDING"
 assert_exit 1
 run_script approval-outcome.sh PRIOR_CONTEXTS='{{prior_contexts}}' HEAD_SHA="$HEAD_SHA"
 assert_exit 1
+
+# --- the wait for CI's results apart from the checks (#4617) ------------------------------------
+
+# same_outcome UNSPLIT_ENTRY SPLIT_ENTRIES — approval-outcome gives the same exit, markers and
+# ci_failures for the one-step entry and the two steps' entries.
+same_outcome() {
+  local one
+  outcome 0 "$GREEN" "$1" "$NOT_PENDING"
+  one=$(printf '%s ' "$EXIT"; flow_output | jq -cS '{markers, ci_failures}')
+  outcome 0 "$GREEN" "$2" "$NOT_PENDING"
+  assert_eq "$one" "$(printf '%s ' "$EXIT"; flow_output | jq -cS '{markers, ci_failures}')" "the outcome of the two steps"
+}
+
+case_begin "split checks: a failure from approval-checks after a hand-over is named as the one step's (#4617)"
+new_repo
+ci success success "core m::one
+" ""
+touch "$STUB/fail-suite"
+approval_checks
+assert_marker suites_failed
+unsplit=$(as_entry approval-checks)
+split_checks
+assert_eq 1 "$HANDED_OVER" "the wait step handed over"
+same_outcome "$unsplit" "$SPLIT_ENTRIES"
+assert_marker needs_ci_fix
+assert_failures "tw-suite"
+
+case_begin "split checks: a failure wait-for-approval-results ended itself is named as approval-checks' (#4617)"
+new_repo
+ci success success "core m::one
+" ""
+touch "$STUB/fail-suite"
+approval_checks
+assert_marker suites_failed
+# When nothing is left, the wait step ends the checks with the report of one step
+# (test-acceptance-checks.sh), so its entry is that report under its own name.
+report=$(flow_output)
+unsplit=$(printf '%s' "$report" | jq -c '{step: "approval-checks", markers: (.markers // []), context: (.context // ""), structured_output: tojson}')
+waited=$(printf '%s' "$report" | jq -c '{step: "wait-for-approval-results", markers: (.markers // []), context: (.context // ""), structured_output: tojson}')
+same_outcome "$unsplit" "$waited"
+assert_marker needs_ci_fix
+assert_failures "tw-suite"
+# The same with the failure from approval-checks after a hand-over.
+handed=$(entry wait-for-approval-results '["checks_left"]' "Left for the checks step" '{"ci_evidence":"{}"}')
+same_outcome "$unsplit" "$handed
+$unsplit"
+
+case_begin "split checks: CI late or never coming, the checks run in approval-checks with today's outcome (#4617)"
+new_repo
+# No CI run on the commit: the grace, then everything runs.
+echo '{"workflow_runs": []}' > "$STUB/actions.json"
+echo '{"jobs": []}' > "$STUB/jobs.json"
+echo '{"artifacts": []}' > "$STUB/arts.json"
+approval_checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+unsplit=$(as_entry approval-checks)
+: > "$STUB/calls"
+split_checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+assert_eq 1 "$HANDED_OVER" "no CI run: the wait step handed over"
+assert_eq 1 "$(grep -cx tw-suite "$STUB/calls")" "the suite runs once"
+same_outcome "$unsplit" "$SPLIT_ENTRIES"
+assert_exit 0
+assert_no_markers
+# CI still running at the limit.
+echo '{"workflow_runs": [{"id": 101, "workflow_id": 1, "name": "CI", "status": "in_progress", "html_url": "https://ci/run", "run_started_at": "2026-01-01T10:00:00Z"}]}' > "$STUB/actions.json"
+echo '{"jobs": [{"name": "Test", "status": "in_progress", "html_url": "https://ci/job", "steps": [{"name": "nextest", "conclusion": null}, {"name": "ran: cargo nextest -p core", "conclusion": null}]}]}' > "$STUB/jobs.json"
+approval_checks
+unsplit=$(as_entry approval-checks)
+split_checks
+assert_eq 1 "$HANDED_OVER" "CI late: the wait step handed over"
+same_outcome "$unsplit" "$SPLIT_ENTRIES"
+assert_exit 0
+assert_no_markers
+
+case_begin "split checks: nothing left passes from the wait step; a hand-over without approval-checks never approves (#4617)"
+new_repo
+outcome 0 "$GREEN" "$(entry wait-for-approval-results '[]')" "$NOT_PENDING"
+assert_exit 0
+assert_no_markers
+outcome 0 "$GREEN" "$(entry wait-for-approval-results '["checks_left"]')" "$NOT_PENDING"
+assert_exit 1
+assert_stderr_contains "did not run"
+outcome 0 "$GREEN" "$(entry wait-for-approval-results '["checks_left"]')" "$CHECKED" "$NOT_PENDING"
+assert_exit 0
+assert_no_markers
+# A run stored before the split: approval-checks alone, as before.
+outcome 0 "$GREEN" "$CHECKED" "$NOT_PENDING"
+assert_exit 0
+assert_no_markers
+
+case_begin "ci-at-approval.wf: the device stage waits for both checks steps, and the wait for CI's results comes after the required checks (#4617)"
+wf="$(dirname "$SCRIPTS")/workflows/ci-at-approval.wf"
+order=$(grep -oE '^ +(call workflow|call|script) [a-z-]+' "$wf" | awk '{ print $NF }' | paste -sd ' ' -)
+case "$order" in
+  *"wait-for-approval-checks wait-for-approval-results approval-checks device-pending verify-device approval-outcome"*) ;;
+  *) fail "ci-at-approval's steps: $order" ;;
+esac
+grep -qE '^    if wait-for-approval-results\.checks_left \{' "$wf" || fail "approval-checks isn't under if wait-for-approval-results.checks_left"
+awk '/^    unless wait-for-approval-results\.suites_failed \{/ { a = NR } /^      unless approval-checks\.suites_failed \{/ && a { b = NR }
+  /^        script device-pending \{/ && b { c = NR } END { exit !(a && b && c && a < b && b < c) }' "$wf" \
+  || fail "device-pending isn't under unless wait-for-approval-results.suites_failed { unless approval-checks.suites_failed"
 
 case_begin "a fix that commits nothing, or that is already pushed, fails the run"
 new_repo
