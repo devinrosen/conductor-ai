@@ -5,6 +5,7 @@
 //! routes' own rule, [`crate::pools::may_call`]: a key in use once the server has had one, from
 //! any machine, and on a server without a key a change only from this machine.
 
+use crate::recorded::RequestCaller;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -19,6 +20,7 @@ use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::queue::assignments::{
     self, AssignRequest, Assigned, Assignment, RunsChoice, Unassigned,
 };
+use conductor_core::queue::{ActionRecord, QueueActionKind};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +52,7 @@ fn routes() -> Router<AppState> {
 async fn check(State(access): State<WebAccess>, request: Request, next: Next) -> Response {
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
     match access.check(request.headers(), request.extensions(), reads) {
-        Ok(()) => next.run(request).await,
+        Ok(_) => next.run(request).await,
         Err(refusal) => access.refusal_response(refusal),
     }
 }
@@ -151,6 +153,7 @@ pub struct PoolAssignRequest {
 /// accepted. Same as `conductor queue pool assign`.
 pub async fn assign(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Json<Assigned>, ApiError> {
     let asked = serde_json::from_slice::<PoolAssignRequest>(&body).map_err(|e| {
@@ -166,9 +169,17 @@ pub async fn assign(
         capacity: asked.capacity,
         for_: asked.for_,
     };
+    let detail = assignment_detail(
+        &request.workflow,
+        Some(&request.pool),
+        request.repo.as_deref(),
+    );
     // No event from here on either: the assignment watcher sends `pools_changed`.
     on_db(&state, move |conn, config| {
-        assignments::assign(conn, &config.queue, &request, chrono::Utc::now())
+        let assigned = assignments::assign(conn, &config.queue, &request, chrono::Utc::now())?;
+        let record = ActionRecord::default().with_detail(detail);
+        crate::recorded::record_on(conn, &caller, QueueActionKind::PoolAssign, record);
+        Ok(assigned)
     })
     .await
 }
@@ -206,12 +217,31 @@ pub struct PoolUnassignQuery {
 /// pool unassign`.
 pub async fn unassign(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Query(query): Query<PoolUnassignQuery>,
 ) -> Result<Json<Unassigned>, ApiError> {
     on_db(&state, move |conn, config| {
         let repo = query.repo.as_deref();
         let now = chrono::Utc::now();
-        assignments::unassign(conn, &config.queue, &query.workflow, repo, query.runs, now)
+        let unassigned =
+            assignments::unassign(conn, &config.queue, &query.workflow, repo, query.runs, now)?;
+        let detail = assignment_detail(&query.workflow, None, repo);
+        let record = ActionRecord::default().with_detail(detail);
+        crate::recorded::record_on(conn, &caller, QueueActionKind::PoolUnassign, record);
+        Ok(unassigned)
     })
     .await
+}
+
+/// What a recorded assignment's change was (#4536): the workflow, the pool it got, and the repo
+/// when it was for one.
+fn assignment_detail(workflow: &str, pool: Option<&str>, repo: Option<&str>) -> String {
+    let mut detail = workflow.to_string();
+    if let Some(pool) = pool {
+        detail.push_str(&format!(" -> {pool}"));
+    }
+    if let Some(repo) = repo {
+        detail.push_str(&format!(" in {repo}"));
+    }
+    detail
 }

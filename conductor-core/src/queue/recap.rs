@@ -16,7 +16,10 @@ use runkon_stats::{interval, run_set_times_of, HistorySource, Interval, StatsOpt
 use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
-use super::actor::{actions_between, recorded_since, Actor, QueueActionKind, StoredAction};
+use super::actor::{
+    actions_between, answerer_with_key, recorded_since, Actor, QueueActionKind, RecordedKey,
+    StoredAction,
+};
 use super::cost::run_costs;
 use super::readiness::{item_facts, GateLookup, ItemFacts};
 use super::report::history;
@@ -152,6 +155,10 @@ pub struct RecapAction {
     pub detail: Option<String>,
     /// The gate's feedback or the fixing note; `null` when none was given.
     pub note: Option<String>,
+    /// The server key the action was taken with (#4536), as it was named then. Left out for an
+    /// action without one, so such a row reads as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<RecordedKey>,
 }
 
 /// What kind of event a [`RecapEvent`] is.
@@ -524,6 +531,7 @@ fn listed(stored: StoredAction, actor: RecapActor, slugs: &HashMap<String, Strin
         step_name: stored.step_name,
         detail: stored.detail,
         note: stored.note,
+        key: stored.key,
     }
 }
 
@@ -667,6 +675,7 @@ fn not_recorded(
                 step_name: Some(answer.step_name),
                 detail: None,
                 note: answer.feedback.filter(|f| !f.trim().is_empty()),
+                key: None,
             },
         ));
     }
@@ -903,6 +912,7 @@ fn action_line(a: &RecapAction) -> String {
         RecapActor::Agent => "agent",
         RecapActor::NotRecorded => "not recorded",
     };
+    let actor = answerer_with_key(actor, a.key.as_ref().map(|key| key.name.as_str()));
     let target = match (&a.repo, &a.ticket, &a.run_id) {
         (Some(repo), Some(ticket), _) => format!("{repo}#{ticket}"),
         (_, _, Some(run)) => format!("run {run}"),
@@ -941,6 +951,29 @@ fn action_word(kind: QueueActionKind) -> &'static str {
         QueueActionKind::Recheck => "rechecked",
         QueueActionKind::BranchSuitesRun => "ran the device suites on the base branch of",
         QueueActionKind::BranchSuitesAccept => "accepted the failed device suites of",
+        QueueActionKind::Add => "added",
+        QueueActionKind::Move => "moved",
+        QueueActionKind::Remove => "removed",
+        QueueActionKind::Pause => "paused the queue",
+        QueueActionKind::Resume => "resumed the queue",
+        QueueActionKind::RunnerStop => "stopped the runner",
+        QueueActionKind::RunnerCancelStop => "called off the runner's stop",
+        QueueActionKind::RunnerDropHolds => "dropped the runner's holds",
+        QueueActionKind::Hold => "held",
+        QueueActionKind::HoldClear => "released the hold of",
+        QueueActionKind::WatchMode => "set the watch mode",
+        QueueActionKind::PoolCapacity => "set the size of a pool",
+        QueueActionKind::PoolCapacityReset => "reset the size of a pool",
+        QueueActionKind::PoolAssign => "assigned a pool",
+        QueueActionKind::PoolUnassign => "removed a pool assignment",
+        QueueActionKind::TicketSync => "synced the tickets",
+        QueueActionKind::RunCancel => "cancelled",
+        QueueActionKind::RunPause => "paused",
+        QueueActionKind::RunResume => "resumed",
+        QueueActionKind::RunDismiss => "dismissed",
+        QueueActionKind::AgentAnswer => "answered an agent's question",
+        QueueActionKind::PushDeviceAdd => "registered a device for push notices",
+        QueueActionKind::PushDeviceRemove => "removed a device from push notices",
     }
 }
 

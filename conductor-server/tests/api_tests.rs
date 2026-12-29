@@ -599,6 +599,7 @@ const STEP_KEYS: &[&str] = &[
     "gate_prompt",
     "gate_timeout",
     "gate_approved_by",
+    "gate_approved_key",
     "gate_approved_at",
     "gate_feedback",
     "structured_output",

@@ -1104,7 +1104,7 @@ pub fn request_run(
     )?;
     record_action(
         conn,
-        caller.actor,
+        caller,
         QueueActionKind::BranchSuitesRun,
         ActionRecord {
             repo_id: Some(repo.id.clone()),
@@ -1159,7 +1159,7 @@ pub fn accept(
     tx.commit()?;
     record_action(
         conn,
-        caller.actor,
+        caller,
         QueueActionKind::BranchSuitesAccept,
         ActionRecord {
             repo_id: Some(repo.id.clone()),

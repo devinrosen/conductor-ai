@@ -3,12 +3,14 @@
 //! Without `[notifications.apns]` nothing is pushed, and both routes answer 501, so the app falls
 //! back to its local notifications.
 
+use crate::recorded::RequestCaller;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::push_devices::{self, PushDevice, PushEnvironment};
+use conductor_core::queue::{ActionRecord, QueueActionKind};
 use serde::Deserialize;
 
 use crate::error::{ApiError, ErrorResponse};
@@ -71,6 +73,7 @@ fn invalid_to_422(err: ConductorError) -> ApiError {
 /// custom data, so an app with several servers can say which one it is from.
 pub async fn register_device(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     body: Result<Json<RegisterDevice>, JsonRejection>,
 ) -> Result<Json<PushDevice>, ApiError> {
     ensure_configured(&state).await?;
@@ -79,14 +82,21 @@ pub async fn register_device(
     let db_path = state.db_path.clone();
     let device = crate::timings::spawn_blocking(move || -> CoreResult<PushDevice> {
         let conn = conductor_core::db::open_database(&db_path)?;
-        push_devices::register(
+        let device = push_devices::register(
             &conn,
             &body.token,
             body.environment,
             &kinds,
             body.server_ref.as_deref(),
             chrono::Utc::now(),
-        )
+        )?;
+        // Never the token (#4536): the environment alone.
+        let mut record = ActionRecord::default();
+        if let Ok(serde_json::Value::String(environment)) = serde_json::to_value(body.environment) {
+            record = record.with_detail(environment);
+        }
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::PushDeviceAdd, record);
+        Ok(device)
     })
     .await?
     .map_err(invalid_to_422)?;
@@ -107,13 +117,18 @@ pub async fn register_device(
 /// Remove a device: it gets no more pushes. A token that isn't registered is no error.
 pub async fn remove_device(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(token): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     ensure_configured(&state).await?;
     let db_path = state.db_path.clone();
     crate::timings::spawn_blocking(move || -> CoreResult<bool> {
         let conn = conductor_core::db::open_database(&db_path)?;
-        push_devices::remove(&conn, &token)
+        let removed = push_devices::remove(&conn, &token)?;
+        // Never the token (#4536).
+        let record = ActionRecord::default();
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::PushDeviceRemove, record);
+        Ok(removed)
     })
     .await??;
     Ok(StatusCode::NO_CONTENT)

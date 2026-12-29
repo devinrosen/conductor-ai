@@ -1,5 +1,6 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use conductor_core::error::ConductorError;
 use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
@@ -65,6 +66,24 @@ pub(crate) const STATUS_CODES: &[(StatusCode, &str)] = &[
 #[cfg(test)]
 pub(crate) fn error_body(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({"code": code, "message": message, "ids": [], "error": message})
+}
+
+/// An error answer in the one shape every client reads: `{code, message, ids: []}`.
+pub(crate) fn refusal_response(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = serde_json::json!({"code": code, "message": message, "ids": []});
+    (status, Json(body)).into_response()
+}
+
+/// A failure no one can act on (a body that can't be read, a queue that can't be shown): runkon's
+/// own answer, an `ErrorBody` whose code is
+/// `failed`. What went wrong is logged.
+pub(crate) fn failed(what: &str, e: impl std::fmt::Display) -> Response {
+    tracing::warn!("/api: {what}: {e}");
+    refusal_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failed",
+        "something went wrong on the server; its log says what",
+    )
 }
 
 /// The code of a 404 for a path under `/api` that no route has.

@@ -3,6 +3,7 @@
 //! the recheck of a ticket that hasn't started (#4303). And the watch mode (#3999): what an agent may
 //! do with queue items on this machine, which only a person sets.
 
+use crate::recorded::RequestCaller;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
@@ -55,7 +56,7 @@ pub(crate) async fn check(
     next: Next,
 ) -> Response {
     match access.check(request.headers(), request.extensions(), false) {
-        Ok(()) => next.run(request).await,
+        Ok(_) => next.run(request).await,
         Err(refusal) => access.refusal_response(refusal),
     }
 }
@@ -284,9 +285,10 @@ pub struct QueueRetryResponse {
 /// it become ready. Takes no body. Same as `conductor queue retry --close-as-fixed`.
 pub async fn close_queue_item_as_fixed(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::CloseAsFixed).await
+    retry(state, item_id, RetryRequest::CloseAsFixed, caller).await
 }
 
 #[utoipa::path(
@@ -312,9 +314,10 @@ pub async fn close_queue_item_as_fixed(
 /// runner starts it. Takes no body. Same as `conductor queue retry --fix-from-note`.
 pub async fn fix_queue_item_from_note(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::FixFromNote).await
+    retry(state, item_id, RetryRequest::FixFromNote, caller).await
 }
 
 #[utoipa::path(
@@ -342,24 +345,21 @@ pub async fn fix_queue_item_from_note(
 /// starts. Takes no body. Same as `conductor queue retry --use-finished-run`.
 pub async fn use_queue_item_finished_run(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::UseFinishedRun).await
+    retry(state, item_id, RetryRequest::UseFinishedRun, caller).await
 }
 
 async fn retry(
     state: AppState,
     item_id: String,
     request: RetryRequest,
+    caller: queue::Caller,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::retry_item_by_id(
-            conn,
-            &item_id,
-            &request,
-            &queue::GhIssueCloser,
-            queue::Actor::Person,
-        )?;
+        let outcome =
+            queue::retry_item_by_id(conn, &item_id, &request, &queue::GhIssueCloser, caller)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),
@@ -427,11 +427,12 @@ pub struct QueueRecheckResponse {
 /// queue recheck`.
 pub async fn recheck_queue_item(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRecheckResponse>, ApiError> {
     let config = state.config.read().await.clone();
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::recheck_item_by_id(conn, &config, &item_id, queue::Actor::Person)?;
+        let outcome = queue::recheck_item_by_id(conn, &config, &item_id, caller)?;
         Ok(QueueRecheckResponse {
             status: outcome.status,
             message: outcome.message(runner_running),
@@ -476,6 +477,7 @@ pub struct WatchModeRequest {
 /// is up the mode is `off` again. Same as `conductor queue watch-mode <mode> --for <duration>`.
 pub async fn put_watch_mode(
     State(state): State<AppState>,
+    RequestCaller(person): RequestCaller,
     Json(request): Json<WatchModeRequest>,
 ) -> Result<Json<queue::watch::WatchModeStatus>, ApiError> {
     let modes = state.config.read().await.watch_modes();
@@ -485,9 +487,16 @@ pub async fn put_watch_mode(
             .as_deref()
             .map(queue::watch::parse_for)
             .transpose()?;
-        let person = queue::Caller::person();
         let now = chrono::Utc::now();
-        queue::watch::set_watch_mode(conn, &modes, &request.mode, duration, &person, now)
+        let set =
+            queue::watch::set_watch_mode(conn, &modes, &request.mode, duration, &person, now)?;
+        let mut detail = request.mode.clone();
+        if let Some(duration) = request.duration.as_deref() {
+            detail.push_str(&format!(" for {duration}"));
+        }
+        let record = queue::ActionRecord::default().with_detail(detail);
+        crate::recorded::record_on(conn, &person, queue::QueueActionKind::WatchMode, record);
+        Ok(set)
     })
     .await?;
     // No event: the queue watcher sends `queue_changed` when the list it shows changes.

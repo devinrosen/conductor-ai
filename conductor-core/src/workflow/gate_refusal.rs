@@ -57,6 +57,8 @@ pub enum GateRefusalReason {
     AlreadyAnswered {
         approved: bool,
         by: String,
+        /// The name of the server key the answer came with (#4536); `None` without one.
+        key: Option<String>,
         /// As stored, RFC 3339.
         at: Option<String>,
     },
@@ -82,7 +84,8 @@ impl GateRefusal {
         }
     }
 
-    /// What happened, without the gates waiting now: `already approved by devin at 14:32`.
+    /// What happened, without the gates waiting now: `already approved by devin at 14:32`, or
+    /// `already approved by devin (iPhone) at 14:32` for an answer with a server key.
     pub fn message(&self) -> String {
         self.message_at(&Local::now())
     }
@@ -93,8 +96,14 @@ impl GateRefusal {
             GateRefusalReason::StepIdMissing => {
                 "the answer must name its gate by step ID".to_string()
             }
-            GateRefusalReason::AlreadyAnswered { approved, by, at } => {
+            GateRefusalReason::AlreadyAnswered {
+                approved,
+                by,
+                key,
+                at,
+            } => {
                 let verb = if *approved { "approved" } else { "rejected" };
+                let by = crate::queue::actor::answerer_with_key(by, key.as_deref());
                 match at.as_deref().and_then(parse_time) {
                     Some(at) => {
                         let at = answer_time(&at.with_timezone(&Local), now);
@@ -147,6 +156,8 @@ pub(crate) struct AnswerTarget {
     pub is_open: bool,
     status: String,
     pub answered_by: Option<String>,
+    /// The name of the server key of the gate's newest recorded answer (#4536).
+    answer_key: Option<String>,
     approved_at: Option<String>,
     ended_at: Option<String>,
 }
@@ -159,7 +170,7 @@ pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<A
         gate = gate_step_sql("s"),
         open = takes_answer_sql("s"),
     );
-    Ok(conn
+    let target = conn
         .query_row(&sql, named_params! { ":id": step_id }, |r| {
             Ok(AnswerTarget {
                 run_id: r.get(0)?,
@@ -170,9 +181,19 @@ pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<A
                 answered_by: r.get(5)?,
                 approved_at: r.get(6)?,
                 ended_at: r.get(7)?,
+                answer_key: None,
             })
         })
-        .optional()?)
+        .optional()?;
+    // The key comes from the one lookup of the keys of answered gates.
+    Ok(match target {
+        Some(mut target) => {
+            let mut keys = crate::queue::gate_keys(conn, &[(target.run_id.as_str(), step_id)])?;
+            target.answer_key = keys.remove(step_id).map(|key| key.name);
+            Some(target)
+        }
+        None => None,
+    })
 }
 
 impl AnswerTarget {
@@ -191,6 +212,7 @@ impl AnswerTarget {
             return GateRefusalReason::AlreadyAnswered {
                 approved,
                 by: by.unwrap_or_else(|| "someone".to_string()),
+                key: self.answer_key.clone(),
                 at,
             };
         }
@@ -297,6 +319,7 @@ mod tests {
                 GateRefusalReason::AlreadyAnswered {
                     approved,
                     by: "devin".into(),
+                    key: None,
                     at,
                 },
                 &[],
@@ -318,6 +341,37 @@ mod tests {
         assert_eq!(
             answered(false, None).message_at(&local_now),
             "already rejected by devin"
+        );
+    }
+
+    #[test]
+    fn an_answer_with_a_key_names_the_person_and_the_key() {
+        let now = crate::test_helpers::t0();
+        let local_now = now.with_timezone(&Local);
+        let local = local_now.format("%H:%M").to_string();
+        let answered = |approved, key: Option<&str>| {
+            refusal(
+                GateRefusalReason::AlreadyAnswered {
+                    approved,
+                    by: "sam".into(),
+                    key: key.map(str::to_string),
+                    at: Some(now.to_rfc3339()),
+                },
+                &[],
+            )
+            .message_at(&local_now)
+        };
+        assert_eq!(
+            answered(true, Some("iPhone")),
+            format!("already approved by sam (iPhone) at {local}")
+        );
+        assert_eq!(
+            answered(false, Some("iPhone")),
+            format!("already rejected by sam (iPhone) at {local}")
+        );
+        assert_eq!(
+            answered(true, None),
+            format!("already approved by sam at {local}")
         );
     }
 

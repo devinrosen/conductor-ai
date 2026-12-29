@@ -129,6 +129,17 @@
           },
           {
             "properties": {
+              "gate_approved_key": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RecordedKey",
+                    "description": "The server key that answered the gate, as in `GET /api/workflows/runs/{id}/steps`\n(#4536). `null` when there is none."
+                  }
+                ]
+              },
               "pool": {
                 "description": "The pool the step holds or waits for a place in, or works under: `agent`, `compute`,\n`simulator`, `check`, `merge:{repo}/{base}`, or a repo's own. `null` when it is in none.",
                 "type": [
@@ -4561,7 +4572,30 @@
           "fixing_clear",
           "recheck",
           "branch_suites_run",
-          "branch_suites_accept"
+          "branch_suites_accept",
+          "add",
+          "move",
+          "remove",
+          "pause",
+          "resume",
+          "runner_stop",
+          "runner_cancel_stop",
+          "runner_drop_holds",
+          "hold",
+          "hold_clear",
+          "watch_mode",
+          "pool_capacity",
+          "pool_capacity_reset",
+          "pool_assign",
+          "pool_unassign",
+          "ticket_sync",
+          "run_cancel",
+          "run_pause",
+          "run_resume",
+          "run_dismiss",
+          "agent_answer",
+          "push_device_add",
+          "push_device_remove"
         ],
         "type": "string"
       },
@@ -5786,6 +5820,17 @@
               "null"
             ]
           },
+          "key": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RecordedKey",
+                "description": "The server key the action was taken with (#4536), as it was named then. Left out for an\naction without one, so such a row reads as before."
+              }
+            ]
+          },
           "kind": {
             "$ref": "#/components/schemas/QueueActionKind"
           },
@@ -6030,6 +6075,22 @@
           "checking"
         ],
         "type": "string"
+      },
+      "RecordedKey": {
+        "description": "The server key an action was taken with (#4536): its id, as `server key list` shows it, and\nits name at the time, a copy that a revoke or a reuse of the name doesn't change.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
       },
       "RefusedId": {
         "description": "An id a [`Refusal`] is about.",
@@ -9517,6 +9578,17 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "gate_approved_key": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RecordedKey",
+                    "description": "The server key that answered the gate (#4536): its id, as `conductor server key list`\nshows it, and its name at the time of the answer. `null` for a gate not answered, or\nanswered without a key (from the CLI, the TUI, MCP, or on a server without keys), and for\na step that isn't a gate. `gate_approved_by` stays the user."
+                  }
                 ]
               },
               "max_attempts": {

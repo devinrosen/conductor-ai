@@ -176,6 +176,8 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
         conductor_core::queue::watch::AgentMay,
         conductor_core::queue::watch::NotifyMode,
         crate::routes::workflows::ActiveStep,
+        // `gate_approved_key` on a step, and `key` on a recap's action (#4536).
+        conductor_core::queue::RecordedKey,
     ))
 )]
 pub struct ApiDoc;

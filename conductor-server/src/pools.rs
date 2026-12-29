@@ -25,7 +25,7 @@ use axum::{Json, Router};
 use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{add_item_ids_with, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_with, UnpooledStep};
-use conductor_core::queue::QueueReads;
+use conductor_core::queue::{ActionRecord, Caller, QueueActionKind, QueueReads};
 use conductor_core::server_keys::Access;
 use runkon_http::{
     Action, Actor, Authorizer, ConfigError, Denied, HttpConfig, LiveUpdates, LOOPBACK_HOSTS,
@@ -112,16 +112,17 @@ impl WebAccess {
         Self::new(keys, AccessPolicy::Queue)
     }
 
-    /// Whether the request may be answered, and if not why. The caller is the one the check in
-    /// front of every route found; a router served alone looks the key up itself.
+    /// The caller, when the request may be answered, and if not why. The caller is the one the
+    /// check in front of every route found; a router served alone looks the key up itself.
     pub(crate) fn check(
         &self,
         headers: &HeaderMap,
         extensions: &Extensions,
         is_read: bool,
-    ) -> Result<(), CallRefusal> {
+    ) -> Result<Access, CallRefusal> {
         let caller = self.keys.caller_of(headers, extensions);
-        may_call(extensions, is_read, &caller)
+        may_call(extensions, is_read, &caller)?;
+        Ok(caller)
     }
 
     /// What a [`CallRefusal::NotLocal`] says.
@@ -152,10 +153,15 @@ impl WebAccess {
     }
 }
 
+/// The actor runkon's routes get on a server without keys.
+const WEB_ACTOR: &str = "web";
+
 impl Authorizer for WebAccess {
+    /// The caller is named by its key (#4536), and `web` on a server without keys.
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
         match self.check(&request.headers, &request.extensions, action.is_read()) {
-            Ok(()) => Ok(Actor::new("web")),
+            Ok(Access::Key(holder)) => Ok(Actor::new(holder.name)),
+            Ok(_) => Ok(Actor::new(WEB_ACTOR)),
             Err(refusal) => Err(self.denial(refusal)),
         }
     }
@@ -206,16 +212,70 @@ where
 
 async fn forward(routes: Router, db: Arc<PathBuf>, request: Request) -> Response {
     let lists = request.method() == Method::GET && request.uri().path() == "/api/pools";
+    let (request, change) = match capacity_change(request).await {
+        Ok(taken) => taken,
+        Err(response) => return *response,
+    };
     let response = match routes.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
     };
+    if let Some((caller, kind, detail)) = change {
+        if response.status() == StatusCode::OK {
+            let record = ActionRecord::default().with_detail(detail);
+            crate::recorded::record((*db).clone(), caller, kind, record).await;
+        }
+    }
     // Only an answer runkon gave, after its own checks. A foreign host was refused before, by
     // the same checks around every route (`crate::checks`), which also word that refusal.
     if lists && response.status() == StatusCode::OK {
         with_unpooled(response, db).await
     } else {
         response
+    }
+}
+
+/// A change of a pool's size that `request` asks for (#4536): who asks, the kind it is recorded
+/// as, and its detail, the pool and the size asked for. `request` goes on with its body as it was.
+async fn capacity_change(
+    request: Request,
+) -> Result<(Request, Option<(Caller, QueueActionKind, String)>), Box<Response>> {
+    let pool = request
+        .uri()
+        .path()
+        .strip_prefix("/api/pools/")
+        .and_then(|rest| rest.strip_suffix("/capacity"))
+        .filter(|pool| !pool.is_empty())
+        .map(str::to_string);
+    let Some(pool) = pool else {
+        return Ok((request, None));
+    };
+    let caller = crate::recorded::caller_in(request.extensions());
+    match *request.method() {
+        Method::DELETE => Ok((
+            request,
+            Some((caller, QueueActionKind::PoolCapacityReset, pool)),
+        )),
+        Method::PUT => {
+            let (head, body) = request.into_parts();
+            let bytes = to_bytes(body, LIST_LIMIT)
+                .await
+                .map_err(|e| Box::new(crate::error::failed("reading the capacity", e)))?;
+            // Read loosely: runkon refuses a body it can't read.
+            let capacity = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|body| body.get("capacity").and_then(serde_json::Value::as_u64));
+            let detail = match capacity {
+                Some(capacity) => format!("{pool} {capacity}"),
+                None => pool,
+            };
+            let request = Request::from_parts(head, Body::from(bytes));
+            Ok((
+                request,
+                Some((caller, QueueActionKind::PoolCapacity, detail)),
+            ))
+        }
+        _ => Ok((request, None)),
     }
 }
 

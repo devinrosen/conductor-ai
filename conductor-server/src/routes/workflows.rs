@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::recorded::RequestCaller;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -9,7 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
-use conductor_core::queue::{answer_gate, Actor, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::{
+    answer_gate, gate_keys, ActionRecord, AfterAnswer, AnsweredGate, GateAnswer, QueueActionKind,
+    RecordedKey,
+};
 use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
 use conductor_core::queue::{run_wait_for_with, QueueReads, RunPage};
 use conductor_core::repo::RepoManager;
@@ -75,6 +79,11 @@ fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs
 pub struct WorkflowRunStepView {
     #[serde(flatten)]
     step: WorkflowRunStep,
+    /// The server key that answered the gate (#4536): its id, as `conductor server key list`
+    /// shows it, and its name at the time of the answer. `null` for a gate not answered, or
+    /// answered without a key (from the CLI, the TUI, MCP, or on a server without keys), and for
+    /// a step that isn't a gate. `gate_approved_by` stays the user.
+    gate_approved_key: Option<RecordedKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attempt: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,9 +96,14 @@ pub struct WorkflowRunStepView {
 }
 
 impl WorkflowRunStepView {
-    fn new(step: WorkflowRunStep, attempt: Option<&conductor_core::workflow::StepAttempt>) -> Self {
+    fn new(
+        step: WorkflowRunStep,
+        attempt: Option<&conductor_core::workflow::StepAttempt>,
+        gate_approved_key: Option<RecordedKey>,
+    ) -> Self {
         Self {
             step,
+            gate_approved_key,
             attempt: attempt.map(|a| a.attempt),
             max_attempts: attempt.map(|a| a.max_attempts),
             retry_attempt: attempt.and_then(|a| a.retry).map(|r| r.attempt),
@@ -138,6 +152,9 @@ pub struct WorkflowRunDetail {
 pub struct ActiveStep {
     #[serde(flatten)]
     step: WorkflowRunStep,
+    /// The server key that answered the gate, as in `GET /api/workflows/runs/{id}/steps`
+    /// (#4536). `null` when there is none.
+    gate_approved_key: Option<RecordedKey>,
     /// The pool the step holds or waits for a place in, or works under: `agent`, `compute`,
     /// `simulator`, `check`, `merge:{repo}/{base}`, or a repo's own. `null` when it is in none.
     pool: Option<String>,
@@ -148,6 +165,7 @@ pub struct ActiveStep {
 fn with_pools(
     db: &rusqlite::Connection,
     pools: &StepPools,
+    keys: &HashMap<String, RecordedKey>,
     steps: Vec<WorkflowRunStep>,
 ) -> conductor_core::error::Result<Vec<ActiveStep>> {
     let run_ids: Vec<&str> = steps.iter().map(|s| s.workflow_run_id.as_str()).collect();
@@ -156,9 +174,28 @@ fn with_pools(
         .into_iter()
         .map(|step| {
             let pool = pools.pool_of(db, &step.workflow_run_id, &step.step_name)?;
-            Ok(ActiveStep { step, pool })
+            let gate_approved_key = keys.get(&step.id).cloned();
+            Ok(ActiveStep {
+                step,
+                gate_approved_key,
+                pool,
+            })
         })
         .collect()
+}
+
+/// The server keys that answered the answered gates among `steps`, by step id (#4536): one
+/// statement for the whole list, none when no gate in it was answered.
+fn answer_keys<'a>(
+    db: &rusqlite::Connection,
+    steps: impl IntoIterator<Item = &'a WorkflowRunStep>,
+) -> conductor_core::error::Result<HashMap<String, RecordedKey>> {
+    let answered: Vec<(&str, &str)> = steps
+        .into_iter()
+        .filter(|step| step.gate_approved_by.is_some())
+        .map(|step| (step.workflow_run_id.as_str(), step.id.as_str()))
+        .collect();
+    gate_keys(db, &answered)
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
@@ -610,12 +647,13 @@ fn run_responses(
     // The ancestry of every run with an active step, in one query, so that the pool of each step
     // asks the database nothing more.
     page.step_pools().prefetch(db, &with_steps)?;
-    // Each active step with its pool, before the runs are built.
+    // Each active step with its pool and the key of its answer, before the runs are built.
+    let keys = answer_keys(db, steps_by_run.values().flatten())?;
     let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
     for (run_id, steps) in &steps_by_run {
         pooled_by_run.insert(
             run_id.clone(),
-            with_pools(db, page.step_pools(), steps.clone())?,
+            with_pools(db, page.step_pools(), &keys, steps.clone())?,
         );
     }
 
@@ -773,6 +811,15 @@ fn run_responses(
     Ok(responses)
 }
 
+/// What is recorded of a change of the run `run_id` (#4536), in the repo `repo_id` when known.
+fn run_record(run_id: &str, repo_id: Option<&str>) -> ActionRecord {
+    ActionRecord {
+        run_id: Some(run_id.to_string()),
+        repo_id: repo_id.map(str::to_string),
+        ..ActionRecord::default()
+    }
+}
+
 /// The person request inside `wait`, for the older `person_request` field.
 fn person_of(wait: &Option<Wait>) -> Option<PersonRequest> {
     match wait {
@@ -813,7 +860,8 @@ pub async fn get_workflow_run(
     // The live queue and the pools are read once, for the steps' pools and the run's wait.
     let reads = QueueReads::now(&db);
     let pools = StepPools::of_reads_if(&db, &reads, !steps.is_empty())?;
-    let active_steps = with_pools(&db, &pools, steps)?;
+    let keys = answer_keys(&db, &steps)?;
+    let active_steps = with_pools(&db, &pools, &keys, steps)?;
     let wait = run_wait_for_with(&db, &reads, &run);
     let person_request = person_of(&wait);
     let stuck_signs = conductor_core::workflow::stuck_signs::signs_of_run_tree_or_none(&db, &id);
@@ -846,16 +894,17 @@ pub async fn get_workflow_steps(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<WorkflowRunStepView>>, ApiError> {
-    let (steps, snapshot) = {
+    let (steps, snapshot, keys) = {
         let db = state.db.lock().await;
         let steps = conductor_core::workflow::get_workflow_steps(&db, &id)?;
+        let keys = answer_keys(&db, &steps)?;
         // A failed snapshot read leaves the steps unlabelled rather than failing the request.
         let snapshot =
             conductor_core::workflow::run_definition_snapshot(&db, &id).unwrap_or_else(|e| {
                 tracing::warn!("run {id}: step attempt labels failed: {e}");
                 None
             });
-        (steps, snapshot)
+        (steps, snapshot, keys)
     };
     // The definition parse happens after the DB lock is released.
     let attempts = snapshot
@@ -865,7 +914,8 @@ pub async fn get_workflow_steps(
         .into_iter()
         .map(|s| {
             let attempt = attempts.get(&s.id);
-            WorkflowRunStepView::new(s, attempt)
+            let key = keys.get(&s.id).cloned();
+            WorkflowRunStepView::new(s, attempt, key)
         })
         .collect();
     Ok(Json(views))
@@ -987,6 +1037,7 @@ pub async fn get_gate_plan(
 /// Cancel a workflow run.
 pub async fn cancel_workflow(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
     // Its own connection: cancelling waits up to 5 seconds for each agent to exit.
@@ -1000,6 +1051,8 @@ pub async fn cancel_workflow(
         let status = conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")?
             .status()
             .to_string();
+        let record = run_record(&run_id, run.repo_id.as_deref());
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::RunCancel, record);
 
         // Announced from here, not after the await: when the client has gone, the cancel still
         // ends but the handler doesn't go on.
@@ -1047,6 +1100,7 @@ pub struct PauseWorkflowRequest {
 /// from the step the run paused before. Who pauses is the user the server runs as.
 pub async fn pause_workflow_run(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<conductor_core::queue::RunPause>, ApiError> {
@@ -1064,6 +1118,8 @@ pub async fn pause_workflow_run(
             .map_err(conductor_core::queue::PauseError::Failed)?;
         let by = conductor_core::queue::local_person("user");
         let paused = conductor_core::queue::pause_run(&conn, &run_id, &by, reason.as_deref())?;
+        let record = run_record(&run_id, None).with_note(reason.as_deref());
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::RunPause, record);
         if paused.in_effect {
             let worktree_id = conductor_core::workflow::get_workflow_run(&conn, &paused.run_id)
                 .ok()
@@ -1138,6 +1194,12 @@ pub async fn dismiss_workflow_run(
         }
         other => ApiError::Core(other),
     })?;
+    let mut record = run_record(&id, run.repo_id.as_deref());
+    if undo {
+        record = record.with_detail("undo");
+    }
+    let by = crate::recorded::caller_of(caller.as_deref());
+    crate::recorded::record_on(&db, &by, QueueActionKind::RunDismiss, record);
 
     // The status is unchanged; the event tells other clients to fetch the run again.
     state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
@@ -1180,6 +1242,7 @@ pub async fn dismiss_workflow_run(
 /// step of the root.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
     Json(req): Json<ResumeWorkflowRequest>,
 ) -> Result<(StatusCode, Json<RunActionResponse>), ApiError> {
@@ -1200,7 +1263,12 @@ pub async fn resume_workflow_endpoint(
         }),
     );
 
-    let Some((start, run)) = allowed_resume(&state, &config, &id, options).await? else {
+    let allowed = allowed_resume(&state, &config, &id, options).await?;
+    // Accepted: the run resumes, here or by the queue runner.
+    let record = run_record(&id, None);
+    let db_path = state.db_path.clone();
+    crate::recorded::record(db_path, caller, QueueActionKind::RunResume, record).await;
+    let Some((start, run)) = allowed else {
         return Ok(accepted);
     };
 
@@ -1323,7 +1391,7 @@ pub async fn approve_gate(
         req.step_id.as_deref(),
         &approved_by,
         answer,
-        Actor::Person,
+        crate::recorded::caller_of(caller.as_deref()),
     )?;
 
     state
@@ -1396,7 +1464,7 @@ pub async fn reject_gate(
         req.step_id.as_deref(),
         &rejected_by,
         answer,
-        Actor::Person,
+        crate::recorded::caller_of(caller.as_deref()),
     )?;
 
     state
@@ -1438,8 +1506,8 @@ mod tests {
                 max_attempts: 2,
             }),
         };
-        let with = serde_json::to_value(WorkflowRunStepView::new(step_for_view(), Some(&attempt)))
-            .unwrap();
+        let with = WorkflowRunStepView::new(step_for_view(), Some(&attempt), None);
+        let with = serde_json::to_value(with).unwrap();
         assert_eq!(with["attempt"], 2);
         assert_eq!(with["max_attempts"], 3);
         assert_eq!(with["retry_attempt"], 2);
@@ -1447,7 +1515,7 @@ mod tests {
         assert_eq!(with["step_name"], "verify", "the step stays flattened");
 
         let without =
-            serde_json::to_value(WorkflowRunStepView::new(step_for_view(), None)).unwrap();
+            serde_json::to_value(WorkflowRunStepView::new(step_for_view(), None, None)).unwrap();
         for key in [
             "attempt",
             "max_attempts",
@@ -4416,11 +4484,12 @@ mod list_page_tests {
         let mut steps_by_run =
             conductor_core::workflow::get_active_steps_for_runs(db, &run_ids).unwrap();
         let step_pools = StepPools::now_if(db, !steps_by_run.is_empty()).unwrap();
+        let keys = answer_keys(db, steps_by_run.values().flatten()).unwrap();
         let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
         for (run_id, steps) in &steps_by_run {
             pooled_by_run.insert(
                 run_id.clone(),
-                with_pools(db, &step_pools, steps.clone()).unwrap(),
+                with_pools(db, &step_pools, &keys, steps.clone()).unwrap(),
             );
         }
         let repo_slug_map: HashMap<String, String> = RepoManager::new(db, config)

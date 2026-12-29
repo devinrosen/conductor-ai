@@ -2,12 +2,14 @@
 //! waiting for the server's timer. It goes through [`crate::ticket_sync::TicketSyncs`], so a repo
 //! that is syncing already isn't synced twice: the request gets that sync's result.
 
+use crate::recorded::RequestCaller;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::middleware;
 use axum::routing::post;
 use axum::{Json, Router};
+use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::RepoSyncSummary;
 use serde::{Deserialize, Serialize};
@@ -74,10 +76,12 @@ pub struct TicketSyncResponse {
 /// `/api/events`. Takes no body. Same as `conductor tickets sync`.
 pub async fn sync_tickets(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Query(query): Query<TicketSyncQuery>,
 ) -> Result<Json<TicketSyncResponse>, ApiError> {
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    let asked = query.repo.clone();
     let repos = on_database(state.db_path.clone(), move |conn| {
         let manager = RepoManager::new(conn, &config);
         Ok(match &query.repo {
@@ -86,6 +90,13 @@ pub async fn sync_tickets(
         })
     })
     .await?;
+    let mut record = ActionRecord::default().with_detail(match &asked {
+        Some(slug) => slug.clone(),
+        None => "all repos".to_string(),
+    });
+    if asked.is_some() {
+        record.repo_id = repos.first().map(|repo| repo.id.clone());
+    }
     // A task of its own, so the repos after the one syncing are synced also when the client stops
     // waiting.
     let syncing = state.clone();
@@ -99,6 +110,8 @@ pub async fn sync_tickets(
     })
     .await
     .map_err(|e| ApiError::Internal(format!("the ticket sync didn't finish: {e}")))?;
+    let db_path = state.db_path.clone();
+    crate::recorded::record(db_path, caller, QueueActionKind::TicketSync, record).await;
     Ok(Json(TicketSyncResponse { repos: summaries }))
 }
 

@@ -644,7 +644,7 @@ pub(super) fn retry_loaded(
         item,
         action,
         target.as_ref(),
-        caller.actor,
+        &caller,
         turn_limit_retry,
         now,
     );
@@ -714,7 +714,7 @@ fn record_retry(
     item: &QueueItem,
     action: RetryAction,
     target: Option<&QueueItem>,
-    actor: Actor,
+    by: &Caller,
     turn_limit: bool,
     now: DateTime<Utc>,
 ) {
@@ -728,7 +728,7 @@ fn record_retry(
     }
     record_on_item(
         conn,
-        actor,
+        by,
         QueueActionKind::Retry,
         item,
         Some(detail),
@@ -903,7 +903,7 @@ pub fn mark_fixing(
         .then(|| super::watch::authorize::LIMITED_DETAIL.to_string());
     record_on_item(
         conn,
-        caller.actor,
+        &caller,
         QueueActionKind::Fixing,
         &item,
         detail,

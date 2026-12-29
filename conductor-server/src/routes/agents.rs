@@ -1,3 +1,4 @@
+use crate::recorded::RequestCaller;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -8,6 +9,8 @@ use conductor_core::agent::{
     TimelineSection,
 };
 use conductor_core::error::{ConductorError, Result as CoreResult};
+
+use conductor_core::queue::{ActionRecord, QueueActionKind};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
@@ -347,6 +350,7 @@ pub struct SubmitFeedbackBody {
 )]
 pub async fn submit_feedback(
     State(state): State<AppState>,
+    RequestCaller(caller): RequestCaller,
     Path((worktree_id, feedback_id)): Path<(String, String)>,
     Json(body): Json<SubmitFeedbackBody>,
 ) -> Result<Json<FeedbackRequest>, ApiError> {
@@ -357,6 +361,10 @@ pub async fn submit_feedback(
     verify_feedback_ownership(&mgr, &feedback_id, &worktree_id)?;
 
     let feedback = mgr.submit_feedback(&feedback_id, &body.response)?;
+    // The answer itself isn't copied (#4536).
+    let detail = format!("{} of agent run {}", feedback.id, feedback.run_id);
+    let record = ActionRecord::default().with_detail(detail);
+    crate::recorded::record_on(&db, &caller, QueueActionKind::AgentAnswer, record);
 
     state.events.emit(ConductorEvent::FeedbackSubmitted {
         run_id: feedback.run_id.clone(),

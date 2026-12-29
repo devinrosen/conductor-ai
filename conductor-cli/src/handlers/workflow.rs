@@ -1712,6 +1712,13 @@ pub fn handle_workflow(
                         );
                     // The pool of each running or waiting step (#4189), read once.
                     let pools = StepPools::now_if(conn, steps.iter().any(is_active_step))?;
+                    // The keys that answered the gates (#4536), read once.
+                    let answered: Vec<(&str, &str)> = steps
+                        .iter()
+                        .filter(|step| step.gate_approved_by.is_some())
+                        .map(|step| (step.workflow_run_id.as_str(), step.id.as_str()))
+                        .collect();
+                    let keys = conductor_core::queue::gate_keys(conn, &answered)?;
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {
@@ -1735,7 +1742,8 @@ pub fn handle_workflow(
                             if let Some(line) = step_progress_line(step, chrono::Utc::now()) {
                                 println!("{line}");
                             }
-                            if let Some(line) = step_gate_line(step) {
+                            let key = keys.get(&step.id).map(|key| key.name.as_str());
+                            if let Some(line) = step_gate_line(step, key) {
                                 println!("{line}");
                             }
                             for line in step_stuck_lines(step, &stuck_signs) {
@@ -2451,15 +2459,28 @@ fn answer_named_gate(
 }
 
 /// `gate: <type>` detail line for a gate step, with the step ID an answer needs while it waits.
-fn step_gate_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<String> {
+/// The gate line of `step` in run-show: who answered it, with the name of the server key the
+/// answer came with (`key`, #4536) as `sam (iPhone)`, or the step ID while it waits.
+fn step_gate_line(
+    step: &conductor_core::workflow::WorkflowRunStep,
+    key: Option<&str>,
+) -> Option<String> {
+    use conductor_core::queue::answerer_with_key;
     use conductor_core::workflow::{gate_type_or_name, is_gate_step, is_waiting_gate};
     if !is_gate_step(step) {
         return None;
     }
-    let state = match &step.gate_approved_at {
-        Some(at) => format!(" (approved {at})"),
-        None if is_waiting_gate(step) => format!(" (waiting, step ID {})", step.id),
-        None => String::new(),
+    let by = step
+        .gate_approved_by
+        .as_deref()
+        .map(|by| answerer_with_key(by, key));
+    let state = match (&step.gate_approved_at, by) {
+        (Some(at), Some(by)) => format!(" (approved by {by} at {at})"),
+        (Some(at), None) => format!(" (approved {at})"),
+        (None, _) if is_waiting_gate(step) => format!(" (waiting, step ID {})", step.id),
+        // Only an approval has a time; an answered gate without one was rejected.
+        (None, Some(by)) if step.status.is_terminal() => format!(" (rejected by {by})"),
+        (None, _) => String::new(),
     };
     Some(format!("        gate: {}{state}", gate_type_or_name(step)))
 }
@@ -2570,15 +2591,45 @@ mod render_tests {
         let mut s = step("gate", None);
         s.gate_type = Some("human_review".into());
         assert_eq!(
-            step_gate_line(&s).as_deref(),
+            step_gate_line(&s, None).as_deref(),
             Some("        gate: human_review")
         );
         s.status = WorkflowStepStatus::Waiting;
         assert_eq!(
-            step_gate_line(&s).as_deref(),
+            step_gate_line(&s, None).as_deref(),
             Some("        gate: human_review (waiting, step ID s)")
         );
-        assert_eq!(step_gate_line(&step("actor", None)), None);
+        assert_eq!(step_gate_line(&step("actor", None), None), None);
+    }
+
+    #[test]
+    fn gate_line_names_who_answered_with_the_key_beside_them() {
+        let mut s = step("gate", None);
+        s.gate_type = Some("human_review".into());
+        s.gate_approved_by = Some("sam".into());
+        s.gate_approved_at = Some("2026-12-28T14:32:00Z".into());
+        s.status = WorkflowStepStatus::Completed;
+        assert_eq!(
+            step_gate_line(&s, Some("iPhone")).as_deref(),
+            Some("        gate: human_review (approved by sam (iPhone) at 2026-12-28T14:32:00Z)")
+        );
+        assert_eq!(
+            step_gate_line(&s, None).as_deref(),
+            Some("        gate: human_review (approved by sam at 2026-12-28T14:32:00Z)")
+        );
+        s.gate_approved_at = None;
+        s.status = WorkflowStepStatus::Failed;
+        assert_eq!(
+            step_gate_line(&s, Some("iPhone")).as_deref(),
+            Some("        gate: human_review (rejected by sam (iPhone))")
+        );
+        s.gate_approved_by = None;
+        s.gate_approved_at = Some("2026-12-28T14:32:00Z".into());
+        assert_eq!(
+            step_gate_line(&s, None).as_deref(),
+            Some("        gate: human_review (approved 2026-12-28T14:32:00Z)"),
+            "without a name, as before"
+        );
     }
 
     #[test]
