@@ -102,6 +102,9 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     "runner.disk_hold",
     "items[].agent_handling.until",
     "items[].blocker_warnings",
+    // Empty unless a ticket needs triage or its author isn't trusted (#4600); the host tests of
+    // the start holds cover it.
+    "items[].start_holds",
     "items[].check.settling_until",
     "items[].person_request.claim.by.name",
     "items[].running_step.last_output_at",
@@ -122,6 +125,7 @@ pub const UNSET_IN_STATUS: &[&str] = &[
 /// (#4147), and the fields of runkon's own that no seeded item or runner has.
 pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "items[].detail.blocker_warnings",
+    "items[].detail.start_holds",
     "items[].attempts",
     "items[].base_conflict",
     "items[].claim",

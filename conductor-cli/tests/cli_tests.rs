@@ -3477,7 +3477,7 @@ fn a_ticket_waits_for_an_open_blocker_in_an_unregistered_repo() {
     std::fs::write(
         &gh,
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  \"issue list\") cat {} ;;\n  \"api graphql\") cat {} ;;\n  *) echo '[]' ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"issue list\") cat {} ;;\n  \"api graphql\") cat {} ;;\n  \"api repos/example/myrepo/issues/1\") echo '{{\"title\":\"Issue 1\",\"body\":\"\",\"labels\":[],\"user\":{{\"login\":\"owner\"}},\"author_association\":\"OWNER\"}}' ;;\n  *) echo '[]' ;;\nesac\n",
             issues.display(),
             graphql.display()
         ),
