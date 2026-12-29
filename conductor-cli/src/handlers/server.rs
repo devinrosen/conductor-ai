@@ -142,22 +142,13 @@ fn status(json: bool) -> Result<()> {
 /// The server's keys, read without migrating or making the database: none when there is no
 /// database yet.
 fn read_keys() -> Result<server_keys::KeyCount> {
-    let db = conductor_core::config::db_path();
-    match conductor_core::db::open_database_read_only(&db)? {
-        Some(conn) => Ok(server_keys::count_if_present(&conn)?),
-        None => Ok(server_keys::KeyCount {
-            in_use: 0,
-            ever: false,
-        }),
-    }
+    Ok(server_keys::count_of_db(&conductor_core::config::db_path())?)
 }
 
 /// Whether a server token is set up, which the server stores as a key at its start: a non-blank
 /// `CONDUCTOR_SERVER_TOKEN`, or a token file under either name.
 fn token_set_up() -> Result<bool> {
-    let env_set = std::env::var_os(server_token::ENV_VAR)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    Ok(env_set || server_token::peek(conductor_dir())?.is_some())
+    Ok(server_token::env_token_set() || server_token::peek(conductor_dir())?.is_some())
 }
 
 /// What `server status` says of the keys.
@@ -315,9 +306,7 @@ fn print_token(rotate: bool) -> Result<()> {
         }
         token
     };
-    let env_set = std::env::var_os(server_token::ENV_VAR)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    if env_set {
+    if server_token::env_token_set() {
         eprintln!(
             "warning: {} is set; the server uses it instead of {}.",
             server_token::ENV_VAR,
@@ -443,9 +432,7 @@ fn forget_token() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow!("can't delete {}: {e}", path.display())),
     }
-    let env_set = std::env::var_os(server_token::ENV_VAR)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    if env_set {
+    if server_token::env_token_set() {
         eprintln!(
             "note: {} is still set. The revoked token stays refused; unset it when you can.",
             server_token::ENV_VAR

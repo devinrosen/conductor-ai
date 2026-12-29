@@ -231,6 +231,40 @@ impl TestDb {
     }
 }
 
+/// A person key named `name` in the database file `db`, made as `conductor server key create`
+/// makes it. Returns the secret.
+pub fn make_person_key(db: &Path, name: &str) -> String {
+    let conn = db::open_database(db).unwrap();
+    crate::server_keys::create(
+        &conn,
+        name,
+        crate::server_keys::KeyRole::Person,
+        &crate::queue::Caller::person(),
+        chrono::Utc::now(),
+    )
+    .unwrap()
+    .secret
+}
+
+/// Revoke the key named `name` in the database file `db`, as `conductor server key revoke` does.
+pub fn revoke_key(db: &Path, name: &str) {
+    let conn = db::open_database(db).unwrap();
+    crate::server_keys::revoke(
+        &conn,
+        name,
+        &crate::queue::Caller::person(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+}
+
+/// Store `token` as a key in the database file `db`, as the server does at its start: then the
+/// database has had a key, and every caller needs one.
+pub fn adopt_token_key(db: &Path, token: &str) {
+    let conn = db::open_database(db).unwrap();
+    crate::server_keys::adopt_token(&conn, token, chrono::Utc::now()).unwrap();
+}
+
 impl Default for TestDb {
     fn default() -> Self {
         Self::new()

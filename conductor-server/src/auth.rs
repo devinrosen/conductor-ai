@@ -5,7 +5,7 @@
 //! each request, so a key made or revoked counts at the next one. Once the server has ever had a
 //! key, a revoked one included, a request without a key in use gets an empty 401 with
 //! `WWW-Authenticate: Bearer`; so does one whose keys can't be read. A server that never had a
-//! key lets every request in. The caller ([`ApiCaller`]) goes into the request's extensions.
+//! key lets every request in. The caller ([`Access`]) goes into the request's extensions.
 //!
 //! The old server token is one of the keys: the server stores it at its start
 //! ([`conductor_core::server_keys::adopt_token`]).
@@ -19,21 +19,12 @@ use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use conductor_core::server_keys::{self, Access, KeyHolder};
+use conductor_core::server_keys::{self, Access};
 use rusqlite::Connection;
 
 /// What the server logs at its start, at `WARN`, while it has never had a key.
 pub const NO_KEY_WARNING: &str = "no server key: callers aren't checked. Make the first one with \
     `conductor server key create <name>`";
-
-/// Who made a request that the key check let in. The check puts it in the request's extensions.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApiCaller {
-    /// The server never had a key, so nobody is checked.
-    Open,
-    /// The holder of a key in use.
-    Key(KeyHolder),
-}
 
 /// The lookup of a request's key, on a connection of its own, so that it never waits for the
 /// shared one behind the API.
@@ -71,9 +62,8 @@ impl KeyCheck {
     /// else (a router served without [`with_auth`]) a lookup of the key in `headers`. A blocking
     /// read when it looks up.
     pub(crate) fn caller_of(&self, headers: &HeaderMap, extensions: &Extensions) -> Access {
-        match extensions.get::<ApiCaller>() {
-            Some(ApiCaller::Open) => Access::Open,
-            Some(ApiCaller::Key(holder)) => Access::Key(holder.clone()),
+        match extensions.get::<Access>() {
+            Some(access) => access.clone(),
             None => self.check(bearer_from(headers)),
         }
     }
@@ -110,9 +100,8 @@ pub async fn require_key(
     let presented = bearer_from(req.headers()).map(str::to_string);
     let looked_up = crate::timings::spawn_blocking(move || keys.check(presented.as_deref())).await;
     let caller = match looked_up {
-        Ok(Access::Open) => ApiCaller::Open,
-        Ok(Access::Key(holder)) => ApiCaller::Key(holder),
         Ok(Access::Refused) => return unauthorized(),
+        Ok(caller) => caller,
         Err(e) => {
             tracing::error!("the server key check didn't finish, so the request is refused: {e}");
             return unauthorized();
@@ -198,9 +187,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::routing::get;
-    use conductor_core::queue::Caller;
-    use conductor_core::server_keys::{create, revoke, KeyRole};
-    use conductor_core::test_helpers::TestDb;
+    use conductor_core::test_helpers::{make_person_key, revoke_key, TestDb};
     use tower::ServiceExt;
 
     fn app(db: &TestDb) -> Router {
@@ -209,10 +196,10 @@ mod tests {
             .route(
                 "/api/repos",
                 get(|req: Request| async move {
-                    match req.extensions().get::<ApiCaller>() {
-                        Some(ApiCaller::Open) => "open".to_string(),
-                        Some(ApiCaller::Key(holder)) => holder.name.clone(),
-                        None => "no caller".to_string(),
+                    match req.extensions().get::<Access>() {
+                        Some(Access::Open) => "open".to_string(),
+                        Some(Access::Key(holder)) => holder.name.clone(),
+                        _ => "no caller".to_string(),
                     }
                 }),
             )
@@ -220,22 +207,9 @@ mod tests {
         with_auth(router, KeyCheck::open(db.path()).unwrap())
     }
 
-    fn make(db: &TestDb, name: &str) -> String {
-        let conn = conductor_core::db::open_database(db.path()).unwrap();
-        create(
-            &conn,
-            name,
-            KeyRole::Person,
-            &Caller::person(),
-            chrono::Utc::now(),
-        )
-        .unwrap()
-        .secret
-    }
-
     fn with_key(name: &str) -> (TestDb, String) {
         let (db, _conn) = TestDb::open();
-        let secret = make(&db, name);
+        let secret = make_person_key(db.path(), name);
         (db, secret)
     }
 
@@ -320,8 +294,7 @@ mod tests {
     async fn a_revoked_key_is_401_and_so_is_every_caller_also_after_a_restart() {
         let (db, secret) = with_key("iPhone");
         let app = app(&db);
-        let conn = conductor_core::db::open_database(db.path()).unwrap();
-        revoke(&conn, "iPhone", &Caller::person(), chrono::Utc::now()).unwrap();
+        revoke_key(db.path(), "iPhone");
         let auth = format!("Bearer {secret}");
         assert_refused(status(app.clone(), "/api/repos", Some(&auth)).await).await;
         assert_refused(status(app.clone(), "/api/repos", None).await).await;
@@ -340,14 +313,13 @@ mod tests {
         let resp = status(app.clone(), "/api/repos", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let secret = make(&db, "iPhone");
+        let secret = make_person_key(db.path(), "iPhone");
         let auth = format!("Bearer {secret}");
         assert_refused(status(app.clone(), "/api/repos", None).await).await;
         let resp = status(app.clone(), "/api/repos", Some(&auth)).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let conn = conductor_core::db::open_database(db.path()).unwrap();
-        revoke(&conn, "iPhone", &Caller::person(), chrono::Utc::now()).unwrap();
+        revoke_key(db.path(), "iPhone");
         assert_refused(status(app, "/api/repos", Some(&auth)).await).await;
     }
 

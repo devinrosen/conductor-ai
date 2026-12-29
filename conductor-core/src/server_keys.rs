@@ -11,6 +11,7 @@
 //! [`TOKEN_KEY_NAME`] ([`adopt_token`]).
 
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -299,7 +300,7 @@ pub enum Access {
 /// Whether the server has ever had a key, a revoked one included. From then on it refuses every
 /// caller without a key in use.
 pub fn ever_had_key(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM server_keys)", [], |r| r.get(0))?)
+    Ok(count(conn)?.ever)
 }
 
 /// Whether `conn` has the `server_keys` table: a database that isn't migrated to it yet, opened
@@ -310,14 +311,6 @@ fn has_key_table(conn: &Connection) -> Result<bool> {
         [],
         |r| r.get(0),
     )?)
-}
-
-/// [`ever_had_key`] on a database that may not have the table yet: then it never had a key.
-pub fn ever_had_key_if_present(conn: &Connection) -> Result<bool> {
-    if !has_key_table(conn)? {
-        return Ok(false);
-    }
-    ever_had_key(conn)
 }
 
 /// How many keys are in use, and whether there was ever one.
@@ -344,15 +337,17 @@ pub fn count(conn: &Connection) -> Result<KeyCount> {
     )?)
 }
 
-/// [`count`] on a database that may not have the table yet: then it never had a key.
-pub fn count_if_present(conn: &Connection) -> Result<KeyCount> {
-    if !has_key_table(conn)? {
-        return Ok(KeyCount {
-            in_use: 0,
-            ever: false,
-        });
+/// The keys of the database at `db`, read without migrating or making it: no database, or one
+/// without the table yet, never had a key.
+pub fn count_of_db(db: &Path) -> Result<KeyCount> {
+    let none = KeyCount {
+        in_use: 0,
+        ever: false,
+    };
+    match crate::db::open_database_read_only(db)? {
+        Some(conn) if has_key_table(&conn)? => count(&conn),
+        _ => Ok(none),
     }
-    count(conn)
 }
 
 /// Decide about a caller who presented `presented` (the `Authorization: Bearer` value, if any),
@@ -388,11 +383,14 @@ pub fn check(conn: &Connection, presented: Option<&str>, now: DateTime<Utc>) -> 
                 .is_none_or(|at| at < cutoff.as_str())
             {
                 // The condition again, so two requests at once write it once.
-                conn.execute(
+                // Bookkeeping only: a failed write (a busy database) must not refuse a key in use.
+                if let Err(e) = conn.execute(
                     "UPDATE server_keys SET last_used_at = :now
                      WHERE id = :id AND (last_used_at IS NULL OR last_used_at < :cutoff)",
                     named_params! { ":now": stored(now), ":id": id, ":cutoff": cutoff },
-                )?;
+                ) {
+                    tracing::warn!("couldn't write the last use of server key {id}: {e}");
+                }
             }
             return Ok(Access::Key(KeyHolder {
                 id,
@@ -818,7 +816,7 @@ mod tests {
         make(&conn, "iPhone", KeyRole::Person).unwrap();
         make(&conn, "Laptop", KeyRole::Person).unwrap();
         assert_eq!(
-            count_if_present(&conn).unwrap(),
+            super::count(&conn).unwrap(),
             KeyCount {
                 in_use: 2,
                 ever: true
@@ -836,20 +834,52 @@ mod tests {
     }
 
     #[test]
-    fn a_database_without_the_table_never_had_a_key() {
-        let conn = Connection::open_in_memory().unwrap();
-        assert_eq!(
-            count_if_present(&conn).unwrap(),
-            KeyCount {
-                in_use: 0,
-                ever: false
-            }
-        );
-        assert!(!ever_had_key_if_present(&conn).unwrap());
+    fn a_database_without_the_table_or_the_file_never_had_a_key() {
+        let none = KeyCount {
+            in_use: 0,
+            ever: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.db");
+        assert_eq!(count_of_db(&missing).unwrap(), none);
+        assert!(!missing.exists(), "reading makes no database");
+
+        let bare = dir.path().join("bare.db");
+        Connection::open(&bare)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x)")
+            .unwrap();
+        assert_eq!(count_of_db(&bare).unwrap(), none);
         assert!(
-            ever_had_key(&conn).is_err(),
+            ever_had_key(&Connection::open_in_memory().unwrap()).is_err(),
             "the server's own path reads the table"
         );
+    }
+
+    #[test]
+    fn the_count_of_a_database_file_reads_its_keys() {
+        let (db, conn) = crate::test_helpers::TestDb::open();
+        make(&conn, "iPhone", KeyRole::Person).unwrap();
+        assert_eq!(
+            count_of_db(db.path()).unwrap(),
+            KeyCount {
+                in_use: 1,
+                ever: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_last_use_write_doesnt_refuse_a_key_in_use() {
+        let conn = create_test_conn();
+        let phone = make(&conn, "iPhone", KeyRole::Person).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_use BEFORE UPDATE OF last_used_at ON server_keys
+             BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+        )
+        .unwrap();
+        let access = check(&conn, Some(&phone.secret), t0()).unwrap();
+        assert!(matches!(access, Access::Key(_)), "{access:?}");
     }
 
     #[test]

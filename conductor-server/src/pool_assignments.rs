@@ -2,16 +2,16 @@
 //!
 //! The same callers may use them as the pool routes ([`crate::pools`]). The host and origin
 //! checks are runkon-http's, in front of every route ([`crate::checks`]); [`check`] adds the pool
-//! routes' own rule, [`may_call`]: a key in use once the server has had one, and a change only
-//! from this machine.
+//! routes' own rule, [`crate::pools::may_call`]: a key in use once the server has had one, and a
+//! change only from this machine.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Query, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
 use conductor_core::config::Config;
@@ -22,16 +22,16 @@ use conductor_core::queue::assignments::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{unauthorized, KeyCheck};
+use crate::auth::KeyCheck;
 use crate::error::{ApiError, ErrorResponse};
 use crate::error_shape::with_error_shape;
-use crate::pools::{may_call, CallRefusal, NOT_LOCAL_MESSAGE};
+use crate::pools::WebAccess;
 use crate::state::AppState;
 
 /// The routes, which need a key in use once the server has had one (`keys`).
 pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
-    let guard = Arc::new(Guard { keys });
-    with_error_shape(routes().route_layer(middleware::from_fn_with_state(guard, check)))
+    let access = WebAccess::to_pools(keys);
+    with_error_shape(routes().route_layer(middleware::from_fn_with_state(access, check)))
 }
 
 fn routes() -> Router<AppState> {
@@ -45,30 +45,14 @@ fn routes() -> Router<AppState> {
 // Who may call them
 // ---------------------------------------------------------------------------------------
 
-/// What [`check`] lets through.
-struct Guard {
-    keys: Arc<KeyCheck>,
-}
-
 /// Middleware: refuse a request without a key in use (once the server has had one) and a change
 /// from another machine, in this order.
-async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
+async fn check(State(access): State<WebAccess>, request: Request, next: Next) -> Response {
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    let caller = guard
-        .keys
-        .caller_of(request.headers(), request.extensions());
-    match may_call(request.extensions(), reads, &caller) {
-        Ok(()) => {}
-        Err(CallRefusal::NoKey) => return unauthorized(),
-        Err(CallRefusal::NotLocal) => return forbidden(NOT_LOCAL_MESSAGE.to_string()),
+    match access.check(request.headers(), request.extensions(), reads) {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => access.refusal_response(refusal),
     }
-    next.run(request).await
-}
-
-fn forbidden(message: String) -> Response {
-    tracing::warn!("pool assignments: {message}");
-    let body = ErrorResponse::for_status(StatusCode::FORBIDDEN, message);
-    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 // ---------------------------------------------------------------------------------------

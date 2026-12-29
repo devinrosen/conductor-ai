@@ -8,7 +8,6 @@ use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams,
 use conductor_core::config::Config;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, QueueState};
-use conductor_core::server_keys;
 use conductor_core::test_helpers::TestDb;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{collect_waits, AgentQuestionSource, GateSource, Wait};
@@ -17,7 +16,7 @@ use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 mod common;
-use common::{get_raw, gunzip, raw_client};
+use common::{get_raw, gunzip, key_check, raw_client};
 
 use conductor_server::api_docs::LOCALHOST_ONLY;
 use conductor_server::auth::KeyCheck;
@@ -41,16 +40,6 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
 /// builds it: the pool routes and the checks layer share it.
 fn http_config(port: u16, hosts: &[String]) -> runkon_http::HttpConfig {
     pools::http_config([127, 0, 0, 1].into(), port, hosts).unwrap()
-}
-
-/// The key check over the database file `db`. With `token`, the token is a key first, as the
-/// server stores it at its start: then every caller needs a key.
-fn key_check(db: &Path, token: Option<&str>) -> Arc<KeyCheck> {
-    if let Some(token) = token {
-        let conn = conductor_core::db::open_database(db).unwrap();
-        server_keys::adopt_token(&conn, token, chrono::Utc::now()).unwrap();
-    }
-    KeyCheck::open(db).unwrap()
 }
 
 /// The routes made of runkon's, the pools' and the queue's, over the database file `db`, as

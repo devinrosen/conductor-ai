@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod common;
-use common::{get_raw, gunzip, raw_client};
+use common::{get_raw, gunzip, key_check, raw_client};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -89,14 +89,9 @@ impl Db {
         found.unwrap().pool
     }
 
-    /// The key check over this database. With `token`, the token is a key first, as the server
-    /// stores it at its start: then the database has had a key, and every caller needs one.
+    /// The key check over this database ([`key_check`]).
     fn keys(&self, token: Option<&str>) -> Arc<KeyCheck> {
-        if let Some(token) = token {
-            let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
-            server_keys::adopt_token(&conn, token, Utc::now()).unwrap();
-        }
-        KeyCheck::open(&self.state.db_path).unwrap()
+        key_check(&self.state.db_path, token)
     }
 
     /// The app on `port`, wired as in `main.rs`.
@@ -952,23 +947,11 @@ const GUARDED: [(Method, &str); 7] = [
 impl Db {
     /// A person key named `name`, made as `conductor server key create` makes it.
     fn make_key(&self, name: &str) -> String {
-        let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
-        let person = conductor_core::queue::Caller::person();
-        server_keys::create(
-            &conn,
-            name,
-            server_keys::KeyRole::Person,
-            &person,
-            Utc::now(),
-        )
-        .unwrap()
-        .secret
+        conductor_core::test_helpers::make_person_key(&self.state.db_path, name)
     }
 
     fn revoke_key(&self, name: &str) {
-        let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
-        let person = conductor_core::queue::Caller::person();
-        server_keys::revoke(&conn, name, &person, Utc::now()).unwrap();
+        conductor_core::test_helpers::revoke_key(&self.state.db_path, name);
     }
 }
 

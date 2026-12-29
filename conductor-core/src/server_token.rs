@@ -230,6 +230,11 @@ pub fn rotate(path: &Path) -> Result<String> {
     result.map(|()| token)
 }
 
+/// Whether [`ENV_VAR`] is set to something other than blanks, which the server uses as its token.
+pub fn env_token_set() -> bool {
+    std::env::var_os(ENV_VAR).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
 /// The token the server should require, if any: a non-empty `env` value, else the file at
 /// `path` when it exists. A missing file gives `None`.
 pub fn load_configured(env: Option<OsString>, path: &Path) -> Result<Option<String>> {

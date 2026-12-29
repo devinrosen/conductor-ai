@@ -8,7 +8,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
-use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{open_pools, ChangeWatcher};
 use conductor_core::server_keys::{self, Adoption};
 use conductor_core::server_service::{DEFAULT_HOST, DEFAULT_PORT};
@@ -88,10 +87,7 @@ async fn serve(options: Options) -> Result<()> {
     let token =
         server_token::load_configured(std::env::var_os(server_token::ENV_VAR), &token_file.path)?;
     // Keys can only be where a database is: read it without migrating, or making one.
-    let had_key = match open_database_read_only(&db_path())? {
-        Some(conn) => server_keys::ever_had_key_if_present(&conn)?,
-        None => false,
-    };
+    let had_key = server_keys::count_of_db(&db_path())?.ever;
     let bind_check = check_bind(host, token.is_some() || had_key, options.allow_plain_http)
         .map_err(|e| anyhow::anyhow!(e))?;
     bind_check.log(host);

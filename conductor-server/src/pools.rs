@@ -124,7 +124,7 @@ impl WebAccess {
         WebAccess { keys, policy }
     }
 
-    fn to_pools(keys: Arc<KeyCheck>) -> Self {
+    pub(crate) fn to_pools(keys: Arc<KeyCheck>) -> Self {
         Self::new(keys, AccessPolicy::Pools)
     }
 
@@ -164,7 +164,7 @@ impl WebAccess {
             CallRefusal::NoKey => unauthorized(),
             CallRefusal::NotLocal => {
                 let message = self.not_local_message();
-                tracing::warn!("queue: {message}");
+                tracing::warn!("{message}");
                 let body = ErrorResponse::for_status(StatusCode::FORBIDDEN, message.to_string());
                 (StatusCode::FORBIDDEN, Json(body)).into_response()
             }
