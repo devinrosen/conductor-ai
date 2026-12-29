@@ -219,8 +219,10 @@ async fn record_change(db_path: std::path::PathBuf, caller: Caller, change: Reco
                 now,
             ),
             None => {
-                let mut record = conductor_core::queue::ActionRecord::default();
-                record.detail = change.detail;
+                let record = conductor_core::queue::ActionRecord {
+                    detail: change.detail,
+                    ..Default::default()
+                };
                 conductor_core::queue::record_api_action(conn, &caller, change.kind, record, now);
             }
         }
