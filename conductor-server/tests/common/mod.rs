@@ -32,3 +32,15 @@ pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
         .unwrap();
     plain
 }
+
+/// The key check over the database file `db`. With `token`, the token is a key first, as the
+/// server stores it at its start: then every caller needs a key.
+pub fn key_check(
+    db: &std::path::Path,
+    token: Option<&str>,
+) -> std::sync::Arc<conductor_server::auth::KeyCheck> {
+    if let Some(token) = token {
+        conductor_core::test_helpers::adopt_token_key(db, token);
+    }
+    conductor_server::auth::KeyCheck::open(db).unwrap()
+}

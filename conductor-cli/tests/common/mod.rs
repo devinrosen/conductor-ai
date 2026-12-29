@@ -459,6 +459,17 @@ pub mod server {
         extra_path: &[&Path],
         stdout: Stdio,
     ) -> (Running, u16) {
+        start_server_with_env(home, config, extra_path, &[], stdout)
+    }
+
+    /// [`start_server_with`], with the variables `env` set too.
+    pub fn start_server_with_env(
+        home: &Path,
+        config: &str,
+        extra_path: &[&Path],
+        env: &[(&str, &str)],
+        stdout: Stdio,
+    ) -> (Running, u16) {
         std::fs::write(home.join("config.toml"), config).unwrap();
         // Free when asked; the server binds it a moment later.
         let port = TcpListener::bind(("127.0.0.1", 0))
@@ -470,6 +481,7 @@ pub mod server {
         let child = apply_fixed_env(&mut cmd, home, extra_path)
             .args(["server", "run"])
             .env("CONDUCTOR_PORT", port.to_string())
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(Stdio::inherit())

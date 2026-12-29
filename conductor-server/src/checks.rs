@@ -1,9 +1,9 @@
-//! The checks in front of every route (#4051): the token, the `Host` and the `Origin`.
+//! The checks in front of every route (#4051): the server key, the `Host` and the `Origin`.
 //!
 //! A page on an attacker's domain whose name DNS rebinding points at 127.0.0.1 is same-origin to
 //! the browser, so CORS doesn't apply to it: without a check of `Host` it could read every
 //! response. So every route, `/health` included, answers only under this machine's names, the
-//! Tailscale names and `[server] hosts`, whether or not a token is configured. A write by a page of
+//! Tailscale names and `[server] hosts`, whether or not the server has a key. A write by a page of
 //! another origin is refused too: CORS only stops a page reading a response, and a "simple" POST
 //! is still sent and run.
 //!
@@ -27,28 +27,28 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::auth::with_auth;
+use crate::auth::{with_auth, KeyCheck};
 use crate::origin::localhost_origins;
 use crate::timings::Timings;
 
-/// `router` with the layers the server serves it with, innermost first: the token check, then
-/// runkon-http's Host and Origin checks (`RequestChecks` from `config`), with conductor's
+/// `router` with the layers the server serves it with, innermost first: the key check (`keys`),
+/// then runkon-http's Host and Origin checks (`RequestChecks` from `config`), with conductor's
 /// `[server] hosts` message on a `foreign_host` refusal, then the measuring of each request into
 /// `timings` (outside the checks, so a refusal is measured too), then gzip for a client that asks
 /// ([`compression`]: outside the timings, so they count the size before compression; never an
 /// event stream), then CORS for the localhost origins on `port`, outermost so a preflight is
-/// answered without the token.
+/// answered without a key.
 pub fn with_checks<S>(
     router: Router<S>,
     config: &HttpConfig,
-    token: Option<String>,
+    keys: Arc<KeyCheck>,
     port: u16,
     timings: Arc<Timings>,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    with_auth(router, token)
+    with_auth(router, keys)
         .layer(RequestChecks::new(config))
         .layer(middleware::from_fn(explain_foreign_host))
         .layer(middleware::from_fn_with_state(

@@ -26,6 +26,7 @@ use conductor_core::test_helpers::{
     insert_test_wf_run, insert_test_wf_step, insert_test_worktree, open_test_db_file,
     place_test_wf_run, test_wf_run_ids,
 };
+use conductor_server::auth::KeyCheck;
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
@@ -81,12 +82,13 @@ impl Db {
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, PORT, &[]).unwrap();
         let pool_ops = open_pools(&self.path).unwrap();
-        let routes = pools::router(pool_ops, &self.path, config.clone(), None)
-            .merge(pool_assignments::router(None));
+        let keys = KeyCheck::open(&self.path).unwrap();
+        let routes = pools::router(pool_ops, &self.path, config.clone(), keys.clone())
+            .merge(pool_assignments::router(keys.clone()));
         with_checks(
             app_router().merge(routes),
             &config,
-            None,
+            keys,
             PORT,
             self.state.timings.clone(),
         )

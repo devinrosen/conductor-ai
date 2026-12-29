@@ -16,6 +16,7 @@ use conductor_core::test_helpers::{
 use rusqlite::Connection;
 use serde_json::Value;
 
+use conductor_server::auth::KeyCheck;
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::pools;
@@ -122,10 +123,11 @@ async fn statements_of_recap(merged: usize) -> u64 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = pools::http_config([127, 0, 0, 1].into(), addr.port(), &[]).unwrap();
+    let keys = KeyCheck::open(&db_path).unwrap();
     let app = with_checks(
         app_router(),
         &config,
-        None,
+        keys,
         addr.port(),
         state.timings.clone(),
     )

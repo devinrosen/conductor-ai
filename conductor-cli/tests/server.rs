@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 mod common;
 #[cfg(unix)]
 use common::server::start_server_with;
-use common::server::{fetch, get, start_server, status_of, Running, TIMEOUT};
+use common::server::{
+    fetch, get, start_server, start_server_with_env, status_of, Running, TIMEOUT,
+};
 use common::{apply_fixed_env, conductor_cmd};
 
 conductor_core::isolate_test_home!();
@@ -495,9 +497,9 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Make a key as a person; returns what stdout had.
+/// Make a key as a person, without the first key's question; returns what stdout had.
 fn create_key(home: &Path, name: &str, role: &str) -> String {
-    let out = key_cmd(home, false, &["create", name, "--role", role]);
+    let out = key_cmd(home, false, &["create", name, "--role", role, "--yes"]);
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     text(&out.stdout)
 }
@@ -541,7 +543,7 @@ fn is_key_line(line: &str) -> bool {
 #[test]
 fn server_key_create_prints_only_the_key_and_stores_only_its_digest() {
     let home = tempfile::tempdir().unwrap();
-    let out = key_cmd(home.path(), false, &["create", "iPhone"]);
+    let out = key_cmd(home.path(), false, &["create", "iPhone", "--yes"]);
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     let stdout = text(&out.stdout);
     let key = stdout.strip_suffix('\n').expect("one line");
@@ -756,4 +758,217 @@ fn server_key_create_and_revoke_exit_74_in_an_agents_shell_and_list_works() {
     let out = key_cmd(home.path(), true, &["list"]);
     assert!(out.status.success(), "stderr: {}", text(&out.stderr));
     assert!(text(&out.stdout).contains("iPhone"));
+}
+
+// ── The first key, and the server checking keys (#4534) ─────────────────────
+
+const FIRST_KEY_NEEDS_YES: &str = "This is the first key, and it closes the server to callers \
+    without one. Pass --yes to make it.";
+
+/// `server key <args>` in `home` with the variables `env`.
+fn key_cmd_with_env(home: &Path, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+    conductor_cmd(home)
+        .envs(env.iter().copied())
+        .args(["server", "key"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run conductor server key")
+}
+
+fn key_count(home: &Path) -> usize {
+    match listed_keys(home, false)["keys"].as_array() {
+        Some(keys) => keys.len(),
+        None => panic!("no keys array"),
+    }
+}
+
+#[test]
+fn the_first_key_without_a_terminal_needs_yes() {
+    let home = tempfile::tempdir().unwrap();
+    let out = key_cmd(home.path(), false, &["create", "iPhone"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.lines().any(|line| line == FIRST_KEY_NEEDS_YES),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("Error"), "no error prefix: {stderr}");
+    assert!(text(&out.stdout).is_empty());
+    assert_eq!(key_count(home.path()), 0, "no key was made");
+
+    let out = key_cmd(home.path(), false, &["create", "iPhone", "--yes"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(is_key_line(text(&out.stdout).trim()));
+    assert!(!text(&out.stderr).contains("first key"), "nothing is asked");
+    assert_eq!(key_count(home.path()), 1);
+}
+
+#[test]
+fn the_first_key_isnt_asked_about_with_a_token_file_or_variable() {
+    let with_file = tempfile::tempdir().unwrap();
+    put_token(with_file.path(), "server-token", "paired");
+    let with_old_file = tempfile::tempdir().unwrap();
+    put_token(with_old_file.path(), "web-token", "paired");
+    let with_variable = tempfile::tempdir().unwrap();
+    for (home, env) in [
+        (with_file.path(), &[][..]),
+        (with_old_file.path(), &[][..]),
+        (
+            with_variable.path(),
+            &[("CONDUCTOR_SERVER_TOKEN", "paired")][..],
+        ),
+    ] {
+        let out = key_cmd_with_env(home, env, &["create", "iPhone"]);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{env:?}: {stderr}");
+        assert!(!stderr.contains("first key"), "{env:?}: {stderr}");
+        assert!(is_key_line(text(&out.stdout).trim()), "{env:?}");
+    }
+}
+
+#[test]
+fn the_first_key_isnt_asked_about_once_there_was_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    create_key(home.path(), "iPhone", "person");
+    // Another key while one is in use.
+    let out = key_cmd(home.path(), false, &["create", "Laptop"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    // And once every key is revoked: callers are refused already.
+    for name in ["iPhone", "Laptop"] {
+        let out = key_cmd(home.path(), false, &["revoke", name]);
+        assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    }
+    let out = key_cmd(home.path(), false, &["create", "iPad"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("first key"));
+    assert_eq!(key_count(home.path()), 3);
+}
+
+/// Start the server in `home` with `env`, its log in a file. Returns it, its port and the log's
+/// path.
+fn start_logged(home: &Path, env: &[(&str, &str)]) -> (Running, u16, PathBuf, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let stdout = std::fs::File::create(&log).unwrap();
+    let config = "[server]\ntailscale_hosts = false\n";
+    let (running, port) = start_server_with_env(home, config, &[], env, stdout.into());
+    (running, port, log, dir)
+}
+
+/// The keys named `server-token`, as `server key list --json` shows them.
+fn token_keys(home: &Path) -> Vec<serde_json::Value> {
+    let listed = listed_keys(home, false);
+    listed["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["name"] == "server-token")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_token_file_goes_on_working_as_the_key_server_token() {
+    let home = tempfile::tempdir().unwrap();
+    put_token(home.path(), "server-token", "paired");
+    let (running, port, _log, _dir) = start_logged(home.path(), &[]);
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
+    assert_eq!(fetch(port, "/api/repos", None).0, "401");
+    assert_eq!(fetch(port, "/api/repos", Some("wrong")).0, "401");
+    drop(running);
+
+    let keys = token_keys(home.path());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0]["role"], "person");
+    assert!(keys[0]["revoked_at"].is_null());
+}
+
+#[test]
+fn the_token_variable_goes_on_working_as_the_key_server_token() {
+    let home = tempfile::tempdir().unwrap();
+    let env = [("CONDUCTOR_SERVER_TOKEN", "paired")];
+    let (running, port, _log, _dir) = start_logged(home.path(), &env);
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
+    assert_eq!(fetch(port, "/api/repos", None).0, "401");
+    drop(running);
+
+    let keys = token_keys(home.path());
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0]["role"], "person");
+    // A second start stores nothing new.
+    let (running, port, _log, _dir) = start_logged(home.path(), &env);
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
+    drop(running);
+    assert_eq!(token_keys(home.path()).len(), 1);
+}
+
+#[test]
+fn revoking_server_token_deletes_the_file_and_a_variable_doesnt_bring_it_back() {
+    let home = tempfile::tempdir().unwrap();
+    let file = put_token(home.path(), "server-token", "paired");
+    let env = [("CONDUCTOR_SERVER_TOKEN", "paired")];
+    let (running, port, _log, _dir) = start_logged(home.path(), &env);
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "200");
+    drop(running);
+
+    let out = key_cmd_with_env(home.path(), &env, &["revoke", "server-token"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(!file.exists(), "the token file is deleted");
+    assert!(
+        text(&out.stderr).contains("Deleted"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // The next start, with the variable still set.
+    let (running, port, _log, _dir) = start_logged(home.path(), &env);
+    assert_eq!(fetch(port, "/api/repos", Some("paired")).0, "401");
+    assert_eq!(fetch(port, "/api/repos", None).0, "401");
+    assert_eq!(fetch(port, "/health", None).0, "200");
+    drop(running);
+    let keys = token_keys(home.path());
+    assert_eq!(keys.len(), 1, "no new key: {keys:?}");
+    assert!(keys[0]["revoked_at"].is_string(), "{keys:?}");
+}
+
+#[test]
+fn a_server_without_a_key_or_token_answers_and_logs_the_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let (running, port, log, _dir) = start_logged(home.path(), &[]);
+    assert_eq!(fetch(port, "/api/repos", None).0, "200");
+    drop(running);
+    let log = std::fs::read_to_string(log).unwrap();
+    let warning = log
+        .lines()
+        .find(|line| line.contains("no server key"))
+        .unwrap_or_else(|| panic!("no warning in the log: {log}"));
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(
+        warning.contains(
+            "no server key: callers aren't checked. Make the first one with \
+             `conductor server key create <name>`"
+        ),
+        "{warning}"
+    );
+}
+
+#[test]
+fn a_server_with_a_key_doesnt_log_the_warning_and_refuses_without_one() {
+    let home = tempfile::tempdir().unwrap();
+    let key = create_key(home.path(), "iPhone", "person");
+    let (running, port, log, _dir) = start_logged(home.path(), &[]);
+    assert_eq!(fetch(port, "/api/repos", None).0, "401");
+    assert_eq!(fetch(port, "/api/repos", Some(key.trim())).0, "200");
+    drop(running);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(!log.contains("no server key"), "{log}");
+}
+
+#[test]
+fn a_server_with_a_key_on_a_non_loopback_bind_is_refused_without_allow_plain_http() {
+    let home = tempfile::tempdir().unwrap();
+    create_key(home.path(), "iPhone", "person");
+    let stderr = refused_start(home.path(), &[("CONDUCTOR_HOST", "0.0.0.0")]);
+    assert!(stderr.contains("--allow-plain-http"), "stderr: {stderr}");
 }
