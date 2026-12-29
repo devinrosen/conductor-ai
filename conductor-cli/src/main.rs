@@ -140,11 +140,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // No `server` command but `run` opens the database: `token` reads and writes only the token
-    // file, and the others only the launchd agent. `run` installs its own tracing subscriber and
-    // starts the async runtime. So dispatch them all before tracing and the database. No other
-    // command reaches any server code.
-    if let Commands::Server { command } = cli.command {
+    // No `server` command but `run` and `key` opens the database: `token` reads and writes only
+    // the token file, and the others only the launchd agent. `run` installs its own tracing
+    // subscriber and starts the async runtime. So dispatch them all before tracing and the
+    // database. `key` works on the `server_keys` table, so it takes the normal path below, where
+    // the database is opened and migrated and an agent's refused `create` or `revoke` exits 74.
+    if matches!(
+        &cli.command,
+        Commands::Server { command } if !matches!(command, ServerCommands::Key { .. })
+    ) {
+        let Commands::Server { command } = cli.command else {
+            unreachable!()
+        };
         if !matches!(command, ServerCommands::Run { .. }) {
             init_tracing_at("warn");
         }
@@ -322,6 +329,9 @@ fn run(cli: Cli) -> Result<()> {
             &conductor.conn,
             &conductor.config,
         )?,
+        Commands::Server {
+            command: ServerCommands::Key { command },
+        } => handlers::server::handle_key(command, &conductor.conn, &conductor.config)?,
         Commands::Server { .. } => unreachable!("server is dispatched in main()"),
         Commands::Web { .. } => unreachable!("web is refused in main()"),
         Commands::Github { .. } => unreachable!("github is dispatched in main()"),

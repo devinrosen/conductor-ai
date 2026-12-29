@@ -270,6 +270,56 @@ pub enum ServerCommands {
         #[arg(long)]
         rotate: bool,
     },
+    /// Make, list and revoke the server's named keys: one for each device or machine
+    ///
+    /// A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest
+    /// is stored. The server doesn't check the keys yet: the token still guards it.
+    Key {
+        #[command(subcommand)]
+        command: ServerKeyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ServerKeyCommands {
+    /// Make a key and print it once
+    ///
+    /// The key alone goes to stdout, so `conductor server key create iPhone | pbcopy` keeps it
+    /// off the screen; the words go to stderr. It isn't shown again. A name is unique among the
+    /// keys in use, and the first key in use must be a person key. Refused in an agent's shell
+    /// (CLAUDECODE=1), with exit 74.
+    Create {
+        /// The key's name, for the device or machine it is for
+        name: String,
+        /// What the key may do: person (everything) or machine (only read)
+        #[arg(long, default_value = "person", value_parser = parse_key_role)]
+        role: conductor_core::server_keys::KeyRole,
+    },
+    /// List every key, the revoked ones too, with its id, name, role and times
+    ///
+    /// Never shows a key or a digest. Two keys that had the same name are told apart by their
+    /// id. A last use is written at most once an hour, so it can be an hour old.
+    List {
+        /// Print `{ "keys": [...] }`; `last_used_at` is null for a key never used, `revoked_at`
+        /// null for a key in use
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke the key in use with this name
+    ///
+    /// The row stays, with the time it was revoked, and its name can be used for a new key.
+    /// Refused in an agent's shell (CLAUDECODE=1), with exit 74.
+    Revoke {
+        /// The name of the key in use
+        name: String,
+    },
+}
+
+/// `--role`'s value: `person` or `machine`.
+fn parse_key_role(value: &str) -> Result<conductor_core::server_keys::KeyRole, String> {
+    value
+        .parse()
+        .map_err(|e: conductor_core::error::ConductorError| e.to_string())
 }
 
 #[derive(Subcommand)]

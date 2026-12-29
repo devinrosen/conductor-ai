@@ -581,3 +581,24 @@ conductor server token --rotate
 ```
 
 This writes a new token and prints it. The server reads the token once at startup, so restart it (`conductor server restart` for [the service](#run-it-as-a-service)), then update each client.
+
+### Named keys
+
+Named keys will replace the one token: a key for each device or machine, named for it, that can be revoked alone. **The server doesn't check them yet**, so the token above still guards it. For now you can make, list and revoke them:
+
+```text
+$ conductor server key create "iPhone"
+cdk_4f1c…e09a
+Made the person key "iPhone". It isn't shown again.
+```
+
+| Command | What it does |
+|---|---|
+| `conductor server key create <name> [--role person\|machine]` | Makes a key and prints it once. The key alone goes to stdout and the words to stderr, so `conductor server key create iPhone \| pbcopy` keeps it off the screen. The role is `person` unless given: a `person` key may do everything, a `machine` key only read |
+| `conductor server key list [--json]` | Lists every key, the revoked ones too, with its id, name, role, when it was made, last used and revoked. It never shows a key or a digest. `--json` prints `{ "keys": [...] }`, with `last_used_at` null for a key never used and `revoked_at` null for a key in use |
+| `conductor server key revoke <name>` | Revokes the key in use with that name. Its row stays, with the time it was revoked |
+
+- **Only the key's SHA-256 digest is stored**, in `conductor.db`. A lost key can't be shown again: revoke it and make a new one.
+- **A name is unique among the keys in use.** A revoked key's name can be used for a new key, and `list` tells the two apart by their `id`.
+- **The first key in use must be a `person` key**, so a machine key alone can't lock the apps out.
+- **`create` and `revoke` are a person's.** In an agent's shell (`CLAUDECODE=1`) they are refused with exit 74, as `conductor queue watch-mode <mode>` is. `list` works there. No MCP tool or route makes or revokes a key.

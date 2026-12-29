@@ -66,6 +66,7 @@ pub mod repo;
 pub(crate) mod retry;
 pub mod runtime;
 pub mod schema_config;
+pub mod server_keys;
 pub mod server_service;
 pub mod server_token;
 pub mod session;
