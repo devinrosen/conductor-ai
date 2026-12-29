@@ -578,7 +578,7 @@
       "type": "object"
     },
     "QueueConfig": {
-      "description": "`[queue]`: the milestone queue runner (#3495).\n\n```toml\n[queue]\nmax_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs\npoll_secs = 10  # the longest wait between polls; it polls sooner when something happens\nrecheck_after_seconds = 90  # a held ticket that changed is checked again once unchanged this long\nmin_free_disk_gb = 20  # below this, on the worktrees' or the temp folder's disk, nothing new starts (#4449)\nstall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)\n\n[queue.pools]\ncompute = 2    # builds and test suites (#4189); 2 places when unset\nsimulator = 1\n\n[queue.priority]   # who gets the next free place (#4227): see [`PriorityConfig`]\nmerge = 0\nprepare = 1\nreview = 2\nimplement = 3\nmax_wait = \"30m\"\n\n[[queue.pool_assignments]]\nworkflow = \"review-pr\"\npool = \"agent\"\n```",
+      "description": "`[queue]`: the milestone queue runner (#3495).\n\n```toml\n[queue]\nmax_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs\npoll_secs = 10  # the longest wait between polls; it polls sooner when something happens\nrecheck_after_seconds = 90  # a held ticket that changed is checked again once unchanged this long\nmin_free_disk_gb = 20  # below this, on the worktrees' or the temp folder's disk, nothing new starts (#4449)\nstall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)\ntrusted_authors = [\"my-bot[bot]\"]  # issues by these logins start as a collaborator's (#4600)\n\n[queue.pools]\ncompute = 2    # builds and test suites (#4189); 2 places when unset\nsimulator = 1\n\n[queue.priority]   # who gets the next free place (#4227): see [`PriorityConfig`]\nmerge = 0\nprepare = 1\nreview = 2\nimplement = 3\nmax_wait = \"30m\"\n\n[[queue.pool_assignments]]\nworkflow = \"review-pr\"\npool = \"agent\"\n```",
       "properties": {
         "agent_minutes": {
           "default": 15,
@@ -687,6 +687,13 @@
           "format": "uint32",
           "minimum": 1,
           "type": "integer"
+        },
+        "trusted_authors": {
+          "description": "Logins of GitHub accounts whose issues the queue starts as if GitHub called them a\n`COLLABORATOR` (#4600), such as a repo's own conductor apps (`my-bot[bot]`). Compared\nwithout regard to case. Issues by any other author who isn't an `OWNER`, `MEMBER` or\n`COLLABORATOR` are held until a person runs `conductor queue approve`. It lives here, not in\na repo, so that a PR can't add an author.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "watch_modes": {
           "additionalProperties": {

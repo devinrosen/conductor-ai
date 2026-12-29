@@ -28,6 +28,7 @@ mod prepares;
 mod releases;
 mod retries;
 mod scenarios;
+mod start_holds;
 mod ticket_runs;
 mod transient;
 mod turn_limit;
@@ -160,6 +161,17 @@ struct Fake {
     trial_calls: Vec<(String, String)>,
     /// How many PR heads were read from git.
     head_reads: usize,
+}
+
+/// What GitHub says of an issue by an `OWNER`, with no labels: it starts.
+pub(super) fn trusted_facts() -> crate::github::IssueStartFacts {
+    crate::github::IssueStartFacts {
+        title: "T".into(),
+        body: "B".into(),
+        labels: Vec::new(),
+        author: Some("owner".into()),
+        author_association: Some("OWNER".into()),
+    }
 }
 
 /// What happens while a worktree is made.
@@ -702,6 +714,13 @@ struct GitHub {
     /// remembers since the last forget.
     fetches: usize,
     remembered: HashSet<(String, String)>,
+    /// What GitHub says of each issue's labels and author (#4600), by its number; one missing
+    /// here is by an `OWNER`, with no labels.
+    start_facts: HashMap<String, crate::github::IssueStartFacts>,
+    /// The issues whose labels and author can't be read.
+    start_facts_fail: HashSet<String>,
+    /// How often an issue's labels and author were read.
+    start_reads: usize,
 }
 
 impl GitHub {
@@ -749,6 +768,24 @@ impl MergeLookup for FakeLookup {
         }
         let by_branch = branch.is_some_and(|b| github.merged_branches.contains(b));
         Ok(by_branch.then(|| pr.unwrap_or(99)))
+    }
+    fn issue_start_facts(
+        &self,
+        _: &Repo,
+        ticket_source_id: &str,
+    ) -> Result<Option<crate::github::IssueStartFacts>> {
+        let mut github = self.0.lock().unwrap();
+        github.start_reads += 1;
+        if github.start_facts_fail.contains(ticket_source_id) {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(Some(
+            github
+                .start_facts
+                .get(ticket_source_id)
+                .cloned()
+                .unwrap_or_else(trusted_facts),
+        ))
     }
     fn closed_unmerged_pr(&self, _: &Repo, pr: i64) -> Result<bool> {
         let mut github = self.0.lock().unwrap();

@@ -882,7 +882,10 @@ pub(super) fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<
 
 /// The source of each of the tickets `ids`, in one query: ticket ID → source. A ticket whose
 /// row is gone is absent.
-fn ticket_source_types(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+pub(super) fn ticket_source_types(
+    conn: &Connection,
+    ids: &[&str],
+) -> Result<HashMap<String, String>> {
     let rows: Vec<(String, String)> = crate::db::query_by_ids(
         conn,
         "SELECT id, source_type FROM tickets WHERE id IN (SELECT value FROM json_each(:ids))",
@@ -1175,6 +1178,17 @@ pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
         )),
+        // Nothing started (#4600): the label comes off, or a person approves it.
+        Some(ParkKind::StartHeld) => Err(refusal(
+            RetryRefusalReason::NotFailed,
+            format!(
+                "{label} wasn't started: {}; {}",
+                super::start_hold::reason(&item.start_holds)
+                    .unwrap_or_default()
+                    .trim_start_matches(super::check::NOT_READY_PREFIX),
+                start_hold_next(&label, item)
+            ),
+        )),
         // Nothing failed: a person merges its PR (#3920).
         Some(ParkKind::Held) => Err(refusal(
             RetryRefusalReason::NotFailed,
@@ -1226,6 +1240,20 @@ pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             };
             Err(refusal(RetryRefusalReason::NotFailed, message))
         }
+    }
+}
+
+/// What ends the start hold of `item` (#4600), in words, for a refusal.
+pub(super) fn start_hold_next(label: &str, item: &QueueItem) -> String {
+    use super::start_hold::HoldEnd;
+    match super::start_hold::hold_end(label, &item.ticket_source_id, &item.start_holds) {
+        Some(HoldEnd::TakeLabelOff(command)) => {
+            format!("take the label off once you have read it: `{command}`")
+        }
+        Some(HoldEnd::Approve(command)) => {
+            format!("start it once you have read it: `{command}`")
+        }
+        None => String::new(),
     }
 }
 

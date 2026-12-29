@@ -8,6 +8,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::check;
 use super::parking::{self, hold_reason, park_kind, ParkKind};
+use super::start_hold::{self, StartApproval, StartHoldRecord};
 use super::store::{Row, Stores};
 use super::watch::{authorize, AgentAction};
 use super::{
@@ -158,6 +159,8 @@ pub struct Approval {
     pub check_overridden: bool,
     /// The blockers it starts without, each with why it held the item (#4324).
     pub passed_over: Vec<String>,
+    /// It was held for its author (#4600), and a person read it and starts it.
+    pub author_approved: bool,
 }
 
 /// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
@@ -194,7 +197,7 @@ pub fn approve_item(
         authorize(conn, &caller, Some(&item.repo_id), &action, Utc::now()).map(|_| ())
     };
     let approval = approve_unrecorded(conn, config, spec, lookup, &check)?;
-    let detail = if approval.check_overridden {
+    let detail = if approval.check_overridden || approval.author_approved {
         "start_anyway"
     } else if !approval.passed_over.is_empty() {
         "pass_over"
@@ -224,6 +227,9 @@ fn approve_unrecorded(
     check: &dyn Fn(&QueueItem, AgentAction) -> Result<()>,
 ) -> Result<Approval> {
     let item = super::resolve_item(conn, spec)?;
+    if park_kind(&item) == Some(ParkKind::StartHeld) {
+        return approve_start_hold(conn, config, &item, lookup, check);
+    }
     if matches!(
         park_kind(&item),
         Some(ParkKind::NotReady | ParkKind::Settling)
@@ -240,6 +246,7 @@ fn approve_unrecorded(
             item: get_item(conn, &item.id)?,
             check_overridden: true,
             passed_over: if passed { described(&blockers) } else { vec![] },
+            author_approved: false,
         });
     }
     if item.state == QueueState::Pending && item.after.is_none() && !check::awaits_check(&item) {
@@ -266,6 +273,7 @@ fn approve_unrecorded(
                 item: get_item(conn, &item.id)?,
                 check_overridden: false,
                 passed_over: described(&blockers),
+                author_approved: false,
             });
         }
     }
@@ -343,6 +351,65 @@ fn approve_unrecorded(
         item: get_item(conn, &item.id)?,
         check_overridden: false,
         passed_over: vec![],
+        author_approved: false,
+    })
+}
+
+/// A person's `queue approve` of `item`, held before it starts (#4600). An agent is refused. With
+/// the label `needs-triage` on, a person is refused too, with the command that takes it off. Else
+/// the ticket is read from GitHub again, and the approval is stored for that title and body: a
+/// later change holds the ticket again. The runner starts it at its next read; with the ready
+/// check on, the check runs first, since the person vouched for the author's text and not for
+/// its readiness.
+fn approve_start_hold(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    lookup: &dyn MergeLookup,
+    check: &dyn Fn(&QueueItem, AgentAction) -> Result<()>,
+) -> Result<Approval> {
+    let label = item.label();
+    let triage = start_hold::has_triage(&item.start_holds);
+    check(item, AgentAction::StartHeldTicket { triage })?;
+    let refused = || {
+        ConductorError::InvalidInput(start_hold::approve_refusal(&label, &item.ticket_source_id))
+    };
+    if triage {
+        return Err(refused());
+    }
+    let repo = crate::repo::RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let Some(facts) = lookup.issue_start_facts(&repo, &item.ticket_source_id)? else {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} can't be approved here: its ticket can't be read from GitHub, and an \
+             approval is for the text that was read"
+        )));
+    };
+    if start_hold::has_triage_label(&facts) {
+        return Err(refused());
+    }
+    let now = Utc::now();
+    let approval = StartApproval {
+        text_hash: start_hold::text_hash(&facts.title, &facts.body),
+        at: now.to_rfc3339(),
+    };
+    let holds = start_hold::evaluate(&facts, &config.queue.trusted_authors, Some(&approval));
+    Stores::on(conn)?.update(&item.id, now, |stored| {
+        StartHoldRecord::edit(&mut stored.payload.start_hold, |record| {
+            record.approval = Some(approval.clone());
+            record.holds = holds.clone();
+        });
+        Ok(())
+    })?;
+    // Its dependents were parked behind it; they wait on it as a ticket that starts now.
+    parking::reconcile_parked(conn)?;
+    if let Err(e) = crate::db::raise_wake(conn) {
+        tracing::warn!("queue: waking the runner to start {label}: {e}");
+    }
+    Ok(Approval {
+        item: get_item(conn, &item.id)?,
+        check_overridden: false,
+        passed_over: vec![],
+        author_approved: true,
     })
 }
 

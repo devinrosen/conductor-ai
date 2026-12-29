@@ -5371,6 +5371,13 @@
             "$ref": "#/components/schemas/QueueStage",
             "description": "Where the item is, in a closed set that every `state` maps into (#4264): `queued`,\n`checking`, `running`, `needs_you`, `approved`, `merging`, `done`, `failed` or\n`cancelled`. Adding a value is a breaking API change, so a client that knows these can\nplace a `state` it doesn't know."
           },
+          "start_holds": {
+            "description": "Why the queue doesn't start the ticket yet (#4600), the label's first: `needs_triage` (it\nhas the label `needs-triage`; taking it off ends the hold at the runner's next read) or\n`untrusted_author` (`author` and GitHub's `author_association`, both `null` when the\nauthor couldn't be read, and `changed_since_approval`, true when a person had approved the\nticket and its title or body changed after that; a person's `conductor queue approve` ends\nit). While it has any, the item is `parked` as `not-ready` and needs a person. Empty when\nnothing holds it, and for an item that started.",
+            "items": {
+              "$ref": "#/components/schemas/TicketHold"
+            },
+            "type": "array"
+          },
           "state": {
             "$ref": "#/components/schemas/QueueState",
             "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. An\n`approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the\nmerge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without\n`merge-prepared` goes from `approved` straight to `merging`. A client shows a state it\ndoesn't know through `stage` and `display`. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
@@ -5501,7 +5508,8 @@
           "created_at",
           "updated_at",
           "waiting_on",
-          "blocker_warnings"
+          "blocker_warnings",
+          "start_holds"
         ],
         "type": "object"
       },
@@ -8330,6 +8338,60 @@
           "response"
         ],
         "type": "object"
+      },
+      "TicketHold": {
+        "description": "One reason the queue doesn't start a ticket yet (#4600), as every surface shows it.",
+        "oneOf": [
+          {
+            "description": "It has the label `needs-triage`: nobody has read it yet.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "needs_triage"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its author isn't trusted, or couldn't be read.",
+            "properties": {
+              "author": {
+                "description": "The author's login; `null` when it couldn't be read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "author_association": {
+                "description": "GitHub's word for the author (`CONTRIBUTOR`, `NONE`, ...); `null` when it couldn't be\nread.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "changed_since_approval": {
+                "description": "A person had approved the ticket, and its title or body changed after that.",
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "untrusted_author"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "changed_since_approval",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "TicketSyncResponse": {
         "description": "What the sync did, repo by repo.",

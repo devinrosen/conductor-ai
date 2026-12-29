@@ -2933,6 +2933,7 @@ fn status_json_has_exactly_these_keys() {
             "running_step",
             "sign_off",
             "stage",
+            "start_holds",
             "state",
             "ticket",
             "ticket_id",
@@ -3921,4 +3922,84 @@ fn after_a_ticket_places_as_before_without_after_release() {
     assert!(report.placed.is_some(), "{report:?}");
     assert!(report.after_release.is_none());
     assert_eq!(queued(&f.conn), ["alpha#1", "alpha#3", "alpha#2"]);
+}
+
+/// Answers each issue's labels and author from a fixture (#4600).
+struct StartFacts(HashMap<String, crate::github::IssueStartFacts>);
+
+impl MergeLookup for StartFacts {
+    fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        _: Option<i64>,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    fn issue_start_facts(
+        &self,
+        _repo: &Repo,
+        ticket_source_id: &str,
+    ) -> Result<Option<crate::github::IssueStartFacts>> {
+        Ok(self.0.get(ticket_source_id).cloned())
+    }
+}
+
+#[test]
+fn queue_add_accepts_a_held_ticket_and_says_it_will_be_held_and_why() {
+    let f = Fixture::new();
+    let tickets = [
+        f.ticket("alpha", "1"),
+        f.ticket("alpha", "2"),
+        f.ticket("alpha", "3"),
+    ];
+    let facts = |labels: &[&str], author: &str, association: &str| crate::github::IssueStartFacts {
+        title: "t".into(),
+        body: "b".into(),
+        labels: labels.iter().map(ToString::to_string).collect(),
+        author: Some(author.into()),
+        author_association: Some(association.into()),
+    };
+    let lookup = StartFacts(HashMap::from([
+        ("1".to_string(), facts(&["needs-triage"], "owner", "OWNER")),
+        ("2".to_string(), facts(&[], "octocat", "NONE")),
+        ("3".to_string(), facts(&[], "owner", "OWNER")),
+    ]));
+    let mut report = f.queue("alpha", &[&tickets[0], &tickets[1], &tickets[2]], "main");
+    assert_eq!(report.added.len(), 3, "every ticket is accepted");
+    note_start_holds(&f.conn, &f.config, &lookup, &mut report);
+
+    let held: Vec<(&str, &str)> = report
+        .will_be_held
+        .iter()
+        .map(|s| (s.ticket.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("alpha#1", "it has the label needs-triage"),
+            (
+                "alpha#2",
+                "written by octocat, who isn't a trusted author of this repo. \
+                 Once you have read it: conductor queue approve alpha#2"
+            ),
+        ]
+    );
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    assert_eq!(item.start_holds, [start_hold::TicketHold::NeedsTriage]);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(resolve_item(&f.conn, "alpha#3")
+        .unwrap()
+        .start_holds
+        .is_empty());
 }

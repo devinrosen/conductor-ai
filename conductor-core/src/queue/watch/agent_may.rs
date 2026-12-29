@@ -72,6 +72,10 @@ fn item_action(item: &QueueItem, now: DateTime<Utc>) -> Option<AgentAction> {
     match park_kind_at(item, now)? {
         ParkKind::SignOff => Some(AgentAction::SignOff),
         ParkKind::NotReady => Some(AgentAction::Recheck),
+        // Only a person starts it (#4600), in every watch mode.
+        ParkKind::StartHeld => Some(AgentAction::StartHeldTicket {
+            triage: crate::queue::start_hold::has_triage(&item.start_holds),
+        }),
         ParkKind::Failed | ParkKind::AlreadyFixed | ParkKind::BeingFixed => {
             Some(AgentAction::Retry)
         }
@@ -157,6 +161,9 @@ mod tests {
 
     use super::*;
     use crate::error::ConductorError;
+    use crate::queue::start_hold::{
+        StartHoldRecord, TicketHold, AGENT_REFUSAL_AUTHOR, AGENT_REFUSAL_TRIAGE,
+    };
     use crate::queue::{
         answer_gate, approve_item, edit_item, park_item, recheck_item_by_id, retry_item_by_id,
         status_json_with, AlreadyFixed, Caller, CheckState, GateAnswer, IssueCloser, ParkedFrom,
@@ -558,6 +565,106 @@ mod tests {
         let reason = missing.reason.clone().unwrap();
         assert!(reason.contains("has no `[queue.agent]`"), "{reason}");
         assert_eq!(agent_retries(&conn, &elsewhere), Some(reason));
+    }
+
+    /// Hold item `id` before it starts (#4600), as the runner does once it read its ticket.
+    fn hold_start(conn: &Connection, id: &str, holds: &[TicketHold]) {
+        crate::queue::store::Stores::on(conn)
+            .unwrap()
+            .update(id, Utc::now(), |item| {
+                item.payload.start_hold = Some(StartHoldRecord {
+                    holds: holds.to_vec(),
+                    approval: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A ticket held before it starts (#4600) shows each hold in `start_holds`, the hold's reason
+    /// in `parked_reason`, and an `agent_may` that refuses with the interface's reason, also in
+    /// `night`, the mode that allows most: for the label, the author, both at once (the label's
+    /// first) and an author who couldn't be read. An agent's approve and recheck get that
+    /// refusal and change nothing.
+    #[test]
+    fn a_ticket_held_before_it_starts_shows_why_and_is_a_persons_in_every_mode() {
+        let author = |login: Option<&str>| TicketHold::UntrustedAuthor {
+            author: login.map(str::to_string),
+            author_association: login.map(|_| "NONE".to_string()),
+            changed_since_approval: false,
+        };
+        let cases = [
+            (
+                "31",
+                vec![TicketHold::NeedsTriage],
+                AGENT_REFUSAL_TRIAGE,
+                "not ready: has the label needs-triage",
+            ),
+            (
+                "32",
+                vec![author(Some("octocat"))],
+                AGENT_REFUSAL_AUTHOR,
+                "not ready: written by octocat, who isn't a trusted author of this repo",
+            ),
+            (
+                "33",
+                vec![TicketHold::NeedsTriage, author(Some("octocat"))],
+                AGENT_REFUSAL_TRIAGE,
+                "not ready: has the label needs-triage",
+            ),
+            (
+                "34",
+                vec![author(None)],
+                AGENT_REFUSAL_AUTHOR,
+                "not ready: its author couldn't be read",
+            ),
+        ];
+        let config = Config::default();
+        for mode in ["off", "day", "night"] {
+            let conn = setup_db();
+            let checkout = tempfile::tempdir().unwrap();
+            let_agents_act(&conn, "r1", checkout.path());
+            set_watch_mode(&conn, mode);
+            let ids: Vec<String> = cases
+                .iter()
+                .map(|(label, holds, ..)| {
+                    let id = crate::queue::insert_item(&conn, "r1", label);
+                    hold_start(&conn, &id, holds);
+                    id
+                })
+                .collect();
+            let items = status_items(&conn, &config);
+            for ((label, holds, refusal, reason), id) in cases.iter().zip(&ids) {
+                let json = &items[id];
+                assert_eq!(
+                    json["start_holds"],
+                    serde_json::to_value(holds).unwrap(),
+                    "{mode} {label}"
+                );
+                assert_eq!(json["parked_reason"], *reason, "{mode} {label}");
+                assert_eq!(json["state"], "parked", "{mode} {label}");
+                assert_eq!(json["needs_person"], true, "{mode} {label}");
+                assert!(json["check"].is_null(), "{mode} {label}: unchecked");
+                let may = may_of(json);
+                assert!(!may.allowed, "{mode} {label}: {may:?}");
+                assert_eq!(may.reason.as_deref(), Some(*refusal), "{mode} {label}");
+
+                let before = crate::queue::find_item(&conn, id).unwrap().unwrap();
+                assert_eq!(before.shown_state(), "not-ready", "{mode} {label}");
+                assert_eq!(
+                    agent_approves(&conn, &before.label()).as_deref(),
+                    Some(*refusal),
+                    "{mode} {label}"
+                );
+                assert_eq!(
+                    agent_rechecks(&conn, id).as_deref(),
+                    Some(*refusal),
+                    "{mode} {label}"
+                );
+                let after = crate::queue::find_item(&conn, id).unwrap().unwrap();
+                assert_eq!(after, before, "{mode} {label}: a refusal changes nothing");
+            }
+        }
     }
 
     #[test]

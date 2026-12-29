@@ -2196,7 +2196,13 @@ impl QueueDriver {
                     .is_some_and(|c| c.edited_during_check)
             })
             .map(|(_, v)| v)
-            .filter(|v| park_kind_at(v, now) == Some(ParkKind::NotReady))
+            // A ticket held before it starts (#4600) is shown as not ready too.
+            .filter(|v| {
+                matches!(
+                    park_kind_at(v, now),
+                    Some(ParkKind::NotReady | ParkKind::StartHeld)
+                )
+            })
             .cloned()
             .collect();
         if held.is_empty() {

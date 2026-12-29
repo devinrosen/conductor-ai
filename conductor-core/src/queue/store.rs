@@ -320,6 +320,9 @@ pub(super) fn remap(
     keep_edited_during_check(item, &mut mapped);
     // What the view doesn't say of a hand-off (#4076).
     keep_handoff(item, &mut mapped);
+    // The view shows only the start holds (#4600): a command keeps them and a person's approval,
+    // which the runner reads again before the item starts.
+    mapped.payload.start_hold = item.payload.start_hold.clone();
     // An item without the `prepare` phase (stored before it, or in a repo without
     // `merge-prepared`) keeps merging with `verify-and-merge` (#4217).
     if !has_prepare(item) {

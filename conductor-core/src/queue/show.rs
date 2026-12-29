@@ -398,6 +398,24 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
     if let Some(gate) = &entry.waiting_gate {
         return gate_commands(gate);
     }
+    // Held before it starts (#4600): a person reads it, then takes the label off or starts it.
+    if let Some(end) = super::start_hold::hold_end(&label, &item.ticket, &item.start_holds) {
+        let does = match end {
+            super::start_hold::HoldEnd::TakeLabelOff(_) => {
+                "Takes the label needs-triage off, once you have read the ticket; it starts at \
+                 the runner's next read."
+            }
+            super::start_hold::HoldEnd::Approve(_) => {
+                "Starts the ticket by an untrusted author, once you have read it. A change of \
+                 its title or body holds it again."
+            }
+        };
+        return vec![ShowCommand {
+            command: end.command().to_string(),
+            does: does.to_string(),
+            recommended: true,
+        }];
+    }
     if held_by_check(item) {
         return vec![
             ShowCommand {
@@ -411,7 +429,7 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
                 recommended: false,
             },
             ShowCommand {
-                command: format!("conductor queue approve {label}"),
+                command: super::start_hold::approve_command(&label),
                 does: "Starts it anyway, without the answers.".to_string(),
                 recommended: false,
             },
@@ -419,7 +437,7 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
     }
     if entry.needs_person_reason_at(now) == Some(NeedsPerson::SignOff) {
         return vec![ShowCommand {
-            command: format!("conductor queue approve {label}"),
+            command: super::start_hold::approve_command(&label),
             does: "Signs the PR off, so its merge goes on.".to_string(),
             recommended: true,
         }];
