@@ -183,8 +183,10 @@ fn add_metric<T: std::str::FromStr + std::ops::Add<Output = T> + ToString>(
     metadata.insert(key.to_string(), total.to_string());
 }
 
-fn add_run_metrics(metadata: &mut HashMap<String, String>, run: &RunHandle) {
-    add_metric(metadata, k::COST_USD, run.cost_usd);
+/// Add the per-attempt metrics of a resumed run: turns, `duration_ms` and the
+/// tokens, which a Claude `result` event reports for that attempt alone. The cost
+/// is merged apart, by [`merge_session_cost`].
+fn add_attempt_metrics(metadata: &mut HashMap<String, String>, run: &RunHandle) {
     add_metric(metadata, k::NUM_TURNS, run.num_turns);
     add_metric(metadata, k::DURATION_MS, run.duration_ms);
     add_metric(metadata, k::INPUT_TOKENS, run.input_tokens);
@@ -199,6 +201,46 @@ fn add_run_metrics(metadata: &mut HashMap<String, String>, run: &RunHandle) {
         k::CACHE_CREATION_INPUT_TOKENS,
         run.cache_creation_input_tokens,
     );
+}
+
+/// The session a finished run can be resumed in, and the cost that session last
+/// reported (`None` when it reported none).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResumableSession {
+    pub id: String,
+    pub cost_usd: Option<f64>,
+}
+
+/// Add a resumed attempt's cost onto the step's cost in `metadata`, and return
+/// the cost its session has reported so far.
+///
+/// Claude Code's `total_cost_usd` covers a resumed session so far, so an attempt
+/// in the session it resumed adds only what that cost grew by, and an attempt in
+/// a new session adds its cost in full (runkon/runkon#503). An attempt without a
+/// cost leaves the step's cost as it is. This mirrors runkon's rule for output
+/// corrections: a resumed attempt that reports less than the session's earlier
+/// cost (an older Claude Code that reported the attempt alone) is counted as its
+/// own cost.
+///
+/// `next` is the outcome's cost. For a resume in one session it is the session's
+/// last reported total, since runkon counts its corrections in that session once.
+/// If a correction inside the resume moved to a new session, runkon's cost mixes
+/// the two sessions; that is rare, and the cost is then counted as reported.
+fn merge_session_cost(
+    metadata: &mut HashMap<String, String>,
+    session_cost: Option<f64>,
+    same_session: bool,
+    next: Option<f64>,
+) -> Option<f64> {
+    let Some(next_cost) = next else {
+        return if same_session { session_cost } else { None };
+    };
+    let added = match session_cost {
+        Some(prev) if same_session && next_cost >= prev => next_cost - prev,
+        _ => next_cost,
+    };
+    add_metric(metadata, k::COST_USD, Some(added));
+    Some(next_cost)
 }
 
 fn step_err(step: &str, msg: impl std::fmt::Display) -> EngineError {
@@ -222,26 +264,31 @@ fn unfinished_error(step: &str, t: &UnfinishedTurn, attempts: u32) -> EngineErro
 
 /// If the agent's turn ended unfinished, resume its session until it finishes
 /// or [`MAX_FINISH_ATTEMPTS`] is reached, folding each continuation into
-/// `output`. Fails the step when the turn is still unfinished, or when there is
+/// `output`: turns, duration and tokens are summed per attempt, and the cost
+/// counts each session once (see [`merge_session_cost`]). Fails the step when the turn is still unfinished, or when there is
 /// no session to resume.
 ///
 /// - `assess` re-collects the signals.
-/// - `session_lookup` finds the session id of the finished run; consulted only
-///   when the turn is unfinished.
+/// - `session_lookup` finds the session of the finished run and the cost that
+///   session last reported; consulted only when the turn is unfinished.
 /// - `resume` runs the session with a prompt and the session id.
 pub(crate) fn finish_unfinished_turn(
     step: &str,
     output: &mut ActionOutput,
     schema: Option<&OutputSchema>,
     mut assess: impl FnMut() -> UnfinishedTurn,
-    session_lookup: impl FnOnce() -> Option<String>,
+    session_lookup: impl FnOnce() -> Option<ResumableSession>,
     mut resume: impl FnMut(&str, &str) -> Result<AgentRunOutcome, String>,
 ) -> Result<(), EngineError> {
     let mut turn = assess();
     if !turn.is_unfinished() {
         return Ok(());
     }
-    let Some(mut session_id) = session_lookup() else {
+    let Some(ResumableSession {
+        id: mut session_id,
+        cost_usd: mut session_cost,
+    }) = session_lookup()
+    else {
         return Err(unfinished_error(step, &turn, 0));
     };
 
@@ -275,7 +322,14 @@ pub(crate) fn finish_unfinished_turn(
         output.context = Some(outcome.context);
         output.structured_output = outcome.structured_output;
         output.result_text = outcome.run.result_text.clone();
-        add_run_metrics(&mut output.metadata, &outcome.run);
+        add_attempt_metrics(&mut output.metadata, &outcome.run);
+        let same_session = outcome.run.session_id.as_deref() == Some(session_id.as_str());
+        session_cost = merge_session_cost(
+            &mut output.metadata,
+            session_cost,
+            same_session,
+            outcome.run.cost_usd,
+        );
         if outcome.correction_attempts > 0 {
             add_metric(
                 &mut output.metadata,
@@ -420,9 +474,22 @@ mod tests {
         }
     }
 
+    fn session(id: &str, cost_usd: Option<f64>) -> ResumableSession {
+        ResumableSession {
+            id: id.into(),
+            cost_usd,
+        }
+    }
+
     fn outcome(cost: f64) -> AgentRunOutcome {
+        outcome_in("s2", Some(cost))
+    }
+
+    fn outcome_in(session: &str, cost: Option<f64>) -> AgentRunOutcome {
+        let mut run = handle(Some(session), 0.0);
+        run.cost_usd = cost;
         AgentRunOutcome {
-            run: handle(Some("s2"), cost),
+            run,
             markers: vec!["m".into()],
             context: "ctx".into(),
             structured_output: None,
@@ -489,7 +556,7 @@ mod tests {
                     UnfinishedTurn::default()
                 }
             },
-            || Some("s1".into()),
+            || Some(session("s1", Some(1.0))),
             |prompt, session| {
                 calls += 1;
                 assert_eq!(session, "s1");
@@ -516,7 +583,7 @@ mod tests {
             &mut out,
             None,
             bg,
-            || Some("s1".into()),
+            || Some(session("s1", Some(1.0))),
             |_, _| {
                 calls += 1;
                 Ok(outcome(0.1))
@@ -546,11 +613,87 @@ mod tests {
             &mut out,
             None,
             bg,
-            || Some("s1".into()),
+            || Some(session("s1", Some(1.0))),
             |_, _| Err("boom".into()),
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("attempt 1 failed: boom"), "{err}");
+    }
+
+    /// Runs the loop with an unfinished turn for `resumes` assessments, then a
+    /// finished one, resuming with `outcomes` in order.
+    fn finish_with(
+        out: &mut ActionOutput,
+        lookup: ResumableSession,
+        mut outcomes: Vec<AgentRunOutcome>,
+    ) -> Vec<String> {
+        let resumes = outcomes.len();
+        let mut assessments = 0;
+        let mut sessions = Vec::new();
+        outcomes.reverse();
+        finish_unfinished_turn(
+            "s",
+            out,
+            None,
+            || {
+                assessments += 1;
+                if assessments <= resumes {
+                    bg()
+                } else {
+                    UnfinishedTurn::default()
+                }
+            },
+            || Some(lookup),
+            |_, session| {
+                sessions.push(session.to_string());
+                Ok(outcomes.pop().unwrap())
+            },
+        )
+        .unwrap();
+        sessions
+    }
+
+    #[test]
+    fn resume_in_the_same_session_adds_only_what_its_cost_grew_by() {
+        let mut out = base_output();
+        let sessions = finish_with(
+            &mut out,
+            session("s1", Some(1.0)),
+            vec![outcome_in("s1", Some(1.4))],
+        );
+        assert_eq!(sessions, vec!["s1".to_string()]);
+        let cost: f64 = out.metadata[k::COST_USD].parse().unwrap();
+        assert!((cost - 1.4).abs() < 1e-9, "{cost}");
+        assert_eq!(out.metadata[k::NUM_TURNS], "5");
+    }
+
+    #[test]
+    fn two_resumes_in_one_session_count_it_once() {
+        let mut out = base_output();
+        let sessions = finish_with(
+            &mut out,
+            session("s1", Some(1.0)),
+            vec![outcome_in("s1", Some(1.4)), outcome_in("s1", Some(1.9))],
+        );
+        assert_eq!(sessions, vec!["s1".to_string(), "s1".to_string()]);
+        let cost: f64 = out.metadata[k::COST_USD].parse().unwrap();
+        assert!((cost - 1.9).abs() < 1e-9, "{cost}");
+        assert_eq!(out.metadata[k::NUM_TURNS], "7");
+        assert_eq!(out.metadata[FINISH_TURN_ATTEMPTS], "2");
+    }
+
+    #[test]
+    fn resume_without_a_cost_keeps_the_known_cost() {
+        let mut out = base_output();
+        finish_with(
+            &mut out,
+            session("s1", Some(1.0)),
+            vec![outcome_in("s1", None), outcome_in("s1", Some(1.3))],
+        );
+        let cost: f64 = out.metadata[k::COST_USD].parse().unwrap();
+        // The first resume reported no cost: the step stays at $1.00 and the
+        // session's last known cost too, so the second adds $0.30.
+        assert!((cost - 1.3).abs() < 1e-9, "{cost}");
     }
 }

@@ -140,7 +140,7 @@ fn parse_jira_issues(json_str: &str, base_url: &str) -> Result<Vec<TicketInput>>
             let fields = &issue["fields"];
 
             let title = fields["summary"].as_str().unwrap_or("").to_string();
-            let body = fields["description"].as_str().unwrap_or("").to_string();
+            let body = description_to_markdown(&fields["description"]);
 
             let status = fields["status"]["name"].as_str().unwrap_or("open");
             let state = map_jira_status(status).to_string();
@@ -184,6 +184,17 @@ fn parse_jira_issues(json_str: &str, base_url: &str) -> Result<Vec<TicketInput>>
         .collect();
 
     Ok(tickets)
+}
+
+/// The ticket body for a Jira `description`: a plain string is kept as it is,
+/// an Atlassian Document Format object becomes Markdown, and `null`, a missing
+/// field or any other value gives an empty body.
+fn description_to_markdown(description: &serde_json::Value) -> String {
+    match description {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(_) => crate::jira_adf::adf_to_markdown(description),
+        _ => String::new(),
+    }
 }
 
 /// Map a Jira status name to a Conductor state.
@@ -250,6 +261,109 @@ mod tests {
         assert_eq!(tickets[1].state, "in_progress");
         assert_eq!(tickets[1].assignee, None);
         assert_eq!(tickets[1].labels, Vec::<String>::new());
+    }
+
+    /// An acli issue for `key` whose description is an ADF document with a
+    /// heading, a paragraph with bold text and a link, a bullet list and a
+    /// code block.
+    fn adf_issue_json(key: &str) -> String {
+        serde_json::json!([{
+            "key": key,
+            "fields": {
+                "summary": "Login fails",
+                "status": { "name": "To Do" },
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        { "type": "heading", "attrs": { "level": 2 },
+                          "content": [{ "type": "text", "text": "Steps" }] },
+                        { "type": "paragraph", "content": [
+                            { "type": "text", "text": "Login " },
+                            { "type": "text", "text": "fails", "marks": [{ "type": "strong" }] },
+                            { "type": "text", "text": " on " },
+                            { "type": "text", "text": "Safari", "marks": [
+                                { "type": "link", "attrs": { "href": "https://example.com/safari" } }
+                            ] }
+                        ] },
+                        { "type": "bulletList", "content": [
+                            { "type": "listItem", "content": [{ "type": "paragraph",
+                              "content": [{ "type": "text", "text": "Open the page" }] }] },
+                            { "type": "listItem", "content": [{ "type": "paragraph",
+                              "content": [{ "type": "text", "text": "Click login" }] }] }
+                        ] },
+                        { "type": "codeBlock", "attrs": { "language": "text" },
+                          "content": [{ "type": "text", "text": "Error 500" }] }
+                    ]
+                }
+            }
+        }])
+        .to_string()
+    }
+
+    const ADF_ISSUE_MARKDOWN: &str = "## Steps\n\n\
+        Login **fails** on [Safari](https://example.com/safari)\n\n\
+        - Open the page\n- Click login\n\n\
+        ```text\nError 500\n```";
+
+    #[test]
+    fn test_parse_jira_issues_adf_description_becomes_markdown() {
+        let json = adf_issue_json("PROJ-3");
+        let tickets = parse_jira_issues(&json, "https://jira.example.com").unwrap();
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(tickets[0].body, ADF_ISSUE_MARKDOWN);
+
+        let input: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(tickets[0].raw_json.as_deref().unwrap()).unwrap();
+        assert_eq!(stored, input[0]);
+    }
+
+    #[test]
+    fn test_parse_jira_issues_plain_string_description_kept() {
+        let json = serde_json::json!([{
+            "key": "PROJ-4",
+            "fields": { "summary": "s", "description": "Line *1*\n\n# Line 2\n- [x](y)" }
+        }])
+        .to_string();
+        let tickets = parse_jira_issues(&json, "https://jira.example.com").unwrap();
+        assert_eq!(tickets[0].body, "Line *1*\n\n# Line 2\n- [x](y)");
+    }
+
+    #[test]
+    fn test_parse_jira_issues_null_or_missing_description_is_empty() {
+        let json = r#"[
+            { "key": "PROJ-5", "fields": { "summary": "null", "description": null } },
+            { "key": "PROJ-6", "fields": { "summary": "missing" } }
+        ]"#;
+        let tickets = parse_jira_issues(json, "https://jira.example.com").unwrap();
+        assert_eq!(tickets[0].body, "");
+        assert_eq!(tickets[1].body, "");
+    }
+
+    #[test]
+    fn test_second_sync_replaces_empty_stored_body() {
+        let conn = crate::test_helpers::setup_db();
+        let syncer = crate::tickets::TicketSyncer::new(&conn);
+
+        // As the old parser stored an ADF description: an empty body.
+        let mut before =
+            parse_jira_issues(&adf_issue_json("PROJ-7"), "https://jira.example.com").unwrap();
+        before[0].body = String::new();
+        syncer.upsert_tickets("r1", &before).unwrap();
+
+        let after =
+            parse_jira_issues(&adf_issue_json("PROJ-7"), "https://jira.example.com").unwrap();
+        syncer.upsert_tickets("r1", &after).unwrap();
+
+        let bodies: Vec<String> = conn
+            .prepare("SELECT body FROM tickets WHERE source_type = 'jira' AND source_id = 'PROJ-7'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(bodies, vec![ADF_ISSUE_MARKDOWN.to_string()]);
     }
 
     #[test]
