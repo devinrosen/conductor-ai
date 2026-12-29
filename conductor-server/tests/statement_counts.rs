@@ -446,6 +446,12 @@ fn detail_one_by_one(db: &Db, id: &str) -> Value {
         let views = open_pools(&db.path).unwrap().list(Utc::now()).unwrap();
         // No live items given: each queue item's place is read on its own.
         let pools = StepPools::read_with(&conn, &views, &[]).unwrap();
+        let answered: Vec<(&str, &str)> = steps
+            .iter()
+            .filter(|step| step.gate_approved_by.is_some())
+            .map(|step| (step.workflow_run_id.as_str(), step.id.as_str()))
+            .collect();
+        let keys = conductor_core::queue::gate_keys(&conn, &answered).unwrap();
         let active: Vec<Value> = steps
             .iter()
             .map(|step| {
@@ -453,6 +459,7 @@ fn detail_one_by_one(db: &Db, id: &str) -> Value {
                     .pool_of(&conn, &step.workflow_run_id, &step.step_name)
                     .unwrap();
                 let mut value = serde_json::to_value(step).unwrap();
+                value["gate_approved_key"] = json!(keys.get(&step.id));
                 value["pool"] = json!(pool);
                 value
             })
