@@ -1919,8 +1919,10 @@ mod tests {
             "-10 minutes",
         );
         let confirm = Duration::from_millis(100);
+        // The wait returns as soon as the stall is confirmed; the timeout is only a
+        // backstop, long enough that a busy machine can't hit it first.
         let o = WaitOptions {
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(60)),
             stall_confirm: confirm,
             poll_interval: Duration::from_millis(10),
             ..opts()
@@ -2485,17 +2487,30 @@ mod tests {
             Some("+20 seconds"),
             "-1 minutes",
         );
+        // The test ends the wait itself (#4648): the callback sleeps past the old 30 ms
+        // timeout, then completes the run. The 60 s timeout is only a backstop, so a
+        // slow first poll on a busy machine can't decide the result.
         let o = WaitOptions {
-            timeout: Some(Duration::from_millis(30)),
+            timeout: Some(Duration::from_secs(60)),
             progress_interval: Duration::ZERO,
             poll_interval: Duration::from_millis(5),
             ..opts()
         };
         let mut msgs = Vec::new();
-        let s = wait_for_workflow_run_with_progress(&conn, "r", &o, &mut |p| msgs.push(p.clone()))
+        let started = Instant::now();
+        let s = wait_for_workflow_run_with_progress(&conn, "r", &o, &mut |p| {
+            msgs.push(p.clone());
+            std::thread::sleep(Duration::from_millis(50));
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'completed' WHERE id = 'r'",
+                [],
+            )
             .unwrap();
-        assert_eq!(s.outcome, WaitOutcome::Timeout);
-        assert!(!msgs.is_empty());
+        })
+        .unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Completed);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].run_id, "r");
         assert_eq!(msgs[0].status, "running");
     }
