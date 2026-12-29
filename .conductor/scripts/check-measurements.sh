@@ -44,10 +44,10 @@ emit() {
 [ "${DRY_RUN:-}" != "true" ] \
   || emit '[]' "dry run: would compare the plan's measurements with the ones taken" ""
 
-if ! PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS); then
+PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
   echo "WARNING: check-measurements: the step history could not be read; the measurements weren't compared" >&2
   emit '[]' "The step history could not be read, so the measurements weren't compared." ""
-fi
+}
 if ! planned=$(measurements_planned <<< "${PRIOR_CONTEXTS}") \
   || ! taken=$(measurements_taken <<< "${PRIOR_CONTEXTS}"); then
   echo "WARNING: check-measurements: PRIOR_CONTEXTS is not a JSON array; the measurements weren't compared" >&2
