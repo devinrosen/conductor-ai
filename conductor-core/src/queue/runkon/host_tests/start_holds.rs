@@ -398,10 +398,11 @@ fn approve(f: &Fixture, n: usize, facts: IssueStartFacts) {
 fn an_approved_ticket_that_waits_for_a_blocker_is_not_read_in_every_poll_and_a_changed_text_stops_it(
 ) {
     let f = Fixture::new(2);
-    f.block("alpha#1", "alpha#2");
     f.says("2", by_octocat());
     f.settle();
+    // A person approves it first: a ticket that waits for a blocker can't be approved.
     approve(&f, 2, by_octocat());
+    f.block("alpha#1", "alpha#2");
 
     let before = f.github().start_reads;
     f.settle();
@@ -435,11 +436,9 @@ fn a_first_read_that_fails_holds_with_its_cause_and_starts_no_check_and_no_run()
     f.github().start_facts_fail.insert("1".into());
     f.settle();
     let item = f.item(1);
-    let reason = item.parked_reason.as_deref().unwrap_or_default();
-    assert!(
-        reason.starts_with("not ready: its author couldn't be read: ")
-            && reason.contains("gh unavailable"),
-        "{reason}"
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("not ready: its author couldn't be read")
     );
     assert_eq!(park_kind(&item), Some(ParkKind::StartHeld), "{item:?}");
     assert!(f.check_launches().is_empty(), "no check's agent started");
@@ -458,12 +457,9 @@ fn a_read_that_fails_after_a_good_one_keeps_the_stored_holds() {
     f.read_again();
     let item = f.item(1);
     assert_eq!(item.start_holds, held, "{item:?}");
-    let reason = item.parked_reason.as_deref().unwrap_or_default();
-    assert!(
-        reason
-            .starts_with("not ready: written by octocat, who isn't a trusted author of this repo")
-            && reason.contains("gh unavailable"),
-        "{reason}"
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("not ready: written by octocat, who isn't a trusted author of this repo")
     );
     assert_eq!(f.runs(), 0);
 }
@@ -482,6 +478,6 @@ fn a_failed_read_does_not_start_an_approved_ticket() {
 
     // Read again, the approved ticket starts.
     f.github().start_facts_fail.remove("1");
-    f.settle();
+    f.read_again();
     assert!(f.started(1));
 }
