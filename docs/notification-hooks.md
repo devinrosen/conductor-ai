@@ -1,6 +1,6 @@
 # Notification Hooks — Architecture Reference
 
-> Source files: `conductor-core/src/notify/catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`, `conductor-core/src/notify/pending.rs`
+> Source files: `conductor-core/src/notify/catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`, `conductor-core/src/notify/pending.rs`, `conductor-core/src/notify/server_key.rs`
 
 This document covers the full conductor notification system: every event type and what fires it, which binaries participate, the dispatch pipeline from event construction to hook execution, filter resolution logic, and the DB table involved.
 
@@ -48,6 +48,10 @@ flowchart TD
         WTR["worktree.removed"]
     end
 
+    subgraph SK["server_key domain"]
+        SKC["server_key.created"]
+    end
+
     subgraph QU["queue domain"]
         QIP["queue.item_parked"]
         QE["queue.empty"]
@@ -89,6 +93,7 @@ graph LR
     FSN["fire_spike_notifications()\ncost and duration spikes"]
     FWTC["fire_worktree_created()"]
     FWTR["fire_worktree_removed()"]
+    FSKC["fire_server_key_created()"]
 
     TUI --> FWN
     TUI --> FAN
@@ -109,6 +114,7 @@ graph LR
     WEB --> FWTR
     CLI -->|"worktree create"| FWTC
     CLI -->|"worktree delete / cleanup / purge"| FWTR
+    CLI -->|"server key create (person)"| FSKC
 
     CLI -->|"conductor notifications\nlist / test / mark-read"| MGMT["management commands\n(no events fired)"]
 ```
@@ -564,6 +570,17 @@ A worktree's folder and branch were removed (delete, cleanup, ticket sync or pur
 | `RUNKON_NOTIFY_FIELD_REASON` | yes | `merged`, `abandoned` or `deleted` (record purged without an earlier removal event) |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `server_key.created`
+
+`conductor server key create` made a `person` key; a `machine` key, and the server's takeover of the old token, send none. It has the key's ID, name and role, never the key.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_KEY_ID` | yes | The key's ID, as `conductor server key list` shows it |
+| `RUNKON_NOTIFY_FIELD_KEY_NAME` | yes | The key's name |
+| `RUNKON_NOTIFY_FIELD_KEY_ROLE` | yes | `person`; a machine key sends no event |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the key was made, its `created_at` |
+
 #### `queue.item_parked`
 
 A milestone queue item failed, needs a sign-off or is already fixed: its ticket run failed, `verify-and-merge` refused to merge its PR, its review was a COMMENT, or its run found the ticket already fixed on the base.
@@ -900,6 +917,15 @@ Example: remove per-worktree build caches when a worktree goes away.
 on = "worktree.removed"
 run = 'rm -rf "$HOME/.cache/my-builds/$RUNKON_NOTIFY_FIELD_WORKTREE_SLUG"'
 ```
+
+### `server_key.created`
+
+`conductor server key create` sends `server_key.created` once it has stored and printed a new `person` key, so the owner hears of a key they didn't make. Its title is `New person key`, its severity `warning`, and its body names the key and the command that revokes it. `timestamp` is the key's `created_at`, as `server key list` shows it. A `machine` key sends none, and neither does the server's takeover of the old token (`server-token`).
+
+- The event has the key's ID, name and role, never the key or its digest.
+- As for the worktree events, the command waits for the hooks, up to the longest `timeout_ms` (default 10 s) plus a short grace period, and a hook with both `run` and `url` runs only its `run` command.
+- A failing or timed-out hook is logged and never undoes or fails `create`: the key is stored before the hooks run.
+- With `on = "*"` a hook gets it too.
 
 ### `session.idle`
 

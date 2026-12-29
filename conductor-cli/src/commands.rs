@@ -293,6 +293,9 @@ pub enum ServerKeyCommands {
     /// The first key closes the server to every caller without one, so it asks first, on stderr,
     /// unless a server token is set up already. Without a terminal it makes no key and exits 1
     /// unless `--yes` is given.
+    ///
+    /// A person key sends `server_key.created` to the notification hooks, a machine key none.
+    /// The command waits for those hooks after printing the key; a failing one doesn't fail it.
     Create {
         /// The key's name, for the device or machine it is for
         name: String,

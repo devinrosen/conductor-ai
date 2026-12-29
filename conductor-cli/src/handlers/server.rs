@@ -356,6 +356,13 @@ pub fn handle_key(
                 "Made the {} key \"{}\". It isn't shown again.",
                 created.key.role, created.key.name
             );
+            // After the commit and the print: a hook can't undo the key or hold it back, and a
+            // failing one is only logged. A machine key sends nothing.
+            conductor_core::notify::fire_server_key_created(
+                conn,
+                config.notify_hooks(),
+                &created.key,
+            );
         }
         ServerKeyCommands::List { json } => {
             let keys = server_keys::list(conn)?;

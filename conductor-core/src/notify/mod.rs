@@ -11,11 +11,13 @@ pub mod pending;
 pub mod queue;
 pub mod repo_hooks;
 pub mod runs;
+pub mod server_key;
 pub mod session_idle;
 pub mod sources;
 #[cfg(test)]
 mod tests;
 pub mod transitions;
+mod wait;
 pub mod worktree;
 
 pub use anomalies::*;
@@ -40,6 +42,7 @@ pub use queue::{
 };
 pub use runkon_notify::HookRunner;
 pub use runs::*;
+pub use server_key::fire_server_key_created;
 pub use session_idle::*;
 pub use sources::{EffectiveHook, HookSource, NotifyHooks};
 pub use transitions::*;
