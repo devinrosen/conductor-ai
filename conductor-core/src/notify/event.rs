@@ -240,6 +240,16 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 )
             }
         }
+        catalog::SERVER_KEY_CREATED => {
+            super::server_key::server_key_created_event(&crate::server_keys::ServerKey {
+                id: "01TESTKEY00000000000000000".into(),
+                name: "iPhone".into(),
+                role: crate::server_keys::KeyRole::Person,
+                created_at: now.clone(),
+                last_used_at: None,
+                revoked_at: None,
+            })
+        }
         catalog::QUEUE_ITEM_PARKED => {
             super::queue::queue_parked_event(&super::queue::QueueParkedArgs {
                 repo_slug: "test-repo",

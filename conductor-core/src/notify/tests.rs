@@ -1431,6 +1431,17 @@ fn every_produced_event_matches_registry() {
         "worktree_removed_event",
     );
     check(
+        crate::notify::server_key::server_key_created_event(&crate::server_keys::ServerKey {
+            id: "01KEY".into(),
+            name: "iPhone".into(),
+            role: crate::server_keys::KeyRole::Person,
+            created_at: "2027-01-04T18:02:11Z".into(),
+            last_used_at: None,
+            revoked_at: None,
+        }),
+        "server_key_created_event",
+    );
+    check(
         crate::notify::queue::queue_parked_event(&crate::notify::QueueParkedArgs {
             repo_slug: "repo",
             ticket: "1",
@@ -1749,6 +1760,115 @@ fn worktree_removed_without_hooks_claims_nothing() {
         .query_row("SELECT COUNT(*) FROM notification_log", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
+}
+
+// --- server_key.created ---
+
+fn make_key(
+    conn: &rusqlite::Connection,
+    name: &str,
+    role: crate::server_keys::KeyRole,
+) -> crate::server_keys::CreatedKey {
+    crate::server_keys::create(
+        conn,
+        name,
+        role,
+        &crate::queue::Caller::person(),
+        chrono::Utc::now(),
+    )
+    .unwrap()
+}
+
+/// The event carries exactly the catalog's fields, and no part of it holds the key.
+#[test]
+fn server_key_created_carries_the_cataloged_fields_and_never_the_key() {
+    use std::collections::BTreeSet;
+    let conn = crate::test_helpers::create_test_conn();
+    let created = make_key(&conn, "iPhone", crate::server_keys::KeyRole::Person);
+    let ev = crate::notify::server_key::server_key_created_event(&created.key);
+
+    let spec = event_spec(&ev.kind).expect("server_key.created is cataloged");
+    let produced: BTreeSet<&str> = ev.fields.keys().map(String::as_str).collect();
+    let listed: BTreeSet<&str> = spec.fields.iter().map(|f| f.name).collect();
+    assert_eq!(produced, listed);
+
+    let hex = created.secret.strip_prefix("cdk_").unwrap();
+    let json = ev.to_json().to_string();
+    assert!(!json.contains(&created.secret), "{json}");
+    assert!(!json.contains(hex), "{json}");
+    assert!(!json.contains("cdk_"), "{json}");
+    for value in ev.to_env_vars().values() {
+        assert!(!value.contains(hex), "{value}");
+    }
+}
+
+/// A shell hook writing what it gets, one line per run.
+fn key_hook(out: &std::path::Path) -> Vec<HookConfig> {
+    vec![shell_hook(
+        "server_key.created",
+        format!(
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$RUNKON_NOTIFY_KIND\" \"$RUNKON_NOTIFY_TITLE\" \
+             \"$RUNKON_NOTIFY_SEVERITY\" \"$RUNKON_NOTIFY_FIELD_KEY_ID\" \
+             \"$RUNKON_NOTIFY_FIELD_KEY_NAME\" \"$RUNKON_NOTIFY_FIELD_KEY_ROLE\" \
+             \"$RUNKON_NOTIFY_FIELD_TIMESTAMP\" \"$RUNKON_NOTIFY_BODY\" >> {}",
+            out.display()
+        ),
+    )]
+}
+
+#[test]
+fn server_key_created_runs_a_hook_once_for_a_person_key() {
+    let conn = crate::test_helpers::create_test_conn();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let hooks = key_hook(&out);
+    let created = make_key(&conn, "iPhone", crate::server_keys::KeyRole::Person);
+
+    crate::notify::fire_server_key_created(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &created.key,
+    );
+
+    let text = std::fs::read_to_string(&out).unwrap();
+    let expected = format!(
+        "server_key.created|New person key|warning|{}|iPhone|person|{}|iPhone can now change \
+         everything on this server. Not you? Run: conductor server key revoke \"iPhone\"\n",
+        created.key.id, created.key.created_at
+    );
+    assert_eq!(text, expected);
+    assert!(!text.contains(&created.secret));
+}
+
+#[test]
+fn server_key_created_runs_no_hook_for_a_machine_key() {
+    let conn = crate::test_helpers::create_test_conn();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let hooks = key_hook(&out);
+    make_key(&conn, "iPhone", crate::server_keys::KeyRole::Person);
+    let machine = make_key(&conn, "ci", crate::server_keys::KeyRole::Machine);
+
+    crate::notify::fire_server_key_created(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &machine.key,
+    );
+
+    assert!(!out.exists(), "a machine key sends no event");
+}
+
+#[test]
+fn server_key_created_failing_hook_returns_normally() {
+    let conn = crate::test_helpers::create_test_conn();
+    let hooks = vec![shell_hook("server_key.created", "exit 1".into())];
+    let created = make_key(&conn, "iPhone", crate::server_keys::KeyRole::Person);
+    crate::notify::fire_server_key_created(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &created.key,
+    );
+    assert!(crate::server_keys::in_use(&conn, &created.key.id).unwrap());
 }
 
 // --- per-repo hooks from the repo's committed .conductor/config.toml ---
