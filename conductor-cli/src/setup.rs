@@ -104,6 +104,45 @@ fn parse_get(stdout: &str) -> Option<Registration> {
     })
 }
 
+/// Where `claude mcp get conductor` finds the server.
+enum McpState {
+    Absent,
+    /// Registered at user scope.
+    User(Registration),
+    /// Registered at user scope or not, in a format this code can't read.
+    Unreadable,
+    /// Registered at another scope only.
+    OtherScope,
+}
+
+/// Add the hand-run command to an error.
+fn with_manual(e: anyhow::Error, what: &str, manual: &str) -> anyhow::Error {
+    anyhow::anyhow!("{e:#}\n\n{what} it by hand:\n  {manual}")
+}
+
+/// Remove the legacy `settings.json` entry. A failure is a warning on stderr: the
+/// registration doesn't depend on that file. Returns whether the entry was removed.
+fn clean_legacy(settings_path: &Path) -> bool {
+    match remove_legacy_entry(settings_path) {
+        Ok(removed) => {
+            if removed {
+                println!(
+                    "Removed the old mcpServers.conductor entry from {}",
+                    settings_path.display()
+                );
+            }
+            removed
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: could not remove the old mcpServers.conductor entry from {}: {e:#}",
+                settings_path.display()
+            );
+            false
+        }
+    }
+}
+
 /// Runs `claude`, with `CLAUDE_CONFIG_DIR` set only when conductor's `claude_config_dir` is.
 struct ClaudeCli {
     program: OsString,
@@ -155,14 +194,35 @@ impl ClaudeCli {
         Ok(out)
     }
 
-    /// `claude mcp get conductor`: `Ok(None)` when it exits non-zero (nothing registered),
-    /// `Ok(Some(stdout))` otherwise.
-    fn get(&self) -> Result<Option<String>> {
+    /// `claude mcp remove --scope user conductor`, failing on a non-zero exit.
+    fn remove_user(&self) -> Result<Output> {
+        self.run(&["mcp", "remove", "--scope", "user", SERVER_NAME])
+    }
+
+    /// `claude mcp get conductor`, classified. A non-zero exit is `Absent` only when its
+    /// output says no such server exists; any other failure is an error.
+    fn state(&self) -> Result<McpState> {
         let out = self.output(&["mcp", "get", SERVER_NAME])?;
         if !out.status.success() {
-            return Ok(None);
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if text.to_ascii_lowercase().contains("no mcp server found") {
+                return Ok(McpState::Absent);
+            }
+            bail!(
+                "`claude mcp get {SERVER_NAME}` failed ({}): {}",
+                out.status,
+                text.trim()
+            );
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        Ok(match parse_get(&String::from_utf8_lossy(&out.stdout)) {
+            None => McpState::Unreadable,
+            Some(reg) if reg.user_scope => McpState::User(reg),
+            Some(_) => McpState::OtherScope,
+        })
     }
 
     /// `CLAUDE_CONFIG_DIR=<dir> ` when it is set for the `claude` commands, else empty.
@@ -193,31 +253,21 @@ impl ClaudeCli {
 /// `claude mcp get`. Every error carries the command to run by hand.
 fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<()> {
     let manual = claude.manual_add_command(exe);
-    let with_manual =
-        |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nRegister it by hand:\n  {manual}");
-
-    let removed_legacy = remove_legacy_entry(settings_path)?;
+    let hand = |e: anyhow::Error| with_manual(e, "Register", &manual);
     let exe_str = exe.display().to_string();
 
-    let existing = claude.get().map_err(with_manual)?;
-    let same = match existing.as_deref().map(parse_get) {
+    let same = match claude.state().map_err(hand)? {
         // Registered, but in a format this code can't read: replace it.
-        Some(None) => {
-            let _ = claude.output(&["mcp", "remove", "--scope", "user", SERVER_NAME]);
+        McpState::Unreadable => {
+            let _ = claude.remove_user();
             false
         }
-        Some(Some(reg)) if reg.user_scope => {
-            if reg.command == exe_str && reg.args == SERVE_ARGS {
-                true
-            } else {
-                claude
-                    .run(&["mcp", "remove", "--scope", "user", SERVER_NAME])
-                    .map_err(with_manual)?;
-                false
-            }
+        McpState::User(reg) if reg.command == exe_str && reg.args == SERVE_ARGS => true,
+        McpState::User(_) => {
+            claude.remove_user().map_err(hand)?;
+            false
         }
-        // Not registered, or registered at another scope only.
-        Some(Some(_)) | None => false,
+        McpState::Absent | McpState::OtherScope => false,
     };
 
     if !same {
@@ -233,16 +283,14 @@ fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<
                 "mcp",
                 "serve",
             ])
-            .map_err(with_manual)?;
+            .map_err(hand)?;
     }
 
-    let confirmed = claude
-        .run(&["mcp", "get", SERVER_NAME])
-        .map_err(with_manual)?;
+    let confirmed = claude.run(&["mcp", "get", SERVER_NAME]).map_err(hand)?;
     let confirmed = String::from_utf8_lossy(&confirmed.stdout).into_owned();
     if let Some(reg) = parse_get(&confirmed) {
         if reg.command != exe_str {
-            return Err(with_manual(anyhow::anyhow!(
+            return Err(hand(anyhow::anyhow!(
                 "`claude mcp get {SERVER_NAME}` shows command {} instead of {exe_str}",
                 reg.command
             )));
@@ -255,12 +303,7 @@ fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<
         println!("Conductor MCP server registered in Claude Code.");
     }
     println!("  {exe_str} {SERVE_ARGS} (user scope)");
-    if removed_legacy {
-        println!(
-            "  Removed the old mcpServers.conductor entry from {}",
-            settings_path.display()
-        );
-    }
+    clean_legacy(settings_path);
     println!();
     println!("`claude mcp get {SERVER_NAME}`:");
     for line in confirmed.lines() {
@@ -281,37 +324,23 @@ fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<
 /// Remove the user-scoped `conductor` MCP server. Succeeds when nothing is registered there.
 fn uninstall_with(claude: &ClaudeCli, settings_path: &Path) -> Result<()> {
     let manual = claude.manual_remove_command();
-    let with_manual =
-        |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nUnregister it by hand:\n  {manual}");
+    let hand = |e: anyhow::Error| with_manual(e, "Unregister", &manual);
 
-    let removed_legacy = remove_legacy_entry(settings_path)?;
-    if removed_legacy {
-        println!(
-            "Removed the old mcpServers.conductor entry from {}",
-            settings_path.display()
-        );
-    }
-
-    match claude.run(&["mcp", "remove", "--scope", "user", SERVER_NAME]) {
-        Ok(_) => {
-            println!("Conductor MCP server unregistered from Claude Code.");
-            Ok(())
-        }
-        Err(remove_err) => {
-            let existing = claude.get().map_err(with_manual)?;
-            let at_user_scope = match existing.as_deref().map(parse_get) {
-                None => false,
-                Some(Some(reg)) => reg.user_scope,
-                // Registered, in a format this code can't read: don't claim it's gone.
-                Some(None) => true,
-            };
-            if at_user_scope {
-                return Err(with_manual(remove_err));
+    match claude.remove_user() {
+        Ok(_) => println!("Conductor MCP server unregistered from Claude Code."),
+        Err(remove_err) => match claude.state() {
+            Ok(McpState::Absent | McpState::OtherScope) => {
+                println!("Nothing registered at user scope: conductor MCP server not found.");
             }
-            println!("Nothing registered at user scope: conductor MCP server not found.");
-            Ok(())
-        }
+            // Still registered, or can't tell: keep the remove error.
+            Ok(McpState::User(_) | McpState::Unreadable) => return Err(hand(remove_err)),
+            Err(get_err) => {
+                return Err(hand(remove_err.context(format!("and {get_err:#}"))));
+            }
+        },
     }
+    clean_legacy(settings_path);
+    Ok(())
 }
 
 /// The installed binary, with symlinks resolved.

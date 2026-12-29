@@ -46,6 +46,7 @@ case "$2" in
     echo "No MCP server found with name: conductor" >&2; exit 1
     ;;
   remove)
+    if [ -n "$STUB_FAIL_REMOVE" ]; then echo "stub: mcp remove failed" >&2; exit 1; fi
     if [ -e "$STATE/registered" ]; then
       rm "$STATE/registered"; echo "Removed MCP server conductor from user config"; exit 0
     fi
@@ -382,5 +383,62 @@ fn uninstall_succeeds_when_nothing_registered() {
     assert_eq!(
         s.mcp_args()[0],
         "mcp remove --scope user conductor".to_string()
+    );
+}
+
+#[test]
+fn uninstall_fails_when_remove_and_get_both_fail() {
+    let s = Setup::new();
+    s.register(&exe(), "mcp serve");
+    let mut cmd = s.cmd("uninstall");
+    cmd.env("STUB_FAIL_REMOVE", "1").env("STUB_FAIL_GET", "1");
+
+    let out = cmd.output().unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "output:\n{}", text(&out));
+    let all = text(&out);
+    assert!(all.contains("stub: mcp remove failed"), "{all}");
+    assert!(
+        all.contains("claude mcp remove --scope user conductor"),
+        "{all}"
+    );
+    assert!(!all.contains("Nothing registered"), "{all}");
+    assert!(s.registered().is_some());
+}
+
+#[test]
+fn uninstall_fails_when_remove_fails_and_server_still_registered() {
+    let s = Setup::new();
+    s.register(&exe(), "mcp serve");
+    let mut cmd = s.cmd("uninstall");
+    cmd.env("STUB_FAIL_REMOVE", "1");
+
+    let out = cmd.output().unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "output:\n{}", text(&out));
+    assert!(!text(&out).contains("Nothing registered"), "{}", text(&out));
+}
+
+#[test]
+fn malformed_legacy_settings_do_not_block_install_or_uninstall() {
+    let s = Setup::new();
+    fs::create_dir_all(s.legacy_settings().parent().unwrap()).unwrap();
+    fs::write(s.legacy_settings(), "{ not json").unwrap();
+
+    let out = s.run("install");
+    assert_ok(&out);
+    assert!(s.registered().is_some());
+    assert!(
+        text(&out).contains("warning: could not remove"),
+        "{}",
+        text(&out)
+    );
+
+    let out = s.run("uninstall");
+    assert_ok(&out);
+    assert_eq!(s.registered(), None);
+    assert_eq!(
+        fs::read_to_string(s.legacy_settings()).unwrap(),
+        "{ not json"
     );
 }
