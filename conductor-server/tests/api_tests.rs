@@ -3944,7 +3944,10 @@ async fn a_missing_run_is_not_found() {
 /// A body that can't be read keeps the status and the text axum gives it, in the error shape.
 #[tokio::test]
 async fn a_body_that_cant_be_read_answers_the_error_shape() {
-    let server = TestServer::spawn(|conn| seed_check_run(conn, "completed")).await;
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "completed");
+    })
+    .await;
     let runs = format!("{}/api/workflows/runs", server.base);
     let (_, list) = get_json(format!("{runs}?status=completed")).await;
     let run_id = list[0]["id"].as_str().unwrap();
