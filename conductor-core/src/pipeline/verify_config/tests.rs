@@ -2078,7 +2078,11 @@ fn flaky_budget_takes_only_a_duration_in_its_range() {
         "budget = true",
     ] {
         let text = format!("[flaky]\n{bad}\n");
-        rejects(&text, Some(2), "`budget` must be a duration from \"0s\" to \"24h\"");
+        rejects(
+            &text,
+            Some(2),
+            "`budget` must be a duration from \"0s\" to \"24h\"",
+        );
         rejects(&text, Some(2), "such as \"120s\"");
     }
     // The old name keeps its own form and range.
@@ -2117,36 +2121,73 @@ fn a_timeout_takes_a_duration_or_a_bare_number_of_seconds() {
              test = [{{ run = \"make test\", timeout = {t} }}]\n"
         ));
         let cmds = c.commands.expect("command mode");
-        assert_eq!(cmds.option("build", 0), (None, Some(1800)), "build timeout = {t}");
-        assert_eq!(cmds.option("test", 0), (None, Some(1800)), "test timeout = {t}");
+        assert_eq!(
+            cmds.option("build", 0),
+            (None, Some(1800)),
+            "build timeout = {t}"
+        );
+        assert_eq!(
+            cmds.option("test", 0),
+            (None, Some(1800)),
+            "test timeout = {t}"
+        );
 
         let c = ok(&format!(
             "[[test_when]]\npaths = [\"ios/**\"]\nrun = \"x\"\ntimeout = {t}\n"
         ));
-        assert_eq!(c.test_when[0].timeout, Some(1800), "[[test_when]] timeout = {t}");
+        assert_eq!(
+            c.test_when[0].timeout,
+            Some(1800),
+            "[[test_when]] timeout = {t}"
+        );
     }
-    assert_eq!(ok("[stages]\ntimeout = \"1h\"\n").stages.timeout, Some(3600));
+    assert_eq!(
+        ok("[stages]\ntimeout = \"1h\"\n").stages.timeout,
+        Some(3600)
+    );
     assert_eq!(ok("[stages]\ntimeout = \"1s\"\n").stages.timeout, Some(1));
-    assert_eq!(ok("[stages]\ntimeout = \"24h\"\n").stages.timeout, Some(86_400));
+    assert_eq!(
+        ok("[stages]\ntimeout = \"24h\"\n").stages.timeout,
+        Some(86_400)
+    );
 }
 
 #[test]
 fn an_invalid_timeout_is_refused_showing_a_valid_one() {
     for t in [
-        "\"0s\"", "\"25h\"", "0", "86401", "-5", "\"30 m\"", "\"1.5h\"", "\"1800\"", "\"30min\"",
+        "\"0s\"",
+        "\"25h\"",
+        "0",
+        "86401",
+        "-5",
+        "\"30 m\"",
+        "\"1.5h\"",
+        "\"1800\"",
+        "\"30min\"",
         "true",
     ] {
         for (text, line) in [
             (format!("[stages]\ntimeout = {t}\n"), 2),
-            (format!("[commands]\ntest = [{{ run = \"x\", timeout = {t} }}]\n"), 2),
+            (
+                format!("[commands]\ntest = [{{ run = \"x\", timeout = {t} }}]\n"),
+                2,
+            ),
             (
                 format!("[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\ntimeout = {t}\n"),
                 4,
             ),
         ] {
-            rejects(&text, Some(line), "`timeout` must be a duration from \"1s\" to \"24h\"");
+            rejects(
+                &text,
+                Some(line),
+                "`timeout` must be a duration from \"1s\" to \"24h\"",
+            );
             rejects(&text, Some(line), "such as \"30m\"");
-            rejects(&text, Some(line), "a whole number of seconds from 1 to 86400");
+            rejects(
+                &text,
+                Some(line),
+                "a whole number of seconds from 1 to 86400",
+            );
         }
     }
 }

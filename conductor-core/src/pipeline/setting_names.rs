@@ -530,7 +530,11 @@ mod tests {
             "[commands]\ntest = [{ run = \"x\", timeout = 1800 }]\n",
             "[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\ntimeout = 1800\n",
         ] {
-            assert_eq!(check(SettingsFile::Verify, &raw(text)), Ok(vec![]), "{text}");
+            assert_eq!(
+                check(SettingsFile::Verify, &raw(text)),
+                Ok(vec![]),
+                "{text}"
+            );
         }
     }
 
