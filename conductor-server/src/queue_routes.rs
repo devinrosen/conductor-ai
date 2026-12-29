@@ -10,6 +10,8 @@
 //! for them: closing an item as already fixed, which closes its issue too, and fixing the PR from a
 //! gate's note. So has the recheck of a ticket that hasn't started (#4303).
 
+use std::sync::Arc;
+
 use axum::body::{to_bytes, Body};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, Method, StatusCode};
@@ -24,6 +26,7 @@ use runkon_http::{with_changes, HttpConfig, Ops};
 use serde::Deserialize;
 use tower::ServiceExt;
 
+use crate::auth::KeyCheck;
 use crate::fallback::not_found;
 use crate::pools::{WebAccess, LIST_LIMIT};
 use crate::routes::{queue, tickets};
@@ -47,15 +50,16 @@ struct Parts {
     access: WebAccess,
 }
 
-/// The routes, which need `token` when there is one. Without one, only this machine may change the
-/// queue. `pools` are the ones [`crate::pools::router`] serves; runkon's routes are made with them,
-/// but only the queue's are reachable here. `POST /api/tickets/sync` is here too: it has the queue's
+/// The routes, which need a key in use once the server has had one (`keys`). On a server that
+/// never had a key, only this machine may change the queue. `pools` are the ones
+/// [`crate::pools::router`] serves; runkon's routes are made with them, but only the queue's are
+/// reachable here. `POST /api/tickets/sync` is here too: it has the queue's
 /// rule, and `POST /api/queue` syncs through the same [`crate::ticket_sync::TicketSyncs`].
-pub fn router(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router<AppState> {
+pub fn router(pools: PoolOps, config: HttpConfig, keys: Arc<KeyCheck>) -> Router<AppState> {
     let parts = Parts {
         pools,
         config,
-        access: WebAccess::to_queue(token),
+        access: WebAccess::to_queue(Arc::clone(&keys)),
     };
     let forward = move |State(state): State<AppState>, request: Request| {
         forward(parts.clone(), state, request)
@@ -64,8 +68,8 @@ pub fn router(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router
         .route(LIST, any(forward.clone()))
         .route(ITEM, any(forward.clone()))
         .route(CHANGE, any(forward))
-        .merge(queue::router(token))
-        .merge(tickets::router(token))
+        .merge(queue::router(Arc::clone(&keys)))
+        .merge(tickets::router(keys))
 }
 
 /// The query of the list, read as runkon reads it.
@@ -882,7 +886,8 @@ mod tests {
         request.extensions_mut().insert(ConnectInfo(peer));
         let config = crate::pools::http_config([127, 0, 0, 1].into(), 4000, &[]).unwrap();
         let pools = open_pools(&state.db_path).unwrap();
-        let response = router(pools, config, None)
+        let keys = crate::auth::KeyCheck::open(&state.db_path).unwrap();
+        let response = router(pools, config, keys)
             .with_state(state.clone())
             .oneshot(request)
             .await

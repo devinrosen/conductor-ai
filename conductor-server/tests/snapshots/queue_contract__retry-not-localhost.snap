@@ -2,7 +2,7 @@
   "body": {
     "code": "forbidden",
     "ids": [],
-    "message": "without a server token, a queue change is only permitted from localhost; set one with `conductor server token`"
+    "message": "without a server key, a queue change is only permitted from localhost; make one with `conductor server key create <name>`"
   },
   "status": 403
 }

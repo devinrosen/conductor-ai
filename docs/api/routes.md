@@ -4,9 +4,9 @@
 
 The routes of `conductor server run`. Parameters, bodies and errors are in [openapi.json](openapi.json). Both files are generated with `cargo run --bin gen-api-docs`.
 
-- **No login:** anyone who can reach the server's port can call the API. By default the server listens on 127.0.0.1 only.
+- **No login:** anyone who can reach the server's port can call the API while the server has never had a server key. Once it has had one, every route but `/health` needs a key in use (`Authorization: Bearer <key>`). By default the server listens on 127.0.0.1 only.
 - **Localhost only:** the route refuses a request whose connection comes from another machine. A proxy on the same machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.
-- **Localhost only without a token:** the same while the server has no token. With one (`conductor server token`), a request that brings it may come from any machine.
+- **Localhost only without a key:** the same while the server has never had a key. Once it has one (`conductor server key create <name>`), a request that brings a key in use may come from any machine.
 
 | Method | Path | What it does | Effect | Who may call it |
 |---|---|---|---|---|
@@ -30,32 +30,32 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/push/devices` | Register a device for Apple push. | **changes** | anyone who can reach the server |
 | DELETE | `/api/push/devices/{token}` | Remove a device: it gets no more pushes. A token that isn't registered is no error. | **changes** | anyone who can reach the server |
 | GET | `/api/queue` | The runner, and the queue's items with what each waits for | reads | anyone who can reach the server |
-| POST | `/api/queue` | Add items, made by the host from its own requests, as one block | **changes** | **localhost only** without a token |
+| POST | `/api/queue` | Add items, made by the host from its own requests, as one block | **changes** | **localhost only** without a key |
 | GET | `/api/queue/milestone-report` | Show how long a milestone took and where the time went. | reads | anyone who can reach the server |
-| POST | `/api/queue/move` | Move items as one block, in the order given | **changes** | **localhost only** without a token |
-| DELETE | `/api/queue/pause` | Clear the pause | **changes** | **localhost only** without a token |
-| PUT | `/api/queue/pause` | Pause the runner: nothing new starts but what the pause allows | **changes** | **localhost only** without a token |
+| POST | `/api/queue/move` | Move items as one block, in the order given | **changes** | **localhost only** without a key |
+| DELETE | `/api/queue/pause` | Clear the pause | **changes** | **localhost only** without a key |
+| PUT | `/api/queue/pause` | Pause the runner: nothing new starts but what the pause allows | **changes** | **localhost only** without a key |
 | GET | `/api/queue/recap` | Show what happened in the queue since a time. | reads | anyone who can reach the server |
-| POST | `/api/queue/remove` | Remove items, all or none; not one whose run hasn't ended | **changes** | **localhost only** without a token |
+| POST | `/api/queue/remove` | Remove items, all or none; not one whose run hasn't ended | **changes** | **localhost only** without a key |
 | GET | `/api/queue/report` | Show a milestone's report under its old path. | reads | anyone who can reach the server |
-| POST | `/api/queue/runner/cancel-stop` | Withdraw a stop the runner wasn't told of yet | **changes** | **localhost only** without a token |
-| POST | `/api/queue/runner/drop-holds` | Ask the live runner to drop its holds on pools and ask the host again | **changes** | **localhost only** without a token |
-| POST | `/api/queue/runner/stop` | Ask the live runner to stop at its next poll; runs go on | **changes** | **localhost only** without a token |
+| POST | `/api/queue/runner/cancel-stop` | Withdraw a stop the runner wasn't told of yet | **changes** | **localhost only** without a key |
+| POST | `/api/queue/runner/drop-holds` | Ask the live runner to drop its holds on pools and ask the host again | **changes** | **localhost only** without a key |
+| POST | `/api/queue/runner/stop` | Ask the live runner to stop at its next poll; runs go on | **changes** | **localhost only** without a key |
 | GET | `/api/queue/trends` | Compare the finished milestones: cost, where each ticket's time went, steps and failures. | reads | anyone who can reach the server |
-| PUT | `/api/queue/watch-mode` | Set the watch mode. | **changes** | **localhost only** without a token |
+| PUT | `/api/queue/watch-mode` | Set the watch mode. | **changes** | **localhost only** without a key |
 | GET | `/api/queue/{item_id}` | One queue item, open or done, with what it waits for | reads | anyone who can reach the server |
-| DELETE | `/api/queue/{item_id}/after` | Release an item from its hold on another now | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/after` | Hold an item until another is done; a parked one is retried then | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/close-as-fixed` | Close an item whose run found its ticket already fixed, and the ticket's GitHub issue. | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/fix-from-note` | Fix a PR from the note a person rejected its gate with, then run its merge again. | **changes** | **localhost only** without a token |
-| DELETE | `/api/queue/{item_id}/fixing` | Clear a parked item's being-fixed mark | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/fixing` | Mark a parked item as being fixed by the caller, until a time | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/recheck` | Check a ticket that hasn't started again. | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/retry` | Retry a parked item, with an option its park offers or the recommended one | **changes** | **localhost only** without a token |
-| POST | `/api/queue/{item_id}/use-finished-run` | Take a parked item on from its own ticket run, which completed after the item was parked. | **changes** | **localhost only** without a token |
+| DELETE | `/api/queue/{item_id}/after` | Release an item from its hold on another now | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/after` | Hold an item until another is done; a parked one is retried then | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/close-as-fixed` | Close an item whose run found its ticket already fixed, and the ticket's GitHub issue. | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/fix-from-note` | Fix a PR from the note a person rejected its gate with, then run its merge again. | **changes** | **localhost only** without a key |
+| DELETE | `/api/queue/{item_id}/fixing` | Clear a parked item's being-fixed mark | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/fixing` | Mark a parked item as being fixed by the caller, until a time | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/recheck` | Check a ticket that hasn't started again. | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/retry` | Retry a parked item, with an option its park offers or the recommended one | **changes** | **localhost only** without a key |
+| POST | `/api/queue/{item_id}/use-finished-run` | Take a parked item on from its own ticket run, which completed after the item was parked. | **changes** | **localhost only** without a key |
 | GET | `/api/repos` | List the registered repos. | reads | anyone who can reach the server |
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | anyone who can reach the server |
-| POST | `/api/tickets/sync` | Sync the tickets of every repo, or of one, now. | **changes** | **localhost only** without a token |
+| POST | `/api/tickets/sync` | Sync the tickets of every repo, or of one, now. | **changes** | **localhost only** without a key |
 | GET | `/api/workflows/runs` | List workflow runs, newest first, with their active steps and time estimates. | reads | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}` | Get one workflow run, with the gates waiting in it. | reads | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/cancel` | Cancel a workflow run. | **changes** | anyone who can reach the server |

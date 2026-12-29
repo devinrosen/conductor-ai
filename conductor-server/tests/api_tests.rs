@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::SubsecRound as _;
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
@@ -15,9 +16,10 @@ use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 mod common;
-use common::{get_raw, gunzip, raw_client};
+use common::{get_raw, gunzip, key_check, raw_client};
 
 use conductor_server::api_docs::LOCALHOST_ONLY;
+use conductor_server::auth::KeyCheck;
 use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
@@ -45,12 +47,16 @@ fn http_config(port: u16, hosts: &[String]) -> runkon_http::HttpConfig {
 fn runkon_routes(
     db: &Path,
     config: &runkon_http::HttpConfig,
-    token: Option<&str>,
+    keys: &Arc<KeyCheck>,
 ) -> axum::Router<AppState> {
     let pool_ops = open_pools(db).unwrap();
-    pools::router(pool_ops.clone(), db, config.clone(), token)
-        .merge(pool_assignments::router(token))
-        .merge(queue_routes::router(pool_ops, config.clone(), token))
+    pools::router(pool_ops.clone(), db, config.clone(), Arc::clone(keys))
+        .merge(pool_assignments::router(Arc::clone(keys)))
+        .merge(queue_routes::router(
+            pool_ops,
+            config.clone(),
+            Arc::clone(keys),
+        ))
 }
 
 /// A running test server and the database it serves.
@@ -102,14 +108,15 @@ impl TestServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // Wired as in `main.rs`: CORS, then the Host and Origin checks, then the token check.
+        // Wired as in `main.rs`: CORS, then the Host and Origin checks, then the key check.
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
         let config = http_config(addr.port(), &hosts);
-        let runkon_routes = runkon_routes(&db_path, &config, token.as_deref());
+        let keys = key_check(&db_path, token.as_deref());
+        let runkon_routes = runkon_routes(&db_path, &config, &keys);
         let app = with_checks(
             app_router().merge(runkon_routes),
             &config,
-            token,
+            keys,
             addr.port(),
             state.timings.clone(),
         )
@@ -2529,7 +2536,11 @@ async fn contract_refused_queue_retry_has_a_code_and_changes_nothing() {
 fn app_over(db: &Path, conn: Connection) -> axum::Router {
     let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64);
     app_router()
-        .merge(runkon_routes(db, &http_config(3000, &[]), None))
+        .merge(runkon_routes(
+            db,
+            &http_config(3000, &[]),
+            &key_check(db, None),
+        ))
         .with_state(state)
 }
 
@@ -3370,7 +3381,11 @@ async fn localhost_only_marks_match_the_server() {
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
     let app = app_router()
-        .merge(runkon_routes(tmp.path(), &http_config(3000, &[]), None))
+        .merge(runkon_routes(
+            tmp.path(),
+            &http_config(3000, &[]),
+            &key_check(tmp.path(), None),
+        ))
         .with_state(state);
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     let doc = api_document();
@@ -4123,8 +4138,8 @@ async fn a_queue_change_from_another_machine_is_forbidden() {
         body,
         error_body(
             "forbidden",
-            "without a server token, a queue change is only permitted from localhost; set one \
-             with `conductor server token`"
+            "without a server key, a queue change is only permitted from localhost; make one \
+             with `conductor server key create <name>`"
         )
     );
 }

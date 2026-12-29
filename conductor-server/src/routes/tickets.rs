@@ -12,6 +12,7 @@ use conductor_core::repo::RepoManager;
 use conductor_core::tickets::RepoSyncSummary;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::KeyCheck;
 use crate::error::{ApiError, ErrorResponse};
 use crate::error_shape::with_error_shape;
 use crate::pools::WebAccess;
@@ -21,9 +22,10 @@ use crate::state::{on_database, AppState};
 /// The path of the sync.
 pub(crate) const SYNC: &str = "/api/tickets/sync";
 
-/// The sync, which needs `token` when there is one, by the rule of the queue's changes.
-pub fn router(token: Option<&str>) -> Router<AppState> {
-    let access = Arc::new(WebAccess::to_queue(token));
+/// The sync, which needs a key in use once the server has had one (`keys`), by the rule of the
+/// queue's changes.
+pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
+    let access = Arc::new(WebAccess::to_queue(keys));
     with_error_shape(sync_route().route_layer(middleware::from_fn_with_state(access, check)))
 }
 
@@ -54,7 +56,7 @@ pub struct TicketSyncResponse {
     responses(
         (status = 200, description = "The sync of each repo: how many tickets were synced, added and marked closed, and `error` when a source failed. A failing repo doesn't stop the others", body = TicketSyncResponse),
         (status = 400, description = "There is an unknown parameter", body = ErrorResponse),
-        (status = 403, description = "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error: the repos couldn't be listed", body = ErrorResponse),
     ),
@@ -133,7 +135,8 @@ mod tests {
             .unwrap();
         let peer: SocketAddr = peer.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
-        let response = router(None)
+        let keys = crate::auth::KeyCheck::open(&state.db_path).unwrap();
+        let response = router(keys)
             .with_state(state.clone())
             .oneshot(request)
             .await

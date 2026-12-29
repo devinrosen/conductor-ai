@@ -26,12 +26,13 @@ use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{add_item_ids_with, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_with, UnpooledStep};
 use conductor_core::queue::QueueReads;
+use conductor_core::server_keys::Access;
 use runkon_http::{
     Action, Actor, Authorizer, ConfigError, Denied, HttpConfig, LiveUpdates, LOOPBACK_HOSTS,
 };
 use tower::ServiceExt;
 
-use crate::auth::{bearer_from, unauthorized, BearerToken};
+use crate::auth::{unauthorized, KeyCheck};
 use crate::error::ErrorResponse;
 use crate::events::{ConductorEvent, EventBus};
 use crate::fallback::not_found;
@@ -40,27 +41,24 @@ use crate::tailscale::url_host;
 
 /// Why [`may_call`] refuses a request.
 pub(crate) enum CallRefusal {
-    /// The server has a token, and the request doesn't bring it.
-    NoToken,
+    /// The server has had a key, and the request doesn't bring one in use.
+    NoKey,
     /// A change from another machine.
     NotLocal,
 }
 
 pub(crate) const NOT_LOCAL_MESSAGE: &str = "a pool change is only permitted from localhost";
 
-/// Who may see and change the pools and their assignments: whoever has the token, when there is
-/// one, and a change only from this machine. A proxy here, such as `tailscale serve`, counts as
-/// this machine.
+/// Who may see and change the pools and their assignments: the holder of a key in use, once the
+/// server has had a key ([`KeyCheck`]), and a change only from this machine. A proxy here, such as
+/// `tailscale serve`, counts as this machine.
 pub(crate) fn may_call(
-    headers: &HeaderMap,
     extensions: &Extensions,
     is_read: bool,
-    token: Option<&BearerToken>,
+    caller: &Access,
 ) -> Result<(), CallRefusal> {
-    if let Some(token) = token {
-        if !bearer_from(headers).is_some_and(|given| token.matches(given)) {
-            return Err(CallRefusal::NoToken);
-        }
+    if *caller == Access::Refused {
+        return Err(CallRefusal::NoKey);
     }
     let peer = extensions.get::<ConnectInfo<SocketAddr>>();
     if !is_read && !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
@@ -69,19 +67,19 @@ pub(crate) fn may_call(
     Ok(())
 }
 
-const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server token, a queue change is only \
-    permitted from localhost; set one with `conductor server token`";
+const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server key, a queue change is only \
+    permitted from localhost; make one with `conductor server key create <name>`";
 
-/// Who may see and change the queue: whoever has the token, from any machine, when there is one.
-/// Without one a change comes only from this machine: otherwise anyone who can reach the server
-/// could change the queue.
+/// Who may see and change the queue: the holder of a key in use, from any machine. On a server
+/// that never had a key a change comes only from this machine: otherwise anyone who can reach the
+/// server could change the queue.
 fn may_call_queue(
-    headers: &HeaderMap,
     extensions: &Extensions,
     is_read: bool,
-    token: Option<&BearerToken>,
+    caller: &Access,
 ) -> Result<(), CallRefusal> {
-    may_call(headers, extensions, is_read || token.is_some(), token)
+    let with_key = matches!(caller, Access::Key(_));
+    may_call(extensions, is_read || with_key, caller)
 }
 
 /// Whose rule a [`WebAccess`] applies: [`may_call`] for the pools', [`may_call_queue`] for the
@@ -95,14 +93,13 @@ enum AccessPolicy {
 impl AccessPolicy {
     fn may_call(
         self,
-        headers: &HeaderMap,
         extensions: &Extensions,
         is_read: bool,
-        token: Option<&BearerToken>,
+        caller: &Access,
     ) -> Result<(), CallRefusal> {
         match self {
-            AccessPolicy::Pools => may_call(headers, extensions, is_read, token),
-            AccessPolicy::Queue => may_call_queue(headers, extensions, is_read, token),
+            AccessPolicy::Pools => may_call(extensions, is_read, caller),
+            AccessPolicy::Queue => may_call_queue(extensions, is_read, caller),
         }
     }
 
@@ -118,35 +115,33 @@ impl AccessPolicy {
 /// one check.
 #[derive(Clone)]
 pub(crate) struct WebAccess {
-    token: Option<Arc<BearerToken>>,
+    keys: Arc<KeyCheck>,
     policy: AccessPolicy,
 }
 
 impl WebAccess {
-    fn new(token: Option<&str>, policy: AccessPolicy) -> Self {
-        WebAccess {
-            token: token.map(|token| Arc::new(BearerToken::new(token))),
-            policy,
-        }
+    fn new(keys: Arc<KeyCheck>, policy: AccessPolicy) -> Self {
+        WebAccess { keys, policy }
     }
 
-    fn to_pools(token: Option<&str>) -> Self {
-        Self::new(token, AccessPolicy::Pools)
+    pub(crate) fn to_pools(keys: Arc<KeyCheck>) -> Self {
+        Self::new(keys, AccessPolicy::Pools)
     }
 
-    pub(crate) fn to_queue(token: Option<&str>) -> Self {
-        Self::new(token, AccessPolicy::Queue)
+    pub(crate) fn to_queue(keys: Arc<KeyCheck>) -> Self {
+        Self::new(keys, AccessPolicy::Queue)
     }
 
-    /// Whether the request may be answered, and if not why.
+    /// Whether the request may be answered, and if not why. The caller is the one the check in
+    /// front of every route found; a router served alone looks the key up itself.
     pub(crate) fn check(
         &self,
         headers: &HeaderMap,
         extensions: &Extensions,
         is_read: bool,
     ) -> Result<(), CallRefusal> {
-        let token = self.token.as_deref();
-        self.policy.may_call(headers, extensions, is_read, token)
+        let caller = self.keys.caller_of(headers, extensions);
+        self.policy.may_call(extensions, is_read, &caller)
     }
 
     /// What a [`CallRefusal::NotLocal`] says.
@@ -157,7 +152,7 @@ impl WebAccess {
     /// The denial of a refusal, for runkon's routes.
     fn denial(&self, refusal: CallRefusal) -> Denied {
         match refusal {
-            CallRefusal::NoToken => Denied::unauthenticated("this server needs its server token"),
+            CallRefusal::NoKey => Denied::unauthenticated("this server needs a server key"),
             CallRefusal::NotLocal => Denied::forbidden(self.not_local_message()),
         }
     }
@@ -166,10 +161,10 @@ impl WebAccess {
     /// [`WebAccess::denial`].
     pub(crate) fn refusal_response(&self, refusal: CallRefusal) -> Response {
         match refusal {
-            CallRefusal::NoToken => unauthorized(),
+            CallRefusal::NoKey => unauthorized(),
             CallRefusal::NotLocal => {
                 let message = self.not_local_message();
-                tracing::warn!("queue: {message}");
+                tracing::warn!("{message}");
                 let body = ErrorResponse::for_status(StatusCode::FORBIDDEN, message.to_string());
                 (StatusCode::FORBIDDEN, Json(body)).into_response()
             }
@@ -212,13 +207,13 @@ pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConf
         .map_err(|e: ConfigError| format!("`[server] hosts` in config.toml: {e}"))
 }
 
-/// The pool routes over `pools`, which need `token` when there is one. The running steps in no
-/// pool are read from the database file `db`.
-pub fn router<S>(pools: PoolOps, db: &Path, config: HttpConfig, token: Option<&str>) -> Router<S>
+/// The pool routes over `pools`, which need a key in use once the server has had one (`keys`).
+/// The running steps in no pool are read from the database file `db`.
+pub fn router<S>(pools: PoolOps, db: &Path, config: HttpConfig, keys: Arc<KeyCheck>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let access = WebAccess::to_pools(token);
+    let access = WebAccess::to_pools(keys);
     let routes: Router = Router::new()
         .nest("/api", runkon_http::with_changes(pools, config, access))
         .fallback(not_found);

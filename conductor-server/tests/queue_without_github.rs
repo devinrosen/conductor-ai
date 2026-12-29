@@ -12,6 +12,7 @@ use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, GhMergeLookup, QueueState};
 use conductor_core::test_helpers::{insert_blocks_edge, insert_test_repo, make_ticket};
 use conductor_core::tickets::TicketSyncer;
+use conductor_server::auth::KeyCheck;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
 use conductor_server::{pools, queue_routes};
@@ -52,7 +53,8 @@ fn queue_requests_never_run_gh() {
 
     let state_conn = conductor_core::db::open_database(&db_path).unwrap();
     let http = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let queue = queue_routes::router(open_pools(&db_path).unwrap(), http, None);
+    let keys = KeyCheck::open(&db_path).unwrap();
+    let queue = queue_routes::router(open_pools(&db_path).unwrap(), http, keys);
     let app = app_router().merge(queue).with_state(AppState::new(
         state_conn,
         config.clone(),

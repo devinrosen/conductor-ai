@@ -28,23 +28,25 @@ use crate::api_docs::LOCALHOST_ONLY;
 const DESCRIPTION: &str = "\
 REST API for the Conductor multi-repo orchestration tool.
 
-**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server \
-has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but \
-`/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty \
-body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
+**Access.** By default the server listens on 127.0.0.1 only and has no login. Once the server \
+has ever had a server key (`conductor server key create <name>`), a revoked one included, every \
+route but `/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or \
+revoked key gets 401 with an empty body. The server stores a server token (`conductor server \
+token`, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts. The server \
+serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
 or Caddy in front of it.
 
 **Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
 from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
 localhost, so the requests it forwards are accepted. The operations that change the queue \
-(under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with \
-one, a request that brings it may come from any machine.
+(under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has never had a \
+key: with one, a request that brings a key in use may come from any machine.
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
 tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in \
 `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is \
-`foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and \
+`foreign_host`, whether or not the server has a key. A write (any method but GET, HEAD and \
 OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is \
 `foreign_origin`, from every route.
 
@@ -172,7 +174,7 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
 pub struct ApiDoc;
 
 /// Registers the `bearerAuth` scheme and requires it on every operation that doesn't opt out
-/// (`/health` does, with `security(())`). The server enforces it only when a token is configured.
+/// (`/health` does, with `security(())`). The server enforces it once it has had a server key.
 struct BearerAuth;
 
 impl Modify for BearerAuth {
@@ -237,7 +239,7 @@ impl Modify for PoolRoutes {
                 .map(|operation| (operation, true));
             for (operation, localhost_only) in reads.chain(changes) {
                 operation.tags = Some(vec!["pools".to_string()]);
-                // The token check in front of every route answers first, with an empty body.
+                // The key check in front of every route answers first, with an empty body.
                 operation.responses.responses.remove("401");
                 if localhost_only {
                     let mark = ExtensionsBuilder::new().add(LOCALHOST_ONLY, true).build();
@@ -437,7 +439,7 @@ impl Modify for QueueRoutes {
             for (method, operation) in operations_of(&mut item) {
                 operation.tags = Some(vec!["queue".to_string()]);
                 operation.description = queue_description(method, &path).map(str::to_string);
-                // The token check in front of every route answers first, with an empty body.
+                // The key check in front of every route answers first, with an empty body.
                 operation.responses.responses.remove("401");
                 for parameter in operation.parameters.iter_mut().flatten() {
                     if parameter.name == "item" {

@@ -81,13 +81,15 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
          The routes of `conductor server run`. Parameters, bodies and errors are in \
          [openapi.json](openapi.json). Both files are generated with `{REGENERATE}`.\n\
          \n\
-         - **No login:** anyone who can reach the server's port can call the API. By default the \
-         server listens on 127.0.0.1 only.\n\
+         - **No login:** anyone who can reach the server's port can call the API while the server \
+         has never had a server key. Once it has had one, every route but `/health` needs a key \
+         in use (`Authorization: Bearer <key>`). By default the server listens on 127.0.0.1 only.\n\
          - **Localhost only:** the route refuses a request whose connection comes from another \
          machine. A proxy on the same machine, such as `tailscale serve`, connects from \
          localhost, so the requests it forwards are accepted.\n\
-         - **Localhost only without a token:** the same while the server has no token. With one \
-         (`conductor server token`), a request that brings it may come from any machine.\n\
+         - **Localhost only without a key:** the same while the server has never had a key. Once \
+         it has one (`conductor server key create <name>`), a request that brings a key in use may \
+         come from any machine.\n\
          \n\
          | Method | Path | What it does | Effect | Who may call it |\n\
          |---|---|---|---|---|\n"
@@ -103,7 +105,7 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
         let callers = if op.value[LOCALHOST_ONLY] != true {
             "anyone who can reach the server"
         } else if op.path.starts_with(queue_routes::LIST) || op.path == tickets::SYNC {
-            "**localhost only** without a token"
+            "**localhost only** without a key"
         } else {
             "**localhost only**"
         };
@@ -241,7 +243,7 @@ mod tests {
         );
         let queue = row("| PUT | `/api/queue/pause` |");
         assert!(
-            queue.ends_with("| **changes** | **localhost only** without a token |"),
+            queue.ends_with("| **changes** | **localhost only** without a key |"),
             "{queue}"
         );
     }
