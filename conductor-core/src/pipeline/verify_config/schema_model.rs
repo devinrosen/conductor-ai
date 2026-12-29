@@ -16,20 +16,28 @@ use std::collections::BTreeMap;
 
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 
-/// A duration: a whole number and `s`, `m` or `h`, such as `"30m"`. No space, no fraction.
-const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
+use crate::pipeline::queue_config::DURATION_PATTERN;
 
-/// A time limit: a duration from `"1s"` to `"24h"`, or a bare whole number of seconds.
-fn timeout_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({
-        "description": "How long the command may run before it is ended: a duration from \"1s\" \
-            to \"24h\", a whole number and s, m or h such as \"30m\", or a whole number of \
-            seconds from 1 to 86400.",
-        "anyOf": [
-            { "type": "string", "pattern": DURATION_PATTERN },
-            { "type": "integer", "minimum": 1, "maximum": super::MAX_SECONDS },
-        ],
-    })
+/// A time limit: a duration from `"1s"` to `"24h"`, or a bare whole number of seconds. The one
+/// schema of every `timeout` key of the file.
+struct Timeout;
+
+impl JsonSchema for Timeout {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Timeout".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "How long the command may run before it is ended: a duration from \
+                \"1s\" to \"24h\", a whole number and s, m or h such as \"30m\", or a whole \
+                number of seconds from 1 to 86400.",
+            "anyOf": [
+                { "type": "string", "pattern": DURATION_PATTERN },
+                { "type": "integer", "minimum": 1, "maximum": super::MAX_SECONDS },
+            ],
+        })
+    }
 }
 
 /// A duration string only.
@@ -252,11 +260,9 @@ struct CommandTable {
     run: String,
     /// How verify reads the output; `exit-code` for a configured command when unset.
     reader: Option<Reader>,
-    /// How long the command may run: a duration from `"1s"` to `"24h"`, such as `"10m"`, or a
-    /// whole number of seconds. Wins over `[stages] timeout`.
+    /// The command's own time limit, in the form of [`Timeout`]. Wins over `[stages] timeout`.
     #[serde(default)]
-    #[schemars(schema_with = "timeout_schema")]
-    timeout: Option<u64>,
+    timeout: Option<Timeout>,
 }
 
 /// How verify reads a command's output.
@@ -300,11 +306,9 @@ struct Stages {
         extend("uniqueItems" = true, "default" = ["build", "lint", "test", "device"])
     )]
     order: Option<Vec<StageName>>,
-    /// How long every command may run before it is ended: a duration from `"1s"` to `"24h"`,
-    /// such as `"30m"`, or a whole number of seconds. Default: none.
+    /// The time limit of every command, in the form of [`Timeout`]. Default: none.
     #[serde(default)]
-    #[schemars(schema_with = "timeout_schema")]
-    timeout: Option<u64>,
+    timeout: Option<Timeout>,
 }
 
 /// A stage of verify.
@@ -382,11 +386,9 @@ struct TestWhen {
     stage: Option<TestWhenStage>,
     /// How verify reads the output.
     reader: Option<Reader>,
-    /// How long the command may run: a duration from `"1s"` to `"24h"`, such as `"10m"`, or a
-    /// whole number of seconds. Wins over `[stages] timeout`.
+    /// The command's own time limit, in the form of [`Timeout`]. Wins over `[stages] timeout`.
     #[serde(default)]
-    #[schemars(schema_with = "timeout_schema")]
-    timeout: Option<u64>,
+    timeout: Option<Timeout>,
 }
 
 /// The stage of a `[[test_when]]` entry.

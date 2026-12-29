@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::cache_ttl::CacheTtl;
-use super::queue_config::{parse_duration, QueueConfig};
+use super::queue_config::{parse_duration, QueueConfig, DURATION_PATTERN};
 use super::resources::validate_resources;
 use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
 use super::script_extensions::parse_script_extensions;
@@ -27,7 +27,7 @@ pub const PIN_FILE: &str = ".conductor/pipeline.toml";
 pub(crate) struct PipelineConfig {
     /// The pipeline base version the repo pins, `X.Y.Z` (digits only), such as `"0.48.0"`.
     /// `conductor pipeline bump` moves it. Required unless the file has a settings table.
-    #[schemars(regex(pattern = r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$"))]
+    #[schemars(regex(pattern = VERSION_PATTERN))]
     base: Option<String>,
     /// Per-agent model overrides: agent name → model (#3646). The keys are agent names, so
     /// any key is allowed inside the table.
@@ -167,7 +167,7 @@ pub struct AcceptanceConfig {
     /// checks its criteria depend on (a criterion `needs_check`), as `"30m"`. Unset means
     /// [`DEFAULT_MAX_CHECK_WAIT`]; `"0s"` doesn't wait, so each such criterion asks a person.
     /// At most `"45m"`, a rule the reader checks.
-    #[schemars(extend("default" = "30m"), regex(pattern = r"^[0-9]+[smh]$"))]
+    #[schemars(extend("default" = "30m"), regex(pattern = DURATION_PATTERN))]
     pub max_check_wait: Option<String>,
 }
 
@@ -407,6 +407,9 @@ pub struct PipelineToml {
 pub fn pin_path(repo_root: &Path) -> PathBuf {
     repo_root.join(PIN_FILE)
 }
+
+/// The JSON Schema pattern of what [`validate_version`] accepts. Change the two together.
+pub(crate) const VERSION_PATTERN: &str = r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$";
 
 /// A pipeline base version is `X.Y.Z`, digits only. It becomes a cache path component and
 /// part of a download URL, so nothing else is accepted.

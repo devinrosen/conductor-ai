@@ -742,7 +742,7 @@ pub struct PriorityConfig {
     /// A waiter older than this moves up one rank: `"0"` (off) or a whole number with `s`, `m`
     /// or `h`, such as `"30m"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(regex(pattern = r"^(0|[0-9]+[smh])$"))]
+    #[schemars(regex(pattern = crate::queue::priority::MAX_WAIT_PATTERN))]
     pub max_wait: Option<String>,
 }
 
@@ -2215,6 +2215,43 @@ impl RepoConfig {
 
 #[cfg(test)]
 mod tests {
+    /// `RuntimeConfigSchema` copies the keys of runkon's `RuntimeConfig`; a key added there and
+    /// not to the copy would be accepted without a schema entry (#4425).
+    #[test]
+    fn runtime_config_schema_has_every_key_of_runtime_config() {
+        use std::collections::HashMap;
+        let full = super::RuntimeConfig {
+            runtime_type: Some("cli".into()),
+            binary: Some("b".into()),
+            args: Some(vec!["a".into()]),
+            prompt_via: Some("arg".into()),
+            default_model: Some("m".into()),
+            result_field: Some("r".into()),
+            token_fields: Some("t".into()),
+            api_key_env: Some("K".into()),
+            command: Some("c".into()),
+            prompt_env: Some("P".into()),
+            env: HashMap::from([("A".to_string(), "B".to_string())]),
+            supported_models: vec!["m".into()],
+        };
+        let keys: Vec<String> = serde_json::to_value(&full)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let schema = schemars::schema_for!(super::RuntimeConfigSchema).to_value();
+        let properties = schema["properties"].as_object().expect("properties");
+        for key in &keys {
+            assert!(
+                properties.contains_key(key),
+                "RuntimeConfigSchema lacks the key `{key}` of RuntimeConfig"
+            );
+        }
+        assert_eq!(keys.len(), properties.len(), "a key of the copy isn't in RuntimeConfig");
+    }
+
     #[test]
     fn keep_awake_defaults_true_and_parses_false() {
         let c: super::Config = toml::from_str("").unwrap();

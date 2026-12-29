@@ -42,7 +42,7 @@ pub struct QueueConfig {
     /// open tool call of its agent has run longer than this. Off when unset. At least
     /// [`MIN_GIVE_BACK_SLOT_AFTER`] (`"10s"`), a rule the reader checks.
     #[serde(default)]
-    #[schemars(regex(pattern = r"^[0-9]+[smh]$"))]
+    #[schemars(regex(pattern = DURATION_PATTERN))]
     pub give_back_slot_after: Option<String>,
     /// `[queue.agent]`: the most that any watch mode may let an agent do with this repo's queue
     /// items (#3999). Read from the registered checkout ([`read_agent_policy`]). Without it an
@@ -369,6 +369,9 @@ impl QueueConfig {
             .and_then(parse_duration)
     }
 }
+
+/// The JSON Schema pattern of what [`parse_duration`] accepts. Change the two together.
+pub(crate) const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
 
 /// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
 /// No space, no fraction, no other unit.

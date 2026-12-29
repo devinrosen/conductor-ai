@@ -773,6 +773,27 @@ mod tests {
         names.iter().copied().collect()
     }
 
+    /// `WatchModeTable` repeats the keys of `ModeOverride` (serde's `flatten` can't be used with
+    /// `deny_unknown_fields`), so every key of `ModeOverride` must have the same schema,
+    /// description included, in both (#4425).
+    #[test]
+    fn watch_mode_table_keeps_every_mode_override_key_as_it_is() {
+        let table = schemars::schema_for!(WatchModeTable).to_value();
+        let table = table["properties"].as_object().expect("table properties");
+        let over = schemars::schema_for!(ModeOverride).to_value();
+        let over = over["properties"].as_object().expect("override properties");
+        assert!(!over.is_empty());
+        for (key, schema) in over {
+            assert_eq!(
+                table.get(key),
+                Some(schema),
+                "`{key}` differs between ModeOverride and WatchModeTable"
+            );
+        }
+        let extra: Vec<&String> = table.keys().filter(|k| !over.contains_key(*k)).collect();
+        assert_eq!(extra, ["notify"], "WatchModeTable's own keys");
+    }
+
     /// Every key of `ModeOverride` is in `KEYS`, and `with` applies each one.
     #[test]
     fn keys_cover_every_override_key_and_with_applies_each() {

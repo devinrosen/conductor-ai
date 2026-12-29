@@ -228,6 +228,9 @@ impl PoolRanking for TableRanking {
     }
 }
 
+/// The JSON Schema pattern of what [`parse_max_wait`] accepts. Change the two together.
+pub const MAX_WAIT_PATTERN: &str = r"^(0|[0-9]+[smh])$";
+
 /// A `max_wait` setting: `"0"` (no move-up, `None`) or a whole number with `s`, `m` or `h`.
 /// `Err` with the setting when it is neither.
 pub fn parse_max_wait(value: &str) -> std::result::Result<Option<Duration>, String> {
