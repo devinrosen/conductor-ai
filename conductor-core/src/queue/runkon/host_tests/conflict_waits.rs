@@ -34,7 +34,9 @@ impl Fixture {
     fn set_head_of(&self, label: &str, sha: &str) {
         let item = self.item_of(label);
         let worktree = item.worktree_id.expect("it has a worktree");
-        let branch = format!("feat/{}", label.replace('#', "-"));
+        // A new head is a new commit on a new branch name, which is what the head cache is
+        // keyed on besides the item's state.
+        let branch = format!("feat/{}-{sha}", label.replace('#', "-"));
         self.conn
             .execute(
                 "UPDATE worktrees SET branch = ?2 WHERE id = ?1",
@@ -417,6 +419,12 @@ fn unchanged_heads_are_tried_once_and_a_new_head_again() {
     }
     assert_eq!(f.trials(), 1);
     f.assert_waits_for(2, 1, QueueState::Preparing);
+    // Polls with unchanged heads read no head from git either.
+    let reads = f.fake().head_reads;
+    for _ in 0..3 {
+        f.poll();
+    }
+    assert_eq!(f.fake().head_reads, reads);
 
     // Item 1's PR got a new commit, which conflicts too.
     f.set_head_of("alpha#1", "h1b");

@@ -47,7 +47,7 @@ use super::actor::{record_on_item_id, Actor, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
-use super::conflict_wait::is_ahead;
+use super::conflict_wait::{is_ahead, never_ahead_by_state};
 use super::hold::check_hold;
 use super::item_wait::item_waits;
 use super::pool_wait::{held_merge, merge_at_gate};
@@ -791,7 +791,8 @@ impl Shared {
 
     /// The item ahead whose PR conflicts with the `approved` `item`'s, which the runner noted
     /// that it waits for before it prepares (#4587). A note that no longer holds, because that
-    /// item is no longer ahead, isn't shown.
+    /// item is no longer ahead, isn't shown. The runner left out the items held by a rule when it
+    /// made the note, and makes it again every poll, so a hold shows from the next poll.
     fn conflict_ahead(&self, item: &QueueItem) -> Option<&QueueItem> {
         let wait = self
             .notes
@@ -799,7 +800,7 @@ impl Shared {
             .iter()
             .find(|w| w.item_id == item.id)?;
         let ahead = self.items.iter().find(|i| i.id == wait.ahead_id)?;
-        let held = !ahead.may_finish() || self.at_gate.contains(&ahead.id);
+        let held = never_ahead_by_state(ahead, self.at_gate.contains(&ahead.id));
         (is_ahead(ahead, item) && !held).then_some(ahead)
     }
 }

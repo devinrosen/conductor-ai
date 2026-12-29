@@ -51,6 +51,13 @@ pub(crate) fn is_ahead(other: &QueueItem, item: &QueueItem) -> bool {
             || (other.state == QueueState::Approved && other.position < item.position))
 }
 
+/// Whether nothing waits for `other`, which is ahead by its state and place, by what the queue
+/// state alone shows: its merge waits for a person at a gate (`at_gate`), or it can't finish
+/// ([`QueueItem::may_finish`]). The runner adds the holds its rules make; both ask this.
+pub(crate) fn never_ahead_by_state(other: &QueueItem, at_gate: bool) -> bool {
+    at_gate || !other.may_finish()
+}
+
 /// The items of `items` ahead of `item` ([`is_ahead`]) that `never_ahead` doesn't leave out: a
 /// merge at a person's gate, or one that is held. The `preparing`, `prepared` and `merging` ones
 /// come first, then the `approved` ones, each in queue order. `never_ahead` is asked only about
@@ -88,17 +95,31 @@ pub(crate) fn conflict_reason(ahead: &QueueItem) -> String {
     )
 }
 
+/// A failed git command `label`, as the error of this module.
+fn git_failure(label: &str, message: String) -> ConductorError {
+    ConductorError::Git(SubprocessFailure::from_message(label, message))
+}
+
+/// Runs git with `args` in `dir`, within [`GIT_TIMEOUT`]: its exit status, stdout and stderr. A
+/// command that can't run or times out is the error, named `label`.
+fn git_output(
+    dir: &Path,
+    label: &str,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut cmd = crate::git::git_in(dir);
+    cmd.args(args);
+    run_output_with_timeout(cmd, GIT_TIMEOUT).map_err(|message| git_failure(label, message))
+}
+
 /// The trial merge of commits `a` and `b` in the git repository at `dir`: one
 /// `git merge-tree --write-tree`, which writes objects only. Exit 0 is [`TrialMerge::Clean`] and
 /// exit 1 is [`TrialMerge::Conflicts`]; anything else is an error, which names git 2.38 when the
 /// option is unknown.
 pub(crate) fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<TrialMerge> {
-    let mut cmd = crate::git::git_in(dir);
-    cmd.args(["merge-tree", "--write-tree", a, b]);
-    let failed = |message: String| {
-        ConductorError::Git(SubprocessFailure::from_message("git merge-tree", message))
-    };
-    let (status, stdout, stderr) = run_output_with_timeout(cmd, GIT_TIMEOUT).map_err(failed)?;
+    let (status, stdout, stderr) =
+        git_output(dir, "git merge-tree", &["merge-tree", "--write-tree", a, b])?;
+    let failed = |message: String| git_failure("git merge-tree", message);
     // A conflict prints the tree it wrote first; an unknown commit also exits 1 but prints
     // nothing on stdout.
     let wrote_tree = !String::from_utf8_lossy(&stdout).trim().is_empty();
@@ -125,12 +146,12 @@ pub(crate) fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<TrialMerge> {
 /// run committed and pushed.
 pub(crate) fn branch_head(dir: &Path, branch: &str) -> Result<Option<String>> {
     let reference = format!("refs/heads/{branch}^{{commit}}");
-    let mut cmd = crate::git::git_in(dir);
-    cmd.args(["rev-parse", "--verify", "--quiet", reference.as_str()]);
-    let failed = |message: String| {
-        ConductorError::Git(SubprocessFailure::from_message("git rev-parse", message))
-    };
-    let (status, stdout, stderr) = run_output_with_timeout(cmd, GIT_TIMEOUT).map_err(failed)?;
+    let (status, stdout, stderr) = git_output(
+        dir,
+        "git rev-parse",
+        &["rev-parse", "--verify", "--quiet", reference.as_str()],
+    )?;
+    let failed = |message: String| git_failure("git rev-parse", message);
     match status.code() {
         Some(0) => {
             let sha = String::from_utf8_lossy(&stdout).trim().to_string();

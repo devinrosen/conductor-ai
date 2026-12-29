@@ -158,6 +158,8 @@ struct Fake {
     trial_fails: bool,
     /// Each trial merge, with the two heads in the order asked.
     trial_calls: Vec<(String, String)>,
+    /// How many PR heads were read from git.
+    head_reads: usize,
 }
 
 /// What happens while a worktree is made.
@@ -543,7 +545,9 @@ impl QueueLauncher for FakeLauncher {
 
     fn pr_head(&self, repo: &Repo, branch: &str) -> Result<Option<String>> {
         let key = (repo.slug.clone(), branch.to_string());
-        Ok(self.fake().heads.get(&key).cloned())
+        let mut fake = self.fake();
+        fake.head_reads += 1;
+        Ok(fake.heads.get(&key).cloned())
     }
 
     fn trial_merge(&self, _: &Repo, a: &str, b: &str) -> Result<TrialMerge> {

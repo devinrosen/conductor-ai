@@ -52,7 +52,9 @@ use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
-use crate::queue::conflict_wait::{ahead_of, conflict_reason, pair_key, TrialMerge};
+use crate::queue::conflict_wait::{
+    ahead_of, conflict_reason, never_ahead_by_state, pair_key, TrialMerge,
+};
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
 use crate::queue::priority::{
     combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
@@ -355,8 +357,12 @@ pub(super) struct HostState {
     /// that unchanged heads are never tried again. A poll keeps only the pairs whose heads the
     /// poll before it read.
     trials: HashMap<(String, String), Trial>,
-    /// Each item's PR head as this poll read it, by item id; `None` when it has none.
-    heads: HashMap<String, Option<String>>,
+    /// Each item's PR head, by item id, kept across polls while what it was read from (the item's
+    /// state and its worktree's branch) is unchanged, so that a poll with unchanged
+    /// heads runs no git command. `None` when it has none.
+    heads: HashMap<String, (HeadStamp, Option<String>)>,
+    /// The items whose PR head this poll used, so the trials of heads no poll uses are dropped.
+    heads_used: HashSet<String>,
     /// The items whose missing PR head was logged, so that one that lasts is logged once.
     headless_logged: HashSet<String>,
     /// The `approved` items this poll kept from preparing because their PR conflicts with an item
@@ -365,6 +371,14 @@ pub(super) struct HostState {
     /// How many failed trial merges were logged, for the tests.
     #[cfg(test)]
     trial_warnings: usize,
+}
+
+/// What a PR head was read from: the item's state and its worktree's branch. A
+/// head read from the same stamp is still the head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadStamp {
+    state: QueueState,
+    branch: Option<String>,
 }
 
 /// What a trial merge of two PR heads found (#4587). One that failed holds nothing, and is
@@ -786,12 +800,15 @@ impl ConductorQueueHost {
             state.merge_admitted.clear();
             state.admitted.clear();
             state.rereads = 0;
-            // The trials of heads the last poll still read are kept (#4587); the heads are read
-            // again.
-            let heads: HashSet<String> = std::mem::take(&mut state.heads)
-                .into_values()
-                .flatten()
+            // The trials of heads the last poll used are kept (#4587).
+            let used = std::mem::take(&mut state.heads_used);
+            let heads: HashSet<String> = state
+                .heads
+                .iter()
+                .filter(|(id, _)| used.contains(*id))
+                .filter_map(|(_, (_, head))| head.clone())
                 .collect();
+            state.heads.retain(|id, _| used.contains(id));
             state
                 .trials
                 .retain(|(a, b), _| heads.contains(a) && heads.contains(b));
@@ -2416,7 +2433,7 @@ impl ConductorQueueHost {
         view: &QueueItem,
     ) -> Option<QueueItem> {
         let ahead = ahead_of(&snapshot.views, view, |o| {
-            self.never_ahead(conn, snapshot, o)
+            never_ahead_by_state(o, snapshot.merge_at_gate(&o.id))
         });
         if ahead.is_empty() {
             return None;
@@ -2432,9 +2449,12 @@ impl ConductorQueueHost {
             }
         };
         let own = self.pr_head_of(conn, &repo, view)?;
+        // The rules that hold a merge are read only for an item whose PR conflicts: most don't.
         let found = ahead.into_iter().find(|other| {
             self.pr_head_of(conn, &repo, other).is_some_and(|theirs| {
-                theirs != own && self.trial(&repo, &own, &theirs, view, other) == Trial::Conflicts
+                theirs != own
+                    && self.trial(&repo, &own, &theirs, view, other) == Trial::Conflicts
+                    && !self.held_ahead(conn, snapshot, other)
             })
         })?;
         let ahead_id = found.id.clone();
@@ -2444,29 +2464,37 @@ impl ConductorQueueHost {
         Some(found.clone())
     }
 
-    /// Whether nothing waits for `other`, which is ahead by its state and place (#4587): its merge
-    /// waits for a person at a gate, or is held (`queue hold --after`, a `[[queue.hold_merge]]` or
-    /// `[[queue.finish_on_approve]]` rule, a hand-off).
-    fn never_ahead(&self, conn: &Connection, snapshot: &Snapshot, other: &QueueItem) -> bool {
-        if snapshot.merge_at_gate(&other.id) || !other.may_finish() {
-            return true;
+    /// Whether the merge of `other`, which is ahead, is held (#4587): by `queue hold --after`, a
+    /// `[[queue.hold_merge]]` or `[[queue.finish_on_approve]]` rule, or a hand-off. Nothing waits
+    /// for it.
+    fn held_ahead(&self, conn: &Connection, snapshot: &Snapshot, other: &QueueItem) -> bool {
+        match snapshot.pairs().find(|(_, view)| view.id == other.id) {
+            Some((item, _)) => self.held_for_person(conn, item, other).is_some(),
+            None => true,
         }
-        let Some((item, _)) = snapshot.pairs().find(|(_, view)| view.id == other.id) else {
-            return true;
-        };
-        self.held_for_person(conn, item, other).is_some()
     }
 
-    /// `view`'s PR head: the commit of its worktree's branch, read once per poll. `None` when it
-    /// has none or it can't be read, which is logged once while it lasts.
+    /// `view`'s PR head: the commit of its worktree's branch, read again only when the item's
+    /// state or its branch changed. `None` when it has none or it can't be read, which is
+    /// logged once while it lasts.
     fn pr_head_of(&self, conn: &Connection, repo: &Repo, view: &QueueItem) -> Option<String> {
-        if let Some(head) = self.state().heads.get(&view.id) {
-            return head.clone();
-        }
         let branch = match view.worktree_id.as_deref() {
             Some(worktree) => worktree_branch(conn, worktree),
             None => Ok(None),
         };
+        let stamp = HeadStamp {
+            state: view.state,
+            branch: branch.as_ref().ok().cloned().flatten(),
+        };
+        {
+            let mut state = self.state();
+            state.heads_used.insert(view.id.clone());
+            if let Some((was, head)) = state.heads.get(&view.id) {
+                if *was == stamp {
+                    return head.clone();
+                }
+            }
+        }
         let read = branch.and_then(|branch| match branch {
             Some(branch) => self
                 .launcher
@@ -2494,7 +2522,7 @@ impl ConductorQueueHost {
                 state.headless_logged.remove(&view.id);
             }
         }
-        state.heads.insert(view.id.clone(), head.clone());
+        state.heads.insert(view.id.clone(), (stamp, head.clone()));
         head
     }
 
