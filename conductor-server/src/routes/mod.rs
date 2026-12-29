@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod caller;
 pub mod events;
 pub mod health;
 pub mod idle;
@@ -16,11 +17,17 @@ use crate::state::AppState;
 use axum::routing::{delete, get, post};
 use axum::Router;
 use conductor_core::error::ConductorError;
+use conductor_core::server_keys::Access;
 use std::net::SocketAddr;
 
-/// Reject a request whose peer isn't on this machine. `action` starts the error message.
-pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiError> {
-    if peer.ip().is_loopback() {
+/// Reject a request whose peer isn't on this machine, on a server without a key. A caller with a
+/// key in use (`Some(Access::Key(_))`) passes from any machine. `action` starts the error message.
+pub(crate) fn ensure_local_without_key(
+    caller: Option<&Access>,
+    peer: SocketAddr,
+    action: &str,
+) -> Result<(), ApiError> {
+    if matches!(caller, Some(Access::Key(_))) || peer.ip().is_loopback() {
         return Ok(());
     }
     Err(ApiError::Core(ConductorError::InvalidInput(format!(
@@ -40,6 +47,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/health", get(health::health))
         // SSE event stream
         .route("/api/events", get(events::event_stream))
+        // Who is calling: the key and its role, or a server without a key
+        .route("/api/caller", get(caller::get_caller))
         // Repos
         .route("/api/repos", get(repos::list_repos))
         // Worktrees
@@ -82,7 +91,7 @@ pub fn api_router() -> Router<AppState> {
         // The devices that take Apple push (#4045)
         .route("/api/push/devices", post(push::register_device))
         .route("/api/push/devices/{token}", delete(push::remove_device))
-        // What the requests since the server started cost (loopback only)
+        // What the requests since the server started cost (loopback only without a key)
         .route(
             "/api/debug/timings",
             get(crate::timings::report::get_timings),

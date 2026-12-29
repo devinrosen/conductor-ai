@@ -86,10 +86,10 @@ On other systems these commands fail. Run `conductor server run` under your own 
 
 The server has only the routes for the iPhone app, plus `/health` and the API reference. Two files in git describe them, both generated from the code:
 
-- [Route table](../api/routes.md): each route on one line, with what it does, whether it changes something, and whether it accepts only requests from localhost.
+- [Route table](../api/routes.md): each route on one line, with what it does, whether it changes something, the [role](#roles) it needs, and whether a server without a key accepts it only from localhost.
 - [OpenAPI document](../api/openapi.json): parameters, bodies, responses and errors. A running server has the same document at `/api/openapi.json`, with conductor's version.
 
-The API has no login: anyone who can reach the port can call it.
+Until the server has a [server key](#server-keys), the API has no login: anyone who can reach the port can call it. With keys, each key's [role](#roles) decides what it may call.
 
 For anything else, such as registering repos, creating worktrees or starting runs, use the CLI, the TUI or the MCP server. Tickets can be synced now with `POST /api/tickets/sync` ([ticket sync](#ticket-sync)).
 
@@ -298,9 +298,9 @@ The routes of 0.42 are gone:
 
 `GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. Beside `pools` it has `unpooled`: the running steps in no pool, so that a view by pool can show every running ticket ([Every running step's pool](../queue.md#every-running-steps-pool)). `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
 
-- **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. Both are accepted only from localhost (403 otherwise).
+- **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. On a server without a key both are accepted only from localhost (403 otherwise); with keys, a `person` key may call them from any machine.
 - **Errors** have `code`, `message` and `ids`, as those of every route: decide by `code`, show `message`.
-- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes, which also have `error`, the same as `message` and deprecated.
+- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. On a server without a key both are accepted only from localhost; with keys, a `person` key may call them from any machine. They answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes, which also have `error`, the same as `message` and deprecated.
 - **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
 - **The `external` pool** ([The external pool](../queue.md#the-external-pool)) holds the steps that wait on GitHub's CI or another outside source. It has `external: true`, `unlimited: true` and `capacity: null`, and its size can't be set: `PUT` and `DELETE` on its capacity answer 422 with the code `pool_unlimited`. `capacity` can be `null` since `api` 3.
@@ -374,7 +374,7 @@ An answer of 1 KB or more is sent gzip-compressed, with `Content-Encoding: gzip`
 
 ### Request timings
 
-The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost, reports them since the server started:
+The server measures every request: its route template (`/api/workflows/runs/{id}`, not the path with the ID), method and status, the time until its answer was sent, the answer's bytes and the SQLite statements it ran. `GET /api/debug/timings`, accepted only from localhost on a server without a key and from any machine with a key in use, reports them since the server started:
 
 - **Per route and method:** `count`, `statuses`, `median_ms`, `p95_ms` (the slowest 5% take this long or longer), `max_ms`, `median_bytes`, `max_bytes`, `median_statements` and `max_statements`. The bytes are the answer's size before compression. A request no route matched counts under `unmatched`. Medians and `p95_ms` are read from bounded histograms, at most 10% off; counts and largest values are exact. Statements that runkon-http runs on threads of its own aren't seen, so for the pool and queue routes it answers alone, the statements are a lower bound.
 - **`live_events`:** the `/api/events` streams `open` now, `connections_total`, `events_sent` (keep-alives left out) and `bytes`. The streams aren't in `routes`.
@@ -554,7 +554,7 @@ A key sent over plain HTTP can be read off the wire. The server has no TLS of it
   }
   ```
 
-The proxy connects from localhost, so the `x-localhost-only` routes (the ones the API reference marks so) still accept the requests it forwards.
+The proxy connects from localhost, so on a server without a key the `x-localhost-only` routes (the ones the API reference marks so) still accept the requests it forwards. With a key, those routes accept a key in use from any machine.
 
 ### Plain HTTP is refused with a key
 
@@ -592,11 +592,42 @@ The question comes only before the first key, when no token is set up either: un
 - **After the last key is revoked, every caller is refused**, also after a restart, until you make a new key. `create` works on the database, so it can't lock you out.
 - **The last use is written at most once an hour**, so `last used` can be an hour old.
 - **Without any key**, the server logs a warning at its start that names `conductor server key create <name>`, and `conductor server status` says so in its `Keys` line.
-- **Roles aren't checked yet**: every key may do what a `person` key may.
 - **Only the key's SHA-256 digest is stored**, in `conductor.db`. A lost key can't be shown again: revoke it and make a new one.
 - **A name is unique among the keys in use.** A revoked key's name can be used for a new key, and `list` tells the two apart by their `id`.
 - **The first key in use must be a `person` key**, so a machine key alone can't lock the apps out.
 - **`create` and `revoke` are a person's.** In an agent's shell (`CLAUDECODE=1`) they are refused with exit 74, as `conductor queue watch-mode <mode>` is. `list` works there. No MCP tool or route makes or revokes a key.
+
+### Roles
+
+Each key has a role, which `conductor server key create --role` sets:
+
+| Role | May call | For |
+|---|---|---|
+| `person` | every route | a person's device, such as the iPhone app. Keep it out of files and environment variables that a script or an agent reads |
+| `machine` | `GET` (and `HEAD`) only | another computer, a script or an agent that only reads: a dashboard, a monitor, a build machine |
+
+A `machine` key on a route that changes something gets a 403, and nothing changes:
+
+```json
+{
+  "code": "role_not_allowed",
+  "message": "The key \"Build PC\" can only read. Use a person key for this.",
+  "ids": [],
+  "error": "The key \"Build PC\" can only read. Use a person key for this."
+}
+```
+
+`error` is deprecated, the same as `message`, as on conductor's other errors. The rule holds for every route, the pools' and the queue's too. The route table and `x-role` in the OpenAPI document name the role each route needs: `machine` for one either kind of key may call, `person` for one only a person key may.
+
+**"Localhost only" is for a server without a key.** On a server that never had a key, gate approve and reject, dismissing a run, the pool sizes and assignments, the timings, the queue's changes and the ticket sync are accepted only from this machine. Once it has a key, a request that brings a key in use may call them from any machine, under a [name the server has](#host-names), and the role decides the rest.
+
+**Who is calling.** `GET /api/caller` says which key the request brings, for either role:
+
+```json
+{ "kind": "key", "id": "01MB0A7Q2M", "name": "iPhone", "role": "person" }
+```
+
+On a server that never had a key it answers `{ "kind": "open_server" }`. The `id` is the one in `conductor server key list`. An app tells keys apart by it, since a revoked key's name can be used again; the name is only for showing.
 
 ### Moving from the token
 

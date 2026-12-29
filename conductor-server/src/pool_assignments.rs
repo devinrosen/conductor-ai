@@ -2,8 +2,8 @@
 //!
 //! The same callers may use them as the pool routes ([`crate::pools`]). The host and origin
 //! checks are runkon-http's, in front of every route ([`crate::checks`]); [`check`] adds the pool
-//! routes' own rule, [`crate::pools::may_call`]: a key in use once the server has had one, and a
-//! change only from this machine.
+//! routes' own rule, [`crate::pools::may_call`]: a key in use once the server has had one, from
+//! any machine, and on a server without a key a change only from this machine.
 
 use std::sync::Arc;
 
@@ -138,7 +138,7 @@ pub struct PoolAssignRequest {
     responses(
         (status = 200, description = "What was set, the more specific assignments that still win, and `message`, all of it in words", body = Assigned),
         (status = 400, description = "Nothing changed: a malformed body, an unknown field, a pool without a size, a name that can't be a pool, `none` for runs of the queue, or a `for` that isn't a length", body = ErrorResponse),
-        (status = 403, description = "Not called from localhost, by a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "Without a server key, not called from localhost; by a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -147,8 +147,8 @@ pub struct PoolAssignRequest {
 )]
 /// Choose the pool in which a workflow's runs take their places.
 ///
-/// For the runs that start from now on. Only requests from localhost are accepted. Same as
-/// `conductor queue pool assign`.
+/// For the runs that start from now on. Without a server key, only requests from localhost are
+/// accepted. Same as `conductor queue pool assign`.
 pub async fn assign(
     State(state): State<AppState>,
     body: Bytes,
@@ -193,7 +193,7 @@ pub struct PoolUnassignQuery {
     responses(
         (status = 200, description = "What was removed (nothing, when no such assignment was set live), what those runs use now, and the assignments for single repos that stay", body = Unassigned),
         (status = 400, description = "Nothing changed: the query is malformed, or the workflow can't be one", body = ErrorResponse),
-        (status = 403, description = "Not called from localhost, by a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
+        (status = 403, description = "Without a server key, not called from localhost; by a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -202,7 +202,8 @@ pub struct PoolUnassignQuery {
 )]
 /// Remove a live assignment, so that the config's or the built-in one counts again.
 ///
-/// Only requests from localhost are accepted. Same as `conductor queue pool unassign`.
+/// Without a server key, only requests from localhost are accepted. Same as `conductor queue
+/// pool unassign`.
 pub async fn unassign(
     State(state): State<AppState>,
     Query(query): Query<PoolUnassignQuery>,
