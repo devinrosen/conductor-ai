@@ -1010,7 +1010,7 @@ pub enum PoolCommands {
     /// Exits with the command's exit code (128 + the signal when one ended it, 127 when there is
     /// no such command), or 75 when `--max-wait` runs out
     Run {
-        /// The pool, as `[resources]` names one, such as `simulator`. One without a size has one
+        /// The pool, as `[step_pools]` names one, such as `simulator`. One without a size has one
         /// place. Not `agent`, `check` or `merge`, which are the queue's own
         pool: String,
         /// Give up after waiting this long: 30s, 10m, 2h, 1d (at most 30 days). The command then
@@ -2316,7 +2316,7 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "PATH")]
         config: Option<std::path::PathBuf>,
     },
-    /// Run the quick check of a review fix, for a repo with `after_review = "quick"` in
+    /// Run the quick check of a review fix, for a repo with `checks_after_review = "quick"` in
     /// verify.toml, and print the result as one JSON object (#4367).
     ///
     /// The pipeline's quick-check.sh calls it. It runs the checks of `pipeline verify` that find

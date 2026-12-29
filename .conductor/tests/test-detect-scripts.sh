@@ -228,6 +228,18 @@ run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE
 assert_exit 0; assert_marker has_code_changes
 assert_context_contains "the PR diff against origin/main"
 
+case_begin "review: pick_reviewers_from = full-diff is detect_diff = full under its new name (#4605)"
+since_repo '[review]
+pick_reviewers_from = "full-diff"'
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "the PR diff against origin/main"
+since_repo '[review]
+pick_reviewers_from = "review-scope"'
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
+assert_exit 0; assert_no_markers
+assert_context_contains "commits since ${SINCE_CODE:0:8}"
+
 case_begin "review: without detect_diff the same incremental review sees no code"
 since_repo NONE
 run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
@@ -254,6 +266,34 @@ run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
 assert_context_contains "App/x.swift"
 assert_context_contains "every file is code unless excluded"
+
+case_begin "deny-list: files_are_code = unless-listed is code = all-except under its new name (#4605)"
+DENY_NEW='[review]
+files_are_code = "unless-listed"
+not_code_extensions = ["md"]
+not_code_globs = ["docs/**", "**/*.xcassets/**"]'
+review_repo "$DENY_NEW" App/x.swift docs/guide.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains "every file is code unless excluded"
+assert_context_contains "Found 1 code file(s)"
+review_repo "$DENY_NEW" docs/guide.md README.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+review_repo '[review]
+files_are_code = "if-listed"
+code_extensions = ["py"]' src/x.py App/x.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "Found 1 code file(s)"
+
+case_begin "review: code and files_are_code together fail open, naming both (#4605)"
+review_repo '[review]
+code = "all-except"
+files_are_code = "unless-listed"' docs/x.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains '`[review] code` and `[review] files_are_code` are the same setting'
 
 case_begin "deny-list: a CI file is code"
 review_repo "$DENY" .github/workflows/ci.yml
@@ -394,7 +434,7 @@ code = "all-except"
 code_extensions = ["swift"]' docs/x.md
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
-assert_context_contains "can't be combined with code = \"all-except\""
+assert_context_contains "can't be combined with files_are_code = \"unless-listed\""
 cd "$repo" || die "cd failed"
 
 case_begin "unset BASE_BRANCH fails"

@@ -16,7 +16,7 @@ Read the rules in `docs/setting-names.md` as it is at HEAD (`git show HEAD:docs/
 A key someone can write in one of the three files, and the name of a table that holds such keys:
 
 - In `conductor-core/src/config.rs`, `conductor-core/src/pipeline/**` and `conductor-core/src/queue/watch/modes.rs`: a field of a struct that serde deserializes from one of the files, the value of a `#[serde(rename = "…")]` or `#[serde(alias = "…")]` on it, or a key a TOML lookup reads by its string (`.get("…")`, `table["…"]`).
-- In `.conductor/scripts/lib-verify-config.sh`: a key the script reads from `verify.toml` or `pipeline.toml`.
+- In `.conductor/scripts/lib-verify-config.sh` and `.conductor/scripts/lib-setting-names.sh`: a key the script reads from `verify.toml` or `pipeline.toml`.
 
 A local variable, a function, a Rust type's name and a field that is never read from a file are not settings.
 
@@ -26,6 +26,8 @@ Look only at settings the diff adds or renames:
 
 - **Added:** a key on a `+` line with no key of the same field removed on a `-` line.
 - **Renamed:** a key removed on a `-` line and another added on a `+` line for the same field, or a new `rename`/`alias` value.
+
+A rename keeps the old name working: conductor-core's `pipeline::setting_names` table holds every renamed setting, and `.conductor/scripts/lib-setting-names.sh` holds the ones a base script reads from a file's text (#4605). A renamed key missing from that table is a `warning`: an old name a repo still writes would then be refused, or silently mean nothing to a script.
 
 An existing name is never a finding, not in `findings` and not in `off_diff_findings`, even when it breaks a rule: renaming it needs a ticket of its own. A field that only moves, or whose type or default changes under the same name, is not a new name.
 

@@ -1,6 +1,6 @@
 //! A pool place around one command (#4153): `conductor queue pool run <pool> -- <command>`.
 //!
-//! `[resources]` gives a place to a step. The same script can also run inside an agent step, in a
+//! `[step_pools]` gives a place to a step. The same script can also run inside an agent step, in a
 //! merge's acceptance check or in a terminal, and this takes the place there. The command's
 //! process holds it as runkon's [`Holder::Process`], whether or not it runs inside a run, and it
 //! stands in line with the queue's runs.

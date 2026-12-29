@@ -807,7 +807,7 @@ pub struct QueueConfig {
     #[serde(default = "default_queue_min_free_disk_gb")]
     pub min_free_disk_gb: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in
-    /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, except
+    /// (`[step_pools]` in its `pipeline.toml`, #4094). A pool without a size has one place, except
     /// `compute`, which always exists and has 2 (#4189), and `0` is treated as `1`. The runner
     /// reads it when it starts, and `conductor queue pool set` changes a size live (#4038). The
     /// queue's own pools (`agent`, `check`, `merge`) are refused; `compute` may be sized here.

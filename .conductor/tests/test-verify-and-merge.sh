@@ -3077,6 +3077,51 @@ assert_stderr_contains '[ci] pr_checks in .conductor/pipeline.toml on origin/rel
 assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_slept
 
+case_begin "ready: the base says [ci] runs_on_prs = false: no wait, as with its old name pr_checks (#4605)"
+new_case
+base_pipeline_toml '[ci]
+runs_on_prs = false'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_marker pr_ready
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_no_sleep
+assert_stderr_contains "sets [ci] runs_on_prs = false; not waiting"
+
+case_begin "ready: runs_on_prs = false only on the PR branch is ignored, as pr_checks is (#4605)"
+new_case
+pr_pipeline_toml '[ci]
+runs_on_prs = false'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_slept
+
+case_begin "ready: runs_on_prs and pr_checks together on the base: a note naming both, and waits (#4605)"
+new_case
+base_pipeline_toml '[ci]
+pr_checks = false
+runs_on_prs = false'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_stderr_contains '`[ci] pr_checks` and `[ci] runs_on_prs` are the same setting'
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_slept
+
+case_begin "ready: an invalid runs_on_prs: a note naming it, and waits (#4605)"
+new_case
+base_pipeline_toml '[ci]
+runs_on_prs = no'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_stderr_contains '[ci] runs_on_prs in .conductor/pipeline.toml on origin/release/0.22.2 must be true or false, got no'
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_slept
+
 # infra_case [LOG_LINE] — new_case with the required check Test failing on an Actions job whose log
 # has this line (default: a broken download). FAIL_1 and FAIL_2 are that check in attempts 1 and 2.
 infra_case() {

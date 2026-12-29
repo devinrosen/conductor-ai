@@ -4020,7 +4020,9 @@ fn pipeline_verify_config_errors_name_the_file_and_line() {
         .args(["pipeline", "verify-config", "--file", "custom.toml"])
         .assert()
         .code(1)
-        .stderr("custom.toml: [review] `not_code_globs` needs code = \"all-except\"\n");
+        .stderr(
+            "custom.toml: [review] `not_code_globs` needs files_are_code = \"unless-listed\"\n",
+        );
 
     // --file and --repo are exclusive.
     conductor_cmd(home.path())
@@ -5388,6 +5390,106 @@ fn pipeline_drift_against_a_pinned_base_reports_overrides_and_not_base_files() {
         .assert()
         .code(2)
         .stdout(predicate::str::contains("prompts/base-snippet.md"));
+}
+
+/// A git repo pinned to a fixture base `version`, with the settings `pipeline` in its
+/// `pipeline.toml` and the file `verify` as its `verify.toml`: old or new setting names (#4605).
+fn repo_with_setting_names(version: &str, pipeline: &str, verify: &str) -> tempfile::TempDir {
+    let dir = pin_only_repo(version);
+    git_fixture(dir.path(), &["init", "-q", "-b", "main"]);
+    write_fixture(
+        dir.path(),
+        ".conductor/pipeline.toml",
+        format!("base = \"{version}\"\n{pipeline}"),
+    );
+    write_fixture(dir.path(), ".conductor/verify.toml", verify);
+    dir
+}
+
+const OLD_PIPELINE_NAMES: &str = "[ci]\npr_checks = false\n";
+const OLD_VERIFY_NAMES: &str = "after_review = \"full\"\n";
+
+/// `pipeline drift` lists each old setting name with its new one, and an old name is no drift:
+/// it exits 0. With only the new names it lists nothing.
+#[test]
+fn pipeline_drift_lists_old_setting_names_and_exits_0() {
+    let dir = repo_with_setting_names("8.2.1", OLD_PIPELINE_NAMES, OLD_VERIFY_NAMES);
+    let drift = |json: bool| {
+        let mut args = vec!["pipeline", "drift"];
+        if json {
+            args.push("--json");
+        }
+        let out = conductor_cmd(dir.path())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = drift(false);
+    assert!(text.contains("Old setting names (2)"), "{text}");
+    assert!(
+        text.contains(".conductor/pipeline.toml: `[ci] pr_checks` → `[ci] runs_on_prs`"),
+        "{text}"
+    );
+    assert!(
+        text.contains(".conductor/verify.toml: `after_review` → `checks_after_review`"),
+        "{text}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&drift(true)).unwrap();
+    assert_eq!(v["drift"], false);
+    assert_eq!(v["old_setting_names"][0]["old"], "`[ci] pr_checks`");
+    assert_eq!(v["old_setting_names"][0]["new"], "`[ci] runs_on_prs`");
+    assert_eq!(v["old_setting_names"][1]["new"], "`checks_after_review`");
+
+    let new = repo_with_setting_names(
+        "8.2.2",
+        "[ci]\nruns_on_prs = false\n",
+        "checks_after_review = \"full\"\n",
+    );
+    conductor_cmd(new.path())
+        .current_dir(new.path())
+        .args(["pipeline", "drift"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Old setting names").not());
+}
+
+/// `workflow validate` lists each old setting name with its new one, as information, and still
+/// passes; with `--json` the list goes to stderr. With only the new names it lists nothing.
+#[test]
+fn workflow_validate_lists_old_setting_names_and_exits_0() {
+    let dir = repo_with_setting_names("8.2.3", OLD_PIPELINE_NAMES, OLD_VERIFY_NAMES);
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["--all"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Old setting names"))
+        .stdout(predicate::str::contains(
+            "i info: .conductor/pipeline.toml: `[ci] pr_checks` is the old name of `[ci] runs_on_prs`",
+        ))
+        .stdout(predicate::str::contains(
+            "i info: .conductor/verify.toml: `after_review` is the old name of `checks_after_review`",
+        ));
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["--all", "--dry-run", "--json"]))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "info: .conductor/pipeline.toml: `[ci] pr_checks` is the old name of `[ci] runs_on_prs`",
+        ));
+
+    let new = repo_with_setting_names(
+        "8.2.4",
+        "[ci]\nruns_on_prs = false\n",
+        "checks_after_review = \"full\"\n",
+    );
+    conductor_cmd(new.path())
+        .args(smoke_args(&new, &["--all"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Old setting names").not());
 }
 
 /// conductor-ai's own pipeline files under `.conductor/`, except `tests/` and the paths the

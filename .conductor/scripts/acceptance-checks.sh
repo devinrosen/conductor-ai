@@ -59,7 +59,7 @@
 # author can edit the list. With a conductor that has no --proof-tests, every test's state is
 # `unknown`. The list never changes which checks run or their result.
 #
-# With after_review = "quick" in verify.toml (#4367) ci-at-approval.wf runs part checks on the
+# With checks_after_review = "quick" in verify.toml (#4367) ci-at-approval.wf runs part checks on the
 # approved commit (wait-for-approval-results, then approval-checks), and merge-prepared.wf both
 # parts on the head a base merge made (wait-for-merged-results, then merged-checks and
 # merged-suites), after CI passed: only what CI has no result for runs. Both split the wait from

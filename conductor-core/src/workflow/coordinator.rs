@@ -1135,7 +1135,7 @@ struct TreePools {
 /// In a tree started outside the queue the agent steps take places only in the pool it is
 /// assigned to, at the queue's runs' head ([`OUTSIDE_PRIORITY`]); without an assignment they take
 /// none. Its script steps take the same places a queued run's take (#4416): the workflow file's
-/// `resource`, then the repo's `[resources]`, then the base's `compute` and `external` steps.
+/// `resource`, then the repo's `[step_pools]`, then the base's `compute` and `external` steps.
 /// A tree assigned to `none`, or created before the upgrade, has every step resource of `def`
 /// cleared instead, so only its agent steps take places, as before
 /// ([`crate::workflow::takes_script_places`]).
@@ -1873,7 +1873,7 @@ fn create_run(
     created: &mut Option<String>,
 ) -> Result<RunSetup> {
     let config = &params.config;
-    // The repo's `[resources]` (#4094), over the base's `compute` defaults (#4189), go into the
+    // The repo's `[step_pools]` (#4094), over the base's `compute` defaults (#4189), go into the
     // snapshot, which the engine, the resumes and every later read of the run use. A run started
     // outside the queue takes them too (#4416), unless it is assigned to `none` or was created
     // before the upgrade: those have them cleared again when they start ([`tree_pools`]).

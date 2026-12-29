@@ -1441,7 +1441,7 @@ fn a_suspended_run_says_what_it_waits_for_and_goes_on_with_its_place() {
     assert_eq!(w.item(&first).state, QueueState::Running);
 }
 
-/// The pool that alpha's `[resources]` name for its tests (#4094). Nobody sized it.
+/// The pool that alpha's `[step_pools]` name for its tests (#4094). Nobody sized it.
 fn simulator() -> PoolKey {
     PoolKey::new("simulator")
 }
@@ -1758,7 +1758,7 @@ fn five_runs_hold_an_external_place_at_once() {
 }
 
 /// The pool the pipeline base gives the script step `step` of the workflow source `src`, as a
-/// run's snapshot gets it: the base defaults, with no `[resources]` of a repo. `None`: no pool.
+/// run's snapshot gets it: the base defaults, with no `[step_pools]` of a repo. `None`: no pool.
 fn base_pool_in(src: &str, step: &str) -> Option<PoolKey> {
     use crate::pipeline::{apply_step_resources, effective_step_resources};
     use runkon_flow::dsl::WorkflowNode;

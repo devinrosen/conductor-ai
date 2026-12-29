@@ -298,6 +298,33 @@ like any script step.
   to `.conductor/` that a step makes (an `implement` step editing a script) affects later
   steps. Only the base layer is fixed for the run. Freezing the rest is what #3145 keeps.
 
+## Old setting names
+
+Some settings of `.conductor/pipeline.toml` and `.conductor/verify.toml` got clearer names in
+0.49.0 (#4605). The meaning and the default of each stay the same:
+
+| File | Old name | New name |
+|---|---|---|
+| `pipeline.toml` | `[ci] pr_checks` | [`[ci] runs_on_prs`](#prs-that-run-no-ci) |
+| `pipeline.toml` | `[resources]` | [`[step_pools]`](#a-pool-for-a-script-step-step_pools) |
+| `pipeline.toml` | `base` in `[[queue.hold_merge]]` and `[[queue.finish_on_approve]]` | [`base_branch`](#prs-a-person-merges-queue-hold_merge) |
+| `verify.toml` | `after_review = "quick"` / `"full"` | [`checks_after_review`](#a-quick-check-after-a-review-fix-checks_after_review), same values |
+| `verify.toml` | `[review] code = "all-except"` / `"listed"` | [`[review] files_are_code = "unless-listed"` / `"if-listed"`](#repo-configuration-conductorverifytoml) |
+| `verify.toml` | `[review] detect_diff = "full"` / `"scope"` | [`[review] pick_reviewers_from = "full-diff"` / `"review-scope"`](#repo-configuration-conductorverifytoml) |
+
+The top-level `base` of `pipeline.toml`, the pipeline base's version, keeps its name.
+
+- **The old names keep working,** in conductor and in the base's scripts, with no date for their
+  removal. An old key takes only its old values, and a new key only its new ones:
+  `code = "unless-listed"` is an error.
+- **An old and a new name of the same setting in one file is an error** that names both.
+- **`conductor pipeline drift` and `conductor workflow validate` list the old names a repo uses,**
+  each with its new name, and still pass. A run doesn't warn about them.
+- **Upgrade first, then rename.** An older conductor refuses a file with a key it doesn't know.
+  Upgrade every installed binary (`./install-cli.sh` on each machine, the MCP server, the TUI and the
+  API server) to 0.49.0 or later, and the pipeline base the repo pins, before the repo writes a new
+  name.
+
 ## Per-agent model overrides
 
 A repo can change the model one agent runs on without overriding its brief (#3646), so the
@@ -484,7 +511,7 @@ PRs run no CI can skip those waits (#3812):
 ```toml
 # .conductor/pipeline.toml
 [ci]
-pr_checks = false   # true (the default): wait for checks to register
+runs_on_prs = false   # true (the default): wait for checks to register
 ```
 
 - **Read from the PR's base branch only** (`origin/<base>`, fetched first), never from the worktree,
@@ -495,15 +522,16 @@ pr_checks = false   # true (the default): wait for checks to register
   check that was named before a base merge. The "no checks reported" warning stays.
 - **The release run doesn't wait for a check that isn't required** when the setting is there
   (#4105). The [release gate](#checks-at-the-release-gate) lists such a check as not finished.
-- **Falls back to waiting.** `pr_checks` takes a bare TOML bool under a `[ci]` header. The scripts
+- **Falls back to waiting.** `runs_on_prs` takes a bare TOML bool under a `[ci]` header. The scripts
   print a note and wait on any other value or when the base can't be fetched; conductor refuses a
   `pipeline.toml` with another value or an unknown `[ci]` key.
 - **Not inferred from `.github/workflows`.** A repo can have workflows that never report on an open
   PR, and CI can come from a GitHub app, so an empty or non-empty folder says nothing. Remove the
   setting when the repo adds CI, or a PR can merge before its checks register.
 - A `pipeline.toml` with only a `[ci]` table (no `base`) is allowed.
-- It needs base 0.30.0 or later and the binary from the same release: older binaries refuse a
-  `pipeline.toml` with a `[ci]` table, so upgrade every installed binary before committing one.
+- `runs_on_prs` needs base 0.49.0 or later and the binary from the same release: older binaries
+  refuse the key, so upgrade every installed binary, and the base, before committing it
+  ([old setting names](#old-setting-names)).
 
 ## Rerunning a check that failed on infrastructure
 
@@ -586,12 +614,12 @@ running `verify-and-merge` on them (#3920):
 # .conductor/pipeline.toml
 [[queue.hold_merge]]
 source_type = "jira"      # optional: the ticket tracker (github, jira, ...); unset means any
-base = "release/*"        # a glob over the PR's base branch
+base_branch = "release/*" # a glob over the PR's base branch
 reason = "QA merges this PR after TestFlight testing"
 ```
 
 - **Matching.** An item matches a rule when its ticket's tracker is `source_type` (any tracker when
-  unset) and its base branch matches `base`. In `base`, `*` is any run of characters, `/` included,
+  unset) and its base branch matches `base_branch`. In `base_branch`, `*` is any run of characters, `/` included,
   `?` is one character, and everything else is literal. This is a glob over a branch name, not the
   [path glob rule](#path-globs) the path settings use. The first matching rule's `reason` is
   shown. Here a Jira PR into `release/2.9` is held, and one into `feat/tkt-796`, or a GitHub issue's
@@ -615,7 +643,8 @@ reason = "QA merges this PR after TestFlight testing"
   `conductor queue retry`.
 - A `pipeline.toml` with only a `[queue]` table (no `base`) is allowed.
 - It needs conductor 0.33.1 or later: older binaries refuse a `pipeline.toml` with a `[queue]`
-  table, so upgrade every installed binary before committing one. No base script reads it.
+  table, so upgrade every installed binary before committing one. `base_branch` needs conductor
+  0.49.0 or later ([old setting names](#old-setting-names)). No base script reads it.
 - **For PRs whose queue work ends at the approved review**, so that the item leaves the active
   queue instead of waiting as `held`, use [`[queue] finish_on_approve`](#finishing-without-merging-queue-finish_on_approve).
   A PR may match a rule of only one of the two lists.
@@ -631,13 +660,13 @@ instead, optionally after a workflow of the repo's (#4076):
 # .conductor/pipeline.toml
 [[queue.finish_on_approve]]
 source_type = "jira"      # optional: the ticket tracker (github, jira, ...); unset means any
-base = "release/*"        # a glob over the PR's base branch
+base_branch = "release/*" # a glob over the PR's base branch
 reason = "QA merges MOB ticket PRs after TestFlight testing"
 workflow = "qa-handoff"   # optional: run this workflow on the item's worktree first
 ```
 
 - **Matching** is that of [`hold_merge`](#prs-a-person-merges-queue-hold_merge): `source_type`
-  and the `base` glob, where `*` also matches `/`. The first matching rule applies. The rules are
+  and the `base_branch` glob, where `*` also matches `/`. The first matching rule applies. The rules are
   read from the registered checkout each time the queue decides.
 - **What the queue does.** When a matching item's ticket run ends with an approved review, the
   queue doesn't prepare, merge or hold it: no `prepare-merge` or `verify-and-merge` run starts, and
@@ -695,7 +724,7 @@ base_branch = "release/*"    # a glob over the base branch, where `*` also match
   one step, `verify-device`, runs `.conductor/scripts/verify` with `VERIFY_STAGE=device` and the
   last good commit as `FEATURE_BASE_BRANCH`: the checks of `.conductor/verify.toml`'s device stage
   (`[commands] device`, and the `[[test_when]]` entries with `stage = "device"` whose `paths` match
-  the changes since that commit). `[resources] verify-device` gives it its pool, as it does verify's
+  the changes since that commit). `[step_pools] verify-device` gives it its pool, as it does verify's
   own device step.
 - **Failures.** A failure runs once more on the same commit. A second one holds the queue's merges
   into that base until `conductor queue branch-suites <repo> --base <branch> --run` passes or a
@@ -715,7 +744,7 @@ base_branch = "release/*"    # a glob over the base branch, where `*` also match
   again around its own merge, as long as a full device run passed on its own changes: prepare-merge
   skips `device-pending` and the device part of the checks, and merge-prepared, after the base
   moved, skips the device-stage `[[test_when]]` entries of `merged-base-suites`, the device stage of
-  `verify` and, with `after_review = "quick"`, `merged-suites`. The build, lint, the other tests and
+  `verify` and, with `checks_after_review = "quick"`, `merged-suites`. The build, lint, the other tests and
   suites, CI and the acceptance verification run as before. The step `device-on-base`
   (`device-on-base.sh`, which asks `conductor pipeline device-on-base`) decides, and runs the stage
   as before at any doubt: a commit since the last device pass that is more than a clean merge of the
@@ -782,7 +811,7 @@ give_back_slot_after = "2m"   # a whole number and s, m or h; at least 10s
 - **Which slot.** Only the place a run holds itself for one agent step: not a `parallel` block's, a
   parent's or the gate place.
 - **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for
-  [`[resources]`](#a-pool-for-a-script-step-resources). It is read when a run starts and at each
+  [`[step_pools]`](#a-pool-for-a-script-step-step_pools). It is read when a run starts and at each
   resume. An invalid value is refused like any other `pipeline.toml` error; a file that can't be read
   at a resume is logged, and the run keeps its slot.
 - More in [docs/queue.md](../docs/queue.md#giving-the-agent-slot-back-during-long-tool-calls).
@@ -818,14 +847,14 @@ max_check_wait = "30m"   # the default; a whole number and s, m or h; at most "4
   upgrade every installed binary before committing it. Without the table the default applies, and
   the base needs no `min_conductor` raise.
 
-## A pool for a script step: `[resources]`
+## A pool for a script step: `[step_pools]`
 
 Some scripts can't run twice at once on a machine: tests that need the one simulator, for example. A
 repo gives such a step a pool, and the milestone queue's runs take turns in it (#4094):
 
 ```toml
 # .conductor/pipeline.toml
-[resources]
+[step_pools]
 verify-device = "simulator"
 ```
 
@@ -841,7 +870,7 @@ verify-device = "simulator"
   whether the device stage is still to run after review rounds deferred it, runs no device check
   and needs no pool. A pool on `verify` is held only while
   the stages' results are added up in `verify.wf`; `merge-prepared`'s `verify`, which runs every
-  stage in one step, still holds it there. `conductor workflow validate` warns when `[resources]`
+  stage in one step, still holds it there. `conductor workflow validate` warns when `[step_pools]`
   names `verify` and not `verify-device` while the `verify` workflow that applies has a
   `verify-device` step.
 - **The pool** is any name without whitespace, `*` or `{{…}}`. `check` and `merge` are the queue's own
@@ -862,9 +891,10 @@ verify-device = "simulator"
   ([docs/queue.md](../docs/queue.md#runs-outside-the-queue-in-a-pool)). The `verify-acceptance` agent
   of a merge takes none, when it runs a single test for a criterion. For it, let the command take the
   place itself (below).
-- A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
-- It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
-  table, so upgrade every installed binary before committing one. No base script reads it.
+- A `pipeline.toml` with only a `[step_pools]` table (no `base`) is allowed.
+- It needs conductor 0.49.0 or later: older binaries refuse a `pipeline.toml` with a `[step_pools]`
+  table, so upgrade every installed binary before committing one
+  ([old setting names](#old-setting-names)). No base script reads it.
 
 **A place around a command** (#4153). A script that also runs outside a named step wraps the part that
 needs the pool in `conductor queue pool run`. It then takes turns wherever it runs: in a step, in an
@@ -888,7 +918,7 @@ exec conductor queue pool run simulator -- xcodebuild test -scheme App "$@"
 - More, with every exit code and limit:
   [docs/queue.md](../docs/queue.md#a-pool-place-around-a-command).
 
-**The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
+**The base's defaults** (#4189). Without a `[step_pools]` entry, the base's CPU-heavy script steps
 take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
 otherwise: `quick-check`, `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-device`, `analyze-lint`,
 `reanalyze-lint`, `precheck-tests` (kept for runs started before 0.39.0), `acceptance-checks`,
@@ -905,31 +935,31 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
 `wait-for-fixed-criterion-checks` (#4521) and `wait-for-release-checks`
 ([docs/queue.md](../docs/queue.md#the-external-pool)).
 
-- **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own
+- **Overriding.** A repo's `[step_pools]` entry wins over a default, and a workflow file's own
   `resource` wins over both. A repo whose tests need the simulator sets `verify-device = "simulator"`. To
   let a step run with no place at all, rename the step in an override; a step can't be given "no
-  pool" in `[resources]`.
+  pool" in `[step_pools]`.
 - **Not in the base files.** The defaults live in conductor (0.37.3 or later, and 0.42.0 or later for
-  `external`), not in the `.wf` files, so that a repo's `[resources]` can still win. An older
+  `external`), not in the `.wf` files, so that a repo's `[step_pools]` can still win. An older
   conductor takes no such place,
   and no `min_conductor` raise is needed.
 - **The checks of verify.toml** ([What CI already ran](#what-ci-already-ran)) wait for CI in a
   step of their own (#4400, #4617): `wait-for-acceptance-checks`, `wait-for-fixed-checks`,
   `wait-for-approval-results` (ci-at-approval) and `wait-for-merged-results` (merge-prepared) are
   in `external`, and `acceptance-checks`, `fixed-checks`, `approval-checks` and `merged-checks`,
-  which run what is left without waiting, in `compute`. A repo's `[resources]` can move any of
+  which run what is left without waiting, in `compute`. A repo's `[step_pools]` can move any of
   them. The device checks those steps leave run in `merged-suites` and `fixed-suites`, which start
   only when one is left. So a repo with a simulator sets `merged-suites = "simulator"` and
   `fixed-suites = "simulator"`, and no other check holds the simulator.
 - **The unsplit steps of an older base:** a pipeline base older than 0.49.0 runs `approval-checks`
   and `merged-checks` without `SPLIT`, and they wait for CI in the same step. A step of those names
   gets its default `compute` place only when it sets `SPLIT = "run"`, so these hold no place under
-  a newer conductor, as before. A repo's `[resources]` entry for either still wins, on both shapes.
+  a newer conductor, as before. A repo's `[step_pools]` entry for either still wins, on both shapes.
 - **An older conductor with this base** runs the split steps with no place, as above. Its
   `pr-body` doesn't know `wait-for-approval-results`, so when CI left nothing for `approval-checks`
   to run, `## Verification` shows verify's section instead of the approval's table until conductor
   is upgraded. Nothing else changes, and no `min_conductor` raise is needed.
-- **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
+- **Checks.** `conductor workflow validate` warns only about the repo's own `[step_pools]` names: a
   repo without those steps gets no warning for the defaults.
 
 ## More script extensions: `[scripts] extensions`
@@ -1825,7 +1855,7 @@ HEAD, and the call passes the same fixed set of values as inputs:
   `quick-fix-pr`'s call of `verify-at-approval-review` it is named `hook-context-device` (#4117).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`, and
-  so has one whose fixes passed the [quick check](#a-quick-check-after-a-review-fix-after_review):
+  so has one whose fixes passed the [quick check](#a-quick-check-after-a-review-fix-checks_after_review):
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
   level, followed by the call's summary entry: `iterate-pr`'s reviews run in `review-pr`, two
   levels below `ticket-to-pr`, so `hook-context` reads them through `iterate-pr`'s final
@@ -1971,7 +2001,7 @@ A pattern without a leading `**/` matches from the repo root only. `conductor pi
 --glob` applies the same rule, so a hook can use it to test a glob against a list of paths
 ([`conductor pipeline changed`](#reviewers-triggered-by-paths-reviewreviewers)).
 
-`[[queue.hold_merge]] base` and `[[queue.finish_on_approve]] base` are globs over a branch name,
+`[[queue.hold_merge]] base_branch` and `[[queue.finish_on_approve]] base_branch` are globs over a branch name,
 not a path, and have their own rule: there `*` also matches `/` ([PRs a person
 merges](#prs-a-person-merges-queue-hold_merge), [finishing without
 merging](#finishing-without-merging-queue-finish_on_approve)).
@@ -1995,8 +2025,8 @@ templates = "path/to/templates" # default: none. Adds --templates (validates the
                                 # conductor binary; the flag takes no path) and makes changes under the
                                 # directory trigger validate and smokes
 
-after_review = "quick"          # default: "full"; conductor 0.44.0+. After a review fix or a base merge
-                                # run a quick check here and leave the full tests to CI (below)
+checks_after_review = "quick"   # default: "full"; conductor 0.49.0+. After a review fix or a base
+                                # merge run a quick check here and leave the full tests to CI (below)
 
 [prebuild]                      # analyze-lint only: run `command` (bash -c) when `creates` is missing
 command = "cd web && npm run build"
@@ -2019,9 +2049,10 @@ analyze-ux = ["repo=my-repo"]
 [review]                        # detect-file-types.sh only
 code_extensions = ["swift", "py"] # default: rs ts tsx js css. Extensions without the dot; replaces the default
 code_names = ["Package.resolved"] # default: the root Cargo.toml and Cargo.lock. Exact file names, any directory
-detect_diff = "full"            # default: "scope". "full" decides from the PR's full diff on every review
+pick_reviewers_from = "full-diff" # default: "review-scope". "full-diff" decides from the PR's full diff
+                                # on every review
 include_conductor = true        # default: false. Classify .conductor/ files like any others, in either mode
-# code = "all-except"           # default: "listed" (the two lists above). Deny-list mode (base 0.27.2+):
+# files_are_code = "unless-listed" # default: "if-listed" (the two lists above). Deny-list mode:
 # not_code_extensions = ["md"]  #   every file is code unless these extensions or globs exclude it;
 # not_code_globs = ["docs/**"]  #   can't be combined with code_extensions or code_names. Path globs (below)
 
@@ -2118,14 +2149,14 @@ combining one with `[commands]` is an error naming the key. `conductor`, `templa
 `[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
 above exactly; the only commands that run on top of cargo are the `[[test_when]]` suites below.
 
-#### A quick check after a review fix: `after_review`
+#### A quick check after a review fix: `checks_after_review`
 
-With `after_review = "quick"` (#4367, conductor 0.44.0 or later) CI is the full test run after a
+With `checks_after_review = "quick"` (#4367, conductor 0.49.0 or later) CI is the full test run after a
 review fix and after a base merge, and the machine runs only a quick check. The default, `"full"`,
 runs the full verify each time, as before. `ticket-to-pr`'s first verify is always the full one.
 
 - **It needs CI that reports.** `verify-config` and `conductor workflow validate` refuse `"quick"`
-  when the repo's CI doesn't run on its PRs (`[ci] pr_checks = false` in `pipeline.toml`), or when no
+  when the repo's CI doesn't run on its PRs (`[ci] runs_on_prs = false` in `pipeline.toml`), or when no
   workflow under `.github/workflows` has a [`ran:` step](#what-ci-already-ran).
 - **After a review fix** `iterate-pr` runs `quick-check`: the test targets compile, `cargo fmt`,
   clippy, the tests near the fix, and the rerun of the tests the fix changed. It then pushes, and the
@@ -2254,7 +2285,7 @@ the matching suites on the merged head itself (#3980):
   After `merge-prepared`'s base merge it ends with `prepare_again`
   (`failed_after_base`), with no fix attempt there: the PR is prepared again. A config error
   fails the step.
-- **With [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review)** (#4367)
+- **With [`checks_after_review = "quick"`](#a-quick-check-after-a-review-fix-checks_after_review)** (#4367)
   `merge-prepared` runs neither `merged-base-suites` nor `verify`. It runs the build stage
   (`verify-build`), waits for CI, and then runs what CI has no result for with
   `acceptance-checks.sh`: `wait-for-merged-results` waits for CI's results and `merged-checks` runs
@@ -2279,7 +2310,7 @@ agent gets the results instead of running suites itself (#4364). The steps are
 `wait-for-fixed-checks` and `fixed-checks` after a fix (#4400): the first reads verify's record
 and waits for CI, the second runs what is left with what the first gathered, and is skipped when
 nothing is. With
-[`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) the same script runs as
+[`checks_after_review = "quick"`](#a-quick-check-after-a-review-fix-checks_after_review) the same script runs as
 `wait-for-approval-results` and `approval-checks` in `ci-at-approval` and as
 `wait-for-merged-results` and `merged-checks` in `merge-prepared` (#4617), split the same way, where
 it starts no agent and posts nothing itself. It needs conductor 0.44.0 or later.
@@ -2298,7 +2329,7 @@ brought in.
   the PR can't be read.
 - **Device checks** (the `device` stage) run in a step of their own, `merged-suites` (`fixed-suites`
   after a fix), which starts only when one is left
-  ([A pool for a script step](#a-pool-for-a-script-step-resources)).
+  ([A pool for a script step](#a-pool-for-a-script-step-step_pools)).
 - **A failure** starts no agent. It is posted on the PR as a failed verification that names the
   failing tests. With `auto_fix` on, the run makes its one fix attempt ([One fix after a failed
   verification](../docs/workflow/verify-and-merge.md#one-fix-after-a-failed-verification));
@@ -2778,7 +2809,7 @@ allowed, `.swift` and `*.swift` are errors) and match the end of the path, case-
 array means none. The config doesn't change the other rules: `*.sh` outside `docs/` and
 everything under `.githooks/` are always code, `.github/workflows/*` and
 `.github/actions/*/action.yml` files get only the security review, and `.conductor/` (unless
-`include_conductor`), `docs/`, the rest of `.github/` and root `*.md` files are never code. With `detect_diff = "full"`, an
+`include_conductor`), `docs/`, the rest of `.github/` and root `*.md` files are never code. With `pick_reviewers_from = "full-diff"`, an
 incremental review (`scope = incremental`) still decides from the whole PR diff, so a review
 after a docs-only push runs the code reviewers again: more reviewer runs, in exchange for not
 skipping them when the code changed earlier in the PR. Only `detect-file-types.sh` reads it;
@@ -2799,7 +2830,7 @@ file counts as changed and the notice gives the reason.
 default mode, by the deny lists in deny-list mode. Without it, only `*.sh` files under
 `.conductor/` count as code.
 
-`code = "all-except"` (#3664, base 0.27.2 or later; an older base rejects the keys as unknown)
+`files_are_code = "unless-listed"` (#3664)
 turns the classification around for a repo where almost every file is code. Every changed file
 is code unless it ends in `.<ext>` for an entry of `not_code_extensions` (extensions without the
 dot, as for `code_extensions`) or matches a `not_code_globs` pattern. A deny always wins, over
@@ -2824,14 +2855,14 @@ match more in these cases:
 - Brackets are now literal: `app/[id]/**` now matches the files under the folder named `[id]`.
 
 `not_code_*` without
-`code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
+`files_are_code = "unless-listed"`, or `code_extensions` / `code_names` with it, is a config error, which
 runs the code reviewers on the full diff and names the error. A downstream iOS repo's config:
 
 ```toml
 [review]
-code = "all-except"
+files_are_code = "unless-listed"
 include_conductor = true
-detect_diff = "full"
+pick_reviewers_from = "full-diff"
 not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
 not_code_globs = ["docs/**", "**/*.xcassets/**"]
 ```
@@ -3474,7 +3505,7 @@ below. A child sees only the inputs it is passed and the host variables
 |---|---|---|
 | `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117), `early_device` (boolean: ticket-to-pr passes `"true"` for its first verify, #4470) |
 | `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
-| `ci-at-approval` | `iterate-pr`, instead of `verify-at-approval` with [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) (#4367) | `ci_fix_rounds` (the CI fixes the run already made) and the `hook_*` caller values |
+| `ci-at-approval` | `iterate-pr`, instead of `verify-at-approval` with [`checks_after_review = "quick"`](#a-quick-check-after-a-review-fix-checks_after_review) (#4367) | `ci_fix_rounds` (the CI fixes the run already made) and the `hook_*` caller values |
 | `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |
 | `lint-fix` | `iterate-pr`, after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
@@ -3862,7 +3893,7 @@ the `check_results` that `wait-for-release-checks` puts in its output:
 | **Checks:** Not read in this run; look at the PR. | There is no `check_results`: a dry run, or a repo's own older copy of `wait-for-pr-checks.sh`. |
 
 The prompt is written once, so it doesn't show a check that fails while the gate waits for an
-answer. A repo with no checks, or with [`[ci] pr_checks = false`](#prs-that-run-no-ci), waits no
+answer. A repo with no checks, or with [`[ci] runs_on_prs = false`](#prs-that-run-no-ci), waits no
 longer than it would for the required checks alone.
 
 ### Hooks

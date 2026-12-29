@@ -93,7 +93,7 @@ crates = ["core", "cli"]'; do
   new_repo "$config"
   fix core/src/m.rs
   quick
-  assert_full "after_review isn't \"quick\""
+  assert_full "checks_after_review isn't \"quick\""
   assert_nothing_ran
 done
 
@@ -258,6 +258,29 @@ run_script after-base-mode.sh
 assert_exit 0
 assert_no_markers
 assert_jq '.ci_after_base == "false"'
+
+case_begin "approval-mode, after-base-mode and the quick check follow checks_after_review as after_review (#4605)"
+new_repo "${QUICK/after_review/checks_after_review}"
+case "$(cat .conductor/verify.toml)" in "checks_after_review = \"quick\""*) ;; *) fail "the config: $(cat .conductor/verify.toml)" ;; esac
+run_script approval-mode.sh PRIOR_CONTEXTS='[{"step":"fix-ci-failures"}]'
+assert_exit 0
+assert_marker ci_at_approval
+assert_context_contains "checks_after_review is quick"
+run_script after-base-mode.sh
+assert_exit 0
+assert_marker ci_after_base
+fix core/src/m.rs
+quick
+assert_exit 0
+assert_jq '.mode == "quick"'
+new_repo 'checks_after_review = "full"
+crates = ["core", "cli"]'
+run_script approval-mode.sh PRIOR_CONTEXTS='[]'
+assert_exit 0
+assert_no_markers
+run_script after-base-mode.sh
+assert_exit 0
+assert_no_markers
 
 case_begin "the modes on a conductor that can't read the setting: as without it, with a warning"
 new_repo

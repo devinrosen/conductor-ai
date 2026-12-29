@@ -199,7 +199,7 @@ toml=$(scratch_dir)/pipeline.toml
 cat > "$toml" <<'EOF'
 base = "0.32.0"
 [ci]
-pr_checks = false
+runs_on_prs = false
 [release]
 milestone = "v{version}"   # a comment
 merge_method = 'squash'

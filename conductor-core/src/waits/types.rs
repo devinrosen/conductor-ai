@@ -321,11 +321,11 @@ pub enum ResourceWait {
     /// The usage window is full until it resets.
     Usage { resets_at: String },
     /// A place in a pool of the queue frees up: a slot for the run's next agent step, or a place
-    /// in a pool that the repo's `[resources]` name for a script step (#4094).
+    /// in a pool that the repo's `[step_pools]` name for a script step (#4094).
     Slot {
         /// The gate in `answered_gate` when there is one, else the step in `step`.
         after_step: String,
-        /// The pool: `agent`, or the one `[resources]` names.
+        /// The pool: `agent`, or the one `[step_pools]` names.
         #[serde(default)]
         pool: String,
         /// The step that waits for the place.

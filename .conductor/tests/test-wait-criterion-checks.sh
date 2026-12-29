@@ -257,7 +257,7 @@ case_begin "Fixture: max_check_wait is read from the base branch; invalid means 
 origin=$(scratch_repo)
 work=$(scratch_dir)
 setting() { # VALUE — commit [acceptance] max_check_wait = VALUE on origin's main
-  commit_file "$origin" .conductor/pipeline.toml "$(printf 'base = "0.49.0"\n\n[ci]\npr_checks = true\nmax_check_wait = "9h"\n\n[acceptance] # the check\nmax_check_wait = %s # a comment\n' "$1")" "setting $1"
+  commit_file "$origin" .conductor/pipeline.toml "$(printf 'base = "0.49.0"\n\n[ci]\nruns_on_prs = true\nmax_check_wait = "9h"\n\n[acceptance] # the check\nmax_check_wait = %s # a comment\n' "$1")" "setting $1"
 }
 setting '"0s"'
 rm -rf "$work" && git clone -q "$origin" "$work"
