@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result};
 
 /// The kinds of gate a mode may let an agent answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GateKind {
@@ -192,20 +195,28 @@ impl Limits {
 
 /// A table of keys, each optional: `[queue.watch_modes.<name>]` in config.toml, or `[queue.agent]`
 /// in a repo's pipeline.toml. A key left out keeps the value it is laid over.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModeOverride {
+    /// Whether an agent may let a held item go on (`queue recheck`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_holds: Option<bool>,
+    /// The kinds of gate an agent may approve or reject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_gates: Option<Vec<GateKind>>,
+    /// Whether an agent may start a failed item again (`queue retry`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<bool>,
+    /// How many `queue fixing` marks an agent may set on an item since it was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_attempts: Option<u32>,
+    /// The longest a mark an agent sets lasts, in hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_hours: Option<u32>,
+    /// The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap
+    /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
     pub cost_cap_usd: Option<f64>,
 }
 
@@ -214,7 +225,7 @@ impl Eq for ModeOverride {}
 
 /// What a person is told of while a mode is in force (#4473): `notify` in
 /// `[queue.watch_modes.<name>]`, a key of the machine's modes only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyMode {
@@ -254,20 +265,28 @@ impl fmt::Display for NotifyMode {
 
 /// `[queue.watch_modes.<name>]` in config.toml: the keys of a [`ModeOverride`], and `notify`,
 /// which a repo's `[queue.agent]` doesn't have (#4473).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WatchModeTable {
+    /// Whether an agent may let a held item go on (`queue recheck`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_holds: Option<bool>,
+    /// The kinds of gate an agent may approve or reject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_gates: Option<Vec<GateKind>>,
+    /// Whether an agent may start a failed item again (`queue retry`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<bool>,
+    /// How many `queue fixing` marks an agent may set on an item since it was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_attempts: Option<u32>,
+    /// The longest a mark an agent sets lasts, in hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_hours: Option<u32>,
+    /// The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap
+    /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
     pub cost_cap_usd: Option<f64>,
     /// What a person is told of while the mode is in force; `unhandled` when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

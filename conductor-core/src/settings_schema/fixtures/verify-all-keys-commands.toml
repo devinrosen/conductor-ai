@@ -1,0 +1,14 @@
+# Every command-mode key of .conductor/verify.toml, with [review]'s deny list, for
+# settings_schema's tests. See verify-all-keys-cargo.toml.
+[commands]
+build = { run = "make build", reader = "cargo", timeout = "20m" }
+test = ["make test", { run = "go test ./...", reader = "exit-code", timeout = "10m" }]
+lint = ["make lint", { run = "make vet", reader = "exit-code", timeout = "5m" }]
+fix = ["make fmt"]
+device = [{ run = "make ui-test", reader = "nextest", timeout = 900 }]
+device_paths = ["ui/**"]
+
+[review]
+files_are_code = "unless-listed"
+not_code_extensions = ["md"]
+not_code_globs = ["docs/**"]

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use runkon_flow::dsl::ScriptExtensions;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::cache_ttl::CacheTtl;
 use super::queue_config::{parse_duration, QueueConfig};
@@ -18,9 +19,15 @@ use crate::error::{ConductorError, Result};
 /// Path of the pin file relative to a repo root.
 pub const PIN_FILE: &str = ".conductor/pipeline.toml";
 
-#[derive(Debug, Deserialize)]
+/// `.conductor/pipeline.toml`: the pipeline base version a repo pins, and the repo's pipeline
+/// settings. Every table is optional; `base` is required unless the file has a settings table.
+/// Its JSON Schema (`settings_schema`) is made from this type.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct PipelineConfig {
+pub(crate) struct PipelineConfig {
+    /// The pipeline base version the repo pins, `X.Y.Z` (digits only), such as `"0.48.0"`.
+    /// `conductor pipeline bump` moves it. Required unless the file has a settings table.
+    #[schemars(regex(pattern = r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$"))]
     base: Option<String>,
     /// Per-agent model overrides: agent name → model (#3646). The keys are agent names, so
     /// any key is allowed inside the table.
@@ -56,7 +63,7 @@ struct PipelineConfig {
 }
 
 /// `[scripts]` in `pipeline.toml` (#4162).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScriptsConfig {
     /// `[scripts] extensions`: endings added to runkon's default list, without the dot.
@@ -86,12 +93,13 @@ impl PipelineConfig {
 /// workflow reads. The scripts read the table from the release branch
 /// (`lib-release-config.sh`); conductor parses it here so that a bad value or an unknown key
 /// is refused like any other `pipeline.toml` error.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseConfig {
     /// `[release] milestone`: the GitHub milestone title whose issues must all be closed, with
     /// `{version}` replaced by the release's version. Unset means `"{version}"`; `""` skips the
     /// milestone check (a repo that tracks releases elsewhere, such as Jira).
+    #[schemars(extend("default" = "{version}"))]
     pub milestone: Option<String>,
     /// `[release] merge_method`: how the base `release-merge` merges the release PR.
     #[serde(default)]
@@ -106,7 +114,8 @@ pub struct ReleaseConfig {
     /// `[release] tag`: the tag a release ships with, with `{version}` replaced. Unset means
     /// `"v{version}"`. The queue reads it from the repo's registered checkout to tell that a
     /// release has shipped (#4476); a repo that tags per crate names one crate's tag, such as
-    /// `"runkon-flow-v{version}"`.
+    /// `"runkon-flow-v{version}"`. It must contain `{version}`, a rule the reader checks.
+    #[schemars(extend("default" = "v{version}"))]
     pub tag: Option<String>,
 }
 
@@ -151,12 +160,14 @@ fn validate_release_tag(tag: &str) -> std::result::Result<(), String> {
 /// `[acceptance]` in `pipeline.toml` (#4521). `wait-criterion-checks.sh` reads it from the PR's
 /// base branch; conductor parses it here so that a bad value or an unknown key is refused like
 /// any other `pipeline.toml` error.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceConfig {
     /// `[acceptance] max_check_wait`: how long, in all, the acceptance check waits for the GitHub
     /// checks its criteria depend on (a criterion `needs_check`), as `"30m"`. Unset means
     /// [`DEFAULT_MAX_CHECK_WAIT`]; `"0s"` doesn't wait, so each such criterion asks a person.
+    /// At most `"45m"`, a rule the reader checks.
+    #[schemars(extend("default" = "30m"), regex(pattern = r"^[0-9]+[smh]$"))]
     pub max_check_wait: Option<String>,
 }
 
@@ -198,17 +209,20 @@ impl AcceptanceConfig {
 }
 
 /// `[release] merge_method`: rebase (the default), squash or merge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleaseMergeMethod {
+    /// Rebase the release branch onto the base: each commit lands as it is.
     #[default]
     Rebase,
+    /// One squashed commit.
     Squash,
+    /// A merge commit.
     Merge,
 }
 
 /// `[ci]` in `pipeline.toml` (#3812).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CiConfig {
     /// `[ci] runs_on_prs`: whether checks run on the repo's PRs. `true`, the default, makes
@@ -228,7 +242,7 @@ impl Default for CiConfig {
 }
 
 /// `[pr_body]` in `pipeline.toml`: the PR description the pipeline writes.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrBodyConfig {
     /// `[pr_body] workflow_diagrams`: whether the PR description gets a `## Workflow
@@ -249,7 +263,7 @@ impl Default for PrBodyConfig {
 }
 
 /// `[agents]` in `pipeline.toml` (#3729).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
     /// `[agents] isolate`: launch agent runs without the user's MCP servers, user plugins,
@@ -277,10 +291,11 @@ impl Default for AgentsConfig {
 }
 
 /// `[review]` in `pipeline.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewConfig {
-    /// How `submit-review.sh` posts the review.
+    /// `[review] delivery`: how `submit-review.sh` posts the review, `review` (the default) or
+    /// `comment`.
     #[serde(default)]
     pub delivery: ReviewDelivery,
     /// `[review] warnings_block`: whether warning findings block approval (#3722). `true`, the
@@ -297,6 +312,19 @@ pub struct ReviewConfig {
     /// `hook-reviewers` workflow (#3899).
     #[serde(default)]
     pub reviewers: Vec<DeclaredReviewer>,
+    /// `[review] skipped_reviewers`: whether the review body has the "Skipped reviewers" section
+    /// and the partial / Incomplete heading (#3665). `true` when unset. `submit-review.sh` reads
+    /// it; conductor only accepts it. A TOML bool.
+    #[schemars(extend("default" = true))]
+    pub skipped_reviewers: Option<bool>,
+    /// `[review] since_last_review`: whether the review body says how each blocking finding of the
+    /// previous round ended (#3665). `true` when unset. `submit-review.sh` reads it. A TOML bool.
+    #[schemars(extend("default" = true))]
+    pub since_last_review: Option<bool>,
+    /// `[review] coverage`: whether the review body has the `**Scope:**` line (#3665). `true` when
+    /// unset. `submit-review.sh` reads it. A TOML bool.
+    #[schemars(extend("default" = true))]
+    pub coverage: Option<bool>,
 }
 
 /// Written by hand: a derived `Default` would set `warnings_block` to `false`, and a
@@ -308,6 +336,9 @@ impl Default for ReviewConfig {
             warnings_block: true,
             rereview_after_conflict: RereviewAfterConflict::default(),
             reviewers: Vec::new(),
+            skipped_reviewers: None,
+            since_last_review: None,
+            coverage: None,
         }
     }
 }
@@ -319,17 +350,19 @@ fn default_true() -> bool {
 /// `[review] delivery`: a formal PR review (the default) or a marked PR issue comment, for a
 /// repo whose reviews are posted under the PR author's own identity, where GitHub refuses an
 /// approval or a change request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReviewDelivery {
+    /// A formal PR review, which approves or requests changes.
     #[default]
     Review,
+    /// A marked PR issue comment.
     Comment,
 }
 
 /// `[review] rereview_after_conflict`: the scope of the re-review after a base conflict was
 /// resolved (#4211), read by `check-pr-ready.sh` through `lib-review-delivery.sh`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RereviewAfterConflict {
     /// The resolution and the PR's files the base changed, since the last review.

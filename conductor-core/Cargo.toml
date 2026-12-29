@@ -13,6 +13,12 @@ path = "src/bin/check_query_plans.rs"
 required-features = ["test-helpers"]
 test = false
 
+# Writes docs/schemas/{pipeline,verify,config}.json (`settings_schema`).
+[[bin]]
+name = "gen-config-schemas"
+path = "src/bin/gen_config_schemas.rs"
+test = false
+
 [dependencies]
 runkon-flow = { version = "0.28.0-alpha", features = ["sqlite", "diagnostics"] }
 runkon-flow-executors = "0.28.0-alpha"
@@ -53,6 +59,8 @@ flate2 = "1"
 tar = "0.4"
 similar = "2"
 rust-embed = { version = "8", features = ["include-exclude"] }
+# The JSON Schemas of pipeline.toml, verify.toml and config.toml (`settings_schema`).
+schemars = "1"
 utoipa = { version = "5", optional = true }
 ctor = { version = "0.8", optional = true }
 # The query plan check (`db::query_plan`) and the recording of the SQL the tests run (`db::record`).
@@ -71,3 +79,6 @@ runkon-flow = { version = "0.28.0-alpha", features = ["test-utils"] }
 # from the tag of the runkon release the other crates are at.
 runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v0.28.0-alpha" }
 mockito = "0.32"
+# Validates the settings files against their JSON Schemas in `settings_schema`'s tests. No HTTP
+# or file resolver: the schemas reference only themselves.
+jsonschema = { version = "0.68", default-features = false }

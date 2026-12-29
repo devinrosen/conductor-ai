@@ -1,0 +1,167 @@
+# Every key of ~/.conductor/config.toml, for settings_schema's tests: it must fit the schema and
+# be read without an error, and every property of the schema must be in it. A key added to the
+# types that read the file goes here too. Deprecated keys need not be.
+[general]
+workspace_root = "/tmp/conductor-workspaces"
+sync_interval_minutes = 15
+auto_start_agent = "ask"
+agent_permission_mode = "skip-permissions"
+model = "claude-opus-5-5"
+inject_startup_context = true
+auto_use_suggested_model = false
+auto_cleanup_merged_branches = true
+stale_workflow_minutes = 60
+claude_config_dir = "~/.claude-personal"
+auto_resume_limit = 3
+keep_awake = true
+custom_models = ["my-model"]
+default_runtime = "claude"
+
+[defaults]
+default_branch = "main"
+worktree_prefix_feat = "feat-"
+worktree_prefix_fix = "fix-"
+
+[github.app]
+app_id = 123456
+client_id = "Iv23liXXXXXXXXXXXXXX"
+private_key_path = "~/.conductor/app.pem"
+
+[github.apps.developer]
+app_id = 654321
+client_id = "Iv23liYYYYYYYYYYYYYY"
+private_key_path = "~/.conductor/developer.pem"
+
+[notifications]
+enabled = true
+web_url = "https://conductor.example.ts.net"
+idle_after_secs = 180
+
+[notifications.workflows]
+on_success = false
+on_failure = true
+on_gate_human = true
+on_gate_ci = false
+on_gate_pr_review = true
+on_stale = true
+
+[notifications.session_idle]
+delay_secs = 30
+
+[notifications.apns]
+key_path = "/tmp/AuthKey.p8"
+key_id = "ABCDE12345"
+team_id = "TEAM123456"
+bundle_id = "com.example.conductor"
+
+[[notify.hooks]]
+on = "gate.waiting"
+run = "~/.conductor/hooks/notify.sh"
+url = "https://hooks.example.com/conductor"
+headers = { Authorization = "$CONDUCTOR_HOOK_TOKEN" }
+timeout_ms = 5000
+threshold_multiple = 2.0
+gate_pending_ms = 60000
+workflow = "ticket-to-pr"
+root_workflows_only = true
+repo = "conductor-ai"
+branch = "release/*"
+step = "approve"
+
+[agents]
+stall_threshold_secs = 300
+max_turns = 100
+enforce_turn_limit = true
+stuck_no_change_turns = 20
+
+[sessions]
+tmux_session = "work"
+opener_template = "Work on {{key}} ({{title}}). Read {{url}} first."
+resume_template = "Check where things stand and continue."
+
+[usage]
+probe = true
+probe_after_secs = 600
+enabled = true
+five_hour_max = 90.0
+seven_day_max = 95.0
+size_runs = 10
+default_run_cost_usd = 5.0
+default_run_minutes = 60
+auto_resume = false
+auto_resume_jitter_secs = 60
+auto_resume_max = 3
+
+[queue]
+max_concurrent = 1
+poll_secs = 10
+recheck_after_seconds = 90
+min_free_disk_gb = 20
+stall_margin = 2.0
+stall_floor_minutes = 10
+stall_window_days = 90
+stall_max_samples = 50
+stall_min_samples = 20
+stall_default_minutes = 45
+stall_repeat_minutes = 30
+agent_minutes = 15
+
+[queue.pools]
+gpu = 2
+
+[[queue.pool_assignments]]
+workflow = "review-pr"
+repo = "conductor-ai"
+runs = "queue"
+pool = "gpu"
+
+[queue.priority]
+merge = 0
+prepare = 1
+review = 2
+implement = 3
+max_wait = "30m"
+
+[queue.watch_modes.focus]
+answer_holds = true
+answer_gates = ["plan", "removed_tests"]
+retry = true
+fix_attempts = 1
+fix_hours = 2
+cost_cap_usd = 10.0
+notify = "all"
+
+[server]
+hosts = ["proxy.example.com"]
+tailscale_hosts = false
+slow_request_ms = 500
+
+[runtimes.gemini]
+type = "cli"
+binary = "gemini"
+args = ["-p", "{{prompt}}", "-m", "{{model}}"]
+prompt_via = "arg"
+default_model = "gemini-2.5-pro"
+result_field = "response"
+token_fields = "stats.tokens"
+api_key_env = "GEMINI_API_KEY"
+command = "my-agent.sh"
+prompt_env = "FLOW_PROMPT"
+env = { GEMINI_LOG = "1" }
+supported_models = ["gemini-2.5-pro"]
+
+[repos.conductor-ai]
+trust_hooks = true
+models = { implement = "claude-opus-5-5" }
+isolate_agents = false
+short_agent_cache = false
+queue_check = false
+start_during_merges = true
+ticket_prefixes = ["ABC"]
+
+[repos.conductor-ai.queue.priority]
+merge = 0
+prepare = 1
+review = 1
+implement = 2
+max_wait = "10m"

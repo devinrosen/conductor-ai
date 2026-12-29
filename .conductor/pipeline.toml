@@ -1,3 +1,4 @@
+#:schema ../docs/schemas/pipeline.json
 # conductor-ai's own pipeline settings. No `base`: conductor-ai is the pipeline base's source,
 # not a repo pinned to it. A settings table makes a file without `base` valid.
 

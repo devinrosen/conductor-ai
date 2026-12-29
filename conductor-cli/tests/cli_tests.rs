@@ -4067,6 +4067,69 @@ fn pipeline_schema_versions_prints_every_schema_and_opens_no_database() {
     assert_eq!(std::fs::read(&db).unwrap(), b"not a database");
 }
 
+/// `pipeline schema config` prints the committed schema of config.toml and reads no settings file
+/// (#4425): a config.toml holding an API key and a token leaves no trace in the output, and a
+/// broken one doesn't stop it.
+#[test]
+fn pipeline_schema_config_prints_the_schema_without_a_key_from_config_toml() {
+    let home = tempfile::tempdir().unwrap();
+    let secret = "sk-ant-api03-test-4425-SECRET";
+    let token = "Bearer hook-token-4425-SECRET";
+    write_fixture(
+        home.path(),
+        "config.toml",
+        format!(
+            "[runtimes.api]\ntype = \"api\"\napi_key_env = \"{secret}\"\n\n\
+             [[notify.hooks]]\non = \"*\"\nurl = \"https://hooks-4425-secret.example.net\"\n\
+             headers = {{ Authorization = \"{token}\" }}\n"
+        ),
+    );
+    let committed = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schemas/config.json"),
+    )
+    .unwrap();
+
+    let out = conductor_cmd(home.path())
+        .args(["pipeline", "schema", "config"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, committed);
+    for value in [secret, token, "hooks-4425-secret"] {
+        assert!(!stdout.contains(value), "the output holds {value}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(value));
+    }
+    assert!(!home.path().join("conductor.db").exists());
+
+    // A config.toml conductor can't read: the schema is printed all the same.
+    write_fixture(home.path(), "config.toml", "[general\nkeep_awake = ");
+    conductor_cmd(home.path())
+        .args(["pipeline", "schema", "config"])
+        .assert()
+        .success()
+        .stdout(committed);
+}
+
+/// Each of the three schemas is the committed one (#4425).
+#[test]
+fn pipeline_schema_prints_each_committed_schema() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schemas");
+    for file in ["pipeline", "verify", "config"] {
+        let committed = std::fs::read_to_string(dir.join(format!("{file}.json"))).unwrap();
+        conductor_cmd(home.path())
+            .args(["pipeline", "schema", file])
+            .assert()
+            .success()
+            .stdout(committed);
+    }
+    conductor_cmd(home.path())
+        .args(["pipeline", "schema", "quality-config"])
+        .assert()
+        .failure();
+}
+
 #[test]
 fn pipeline_verify_plan_prints_the_plan_from_paths() {
     let home = tempfile::tempdir().unwrap();

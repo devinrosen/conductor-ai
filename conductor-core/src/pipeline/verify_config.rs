@@ -68,6 +68,10 @@
 //! printed by `--format sh` and `--format json`, as the old ones, so that an older pipeline base
 //! reads them as before.
 //!
+//! The file's JSON Schema (#4425, `conductor pipeline schema verify`) comes from the types in
+//! [`schema_model`], not from this parser. A new key goes in `schema_model.rs` too, and in the
+//! all-keys fixture of `settings_schema`.
+//!
 //! TOML syntax errors (an unclosed array, a duplicate key or table, an unquoted value) carry
 //! the `toml` crate's message and the line it reports, which for an unclosed array is where
 //! the parser noticed rather than where the array opened.
@@ -81,6 +85,8 @@ use toml::Spanned;
 
 use super::queue_config::parse_duration;
 use super::setting_names::{self, Rename, SettingsFile};
+
+pub(crate) mod schema_model;
 
 /// The config file, relative to the repo or worktree root.
 pub const VERIFY_CONFIG_PATH: &str = ".conductor/verify.toml";

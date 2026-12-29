@@ -59,6 +59,7 @@ jobs:
               - 'plugin/**'
               - '.claude-plugin/**'
               - 'docs/api/**'
+              - 'docs/schemas/**'
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
@@ -67,8 +68,10 @@ jobs:
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
             # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364), and one of
-            # pipeline::verify_run reads merged-suites.sh (#4403).
+            # pipeline::verify_run reads merged-suites.sh (#4403). settings_schema's test fails when
+            # the committed docs/schemas/ are out of date (#4425).
             core:
+              - 'docs/schemas/**'
               - '.conductor/scripts/merged-suites.sh'
               - '.github/workflows/ci.yml'
               - '.config/**'
@@ -295,8 +298,8 @@ jobs:
       matrix:
         partition: [1, 2, 3]
     steps:
-      # Tests read workspace files (docs/api, docs/cli, templates, .config/nextest.toml), so the
-      # archive runs against a checkout of the same commit.
+      # Tests read workspace files (docs/api, docs/cli, docs/schemas, templates,
+      # .config/nextest.toml), so the archive runs against a checkout of the same commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust version
         run: rustc --version

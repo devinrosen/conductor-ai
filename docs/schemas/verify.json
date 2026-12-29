@@ -1,0 +1,925 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "after_review",
+          "checks_after_review"
+        ]
+      }
+    }
+  ],
+  "definitions": {
+    "Acceptance": {
+      "additionalProperties": false,
+      "description": "`[acceptance]`.",
+      "properties": {
+        "probe_copy": {
+          "description": "Build output cloned into a probe worktree, such as `[\"target\"]`: repo-relative paths, with\nno `..`, globs or `.git`. Default: none.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ChecksAfterReview": {
+      "description": "`checks_after_review`.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "The full verify, as after any change.",
+          "type": "string"
+        },
+        {
+          "const": "quick",
+          "description": "A quick check, and the full tests in CI.",
+          "type": "string"
+        }
+      ]
+    },
+    "Code": {
+      "description": "`[review] code`, the old name and values of `files_are_code`.",
+      "oneOf": [
+        {
+          "const": "listed",
+          "description": "Old value of `\"if-listed\"`.",
+          "type": "string"
+        },
+        {
+          "const": "all-except",
+          "description": "Old value of `\"unless-listed\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Command": {
+      "anyOf": [
+        {
+          "description": "The command, run with `bash -c`.",
+          "type": "string"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CommandTable"
+            }
+          ],
+          "description": "The command, how its output is read and how long it may run."
+        }
+      ],
+      "description": "A `[commands]` command: a string, or an inline table `{ run, reader, timeout }`."
+    },
+    "CommandTable": {
+      "additionalProperties": false,
+      "description": "A `[commands]` command written as an inline table.",
+      "properties": {
+        "reader": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Reader"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How verify reads the output; `exit-code` for a configured command when unset."
+        },
+        "run": {
+          "description": "The command, run with `bash -c`.",
+          "type": "string"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]+[smh]$",
+              "type": "string"
+            },
+            {
+              "maximum": 86400,
+              "minimum": 1,
+              "type": "integer"
+            }
+          ],
+          "description": "How long the command may run: a duration from `\"1s\"` to `\"24h\"`, such as `\"10m\"`, or a\nwhole number of seconds. Wins over `[stages] timeout`."
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "Commands": {
+      "additionalProperties": false,
+      "description": "`[commands]`: command mode. Every key is optional; a command must not be empty.",
+      "properties": {
+        "build": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Command"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The build, check `build`: one command."
+        },
+        "device": {
+          "description": "Checks that need something scarce, such as a simulator, each checked as\n`device: <command>`.",
+          "items": {
+            "$ref": "#/definitions/Command"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "device_paths": {
+          "description": "The globs, on the repo-relative path, of the code the `device` commands cover. Not empty,\nand only with a `device` command, a rule the reader checks. conductor 0.49.0+.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "fix": {
+          "description": "The commands fmt-fix runs in order; it commits the tracked files they change.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "lint": {
+          "description": "The lints, each checked as `lint: <command>`, run by analyze-lint instead of clippy.",
+          "items": {
+            "$ref": "#/definitions/Command"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "test": {
+          "description": "The tests, each checked as `test: <command>`.",
+          "items": {
+            "$ref": "#/definitions/Command"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DetectDiff": {
+      "description": "`[review] detect_diff`, the old name and values of `pick_reviewers_from`.",
+      "oneOf": [
+        {
+          "const": "scope",
+          "description": "Old value of `\"review-scope\"`.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Old value of `\"full-diff\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "FilesAreCode": {
+      "description": "`[review] files_are_code`.",
+      "oneOf": [
+        {
+          "const": "if-listed",
+          "description": "Only the listed extensions and names are code.",
+          "type": "string"
+        },
+        {
+          "const": "unless-listed",
+          "description": "Every file is code unless the deny lists exclude it.",
+          "type": "string"
+        }
+      ]
+    },
+    "Fix": {
+      "additionalProperties": false,
+      "description": "`[fix]`.",
+      "properties": {
+        "run_checks": {
+          "default": true,
+          "description": "`false`: fix-verify runs no build, lint or test command. Default `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Flaky": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "budget_secs",
+              "budget"
+            ]
+          }
+        }
+      ],
+      "description": "`[flaky]`.",
+      "properties": {
+        "budget": {
+          "default": "120s",
+          "description": "No new rerun starts after this: a duration from `\"0s\"` to `\"24h\"`. Default `\"120s\"`.\n`VERIFY_RERUN_BUDGET` (seconds) wins. conductor 0.49.0+.",
+          "pattern": "^[0-9]+[smh]$",
+          "type": "string"
+        },
+        "budget_secs": {
+          "deprecated": true,
+          "description": "Old name of `budget`, a whole number of seconds from 0 to 86400; still read. Don't set\nboth.",
+          "format": "uint32",
+          "maximum": 86400,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the rerun runs. Default `true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_tests": {
+          "default": 50,
+          "description": "More changed tests than this skips the rerun, 0 to 100000. Default 50.\n`VERIFY_RERUN_MAX_TESTS` wins.",
+          "format": "uint32",
+          "maximum": 100000,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reruns": {
+          "default": 5,
+          "description": "How many times each changed test reruns, 1 to 100. Default 5. `VERIFY_RERUNS` wins.",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Output": {
+      "additionalProperties": false,
+      "description": "`[output]`.",
+      "properties": {
+        "context_chars": {
+          "default": 6000,
+          "description": "The FAIL part of the context is cut to this many characters, 1 to 1000000. Default 6000.",
+          "format": "uint32",
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_failures": {
+          "default": 200,
+          "description": "`failures` keeps this many, 1 to 1000000; `failure_count` counts them all. Default 200.",
+          "format": "uint32",
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PickReviewersFrom": {
+      "description": "`[review] pick_reviewers_from`.",
+      "oneOf": [
+        {
+          "const": "review-scope",
+          "description": "The changes since the last review.",
+          "type": "string"
+        },
+        {
+          "const": "full-diff",
+          "description": "The PR's full diff.",
+          "type": "string"
+        }
+      ]
+    },
+    "Prebuild": {
+      "additionalProperties": false,
+      "description": "`[prebuild]`.",
+      "properties": {
+        "command": {
+          "description": "The command, run with `bash -c`, such as `\"cd web && npm run build\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "crates": {
+          "description": "The crates that need the pre-build.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "creates": {
+          "description": "The path the command creates; the crates below are skipped (or `--exclude`d) while it is\nmissing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires_tool": {
+          "description": "Skip the pre-build when this tool is not on `PATH`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Reader": {
+      "description": "How verify reads a command's output.",
+      "oneOf": [
+        {
+          "const": "nextest",
+          "description": "cargo-nextest's statuses, `Summary` line, LEAK lines and panics.",
+          "type": "string"
+        },
+        {
+          "const": "cargo",
+          "description": "rustc and clippy `error:` headers with their locations.",
+          "type": "string"
+        },
+        {
+          "const": "exit-code",
+          "description": "The exit code, the error-like lines and the failing test names a runner printed.",
+          "type": "string"
+        }
+      ]
+    },
+    "Review": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "code",
+              "files_are_code"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "detect_diff",
+              "pick_reviewers_from"
+            ]
+          }
+        }
+      ],
+      "description": "`[review]`. Two modes: the allow list (`files_are_code = \"if-listed\"`, the default) with\n`code_extensions` and `code_names`, or the deny list (`files_are_code = \"unless-listed\"`) with\n`not_code_extensions` and `not_code_globs`. Keys of the other mode are an error the reader\nreports.",
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Code"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "deprecated": true,
+          "description": "Old name of `files_are_code`, with the old values `\"listed\"` and `\"all-except\"`; still\nread. Don't set both."
+        },
+        "code_extensions": {
+          "description": "Allow list: the extensions, without the dot, that count as code. Replaces the default\n(rs ts tsx js css).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "code_names": {
+          "description": "Allow list: exact file names, in any directory, that count as code. Default: the root\nCargo.toml and Cargo.lock.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "detect_diff": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DetectDiff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "deprecated": true,
+          "description": "Old name of `pick_reviewers_from`, with the old values `\"scope\"` and `\"full\"`; still read.\nDon't set both."
+        },
+        "files_are_code": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FilesAreCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "if-listed",
+          "description": "`\"if-listed\"` (the default): only the listed extensions and names are code;\n`\"unless-listed\"`: every file is code unless `not_code_extensions` or `not_code_globs`\nexclude it."
+        },
+        "include_conductor": {
+          "default": false,
+          "description": "Classify `.conductor/` files like any others, in either mode. Default `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "not_code_extensions": {
+          "description": "Deny list (`files_are_code = \"unless-listed\"`): extensions, without the dot, that are not\ncode.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "not_code_globs": {
+          "description": "Deny list (`files_are_code = \"unless-listed\"`): globs on the repo-relative path that are\nnot code.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "pick_reviewers_from": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PickReviewersFrom"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "review-scope",
+          "description": "Which diff picks the reviewers: `\"review-scope\"` (the default) or `\"full-diff\"`, the PR's\nfull diff on every review."
+        }
+      },
+      "type": "object"
+    },
+    "StageName": {
+      "description": "A stage of verify.",
+      "oneOf": [
+        {
+          "const": "lint",
+          "description": "fmt and clippy, or the `lint` commands.",
+          "type": "string"
+        },
+        {
+          "const": "build",
+          "description": "The build, the test targets' compile, pending snapshots and workflow validation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "The tests, the flaky rerun, the script tests, the smokes and `[[test_when]]` suites.",
+          "type": "string"
+        },
+        {
+          "const": "device",
+          "description": "The `device` commands and `[[test_when]]` entries with `stage = \"device\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Stages": {
+      "additionalProperties": false,
+      "description": "`[stages]`.",
+      "properties": {
+        "order": {
+          "default": [
+            "build",
+            "lint",
+            "test",
+            "device"
+          ],
+          "description": "The order a run of every stage takes: each of the four stages once. Default\n`[\"build\", \"lint\", \"test\", \"device\"]`.",
+          "items": {
+            "$ref": "#/definitions/StageName"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]+[smh]$",
+              "type": "string"
+            },
+            {
+              "maximum": 86400,
+              "minimum": 1,
+              "type": "integer"
+            }
+          ],
+          "description": "How long every command may run before it is ended: a duration from `\"1s\"` to `\"24h\"`,\nsuch as `\"30m\"`, or a whole number of seconds. Default: none."
+        }
+      },
+      "type": "object"
+    },
+    "TestPattern": {
+      "additionalProperties": false,
+      "description": "A `[[test_pattern]]` entry.",
+      "properties": {
+        "paths": {
+          "description": "Globs on the repo-relative path: the files the pattern applies to. Not empty.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "pattern": {
+          "description": "A one-line regex whose first capture group is the test name. The reader checks that it\ncompiles and has a capture group.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "paths",
+        "pattern"
+      ],
+      "type": "object"
+    },
+    "TestWhen": {
+      "additionalProperties": false,
+      "description": "A `[[test_when]]` entry.",
+      "properties": {
+        "paths": {
+          "description": "Globs on the repo-relative path; a change to a match runs the suite. Not empty.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "reader": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Reader"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How verify reads the output."
+        },
+        "repeat": {
+          "default": 1,
+          "description": "How many times the command runs, 1 to 100. Default 1.",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run": {
+          "description": "The command, run with `bash -c` from the repo root. Not blank.",
+          "type": "string"
+        },
+        "run_early": {
+          "description": "The smaller command `ticket-to-pr`'s first verify runs in place of `run`. Only with\n`stage = \"device\"`, a rule the reader checks.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestWhenStage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "test",
+          "description": "The stage the suite runs in, `\"test\"` (the default) or `\"device\"`."
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]+[smh]$",
+              "type": "string"
+            },
+            {
+              "maximum": 86400,
+              "minimum": 1,
+              "type": "integer"
+            }
+          ],
+          "description": "How long the command may run: a duration from `\"1s\"` to `\"24h\"`, such as `\"10m\"`, or a\nwhole number of seconds. Wins over `[stages] timeout`."
+        }
+      },
+      "required": [
+        "paths",
+        "run"
+      ],
+      "type": "object"
+    },
+    "TestWhenStage": {
+      "description": "The stage of a `[[test_when]]` entry.",
+      "oneOf": [
+        {
+          "const": "test",
+          "description": "The test stage.",
+          "type": "string"
+        },
+        {
+          "const": "device",
+          "description": "The device stage, for a check that needs something scarce.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`.conductor/verify.toml`: the per-repo settings of the pipeline's verify, lint, smoke and\ndetect scripts. Every key is optional; without the file the scripts check the cargo\nworkspace members with the installed `conductor` and no templates.\n\nTwo modes: cargo (the default) and command mode, chosen by a `[commands]` table. `crates`,\n`clippy_args`, `[prebuild]`, `[features]`, `[path_crates]` and `[path_tests]` are cargo-only,\nand combining one with `[commands]` is an error `conductor` reports when it reads the file;\nthe other keys apply in both modes. See \"Repo configuration: `.conductor/verify.toml`\" in\n`pipeline/README.md`.",
+  "properties": {
+    "acceptance": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Acceptance"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "verify-acceptance's probes, in either mode. conductor 0.37.3+."
+    },
+    "after_review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ChecksAfterReview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "deprecated": true,
+      "description": "Old name of `checks_after_review`; still read. Don't set both."
+    },
+    "checks_after_review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ChecksAfterReview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": "full",
+      "description": "What verifies a review fix and the head a base merge made: `\"full\"` (the default), the\nfull verify, or `\"quick\"`, a quick check here and the full tests in CI. conductor 0.49.0+."
+    },
+    "clippy_args": {
+      "description": "Cargo mode: extra cargo args for every clippy run in verify and analyze-lint, inserted\nbefore the `--`. An element `--` is an error. Default: none.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "commands": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Commands"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Present (even empty), the repo is in command mode: no cargo anywhere, and these commands\nrun with `bash -c` from the repo root."
+    },
+    "conductor": {
+      "default": "conductor",
+      "description": "The conductor command the scripts run, word-split with no shell, such as\n`\"cargo run -q --bin conductor --\"`. Default `conductor`. Not empty.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "crates": {
+      "description": "Cargo mode: the crates verify checks. Default: every member from `cargo metadata\n--no-deps`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "features": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "Cargo mode: extra cargo features per crate for nextest and its reruns, crate → features.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "fix": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Fix"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The fix-verify agent, in either mode. conductor 0.34.0+."
+    },
+    "flaky": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Flaky"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The rerun of the tests a change adds or edits (cargo mode)."
+    },
+    "output": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Output"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The size of verify's result."
+    },
+    "path_crates": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "Cargo mode: a change under a path runs these crates' tests too, repo-relative path →\ncrates. Each crate must be in `crates` when that is set, and a path can't also be a key of\n`[path_tests]`: rules the reader checks.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "path_tests": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "description": "Cargo mode: a change under a path runs only this nextest filter for each crate, and no\nclippy, repo-relative path → { crate = \"filter\" }. conductor 0.39.0+.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "prebuild": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Prebuild"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Cargo mode, analyze-lint only: run `command` (bash -c) when `creates` is missing.\n`command` and `creates` go together, a rule the reader checks."
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Review"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Which files `detect-file-types.sh` counts as code."
+    },
+    "smoke_inputs": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "Extra `--input k=v` per workflow for the dry-run smokes, workflow → inputs.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "stages": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Stages"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "verify's stages. conductor 0.38.0+."
+    },
+    "templates": {
+      "description": "A directory of workflow templates: adds `--templates` to the validation, and a change under\nit triggers validate and the smokes. Default: none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "test_pattern": {
+      "description": "`[[test_pattern]]`: more test declarations for review-pr's removed-tests check, in either\nmode. conductor 0.34.0+.",
+      "items": {
+        "$ref": "#/definitions/TestPattern"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "test_when": {
+      "description": "`[[test_when]]`: a slow suite that runs only when the PR changes one of its paths, in\neither mode.",
+      "items": {
+        "$ref": "#/definitions/TestWhen"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "title": ".conductor/verify.toml",
+  "type": "object"
+}

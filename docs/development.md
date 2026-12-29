@@ -208,6 +208,21 @@ cargo run --bin gen-cli-docs
 - **A release doesn't change them:** the pages don't contain the version. They can't contain a later version with the same major number either, because the release with that number would fail. In a help text's example, use a neutral version such as `1.2.0`.
 - **Hidden commands and options** (`session hook`, `workflow launch-detached` and the like) are left out, as `--help` leaves them out.
 
+## Generated settings schemas
+
+`docs/schemas/pipeline.json`, `verify.json` and `config.json` are the JSON Schemas of `.conductor/pipeline.toml`, `.conductor/verify.toml` and `~/.conductor/config.toml` (#4425), which editors read through a `#:schema` first line. They are generated in `conductor-core/src/settings_schema/` from the types that read each file: `pipeline::pin`'s `PipelineConfig` and the types it holds, `config::Config` and the types it holds, and, because verify.toml has a hand-written parser, the schema-only types of `pipeline/verify_config/schema_model.rs`. A field's doc comment is its description. Never edit the files by hand.
+
+Regenerate and commit them after changing one of those types or its doc comments, a serde default, an enum's values or `pipeline::setting_names::RENAMES`:
+
+```bash
+cargo run --bin gen-config-schemas
+```
+
+- **When they are out of date,** `settings_schema::tests::committed_schemas_are_up_to_date` fails and names the command. A change to `docs/schemas/` runs it in CI.
+- **A new key** goes into the all-keys fixture of its file in `conductor-core/src/settings_schema/fixtures/`: a test fails while a property of the schema is missing from the fixtures. A new verify.toml key goes into `schema_model.rs` too, since the parser isn't derived.
+- **What the reader refuses, the schema refuses.** The tests check a misspelled key, a wrong type and a free-name table against the readers, and the whole-file examples in `pipeline/README.md` (a ```` ```toml ```` block whose first line is `# .conductor/pipeline.toml` or `# .conductor/verify.toml`) against both.
+- **A release doesn't change them:** they hold no version. The `#:schema` URL gives one, and `conductor pipeline bump` moves it.
+
 ## Generated workflow diagrams
 
 `pipeline/README.md` has Mermaid diagrams of `ticket-to-pr` and `review-pr`, between `<!-- generated: workflow-diagram <name> -->` and `<!-- end generated -->` lines. Regenerate and commit them after changing either workflow with `cargo run --bin gen-workflow-diagrams`; conductor-core's `committed_readme_diagrams_are_current` test fails when they are stale.

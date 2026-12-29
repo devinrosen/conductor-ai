@@ -119,6 +119,7 @@ tag pushed, when `version` in `pipeline/base.toml` isn't the release's X.Y.Z.
 A repo pins a version in `.conductor/pipeline.toml`:
 
 ```toml
+# .conductor/pipeline.toml
 base = "0.24.0"
 ```
 
@@ -329,6 +330,37 @@ seconds; that is no old name, so it keeps working and isn't listed.
   Upgrade every installed binary (`./install-cli.sh` on each machine, the MCP server, the TUI and the
   API server) to 0.49.0 or later, and the pipeline base the repo pins, before the repo writes a new
   name.
+
+## Editor completion: `#:schema`
+
+conductor publishes a JSON Schema for `.conductor/pipeline.toml` and `.conductor/verify.toml`
+(#4425, conductor 0.49.0+), made from the code that reads each file: every key with its
+description, its default and its allowed values. With it an editor completes a key, shows what
+it means and marks one the file can't have, or a value of the wrong type, before conductor reads
+the file. Give the file this first line, with the version of the base the repo pins:
+
+```toml
+#:schema https://raw.githubusercontent.com/devinrosen/conductor-ai/v0.49.0/docs/schemas/pipeline.json
+```
+
+and in `verify.toml` the same line ending in `verify.json`. The TOML language server
+[Taplo](https://taplo.tamasfe.dev/) reads it, and so do the editor extensions built on it, such
+as Even Better TOML for VS Code. conductor-ai's own two files point to the schema in the repo,
+`#:schema ../docs/schemas/pipeline.json`.
+
+- **`conductor pipeline bump` moves the version** in the line when it moves `base`, in both files,
+  and never adds one: a file without the line keeps none. A line with a path, another host or a
+  branch is left as it is.
+- **`conductor pipeline schema <pipeline|verify|config>` prints the schema** of the installed
+  conductor, for an editor without the network or a conductor between releases. It reads no
+  settings file, so it never prints a value from one.
+- **The old setting names** ([above](#old-setting-names)) are in the schema, marked deprecated,
+  and the schema refuses an old and a new name together, as conductor does.
+- **Rules that go across keys stay in conductor:** cargo-only keys with `[commands]`, the allow
+  and deny lists of `[review]`, a `[queue.branch_suites]` with both `merges_between_runs` and
+  `runs_only_at_release = true`, the ranges of a duration. The schema's description says so where
+  one applies, and `conductor pipeline verify-config` or any command that reads the file names
+  the key.
 
 ## Per-agent model overrides
 
@@ -774,6 +806,7 @@ How the queue counts, runs and holds is in
 (#3999). It needs conductor 0.46.0 or later: an older one refuses the unknown key.
 
 ```toml
+# .conductor/pipeline.toml
 [queue.agent]
 answer_holds = true          # queue recheck
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]  # the gates it may answer
@@ -2022,6 +2055,7 @@ optional; without the file the scripts check the cargo workspace members with th
 `conductor` and no templates.
 
 ```toml
+# .conductor/verify.toml
 conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
 crates = ["core", "cli"]        # default: every member from `cargo metadata --no-deps`
 clippy_args = ["--all-features"] # default: none. Extra cargo args for every clippy run in verify and
@@ -2089,6 +2123,7 @@ max_failures = 200              # default: 200. `failures` keeps this many; `fai
 A repo that isn't built with cargo declares its commands instead (#3625):
 
 ```toml
+# .conductor/verify.toml
 [commands]                      # present (even empty) = command mode: no cargo anywhere
 build = "xcodebuild build -scheme App -destination 'generic/platform=iOS Simulator'"
 test = ["xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'"]
@@ -2201,6 +2236,7 @@ PR changes it (#3785). Each `[[test_when]]` entry names the paths that trigger i
 command to run:
 
 ```toml
+# .conductor/verify.toml
 [[test_when]]
 paths = ["ConductorUITests/**", ".conductor/scripts/ios-ui-test.sh"]
 run = ".conductor/scripts/ios-ui-test.sh"
@@ -2242,6 +2278,7 @@ repeat = 3                      # default 1
   `merge-prepared` and `quick-fix-pr`) runs `run`.
 
   ```toml
+  # .conductor/verify.toml
   [[test_when]]
   paths = ["App/**", "AppUITests/**"]
   stage = "device"
@@ -2594,6 +2631,7 @@ It recognises Rust, Swift and JS/TS tests itself; a repo adds its own test decla
 `[[test_pattern]]` entries (#3986):
 
 ```toml
+# .conductor/verify.toml
 [[test_pattern]]
 paths = ["**/*.kt"]
 pattern = '^\s*@Test\s+fun\s+(\w+)'
@@ -2657,6 +2695,7 @@ The table is mode-neutral. To turn the checks off, for a build too slow to run i
 round, set:
 
 ```toml
+# .conductor/verify.toml
 [fix]
 run_checks = false
 ```
@@ -2676,6 +2715,7 @@ the machine (#4194). `probe_copy` lists the build output the agent clones into t
 where the file system can clone:
 
 ```toml
+# .conductor/verify.toml
 [acceptance]
 probe_copy = ["target"]
 ```
@@ -2782,6 +2822,7 @@ read it, instead of to the crates' whole suites. The key follows the `[path_crat
 a `[path_tests."<path>"]` sub-table, of crate name to a non-empty filter string:
 
 ```toml
+# .conductor/verify.toml
 [path_tests]
 ".conductor/" = { core = "test(/^workflow::tests::replaceable_verify::/)", cli = "binary(cli_tests) & test(=reads_the_base)" }
 ```
@@ -2865,6 +2906,7 @@ match more in these cases:
 runs the code reviewers on the full diff and names the error. A downstream iOS repo's config:
 
 ```toml
+# .conductor/verify.toml
 [review]
 files_are_code = "unless-listed"
 include_conductor = true
