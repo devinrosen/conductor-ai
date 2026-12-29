@@ -91,10 +91,10 @@ The price: 24 of the 146 first failures had more than one kind of check failing,
 
 ### 4. Pools go to the stage that needs them
 
-`[resources]` already works by step name, so a repo with one simulator writes:
+`[step_pools]` already works by step name, so a repo with one simulator writes:
 
 ```toml
-[resources]
+[step_pools]
 verify-device = "simulator"
 ```
 
@@ -183,7 +183,7 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 3. [#4115](https://github.com/devinrosen/conductor-ai/issues/4115): **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
 4. [#4116](https://github.com/devinrosen/conductor-ai/issues/4116): **Skip stages whose files haven't changed.**
 5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` and `quick-fix-pr`, and before the merge in `prepare-merge` (decision 9).
-6. **Downstream repos** name their device checks, and move `[resources]` to `verify-device`.
+6. **Downstream repos** name their device checks, and move `[step_pools]` to `verify-device`.
 
 ## Compiling fewer times (#4205)
 

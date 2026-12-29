@@ -743,13 +743,45 @@ case "$STDOUT" in "rc=1"*"after_review"*"ran: "*) ;; *) fail "no workflow: $STDO
 lc 'after_review = "quick"' 'mkdir -p .github/workflows; printf "jobs:\n  a:\n    steps:\n      # name: \"ran: cargo fmt\"\n      - run: echo\n" > .github/workflows/ci.yml; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
 case "$STDOUT" in "rc=1"*"after_review"*"ran: "*) ;; *) fail "a comment only: $STDOUT" ;; esac
 lc 'after_review = "quick"' "$CI_RAN"'printf "[ci]\npr_checks = false\n" > .conductor/pipeline.toml; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
-case "$STDOUT" in "rc=1"*"pr_checks = false"*) ;; *) fail "no PR checks: $STDOUT" ;; esac
+case "$STDOUT" in "rc=1"*"runs_on_prs = false"*) ;; *) fail "no PR checks: $STDOUT" ;; esac
 lc 'after_review = "never"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
 case "$STDOUT" in "rc=1"*"verify.toml:1: after_review must be"*) ;; *) fail "a bad value: $STDOUT" ;; esac
 
 case_begin "after_review: a file the conductor can't read counts as full"
 lc 'after_reviewed = "quick"' "$CI_RAN"'vc_after_review_quick me 2>&1; echo "rc=$?"'
-case "$STDOUT" in "WARNING: me: after_review can't be read"*"rc=2") ;; *) fail "$STDOUT" ;; esac
+case "$STDOUT" in "WARNING: me: checks_after_review can't be read"*"rc=2") ;; *) fail "$STDOUT" ;; esac
+
+# --- the new setting names (#4605) -----------------------------------------------------------
+
+case_begin "checks_after_review: read as after_review is, under its new name (#4605)"
+lc 'checks_after_review = "quick"' "$CI_RAN"'vc_load; echo "rc=$? $VC_AFTER_REVIEW"; vc_after_review_quick t && echo quick'
+assert_eq "rc=0 quick
+quick" "$STDOUT" "quick"
+lc 'checks_after_review = "full"' 'vc_load; echo "rc=$? $VC_AFTER_REVIEW"; vc_after_review_quick t && echo quick'
+assert_eq "rc=0 full" "$STDOUT" "full"
+lc 'checks_after_review = "quick"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"checks_after_review"*"ran: "*) ;; *) fail "no workflow: $STDOUT" ;; esac
+
+case_begin "checks_after_review and after_review together: refused, naming both (#4605)"
+lc 'after_review = "quick"
+checks_after_review = "quick"' "$CI_RAN"'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"verify.toml:2: \`after_review\` and \`checks_after_review\` are the same setting"*) ;; *) fail "$STDOUT" ;; esac
+
+case_begin "[review] files_are_code and pick_reviewers_from: the shell sees the old values (#4605)"
+lc '[review]
+files_are_code = "unless-listed"
+pick_reviewers_from = "full-diff"
+not_code_globs = ["docs/**"]' 'vc_load; echo "rc=$? $VC_REVIEW_CODE_MODE $VC_REVIEW_DETECT_DIFF"'
+assert_eq "rc=0 all-except full" "$STDOUT" "new names"
+lc '[review]
+code = "all-except"
+detect_diff = "full"
+not_code_globs = ["docs/**"]' 'vc_load; echo "rc=$? $VC_REVIEW_CODE_MODE $VC_REVIEW_DETECT_DIFF"'
+assert_eq "rc=0 all-except full" "$STDOUT" "old names"
+lc '[review]
+files_are_code = "if-listed"
+pick_reviewers_from = "review-scope"' 'vc_load; echo "rc=$? $VC_REVIEW_CODE_MODE $VC_REVIEW_DETECT_DIFF"'
+assert_eq "rc=0 listed scope" "$STDOUT" "the defaults' new names"
 
 # --- the stage runner's keys (#4114): the shell variables stay as they were ----------------
 

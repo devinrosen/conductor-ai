@@ -614,6 +614,7 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     if !templates_only {
         print_model_override_warnings(conn, config, &wt_path, &repo_path, json);
         print_resource_warnings(&wt_path, &repo_path, json);
+        print_old_setting_names(&wt_path, json);
         if !after_review_allowed(&wt_path, json) {
             failed += 1;
         }
@@ -821,12 +822,35 @@ fn print_model_override_warnings(
 fn print_resource_warnings(wt_path: &str, repo_path: &str, json: bool) {
     let warnings = match conductor_core::pipeline::resource_warnings(wt_path, repo_path) {
         Ok(w) => w,
-        Err(e) => vec![format!("could not check the [resources] names: {e}")],
+        Err(e) => vec![format!("could not check the [step_pools] names: {e}")],
     };
-    print_table_warnings("[resources]", &warnings, json);
+    print_table_warnings("[step_pools]", &warnings, json);
 }
 
-/// Whether `after_review` in the checkout's verify.toml is one its CI allows (#4367); prints the
+/// List the old setting names (#4605) the checkout's `pipeline.toml` and `verify.toml` use, each
+/// with its new name: under an `Old setting names` line, or to stderr with `--json`. An old name
+/// still works, so this is information, never a failure.
+fn print_old_setting_names(wt_path: &str, json: bool) {
+    let old = conductor_core::pipeline::old_names_in(std::path::Path::new(wt_path));
+    if old.is_empty() {
+        return;
+    }
+    let lines = old
+        .iter()
+        .map(|o| format!("{}: {} is the old name of {}", o.file, o.old, o.new));
+    if json {
+        for line in lines {
+            eprintln!("info: {line}");
+        }
+    } else {
+        println!("\nOld setting names (they still work)");
+        for line in lines {
+            println!("      i info: {line}");
+        }
+    }
+}
+
+/// Whether `checks_after_review` in the checkout's verify.toml is one its CI allows (#4367); prints the
 /// error otherwise, to stderr with `--json`. A verify.toml that can't be read is only a warning
 /// here: `pipeline verify-config` and every script that reads the file refuse it.
 fn after_review_allowed(wt_path: &str, json: bool) -> bool {

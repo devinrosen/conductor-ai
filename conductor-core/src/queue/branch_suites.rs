@@ -40,7 +40,7 @@ use crate::waits::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, 
 /// The base workflow a run of the suites is.
 pub const WORKFLOW: &str = "branch-suites";
 
-/// Its one step: verify's device step name, so `[resources] verify-device` gives it its pool.
+/// Its one step: verify's device step name, so `[step_pools] verify-device` gives it its pool.
 pub const STEP: &str = "verify-device";
 
 /// The `since` of a run when no good commit is known: a ref that doesn't exist, so verify finds no

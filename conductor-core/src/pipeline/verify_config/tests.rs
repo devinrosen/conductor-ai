@@ -979,17 +979,17 @@ fn review_mode_combinations_are_whole_file_errors() {
     let e = err("[review]\nnot_code_globs = [\"docs/**\"]");
     assert_eq!(
         e.to_string(),
-        ".conductor/verify.toml: [review] `not_code_globs` needs code = \"all-except\""
+        ".conductor/verify.toml: [review] `not_code_globs` needs files_are_code = \"unless-listed\""
     );
     rejects(
         "[review]\ncode = \"listed\"\nnot_code_extensions = []",
         None,
-        "[review] `not_code_extensions` needs code = \"all-except\"",
+        "[review] `not_code_extensions` needs files_are_code = \"unless-listed\"",
     );
     rejects(
         "[review]\ncode = \"all-except\"\ncode_extensions = [\"swift\"]",
         None,
-        "[review] `code_extensions` is the allow-list; it can't be combined with code = \"all-except\"",
+        "[review] `code_extensions` is the allow-list; it can't be combined with files_are_code = \"unless-listed\"",
     );
     rejects(
         "[review]\ncode_names = []\ncode = \"all-except\"",
@@ -1420,6 +1420,169 @@ fn after_review_rejections() {
         Some(1),
         "`after_review` must be a string",
     );
+}
+
+// --- renamed settings (#4605) -------------------------------------------------------------
+
+/// The shell lines of `text`, for comparing an old and a new name's output.
+fn sh(text: &str) -> String {
+    ok(text).to_shell()
+}
+
+#[test]
+fn checks_after_review_and_after_review_give_the_same_config() {
+    for value in ["quick", "full"] {
+        let old = format!("crates = [\"a\"]\nafter_review = \"{value}\"");
+        let new = format!("crates = [\"a\"]\nchecks_after_review = \"{value}\"");
+        assert_eq!(ok(&old), ok(&new), "{value}");
+        assert_eq!(sh(&old), sh(&new), "{value}");
+        assert!(sh(&new).contains(&format!("\nVC_AFTER_REVIEW='{value}'\n")));
+    }
+    assert_eq!(
+        ok("checks_after_review = \"quick\"").after_review,
+        AfterReview::Quick
+    );
+    rejects(
+        "checks_after_review = \"fast\"",
+        Some(1),
+        "checks_after_review must be \"full\" or \"quick\", got `fast`",
+    );
+}
+
+#[test]
+fn files_are_code_and_code_give_the_same_config_and_shell_lines() {
+    for (old, new, stored) in [
+        ("all-except", "unless-listed", "all-except"),
+        ("listed", "if-listed", "listed"),
+    ] {
+        let rest = if old == "all-except" {
+            "not_code_globs = [\"docs/**\"]"
+        } else {
+            "code_extensions = [\"py\"]"
+        };
+        let old_text = format!("[review]\ncode = \"{old}\"\n{rest}");
+        let new_text = format!("[review]\nfiles_are_code = \"{new}\"\n{rest}");
+        assert_eq!(ok(&old_text), ok(&new_text), "{new}");
+        assert_eq!(ok(&new_text).review.code, stored);
+        // An older pipeline base compares `VC_REVIEW_CODE_MODE` with the old values.
+        assert_eq!(sh(&old_text), sh(&new_text), "{new}");
+        assert!(sh(&new_text).contains(&format!("\nVC_REVIEW_CODE_MODE='{stored}'\n")));
+        let json = serde_json::to_value(ok(&new_text)).unwrap();
+        assert_eq!(json["review"]["code"], stored);
+    }
+}
+
+#[test]
+fn pick_reviewers_from_and_detect_diff_give_the_same_config_and_shell_lines() {
+    for (old, new) in [("full", "full-diff"), ("scope", "review-scope")] {
+        let old_text = format!("[review]\ndetect_diff = \"{old}\"");
+        let new_text = format!("[review]\npick_reviewers_from = \"{new}\"");
+        assert_eq!(ok(&old_text), ok(&new_text), "{new}");
+        assert_eq!(ok(&new_text).review.detect_diff, old);
+        assert_eq!(sh(&old_text), sh(&new_text), "{new}");
+        assert!(sh(&new_text).contains(&format!("\nVC_REVIEW_DETECT_DIFF='{old}'\n")));
+    }
+}
+
+#[test]
+fn a_renamed_key_takes_only_its_own_names_values() {
+    rejects(
+        "[review]\nfiles_are_code = \"all-except\"",
+        Some(2),
+        "files_are_code must be \"if-listed\" or \"unless-listed\", got `all-except`",
+    );
+    rejects(
+        "[review]\ncode = \"unless-listed\"",
+        Some(2),
+        "code must be \"listed\" or \"all-except\", got `unless-listed`",
+    );
+    rejects(
+        "[review]\npick_reviewers_from = \"scope\"",
+        Some(2),
+        "pick_reviewers_from must be \"full-diff\" or \"review-scope\", got `scope`",
+    );
+    rejects(
+        "[review]\ndetect_diff = \"full-diff\"",
+        Some(2),
+        "detect_diff must be \"full\" or \"scope\", got `full-diff`",
+    );
+    rejects(
+        "[review]\nfiles_are_code = true",
+        Some(2),
+        "`files_are_code` must be a string",
+    );
+}
+
+#[test]
+fn an_old_and_a_new_name_together_are_refused_naming_both() {
+    for (text, line, old, new) in [
+        (
+            "after_review = \"quick\"\ncrates = [\"a\"]\nchecks_after_review = \"quick\"",
+            3,
+            "`after_review`",
+            "`checks_after_review`",
+        ),
+        (
+            "checks_after_review = \"full\"\nafter_review = \"full\"",
+            2,
+            "`after_review`",
+            "`checks_after_review`",
+        ),
+        (
+            "[review]\ncode = \"listed\"\nfiles_are_code = \"if-listed\"",
+            3,
+            "`[review] code`",
+            "`[review] files_are_code`",
+        ),
+        (
+            "[review]\npick_reviewers_from = \"full-diff\"\ndetect_diff = \"full\"",
+            3,
+            "`[review] detect_diff`",
+            "`[review] pick_reviewers_from`",
+        ),
+    ] {
+        let e = err(text);
+        assert_eq!(e.line, Some(line), "{text}: {e}");
+        assert!(e.message.contains(old), "{text}: {e}");
+        assert!(e.message.contains(new), "{text}: {e}");
+        assert_eq!(e.file, F);
+    }
+}
+
+#[test]
+fn every_verify_rename_of_the_table_is_read_by_the_parser() {
+    use crate::pipeline::setting_names::{SettingsFile, RENAMES};
+    for r in RENAMES.iter().filter(|r| r.file == SettingsFile::Verify) {
+        let text = |key: &str, value: &str| {
+            let line = format!("{key} = \"{value}\"");
+            match r.table {
+                [] => line,
+                [t] => format!("[{t}]\n{line}"),
+                other => panic!("no verify.toml text for {other:?}"),
+            }
+        };
+        let pairs: Vec<(&str, &str)> = if r.values.is_empty() {
+            vec![("quick", "quick"), ("full", "full")]
+        } else {
+            r.values.to_vec()
+        };
+        let configs: Vec<VerifyConfig> = pairs
+            .iter()
+            .map(|(old, new)| {
+                let c = ok(&text(r.old, old));
+                assert_eq!(
+                    c,
+                    ok(&text(r.new, new)),
+                    "{} = {old} -> {} = {new}",
+                    r.old,
+                    r.new
+                );
+                c
+            })
+            .collect();
+        // Each value was read: the two values give two configs.
+        assert_ne!(configs[0], configs[1], "{}", r.new);
+    }
 }
 
 // --- shell output ------------------------------------------------------------------------

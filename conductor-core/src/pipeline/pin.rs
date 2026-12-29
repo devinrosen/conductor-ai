@@ -12,6 +12,7 @@ use super::queue_config::{parse_duration, QueueConfig};
 use super::resources::validate_resources;
 use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
 use super::script_extensions::parse_script_extensions;
+use super::setting_names::{self, SettingsFile};
 use crate::error::{ConductorError, Result};
 
 /// Path of the pin file relative to a repo root.
@@ -42,10 +43,11 @@ struct PipelineConfig {
     release: Option<ReleaseConfig>,
     /// `[queue]`: the milestone queue's settings, such as merges a person makes (#3920).
     queue: Option<QueueConfig>,
-    /// `[resources]`: the pool a script step takes a place in, step name → pool (#4094). The
-    /// keys are step names, so any key is allowed inside the table.
-    #[serde(default)]
-    resources: BTreeMap<String, String>,
+    /// `[step_pools]`: the pool a script step takes a place in, step name → pool (#4094). The
+    /// keys are step names, so any key is allowed inside the table. `[resources]` is its old
+    /// name (#4605).
+    #[serde(default, alias = "resources")]
+    step_pools: BTreeMap<String, String>,
     /// `[scripts]`: the script endings the repo adds (#4162).
     scripts: Option<ScriptsConfig>,
     /// `[acceptance]`: the acceptance check's settings, such as how long it waits for a check a
@@ -74,7 +76,7 @@ impl PipelineConfig {
             || self.pr_body.is_some()
             || self.release.is_some()
             || self.queue.is_some()
-            || !self.resources.is_empty()
+            || !self.step_pools.is_empty()
             || self.scripts.is_some()
             || self.acceptance.is_some()
     }
@@ -209,19 +211,19 @@ pub enum ReleaseMergeMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CiConfig {
-    /// `[ci] pr_checks`: whether checks run on the repo's PRs. `true`, the default, makes
+    /// `[ci] runs_on_prs`: whether checks run on the repo's PRs. `true`, the default, makes
     /// verify-and-merge wait for them to register; with `false` it doesn't wait when none are
     /// reported. The scripts read it from the PR's base branch (`lib-pr-checks.sh`). A TOML
-    /// bool only.
-    #[serde(default = "default_true")]
-    pub pr_checks: bool,
+    /// bool only. `pr_checks` is its old name (#4605).
+    #[serde(default = "default_true", alias = "pr_checks")]
+    pub runs_on_prs: bool,
 }
 
-/// Written by hand: a derived `Default` would set `pr_checks` to `false`, and a
+/// Written by hand: a derived `Default` would set `runs_on_prs` to `false`, and a
 /// default-constructed config must never skip the wait for checks.
 impl Default for CiConfig {
     fn default() -> Self {
-        Self { pr_checks: true }
+        Self { runs_on_prs: true }
     }
 }
 
@@ -360,8 +362,8 @@ pub struct PipelineToml {
     pub release: Option<ReleaseConfig>,
     /// `[queue]`, when the file has one.
     pub queue: Option<QueueConfig>,
-    /// `[resources]`: step name → pool.
-    pub resources: BTreeMap<String, String>,
+    /// `[step_pools]`: step name → pool.
+    pub step_pools: BTreeMap<String, String>,
     /// The default script endings plus `[scripts] extensions`.
     pub script_extensions: ScriptExtensions,
     /// `[acceptance]`, when the file has one.
@@ -400,8 +402,11 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 /// unless the file has a settings table (see `PipelineConfig::has_settings`).
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     // `notify` is a machine's mode key (#4473): refused here with its own words, not as an
-    // unknown key.
+    // unknown key. A file with a setting's old and new name (#4605) is refused here too, naming
+    // both, before the typed parse would call it a duplicate field.
     if let Ok(raw) = toml::from_str::<toml::Value>(text) {
+        setting_names::check(SettingsFile::Pipeline, &raw)
+            .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
         let notify = raw
             .get("queue")
             .and_then(|q| q.get("agent"))
@@ -451,7 +456,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             .validate()
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     }
-    validate_resources(&config.resources)
+    validate_resources(&config.step_pools)
         .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     let extras = config.scripts.as_ref().map(|s| s.extensions.as_slice());
     let script_extensions = parse_script_extensions(extras.unwrap_or_default())
@@ -476,7 +481,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         pr_body: config.pr_body,
         release: config.release,
         queue: config.queue,
-        resources: config.resources,
+        step_pools: config.step_pools,
         script_extensions,
         acceptance: config.acceptance,
     })
@@ -962,7 +967,7 @@ mod tests {
             parse_pipeline_toml(text, "t")
                 .unwrap()
                 .ci
-                .map(|c| c.pr_checks)
+                .map(|c| c.runs_on_prs)
         };
         assert_eq!(
             pr_checks_of("base = \"0.30.0\"\n[ci]\npr_checks = false\n"),
@@ -974,7 +979,7 @@ mod tests {
         );
         assert_eq!(pr_checks_of("base = \"0.30.0\"\n[ci]\n"), Some(true));
         assert_eq!(pr_checks_of("base = \"0.30.0\"\n"), None);
-        assert!(CiConfig::default().pr_checks);
+        assert!(CiConfig::default().runs_on_prs);
     }
 
     #[test]
@@ -1057,7 +1062,7 @@ mod tests {
         let dir = repo_with(Some("[ci]\npr_checks = false\n"));
         assert_eq!(read_pin(dir.path()).unwrap(), None);
         let ci = read_pipeline_toml(dir.path()).unwrap().unwrap().ci;
-        assert_eq!(ci.map(|c| c.pr_checks), Some(false));
+        assert_eq!(ci.map(|c| c.runs_on_prs), Some(false));
     }
 
     #[test]
@@ -1194,7 +1199,7 @@ mod tests {
         let rules = crate::pipeline::read_hold_merge_rules(dir.path()).unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].source_type.as_deref(), Some("jira"));
-        assert_eq!(rules[0].base, "release/*");
+        assert_eq!(rules[0].base_branch, "release/*");
         assert_eq!(rules[0].reason, "QA merges this PR");
         assert_eq!(rules[1].source_type, None);
         let none = crate::pipeline::read_hold_merge_rules(repo_with(None).path()).unwrap();
@@ -1216,13 +1221,138 @@ mod tests {
         assert!(msg.contains("base"), "{msg}");
         let msg = err_of("[[queue.hold_merge]]\nbase = \" \"\nreason = \"QA\"\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");
-        assert!(msg.contains("`base`"), "{msg}");
+        assert!(msg.contains("`base_branch`"), "{msg}");
         let msg = err_of("[[queue.hold_merge]]\nbase = \"release/*\"\nreason = \"\"\n");
         assert!(msg.contains("`reason`"), "{msg}");
         let msg = err_of(
             "[[queue.hold_merge]]\nsource_type = \"a b\"\nbase = \"release/*\"\nreason = \"QA\"\n",
         );
         assert!(msg.contains("`source_type`"), "{msg}");
+    }
+
+    /// A `pipeline.toml` that sets the renamed setting `r` under `key`, its old or its new name.
+    /// A new entry of the rename table needs its own text here, or this panics.
+    fn text_with(r: &setting_names::Rename, key: &str) -> String {
+        match r.new {
+            "runs_on_prs" => format!("[ci]\n{key} = false\n"),
+            "step_pools" => format!("[{key}]\nverify = \"simulator\"\nmy-deploy = \"external\"\n"),
+            "base_branch" => {
+                let list = r.table.last().unwrap();
+                format!("[[queue.{list}]]\n{key} = \"release/*\"\nreason = \"QA merges it\"\n")
+            }
+            other => panic!("no pipeline.toml text for the renamed setting `{other}`"),
+        }
+    }
+
+    #[test]
+    fn each_old_setting_name_parses_as_its_new_name() {
+        let renames = setting_names::RENAMES
+            .iter()
+            .filter(|r| r.file == SettingsFile::Pipeline);
+        let mut n = 0;
+        for r in renames {
+            n += 1;
+            let old = parse_pipeline_toml(&text_with(r, r.old), "t").unwrap();
+            let new = parse_pipeline_toml(&text_with(r, r.new), "t").unwrap();
+            assert_eq!(old, new, "{} -> {}", r.old, r.new);
+            assert_ne!(
+                old,
+                PipelineToml::default(),
+                "{}: the setting was read",
+                r.new
+            );
+        }
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn ci_runs_on_prs_and_pr_checks_give_the_same_value() {
+        let of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .ci
+                .unwrap()
+                .runs_on_prs
+        };
+        for value in [false, true] {
+            assert_eq!(
+                of(&format!("[ci]\nruns_on_prs = {value}\n")),
+                of(&format!("[ci]\npr_checks = {value}\n")),
+            );
+            assert_eq!(of(&format!("[ci]\nruns_on_prs = {value}\n")), value);
+        }
+        let msg = err_of("base = \"0.49.0\"\n[ci]\nruns_on_prs = \"false\"\n");
+        assert!(msg.contains("runs_on_prs"), "{msg}");
+    }
+
+    #[test]
+    fn step_pools_and_resources_give_the_same_pools() {
+        let of = |table: &str| {
+            let dir = repo_with(Some(&format!("[{table}]\nverify = \"simulator\"\n")));
+            super::super::resources::step_resources(dir.path(), dir.path()).unwrap()
+        };
+        assert_eq!(of("step_pools"), of("resources"));
+        assert_eq!(of("step_pools")["verify"], "simulator");
+        let msg = err_of("[step_pools]\nverify = \"merge\"\n");
+        assert!(msg.contains("[step_pools] verify"), "{msg}");
+    }
+
+    #[test]
+    fn base_branch_and_base_match_the_same_queue_items() {
+        let rules_of = |key: &str| {
+            let text = format!(
+                "[[queue.hold_merge]]\n{key} = \"release/*\"\nreason = \"QA\"\n\n\
+                 [[queue.finish_on_approve]]\nsource_type = \"jira\"\n{key} = \"hotfix/?\"\n\
+                 reason = \"QA\"\n"
+            );
+            parse_pipeline_toml(&text, "t").unwrap().queue.unwrap()
+        };
+        let (old, new) = (rules_of("base"), rules_of("base_branch"));
+        assert_eq!(old, new);
+        assert!(new.hold_merge[0].matches("github", "release/2.9"));
+        assert!(!new.hold_merge[0].matches("github", "main"));
+        assert!(new.finish_on_approve[0].matches("jira", "hotfix/1"));
+        let msg = err_of("[[queue.hold_merge]]\nbase_branch = \" \"\nreason = \"QA\"\n");
+        assert!(msg.contains("`base_branch`"), "{msg}");
+    }
+
+    #[test]
+    fn an_old_and_a_new_setting_name_together_are_refused_naming_both() {
+        for (text, old, new) in [
+            (
+                "[ci]\npr_checks = false\nruns_on_prs = false\n",
+                "`[ci] pr_checks`",
+                "`[ci] runs_on_prs`",
+            ),
+            (
+                "[resources]\nverify = \"s\"\n[step_pools]\nverify = \"s\"\n",
+                "`[resources]`",
+                "`[step_pools]`",
+            ),
+            (
+                "[[queue.hold_merge]]\nbase = \"main\"\nbase_branch = \"main\"\nreason = \"QA\"\n",
+                "`base`",
+                "`base_branch`",
+            ),
+            (
+                "[[queue.hold_merge]]\nbase = \"main\"\nreason = \"QA\"\n\n[[queue.hold_merge]]\n\
+                 base = \"x\"\nbase_branch = \"main\"\nreason = \"QA\"\n",
+                "rule 2",
+                "`base_branch`",
+            ),
+            (
+                "[[queue.finish_on_approve]]\nbase = \"main\"\nbase_branch = \"main\"\n\
+                 reason = \"QA\"\n",
+                "`[[queue.finish_on_approve]]`",
+                "`base`",
+            ),
+        ] {
+            let msg = err_of(text);
+            assert!(msg.contains("pipeline.toml"), "{text}: {msg}");
+            assert!(msg.contains(old), "{text}: {msg}");
+            assert!(msg.contains(new), "{text}: {msg}");
+            assert!(!msg.contains("duplicate"), "{text}: {msg}");
+        }
     }
 
     #[test]

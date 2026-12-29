@@ -9,6 +9,10 @@
 # every default applies. Top-level `.conductor/*` files are per-repo configuration, so
 # the file is never part of the pipeline base.
 #
+# The keys below have their current names. An old name (#4605: `after_review`, `[review] code`,
+# `[review] detect_diff`) still works; the table of old names is "Old setting names" in
+# pipeline/README.md, and conductor's parser reads them.
+#
 #   conductor = "cargo run -q --bin conductor --"   # command that runs conductor,
 #                                                   # word-split, no shell. Default: conductor
 #   crates = ["core", "cli"]       # crates verify and analyze-lint check. Default: every
@@ -22,7 +26,8 @@
 #                                  # takes no path), and a change under this directory counts
 #                                  # as a pipeline change (validate and smokes). Default: none
 #
-#   after_review = "quick"         # conductor 0.44.0+ (#4367): after a review fix run only the
+#   checks_after_review = "quick"  # conductor 0.44.0+ (#4367; the name needs 0.49.0+, older
+#                                  # ones read `after_review`): after a review fix run only the
 #                                  # build, lint and the tests near it, and after a base merge
 #                                  # only the build; CI runs the rest. Needs CI on the repo's
 #                                  # PRs with `ran: <check>` steps, else the file is refused.
@@ -79,15 +84,15 @@
 #                                  # the default rs ts tsx js css. An empty array: none
 #   code_names = ["Package.resolved"] # exact base names that count as code; replaces the
 #                                  # default Cargo.toml Cargo.lock. An empty array: none
-#   detect_diff = "full"           # "full": decide from the PR's full diff even on an
-#                                  # incremental review. Default "scope"
-#   code = "all-except"            # deny-list mode (#3664): every changed file is code
-#                                  # unless not_code_* excludes it. Default "listed" (the
+#   pick_reviewers_from = "full-diff" # "full-diff": decide from the PR's full diff even on an
+#                                  # incremental review. Default "review-scope"
+#   files_are_code = "unless-listed" # deny-list mode (#3664): every changed file is code
+#                                  # unless not_code_* excludes it. Default "if-listed" (the
 #                                  # allow-list above); code_extensions and code_names
-#                                  # can't be combined with "all-except"
-#   not_code_extensions = ["md"]   # all-except only: extensions without the dot that are
+#                                  # can't be combined with "unless-listed"
+#   not_code_extensions = ["md"]   # unless-listed only: extensions without the dot that are
 #                                  # not code
-#   not_code_globs = ["docs/**"]   # all-except only: globs on the repo-relative path that
+#   not_code_globs = ["docs/**"]   # unless-listed only: globs on the repo-relative path that
 #                                  # are not code, matched as [[test_when]] paths are (`*`
 #                                  # stays in one folder, `**` crosses folders); not empty,
 #                                  # not absolute
@@ -144,8 +149,10 @@
 #                         vc_path_crates_of PATH prints the crates mapped to PATH
 #   VC_REVIEW_CODE_EXTENSIONS, VC_REVIEW_CODE_NAMES  newline lists; each has a _SET flag
 #                         (1 when the key is present, an empty array included)
-#   VC_REVIEW_DETECT_DIFF `full` or `scope` (the default)
-#   VC_REVIEW_CODE_MODE   `listed` (the default) or `all-except`
+#   VC_REVIEW_DETECT_DIFF `full` or `scope` (the default): pick_reviewers_from's full-diff or
+#                         review-scope, under the old values, which an older base compares with
+#   VC_REVIEW_CODE_MODE   `listed` (the default) or `all-except`: files_are_code's if-listed or
+#                         unless-listed, under the old values
 #   VC_REVIEW_NOT_CODE_EXTENSIONS, VC_REVIEW_NOT_CODE_GLOBS  newline lists (all-except only)
 #   VC_REVIEW_INCLUDE_CONDUCTOR  1 when include_conductor = true, else 0
 #   VC_COMMAND_MODE       1 when [commands] is present, else 0; vc_command_mode tests it
@@ -271,14 +278,14 @@ vc_load() {
   return 1
 }
 
-# vc_after_review_quick WHO — succeeds when verify.toml says after_review = "quick" (#4367), which
+# vc_after_review_quick WHO — succeeds when verify.toml says checks_after_review = "quick" (#4367), which
 # leaves the full tests after a review fix or a base merge to CI. A file that can't be read (a
 # conductor older than 0.44.0 refuses the key) counts as "full", with a warning on stderr that
 # names WHO, the calling script, and returns 2 with VC_ERROR set; returns 1 when the file was read
 # and doesn't say "quick". Calls vc_load.
 vc_after_review_quick() {
   if ! vc_load; then
-    echo "WARNING: $1: after_review can't be read, so the full checks run: ${VC_ERROR}" >&2
+    echo "WARNING: $1: checks_after_review can't be read, so the full checks run: ${VC_ERROR}" >&2
     return 2
   fi
   [ "${VC_AFTER_REVIEW:-full}" = "quick" ]

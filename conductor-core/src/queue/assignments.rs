@@ -8,7 +8,7 @@
 //! answer and keeps it ([`crate::workflow::RunPlace`]).
 //!
 //! An assignment covers agent steps. The queue's merge has its place for the whole run, whatever
-//! its pool. A repo's `[resources]` pools aren't assigned here.
+//! its pool. A repo's `[step_pools]` pools aren't assigned here.
 
 use std::fmt;
 use std::str::FromStr;
@@ -346,7 +346,7 @@ fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
     if pool == EXTERNAL_POOL {
         return Err(format!(
             "the pool `{EXTERNAL_POOL}` has no limit and is for script steps that wait on something \
-             outside, so no workflow's runs can use it; name such a step in `[resources]` of the \
+             outside, so no workflow's runs can use it; name such a step in `[step_pools]` of the \
              repo's .conductor/pipeline.toml"
         ));
     }

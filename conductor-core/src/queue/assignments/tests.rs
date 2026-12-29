@@ -351,7 +351,7 @@ fn what_can_not_be_assigned_is_refused_with_a_reason() {
         (request("review-pr", "merge"), "there is no pool"),
         (request("review-pr", "agent:x"), "there is no pool"),
         (request("review-pr", "external"), "has no limit"),
-        (queue("external"), "`[resources]`"),
+        (queue("external"), "`[step_pools]`"),
         (sized("external", 2), "has no limit"),
         (request("review-pr", "external:x"), "there is no pool"),
         (

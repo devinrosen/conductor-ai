@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # quick-check.sh — after a review fix: check it quickly on the machine and leave the full tests to
-# CI, in a repo whose verify.toml says after_review = "quick" (#4367).
+# CI, in a repo whose verify.toml says checks_after_review = "quick" (#4367).
 #
 # iterate-pr runs it between the fix and the push, and ci-at-approval after a CI fix. Both call the
 # verify workflow `unless quick-check.quick_passed`, so a missing marker always means the full
 # verify, with its fix loop. The marker is missing when:
-#   - after_review isn't "quick", or verify.toml can't be read (a conductor older than 0.44.0
+#   - checks_after_review isn't "quick", or verify.toml can't be read (a conductor older than 0.44.0
 #     refuses the key; a warning says so);
 #   - the conductor has no `pipeline quick-check` (a warning says so), or it could not run;
 #   - the fix can't be placed (`mode` full: a changed Cargo.toml, a repo with [commands], a branch
@@ -46,7 +46,7 @@ vc_after_review_quick quick-check || rc=$?
 case "${rc}" in
   0) ;;
   2) full "verify.toml can't be read: ${VC_ERROR}" ;;
-  *) full 'after_review isn'\''t "quick" in .conductor/verify.toml' ;;
+  *) full 'checks_after_review isn'\''t "quick" in .conductor/verify.toml' ;;
 esac
 
 cmd=()

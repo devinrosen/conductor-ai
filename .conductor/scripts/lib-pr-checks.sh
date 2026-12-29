@@ -22,14 +22,15 @@
 #   Returns 0 only when .conductor/pipeline.toml on origin/BASE_BRANCH says that the repo's
 #   PRs run no CI (#3812):
 #     [ci]
-#     pr_checks = false   # default: true
+#     runs_on_prs = false   # default: true; `pr_checks` is its old name (#4605)
 #   The caller then doesn't wait for checks to register. Call it only once the required checks
 #   were read and either none are reported, or all have passed and only checks that aren't
 #   required would be waited for (the release run's WAIT_ALL_CHECKS, #4105): a required check
 #   that is reported always counts. The base branch is fetched and is
 #   the only place read, never the worktree or the environment, so a PR can't change the setting
 #   for its own merge. Anything else returns 1 (wait): no file, no key or true silently, a
-#   failed fetch or any other value with a note on stderr.
+#   failed fetch, both names or any other value with a note on stderr. The key is read with
+#   setting_value (lib-setting-names.sh), which sets SETTING_KEY_USED to the name the file used.
 #
 # read_rule_required_contexts BASE [REPO]
 #   The status check contexts the base branch's rules require (#4269): the required_status_checks
@@ -49,6 +50,10 @@
 #   read once per process. When they can't be read, it warns once and leaves CHECKS as it is,
 #   so the caller waits only for the required checks gh reports. An empty BASE does nothing.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
+
+# shellcheck source=lib-setting-names.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); if [ -f "$d/lib-setting-names.sh" ]; then
+  echo "$d/lib-setting-names.sh"; else lib_path lib-setting-names.sh; fi)"
 
 # _read_pr_checks PR_NUMBER REPO LABEL GH_ARGS...
 #   The gh call and error handling both readers share. GH_ARGS go to gh pr checks and LABEL
@@ -100,26 +105,26 @@ read_all_checks() {
 }
 
 pr_runs_no_ci() {
-  local base="$1" text value err
+  local base="$1" text err rc=0
   [ -n "${base}" ] || return 1
   if ! err=$(git fetch --quiet origin "${base}" 2>&1); then
-    echo "Note: could not fetch origin/${base} to read [ci] pr_checks, so waiting for checks as usual: $(printf '%s' "${err}" | tr '\r\n' '  ' | head -c 300)" >&2
+    echo "Note: could not fetch origin/${base} to read [ci] runs_on_prs, so waiting for checks as usual: $(printf '%s' "${err}" | tr '\r\n' '  ' | head -c 300)" >&2
     return 1
   fi
   text=$(git show "origin/${base}:.conductor/pipeline.toml" 2>/dev/null) || return 1
-  # Prints "=VALUE" for a bare `pr_checks = VALUE` in the [ci] table, nothing without one.
-  value=$(awk '
-    { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line) }
-    line ~ /^\[/ { in_ci = (line ~ /^\[[ \t]*ci[ \t]*\][ \t]*(#.*)?$/); next }
-    in_ci && line ~ /^pr_checks[ \t]*=/ {
-      sub(/^pr_checks[ \t]*=[ \t]*/, "", line); sub(/[ \t]*(#.*)?$/, "", line)
-      print "=" line; exit
-    }' <<< "${text}") || return 1
-  case "${value}" in
-    "=false") return 0 ;;
-    "" | "=true") return 1 ;;
+  setting_value "${text}" ci runs_on_prs || rc=$?
+  case "${rc}" in
+    0) ;;
+    2)
+      echo "Note: .conductor/pipeline.toml on origin/${base}: ${SETTING_ERROR}; waiting for checks as usual." >&2
+      return 1 ;;
+    *) return 1 ;;
+  esac
+  case "${SETTING_VALUE}" in
+    false) return 0 ;;
+    true) return 1 ;;
     *)
-      echo "Note: [ci] pr_checks in .conductor/pipeline.toml on origin/${base} must be true or false, got ${value#=}; waiting for checks as usual." >&2
+      echo "Note: [ci] ${SETTING_KEY_USED} in .conductor/pipeline.toml on origin/${base} must be true or false, got ${SETTING_VALUE}; waiting for checks as usual." >&2
       return 1 ;;
   esac
 }

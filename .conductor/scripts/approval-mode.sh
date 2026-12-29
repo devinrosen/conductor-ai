@@ -2,7 +2,7 @@
 # approval-mode.sh — iterate-pr, when the review approved: who runs the tests the review rounds
 # left out (#4367)?
 #
-# With after_review = "quick" in verify.toml CI does: the marker ci_at_approval makes iterate-pr
+# With checks_after_review = "quick" in verify.toml CI does: the marker ci_at_approval makes iterate-pr
 # call ci-at-approval, which waits for CI on the approved commit and runs here only what CI has no
 # result for. Without it (the default, or a verify.toml this conductor can't read, with a warning)
 # iterate-pr calls verify-at-approval, as before.
@@ -25,7 +25,7 @@ markers='[]'
 context="The device stage runs when it is pending."
 if vc_after_review_quick approval-mode; then
   markers='["ci_at_approval"]'
-  context="after_review is quick: CI's result on the approved commit decides."
+  context="checks_after_review is quick: CI's result on the approved commit decides."
 fi
 
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). A file that

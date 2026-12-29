@@ -16,6 +16,7 @@ paths = [
   "conductor-core/src/pipeline/**",
   "conductor-core/src/queue/watch/modes.rs",
   ".conductor/scripts/lib-verify-config.sh",
+  ".conductor/scripts/lib-setting-names.sh",
 ]
 
 # What an agent may do with this repo's queue items, at most, in any watch mode (#3999). Read from

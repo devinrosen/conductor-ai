@@ -2041,7 +2041,7 @@ pub struct QueueStatusItem {
     /// answered lets go first.
     pub waiting_for_merge: Option<QueueStatusMerge>,
     /// The place in a pool that a `gated` item's run waits for: a free slot for its agent, or
-    /// one in a pool that the repo's `[resources]` name (#4094). Also set for a `merging` item
+    /// one in a pool that the repo's `[step_pools]` name (#4094). Also set for a `merging` item
     /// whose run waits for such a pool.
     pub waiting_for_slot: Option<QueueStatusSlot>,
     /// The item a `pending` item waits for after `conductor queue retry --after`, and the retry
@@ -2194,7 +2194,7 @@ pub struct QueueStatusSlot {
     /// When that gate was answered, or when the wait began.
     pub answered_at: String,
     /// The pool: `agent` for a free `[queue] max_concurrent` slot, or the one that the repo's
-    /// `[resources]` name for the step.
+    /// `[step_pools]` name for the step.
     pub pool: String,
     /// The step that waits for the place.
     pub step: String,

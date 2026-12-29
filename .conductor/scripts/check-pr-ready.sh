@@ -24,7 +24,7 @@
 # read, before treating the list as empty (#3642). Right after a push GitHub hasn't
 # registered the checks yet. The recheck steps set EMPTY_CHECKS_POLLS=0, since
 # wait-for-pr-checks has already waited before them. A dry run doesn't poll, and neither does a
-# PR whose base branch says `[ci] pr_checks = false` in .conductor/pipeline.toml (the repo's PRs
+# PR whose base branch says `[ci] runs_on_prs = false` in .conductor/pipeline.toml (the repo's PRs
 # run no CI, #3812; pr_runs_no_ci in lib-pr-checks.sh). Checks that are reported always count,
 # DEFER_BASE (true or false, default false; "true" on every recheck in prepare-merge, #3855,
 # #4331): a base that moved or conflicts doesn't refuse. Other PRs merge while a gate, a review
@@ -883,7 +883,7 @@ read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
 # repo's PRs run no CI (#3812).
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POLLS}" -gt 0 ] && ! is_true "${DRY_RUN}"; then
   if pr_runs_no_ci "${BASE_BRANCH}"; then
-    echo "Note: origin/${BASE_BRANCH} sets [ci] pr_checks = false; not waiting for checks to register." >&2
+    echo "Note: origin/${BASE_BRANCH} sets [ci] ${SETTING_KEY_USED} = false; not waiting for checks to register." >&2
   else
     echo "Note: ${CHECKS_EMPTY_REASON:-no required checks reported} yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
     polls=0

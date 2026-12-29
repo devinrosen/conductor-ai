@@ -51,6 +51,11 @@
 # line with `<key> = <value>`, and verify.toml is then part of the release commit. Turning it on
 # earlier would stop every installed conductor, which refuses the unknown key. A line naming
 # another version is left as it is.
+#
+# A setting can get its new name the same way (#4605): a comment line
+# `# Rename it with the X.Y.Z release: <key> = <value>` directly above the line with the old name.
+# A bump to X.Y.Z replaces both lines with `<key> = <value>`. A marker with no setting line after
+# it (the end of the file, a blank line or a comment) refuses before anything is edited.
 # Ported from runkon/runkon's scripts/release/bump.sh.
 set -euo pipefail
 
@@ -157,7 +162,19 @@ turned_on=""
 if [[ -f $verify ]]; then
   turned_on=$(awk -v p="$turn_on" 'index($0, p) == 1 { print substr($0, length(p) + 1) }' "$verify")
 fi
-[[ -z $turned_on ]] || files+=("$verify")
+# Settings that get their new name with this version: the marker and the old line after it.
+rename="# Rename it with the $new release: "
+renamed=""
+if [[ -f $verify ]]; then
+  if ! renamed=$(awk -v p="$rename" '
+    want { if ($0 ~ /^[ \t]*(#|$)/) exit 3; want = 0 }
+    index($0, p) == 1 { print substr($0, length(p) + 1); want = 1 }
+    END { if (want) exit 3 }' "$verify"); then
+    echo "error: a '${rename}<key> = <value>' line in $verify must be directly above the setting it renames; nothing edited" >&2
+    exit 1
+  fi
+fi
+[[ -z $turned_on && -z $renamed ]] || files+=("$verify")
 
 if ! git diff --quiet HEAD -- "${files[@]}"; then
   echo "error: uncommitted changes in files this script edits; commit or revert them first:" >&2
@@ -327,6 +344,24 @@ if [[ -n $turned_on ]]; then
     fi
     echo "turned on in $verify: $setting"
   done <<< "$turned_on"
+fi
+
+# .conductor/verify.toml, when settings get their new name with this version: each marker and the
+# old line under it become the setting.
+if [[ -n $renamed ]]; then
+  awk -v p="$rename" '
+    skip { skip = 0; next }
+    index($0, p) == 1 { print substr($0, length(p) + 1); skip = 1; next }
+    { print }' "$verify" > "$tmp/out"
+  cat "$tmp/out" > "$verify"
+  while IFS= read -r setting; do
+    if ! grep -qxF -- "$setting" "$verify" || grep -qF -- "$rename" "$verify"; then
+      echo "error: failed to rename to '$setting' in $verify" >&2
+      echo "undo: $undo" >&2
+      exit 1
+    fi
+    echo "renamed in $verify: $setting"
+  done <<< "$renamed"
 fi
 
 if ! cargo update -w --offline > "$tmp/cargo.log" 2>&1; then

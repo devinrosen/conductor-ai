@@ -102,7 +102,7 @@ fn a_repo_whose_ci_cant_stand_in_is_refused() {
     let (sc, reviewed) = scratch();
     sc.write(".conductor/pipeline.toml", "[ci]\npr_checks = false\n");
     match run(&sc, &reviewed) {
-        QuickOutcome::Error(e) => assert!(e.contains("pr_checks = false"), "{e}"),
+        QuickOutcome::Error(e) => assert!(e.contains("runs_on_prs = false"), "{e}"),
         other => panic!("{other:?}"),
     }
 }
