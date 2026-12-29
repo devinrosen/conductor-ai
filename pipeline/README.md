@@ -34,7 +34,10 @@ Excluded, and why:
 - the tests of conductor-ai's release scripts and of the packaging of the base;
 - conductor-ai's fillings of the `release` workflow's hooks (`hook-release-check`,
   `hook-release-test`, `hook-release-version`, `hook-release-ci`, `hook-release-after-merge`), the
-  `release-*.sh` scripts only they run and their tests (#3842, #4368).
+  `release-*.sh` scripts only they run and their tests (#3842, #4368);
+- the test of conductor-ai's size check of its bash scripts (`test-script-size.sh`, #4426). The
+  check and its list are in the root `scripts/` folder, which the base never holds:
+  [Which language a piece belongs in](#which-language-a-piece-belongs-in).
 
 **Adding a conductor-ai-specific file** under one of the six directories means adding it to
 `exclude` in the same change, or it ships to every repo that pins the base. That includes a
@@ -63,6 +66,41 @@ and schemas the base contains, except through an optional call, with fixture cas
 the check reports a dangling reference. The CLI test
 `workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base` runs the
 branch-built `conductor workflow validate --all` in a repo holding only `pipeline.toml`.
+
+## Which language a piece belongs in
+
+A new piece of the pipeline, or a part moved out of a long script, goes in the language its kind
+picks (#4426):
+
+| Kind | Test | Language |
+|---|---|---|
+| Mechanism | It just has to work, and no team would want it different | Rust: a `conductor pipeline` command |
+| Policy, a choice | Another team may want another value | A setting in TOML |
+| Policy, a rule | Another team may want to decide differently | Python 3.9 or later, standard library only |
+| Glue | Runs a tool and reports the result | Bash, short |
+
+A repo's override of a script may be in any language, as today
+([Scripts and libraries in overrides](#scripts-and-libraries-in-overrides)).
+
+**Short bash.** A bash script in `.conductor/scripts/` may have at most 200 lines of code.
+Blank lines, whitespace-only lines and lines that are only a comment (the shebang too) don't
+count; a heredoc line that starts with `#` doesn't either. `scripts/check-script-size.sh` checks
+it, and a longer script fails with a message that names the file, its size and this rule. Test
+scripts are not held to it.
+
+**The longer scripts of today** are on a list, `scripts/script-size-limits.txt`, each with a
+limit: its size when the check came in plus 20 lines, so that a small fix still fits.
+
+- A limit is never raised. A script that needs more moves a part to Python, a TOML setting or a
+  `conductor pipeline` command.
+- No script is added to the list.
+- A listed script at 200 or less, or one that is gone, must leave the list: the check fails until
+  it does.
+
+The check is about conductor-ai's own scripts, so it isn't in the base: the check and its list
+are in the root `scripts/` folder, and its fixture test `tests/test-script-size.sh` is in
+`exclude`. It runs in `.conductor/tests/run.sh` (so in CI's Pipeline Scripts job), and verify runs
+it whenever a pipeline script changes (a `[[test_when]]` in `.conductor/verify.toml`).
 
 ## Release
 

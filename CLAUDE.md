@@ -136,10 +136,11 @@ The next milestone can be queued before the current release ships: `conductor qu
 
 ### Pipeline base
 
-The generic part of `.conductor/` (workflows, scripts, agents, prompts, schemas and tests) ships with each release as the **pipeline base**, which other repos pin in `.conductor/pipeline.toml`. `scripts/release/package-base.sh` packages it from `.conductor/`, using `pipeline/base.toml` (version, `exclude`) and the overlay in `pipeline/base-overrides/`. So a change under `.conductor/` usually reaches other repos. Three rules:
+The generic part of `.conductor/` (workflows, scripts, agents, prompts, schemas and tests) ships with each release as the **pipeline base**, which other repos pin in `.conductor/pipeline.toml`. `scripts/release/package-base.sh` packages it from `.conductor/`, using `pipeline/base.toml` (version, `exclude`) and the overlay in `pipeline/base-overrides/`. So a change under `.conductor/` usually reaches other repos. Four rules:
 
 - Add a conductor-ai-specific file under those directories to `exclude` in `pipeline/base.toml`, along with the agents and scripts only it uses.
 - Never name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook: `aggregate-reviews.sh` finds reviewers by that name.
+- A new pipeline piece goes in the language [the table](pipeline/README.md#which-language-a-piece-belongs-in) picks: Rust for mechanism, TOML for a policy choice, Python for a policy rule, short bash for glue. A bash script in `.conductor/scripts/` has at most 200 lines of code (`scripts/check-script-size.sh`); the longer ones of today are held to their limits in `scripts/script-size-limits.txt`, which are never raised.
 - When a base script starts calling a new `conductor` subcommand, add a `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>` comment line to `pipeline/base.toml` and leave `min_conductor` as it is. `bump.sh` makes the raise ([`min_conductor`](pipeline/README.md#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
 Read the matching section of [pipeline/README.md](pipeline/README.md) before changing the base or a repo's use of it:

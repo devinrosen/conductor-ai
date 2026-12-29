@@ -11,6 +11,7 @@ When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract
 - Design pattern misuse or missed opportunities, especially the manager pattern used throughout conductor-core
 - API surface consistency across manager structs (RepoManager, WorktreeManager, AgentManager, etc.)
 - Crate boundary violations: conductor-core should be a clean library; CLI/TUI/web are thin consumers; binary crates must not reach into internal DB logic
+- Which language a pipeline piece belongs in (`pipeline/README.md`, "Which language a piece belongs in"): mechanism in Rust as a `conductor pipeline` command, a policy choice as a TOML setting, a policy rule in Python 3.9+ with the standard library only, glue in short bash. Flag new policy logic written in bash under `.conductor/scripts/`, and a script that grows towards its limit with policy. A bash script there has at most 200 lines of code (`scripts/check-script-size.sh`); flag any raised limit or new entry in `scripts/script-size-limits.txt`, since a limit is never raised and no script is added
 - MCP tool classification: when a tool is added to `conductor-cli/src/mcp/tools/mod.rs`, or moved between `READ_ONLY_TOOLS` and `OTHER_TOOLS`, check its handler (one hop) for subprocess (`std::process::Command`, `gh`, `git`) or network calls. A tool that makes them must not be in `READ_ONLY_TOOLS`, because those tools run under the database-only timeout
 
 ### Security
