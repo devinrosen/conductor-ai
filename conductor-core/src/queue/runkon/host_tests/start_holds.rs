@@ -101,14 +101,21 @@ fn a_ticket_with_the_label_starts_no_check_and_no_run_until_the_label_is_off() {
         &[TicketHold::NeedsTriage],
         "not ready: has the label needs-triage",
     );
-    assert!(f.check_launches().is_empty(), "the check's agent didn't start");
+    assert!(
+        f.check_launches().is_empty(),
+        "the check's agent didn't start"
+    );
     assert_eq!(f.runs(), 0);
     assert_eq!(f.check_state(1), Some(CheckState::Due), "no check has run");
 
     f.says("1", facts(Some("OWNER"), Some("owner"), &[]));
     f.read_again();
     assert!(f.item(1).start_holds.is_empty());
-    assert_eq!(f.check_launches().len(), 1, "its check starts once the label is off");
+    assert_eq!(
+        f.check_launches().len(),
+        1,
+        "its check starts once the label is off"
+    );
 }
 
 #[test]

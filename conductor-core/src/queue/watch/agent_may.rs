@@ -161,13 +161,13 @@ mod tests {
 
     use super::*;
     use crate::error::ConductorError;
+    use crate::queue::start_hold::{
+        StartHoldRecord, TicketHold, AGENT_REFUSAL_AUTHOR, AGENT_REFUSAL_TRIAGE,
+    };
     use crate::queue::{
         answer_gate, approve_item, edit_item, park_item, recheck_item_by_id, retry_item_by_id,
         status_json_with, AlreadyFixed, Caller, CheckState, GateAnswer, IssueCloser, ParkedFrom,
         QueueState, RetryRequest, RunnerStatus, SignOff,
-    };
-    use crate::queue::start_hold::{
-        StartHoldRecord, TicketHold, AGENT_REFUSAL_AUTHOR, AGENT_REFUSAL_TRIAGE,
     };
     use crate::test_helpers::queue_fixture::check;
     use crate::test_helpers::{

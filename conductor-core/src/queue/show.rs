@@ -399,8 +399,7 @@ fn next_of(entry: &StatusEntry, item: &QueueStatusItem, now: DateTime<Utc>) -> V
         return gate_commands(gate);
     }
     // Held before it starts (#4600): a person reads it, then takes the label off or starts it.
-    if let Some(command) =
-        super::start_hold::next_command(&label, &item.ticket, &item.start_holds)
+    if let Some(command) = super::start_hold::next_command(&label, &item.ticket, &item.start_holds)
     {
         let does = if super::start_hold::has_triage(&item.start_holds) {
             "Takes the label needs-triage off, once you have read the ticket; it starts at the \

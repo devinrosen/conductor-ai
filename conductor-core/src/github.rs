@@ -2400,11 +2400,9 @@ mod tests {
         assert_eq!(issue.author.as_deref(), Some("octocat"));
         assert_eq!(issue.author_association.as_deref(), Some("NONE"));
 
-        let gone = parse_issue_start_facts(
-            br#"{"title":"T","body":null,"labels":[],"user":null}"#,
-            "7",
-        )
-        .unwrap();
+        let gone =
+            parse_issue_start_facts(br#"{"title":"T","body":null,"labels":[],"user":null}"#, "7")
+                .unwrap();
         assert_eq!(gone.body, "");
         assert!(gone.labels.is_empty());
         assert_eq!(gone.author, None, "a deleted account has no login");

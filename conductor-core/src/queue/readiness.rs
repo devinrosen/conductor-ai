@@ -1539,9 +1539,7 @@ fn is_held(item: &QueueItem) -> bool {
         && matches!(
             super::park_kind(item),
             Some(
-                super::ParkKind::NotReady
-                    | super::ParkKind::Settling
-                    | super::ParkKind::StartHeld
+                super::ParkKind::NotReady | super::ParkKind::Settling | super::ParkKind::StartHeld
             )
         )
 }

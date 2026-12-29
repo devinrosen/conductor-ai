@@ -110,10 +110,11 @@ pub fn author_trusted(facts: &IssueStartFacts, trusted_authors: &[String]) -> bo
     let Some(author) = facts.author.as_deref() else {
         return false;
     };
-    let by_association = facts
-        .author_association
-        .as_deref()
-        .is_some_and(|a| TRUSTED_ASSOCIATIONS.iter().any(|t| t.eq_ignore_ascii_case(a)));
+    let by_association = facts.author_association.as_deref().is_some_and(|a| {
+        TRUSTED_ASSOCIATIONS
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(a))
+    });
     by_association
         || trusted_authors
             .iter()
@@ -296,13 +297,20 @@ mod tests {
             Some("not ready: its author couldn't be read")
         );
         assert_eq!(unread(&[]), [untrusted(None, None, false)]);
-        assert_eq!(unread(&[TicketHold::NeedsTriage]), [TicketHold::NeedsTriage]);
+        assert_eq!(
+            unread(&[TicketHold::NeedsTriage]),
+            [TicketHold::NeedsTriage]
+        );
     }
 
     #[test]
     fn a_listed_login_is_trusted_in_any_case() {
         let listed = vec!["My-Bot[bot]".to_string()];
-        let holds = evaluate(&facts(Some("NONE"), Some("my-bot[bot]"), &[]), &listed, None);
+        let holds = evaluate(
+            &facts(Some("NONE"), Some("my-bot[bot]"), &[]),
+            &listed,
+            None,
+        );
         assert!(holds.is_empty(), "{holds:?}");
         let holds = evaluate(&facts(Some("NONE"), Some("other"), &[]), &listed, None);
         assert_eq!(holds, [untrusted(Some("other"), Some("NONE"), false)]);
@@ -310,7 +318,11 @@ mod tests {
 
     #[test]
     fn the_label_holds_a_trusted_author_and_comes_first() {
-        let holds = evaluate(&facts(Some("OWNER"), Some("me"), &["Needs-Triage"]), &[], None);
+        let holds = evaluate(
+            &facts(Some("OWNER"), Some("me"), &["Needs-Triage"]),
+            &[],
+            None,
+        );
         assert_eq!(holds, [TicketHold::NeedsTriage]);
         assert_eq!(
             reason(&holds).as_deref(),

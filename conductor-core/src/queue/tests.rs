@@ -3958,7 +3958,11 @@ impl MergeLookup for StartFacts {
 #[test]
 fn queue_add_accepts_a_held_ticket_and_says_it_will_be_held_and_why() {
     let f = Fixture::new();
-    let tickets = [f.ticket("alpha", "1"), f.ticket("alpha", "2"), f.ticket("alpha", "3")];
+    let tickets = [
+        f.ticket("alpha", "1"),
+        f.ticket("alpha", "2"),
+        f.ticket("alpha", "3"),
+    ];
     let facts = |labels: &[&str], author: &str, association: &str| crate::github::IssueStartFacts {
         title: "t".into(),
         body: "b".into(),
@@ -3994,5 +3998,8 @@ fn queue_add_accepts_a_held_ticket_and_says_it_will_be_held_and_why() {
     let item = resolve_item(&f.conn, "alpha#1").unwrap();
     assert_eq!(item.start_holds, [start_hold::TicketHold::NeedsTriage]);
     assert_eq!(item.state, QueueState::Parked);
-    assert!(resolve_item(&f.conn, "alpha#3").unwrap().start_holds.is_empty());
+    assert!(resolve_item(&f.conn, "alpha#3")
+        .unwrap()
+        .start_holds
+        .is_empty());
 }

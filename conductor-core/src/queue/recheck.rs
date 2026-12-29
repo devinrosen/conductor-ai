@@ -307,12 +307,7 @@ fn started(item: &QueueItem) -> Option<String> {
     let waits_to_start = matches!(item.state, QueueState::Pending | QueueState::Ready)
         || matches!(
             kind,
-            Some(
-                ParkKind::NotReady
-                    | ParkKind::Settling
-                    | ParkKind::Waiting
-                    | ParkKind::StartHeld
-            )
+            Some(ParkKind::NotReady | ParkKind::Settling | ParkKind::Waiting | ParkKind::StartHeld)
         );
     if !waits_to_start {
         return Some(format!("{label} is {}, and {ONLY}", item.shown_state()));

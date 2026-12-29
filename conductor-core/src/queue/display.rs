@@ -216,10 +216,9 @@ fn park_stage(kind: ParkKind) -> QueueStage {
         // runs again by itself (#4265).
         ParkKind::Held | ParkKind::TransientRetry => QueueStage::Approved,
         // Claimed: a person is on it, so it still waits for one.
-        ParkKind::SignOff
-        | ParkKind::AlreadyFixed
-        | ParkKind::NotReady
-        | ParkKind::StartHeld => QueueStage::NeedsYou,
+        ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::NotReady | ParkKind::StartHeld => {
+            QueueStage::NeedsYou
+        }
     }
 }
 
@@ -466,12 +465,9 @@ pub fn waits_on_at(e: &StatusEntry, now: DateTime<Utc>) -> Option<String> {
     {
         // Held only until its edits settle (#4220): the runner checks it again, not a person.
         format!("changed during its check: checked again at {until}")
-    } else if let Some(next) = super::start_hold::next_command(
-        &i.label(),
-        &i.ticket_source_id,
-        &i.start_holds,
-    )
-    .filter(|_| e.shown_state_at(now) == ParkKind::StartHeld.as_str())
+    } else if let Some(next) =
+        super::start_hold::next_command(&i.label(), &i.ticket_source_id, &i.start_holds)
+            .filter(|_| e.shown_state_at(now) == ParkKind::StartHeld.as_str())
     {
         // Held before it starts (#4600): a person reads it, then ends the hold.
         format!(

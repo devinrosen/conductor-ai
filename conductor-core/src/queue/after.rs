@@ -260,7 +260,10 @@ pub(super) fn check_target(
         ),
         Some(ParkKind::StartHeld) => format!(
             "{target_label} wasn't started ({}); {}, first",
-            target.parked_reason.as_deref().unwrap_or("held before it starts"),
+            target
+                .parked_reason
+                .as_deref()
+                .unwrap_or("held before it starts"),
             super::retry::start_hold_next(&target_label, target)
         ),
         _ => return Ok(()),
@@ -548,7 +551,9 @@ fn check_markable(conn: &Connection, item: &QueueItem, now: DateTime<Utc>) -> Re
         )),
         Some(ParkKind::StartHeld) => Some(format!(
             "{label} wasn't started ({}); nothing failed, so there is nothing to fix: {}",
-            item.parked_reason.as_deref().unwrap_or("held before it starts"),
+            item.parked_reason
+                .as_deref()
+                .unwrap_or("held before it starts"),
             super::retry::start_hold_next(&label, item)
         )),
         None => Some(match waiting_after(conn, item).filter(|a| !a.hold) {

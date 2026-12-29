@@ -62,9 +62,7 @@ impl Need {
                 }));
             }
             Some(ParkKind::Failed | ParkKind::BeingFixed) => ParkKind::Failed,
-            Some(kind @ (ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::StartHeld)) => {
-                kind
-            }
+            Some(kind @ (ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::StartHeld)) => kind,
             Some(
                 ParkKind::Waiting | ParkKind::Settling | ParkKind::Held | ParkKind::TransientRetry,
             )

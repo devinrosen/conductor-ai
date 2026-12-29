@@ -372,10 +372,7 @@ fn approve_start_hold(
     let triage = start_hold::has_triage(&item.start_holds);
     check(item, AgentAction::StartHeldTicket { triage })?;
     let refused = || {
-        ConductorError::InvalidInput(start_hold::approve_refusal(
-            &label,
-            &item.ticket_source_id,
-        ))
+        ConductorError::InvalidInput(start_hold::approve_refusal(&label, &item.ticket_source_id))
     };
     if triage {
         return Err(refused());
@@ -397,7 +394,10 @@ fn approve_start_hold(
     };
     let holds = start_hold::evaluate(&facts, &config.queue.trusted_authors, Some(&approval));
     Stores::on(conn)?.update(&item.id, now, |stored| {
-        let record = stored.payload.start_hold.get_or_insert_with(Default::default);
+        let record = stored
+            .payload
+            .start_hold
+            .get_or_insert_with(Default::default);
         record.approval = Some(approval.clone());
         record.holds = holds.clone();
         Ok(())

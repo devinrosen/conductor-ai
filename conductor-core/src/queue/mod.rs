@@ -1426,7 +1426,10 @@ fn note_start_hold(
     }
     store::Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
         if runkon::mapping::before_start(stored) {
-            let record = stored.payload.start_hold.get_or_insert_with(Default::default);
+            let record = stored
+                .payload
+                .start_hold
+                .get_or_insert_with(Default::default);
             record.holds = holds.clone();
         }
         Ok(())

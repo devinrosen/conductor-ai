@@ -917,8 +917,7 @@ pub(in crate::queue) fn start_holds_of(item: &RunkonItem) -> &[TicketHold] {
 /// waits for its check (which isn't running) or its ticket run, with no run to resume.
 pub(in crate::queue) fn before_start(item: &RunkonItem) -> bool {
     let payload = &item.payload;
-    if payload.worktree_id.is_some() || payload.pr_number.is_some() || payload.runs.run.is_some()
-    {
+    if payload.worktree_id.is_some() || payload.pr_number.is_some() || payload.runs.run.is_some() {
         return false;
     }
     match &item.phase {
