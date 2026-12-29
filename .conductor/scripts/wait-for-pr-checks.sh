@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # wait-for-pr-checks.sh — verify-and-merge, after a base merge (#3436) or a checks_pending result (#3480), and the release workflow, before its gate (#3842). Polls the PR's
 # required checks until they are green on the local HEAD. Refuses, with a one-line reason
-# on stderr and exit 1, on a failing check, unreadable gh output or the timeout.
+# on stderr and exit 1, on a failing check, unreadable gh output, the timeout or a PR that
+# conflicts with its base before its checks registered (ON_CONFLICT, below).
 # Env vars: PR_NUMBER (required), REQUIRED_CHECKS (comma-separated names that must be
 # present and passing; the names check-pr-ready saw before the merge, may be empty),
 # WAIT_TIMEOUT (seconds, default 2700), POLL_INTERVAL (seconds, default 30),
 # EMPTY_GRACE (seconds to keep polling when no check is reported and none is named,
-# default 300), WAIT_ALL_CHECKS (true or false, default false; below), DRY_RUN.
+# default 300), WAIT_ALL_CHECKS (true or false, default false; below), ON_FAIL and
+# ON_CONFLICT (below), DRY_RUN.
 #
 # A name that hasn't appeared yet counts as pending: right after a push only some checks
 # are registered, so "nothing pending" alone would pass too early. Besides REQUIRED_CHECKS, the
@@ -37,6 +39,18 @@
 # checks_failed and failed_checks (the comma-separated names) and exits 0, so that merge-prepared
 # can end with "prepare again" instead of a stop. Unreadable gh output, a bad input and a PR head
 # that never matches the local head still fail or refuse as before.
+#
+# ON_CONFLICT (refuse or report, default refuse; #4628): GitHub starts no checks for a PR that
+# conflicts with its base, so a wait after a push to such a PR would last its whole WAIT_TIMEOUT.
+# Each poll also reads the PR's mergeable. When the PR head is the local head, mergeable is
+# CONFLICTING and a required check hasn't registered on the head (unregistered_required in
+# lib-pr-checks.sh), on two polls in a row (GitHub's value can lag a push), the wait can't
+# succeed. With refuse it stops at once (FLOW_STOP, whatever ON_FAIL is: checks_failed would
+# start a CI fix for checks that never ran) with a reason naming the conflict and the base
+# branch; with report it emits the marker base_conflict with that reason as its context and
+# exits 0 (prepare-merge, which then prepares the PR again). UNKNOWN, MERGEABLE or an unreadable
+# value waits as before, and so does a conflict while every required check has registered: they
+# can still finish, and the conflict is merge-prepared's.
 #
 # A required check that failed on an infrastructure error (a download, DNS, connection, TLS, HTTP
 # 429 or 5xx error, or a lost runner) is rerun once before any of that (#4304, lib-ci-rerun.sh):
@@ -99,6 +113,11 @@ case "${ON_FAIL:=refuse}" in
   refuse|report) ;;
   *) fail "ON_FAIL must be refuse or report, got '${ON_FAIL}'" ;;
 esac
+ON_CONFLICT=$(clean ON_CONFLICT)
+case "${ON_CONFLICT:=refuse}" in
+  refuse|report) ;;
+  *) fail "ON_CONFLICT must be refuse or report, got '${ON_CONFLICT}'" ;;
+esac
 
 emit() { # CONTEXT [CHECK_RESULTS_JSON]
   jq -n --arg c "$1${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --argjson r "${2:-null}" \
@@ -118,6 +137,14 @@ checks_failed() {
 
 # rerun_or_fail NAMES CHECKS_JSON — required checks are failing (CHECKS_JSON: [{name, bucket,
 # link}]). Returns when they were or will be rerun, for another poll; otherwise ends the script.
+# base_conflict NAMES — the PR conflicts with its base and NAMES haven't registered: see ON_CONFLICT.
+base_conflict() {
+  local r; r="PR #${PR_NUMBER} conflicts with its base $(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""'), and GitHub starts no checks until that is resolved (not registered yet: $1)"
+  [ "${ON_CONFLICT}" = "report" ] || refuse "${r}"
+  jq -n --arg c "${r}" '{markers: ["base_conflict"], context: $c}' | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+  exit 0
+}
+
 rerun_or_fail() {
   local n
   ci_rerun_failing "$2" "${LOCAL_HEAD}"
@@ -219,15 +246,19 @@ report_progress() {
 
 # The names of the last poll's checks when it found them all finished, "" otherwise.
 FINISHED_NAMES=""
+# How many polls in a row found a conflict with a required check not registered (ON_CONFLICT).
+CONFLICT_READS=0
 
 while :; do
   PREV_NAMES="${FINISHED_NAMES}"
   FINISHED_NAMES=""
+  PREV_CONFLICTS="${CONFLICT_READS}"
+  CONFLICT_READS=0
   ELAPSED=$(( $(date +%s) - START ))
   TIMED_OUT=false
   [ "${ELAPSED}" -ge "${WAIT_TIMEOUT}" ] && TIMED_OUT=true
 
-  PR_JSON=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid,baseRefName) \
+  PR_JSON=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid,baseRefName,mergeable) \
     || fail "could not read PR #${PR_NUMBER}"
   PR_HEAD=$(printf '%s' "${PR_JSON}" | jq -r '.headRefOid // ""')
   if [ "${PR_HEAD}" != "${LOCAL_HEAD}" ]; then
@@ -267,6 +298,8 @@ while :; do
       LAST="${WAITING}"
       UNREGISTERED=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.unregistered == true) | .name] | join(", ")')
       [ -z "${UNREGISTERED}" ] || LAST_NOTE=" (not registered yet: ${UNREGISTERED})"
+      NOT_REG=$(unregistered_required "${CHECKS}" "${REQUIRED_CHECKS}")
+      [ "$(printf '%s' "${PR_JSON}" | jq -r '.mergeable // ""')" != CONFLICTING ] || [ -z "${NOT_REG}" ] || CONFLICT_READS=$((PREV_CONFLICTS + 1))
     elif [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ]; then
       SETTLED="required checks green on ${SHORT}"
     # Nothing reported and nothing named: the repo may have no required checks or no CI, or
@@ -329,6 +362,7 @@ while :; do
       fi
     else
       report_progress "${CHECKS}" "[]" "${REQUIRED_CHECKS}"
+      [ "${CONFLICT_READS}" -lt 2 ] || base_conflict "${NOT_REG}"
     fi
     ${TIMED_OUT} && checks_failed "${LAST}" "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}${LAST_NOTE}"
   fi

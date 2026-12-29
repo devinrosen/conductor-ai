@@ -281,6 +281,47 @@ fn a_pr_sent_back_again_and_again_parks_for_a_person() {
     assert_eq!(f.park_notices(1), 1);
 }
 
+/// A `prepare-merge` that a conflict ended completes without a record (#4628), so
+/// `merge-prepared`'s read-prepared says `conflict`, with no files. The PR is prepared again
+/// without a person, each time counted toward the limit on send-backs, and its `sent_back` entry
+/// names the conflict.
+#[test]
+fn a_pr_that_starts_to_conflict_while_preparing_is_prepared_again_within_the_limit() {
+    const CONFLICT: &str = "merge-prepared sent it back to prepare-merge: conflict";
+    let conflict = |f: &Fixture| {
+        f.completes_with_outcome(
+            1,
+            &format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
+            r#"{"prepare_again":"true","reason":"conflict","files":""}"#,
+        );
+    };
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    for round in 1..=3 {
+        f.finish_prepare(1);
+        assert_eq!(f.state(1), QueueState::Merging);
+        conflict(&f);
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Preparing, "{item:?}");
+        assert_eq!(item.parked_reason, None);
+        assert!(!needs_person(&item, None), "{item:?}");
+        assert_eq!(item.send_backs.len(), round);
+        let sent_back = f.sent_back_input(round).unwrap();
+        assert_eq!(sent_back.len(), round);
+        let last = &sent_back[round - 1];
+        assert_eq!(last["from"], "merge");
+        assert_eq!(last["kind"], "conflict");
+        assert_eq!(last["text"], CONFLICT);
+        assert_eq!(last["files"], serde_json::json!([]));
+    }
+    assert_eq!(f.park_notices(1), 0);
+    f.finish_prepare(1);
+    conflict(&f);
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert!(f.reason(1).contains("sent back 3 times"), "{}", f.reason(1));
+    assert_eq!(f.park_notices(1), 1);
+}
+
 #[test]
 fn an_unreadable_outcome_is_not_taken_for_a_merge() {
     let f = Fixture::split(1, 1);

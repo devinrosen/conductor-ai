@@ -49,6 +49,13 @@
 #   that isn't there. A context is matched by name only, whatever app reports it. The rules are
 #   read once per process. When they can't be read, it warns once and leaves CHECKS as it is,
 #   so the caller waits only for the required checks gh reports. An empty BASE does nothing.
+#
+# unregistered_required CHECKS_JSON NAMED
+#   Prints the comma-separated names of the required checks that haven't registered on the head
+#   (#4628): the entries of CHECKS_JSON that add_unregistered_required appended, then each name of
+#   the comma-separated NAMED that CHECKS_JSON doesn't list. A check gh reports, even a pending
+#   one, has registered. Prints "" when every one has; wait-for-pr-checks.sh reads a conflicting
+#   PR with an unregistered check as one GitHub starts no checks for.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
 
 # shellcheck source=lib-setting-names.sh
@@ -180,4 +187,14 @@ add_unregistered_required() {
     | $checks + [ $required[] | select(. as $n | all($checks[]; .name != $n))
                   | {name: ., bucket: "pending", unregistered: true} ]')
   return 0
+}
+
+unregistered_required() {
+  jq -rn --argjson checks "$1" --arg named "$2" '
+    ($checks | map(.name)) as $listed
+    | [ ($checks[] | select(.unregistered == true) | .name),
+        ($named | split(",") | map(sub("^ +"; "") | sub(" +$"; "")) | .[]
+          | select(. != "" and (. as $n | all($listed[]; . != $n)))) ]
+    | reduce .[] as $n ([]; if index([$n]) then . else . + [$n] end)
+    | join(", ")'
 }
