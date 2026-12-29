@@ -1922,6 +1922,49 @@ device = ["xcodebuild test"]
 }
 
 #[test]
+fn commands_device_paths_names_the_code_the_device_commands_cover() {
+    let c = ok(r#"[commands]
+test = ["make test"]
+device = ["xcodebuild test -scheme App"]
+device_paths = ["ios/App/**", "ios/AppTests/**"]
+"#);
+    let cmds = c.commands.expect("command mode");
+    assert_eq!(cmds.device_paths, v(&["ios/App/**", "ios/AppTests/**"]));
+    // Without it, all code: an empty list.
+    let c = ok("[commands]\ndevice = [\"xcodebuild test\"]\n");
+    assert!(c.commands.unwrap().device_paths.is_empty());
+}
+
+#[test]
+fn commands_device_paths_is_checked() {
+    rejects(
+        "[commands]\ndevice = [\"x\"]\ndevice_paths = []\n",
+        Some(3),
+        "`device_paths` must be a non-empty array of globs",
+    );
+    rejects(
+        "[commands]\ndevice = [\"x\"]\ndevice_paths = [\"/ios/**\"]\n",
+        Some(3),
+        "device_paths are globs on the repo-relative path, not empty or absolute, got `/ios/**`",
+    );
+    rejects(
+        "[commands]\ndevice = [\"x\"]\ndevice_paths = [\"ios/**\", \" \"]\n",
+        Some(3),
+        "device_paths are globs on the repo-relative path",
+    );
+    rejects(
+        "[commands]\ndevice = [\"x\"]\ndevice_paths = \"ios/**\"\n",
+        Some(3),
+        "`device_paths` must be an array of strings",
+    );
+    rejects(
+        "[commands]\ntest = [\"x\"]\ndevice_paths = [\"ios/**\"]\n",
+        None,
+        "[commands] `device_paths` names what the `device` commands cover; there are none",
+    );
+}
+
+#[test]
 fn a_command_table_is_checked() {
     rejects(
         "[commands]\ntest = [{ reader = \"cargo\" }]\n",

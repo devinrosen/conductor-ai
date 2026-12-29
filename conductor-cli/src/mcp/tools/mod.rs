@@ -1402,8 +1402,10 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_branch_suites",
             "The device suites on a base branch (#4491), which `[queue.branch_suites]` in a \
              repo's .conductor/pipeline.toml runs after every `merges_between_runs` of the \
-             queue's merges into it. `action` show (the default) returns the state: the setting, \
-             `merges_counted` and `merged_prs` since the last good commit, the run going on, the \
+             queue's merges into it, or only at the repo's release with \
+             `runs_only_at_release = true`, when the queue starts no run by itself. `action` \
+             show (the default) returns the state: the setting, `merges_counted` and \
+             `merged_prs` since the last good commit, the run going on, the \
              last run and its result, and `hold` once the suites failed twice (the commit, the \
              failing tests and the PRs merged since the last good commit), while which the queue \
              merges nothing more into the base. `run` runs the suites again on the base's newest \

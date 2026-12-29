@@ -3,7 +3,8 @@
 # branch? (#4492)
 #
 # With `[queue.branch_suites]` (#4491) the milestone queue runs verify's device stage on a base
-# branch after every N of its merges into it. prepare-merge runs this step before device-pending,
+# branch after every N of its merges into it, or the repo's release runs it
+# (`runs_only_at_release`, #4594). prepare-merge runs this step before device-pending,
 # after the steps that push before the checks, and merge-prepared after a base merge. When it emits the
 # device_on_base marker they don't run the device stage around this merge: prepare-merge skips
 # device-pending (and the verify-at-approval-review it would call) and merged-suites (PART=device);
@@ -14,21 +15,25 @@
 # `conductor pipeline device-on-base` decides (conductor 0.47.0): yes only when the setting in the
 # registered checkout matches the base, a full device run passed on the PR's own changes, every
 # commit since then is a clean merge of the base or touches no path the device stage covers, and
-# the PR lists no proof test in a file the device stage covers. Its proof files come from the PR
-# body's `## Proof of the criteria` (lib-criteria-proof.sh). verify asks again itself, so a stale
-# marker can only run the stage, never skip it.
+# (prepare-merge only) the PR lists no proof test in a file the device stage covers. Its proof
+# files come from the PR body's `## Proof of the criteria` (lib-criteria-proof.sh). merge-prepared
+# passes PROOF_RULE=false (#4594): its proof tests were checked at the prepared head, so no proof
+# file is read or passed; the fork check stays. verify asks again itself, so a stale marker can
+# only run the stage, never skip it.
 #
 # Emits the marker device_on_base only when the answer is yes, and always the outputs
 # device_on_base ("true" or "false"), device_on_base_note (the text the merge gate, both PR
-# comments and verify's device note show: the suites run on the base branch every N merges and
-# last passed for this PR at <commit>; empty for "false"), device_passed_on (that commit, when
-# known) and device_merges_between_runs (N, when the setting was read). The context is the note
+# comments and verify's device note show: the suites run on the base branch every N merges, or
+# at the repo's release, and last passed for this PR at <commit>; empty for "false"),
+# device_passed_on (that commit, when known) and device_merges_between_runs (N, when the setting
+# was read; empty when the suites run only at the release). The context is the note
 # or the reason. Any doubt is "false", and the stage runs as before: a dry run, no PR number, a
 # PR gh can't read, a PR from a fork (its author can edit the list of proof tests), a conductor
 # without the subcommand (with a warning that it needs 0.47.0) and an answer that can't be read.
 # Exit 0 on every answer.
 #
-# Env: BASE_BRANCH, PR_NUMBER, DRY_RUN; VERIFY_CONFIG_CONDUCTOR (tests), VERIFY_CONFIG.
+# Env: BASE_BRANCH, PR_NUMBER, DRY_RUN, PROOF_RULE ("false" leaves the proof rule out; default
+# "true"); VERIFY_CONFIG_CONDUCTOR (tests), VERIFY_CONFIG.
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -70,15 +75,19 @@ fi
 [ "$(jq -r '.isCrossRepository == false' <<< "${view}" 2>/dev/null)" = "true" ] \
   || runs_here "the PR is from a fork"
 
-files=$(mktemp "${TMPDIR:-/tmp}/device-on-base.XXXXXX") || fail "could not create a temp file"
-trap 'rm -f "${files}"' EXIT
-LIST=$(proof_from_body "$(jq -r '.body // ""' <<< "${view}")")
-if [ -n "${LIST}" ]; then
-  jq -r '[.[].tests[]?.file | select(. != "")] | unique | .[]' <<< "${LIST}" > "${files}" \
-    || runs_here "the PR's proof tests could not be read"
+proof_args=()
+if [ "${PROOF_RULE:-true}" != "false" ]; then
+  files=$(mktemp "${TMPDIR:-/tmp}/device-on-base.XXXXXX") || fail "could not create a temp file"
+  trap 'rm -f "${files}"' EXIT
+  LIST=$(proof_from_body "$(jq -r '.body // ""' <<< "${view}")")
+  if [ -n "${LIST}" ]; then
+    jq -r '[.[].tests[]?.file | select(. != "")] | unique | .[]' <<< "${LIST}" > "${files}" \
+      || runs_here "the PR's proof tests could not be read"
+  fi
+  proof_args=(--proof-files "${files}")
 fi
 
-if ! pipeline_conductor pipeline device-on-base --base "${BASE}" --proof-files "${files}"; then
+if ! pipeline_conductor pipeline device-on-base --base "${BASE}" ${proof_args[@]+"${proof_args[@]}"}; then
   if pipeline_conductor_unavailable; then
     echo "WARNING: \`${PC_CMD_TEXT}\` has no \`pipeline device-on-base\` (conductor older than 0.47.0); the device suites run at the merge as before" >&2
     runs_here "conductor is older than 0.47.0"

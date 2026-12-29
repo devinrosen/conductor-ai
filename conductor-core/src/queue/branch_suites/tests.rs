@@ -100,6 +100,70 @@ fn should_start_waits_for_the_count_and_never_while_paused_running_or_held() {
     assert!(should_start(&setting, &again, 0, false, later));
 }
 
+#[test]
+fn at_the_release_no_number_of_merges_starts_a_run_and_neither_does_accept() {
+    let setting = BranchSuitesConfig::at_release("main");
+    let state = SuitesState::new("r1", "main");
+    for count in [0, 1, 3, 5, 1000] {
+        assert!(
+            !should_start(&setting, &state, count, false, now()),
+            "{count} merges"
+        );
+    }
+    // After --accept, the next merge doesn't start one either.
+    let accepted = SuitesState {
+        run_after_next_merge: true,
+        ..state.clone()
+    };
+    for count in [1, 1000] {
+        assert!(!should_start(&setting, &accepted, count, false, now()));
+    }
+    // A --run that never got to its checks starts again, as with a number.
+    let again = SuitesState {
+        attempt: 2,
+        ..state
+    };
+    assert!(should_start(&setting, &again, 0, false, now()));
+}
+
+fn status_row(merges_between_runs: Option<u32>, runs_only_at_release: bool) -> BranchSuitesStatus {
+    BranchSuitesStatus {
+        repo: "alpha".to_string(),
+        base_branch: "release/1.0".to_string(),
+        merges_between_runs,
+        runs_only_at_release,
+        base_glob: Some("release/*".to_string()),
+        setting_error: None,
+        merges_counted: 7,
+        last_good_sha: None,
+        last_good_kind: None,
+        run_id: None,
+        run_sha: None,
+        attempt: 0,
+        last_run_id: None,
+        last_result: None,
+        last_failures: Vec::new(),
+        retry_after: None,
+        run_after_next_merge: false,
+        merged_prs: Vec::new(),
+        hold: None,
+    }
+}
+
+#[test]
+fn the_status_says_the_suites_run_only_at_the_release() {
+    let text = format_status(&status_row(None, true));
+    assert!(
+        text.starts_with("alpha release/1.0: only at the release (base_branch = \"release/*\")\n"),
+        "{text}"
+    );
+    assert!(!text.contains("every"), "{text}");
+    // The merges are still counted.
+    assert!(text.contains("merges counted: 7"), "{text}");
+    let text = format_status(&status_row(Some(4), false));
+    assert!(text.contains("every 4 merges"), "{text}");
+}
+
 fn run_with(conn: &Connection, status: WorkflowRunStatus, output: Option<&str>) -> String {
     let run = seed_workflow_run_on_worktree(conn, "w1", WORKFLOW, status, None, None);
     if let Some(output) = output {

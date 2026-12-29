@@ -93,6 +93,19 @@ stubbed "STUB_ANSWER=$YES"
 assert_marker device_on_base
 assert_eq "ios/aTests.swift,src/x_test.c" "$(paste -sd, - < "$STUB/proof-files")" "the proof files"
 
+case_begin "device-on-base: with PROOF_RULE=false (merge-prepared) no proof files are read or passed, and a fork still asks nothing"
+pr_body '[{"criterion":"a","tests":[{"file":"ios/aTests.swift","name":"testA"}]}]'
+stubbed "STUB_ANSWER=$YES" PROOF_RULE=false
+assert_exit 0
+assert_marker device_on_base
+assert_eq "pipeline device-on-base --base release/x" "$(cat "$STUB/args")" "the command"
+[ ! -f "$STUB/proof-files" ] || fail "proof files were passed with PROOF_RULE=false"
+echo true > "$STUB/fork"
+stubbed "STUB_ANSWER=$YES" PROOF_RULE=false
+assert_no_markers
+assert_context_contains "from a fork"
+[ ! -f "$STUB/args" ] || fail "conductor was asked for a fork PR"
+
 case_begin "device-on-base: a dry run, no PR number, an unreadable PR and a fork PR ask nothing"
 pr_body
 stubbed "STUB_ANSWER=$YES" DRY_RUN=true
@@ -143,6 +156,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   suites=$(awk '/^        unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^        \}/ { exit }' "$wf")
   grep -qE '^          script merged-suites \{' <<< "$suites" || fail "$wf: merged-suites isn't under unless device-on-base.device_on_base"
   grep -qF 'PART = "device"' <<< "$suites" || fail "$wf: the step under the marker isn't the device part"
+  # prepare-merge's question keeps the proof rule (#4594).
+  dob=$(awk '/script device-on-base \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  [ -n "$dob" ] || fail "$wf: no device-on-base env"
+  case "$dob" in *PROOF_RULE*) fail "$wf: prepare-merge's device-on-base passes PROOF_RULE" ;; esac
   for step in post-verification merge-gate; do
     env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
     case "$env_line" in *'DEVICE_ON_BASE_NOTE = "{{device_on_base_note}}"'*) ;; *) fail "$wf: $step doesn't get DEVICE_ON_BASE_NOTE" ;; esac
@@ -154,6 +171,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   first=$(grep -oE 'script [a-z-]+' <<< "$synced" | head -n 1)
   assert_eq "script device-on-base" "$first" "$wf: the first step after a base merge"
   env_of() { awk -v s="$1" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' <<< "$synced"; }
+  # merge-prepared's question leaves the proof rule out (#4594).
+  case "$(env_of device-on-base)" in *'PROOF_RULE = "false"'*) ;; *) fail "$wf: device-on-base doesn't get PROOF_RULE = \"false\"" ;; esac
   case "$(env_of merged-base-suites)" in *'DEVICE_ON_BASE = "{{device_on_base}}"'*) ;; *) fail "$wf: merged-base-suites doesn't get DEVICE_ON_BASE" ;; esac
   case "$(env_of verify)" in *'VERIFY_DEVICE_ON_BASE = "{{device_on_base}}"'*) ;; *) fail "$wf: verify doesn't get VERIFY_DEVICE_ON_BASE" ;; esac
   # With after_review = "quick": the device part (merged-suites) sits under the marker's unless.
@@ -318,6 +337,48 @@ run_script check-proof.sh PATH="$STUB/bin:$PATH" GH_RETRY_DELAYS=0 PR_NUMBER=7 L
   DEVICE_PROOF_TESTS='[{"file":"ios/CardTests.swift","name":"testCard","state":"failed","why":"the device suite failed on it"}]'
 assert_exit 0
 assert_marker suites_failed
+cd / || exit 1
+
+case_begin "merge-prepared: with a yes answer, merged-base-suites and verify run no device suite after a clean base merge, though a proof test is in a covered file"
+real_case "$SETTING"
+pass_device
+from=$(git rev-parse HEAD)
+base_commit ios/base.swift "let b = 1"
+merge_base
+pr_body '[{"criterion":"The card fits","tests":[{"file":"ios/CardTests.swift","name":"testCard"}]}]'
+# prepare-merge's question would run the suites for that proof test; merge-prepared's doesn't.
+decide
+assert_no_markers
+assert_context_contains "proof test in ios/CardTests.swift"
+decide PROOF_RULE=false
+assert_exit 0
+assert_marker device_on_base
+assert_jq ".device_on_base == \"true\" and .device_passed_on == \"$P\""
+forget
+run_script merged-suites.sh MERGED_FROM="$from" HEAD_SHA="$(git rev-parse HEAD)" BASE_BRANCH=release/x ON_FAIL=report \
+  DRY_RUN=false DEVICE_ON_BASE=true
+assert_exit 0
+assert_no_markers
+assert_eq "suite" "$(ran)" "merged-base-suites"
+forget
+run_script verify.sh FEATURE_BASE_BRANCH=release/x VERIFY_DEVICE_ON_BASE=true
+assert_jq '.passed'
+assert_eq "build lint suite test" "$(ran)" "verify"
+assert_jq '[.stages[] | select(.stage == "device")][0].status == "on_base"'
+cd / || exit 1
+
+case_begin "device-on-base: with runs_only_at_release the suites are left to the base, and the note names the release and no number"
+real_case '[queue.branch_suites]
+runs_only_at_release = true
+base_branch = "release/*"'
+pass_device
+base_commit ios/base.swift "let b = 1"
+merge_base
+decide PROOF_RULE=false
+assert_exit 0
+assert_marker device_on_base
+assert_jq '.device_merges_between_runs == ""'
+assert_jq '.device_on_base_note | contains("at the repo'"'"'s release") and (contains("every") | not)'
 cd / || exit 1
 
 case_begin "device-on-base: without the setting, and with a base that doesn't match, the same commands run as before"
