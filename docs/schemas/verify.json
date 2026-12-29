@@ -98,16 +98,13 @@
         "timeout": {
           "anyOf": [
             {
-              "pattern": "^[0-9]+[smh]$",
-              "type": "string"
+              "$ref": "#/definitions/Timeout"
             },
             {
-              "maximum": 86400,
-              "minimum": 1,
-              "type": "integer"
+              "type": "null"
             }
           ],
-          "description": "How long the command may run: a duration from `\"1s\"` to `\"24h\"`, such as `\"10m\"`, or a\nwhole number of seconds. Wins over `[stages] timeout`."
+          "description": "The command's own time limit, in the form of [`Timeout`]. Wins over `[stages] timeout`."
         }
       },
       "required": [
@@ -567,16 +564,13 @@
         "timeout": {
           "anyOf": [
             {
-              "pattern": "^[0-9]+[smh]$",
-              "type": "string"
+              "$ref": "#/definitions/Timeout"
             },
             {
-              "maximum": 86400,
-              "minimum": 1,
-              "type": "integer"
+              "type": "null"
             }
           ],
-          "description": "How long every command may run before it is ended: a duration from `\"1s\"` to `\"24h\"`,\nsuch as `\"30m\"`, or a whole number of seconds. Default: none."
+          "description": "The time limit of every command, in the form of [`Timeout`]. Default: none."
         }
       },
       "type": "object"
@@ -664,16 +658,13 @@
         "timeout": {
           "anyOf": [
             {
-              "pattern": "^[0-9]+[smh]$",
-              "type": "string"
+              "$ref": "#/definitions/Timeout"
             },
             {
-              "maximum": 86400,
-              "minimum": 1,
-              "type": "integer"
+              "type": "null"
             }
           ],
-          "description": "How long the command may run: a duration from `\"1s\"` to `\"24h\"`, such as `\"10m\"`, or a\nwhole number of seconds. Wins over `[stages] timeout`."
+          "description": "The command's own time limit, in the form of [`Timeout`]. Wins over `[stages] timeout`."
         }
       },
       "required": [
@@ -696,6 +687,20 @@
           "type": "string"
         }
       ]
+    },
+    "Timeout": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9]+[smh]$",
+          "type": "string"
+        },
+        {
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        }
+      ],
+      "description": "How long the command may run before it is ended: a duration from \"1s\" to \"24h\", a whole number and s, m or h such as \"30m\", or a whole number of seconds from 1 to 86400."
     }
   },
   "description": "`.conductor/verify.toml`: the per-repo settings of the pipeline's verify, lint, smoke and\ndetect scripts. Every key is optional; without the file the scripts check the cargo\nworkspace members with the installed `conductor` and no templates.\n\nTwo modes: cargo (the default) and command mode, chosen by a `[commands]` table. `crates`,\n`clippy_args`, `[prebuild]`, `[features]`, `[path_crates]` and `[path_tests]` are cargo-only,\nand combining one with `[commands]` is an error `conductor` reports when it reads the file;\nthe other keys apply in both modes. See \"Repo configuration: `.conductor/verify.toml`\" in\n`pipeline/README.md`.",
