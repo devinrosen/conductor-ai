@@ -10,7 +10,7 @@
 # device-pending (and the verify-at-approval-review it would call) and merged-suites (PART=device);
 # merge-prepared skips the device-stage [[test_when]] entries of merged-base-suites
 # (DEVICE_ON_BASE), the device stage of verify (VERIFY_DEVICE_ON_BASE) and, with
-# after_review = "quick", merged-suites. Everything else runs as before.
+# checks_after_review = "quick", merged-suites. Everything else runs as before.
 #
 # `conductor pipeline device-on-base` decides (conductor 0.47.0): yes only when the setting in the
 # registered checkout matches the base, a full device run passed on the PR's own changes, every

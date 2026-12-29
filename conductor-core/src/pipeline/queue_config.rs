@@ -161,7 +161,7 @@ impl BranchSuitesConfig {
         {
             return Err(
                 "`[queue.branch_suites] base_branch` is required: a glob over base branches, \
-                 as `base` in [[queue.hold_merge]]"
+                 as `base_branch` in [[queue.hold_merge]]"
                     .to_string(),
             );
         }
@@ -204,15 +204,17 @@ impl BranchSuitesConfig {
 pub const MIN_GIVE_BACK_SLOT_AFTER: Duration = Duration::from_secs(10);
 
 /// One `[[queue.hold_merge]]` rule. An item matches when its ticket's tracker is `source_type`
-/// (any tracker when unset) and its base branch matches the `base` glob.
+/// (any tracker when unset) and its base branch matches the `base_branch` glob.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoldMergeRule {
     /// The ticket tracker: `github`, `jira`, … `None` matches any tracker.
     pub source_type: Option<String>,
-    /// A glob over the item's base branch: `*` is any run of characters (including `/`), `?`
-    /// is one character, anything else is literal.
-    pub base: String,
+    /// `base_branch`: a glob over the item's base branch: `*` is any run of characters
+    /// (including `/`), `?` is one character, anything else is literal. `base` is its old name
+    /// (#4605), read through [`super::setting_names`].
+    #[serde(alias = "base")]
+    pub base_branch: String,
     /// Why the queue doesn't merge it, shown on the held item: "QA merges this PR".
     pub reason: String,
 }
@@ -223,8 +225,10 @@ pub struct HoldMergeRule {
 pub struct FinishOnApproveRule {
     /// The ticket tracker: `github`, `jira`, … `None` matches any tracker.
     pub source_type: Option<String>,
-    /// A glob over the item's base branch, as in [`HoldMergeRule::base`].
-    pub base: String,
+    /// `base_branch`: a glob over the item's base branch, as in [`HoldMergeRule::base_branch`].
+    /// `base` is its old name (#4605).
+    #[serde(alias = "base")]
+    pub base_branch: String,
     /// Why the queue doesn't merge it, shown on the handed-off item: "QA merges MOB ticket PRs
     /// after TestFlight testing".
     pub reason: String,
@@ -240,7 +244,7 @@ pub struct QueueRules {
     pub finish_on_approve: Vec<FinishOnApproveRule>,
 }
 
-/// Refuse an empty `base` or `reason`, or a `source_type` that is empty or has whitespace, of the
+/// Refuse an empty `base_branch` or `reason`, or a `source_type` that is empty or has whitespace, of the
 /// rule `n` of the list `list` (`hold_merge`).
 fn validate_rule(
     list: &str,
@@ -251,7 +255,7 @@ fn validate_rule(
 ) -> std::result::Result<(), String> {
     if base.trim().is_empty() {
         return Err(format!(
-            "`[[queue.{list}]]` rule {n} has an empty `base` pattern"
+            "`[[queue.{list}]]` rule {n} has an empty `base_branch` pattern"
         ));
     }
     if reason.trim().is_empty() {
@@ -275,7 +279,7 @@ fn rule_matches(want: Option<&str>, base: &str, source_type: &str, base_branch: 
 }
 
 impl QueueConfig {
-    /// Refuse an empty `base` or `reason`, or a `source_type` that is empty or has whitespace, and
+    /// Refuse an empty `base_branch` or `reason`, or a `source_type` that is empty or has whitespace, and
     /// a `finish_on_approve` `workflow` that is empty or not a workflow name. The error names the
     /// field; the caller adds the file. Whether the workflow exists is asked where it runs.
     pub(super) fn validate(&self) -> std::result::Result<(), String> {
@@ -284,7 +288,7 @@ impl QueueConfig {
                 "hold_merge",
                 i + 1,
                 rule.source_type.as_deref(),
-                &rule.base,
+                &rule.base_branch,
                 &rule.reason,
             )?;
         }
@@ -294,7 +298,7 @@ impl QueueConfig {
                 "finish_on_approve",
                 n,
                 rule.source_type.as_deref(),
-                &rule.base,
+                &rule.base_branch,
                 &rule.reason,
             )?;
             if let Some(workflow) = &rule.workflow {
@@ -361,7 +365,7 @@ pub(crate) fn parse_duration(value: &str) -> Option<Duration> {
 
 /// Whether the agent steps of a run in `working_dir` give their place back during long tool
 /// calls: `[queue] give_back_slot_after` of the worktree's `pipeline.toml` when the file
-/// exists (it shadows the repo's as a whole, as `[resources]` does), else the repo's. `Hold`
+/// exists (it shadows the repo's as a whole, as `[step_pools]` does), else the repo's. `Hold`
 /// when neither sets it. An invalid file is an error.
 pub fn long_tool_calls(working_dir: &Path, repo_path: &Path) -> Result<LongToolCalls> {
     let read = |root: &Path| Ok(super::pin::read_pipeline_toml(root)?.map(|p| p.queue));
@@ -380,7 +384,7 @@ impl HoldMergeRule {
     pub fn matches(&self, source_type: &str, base_branch: &str) -> bool {
         rule_matches(
             self.source_type.as_deref(),
-            &self.base,
+            &self.base_branch,
             source_type,
             base_branch,
         )
@@ -393,7 +397,7 @@ impl FinishOnApproveRule {
     pub fn matches(&self, source_type: &str, base_branch: &str) -> bool {
         rule_matches(
             self.source_type.as_deref(),
-            &self.base,
+            &self.base_branch,
             source_type,
             base_branch,
         )
@@ -495,7 +499,7 @@ mod tests {
     fn rule(source_type: Option<&str>, base: &str) -> HoldMergeRule {
         HoldMergeRule {
             source_type: source_type.map(str::to_string),
-            base: base.to_string(),
+            base_branch: base.to_string(),
             reason: "QA merges this PR".to_string(),
         }
     }
@@ -540,8 +544,8 @@ mod tests {
         };
         assert!(ok.validate().is_ok());
         let mut bad = ok.clone();
-        bad.hold_merge[0].base = " ".into();
-        assert!(bad.validate().unwrap_err().contains("`base`"));
+        bad.hold_merge[0].base_branch = " ".into();
+        assert!(bad.validate().unwrap_err().contains("`base_branch`"));
         let mut bad = ok.clone();
         bad.hold_merge[0].reason = String::new();
         assert!(bad.validate().unwrap_err().contains("`reason`"));
@@ -557,7 +561,7 @@ mod tests {
     ) -> FinishOnApproveRule {
         FinishOnApproveRule {
             source_type: source_type.map(str::to_string),
-            base: base.to_string(),
+            base_branch: base.to_string(),
             reason: "QA merges MOB ticket PRs after TestFlight testing".to_string(),
             workflow: workflow.map(str::to_string),
         }
@@ -596,7 +600,7 @@ mod tests {
             );
             err
         };
-        assert!(refused(|r| r.base = " ".into()).contains("`base`"));
+        assert!(refused(|r| r.base_branch = " ".into()).contains("`base_branch`"));
         assert!(refused(|r| r.reason = String::new()).contains("`reason`"));
         assert!(refused(|r| r.source_type = Some("ji ra".into())).contains("`source_type`"));
         assert!(refused(|r| r.workflow = Some(" ".into())).contains("`workflow`"));

@@ -1,4 +1,5 @@
-//! Whether a repo may set `after_review = "quick"` in verify.toml (#4367).
+//! Whether a repo may set `checks_after_review = "quick"` in verify.toml (#4367), which was
+//! `after_review` before #4605.
 //!
 //! The setting leaves the full tests after a review fix and after a base merge to CI. That is
 //! only safe where CI runs on the repo's PRs and says what it ran, with a step named
@@ -31,15 +32,15 @@ pub fn repo_root_of(path: &Path) -> PathBuf {
     }
 }
 
-/// Why the repo at `root` can't have the `after_review` of `cfg`; `None` when it can.
+/// Why the repo at `root` can't have the `checks_after_review` of `cfg`; `None` when it can.
 pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
     if cfg.after_review != AfterReview::Quick {
         return None;
     }
     let why = match read_pipeline_toml(root) {
         Err(e) => format!("whether CI runs on the repo's PRs can't be read: {e}"),
-        Ok(Some(p)) if p.ci.as_ref().is_some_and(|ci| !ci.pr_checks) => {
-            "pipeline.toml says `[ci] pr_checks = false`: no CI runs on the repo's PRs".to_string()
+        Ok(Some(p)) if p.ci.as_ref().is_some_and(|ci| !ci.runs_on_prs) => {
+            "pipeline.toml says `[ci] runs_on_prs = false`: no CI runs on the repo's PRs".to_string()
         }
         Ok(_) => {
             let (found, unread) = scan_ran_steps(root);
@@ -65,7 +66,7 @@ pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
         cfg.config_file.as_str()
     };
     Some(format!(
-        "{file}: after_review = \"quick\" leaves the full tests to CI, but {why}"
+        "{file}: checks_after_review = \"quick\" leaves the full tests to CI, but {why}"
     ))
 }
 
@@ -155,7 +156,10 @@ mod tests {
         ];
         for files in cases {
             let p = problem(QUICK, files).unwrap_or_else(|| panic!("{files:?} was accepted"));
-            assert!(p.starts_with(".conductor/verify.toml: after_review"), "{p}");
+            assert!(
+                p.starts_with(".conductor/verify.toml: checks_after_review"),
+                "{p}"
+            );
             assert!(p.contains("no workflow in .github/workflows"), "{p}");
         }
     }
@@ -187,17 +191,34 @@ mod tests {
                 ],
             )
         };
-        let p = with("[ci]\npr_checks = false\n").unwrap();
-        assert!(p.contains("pr_checks = false"), "{p}");
+        for toml in ["[ci]\nruns_on_prs = false\n", "[ci]\npr_checks = false\n"] {
+            let p = with(toml).unwrap();
+            assert!(p.contains("`[ci] runs_on_prs = false`"), "{toml}: {p}");
+        }
         assert_eq!(with("[ci]\npr_checks = true\n"), None);
+        assert_eq!(with("[ci]\nruns_on_prs = true\n"), None);
         assert!(with("[ci]\npr_checks = 3\n")
             .unwrap()
             .contains("can't be read"));
     }
 
     #[test]
+    fn checks_after_review_and_after_review_ask_the_same() {
+        for key in ["checks_after_review", "after_review"] {
+            let quick = format!("{key} = \"quick\"");
+            assert!(problem(&quick, &[]).is_some(), "{key}");
+            assert_eq!(
+                problem(&quick, &[(".github/workflows/ci.yml", CI)]),
+                None,
+                "{key}"
+            );
+            assert_eq!(problem(&format!("{key} = \"full\""), &[]), None, "{key}");
+        }
+    }
+
+    #[test]
     fn full_needs_nothing() {
-        for config in ["", "after_review = \"full\""] {
+        for config in ["", "after_review = \"full\"", "checks_after_review = \"full\""] {
             let files = [(".conductor/pipeline.toml", "[ci]\npr_checks = false\n")];
             assert_eq!(problem(config, &files), None);
         }
@@ -215,20 +236,29 @@ mod tests {
         }
     }
 
-    /// conductor-ai's own file asks bump.sh to turn the setting on in a release commit. With the
-    /// line turned on, as bump.sh does it, the file must still pass the whole config check.
+    /// conductor-ai's own file asks bump.sh to turn a setting on, or to rename one (#4605), in a
+    /// release commit. With the lines changed as bump.sh changes them, the file must still pass
+    /// the whole config check.
     #[test]
     fn conductor_ais_file_with_the_line_turned_on_passes() {
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let text = std::fs::read_to_string(root.join(VERIFY_CONFIG_PATH)).unwrap();
-        let on: Vec<&str> = text
-            .lines()
-            .map(|l| {
-                l.strip_prefix("# Turn it on with the ")
+        let mut on: Vec<&str> = Vec::new();
+        let mut lines = text.lines();
+        while let Some(l) = lines.next() {
+            let setting = |prefix: &str| {
+                l.strip_prefix(prefix)
                     .and_then(|rest| rest.split_once(" release: "))
-                    .map_or(l, |(_, setting)| setting)
-            })
-            .collect();
+                    .map(|(_, setting)| setting)
+            };
+            if let Some(setting) = setting("# Rename it with the ") {
+                // The marker and the old line after it become the setting.
+                lines.next().expect("a line after the rename marker");
+                on.push(setting);
+            } else {
+                on.push(setting("# Turn it on with the ").unwrap_or(l));
+            }
+        }
         let cfg = parse_verify_config(&on.join("\n"), VERIFY_CONFIG_PATH).unwrap();
         assert_eq!(cfg.after_review, AfterReview::Quick);
         assert_eq!(after_review_problem(root, &cfg), None);

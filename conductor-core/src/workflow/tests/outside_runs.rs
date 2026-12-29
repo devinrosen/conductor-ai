@@ -228,7 +228,7 @@ fn line_of(e: &Env) -> Vec<(String, String, i64)> {
     waiters.collect()
 }
 
-/// `[resources]` counts for an outside run's script steps as for a queued run's (#4416): in the
+/// `[step_pools]` counts for an outside run's script steps as for a queued run's (#4416): in the
 /// run itself, and in a child run, also when it is resumed. The repo's pool is full here.
 #[test]
 fn the_repos_resources_count_for_an_outside_run() {
@@ -320,7 +320,7 @@ fn listed_holders(e: &Env, pool: &str) -> Vec<Holder> {
     })
 }
 
-/// In a run started outside the queue, a step named in `[resources]`, a base `compute` step and a
+/// In a run started outside the queue, a step named in `[step_pools]`, a base `compute` step and a
 /// base `external` step each hold their pool's place while they run, as the pool list shows, and
 /// give it back at the end (#4416).
 #[test]

@@ -701,7 +701,7 @@ conductor queue pool list                                    # each pool with th
 - **In the config**, `[[queue.pool_assignments]]` has the same choices ([Config](#config)).
 - **Agent steps only.** An assignment covers the agent steps of a run. A queued item's merge run has its
   place from start to end, whatever its pool. The script steps take the pool that the workflow file's
-  `resource`, the repo's `[resources]` or the built-in [`compute`](#the-compute-pool) and
+  `resource`, the repo's `[step_pools]` or the built-in [`compute`](#the-compute-pool) and
   [`external`](#the-external-pool) steps give them, in a run started outside the queue as in a queued
   one (#4416), with an assignment or without. Only `none` takes that away: a run assigned to `none`
   takes no place for its script steps either.
@@ -718,7 +718,7 @@ A run started outside the queue takes a place before each step that has a pool a
 it, as a ticket run does:
 
 - **Its script steps** take the place the same step of a queued run takes: the workflow file's
-  `resource`, then the repo's `[resources]`, then the built-in [`compute`](#the-compute-pool) and
+  `resource`, then the repo's `[step_pools]`, then the built-in [`compute`](#the-compute-pool) and
   [`external`](#the-external-pool) steps (#4416). No setting turns it on. A command in such a step
   that runs with `conductor queue pool run` for the pool the step holds runs under the step's place.
 - **Its agent steps** take a place only when the workflow has a pool assigned. Without one they take
@@ -769,7 +769,7 @@ account for every running ticket (#4189):
   place is a waiter in that pool.
 - **A merge run is in two pools** while one of its steps holds a place of its own: the item holds
   `merge:<repo>/<base>` for the whole merge, and its `merged-base-suites` step
-  holds the pool that the repo's `[resources]` gives it, say `compute`. The pool
+  holds the pool that the repo's `[step_pools]` gives it, say `compute`. The pool
   list shows the item under the merge pool and the step's run under `compute`; the step's `pool`
   says `compute`. A client chooses how to show that.
 
@@ -1771,7 +1771,7 @@ agents at work.
   one that waits for `agent` holds no `compute` place. A script step that holds `compute` runs to
   its end without waiting for anything. The only place held while waiting is a merge's
   `merge:<repo>/<base>`, and no holder of `compute` waits for a merge pool, so a merge that waits for
-  `compute` goes on when a ticket run's suite ends. `[resources]` names script steps only
+  `compute` goes on when a ticket run's suite ends. `[step_pools]` names script steps only
   ([`resource_call_errors`](../conductor-core/src/pipeline/resources.rs)), so an agent step never
   takes a `compute` place. Tests: `a_run_waiting_for_compute_holds_no_agent_place` and
   `a_merge_that_waits_for_compute_goes_on_when_a_verify_ends` in
@@ -1786,7 +1786,7 @@ Some scripts can't share the machine: a repo's iOS tests need the one simulator,
 repo gives the step a pool (#4094) in its `.conductor/pipeline.toml`:
 
 ```toml
-[resources]
+[step_pools]
 verify = "simulator"
 ```
 
@@ -1799,7 +1799,7 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
 - **The size** is `[queue.pools]` in `~/.conductor/config.toml` ([Config](#config)). A pool without one
   has one place.
 - **Which steps** can be named, and how it is checked:
-  [pipeline/README.md](../pipeline/README.md#a-pool-for-a-script-step-resources).
+  [pipeline/README.md](../pipeline/README.md#a-pool-for-a-script-step-step_pools).
 - **A merge run takes these places too,** and keeps its place among the merges while it waits.
 - **A step in an `always` block** waits inside its run's process, because such a step can't suspend.
 - **A place is given back when its step ends, and a cancel ends a running script step** (#4291). The
@@ -1827,7 +1827,7 @@ It waits in line, runs the command, gives the place back and exits with the comm
   that changes. It asks every 5 s. When the pool has room, nothing is printed.
 - **A place its run has already counts.** When its run, a run above it or the queue item it works for
   has the pool's place, the command starts at once and takes none. So a script can always use the
-  command, also as a step that `[resources]` gives a place, and one wrapped command can run another. It
+  command, also as a step that `[step_pools]` gives a place, and one wrapped command can run another. It
   knows its run from `CONDUCTOR_WORKFLOW_RUN_ID`, which every script and agent step gets.
 - **Which pool.** Any pool a step can name, except `agent`; `check` and `merge` are refused too. One
   without a size has one place.
@@ -1910,13 +1910,13 @@ its step.
   a place meanwhile.
 - **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
   changes it live.
-- **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
+- **Which pool wins.** A workflow file's own `resource` first, then the repo's `[step_pools]`, then
   these defaults. A repo whose device checks need the simulator sets `verify-device = "simulator"`
-  in its `[resources]`, and its `verify-device` takes no `compute` place. A repo can also name `compute` for a step
+  in its `[step_pools]`, and its `verify-device` takes no `compute` place. A repo can also name `compute` for a step
   of its own.
 - **Any repo's script step** with one of those names takes the place in a queued run, whether or not
   the repo pins the pipeline base.
-- **Runs started outside the queue** take the `compute` place too, as they take a `[resources]` place
+- **Runs started outside the queue** take the `compute` place too, as they take a `[step_pools]` place
   ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)), unless they are assigned
   to `none`.
 - **A run created before the upgrade** keeps the definition it stored, and its resumes take no
@@ -1941,7 +1941,7 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   once when there is nothing to wait for. `wait-for-criterion-checks` and
   `wait-for-fixed-criterion-checks` wait for the checks an acceptance criterion depends on (#4521),
   after the acceptance agent, and end at once when no criterion does. A step that asks GitHub once, or retries a `gh` call, isn't one.
-- **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
+- **A repo's own steps.** `[step_pools]` can name the pool, for example `my-deploy-wait = "external"`,
   and can move one of the steps above to another pool. Which pool wins is as for
   [`compute`](#the-compute-pool).
 - **What the lists show.** `queue pool list`, `conductor_queue_pool_list` and `GET /api/pools` have the
@@ -1954,7 +1954,7 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
 - **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's
   working time leaves out.
-- **Runs started outside the queue** take the `external` place too, as they take a `[resources]` place,
+- **Runs started outside the queue** take the `external` place too, as they take a `[step_pools]` place,
   unless they are assigned to `none`. The `release` workflow is such a run: its
   `wait-for-release-checks` is in the pool.
 - **A run created before the upgrade** keeps the definition it stored, and takes no `external` place.
@@ -2037,7 +2037,7 @@ give_back_slot_after = "2m"
 - **The value** is a whole number and a unit, `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`), at least
   `10s`. Anything else is refused like any other `pipeline.toml` error, and a new run doesn't start.
 - **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for
-  [`[resources]`](#a-pool-for-a-repos-own-step). It is read each time a run starts or is resumed,
+  [`[step_pools]`](#a-pool-for-a-repos-own-step). It is read each time a run starts or is resumed,
   so a change counts from the next resume. A file that can't be read then is logged as a warning,
   and that run keeps its slot during tool calls.
 - **What counts as long.** The slot goes back while every open tool call of the step's agent has
@@ -2424,7 +2424,7 @@ base_branch = "release/*"
   good commit as `FEATURE_BASE_BRANCH`, so only the device checks whose `[[test_when]] paths` match
   the changes since that commit run, and `[commands] device` always runs. With no good commit yet,
   the base is the commit before the first counted PR's merge, else every device check runs. The run
-  takes the place of `[resources] verify-device` in its pool, behind every other waiter (see
+  takes the place of `[step_pools] verify-device` in its pool, behind every other waiter (see
   [Who gets the next place](#who-gets-the-next-place)). The queue's other work goes on while it runs.
 - **At the merge.** A PR into a base the table matches doesn't run the device suites again around
   its own merge when a full device run passed on its own changes and only clean merges of the base

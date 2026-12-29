@@ -3,7 +3,7 @@
 //! A ticket run needs a place in the `agent` pool for each agent step, and a merge run one in
 //! its `merge:{repo}/{base}` pool, which it gives back while a person is asked something. An
 //! assignment can give either another pool ([`super::assignments`]). Either
-//! also needs one in the pool that its repo's `[resources]` name for a script step (#4094). A run
+//! also needs one in the pool that its repo's `[step_pools]` name for a script step (#4094). A run
 //! that finds its pool full suspends: it is `waiting`, and its `waiting_on` names the pool. The
 //! queue runner resumes it once it has a place. The item of such a run isn't told apart in
 //! runkon-queue, so the readers ask here.
@@ -42,7 +42,7 @@ pub struct WaitingForSlot {
     pub step_name: String,
     /// When that gate was answered, or when the wait began.
     pub answered_at: String,
-    /// The pool it waits for a place in: `agent`, or one that `[resources]` names.
+    /// The pool it waits for a place in: `agent`, or one that `[step_pools]` names.
     pub pool: String,
     /// The step that waits for the place.
     pub step: String,

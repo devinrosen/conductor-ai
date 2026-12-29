@@ -14,7 +14,8 @@
 //!   corrupt the newline and tab separated shell lists);
 //! - the entry rules of `clippy_args` (no `--`), `[smoke_inputs]` (`k=v`), `[path_crates]`
 //!   (crate names, relative paths), `[features]` (feature names), `[review]` (extensions,
-//!   file names, globs, `code` and `detect_diff` values), `[commands]` (no empty command)
+//!   file names, globs, `files_are_code` and `pick_reviewers_from` values), `[commands]` (no
+//!   empty command)
 //!   and `[[test_when]]` (#3785: non-empty `paths` of relative globs, a non-blank `run`,
 //!   `repeat` a whole number from 1 to 100, no other key), `[fix]` (#3990: `run_checks`,
 //!   true or false, the only key; mode-neutral) and `[[test_pattern]]` (#3986: non-empty
@@ -24,8 +25,8 @@
 //!   keys, each an inline table or sub-table of crate name to a non-empty nextest filter
 //!   expression; cargo-only);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
-//!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
-//!   keys with it, an incomplete `[prebuild]`, a `[path_crates]` or `[path_tests]` crate
+//!   table, the `[review]` deny-list keys without `files_are_code = "unless-listed"` and the
+//!   allow-list keys with it, an incomplete `[prebuild]`, a `[path_crates]` or `[path_tests]` crate
 //!   missing from `crates` when `crates` is set (without `crates`, membership needs `cargo
 //!   metadata`, so `verify_plan::resolve_crates` checks it), and a path that is a key of both
 //!   `[path_crates]` and `[path_tests]` (#4204: it would mean both the whole suite and a
@@ -48,9 +49,18 @@
 //! `ticket-to-pr`'s first verify runs in place of `run`. Only with `stage = "device"`; blank, on
 //! another stage or in a `[commands]` command it is an error at its line.
 //!
-//! `after_review` (#4367), mode-neutral: `"full"` (the default) or `"quick"`, what verifies a
-//! review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI can stand
-//! in for the full tests needs other files, so [`super::after_review`] checks that.
+//! `checks_after_review` (#4367), mode-neutral: `"full"` (the default) or `"quick"`, what
+//! verifies a review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI
+//! can stand in for the full tests needs other files, so [`super::after_review`] checks that.
+//!
+//! Renamed settings (#4605): `after_review` is the old name of `checks_after_review`, `[review]
+//! code = "all-except"` / `"listed"` of `files_are_code = "unless-listed"` / `"if-listed"`, and
+//! `[review] detect_diff = "full"` / `"scope"` of `pick_reviewers_from = "full-diff"` /
+//! `"review-scope"`. The parser matches only the new names: each key goes through
+//! [`super::setting_names`] first. An old key takes only the old values and a new key only the
+//! new ones, a setting under both names is an error at the second, and the values are stored, and
+//! printed by `--format sh` and `--format json`, as the old ones, so that an older pipeline base
+//! reads them as before.
 //!
 //! TOML syntax errors (an unclosed array, a duplicate key or table, an unquoted value) carry
 //! the `toml` crate's message and the line it reports, which for an unclosed array is where
@@ -62,6 +72,8 @@ use std::path::Path;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use toml::Spanned;
+
+use super::setting_names::{self, Rename, SettingsFile};
 
 /// The config file, relative to the repo or worktree root.
 pub const VERIFY_CONFIG_PATH: &str = ".conductor/verify.toml";
@@ -108,9 +120,11 @@ pub struct ReviewSettings {
     /// empty array (no extensions count as code).
     pub code_extensions: Option<Vec<String>>,
     pub code_names: Option<Vec<String>>,
-    /// `full` or `scope`.
+    /// `[review] pick_reviewers_from`, stored as its old value (#4605): `full` (`full-diff`) or
+    /// `scope` (`review-scope`).
     pub detect_diff: String,
-    /// `listed` or `all-except`.
+    /// `[review] files_are_code`, stored as its old value (#4605): `listed` (`if-listed`) or
+    /// `all-except` (`unless-listed`).
     pub code: String,
     pub not_code_extensions: Vec<String>,
     pub not_code_globs: Vec<String>,
@@ -504,6 +518,7 @@ pub fn parse_verify_config(
         cargo_only: None,
         have_prebuild: false,
         not_code_key: None,
+        renamed: Vec::new(),
         path_crate_lines: Vec::new(),
         path_test_lines: Vec::new(),
     };
@@ -910,6 +925,8 @@ struct Builder<'a> {
     have_prebuild: bool,
     /// The first `[review]` deny-list key present.
     not_code_key: Option<String>,
+    /// The renamed settings seen so far (#4605), and whether under the old name.
+    renamed: Vec<(&'static Rename, bool)>,
     /// Every `[path_crates]` entry: (path without its trailing slash, crate, offset).
     path_crate_lines: Vec<(String, String, usize)>,
     /// Every `[path_tests]` crate: (path without its trailing slash, crate, offset).
@@ -932,10 +949,29 @@ const TABLES: &[&str] = &[
 ];
 
 impl Builder<'_> {
+    /// The rename (#4605) of the key `name` of `table`, the root when empty, and whether `name` is
+    /// its old name. The second key of a setting written under both names is an error naming both.
+    fn rename(
+        &mut self,
+        table: &[&str],
+        name: &str,
+        at: usize,
+    ) -> R<Option<(&'static Rename, bool)>> {
+        let Some((r, old)) = setting_names::find(SettingsFile::Verify, table, name) else {
+            return Ok(None);
+        };
+        if self.renamed.iter().any(|(seen, was_old)| *seen == r && *was_old != old) {
+            return Err(self.src.err_at(at, r.both_names_message(None)));
+        }
+        self.renamed.push((r, old));
+        Ok(Some((r, old)))
+    }
+
     fn top_entry(&mut self, key: Spanned<String>, value: Raw) -> R<()> {
         let at = key.span().start;
         let name = key.into_inner();
-        match name.as_str() {
+        let renamed = self.rename(&[], &name, at)?;
+        match renamed.map_or(name.as_str(), |(r, _)| r.new) {
             "conductor" => {
                 self.conductor = Some(self.scalar("top", &name, value, at)?);
             }
@@ -952,14 +988,14 @@ impl Builder<'_> {
                     self.cfg.clippy_args = values;
                 }
             }
-            "after_review" => {
+            "checks_after_review" => {
                 self.cfg.after_review = match self.scalar("top", &name, value, at)?.as_str() {
                     "full" => AfterReview::Full,
                     "quick" => AfterReview::Quick,
                     other => {
                         return Err(self.src.err_at(
                             at,
-                            format!("after_review must be \"full\" or \"quick\", got `{other}`"),
+                            format!("{name} must be \"full\" or \"quick\", got `{other}`"),
                         ))
                     }
                 };
@@ -1025,11 +1061,14 @@ impl Builder<'_> {
         for (key, value) in entries {
             let at = key.span().start;
             let name = key.into_inner();
-            match name.as_str() {
-                "detect_diff" => {
-                    self.cfg.review.detect_diff = self.scalar("review", &name, value, at)?
+            let renamed = self.rename(&["review"], &name, at)?;
+            match renamed.map_or(name.as_str(), |(r, _)| r.new) {
+                "pick_reviewers_from" => {
+                    self.cfg.review.detect_diff = self.renamed_value(renamed, &name, value, at)?
                 }
-                "code" => self.cfg.review.code = self.scalar("review", &name, value, at)?,
+                "files_are_code" => {
+                    self.cfg.review.code = self.renamed_value(renamed, &name, value, at)?
+                }
                 "code_extensions" => {
                     self.cfg.review.code_extensions = Some(self.list("review", &name, value, at)?)
                 }
@@ -1614,6 +1653,22 @@ impl Builder<'_> {
         }
     }
 
+    /// The value of the `[review]` key `name`, a renamed setting whose values changed too
+    /// (#4605), as the old value it is stored as. Its rules are checked by [`value_rule`].
+    fn renamed_value(
+        &self,
+        renamed: Option<(&'static Rename, bool)>,
+        name: &str,
+        value: Raw,
+        at: usize,
+    ) -> R<String> {
+        let v = self.scalar("review", name, value, at)?;
+        Ok(match renamed {
+            Some((r, old)) => r.stored_value(old, &v).to_string(),
+            None => v,
+        })
+    }
+
     /// A string value that passed `table`.`name`'s per-value rules. Every scalar key reads
     /// its value here, so a key can't skip the rules.
     fn scalar(&self, table: &str, name: &str, value: Raw, at: usize) -> R<String> {
@@ -1696,7 +1751,9 @@ impl Builder<'_> {
         let review = &self.cfg.review;
         if let Some(key) = &self.not_code_key {
             if review.code != "all-except" {
-                return Err(src.err(format!("[review] `{key}` needs code = \"all-except\"")));
+                return Err(src.err(format!(
+                    "[review] `{key}` needs files_are_code = \"unless-listed\""
+                )));
             }
         }
         if review.code == "all-except" {
@@ -1709,7 +1766,7 @@ impl Builder<'_> {
             };
             if let Some(key) = allow_key {
                 return Err(src.err(format!(
-                    "[review] `{key}` is the allow-list; it can't be combined with code = \"all-except\""
+                    "[review] `{key}` is the allow-list; it can't be combined with files_are_code = \"unless-listed\""
                 )));
             }
         }
@@ -1784,6 +1841,13 @@ fn chars_in(s: &str, extra: &str) -> bool {
 
 /// The error message for value `v` of `table`.`key`, if it breaks a rule.
 fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
+    // A renamed key whose values changed with it (#4605): the old key takes the old values, the
+    // new key the new ones, as the table of renames says.
+    let renamed = setting_names::find(SettingsFile::Verify, &[table], key);
+    if let Some((r, old)) = renamed.filter(|(r, _)| !r.values.is_empty()) {
+        return (!r.takes(old, v))
+            .then(|| format!("{key} must be {}, got `{v}`", r.values_of(old)));
+    }
     let broken = match (table, key) {
         ("top", "clippy_args") if v == "--" => {
             "clippy_args takes cargo flags; lint flags after `--` are not supported".to_string()
@@ -1807,12 +1871,6 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
         ("review", "not_code_globs") if v.is_empty() || v.starts_with('/') => format!(
             "not_code_globs entries are patterns on the repo-relative path, not empty or absolute, got `{v}`"
         ),
-        ("review", "code") if v != "listed" && v != "all-except" => {
-            format!("code must be \"listed\" or \"all-except\", got `{v}`")
-        }
-        ("review", "detect_diff") if v != "full" && v != "scope" => {
-            format!("detect_diff must be \"full\" or \"scope\", got `{v}`")
-        }
         ("features", _) if !chars_in(v, "_/:.-") => {
             format!("feature names may use letters, digits and _ / : . - only, got `{v}`")
         }

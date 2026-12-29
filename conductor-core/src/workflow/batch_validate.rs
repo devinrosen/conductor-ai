@@ -754,7 +754,7 @@ where
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
 
-        // --- [resources] names of agent steps (#4094) ---
+        // --- [step_pools] names of agent steps (#4094) ---
         wf_errors.extend(crate::pipeline::resource_call_errors(workflow, &resources));
 
         // --- Reviewer naming convention (review-pr, hook-reviewers, hook-before-review) ---
@@ -939,7 +939,7 @@ mod tests {
         Err(format!("workflow '{name}' not found"))
     }
 
-    /// A `[resources]` name of an agent step fails that step's workflow (#4094).
+    /// A `[step_pools]` name of an agent step fails that step's workflow (#4094).
     #[test]
     fn batch_resources_name_of_an_agent_call_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -956,7 +956,7 @@ mod tests {
             let batch =
                 validate_workflows_batch(&[wf], &[], path, path, &HashSet::new(), &failing_loader);
             let errors = batch.entries[0].errors.iter().map(|e| e.message.clone());
-            errors.filter(|m| m.contains("[resources]")).collect()
+            errors.filter(|m| m.contains("[step_pools]")).collect()
         };
         assert_eq!(errors("call verify").len(), 1);
         assert!(errors("script verify { run = \"v.sh\" }").is_empty());

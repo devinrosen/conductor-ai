@@ -17,7 +17,7 @@
 # pending until WAIT_TIMEOUT, which ends as still running, never green. When the rules can't be
 # read it warns once and waits only for the required checks gh reports.
 #
-# When no check is reported and none is named, and the PR's base branch says `[ci] pr_checks =
+# When no check is reported and none is named, and the PR's base branch says `[ci] runs_on_prs =
 # false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
 # lib-pr-checks.sh), it doesn't wait out EMPTY_GRACE. Reported and named checks always count.
 #
@@ -29,7 +29,7 @@
 #   release_check_lines):
 #     check_results: {total, passed, skipped, failed: [{name, link, bucket}], unfinished: [{name, link}]}
 #   Two finished reads in a row must show the same checks, because a job that needs another one
-#   registers only when that one ends. An unreadable list fails the step. With `[ci] pr_checks =
+#   registers only when that one ends. An unreadable list fails the step. With `[ci] runs_on_prs =
 #   false` it doesn't wait for these checks and reports them as they are.
 #
 # ON_FAIL (refuse or report, default refuse; #4216): with report, a failing or cancelled required
@@ -153,7 +153,7 @@ base_runs_no_ci() { # WHAT_ISN'T_WAITED_FOR
     NO_CI=false
     if pr_runs_no_ci "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"; then
       NO_CI=true
-      echo "Note: the base branch sets [ci] pr_checks = false; not waiting for $1." >&2
+      echo "Note: the base branch sets [ci] ${SETTING_KEY_USED} = false; not waiting for $1." >&2
     fi
   fi
   ${NO_CI}

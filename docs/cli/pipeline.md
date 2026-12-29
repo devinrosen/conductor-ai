@@ -17,7 +17,7 @@ Commands:
   verify             Run the checks that gate a PR, in stages, and print the result as a FLOW_OUTPUT block (#4114)
   device-on-base     Say whether the merge of the PR checked out here may leave its device suites to the base branch, and print the answer as one JSON object (#4492)
   acceptance-checks  Run the checks of verify.toml that haven't run on this commit yet, before the acceptance verification, and print the result as one JSON object (#4364)
-  quick-check        Run the quick check of a review fix, for a repo with `after_review = "quick"` in verify.toml, and print the result as one JSON object (#4367)
+  quick-check        Run the quick check of a review fix, for a repo with `checks_after_review = "quick"` in verify.toml, and print the result as one JSON object (#4367)
   verify-result      Check a verify result against pipeline/verify-result.schema.json, for a repo's override of the verify script (#4114)
   changed            Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899)
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
@@ -377,7 +377,7 @@ Options:
 ## conductor pipeline quick-check
 
 ```text
-Run the quick check of a review fix, for a repo with `after_review = "quick"` in verify.toml, and print the result as one JSON object (#4367).
+Run the quick check of a review fix, for a repo with `checks_after_review = "quick"` in verify.toml, and print the result as one JSON object (#4367).
 
 The pipeline's quick-check.sh calls it. It runs the checks of `pipeline verify` that find most mistakes of a small fix: the test targets compile, `cargo fmt`, clippy for the change's crates, the tests near the files changed since `--since`, and the rerun of the tests changed since then for flakiness. CI runs the full tests.
 

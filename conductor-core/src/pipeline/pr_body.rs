@@ -29,7 +29,7 @@
 //!   whose note starts `early:`) gets one naming the early command and saying the full one runs
 //!   at approval. A device stage left to the base branch (`on_base`, #4492) gets one with its
 //!   note: it didn't run on this head, and when it last passed for the PR.
-//!   In a repo with `after_review = "quick"` (#4367) the section comes from the latest of verify,
+//!   In a repo with `checks_after_review = "quick"` (#4367) the section comes from the latest of verify,
 //!   a passed `quick-check` and passed `approval-checks`: what the quick check ran and that CI runs
 //!   the rest, or the table of what ran where on the approved commit. It carries
 //!   `<!-- conductor:quick-check <sha> -->` and never the record above, so that no later step
@@ -482,7 +482,7 @@ impl<'a> Ctx<'a> {
             .copied()
     }
 
-    /// The section after a review fix or at the approval in a repo with `after_review = "quick"`
+    /// The section after a review fix or at the approval in a repo with `checks_after_review = "quick"`
     /// (#4367), when a passed quick check or passed checks at the approval came after the last
     /// verify; `None` when verify's own result is the latest.
     fn quick_verification(&self) -> Res<Option<String>> {

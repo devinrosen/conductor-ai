@@ -17,7 +17,8 @@ Names of commands, options, routes and workflow inputs are out of scope.
 ### 2. An on/off setting says what is true when it is on
 
 - Good: `runs_on_prs = true`: it runs on PRs.
-- Bad: `pr_checks = true`: are there checks, do they pass, or are they skipped?
+- Bad: `pr_checks = true`: are there checks, do they pass, or are they skipped? (Its old name;
+  every rename is in the [table of old setting names](../pipeline/README.md#old-setting-names).)
 
 ### 3. One word means one thing
 

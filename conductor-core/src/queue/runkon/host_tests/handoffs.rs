@@ -339,7 +339,7 @@ fn an_invalid_handoff_rule_parks_the_item_as_a_failed_merge() {
     for (text, says) in [
         (
             "[[queue.finish_on_approve]]\nbase = \"\"\nreason = \"QA\"\n",
-            "`base`",
+            "`base_branch`",
         ),
         (
             "[[queue.finish_on_approve]]\nbase = \"main\"\nreason = \" \"\n",

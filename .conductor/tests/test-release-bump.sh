@@ -204,6 +204,60 @@ assert_exit 1
 assert_stderr_contains "uncommitted changes"
 assert_eq " M $VERIFY" "$(git status --porcelain)" "tree status"
 
+# renaming VERSION — verify.toml with a setting that gets its new name with VERSION, committed.
+renaming() {
+  mkdir -p .conductor
+  printf 'crates = ["a"]\n# New name.\n# Rename it with the %s release: checks_after_review = "quick"\nafter_review = "quick"\n\n[features]\n' "$1" > "$VERIFY"
+  git add -A
+  git commit -q -m "a setting to rename"
+}
+
+case_begin "verify.toml has a rename for this version: the release commit replaces the old line (#4605)"
+new_workspace
+renaming 0.2.0
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$(printf '%s\n' "$EXPECTED_FILES" "$VERIFY" | LC_ALL=C sort)" \
+  "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+assert_eq "$(printf 'crates = ["a"]\n# New name.\nchecks_after_review = "quick"\n\n[features]')" "$(cat "$VERIFY")" "verify.toml"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_stdout_contains 'renamed in .conductor/verify.toml: checks_after_review = "quick"'
+
+case_begin "verify.toml has a rename and a setting to turn on for this version: both happen (#4605)"
+new_workspace
+mkdir -p .conductor
+printf '# Turn it on with the 0.2.0 release: templates = "t"\n# Rename it with the 0.2.0 release: checks_after_review = "full"\nafter_review = "full"\n' > "$VERIFY"
+git add -A && git commit -q -m both
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$(printf 'templates = "t"\nchecks_after_review = "full"')" "$(cat "$VERIFY")" "verify.toml"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "verify.toml has a rename for another version: the old line stays, out of the commit (#4605)"
+for v in 0.3.0 0.2.0-rc.1; do
+  new_workspace
+  renaming "$v"
+  before=$(cat "$VERIFY")
+  run_bump 0.2.0
+  assert_exit 0
+  assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files ($v)"
+  assert_eq "$before" "$(cat "$VERIFY")" "verify.toml ($v)"
+done
+
+case_begin "a rename marker with no setting under it: exit 1, nothing edited (#4605)"
+for after in '' '\n' '\n\nafter_review = "quick"' '\n# a comment\nafter_review = "quick"'; do
+  new_workspace
+  mkdir -p .conductor
+  printf "crates = [\"a\"]\n# Rename it with the 0.2.0 release: checks_after_review = \"quick\"${after}" > "$VERIFY"
+  git add -A && git commit -q -m "a marker"
+  head_before=$(git rev-parse HEAD)
+  run_bump 0.2.0
+  assert_exit 1
+  assert_stderr_contains "must be directly above the setting it renames; nothing edited"
+  assert_eq "" "$(git status --porcelain)" "tree status ($after)"
+  assert_eq "$head_before" "$(git rev-parse HEAD)" "HEAD ($after)"
+done
+
 case_begin "min_conductor already at the new version with the line: exit 0, the line is reworded"
 new_workspace
 printf '%s\nmin_conductor = "0.2.0"\n' "$RAISE_LINE" >> "$BASE"

@@ -27,6 +27,7 @@ pub mod resources;
 pub mod review_reviewers;
 pub mod review_state;
 pub mod script_extensions;
+pub mod setting_names;
 pub mod smoke;
 pub mod text_scrub;
 pub mod verify_config;
@@ -102,6 +103,7 @@ pub use review_state::{
     HeadFiles, ReviewStateFailure, SignOffReplies,
 };
 pub use script_extensions::script_extensions;
+pub use setting_names::{old_names_in, OldSettingName};
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
     load_verify_config, parse_verify_config, AfterReview, ReaderKind, Stage, TestPattern,
@@ -250,6 +252,11 @@ pub struct DriftReport {
     /// and listed first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// The old setting names the repo's `pipeline.toml` and `verify.toml` use, each with its new
+    /// name (#4605). Listed for information: an old name still works, so it never counts as
+    /// drift.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_setting_names: Vec<OldSettingName>,
 }
 
 impl DriftReport {
@@ -277,6 +284,7 @@ impl DriftReport {
             drift: false,
             model_overrides: Vec::new(),
             since: None,
+            old_setting_names: Vec::new(),
         };
         report.drift = report.has_drift();
         report
@@ -842,6 +850,7 @@ pub fn drift_for_repo_with(
         report.since = Some(since.to_string());
     }
     report.model_overrides = repo_model_overrides(conn, config, repo_root)?;
+    report.old_setting_names = old_names_in(repo_root);
     Ok(report)
 }
 

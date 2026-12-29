@@ -1754,6 +1754,15 @@ pub fn render_drift_text(r: &DriftReport) -> String {
             ));
         }
     }
+    if !r.old_setting_names.is_empty() {
+        out.push_str(&format!(
+            "\nOld setting names ({}) (not drift; they still work):\n",
+            r.old_setting_names.len()
+        ));
+        for o in &r.old_setting_names {
+            out.push_str(&format!("  {}: {} → {}\n", o.file, o.old, o.new));
+        }
+    }
     let pinned = r.base_source == pipeline::BaseSource::Pinned;
     let sections: [(&str, &Vec<String>, &str); 3] = [
         if pinned {
@@ -2201,6 +2210,7 @@ mod tests {
             drift: false,
             model_overrides: vec![],
             since: None,
+            old_setting_names: vec![],
         };
         r.drift = r.has_drift();
         r
@@ -2290,6 +2300,30 @@ mod tests {
         );
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["model_overrides"][0]["source"], "pipeline.toml");
+    }
+
+    #[test]
+    fn text_lists_old_setting_names_without_drift() {
+        let mut r = report(vec![], vec![]);
+        r.old_setting_names = vec![pipeline::OldSettingName {
+            file: ".conductor/pipeline.toml".into(),
+            old: "`[ci] pr_checks`".into(),
+            new: "`[ci] runs_on_prs`".into(),
+        }];
+        assert_eq!(exit_code(&r), 0);
+        assert!(!r.has_drift());
+        let text = render_drift_text(&r);
+        assert!(text.contains("Old setting names (1) (not drift"), "{text}");
+        assert!(
+            text.contains(".conductor/pipeline.toml: `[ci] pr_checks` → `[ci] runs_on_prs`"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["old_setting_names"][0]["new"], "`[ci] runs_on_prs`");
+        // None: neither the text nor the JSON has the section.
+        let r = report(vec![], vec![]);
+        assert!(!render_drift_text(&r).contains("Old setting names"));
+        assert!(serde_json::to_value(&r).unwrap().get("old_setting_names").is_none());
     }
 
     #[test]

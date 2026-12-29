@@ -1,8 +1,9 @@
-//! `[resources]` in `.conductor/pipeline.toml` (#4094): the pool a repo's script steps take a
-//! place in, by step name.
+//! `[step_pools]` in `.conductor/pipeline.toml` (#4094): the pool a repo's script steps take a
+//! place in, by step name. `[resources]` is its old name (#4605), read through
+//! [`super::setting_names`].
 //!
 //! ```toml
-//! [resources]
+//! [step_pools]
 //! verify = "simulator"
 //! ```
 //!
@@ -14,7 +15,7 @@
 //! config, one place by default.
 //!
 //! The pipeline base's CPU-heavy script steps ([`BASE_COMPUTE_STEPS`]) take a place in the
-//! `compute` pool by default (#4189). Those defaults sit below the repo's `[resources]`, which sit
+//! `compute` pool by default (#4189). Those defaults sit below the repo's `[step_pools]`, which sit
 //! below a workflow file's own `resource`: [`effective_step_resources`].
 //!
 //! Its steps that wait for GitHub's CI ([`BASE_EXTERNAL_STEPS`]) take a place in the `external`
@@ -31,7 +32,7 @@ use crate::error::Result;
 use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL};
 
 /// The pipeline base's CPU-heavy script steps: builds, lints and test suites. Each takes a place
-/// in the `compute` pool unless the repo's `[resources]` or the workflow file names another
+/// in the `compute` pool unless the repo's `[step_pools]` or the workflow file names another
 /// ([`effective_step_resources`]).
 ///
 /// `verify` is merge-prepared's run of every stage, and verify.wf's summary of them, which runs
@@ -68,7 +69,7 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
 ];
 
 /// The pipeline base's script steps that only wait for CI checks on GitHub. Each takes a place in
-/// the `external` pool unless the repo's `[resources]` or the workflow file names another
+/// the `external` pool unless the repo's `[step_pools]` or the workflow file names another
 /// ([`effective_step_resources`]).
 ///
 /// `recheck-after-checks` isn't one: it runs with `WAIT_FOR_CHECKS=false` and doesn't wait.
@@ -106,27 +107,27 @@ pub(super) fn validate_resources(
 ) -> std::result::Result<(), String> {
     for (step, pool) in resources {
         if step.trim().is_empty() {
-            return Err("`[resources]` has an empty step name".to_string());
+            return Err("`[step_pools]` has an empty step name".to_string());
         }
         if let Some(problem) = step_pool_problem(pool, true) {
             return Err(format!(
-                "`[resources] {step}`: the pool \"{pool}\" {problem}"
+                "`[step_pools] {step}`: the pool \"{pool}\" {problem}"
             ));
         }
     }
     Ok(())
 }
 
-/// The `[resources]` that apply in `working_dir`: the worktree's `pipeline.toml` when the file
+/// The `[step_pools]` that apply in `working_dir`: the worktree's `pipeline.toml` when the file
 /// exists (it shadows the repo's as a whole), else the repo's. An invalid file is an error.
 pub fn step_resources(working_dir: &Path, repo_path: &Path) -> Result<BTreeMap<String, String>> {
-    let read = |root: &Path| Ok(read_pipeline_toml(root)?.map(|p| p.resources));
+    let read = |root: &Path| Ok(read_pipeline_toml(root)?.map(|p| p.step_pools));
     Ok(layered_pipeline_setting(working_dir, repo_path, read)?.unwrap_or_default())
 }
 
 /// The pools a run's script steps take a place in, by step name: the base defaults
 /// ([`BASE_COMPUTE_STEPS`] in `compute`, [`BASE_EXTERNAL_STEPS`] in `external`), with the repo's
-/// `[resources]` ([`step_resources`]) over them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
+/// `[step_pools]` ([`step_resources`]) over them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
 /// `pipeline.toml` is an error.
 pub fn effective_step_resources(
     working_dir: &Path,
@@ -285,7 +286,7 @@ pub fn resource_call_errors(
         .filter(|name| names.agents.contains(*name))
         .map(|name| {
             ValidationError::new(format!(
-                "`[resources] {name}` in {PIN_FILE} names the agent step `call {name}`"
+                "`[step_pools] {name}` in {PIN_FILE} names the agent step `call {name}`"
             ))
             .with_hint(
                 "only a `script` step can be given a pool: an agent step takes its place in the \
@@ -296,12 +297,12 @@ pub fn resource_call_errors(
         .collect()
 }
 
-/// A warning for each `[resources]` name that no `script` step of the repo's workflows has.
+/// A warning for each `[step_pools]` name that no `script` step of the repo's workflows has.
 /// Workflows are listed from every layer (worktree, repo, pinned base), so validating one
 /// doesn't flag a step of another. A name that an agent call has is left out: that is
 /// [`resource_call_errors`]' to report. An invalid `pipeline.toml` is an error.
 ///
-/// Also a warning when `[resources]` gives `verify` a pool and not `verify-device`, while the
+/// Also a warning when `[step_pools]` gives `verify` a pool and not `verify-device`, while the
 /// `verify` workflow that applies runs the stages ([`staged_verify_warning`]).
 pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> {
     let resources = step_resources(Path::new(wt_path), Path::new(repo_path))?;
@@ -316,7 +317,7 @@ pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> 
         .filter(|name| !names.scripts.contains(*name) && !names.agents.contains(*name))
         .map(|name| {
             format!(
-                "`[resources] {name}` in {PIN_FILE} matches no `script` step of this repo's \
+                "`[step_pools] {name}` in {PIN_FILE} matches no `script` step of this repo's \
                  workflows"
             )
         })
@@ -326,7 +327,7 @@ pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> 
     Ok(warnings)
 }
 
-/// `[resources] verify` without `verify-device` (#4115): the base verify.wf runs the checks in
+/// `[step_pools] verify` without `verify-device` (#4115): the base verify.wf runs the checks in
 /// stage steps since 0.39.0, and its `verify` step only adds their results up, so a pool given to
 /// `verify` (a simulator) is held for that and not for the device checks. Only when `verify`, the
 /// workflow that applies, has a `verify-device` step: a repo's own verify.wf keeps its own steps.
@@ -344,7 +345,7 @@ fn staged_verify_warning(
         return None;
     }
     Some(format!(
-        "`[resources] verify = \"{pool}\"` in {PIN_FILE}: since 0.39.0 the base verify.wf runs the \
+        "`[step_pools] verify = \"{pool}\"` in {PIN_FILE}: since 0.39.0 the base verify.wf runs the \
          checks in stage steps (verify-build, verify-lint, verify-test, verify-device), and its \
          `verify` step only adds their results up, so the pool is no longer held while the checks \
          run. Give it to `verify-device` (`verify-device = \"{pool}\"`) and name the checks that \
@@ -544,7 +545,7 @@ mod tests {
             "external:x",
         ] {
             let e = check("verify", bad).unwrap_err();
-            assert!(e.contains("[resources] verify"), "{bad}: {e}");
+            assert!(e.contains("[step_pools] verify"), "{bad}: {e}");
         }
         assert!(check(" ", "simulator").unwrap_err().contains("empty step"));
     }
@@ -555,7 +556,7 @@ mod tests {
         for body in ["call verify", "parallel { call verify\n call other }"] {
             let errors = resource_call_errors(&def(body), &resources);
             assert_eq!(errors.len(), 1, "{body}");
-            assert!(errors[0].message.contains("[resources] verify"), "{body}");
+            assert!(errors[0].message.contains("[step_pools] verify"), "{body}");
         }
         let fine = def("call workflow verify\n script verify { run = \"v.sh\" }");
         assert!(resource_call_errors(&fine, &resources).is_empty());
@@ -568,7 +569,7 @@ mod tests {
         let own = def("script verify { run = \"v.sh\" }");
         let w = staged_verify_warning(&table(&[("verify", "simulator")]), Some(&staged))
             .expect("a warning");
-        assert!(w.contains("`[resources] verify = \"simulator\"`"), "{w}");
+        assert!(w.contains("`[step_pools] verify = \"simulator\"`"), "{w}");
         assert!(w.contains("`verify-device = \"simulator\"`"), "{w}");
         assert!(w.contains("[commands] device"), "{w}");
         // Moved to verify-device, or both named: no warning.
@@ -672,7 +673,7 @@ mod tests {
     }
 
     /// The wait for CI of acceptance-checks and fixed-checks is a step of its own, in `external`,
-    /// and the checks step is in `compute` (#4400); a repo's `[resources]` moves either.
+    /// and the checks step is in `compute` (#4400); a repo's `[step_pools]` moves either.
     #[test]
     fn the_acceptance_checks_wait_in_external_and_run_in_compute() {
         let base = base_step_resources();
@@ -761,7 +762,7 @@ mod tests {
         let path = repo.path().to_str().unwrap();
         let warnings = resource_warnings(path, path).unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("[resources] nested"), "{warnings:?}");
-        assert!(warnings[1].contains("[resources] verfy"), "{warnings:?}");
+        assert!(warnings[0].contains("[step_pools] nested"), "{warnings:?}");
+        assert!(warnings[1].contains("[step_pools] verfy"), "{warnings:?}");
     }
 }

@@ -582,7 +582,7 @@ fn a_step_in_the_external_pool_is_one_external_wait() {
     assert!(pool.external && pool.places.is_empty(), "{pool:?}");
 }
 
-/// The snapshot of a run has the pool, and is the definition as it is without `[resources]`.
+/// The snapshot of a run has the pool, and is the definition as it is without `[step_pools]`.
 #[test]
 fn only_a_repo_with_resources_gets_another_definition_snapshot() {
     let snapshot = |e: &Env, params: &WorkflowExecStandalone| {
@@ -603,7 +603,7 @@ fn only_a_repo_with_resources_gets_another_definition_snapshot() {
     assert_eq!(scripts[0].resource.as_deref(), Some("simulator"));
 }
 
-/// Without `[resources]` the base's `verify` takes a `compute` place (#4189). The repo's table and
+/// Without `[step_pools]` the base's `verify` takes a `compute` place (#4189). The repo's table and
 /// the workflow file's own `resource` win over that default.
 #[test]
 fn a_base_step_takes_compute_unless_the_repo_or_the_file_names_another_pool() {

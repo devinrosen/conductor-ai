@@ -1,5 +1,5 @@
 //! `conductor pipeline quick-check` (#4367): what the machine runs after a review fix when CI
-//! runs the full tests (`after_review = "quick"` in verify.toml).
+//! runs the full tests (`checks_after_review = "quick"` in verify.toml).
 //!
 //! The checks are verify's, run by the same runner: `test targets compile`, `cargo fmt`, clippy
 //! for the crates of verify's own plan, the tests [`near`](super::near) the files changed since
