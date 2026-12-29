@@ -1553,6 +1553,12 @@ fn an_old_and_a_new_name_together_are_refused_naming_both() {
 fn every_verify_rename_of_the_table_is_read_by_the_parser() {
     use crate::pipeline::setting_names::{SettingsFile, RENAMES};
     for r in RENAMES.iter().filter(|r| r.file == SettingsFile::Verify) {
+        // `[flaky] budget_secs` is a number and `budget` a duration string, so the two names
+        // take different forms; `flaky_budget_and_its_old_name_budget_secs_give_the_same_result`
+        // covers that pair.
+        if r.old == "budget_secs" {
+            continue;
+        }
         let text = |key: &str, value: &str| {
             let line = format!("{key} = \"{value}\"");
             match r.table {
