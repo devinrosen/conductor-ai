@@ -40,7 +40,7 @@ The plan and the code don't change an approved interface. If it turns out not to
 8. A thing has an `id` that never changes and isn't used again. Names are for people.
 9. A list has a limit and says when there is more.
 10. An answer to a change is the new state, so that a client needn't ask again.
-11. Times are RFC 3339 and end in `_at`, or `until` for an end. A number has its unit in its name (`cost_cap_usd`, `fix_hours`).
+11. Times are RFC 3339 and end in `_at`, or `until` for an end. A number has its unit in its name (`cost_cap_usd`, `elapsed_secs`). A duration that someone sets is text, as in the settings (`"1h"`).
 
 ## For agents
 
