@@ -1605,7 +1605,7 @@
         "type": "object"
       },
       "ErrorResponse": {
-        "description": "The JSON body of every error a handler answers.",
+        "description": "The JSON body of every error conductor's own routes answer: runkon's shape (`code`, `message`,\n`ids`), with the old `error` beside it.",
         "properties": {
           "admission": {
             "oneOf": [
@@ -1619,14 +1619,23 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on\nthose refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or\nrefused). A pause: `run_not_pausable` (the run has ended or is being cancelled).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "What went wrong, for a program to decide by. A release may add codes.\n\nBy status, for an error that isn't one of the refusals below: 400, 413, 415 and 422\n`invalid_request`, 403 `forbidden`, 404 `not_found` (`no_such_route` for a path that\ndoesn't exist), 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501\n`not_configured` and 502 `upstream_failed`.\n\nA refused gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or\nrefused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being\ncancelled). A dismiss: `run_not_dismissable`.",
+            "type": "string"
           },
           "error": {
-            "description": "What went wrong, in words for a person.",
+            "deprecated": true,
+            "description": "Deprecated: the same as `message`. A later release removes it.",
+            "type": "string"
+          },
+          "ids": {
+            "description": "The ids the error is about. Always empty on conductor's own routes.",
+            "items": {
+              "$ref": "#/components/schemas/RefusedId"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "What went wrong, in words for a person. The wording may change in any release.",
             "type": "string"
           },
           "waiting_gates": {
@@ -1641,6 +1650,9 @@
           }
         },
         "required": [
+          "code",
+          "message",
+          "ids",
           "error"
         ],
         "type": "object"
@@ -9614,7 +9626,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Eight queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, which is stable, show `message`, whose wording may change, and find what the error is about in `ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as `message`. `error` is deprecated: a later release removes it. An error that has no code of its own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 `not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -9661,14 +9673,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
-            "description": "Unknown status (JSON), or malformed query string (plain text)"
+            "description": "Unknown status, or a malformed query string"
           },
           "500": {
             "content": {
@@ -10006,9 +10013,9 @@
           },
           "400": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -10122,11 +10129,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
                 }
               }
             },
@@ -11269,11 +11271,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
             "description": "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter"
@@ -11844,11 +11841,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
             "description": "`since` isn't a duration or a time, or is in the future, or there is an unknown parameter"
@@ -12141,11 +12133,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
-                }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
                 }
               }
             },
@@ -12507,11 +12494,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
             "description": "`limit` isn't from 1 to 50, or there is an unknown parameter"
@@ -12590,9 +12572,9 @@
           },
           "422": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -14163,13 +14145,13 @@
           },
           "400": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
-            "description": "Malformed query string, answered as plain text"
+            "description": "Malformed query string"
           },
           "404": {
             "content": {
@@ -14226,9 +14208,9 @@
           },
           "400": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -14441,14 +14423,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
-            "description": "Unknown or empty status or a `min_percentile` outside 0 to 100 (JSON), or malformed query string (plain text)"
+            "description": "Unknown or empty status or a `min_percentile` outside 0 to 100, or a malformed query string"
           },
           "404": {
             "content": {
@@ -14625,11 +14602,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
             "description": "Not called from localhost, or a malformed query string"
@@ -14715,14 +14687,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
-            "description": "Not called from localhost (JSON), or the body is not valid JSON (plain text)"
+            "description": "Not called from localhost, or the body is not valid JSON"
           },
           "404": {
             "content": {
@@ -14746,9 +14713,9 @@
           },
           "415": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -14760,14 +14727,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
-            "description": "The body has no `step_id` (JSON, `code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type (plain text)"
+            "description": "The body has no `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type"
           },
           "500": {
             "content": {
@@ -15048,13 +15010,13 @@
           },
           "400": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
-            "description": "The body is not valid JSON (text), or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step (an `ErrorResponse`)"
+            "description": "The body is not valid JSON, or `max_turns` is refused: it is 0, or it has no `from_step`, or `from_step` isn't an agent step"
           },
           "404": {
             "content": {
@@ -15078,9 +15040,9 @@
           },
           "415": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -15088,9 +15050,9 @@
           },
           "422": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -15215,13 +15177,13 @@
           },
           "400": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
-            "description": "Malformed query string, answered as plain text"
+            "description": "Malformed query string"
           },
           "404": {
             "content": {
@@ -15353,14 +15315,9 @@
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
-              },
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
               }
             },
-            "description": "The feedback request belongs to another worktree (JSON), or the body is not valid JSON (plain text)"
+            "description": "The feedback request belongs to another worktree, or the body is not valid JSON"
           },
           "404": {
             "content": {
@@ -15374,9 +15331,9 @@
           },
           "415": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },
@@ -15384,9 +15341,9 @@
           },
           "422": {
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             },

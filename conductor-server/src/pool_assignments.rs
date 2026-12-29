@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{unauthorized, BearerToken};
 use crate::error::{ApiError, ErrorResponse};
+use crate::error_shape::with_error_shape;
 use crate::pools::{may_call, CallRefusal, NOT_LOCAL_MESSAGE};
 use crate::state::AppState;
 
@@ -31,7 +32,7 @@ pub fn router(token: Option<&str>) -> Router<AppState> {
     let guard = Arc::new(Guard {
         token: token.map(BearerToken::new),
     });
-    routes().route_layer(middleware::from_fn_with_state(guard, check))
+    with_error_shape(routes().route_layer(middleware::from_fn_with_state(guard, check)))
 }
 
 fn routes() -> Router<AppState> {
@@ -65,7 +66,8 @@ async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) ->
 
 fn forbidden(message: String) -> Response {
     tracing::warn!("pool assignments: {message}");
-    (StatusCode::FORBIDDEN, Json(ErrorResponse::new(message))).into_response()
+    let body = ErrorResponse::for_status(StatusCode::FORBIDDEN, message);
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -205,8 +207,7 @@ pub struct PoolUnassignQuery {
     params(PoolUnassignQuery),
     responses(
         (status = 200, description = "What was removed (nothing, when no such assignment was set live), what those runs use now, and the assignments for single repos that stay", body = Unassigned),
-        (status = 400, description = "Nothing changed: the query is malformed, or the workflow can't be one",
-            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 400, description = "Nothing changed: the query is malformed, or the workflow can't be one", body = ErrorResponse),
         (status = 403, description = "Not called from localhost, by a page of another origin, or under a `Host` the server doesn't answer for", body = ErrorResponse),
         (status = 404, description = "No repo has this slug", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),

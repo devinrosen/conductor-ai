@@ -70,3 +70,22 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | GET | `/api/worktrees/{id}` | Get one worktree. | reads | anyone who can reach the server |
 | POST | `/api/worktrees/{id}/agent/feedback/{feedback_id}/respond` | Answer an agent's pending question, which resumes the agent. | **changes** | anyone who can reach the server |
 | GET | `/health` | Check that the server is up, and which build it is. | reads | anyone who can reach the server |
+
+## Error codes
+
+Every error with a body has `code`, `message` and `ids`; conductor's own routes also have `error`, the same as `message`, which is deprecated. A refusal has a code of its own, listed under its operation in [openapi.json](openapi.json). Every other error has the code of its status:
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_request` | Bad Request, without a code of its own |
+| 403 | `forbidden` | Forbidden, without a code of its own |
+| 404 | `not_found` | Not Found, without a code of its own |
+| 405 | `method_not_allowed` | Method Not Allowed, without a code of its own |
+| 409 | `conflict` | Conflict, without a code of its own |
+| 413 | `invalid_request` | Payload Too Large, without a code of its own |
+| 415 | `invalid_request` | Unsupported Media Type, without a code of its own |
+| 422 | `invalid_request` | Unprocessable Entity, without a code of its own |
+| 500 | `internal_error` | Internal Server Error, without a code of its own |
+| 501 | `not_configured` | Not Implemented, without a code of its own |
+| 502 | `upstream_failed` | Bad Gateway, without a code of its own |
+| 404 | `no_such_route` | A path under `/api` that no route has |
