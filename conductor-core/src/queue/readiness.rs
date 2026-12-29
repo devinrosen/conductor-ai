@@ -454,8 +454,9 @@ pub(super) fn waits_to_start(item: &QueueItem) -> bool {
         || (matches!(item.state, QueueState::Pending | QueueState::Ready) && item.after.is_none())
 }
 
-/// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead_where`]), or a
-/// `merging` one whose gate was answered before it continues (#3855).
+/// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead_where`]), a
+/// `merging` one whose gate was answered before it continues (#3855), or an `approved` one before
+/// it prepares, when its PR conflicts with that item's (#4587).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingForMerge {
     pub item_id: String,
@@ -542,9 +543,10 @@ pub struct StatusEntry {
     /// The gate where the item's live run waits for a person, if any (#3778). Read from the
     /// run each time, never stored: the item's state stays `gated` or `merging`.
     pub waiting_gate: Option<WaitGateSummary>,
-    /// The merge a `ready` item is held by (#3806), or the one that a `merging` item whose gate
-    /// was answered lets go first (#3855). Derived each time, never stored: the item's state
-    /// stays `ready` or `merging`.
+    /// The merge a `ready` item is held by (#3806), the one that a `merging` item whose gate
+    /// was answered lets go first (#3855), or the item ahead whose PR conflicts with an
+    /// `approved` item's, which the runner noted that it waits for before it prepares (#4587).
+    /// Derived each time, never stored: the item's state stays `ready`, `merging` or `approved`.
     pub waiting_for_merge: Option<WaitingForMerge>,
     /// The place that the run of a `gated` item waits for, if any (#3801), or the one that a
     /// `merging` item's run waits for in another pool than that of the merges (#4094). Read from

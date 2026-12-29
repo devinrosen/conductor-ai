@@ -2197,11 +2197,37 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
 | `merging` | a `merge-prepared` run (`merge_run_id`) holds `merge:<repo>/<base>` |
 | `merged` | the PR merged |
 
-- **Prepare starts at once.** Every approved item starts `prepare-merge` without waiting for the
-  lane. It takes an `agent` place only for each agent step, and its heavy script steps a
+- **Prepare starts unless it conflicts with a PR ahead.** An approved item starts `prepare-merge`
+  without waiting for the lane, unless its PR conflicts with the PR of an item ahead of it (#4587):
+  that preparation would be thrown away when the other PR merges and `merge-prepared` finds the
+  conflict. It takes an `agent` place only for each agent step, and its heavy script steps a
   [`compute`](#the-compute-pool) place, so approved items prepare side by side, up to
   `max_concurrent` agents at a time. `GET /api/pools` lists a preparing run under `agent` and
   `compute` only.
+  - **Ahead** is another item with the same repo and base that is `preparing`, `prepared` or
+    `merging`, wherever it is in the queue, or `approved` with a lower position.
+  - **Never ahead**, so nothing waits for it: an item `gated` for a person (during prepare or at
+    a gate of its merge), one whose merge is held (`queue hold --after`, a `[[queue.hold_merge]]`
+    or `[[queue.finish_on_approve]]` rule), and one that is failed, parked, cancelled or closed.
+    Items on another repo or base never wait for each other.
+  - **The trial merge** is `git merge-tree --write-tree <head> <other head>` in the repo's
+    registered checkout, where a PR's head is the commit of its worktree's branch. It changes no
+    worktree or branch, builds nothing and runs no agent. A conflict keeps the item `approved`
+    until that item has merged or is no longer ahead. Of three items that all conflict, each
+    prepares after the one before it in queue order.
+  - **Remembered per pair of heads** in the runner's memory, so a poll with unchanged heads runs
+    no `git merge-tree`; a new commit on either PR is tried again. A restarted runner tries again.
+  - **An error prepares as before.** A missing head, a git older than 2.38 or another failure of
+    the trial is logged once per pair of heads (once per item for a missing head) and holds
+    nothing.
+  - **The wait shows** in `queue status`, its `--json`, `conductor_queue_status` and
+    `GET /api/queue`, through `waiting_for_merge`, which names the item it waits for:
+    `waiting for #N to merge (conflicts with it)`. Only an `approved` item that waits for this
+    reason has it; a `ready` or `merging` one has it for the reasons above, so the state tells
+    them apart, and its `state` can be `preparing` or `prepared` too.
+  - A `preparing` item is never stopped, also when an item ahead of it turns out to conflict.
+    There is no setting to turn the check off. PRs that merge cleanly but break each other's build
+    or tests are still caught by the base check and `merge-prepared`.
 - **The lane.** In queue order, the first `prepared` item on a repo and base takes
   `merge:<repo>/<base>` and runs `merge-prepared`, which brings the base in, verifies only if it
   moved and merges. Answered `merging` items keep their priority

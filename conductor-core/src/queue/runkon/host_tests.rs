@@ -12,6 +12,7 @@ mod answer;
 mod branch_suites;
 mod checks;
 mod commands;
+mod conflict_waits;
 mod cost_cap;
 mod disk_hold;
 mod failures;
@@ -54,6 +55,7 @@ use super::*;
 use crate::config::{Config, HookConfig};
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::queue::check;
+use crate::queue::conflict_wait::TrialMerge;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
 use crate::queue::release_wait::{BaseNeeds, BranchOutcome, Milestone, ReleasePr};
 use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
@@ -147,6 +149,17 @@ struct Fake {
     base_needs_reads: usize,
     /// Reading the pipeline base fails.
     base_needs_fails: bool,
+    /// The PR head of each branch, by repo slug and branch (#4587); a branch missing here has
+    /// none.
+    heads: HashMap<(String, String), String>,
+    /// The pairs of heads whose trial merge conflicts, in either order.
+    conflicts: HashSet<(String, String)>,
+    /// Every trial merge fails.
+    trial_fails: bool,
+    /// Each trial merge, with the two heads in the order asked.
+    trial_calls: Vec<(String, String)>,
+    /// How many PR heads were read from git.
+    head_reads: usize,
 }
 
 /// What happens while a worktree is made.
@@ -528,6 +541,31 @@ impl QueueLauncher for FakeLauncher {
             return Err(ConductorError::InvalidInput("base unreachable".into()));
         }
         Ok(fake.base_needs.clone())
+    }
+
+    fn pr_head(&self, repo: &Repo, branch: &str) -> Result<Option<String>> {
+        let key = (repo.slug.clone(), branch.to_string());
+        let mut fake = self.fake();
+        fake.head_reads += 1;
+        Ok(fake.heads.get(&key).cloned())
+    }
+
+    fn trial_merge(&self, _: &Repo, a: &str, b: &str) -> Result<TrialMerge> {
+        let mut fake = self.fake();
+        fake.trial_calls.push((a.into(), b.into()));
+        if fake.trial_fails {
+            return Err(ConductorError::Git(SubprocessFailure::from_message(
+                "git merge-tree",
+                "git merge-tree has no --write-tree (git older than 2.38)".to_string(),
+            )));
+        }
+        let conflicts = fake.conflicts.contains(&(a.into(), b.into()))
+            || fake.conflicts.contains(&(b.into(), a.into()));
+        Ok(if conflicts {
+            TrialMerge::Conflicts
+        } else {
+            TrialMerge::Clean
+        })
     }
 
     fn remote_head(&self, _: &Repo, base: &str) -> Result<Option<String>> {

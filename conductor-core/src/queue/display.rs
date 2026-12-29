@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::check::{self, CheckState};
+use super::conflict_wait::CONFLICTS_NOTE;
 use super::parking::{park_kind_at, ParkKind};
 use super::readiness::{StatusEntry, ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use super::{NeedsPerson, QueueItem, QueueState};
@@ -422,11 +423,15 @@ pub fn waits_on_at(e: &StatusEntry, now: DateTime<Utc>) -> Option<String> {
             .as_deref()
             .map(|step| format!("answered at gate {step}; "))
             .unwrap_or_default();
-        let resume = i
-            .resume_from_step
-            .as_deref()
-            .map(|step| format!(", then resume from step {step}"))
-            .unwrap_or_default();
+        // An approved item waits only for an item ahead whose PR conflicts with its own (#4587).
+        let resume = if i.state == QueueState::Approved {
+            CONFLICTS_NOTE.to_string()
+        } else {
+            i.resume_from_step
+                .as_deref()
+                .map(|step| format!(", then resume from step {step}"))
+                .unwrap_or_default()
+        };
         format!(
             "{answered}waiting for {repo}#{} to merge{resume}",
             m.source_id
@@ -1096,5 +1101,26 @@ mod tests {
         assert_eq!(display(&entry(item(QueueState::Approved))).detail, None);
         let e = entry(parked(ParkedFrom::Run));
         assert_eq!(display(&e).detail.as_deref(), Some("it broke"));
+    }
+
+    /// An approved item that waits for an item ahead whose PR conflicts with its own (#4587) says
+    /// so, and a ready one that waits for a merge says what it said before.
+    #[test]
+    fn an_approved_item_waits_for_the_conflicting_item_ahead() {
+        let mut ahead = item(QueueState::Preparing);
+        ahead.id = "ahead".into();
+        ahead.ticket_source_id = "51".into();
+        ahead.pr_number = Some(310);
+        let waiting_for = crate::queue::WaitingForMerge::from(&ahead);
+        let mut e = entry(item(QueueState::Approved));
+        e.waiting_for_merge = Some(waiting_for.clone());
+        let text = "waiting for #51 to merge (conflicts with it)";
+        assert_eq!(waits_on_at(&e, t0()).as_deref(), Some(text));
+        assert_eq!(display(&e).detail.as_deref(), Some(text));
+
+        let mut ready = entry(item(QueueState::Ready));
+        ready.waiting_for_merge = Some(waiting_for);
+        let text = waits_on_at(&ready, t0());
+        assert_eq!(text.as_deref(), Some("waiting for #51 to merge"));
     }
 }

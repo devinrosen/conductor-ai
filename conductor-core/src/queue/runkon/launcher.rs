@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::error::Result;
 use crate::queue::base_check::{self, ThreadCheck};
+use crate::queue::conflict_wait::{self, TrialMerge};
 use crate::queue::follow_up::PendingCheck;
 use crate::queue::release_wait::{BaseNeeds, BranchOutcome, Milestone, ReleasePr};
 use crate::queue::{after, runner, QueueItem};
@@ -147,6 +148,18 @@ pub trait QueueLauncher: Send + Sync {
     /// branch.
     fn remote_head(&self, repo: &Repo, base: &str) -> Result<Option<String>> {
         base_check::remote_head(Path::new(&repo.local_path), base)
+    }
+
+    /// The head of the PR branch `branch` (#4587): its commit in `repo`'s checkout, which the
+    /// worktrees of the repo share. `None` when the checkout has no such branch.
+    fn pr_head(&self, repo: &Repo, branch: &str) -> Result<Option<String>> {
+        conflict_wait::branch_head(Path::new(&repo.local_path), branch)
+    }
+
+    /// The trial merge of the PR heads `a` and `b` in `repo`'s checkout (#4587), by
+    /// `git merge-tree --write-tree`, which changes no worktree or branch.
+    fn trial_merge(&self, repo: &Repo, a: &str, b: &str) -> Result<TrialMerge> {
+        conflict_wait::merge_tree(Path::new(&repo.local_path), a, b)
     }
 
     /// Remove the worktree of an item whose PR merged, by the rules of `conductor worktree
