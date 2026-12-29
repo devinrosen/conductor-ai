@@ -24,6 +24,7 @@ use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_core::test_helpers::{
     database_of_0_35, insert_test_pushback_gate, open_test_db_file, StubTicketFetch,
 };
+use conductor_server::auth::KeyCheck;
 use conductor_server::db_events::QueueWatcher;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
@@ -99,9 +100,10 @@ impl<F> Server<F> {
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, 4000, &[]).unwrap();
         let pool_ops = open_pools(&self.state.db_path).unwrap();
-        let queue = queue_routes::router(pool_ops.clone(), config.clone(), None);
-        let pool_routes = pools::router(pool_ops, &self.state.db_path, config, None)
-            .merge(pool_assignments::router(None));
+        let keys = KeyCheck::open(&self.state.db_path).unwrap();
+        let queue = queue_routes::router(pool_ops.clone(), config.clone(), keys.clone());
+        let pool_routes = pools::router(pool_ops, &self.state.db_path, config, keys.clone())
+            .merge(pool_assignments::router(keys));
         app_router()
             .merge(pool_routes)
             .merge(queue)

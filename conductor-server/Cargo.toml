@@ -35,7 +35,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
-subtle = "2"
 # The middleware's counting bodies (`timings`).
 http-body = "1"
 # Apple push (`push`): HTTP/2 to APNs, and the ES256 token it signs with.

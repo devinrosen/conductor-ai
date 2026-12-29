@@ -9564,7 +9564,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, which is stable, show `message`, whose wording may change, and find what the error is about in `ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as `message`. `error` is deprecated: a later release removes it. An error that has no code of its own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 `not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. Once the server has ever had a server key (`conductor server key create <name>`), a revoked one included, every route but `/health` needs `Authorization: Bearer <key>` with a key in use; a missing, unknown or revoked key gets 401 with an empty body. The server stores a server token (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`) as the key `server-token` when it starts. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`), and `POST /api/tickets/sync`, do so only while the server has never had a key: with one, a request that brings a key in use may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not the server has a key. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Every error with a body is JSON with `code`, `message` and `ids`: decide by `code`, which is stable, show `message`, whose wording may change, and find what the error is about in `ids`. On conductor's own routes `ids` is empty, and the body also has `error`, the same text as `message`. `error` is deprecated: a later release removes it. An error that has no code of its own gets the code of its status: 400, 413, 415 and 422 `invalid_request`, 403 `forbidden`, 404 `not_found`, 405 `method_not_allowed`, 409 `conflict`, 500 `internal_error`, 501 `not_configured` and 502 `upstream_failed`. A path under `/api` that no route has is a 404 with the code `no_such_route`. A path, query string or body that can't be read keeps its status (400, 413, 415 or 422), and a wrong method (405) its `Allow` header. The exceptions: a 401 has no body, and a wrong method on a route of runkon's, the pool routes (`/api/pools`) and those of the queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, which has no `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, `fix-from-note`, `use-finished-run` and `recheck` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -12506,7 +12506,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "422": {
             "content": {
@@ -13107,7 +13107,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {
@@ -13191,7 +13191,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {
@@ -13658,7 +13658,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {
@@ -13970,7 +13970,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {
@@ -14162,7 +14162,7 @@
                 }
               }
             },
-            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+            "description": "The server has no token or key and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {

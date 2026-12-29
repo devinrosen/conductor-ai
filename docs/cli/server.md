@@ -39,7 +39,7 @@ Options:
           Port to listen on. Wins over CONDUCTOR_PORT [default: 3000]
 
       --allow-plain-http
-          Start with a server token on a non-loopback address without a TLS terminator
+          Start with a server token or key on a non-loopback address without a TLS terminator
 
   -h, --help
           Print help (see a summary with '-h')
@@ -68,7 +68,7 @@ Options:
           Port to listen on [default: 3000]
 
       --allow-plain-http
-          Start with a server token on a non-loopback address without a TLS terminator
+          Start with a server token or key on a non-loopback address without a TLS terminator
 
       --path <PATH>
           Store exactly this PATH, instead of the replaced agent's or the standard folders
@@ -136,7 +136,7 @@ Options:
 ```text
 Make, list and revoke the server's named keys: one for each device or machine
 
-A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest is stored. The server doesn't check the keys yet: the token still guards it.
+A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest is stored. Once the server has had a key, every route but /health needs one in use; the server stores its token as the key `server-token` when it starts.
 
 Usage: conductor server key <COMMAND>
 
@@ -158,6 +158,8 @@ Make a key and print it once
 
 The key alone goes to stdout, so `conductor server key create iPhone | pbcopy` keeps it off the screen; the words go to stderr. It isn't shown again. A name is unique among the keys in use, and the first key in use must be a person key. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
 
+The first key closes the server to every caller without one, so it asks first, on stderr, unless a server token is set up already. Without a terminal it makes no key and exits 1 unless `--yes` is given.
+
 Usage: conductor server key create [OPTIONS] <NAME>
 
 Arguments:
@@ -169,6 +171,9 @@ Options:
           What the key may do: person (everything) or machine (only read)
 
           [default: person]
+
+      --yes
+          Make the first key without asking
 
   -h, --help
           Print help (see a summary with '-h')
@@ -196,7 +201,7 @@ Options:
 ```text
 Revoke the key in use with this name
 
-The row stays, with the time it was revoked, and its name can be used for a new key. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
+The row stays, with the time it was revoked, and its name can be used for a new key. Revoking `server-token`, the key the server made of the old server token, deletes the token file too. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
 
 Usage: conductor server key revoke <NAME>
 

@@ -8,13 +8,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
+use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{open_pools, ChangeWatcher};
+use conductor_core::server_keys::{self, Adoption};
 use conductor_core::server_service::{DEFAULT_HOST, DEFAULT_PORT};
 use conductor_core::server_token;
 use conductor_core::Conductor;
 use runkon_http::LiveUpdates;
 
-use crate::auth::check_bind;
+use crate::auth::{check_bind, KeyCheck, NO_KEY_WARNING};
 use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
@@ -32,7 +34,7 @@ pub struct Options {
     pub host: Option<IpAddr>,
     /// The port to listen on; else `CONDUCTOR_PORT`, else [`DEFAULT_PORT`].
     pub port: Option<u16>,
-    /// Start with a server token on a non-loopback address without a TLS terminator.
+    /// Start with a server token or key on a non-loopback address without a TLS terminator.
     pub allow_plain_http: bool,
 }
 
@@ -74,8 +76,8 @@ where
 }
 
 async fn serve(options: Options) -> Result<()> {
-    // Check the bind address against the token before opening the database, so a refused
-    // start leaves no database behind.
+    // Check the bind address against the token and the keys before opening the database for
+    // writing, so a refused start leaves no database behind.
     let host = setting(options.host, "CONDUCTOR_HOST", DEFAULT_HOST)?;
     let port = setting(options.port, "CONDUCTOR_PORT", DEFAULT_PORT)?;
     server_token::refuse_old_env(std::env::var_os(server_token::OLD_ENV_VAR))?;
@@ -85,13 +87,37 @@ async fn serve(options: Options) -> Result<()> {
     }
     let token =
         server_token::load_configured(std::env::var_os(server_token::ENV_VAR), &token_file.path)?;
-    let bind_check = check_bind(host, token.is_some(), options.allow_plain_http)
+    // Keys can only be where a database is: read it without migrating, or making one.
+    let had_key = match open_database_read_only(&db_path())? {
+        Some(conn) => server_keys::ever_had_key_if_present(&conn)?,
+        None => false,
+    };
+    let bind_check = check_bind(host, token.is_some() || had_key, options.allow_plain_http)
         .map_err(|e| anyhow::anyhow!(e))?;
     bind_check.log(host);
     // `[server]` values it can't start with, also before the database opens.
     conductor_core::config::load_config()?.server.validate()?;
 
     let conductor = Conductor::open()?;
+    // The old token becomes a key, so the apps that send it go on working. A failure fails the
+    // start: the server would otherwise lock those apps out, or run open.
+    if let Some(token) = &token {
+        match server_keys::adopt_token(&conductor.conn, token, chrono::Utc::now())? {
+            Adoption::Stored(_) => tracing::info!(
+                "stored the server token as the person key `{}`",
+                server_keys::TOKEN_KEY_NAME
+            ),
+            Adoption::Replaced { .. } => tracing::info!(
+                "the server token changed: it replaced the person key `{}`, and the old token is \
+                 revoked",
+                server_keys::TOKEN_KEY_NAME
+            ),
+            Adoption::AlreadyThere => {}
+        }
+    }
+    if !server_keys::ever_had_key(&conductor.conn)? {
+        tracing::warn!("{NO_KEY_WARNING}");
+    }
     let server_hosts =
         tailscale::accepted_hosts(&conductor.config.server, &tailscale::tailscale_program()).await;
     let http_config =
@@ -412,26 +438,27 @@ async fn serve(options: Options) -> Result<()> {
         pool_changes,
         state.events.clone(),
     ));
-    let assignment_routes = pool_assignments::router(token.as_deref());
-    let queue = queue_routes::router(pool_ops.clone(), http_config.clone(), token.as_deref());
+    let keys = KeyCheck::open(&state.db_path)?;
+    let assignment_routes = pool_assignments::router(Arc::clone(&keys));
+    let queue = queue_routes::router(pool_ops.clone(), http_config.clone(), Arc::clone(&keys));
     let pool_routes = pools::router(
         pool_ops,
         &state.db_path,
         http_config.clone(),
-        token.as_deref(),
+        Arc::clone(&keys),
     )
     .merge(assignment_routes)
     .merge(queue);
 
-    // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
-    // Host and Origin checks run inside it and ahead of the token check, so a foreign host or a
-    // cross-site browser write gets a 403 whether or not a token is configured. gzip wraps the
+    // CORS stays outermost, so a preflight OPTIONS request is answered without a key. The
+    // Host and Origin checks run inside it and ahead of the key check, so a foreign host or a
+    // cross-site browser write gets a 403 whether or not the server has a key. gzip wraps the
     // timings, so they count the size before compression, and covers the pool routes too. The
     // order is `with_checks`'s.
     let app = with_checks(
         app_router().merge(pool_routes),
         &http_config,
-        token,
+        keys,
         port,
         timings,
     )

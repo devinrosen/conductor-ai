@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 mod common;
@@ -16,8 +17,10 @@ use axum::Router;
 use chrono::{DateTime, Utc};
 use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, PoolOps};
+use conductor_core::server_keys;
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
+use conductor_server::auth::KeyCheck;
 use conductor_server::checks::with_checks;
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
@@ -86,23 +89,37 @@ impl Db {
         found.unwrap().pool
     }
 
+    /// The key check over this database. With `token`, the token is a key first, as the server
+    /// stores it at its start: then the database has had a key, and every caller needs one.
+    fn keys(&self, token: Option<&str>) -> Arc<KeyCheck> {
+        if let Some(token) = token {
+            let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
+            server_keys::adopt_token(&conn, token, Utc::now()).unwrap();
+        }
+        KeyCheck::open(&self.state.db_path).unwrap()
+    }
+
     /// The app on `port`, wired as in `main.rs`.
     fn app(&self, port: u16, hosts: &[&str], token: Option<&str>) -> Router {
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, port, &hosts).unwrap();
-        let routes = pools::router(self.pools(), &self.state.db_path, config.clone(), token)
-            .merge(pool_assignments::router(token))
-            .merge(queue_routes::router(self.pools(), config.clone(), token));
-        let app = app_router().merge(routes);
-        with_checks(
-            app,
-            &config,
-            token.map(str::to_string),
-            port,
-            self.state.timings.clone(),
+        let keys = self.keys(token);
+        let routes = pools::router(
+            self.pools(),
+            &self.state.db_path,
+            config.clone(),
+            keys.clone(),
         )
-        .with_state(self.state.clone())
+        .merge(pool_assignments::router(keys.clone()))
+        .merge(queue_routes::router(
+            self.pools(),
+            config.clone(),
+            keys.clone(),
+        ));
+        let app = app_router().merge(routes);
+        with_checks(app, &config, keys, port, self.state.timings.clone())
+            .with_state(self.state.clone())
     }
 
     /// Serve the app on a loopback socket. Returns its address.
@@ -246,8 +263,9 @@ async fn the_token_guards_reads_and_changes() {
 /// The queue and one item of it need the token when there is one, and a name the server has.
 #[tokio::test]
 async fn the_queues_reads_need_the_token_and_a_known_host() {
+    // The keys are in the database: a server without one is over another database.
     let db = Db::new();
-    let item = format!("/api/queue/{}", db.item);
+    let open_db = Db::new();
     let get = |addr: SocketAddr, path: &str, headers: &[(&str, &str)]| {
         let mut request = reqwest::Client::new().get(format!("http://{addr}{path}"));
         for (name, value) in headers {
@@ -257,8 +275,16 @@ async fn the_queues_reads_need_the_token_and_a_known_host() {
     };
     let right = format!("Bearer {TOKEN}");
     let guarded = db.serve(&[], Some(TOKEN)).await;
-    let open = db.serve(&[TAILSCALE_HOST], None).await;
-    for path in ["/api/queue", item.as_str()] {
+    let open = open_db.serve(&[TAILSCALE_HOST], None).await;
+    let paths = [
+        ("/api/queue".to_string(), "/api/queue".to_string()),
+        (
+            format!("/api/queue/{}", db.item),
+            format!("/api/queue/{}", open_db.item),
+        ),
+    ];
+    for (path, open_path) in &paths {
+        let (path, open_path) = (path.as_str(), open_path.as_str());
         for (headers, expected) in [
             (vec![], 401),
             (vec![("authorization", "Bearer wrong")], 401),
@@ -268,6 +294,7 @@ async fn the_queues_reads_need_the_token_and_a_known_host() {
             assert_eq!(response.status(), expected, "{path} with {headers:?}");
         }
         for (host, expected) in [(TAILSCALE_HOST, 200), ("evil.example", 403)] {
+            let path = open_path;
             let response = get(open, path, &[("host", host)]).await.unwrap();
             assert_eq!(response.status(), expected, "{path} under {host}");
             let body: Value = response.json().await.unwrap();
@@ -282,7 +309,8 @@ async fn the_queues_reads_need_the_token_and_a_known_host() {
 async fn the_queue_router_alone_needs_the_token_too() {
     let db = Db::new();
     let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let app = queue_routes::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
+    let keys = db.keys(Some(TOKEN));
+    let app = queue_routes::router(db.pools(), config, keys).with_state(db.state.clone());
     let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
     for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
         let mut request = Request::builder()
@@ -333,8 +361,10 @@ async fn change_queue(
 /// machine may, unlike a read.
 #[tokio::test]
 async fn a_queue_change_needs_the_token_or_this_machine() {
+    // The keys are in the database: a server without one is over another database.
     let db = Db::new();
-    let paused = || {
+    let open_db = Db::new();
+    let paused = |db: &Db| {
         let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
         conductor_core::queue::read_pause(&conn).unwrap().is_some()
     };
@@ -342,9 +372,9 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
     let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
     let host = ("host", "localhost:3000");
 
-    let open = db.app(3000, &[], None);
+    let open = open_db.app(3000, &[], None);
     for peer in [Some(other), None] {
-        for (status, body) in change_queue(&open, &db.item, peer, &[host]).await {
+        for (status, body) in change_queue(&open, &open_db.item, peer, &[host]).await {
             assert_eq!(status, 403, "{peer:?}: {body}");
             assert!(body.contains("is only permitted from localhost"), "{body}");
         }
@@ -360,20 +390,25 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
             }
         }
     }
-    assert!(!paused());
+    assert!(!paused(&db));
 
-    type Case<'a> = (&'a Router, SocketAddr, &'a [(&'a str, &'a str)]);
+    type Case<'a> = (&'a Db, &'a Router, SocketAddr, &'a [(&'a str, &'a str)]);
     let right = format!("Bearer {TOKEN}");
     let cases: [Case; 2] = [
-        (&open, here, &[host]),
-        (&guarded, other, &[host, ("authorization", right.as_str())]),
+        (&open_db, &open, here, &[host]),
+        (
+            &db,
+            &guarded,
+            other,
+            &[host, ("authorization", right.as_str())],
+        ),
     ];
-    for (app, peer, headers) in cases {
+    for (db, app, peer, headers) in cases {
         let [pause, retry] = change_queue(app, &db.item, Some(peer), headers).await;
         assert_eq!(pause.0, 200, "from {peer}: {}", pause.1);
         // Allowed too, and then refused: the item is at a gate, not failed.
         assert_eq!(retry.0, 409, "from {peer}: {}", retry.1);
-        assert!(paused(), "from {peer}");
+        assert!(paused(db), "from {peer}");
         let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
         conductor_core::queue::resume_queue(&conn, db.now).unwrap();
     }
@@ -402,7 +437,8 @@ async fn a_queue_change_needs_a_known_host() {
 async fn the_queue_router_alone_guards_the_changes_too() {
     let db = Db::new();
     let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let app = queue_routes::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
+    let keys = db.keys(Some(TOKEN));
+    let app = queue_routes::router(db.pools(), config, keys).with_state(db.state.clone());
     let here: SocketAddr = "127.0.0.1:4000".parse().unwrap();
     let wrong = [("host", "localhost"), ("authorization", "Bearer wrong")];
     for (status, body) in change_queue(&app, &db.item, Some(here), &wrong).await {
@@ -415,7 +451,8 @@ async fn the_queue_router_alone_guards_the_changes_too() {
 async fn the_pool_router_alone_needs_the_token_too() {
     let db = Db::new();
     let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let app: Router = pools::router(db.pools(), &db.state.db_path, config, Some(TOKEN));
+    let keys = db.keys(Some(TOKEN));
+    let app: Router = pools::router(db.pools(), &db.state.db_path, config, keys);
     for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
         let request = Request::builder()
             .uri("/api/pools")
@@ -440,7 +477,7 @@ async fn the_bind_address_is_a_host_name() {
         ("::", "[fd00::5]:3000", 403),
     ] {
         let config = pools::http_config(bind.parse().unwrap(), 3000, &[]).unwrap();
-        let app: Router = pools::router(db.pools(), &db.state.db_path, config, None);
+        let app: Router = pools::router(db.pools(), &db.state.db_path, config, db.keys(None));
         let request = Request::builder()
             .uri("/api/pools")
             .header("host", host)
@@ -878,7 +915,7 @@ async fn a_foreign_page_or_host_name_can_not_assign_a_pool() {
 #[tokio::test]
 async fn the_assignments_need_the_token() {
     let db = Db::new();
-    let app = pool_assignments::router(Some(TOKEN)).with_state(db.state.clone());
+    let app = pool_assignments::router(db.keys(Some(TOKEN))).with_state(db.state.clone());
     for (auth, expected) in [
         (None, 401),
         (Some("Bearer wrong"), 401),
@@ -893,5 +930,203 @@ async fn the_assignments_need_the_token() {
         let request = request.body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{auth:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The server keys (#4534)
+// ---------------------------------------------------------------------------------------
+
+/// A route of each kind: a conductor route, the API reference (Swagger and its JSON), the
+/// fallback, a pool route, a queue change and the live events.
+const GUARDED: [(Method, &str); 7] = [
+    (Method::GET, "/api/repos"),
+    (Method::GET, "/api/docs/"),
+    (Method::GET, "/api/openapi.json"),
+    (Method::GET, "/api/nope"),
+    (Method::GET, "/api/pools"),
+    (Method::PUT, PAUSE),
+    (Method::GET, "/api/events"),
+];
+
+impl Db {
+    /// A person key named `name`, made as `conductor server key create` makes it.
+    fn make_key(&self, name: &str) -> String {
+        let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
+        let person = conductor_core::queue::Caller::person();
+        server_keys::create(
+            &conn,
+            name,
+            server_keys::KeyRole::Person,
+            &person,
+            Utc::now(),
+        )
+        .unwrap()
+        .secret
+    }
+
+    fn revoke_key(&self, name: &str) {
+        let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
+        let person = conductor_core::queue::Caller::person();
+        server_keys::revoke(&conn, name, &person, Utc::now()).unwrap();
+    }
+}
+
+/// The answer of `app` to `method path` from this machine, with `auth` as the `Authorization`.
+async fn ask(
+    app: &Router,
+    method: &Method,
+    path: &str,
+    auth: Option<&str>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header("host", "localhost:3000")
+        .header("content-type", "application/json");
+    if let Some(auth) = auth {
+        request = request.header("authorization", auth);
+    }
+    let mut request = request
+        .body(Body::from(json!({"reason": "keys"}).to_string()))
+        .unwrap();
+    let here: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(here));
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// Every guarded route answers `auth` with the empty 401, and `/health` stays open.
+async fn assert_every_route_refuses(app: &Router, auth: Option<&str>) {
+    for (method, path) in &GUARDED {
+        let response = ask(app, method, path, auth).await;
+        assert_eq!(response.status(), 401, "{method} {path} with {auth:?}");
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            "Bearer",
+            "{method} {path} with {auth:?}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty(), "{method} {path} with {auth:?}: {body:?}");
+    }
+    let health = ask(app, &Method::GET, "/health", auth).await;
+    assert_eq!(health.status(), 200, "/health with {auth:?}");
+}
+
+#[tokio::test]
+async fn no_key_an_unknown_key_and_a_revoked_key_are_refused_on_every_route_but_health() {
+    let db = Db::new();
+    let key = db.make_key("iPhone");
+    let revoked = db.make_key("Old phone");
+    db.revoke_key("Old phone");
+    let app = db.app(3000, &[], None);
+    let unknown = format!("Bearer {}deadbeef", server_keys::KEY_PREFIX);
+    let revoked = format!("Bearer {revoked}");
+    for auth in [None, Some(unknown.as_str()), Some(revoked.as_str())] {
+        assert_every_route_refuses(&app, auth).await;
+    }
+    let right = format!("Bearer {key}");
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn after_the_last_key_is_revoked_every_route_is_refused_also_after_a_restart() {
+    let db = Db::new();
+    let key = db.make_key("iPhone");
+    let app = db.app(3000, &[], None);
+    let right = format!("Bearer {key}");
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+    db.revoke_key("iPhone");
+    for auth in [None, Some(right.as_str())] {
+        assert_every_route_refuses(&app, auth).await;
+    }
+    // A restart: a new key check over the same database.
+    let restarted = db.app(3000, &[], None);
+    for auth in [None, Some(right.as_str())] {
+        assert_every_route_refuses(&restarted, auth).await;
+    }
+}
+
+#[tokio::test]
+async fn a_key_made_or_revoked_while_the_server_runs_counts_at_the_next_request() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let repos = |auth: Option<String>| {
+        let app = app.clone();
+        async move {
+            let response = ask(&app, &Method::GET, "/api/repos", auth.as_deref()).await;
+            response.status()
+        }
+    };
+    assert_eq!(repos(None).await, 200, "no key yet");
+    let right = format!("Bearer {}", db.make_key("iPhone"));
+    assert_eq!(repos(None).await, 401, "a key was made");
+    assert_eq!(repos(Some(right.clone())).await, 200);
+    db.revoke_key("iPhone");
+    assert_eq!(repos(Some(right)).await, 401, "the key was revoked");
+}
+
+#[tokio::test]
+async fn a_failure_to_read_the_keys_refuses_the_request() {
+    let db = Db::new();
+    let right = format!("Bearer {}", db.make_key("iPhone"));
+    let app = db.app(3000, &[], None);
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+    let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+    conn.execute_batch("ALTER TABLE server_keys RENAME TO server_keys_away")
+        .unwrap();
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 401);
+    assert_eq!(response.headers()["www-authenticate"], "Bearer");
+}
+
+#[tokio::test]
+async fn two_requests_with_the_same_key_within_an_hour_write_last_used_once() {
+    let db = Db::new();
+    let right = format!("Bearer {}", db.make_key("iPhone"));
+    let app = db.app(3000, &[], None);
+    let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+    let last_used = || -> Option<String> {
+        conn.query_row("SELECT last_used_at FROM server_keys", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(last_used(), None);
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+    let first = last_used().expect("the first use is written");
+    // Half an hour ago: a second request leaves it.
+    let half_hour_ago = (Utc::now() - chrono::Duration::minutes(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE server_keys SET last_used_at = ?1", [&half_hour_ago])
+        .unwrap();
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(last_used().as_deref(), Some(half_hour_ago.as_str()));
+    // Two hours ago: the next request writes it again.
+    let two_hours_ago = (Utc::now() - chrono::Duration::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE server_keys SET last_used_at = ?1", [&two_hours_ago])
+        .unwrap();
+    let response = ask(&app, &Method::GET, "/api/repos", Some(&right)).await;
+    assert_eq!(response.status(), 200);
+    let again = last_used().unwrap();
+    assert!(again > two_hours_ago && again >= first, "{again}");
+}
+
+#[tokio::test]
+async fn a_server_that_never_had_a_key_answers_as_before() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    for (method, path, expected) in [
+        (Method::GET, "/api/repos", 200),
+        (Method::GET, "/api/openapi.json", 200),
+        (Method::GET, "/api/pools", 200),
+        (Method::GET, "/api/nope", 404),
+        (Method::GET, "/health", 200),
+    ] {
+        let response = ask(&app, &method, path, None).await;
+        assert_eq!(response.status(), expected, "{method} {path}");
     }
 }

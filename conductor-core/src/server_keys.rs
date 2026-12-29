@@ -5,7 +5,10 @@
 //! digest ([`digest_of`]) is stored: the key itself is shown once, when it is made, and never
 //! again. A revoked key keeps its row, and its name can be used for a new key.
 //!
-//! This module has all SQL on the `server_keys` table. The server doesn't check the keys yet.
+//! This module has all SQL on the `server_keys` table. The API server looks up each caller's key
+//! with [`check`]: once the server has ever had a key, a revoked one included, it refuses every
+//! caller without a key in use. At its start it stores the old server token as the key
+//! [`TOKEN_KEY_NAME`] ([`adopt_token`]).
 
 use std::fmt;
 use std::str::FromStr;
@@ -264,6 +267,211 @@ pub fn revoke(
     })
 }
 
+/// The name of the key that holds the old server token ([`adopt_token`]). Revoking it deletes
+/// the token file.
+pub const TOKEN_KEY_NAME: &str = "server-token";
+
+/// How long a key's `last_used_at` may be behind before a use writes it again. A request reads the
+/// key every time but writes at most once in this long, so it seldom takes SQLite's write lock.
+pub fn stale_last_use() -> chrono::Duration {
+    chrono::Duration::hours(1)
+}
+
+/// Who called with a key: what a request's caller is, for the server's later checks of the role.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct KeyHolder {
+    pub id: String,
+    pub name: String,
+    pub role: KeyRole,
+}
+
+/// What [`check`] decided about a caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The server never had a key: every caller is let in, as before keys.
+    Open,
+    /// A key in use.
+    Key(KeyHolder),
+    /// No key, an unknown one or a revoked one, on a server that has had a key.
+    Refused,
+}
+
+/// Whether the server has ever had a key, a revoked one included. From then on it refuses every
+/// caller without a key in use.
+pub fn ever_had_key(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM server_keys)", [], |r| r.get(0))?)
+}
+
+/// Whether `conn` has the `server_keys` table: a database that isn't migrated to it yet, opened
+/// read-only, has none.
+fn has_key_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_keys')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// [`ever_had_key`] on a database that may not have the table yet: then it never had a key.
+pub fn ever_had_key_if_present(conn: &Connection) -> Result<bool> {
+    if !has_key_table(conn)? {
+        return Ok(false);
+    }
+    ever_had_key(conn)
+}
+
+/// How many keys are in use, and whether there was ever one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyCount {
+    pub in_use: u64,
+    /// A key was made once, a revoked one included.
+    pub ever: bool,
+}
+
+/// The keys in use, and whether there was ever one.
+pub fn count(conn: &Connection) -> Result<KeyCount> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(revoked_at IS NULL), 0), COUNT(*) FROM server_keys",
+        [],
+        |r| {
+            let in_use: i64 = r.get(0)?;
+            let all: i64 = r.get(1)?;
+            Ok(KeyCount {
+                in_use: in_use.max(0) as u64,
+                ever: all > 0,
+            })
+        },
+    )?)
+}
+
+/// [`count`] on a database that may not have the table yet: then it never had a key.
+pub fn count_if_present(conn: &Connection) -> Result<KeyCount> {
+    if !has_key_table(conn)? {
+        return Ok(KeyCount {
+            in_use: 0,
+            ever: false,
+        });
+    }
+    count(conn)
+}
+
+/// Decide about a caller who presented `presented` (the `Authorization: Bearer` value, if any),
+/// at `now`. The digest is looked up through the table's unique index, so the time it takes
+/// doesn't depend on how much of a key matches. A key in use whose `last_used_at` is unset or
+/// older than [`stale_last_use`] gets `now` there.
+pub fn check(conn: &Connection, presented: Option<&str>, now: DateTime<Utc>) -> Result<Access> {
+    if let Some(presented) = presented {
+        let found = conn
+            .query_row(
+                "SELECT id, name, role, last_used_at, revoked_at FROM server_keys
+                 WHERE digest = :digest",
+                named_params! { ":digest": digest_of(presented) },
+                |r| {
+                    let role: String = r.get(2)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        role,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, name, role, last_used_at, revoked_at)) = found {
+            if revoked_at.is_some() {
+                return Ok(Access::Refused);
+            }
+            let cutoff = stored(now - stale_last_use());
+            if last_used_at
+                .as_deref()
+                .is_none_or(|at| at < cutoff.as_str())
+            {
+                // The condition again, so two requests at once write it once.
+                conn.execute(
+                    "UPDATE server_keys SET last_used_at = :now
+                     WHERE id = :id AND (last_used_at IS NULL OR last_used_at < :cutoff)",
+                    named_params! { ":now": stored(now), ":id": id, ":cutoff": cutoff },
+                )?;
+            }
+            return Ok(Access::Key(KeyHolder {
+                id,
+                name,
+                role: role.parse()?,
+            }));
+        }
+    }
+    if ever_had_key(conn)? {
+        Ok(Access::Refused)
+    } else {
+        Ok(Access::Open)
+    }
+}
+
+/// What [`adopt_token`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Adoption {
+    /// The token is stored as a new `person` key named [`TOKEN_KEY_NAME`].
+    Stored(ServerKey),
+    /// Its digest is there already, in use or revoked: nothing was written.
+    AlreadyThere,
+    /// The token was rotated since it was stored: `old`, the [`TOKEN_KEY_NAME`] key in use, is
+    /// revoked, and `new` holds the token now.
+    Replaced { old: ServerKey, new: ServerKey },
+}
+
+/// Store the server token `token` as the `person` key [`TOKEN_KEY_NAME`], at the server's start,
+/// so that the apps that send it go on working. A digest already there, a revoked one included,
+/// isn't stored again: a token whose key was revoked doesn't come back. It is the server's own
+/// start, not a command, so it asks nobody's leave.
+pub fn adopt_token(conn: &Connection, token: &str, now: DateTime<Utc>) -> Result<Adoption> {
+    let digest = digest_of(token);
+    let tx = crate::db::immediate(conn)?;
+    let there: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM server_keys WHERE digest = :digest)",
+        named_params! { ":digest": digest },
+        |r| r.get(0),
+    )?;
+    if there {
+        return Ok(Adoption::AlreadyThere);
+    }
+    let old = tx
+        .query_row(
+            &format!(
+                "UPDATE server_keys SET revoked_at = :now
+                 WHERE name = :name AND revoked_at IS NULL
+                 RETURNING {COLUMNS}"
+            ),
+            named_params! { ":now": stored(now), ":name": TOKEN_KEY_NAME },
+            from_row,
+        )
+        .optional()?;
+    let new = ServerKey {
+        id: ulid::Ulid::new().to_string(),
+        name: TOKEN_KEY_NAME.to_string(),
+        role: KeyRole::Person,
+        created_at: stored(now),
+        last_used_at: None,
+        revoked_at: None,
+    };
+    tx.execute(
+        "INSERT INTO server_keys (id, name, role, digest, created_at)
+         VALUES (:id, :name, :role, :digest, :created_at)",
+        named_params! {
+            ":id": new.id,
+            ":name": new.name,
+            ":role": new.role.name(),
+            ":digest": digest,
+            ":created_at": new.created_at,
+        },
+    )?;
+    tx.commit()?;
+    Ok(match old {
+        Some(old) => Adoption::Replaced { old, new },
+        None => Adoption::Stored(new),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +712,203 @@ mod tests {
             serde_json::to_value(KeyList { keys: vec![] }).unwrap(),
             serde_json::json!({ "keys": [] })
         );
+    }
+
+    fn holder(created: &CreatedKey) -> Access {
+        Access::Key(KeyHolder {
+            id: created.key.id.clone(),
+            name: created.key.name.clone(),
+            role: created.key.role,
+        })
+    }
+
+    fn last_used(conn: &Connection, id: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT last_used_at FROM server_keys WHERE id = :id",
+            named_params! { ":id": id },
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_server_that_never_had_a_key_is_open_to_any_caller() {
+        let conn = create_test_conn();
+        assert_eq!(check(&conn, None, t0()).unwrap(), Access::Open);
+        assert_eq!(check(&conn, Some("anything"), t0()).unwrap(), Access::Open);
+        assert!(!ever_had_key(&conn).unwrap());
+    }
+
+    #[test]
+    fn a_key_in_use_is_its_holder_and_others_are_refused() {
+        let conn = create_test_conn();
+        let phone = make(&conn, "iPhone", KeyRole::Person).unwrap();
+        let build = make(&conn, "Build PC", KeyRole::Machine).unwrap();
+        assert_eq!(
+            check(&conn, Some(&phone.secret), t0()).unwrap(),
+            holder(&phone)
+        );
+        assert_eq!(
+            check(&conn, Some(&build.secret), t0()).unwrap(),
+            holder(&build)
+        );
+        assert_eq!(check(&conn, None, t0()).unwrap(), Access::Refused);
+        assert_eq!(
+            check(&conn, Some("cdk_nope"), t0()).unwrap(),
+            Access::Refused
+        );
+    }
+
+    #[test]
+    fn a_revoked_key_is_refused_and_so_is_every_caller_once_all_are_revoked() {
+        let conn = create_test_conn();
+        let phone = make(&conn, "iPhone", KeyRole::Person).unwrap();
+        revoke(&conn, "iPhone", &person(), t0()).unwrap();
+        assert_eq!(
+            check(&conn, Some(&phone.secret), t0()).unwrap(),
+            Access::Refused
+        );
+        assert_eq!(check(&conn, None, t0()).unwrap(), Access::Refused);
+        assert_eq!(check(&conn, Some("other"), t0()).unwrap(), Access::Refused);
+        assert!(ever_had_key(&conn).unwrap());
+    }
+
+    #[test]
+    fn a_key_made_or_revoked_counts_at_the_next_check() {
+        let conn = create_test_conn();
+        assert_eq!(check(&conn, None, t0()).unwrap(), Access::Open);
+        let phone = make(&conn, "iPhone", KeyRole::Person).unwrap();
+        assert_eq!(check(&conn, None, t0()).unwrap(), Access::Refused);
+        assert_eq!(
+            check(&conn, Some(&phone.secret), t0()).unwrap(),
+            holder(&phone)
+        );
+        revoke(&conn, "iPhone", &person(), t0()).unwrap();
+        assert_eq!(
+            check(&conn, Some(&phone.secret), t0()).unwrap(),
+            Access::Refused
+        );
+    }
+
+    #[test]
+    fn two_uses_within_an_hour_write_last_used_once() {
+        let conn = create_test_conn();
+        let phone = make(&conn, "iPhone", KeyRole::Person).unwrap();
+        assert_eq!(last_used(&conn, &phone.key.id), None);
+        check(&conn, Some(&phone.secret), t0()).unwrap();
+        assert_eq!(last_used(&conn, &phone.key.id), Some(stored(t0())));
+        let half_hour = t0() + chrono::Duration::minutes(30);
+        check(&conn, Some(&phone.secret), half_hour).unwrap();
+        assert_eq!(last_used(&conn, &phone.key.id), Some(stored(t0())));
+        let later = t0() + chrono::Duration::minutes(61);
+        check(&conn, Some(&phone.secret), later).unwrap();
+        assert_eq!(last_used(&conn, &phone.key.id), Some(stored(later)));
+    }
+
+    #[test]
+    fn the_count_tells_never_some_and_all_revoked_apart() {
+        let conn = create_test_conn();
+        assert_eq!(
+            super::count(&conn).unwrap(),
+            KeyCount {
+                in_use: 0,
+                ever: false
+            }
+        );
+        make(&conn, "iPhone", KeyRole::Person).unwrap();
+        make(&conn, "Laptop", KeyRole::Person).unwrap();
+        assert_eq!(
+            count_if_present(&conn).unwrap(),
+            KeyCount {
+                in_use: 2,
+                ever: true
+            }
+        );
+        revoke(&conn, "iPhone", &person(), t0()).unwrap();
+        revoke(&conn, "Laptop", &person(), t0()).unwrap();
+        assert_eq!(
+            super::count(&conn).unwrap(),
+            KeyCount {
+                in_use: 0,
+                ever: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_without_the_table_never_had_a_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(
+            count_if_present(&conn).unwrap(),
+            KeyCount {
+                in_use: 0,
+                ever: false
+            }
+        );
+        assert!(!ever_had_key_if_present(&conn).unwrap());
+        assert!(
+            ever_had_key(&conn).is_err(),
+            "the server's own path reads the table"
+        );
+    }
+
+    #[test]
+    fn the_token_is_stored_once_as_a_person_key() {
+        let conn = create_test_conn();
+        let stored_key = match adopt_token(&conn, "old-token", t0()).unwrap() {
+            Adoption::Stored(key) => key,
+            other => panic!("expected Stored, got {other:?}"),
+        };
+        assert_eq!(stored_key.name, TOKEN_KEY_NAME);
+        assert_eq!(stored_key.role, KeyRole::Person);
+        assert_eq!(
+            check(&conn, Some("old-token"), t0()).unwrap(),
+            Access::Key(KeyHolder {
+                id: stored_key.id.clone(),
+                name: TOKEN_KEY_NAME.into(),
+                role: KeyRole::Person,
+            })
+        );
+        assert_eq!(
+            adopt_token(&conn, "old-token", t0()).unwrap(),
+            Adoption::AlreadyThere
+        );
+        assert_eq!(count(&conn), 1);
+    }
+
+    #[test]
+    fn a_revoked_token_is_not_stored_again() {
+        let conn = create_test_conn();
+        adopt_token(&conn, "old-token", t0()).unwrap();
+        revoke(&conn, TOKEN_KEY_NAME, &person(), t0()).unwrap();
+        assert_eq!(
+            adopt_token(&conn, "old-token", t0()).unwrap(),
+            Adoption::AlreadyThere
+        );
+        let keys = list(&conn).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].revoked_at.is_some(), "still revoked");
+        assert_eq!(
+            check(&conn, Some("old-token"), t0()).unwrap(),
+            Access::Refused
+        );
+    }
+
+    #[test]
+    fn a_rotated_token_replaces_the_one_in_use() {
+        let conn = create_test_conn();
+        adopt_token(&conn, "first", t0()).unwrap();
+        let (old, new) = match adopt_token(&conn, "second", t0()).unwrap() {
+            Adoption::Replaced { old, new } => (old, new),
+            other => panic!("expected Replaced, got {other:?}"),
+        };
+        assert!(old.revoked_at.is_some());
+        assert_eq!(new.name, TOKEN_KEY_NAME);
+        assert_eq!(check(&conn, Some("first"), t0()).unwrap(), Access::Refused);
+        assert!(matches!(
+            check(&conn, Some("second"), t0()).unwrap(),
+            Access::Key(KeyHolder { id, .. }) if id == new.id
+        ));
+        assert_eq!(count(&conn), 2);
     }
 }

@@ -1,8 +1,9 @@
-//! The optional bearer token that conductor's API server requires when one is configured.
+//! The optional bearer token of conductor's API server, from before the named keys.
 //!
 //! The token comes from `CONDUCTOR_SERVER_TOKEN` or the file `~/.conductor/server-token` (mode
 //! 0600), and the variable wins. `conductor server token` creates and rotates the file.
-//! `conductor server run` reads the token once at startup, so a rotated token takes effect when it
+//! `conductor server run` reads the token once at startup and stores it as the key
+//! `server-token` ([`crate::server_keys::adopt_token`]), so a rotated token takes effect when it
 //! restarts.
 //!
 //! Until 0.42 the file was `web-token` and the variable `CONDUCTOR_WEB_TOKEN`: [`resolve_file`]

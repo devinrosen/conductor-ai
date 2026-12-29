@@ -47,7 +47,7 @@ This starts the server and waits until it answers. From then on launchd starts i
 - `PATH`, the folders in which the server looks for `gh`, `git`, `claude` and `tmux` ([below](#the-stored-path)).
 - `CONDUCTOR_HOME`, when it is set.
 
-The token is never stored there, since the file is a plain one. The service uses the token file ([below](#a-shared-network-or-work-vpn)), also when `CONDUCTOR_SERVER_TOKEN` is set in your shell.
+The token is never stored there, since the file is a plain one. The service uses the token file ([below](#moving-from-the-token)), also when `CONDUCTOR_SERVER_TOKEN` is set in your shell.
 
 <a id="the-stored-path"></a>
 
@@ -264,7 +264,7 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 - **`place`** is `"first"`, `"last"`, `{"before": "<item_id>"}`, `{"after": "<item_id>"}` or `{"before_unstarted": {"preparatory": ["check"]}}`. The last one is what `conductor queue move --first` does: `"first"` goes ahead of the items that started too.
 - **A pause** needs a `reason`, of at most 200 characters. `until` is at most 30 days ahead, and can be left out. `allow` is `nothing` when left out, which also keeps a run whose gate was answered from going on. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`.
 - **`POST /api/queue/{item_id}/fixing` and `DELETE /api/queue/{item_id}/after`** are always refused with `not_allowed`: mark an item with `conductor queue fixing`, and hold a merge with `conductor queue hold`.
-- **Who may change the queue:** without a server token, only this machine. With one, whoever sends it, from any machine under a [name the server has](#host-names). A refused caller gets a 403, or a 401 for a missing or wrong token.
+- **Who may change the queue:** on a server that never had a [server key](#server-keys), only this machine. Once it has one, whoever sends a key in use, from any machine under a [name the server has](#host-names). A refused caller gets a 403, or a 401 for a missing, unknown or revoked key.
 - **The answer** has what changed and `runner_live`, not the whole queue. That of a retry also has a `message` for a person. A body needs `Content-Type: application/json`.
 
 #### Checking a ticket again
@@ -401,7 +401,7 @@ The server syncs the tickets of every registered repo from its issue sources, as
 - **A failing repo stops nothing.** The other repos are synced, and the error is logged with the repo. The same error of the same repo is logged at WARN once, and again only when it changes or after the repo has synced.
 - **Live event.** A repo whose sync added or closed a ticket is followed by `milestones_changed` on `/api/events`, since `/api/milestones` is the response built from the tickets. There is no ticket event of its own.
 - **The TUI stands down.** While a server runs on this conductor home, the TUI's timer syncs nothing; without one, it syncs on the same interval. Its `s` key works either way.
-- **Sync now.** `POST /api/tickets/sync` syncs every repo, and `POST /api/tickets/sync?repo=<slug>` one, without waiting for the timer. It takes no body and answers when the sync is done: `{"repos": [{"repo": "alpha", "repo_id": "01…", "synced": 12, "added": 1, "closed": 2, "error": null}]}`, one entry per repo in the order of `GET /api/repos`. `synced`, `added` and `closed` count the tickets of the sources that succeeded; `error` is `null`, or the errors of the sources that failed, each after its source type (`github: …`). A failing repo doesn't stop the others. It may be called as `POST /api/queue` may: from this machine, or with the token when the server has one.
+- **Sync now.** `POST /api/tickets/sync` syncs every repo, and `POST /api/tickets/sync?repo=<slug>` one, without waiting for the timer. It takes no body and answers when the sync is done: `{"repos": [{"repo": "alpha", "repo_id": "01…", "synced": 12, "added": 1, "closed": 2, "error": null}]}`, one entry per repo in the order of `GET /api/repos`. `synced`, `added` and `closed` count the tickets of the sources that succeeded; `error` is `null`, or the errors of the sources that failed, each after its source type (`github: …`). A failing repo doesn't stop the others. It may be called as `POST /api/queue` may: from this machine, or with a key in use once the server has had one.
 - **One sync per repo at a time.** The timer, `POST /api/tickets/sync` and `POST /api/queue` share it: a sync asked for while one of the repo runs waits for that one and gets its result. A sync goes on when the client stops waiting. Send the same request again to wait for it again; once it has ended, a new one starts. A sync that added or closed a ticket emits `milestones_changed`, once per repo.
 - **Queueing a ticket filed a moment ago.** `POST /api/queue` with a ticket the server doesn't know yet syncs its repo first, once for all such tickets of the repo, then adds them. A ticket still unknown then is refused with a 422 `invalid_request` whose message says the repo was synced and has no such open ticket, and nothing is added.
 
@@ -440,13 +440,13 @@ By default, the server binds to `127.0.0.1:3000` (localhost only). You can overr
 |---|---|---|
 | `CONDUCTOR_HOST` | `127.0.0.1` | IP address to bind to |
 | `CONDUCTOR_PORT` | `3000` | Port to listen on |
-| `CONDUCTOR_SERVER_TOKEN` | (unset) | Bearer token every route but `/health` requires. Overrides `~/.conductor/server-token`. See [Reaching the server from another network](#reaching-the-server-from-another-network) |
+| `CONDUCTOR_SERVER_TOKEN` | (unset) | The old server token. Overrides `~/.conductor/server-token`. The server stores it as the key `server-token` when it starts. See [Moving from the token](#moving-from-the-token) |
 
 | Flag | Description |
 |---|---|
 | `--host <IP>` | IP address to bind to |
 | `--port <PORT>` | Port to listen on |
-| `--allow-plain-http` | Start with a token on a non-loopback address even though the server speaks plain HTTP. See [below](#plain-http-is-refused-with-a-token) |
+| `--allow-plain-http` | Start with a server key or token on a non-loopback address even though the server speaks plain HTTP. See [below](#plain-http-is-refused-with-a-key) |
 
 To allow access from other devices on your network without a proxy (prefer the setups in [Reaching the server from another network](#reaching-the-server-from-another-network)):
 
@@ -484,7 +484,7 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 <a id="host-names-for-the-pool-routes"></a>
 <a id="allow-the-tailscale-name-for-the-pool-routes"></a>
 
-Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address it binds (`--host` or `CONDUCTOR_HOST`), this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
+Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address it binds (`--host` or `CONDUCTOR_HOST`), this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not the server has a key, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
 **Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. It sets `TAILSCALE_BE_CLI=1` for that command, because the app's program otherwise acts as the app when no terminal started it, as under launchd. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
 
@@ -520,33 +520,25 @@ tailscale serve --bg 3000 off
 
 ## Reaching the server from another network
 
-The server speaks plain HTTP and, unless you give it a token, has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
+The server speaks plain HTTP and, until you make a [server key](#server-keys), has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
 
 ### Your own tailnet
 
-When only your devices are on the network, the network is the lock. Keep the server on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A token is optional here.
+When only your devices are on the network, the network is the lock. Keep the server on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A key is optional here.
 
 ### A shared network or work VPN
 
-When other people can reach the machine, turn on the token:
+When other people can reach the machine, make a [server key](#server-keys) for each device. From the first key on, every route but `/health` needs one:
 
 ```bash
-conductor server token       # prints the token, creating ~/.conductor/server-token (mode 0600) on first use
+curl -H "Authorization: Bearer cdk_4f1c…e09a" https://<host>/api/repos
 ```
 
-Restart the server. It logs that bearer token auth is on, and every route but `/health` then needs the header:
-
-```bash
-curl -H "Authorization: Bearer $(conductor server token)" https://<host>/api/repos
-```
-
-A missing or wrong token gets `401` with an empty body. `/api/events` takes the same header.
-
-`CONDUCTOR_SERVER_TOKEN` sets the token instead of the file and wins when both are set. The server refuses to start if the token file can be read by group or other users (fix it with `chmod 600 ~/.conductor/server-token`).
+A missing, unknown or revoked key gets `401` with an empty body. `/api/events` takes the same header.
 
 ### A TLS terminator is required
 
-A token sent over plain HTTP can be read off the wire. The server has no TLS of its own, so keep it on `127.0.0.1` and put a TLS terminator on the same machine in front of it:
+A key sent over plain HTTP can be read off the wire. The server has no TLS of its own, so keep it on `127.0.0.1` and put a TLS terminator on the same machine in front of it:
 
 - **`tailscale serve`** (tailnet devices, automatic certificates):
 
@@ -564,41 +556,53 @@ A token sent over plain HTTP can be read off the wire. The server has no TLS of 
 
 The proxy connects from localhost, so the `x-localhost-only` routes (the ones the API reference marks so) still accept the requests it forwards.
 
-### Plain HTTP is refused with a token
+### Plain HTTP is refused with a key
 
-The server refuses to start when a token is configured and the address it binds is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
+The server refuses to start when it has a server key (a revoked one counts) or a token, and the address it binds is not a loopback address, because the key would cross the network in clear text. `conductor server install` refuses the same. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
 
 ```bash
 CONDUCTOR_HOST=0.0.0.0 conductor server run --allow-plain-http
 ```
 
-It then logs a warning that the token travels in plain text. A non-loopback bind without a token still starts, with a warning naming the token.
+It then logs a warning that keys travel in plain text. A non-loopback bind without a key or token still starts, with a warning that names `conductor server key create <name>`.
 
-### Rotating the token
+### Server keys
 
-```bash
-conductor server token --rotate
-```
+A server key is for one device or machine, named for it, and can be revoked alone. Once the server has had a key, every route but `/health` needs one in use, from this machine too.
 
-This writes a new token and prints it. The server reads the token once at startup, so restart it (`conductor server restart` for [the service](#run-it-as-a-service)), then update each client.
-
-### Named keys
-
-Named keys will replace the one token: a key for each device or machine, named for it, that can be revoked alone. **The server doesn't check them yet**, so the token above still guards it. For now you can make, list and revoke them:
+**Pairing a device.** Make a key for it, and paste the key into the app's Token field:
 
 ```text
 $ conductor server key create "iPhone"
+This is the first key. From now on the server refuses every caller without one.
+Make it? [y/N] y
 cdk_4f1c…e09a
 Made the person key "iPhone". It isn't shown again.
 ```
 
+The question comes only before the first key, when no token is set up either: until then the server lets every caller in. It goes to stderr, so stdout has only the key. Anything but `y` or `yes` makes no key. Without a terminal (a script), `create` makes no first key unless you pass `--yes`.
+
 | Command | What it does |
 |---|---|
-| `conductor server key create <name> [--role person\|machine]` | Makes a key and prints it once. The key alone goes to stdout and the words to stderr, so `conductor server key create iPhone \| pbcopy` keeps it off the screen. The role is `person` unless given: a `person` key may do everything, a `machine` key only read |
+| `conductor server key create <name> [--role person\|machine] [--yes]` | Makes a key and prints it once. The key alone goes to stdout and the words to stderr, so `conductor server key create iPhone \| pbcopy` keeps it off the screen. The role is `person` unless given: a `person` key may do everything, a `machine` key only read. `--yes` makes the first key without asking |
 | `conductor server key list [--json]` | Lists every key, the revoked ones too, with its id, name, role, when it was made, last used and revoked. It never shows a key or a digest. `--json` prints `{ "keys": [...] }`, with `last_used_at` null for a key never used and `revoked_at` null for a key in use |
 | `conductor server key revoke <name>` | Revokes the key in use with that name. Its row stays, with the time it was revoked |
 
+- **A key counts at once.** The server looks the key up on each request, so a key you make or revoke counts at the next request, without a restart.
+- **After the last key is revoked, every caller is refused**, also after a restart, until you make a new key. `create` works on the database, so it can't lock you out.
+- **The last use is written at most once an hour**, so `last used` can be an hour old.
+- **Without any key**, the server logs a warning at its start that names `conductor server key create <name>`, and `conductor server status` says so in its `Keys` line.
+- **Roles aren't checked yet**: every key may do what a `person` key may.
 - **Only the key's SHA-256 digest is stored**, in `conductor.db`. A lost key can't be shown again: revoke it and make a new one.
 - **A name is unique among the keys in use.** A revoked key's name can be used for a new key, and `list` tells the two apart by their `id`.
 - **The first key in use must be a `person` key**, so a machine key alone can't lock the apps out.
 - **`create` and `revoke` are a person's.** In an agent's shell (`CLAUDECODE=1`) they are refused with exit 74, as `conductor queue watch-mode <mode>` is. `list` works there. No MCP tool or route makes or revokes a key.
+
+### Moving from the token
+
+Before keys, one server token (`~/.conductor/server-token`, made by `conductor server token`, or `CONDUCTOR_SERVER_TOKEN`) guarded the server. Nothing has to be done after the upgrade:
+
+- **The token becomes a key.** At its next start the server stores the token as the `person` key `server-token`, so an app that sends it goes on working. `conductor server key list` shows it. `CONDUCTOR_SERVER_TOKEN` wins over the file when both are set, and the server refuses to start if the file can be read by group or other users (fix it with `chmod 600 ~/.conductor/server-token`).
+- **Then move device by device.** Make a key for each device and paste it into the app in place of the token. `last used` in `conductor server key list` shows when `server-token` is no longer used.
+- **Revoke `server-token`** when nothing uses it: `conductor server key revoke server-token` deletes the token file too. A token whose key was revoked is never stored again, so a `CONDUCTOR_SERVER_TOKEN` that is still set doesn't bring it back; unset it when you can.
+- **A rotated token** (`conductor server token --rotate`) replaces the `server-token` key at the next start of the server, and the old token is refused, as rotating did before. A key per device is the better way to sign one device out.

@@ -218,7 +218,7 @@ pub enum ServerCommands {
         /// Port to listen on. Wins over CONDUCTOR_PORT [default: 3000]
         #[arg(long)]
         port: Option<u16>,
-        /// Start with a server token on a non-loopback address without a TLS terminator
+        /// Start with a server token or key on a non-loopback address without a TLS terminator
         #[arg(long)]
         allow_plain_http: bool,
     },
@@ -245,7 +245,7 @@ pub enum ServerCommands {
         /// Port to listen on [default: 3000]
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
-        /// Start with a server token on a non-loopback address without a TLS terminator
+        /// Start with a server token or key on a non-loopback address without a TLS terminator
         #[arg(long)]
         allow_plain_http: bool,
         /// Store exactly this PATH, instead of the replaced agent's or the standard folders
@@ -273,7 +273,8 @@ pub enum ServerCommands {
     /// Make, list and revoke the server's named keys: one for each device or machine
     ///
     /// A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest
-    /// is stored. The server doesn't check the keys yet: the token still guards it.
+    /// is stored. Once the server has had a key, every route but /health needs one in use; the
+    /// server stores its token as the key `server-token` when it starts.
     Key {
         #[command(subcommand)]
         command: ServerKeyCommands,
@@ -288,12 +289,19 @@ pub enum ServerKeyCommands {
     /// off the screen; the words go to stderr. It isn't shown again. A name is unique among the
     /// keys in use, and the first key in use must be a person key. Refused in an agent's shell
     /// (CLAUDECODE=1), with exit 74.
+    ///
+    /// The first key closes the server to every caller without one, so it asks first, on stderr,
+    /// unless a server token is set up already. Without a terminal it makes no key and exits 1
+    /// unless `--yes` is given.
     Create {
         /// The key's name, for the device or machine it is for
         name: String,
         /// What the key may do: person (everything) or machine (only read)
         #[arg(long, default_value = "person", value_parser = parse_key_role)]
         role: conductor_core::server_keys::KeyRole,
+        /// Make the first key without asking
+        #[arg(long)]
+        yes: bool,
     },
     /// List every key, the revoked ones too, with its id, name, role and times
     ///
@@ -308,7 +316,8 @@ pub enum ServerKeyCommands {
     /// Revoke the key in use with this name
     ///
     /// The row stays, with the time it was revoked, and its name can be used for a new key.
-    /// Refused in an agent's shell (CLAUDECODE=1), with exit 74.
+    /// Revoking `server-token`, the key the server made of the old server token, deletes the
+    /// token file too. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
     Revoke {
         /// The name of the key in use
         name: String,

@@ -2,7 +2,8 @@
 //!
 //! The same callers may use them as the pool routes ([`crate::pools`]). The host and origin
 //! checks are runkon-http's, in front of every route ([`crate::checks`]); [`check`] adds the pool
-//! routes' own rule, [`may_call`]: the token, and a change only from this machine.
+//! routes' own rule, [`may_call`]: a key in use once the server has had one, and a change only
+//! from this machine.
 
 use std::sync::Arc;
 
@@ -21,17 +22,15 @@ use conductor_core::queue::assignments::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{unauthorized, BearerToken};
+use crate::auth::{unauthorized, KeyCheck};
 use crate::error::{ApiError, ErrorResponse};
 use crate::error_shape::with_error_shape;
 use crate::pools::{may_call, CallRefusal, NOT_LOCAL_MESSAGE};
 use crate::state::AppState;
 
-/// The routes, which need `token` when there is one.
-pub fn router(token: Option<&str>) -> Router<AppState> {
-    let guard = Arc::new(Guard {
-        token: token.map(BearerToken::new),
-    });
+/// The routes, which need a key in use once the server has had one (`keys`).
+pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
+    let guard = Arc::new(Guard { keys });
     with_error_shape(routes().route_layer(middleware::from_fn_with_state(guard, check)))
 }
 
@@ -48,17 +47,19 @@ fn routes() -> Router<AppState> {
 
 /// What [`check`] lets through.
 struct Guard {
-    token: Option<BearerToken>,
+    keys: Arc<KeyCheck>,
 }
 
-/// Middleware: refuse a request without the token and a change from another machine, in this
-/// order.
+/// Middleware: refuse a request without a key in use (once the server has had one) and a change
+/// from another machine, in this order.
 async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
-    let headers = request.headers();
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    match may_call(headers, request.extensions(), reads, guard.token.as_ref()) {
+    let caller = guard
+        .keys
+        .caller_of(request.headers(), request.extensions());
+    match may_call(request.extensions(), reads, &caller) {
         Ok(()) => {}
-        Err(CallRefusal::NoToken) => return unauthorized(),
+        Err(CallRefusal::NoKey) => return unauthorized(),
         Err(CallRefusal::NotLocal) => return forbidden(NOT_LOCAL_MESSAGE.to_string()),
     }
     next.run(request).await
