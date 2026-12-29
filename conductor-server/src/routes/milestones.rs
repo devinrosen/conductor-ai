@@ -69,7 +69,7 @@ pub struct MilestoneTicketQuery {
     params(MilestoneTicketQuery),
     responses(
         (status = 200, description = "The stored ticket", body = MilestoneTicketDetail),
-        (status = 400, description = "`repo` or `number` is missing or malformed, or there is an unknown parameter", body = String, content_type = "text/plain"),
+        (status = 400, description = "`repo` or `number` is missing or malformed, or there is an unknown parameter", body = ErrorResponse),
         (status = 404, description = "No repo has this slug, or no stored open milestone of it has the ticket", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),

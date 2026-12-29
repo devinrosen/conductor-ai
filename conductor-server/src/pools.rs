@@ -170,7 +170,7 @@ impl WebAccess {
             CallRefusal::NotLocal => {
                 let message = self.not_local_message();
                 tracing::warn!("queue: {message}");
-                let body = ErrorResponse::new(message.to_string());
+                let body = ErrorResponse::for_status(StatusCode::FORBIDDEN, message.to_string());
                 (StatusCode::FORBIDDEN, Json(body)).into_response()
             }
         }

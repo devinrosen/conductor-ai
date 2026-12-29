@@ -1,7 +1,9 @@
 {
   "body": {
     "code": "queue_item_finished",
-    "error": "alpha#12 is merged, so there is nothing to check"
+    "error": "alpha#12 is merged, so there is nothing to check",
+    "ids": [],
+    "message": "alpha#12 is merged, so there is nothing to check"
   },
   "status": 409
 }
