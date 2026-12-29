@@ -1,0 +1,74 @@
+name: Bug report
+description: Report one problem in conductor, with versions and evidence that make sense without your machine.
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This repo is public, and GitHub keeps an edited issue's history.** Don't write names of private repos, companies, customers or people, ticket keys from another tracker, internal addresses, keys or tokens, or code and log lines from a private repo beyond the error itself. Describe them generically, for example "a downstream iOS repo".
+
+        The rules are in [docs/reporting-bugs.md](https://github.com/devinrosen/conductor-ai/blob/main/docs/reporting-bugs.md). Set no milestone and no priority; an idea for a fix is welcome, marked as an idea.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what was expected
+      description: One problem. Two problems are two reports.
+    validations:
+      required: true
+  - type: input
+    id: conductor-version
+    attributes:
+      label: Conductor version
+      description: The output of `conductor --version`.
+    validations:
+      required: true
+  - type: input
+    id: pipeline-base
+    attributes:
+      label: Pipeline base
+      description: The base version pinned in the repo's `.conductor/pipeline.toml`, or "none".
+    validations:
+      required: false
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: For example the output of `uname -sr` or `sw_vers`.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: The command, the exact error and the few log lines that show it. It has to make sense without your machine; a run ID may be named, but nothing may depend on it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: repeat
+    attributes:
+      label: How to repeat it
+      description: The steps, or "seen once".
+    validations:
+      required: true
+  - type: textarea
+    id: seen
+    attributes:
+      label: What was seen
+      description: What you observed, beyond the evidence above. Facts only.
+    validations:
+      required: false
+  - type: textarea
+    id: guess
+    attributes:
+      label: What is a guess
+      description: Your guess at the cause, if any, kept apart from what was seen. An idea for a fix goes here too, marked as an idea.
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: Whether it blocks work, and the workaround if there is one.
+    validations:
+      required: true

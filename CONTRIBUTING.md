@@ -31,6 +31,7 @@ git config core.hooksPath .githooks   # enforces cargo fmt on commit
 - Issues labeled `good first issue` are a reasonable starting point
 - Leave a comment on the issue before starting so others know it's in progress
 - If you have a bug fix or idea not yet tracked, open an issue first
+- To report a bug, follow [docs/reporting-bugs.md](docs/reporting-bugs.md): what a report has and what must not be in it
 
 ---
 
