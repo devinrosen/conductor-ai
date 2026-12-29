@@ -1540,6 +1540,7 @@ mod tests {
             added: 1,
             closed: 0,
             merged: 0,
+            warnings: Vec::new(),
         };
         match source_sync_action(&source_sync(Ok(counts))) {
             Action::TicketSyncComplete { repo_slug, count } => {

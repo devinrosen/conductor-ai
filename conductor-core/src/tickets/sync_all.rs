@@ -21,7 +21,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::ticket_source::TicketSource;
 
 /// What one source's sync did to the repo's tickets.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceCounts {
     /// Tickets the source returned and that were upserted.
     pub synced: usize,
@@ -31,6 +31,10 @@ pub struct SourceCounts {
     pub closed: usize,
     /// Worktrees of closed tickets marked merged and removed.
     pub merged: usize,
+    /// Non-fatal failures of the cleanup after the upsert (closing missing tickets, marking
+    /// worktrees merged), each a line the caller can show. The counts above are 0 for a step
+    /// that failed.
+    pub warnings: Vec<String>,
 }
 
 /// The step of a source's sync that its result is from, so a caller can tell a failure apart.
@@ -362,10 +366,12 @@ pub(crate) fn apply_source(
         let synced = syncer.upsert_tickets(repo_id, &tickets)?;
         let after = count_tickets(conn, repo_id)?;
         let synced_ids: Vec<&str> = tickets.iter().map(|t| t.source_id.as_str()).collect();
+        let mut warnings = Vec::new();
         let closed = match syncer.close_missing_tickets(repo_id, source_type, &synced_ids) {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!("close_missing_tickets failed for {repo_slug}: {e}");
+                warnings.push(format!("close_missing_tickets failed: {e}"));
                 0
             }
         };
@@ -373,6 +379,7 @@ pub(crate) fn apply_source(
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!("mark_worktrees_for_closed_tickets failed for {repo_slug}: {e}");
+                warnings.push(format!("mark_worktrees_for_closed_tickets failed: {e}"));
                 0
             }
         };
@@ -381,6 +388,7 @@ pub(crate) fn apply_source(
             added: after.saturating_sub(before),
             closed,
             merged,
+            warnings,
         })
     };
     write().map_err(|e| e.to_string())
@@ -587,6 +595,7 @@ mod tests {
                 added: 0,
                 closed: 1,
                 merged: 0,
+                warnings: Vec::new(),
             }
         );
     }
@@ -927,6 +936,7 @@ mod tests {
             added,
             closed,
             merged: 0,
+            warnings: Vec::new(),
         };
         let summary = RepoSyncSummary::from_sources(
             "ra",

@@ -39,6 +39,8 @@ fn sync_tickets(
             }
             ControlFlow::Continue(())
         };
+        // Every outcome, errors included, reaches `on_source`, which records what stops the sync;
+        // the `ControlFlow` it returns is only whether the loop was cut short.
         let _ = sync_repo_sources(
             conn,
             config,
@@ -90,7 +92,11 @@ fn write_source_sync(
             if c.merged > 0 {
                 line.push_str(&format!(", {} worktrees merged", c.merged));
             }
-            writeln!(out, "{line}")
+            writeln!(out, "{line}")?;
+            for w in &c.warnings {
+                writeln!(err, "  {slug} — warning: {w}")?;
+            }
+            Ok(())
         }
         (Err(e), SourceStep::Sync) => writeln!(err, "  {slug} — sync failed: {e}"),
         (Err(e), _) => writeln!(err, "  {slug} — {e}"),
@@ -475,14 +481,15 @@ mod tests {
             added: 0,
             closed: 1,
             merged: 2,
+            warnings: Vec::new(),
         };
         let jira = SourceCounts {
             synced: 4,
-            ..counts
+            ..counts.clone()
         };
         let unmerged = SourceCounts {
             merged: 0,
-            ..counts
+            ..counts.clone()
         };
         let syncs = [
             built("github", SourceStep::Sync, Ok(counts)),
@@ -508,6 +515,26 @@ mod tests {
             String::from_utf8(err).unwrap(),
             "  repo-x — vantage was removed\n\
              \x20 repo-x — sync failed: ticket sync error: boom\n"
+        );
+    }
+
+    #[test]
+    fn a_line_shows_the_warnings_of_a_failed_cleanup_on_stderr() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let counts = SourceCounts {
+            synced: 2,
+            warnings: vec!["close_missing_tickets failed: boom".to_string()],
+            ..Default::default()
+        };
+        let sync = built("github", SourceStep::Sync, Ok(counts));
+        write_source_sync(&sync, &mut out, &mut err).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  repo-x — synced 2 GitHub issues\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "  repo-x — warning: close_missing_tickets failed: boom\n"
         );
     }
 
