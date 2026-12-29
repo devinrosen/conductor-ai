@@ -86,20 +86,33 @@ impl AgentAction {
         }
     }
 
+    /// Whether the action is one only a person takes, whatever the mode and the policy say.
+    /// Exhaustive, so a new action has to say which it is.
+    fn is_person_only(&self) -> bool {
+        match self {
+            AgentAction::StartAnyway
+            | AgentAction::SetMode
+            | AgentAction::BranchSuitesAccept
+            | AgentAction::ServerKeyCreate
+            | AgentAction::ServerKeyRevoke => true,
+            AgentAction::Recheck
+            | AgentAction::Retry
+            | AgentAction::Fixing { .. }
+            | AgentAction::SignOff
+            | AgentAction::Gate(_) => false,
+        }
+    }
+
     /// Whether only a person may take it, whatever the mode and the policy say.
     fn is_persons(&self) -> bool {
-        matches!(
-            self,
-            AgentAction::StartAnyway
-                | AgentAction::SetMode
-                | AgentAction::BranchSuitesAccept
-                | AgentAction::ServerKeyCreate
-                | AgentAction::ServerKeyRevoke
-        ) || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
+        self.is_person_only() || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
     }
 
     /// The key that refuses it under `limits`, or `None` when they allow it.
     fn refused_by(&self, limits: &Limits) -> Option<String> {
+        if self.is_person_only() {
+            return Some("person".to_string());
+        }
         match self {
             AgentAction::Recheck => (!limits.answer_holds).then(|| "answer_holds".to_string()),
             AgentAction::Retry => (!limits.retry).then(|| "retry".to_string()),
@@ -121,11 +134,8 @@ impl AgentAction {
                     .collect();
                 (!missing.is_empty() || kinds.is_empty()).then(|| "answer_gates".to_string())
             }
-            AgentAction::StartAnyway
-            | AgentAction::SetMode
-            | AgentAction::BranchSuitesAccept
-            | AgentAction::ServerKeyCreate
-            | AgentAction::ServerKeyRevoke => Some("person".to_string()),
+            // The person-only actions returned above.
+            _ => None,
         }
     }
 
