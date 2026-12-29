@@ -25,7 +25,8 @@ pub struct ErrorResponse {
     /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
     /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed, cancelled or
     /// refused) or `run_dismissed`. A pause: `run_not_pausable` (the run has ended or is being
-    /// cancelled). A dismiss: `run_not_dismissable`.
+    /// cancelled). A dismiss: `run_not_dismissable`. A `machine` key on a route that changes
+    /// something: `role_not_allowed`.
     code: &'static str,
     /// What went wrong, in words for a person. The wording may change in any release.
     message: String,

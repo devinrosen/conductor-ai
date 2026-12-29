@@ -3087,6 +3087,7 @@ async fn contract_web_routes_are_never_refused_by_a_watch_mode() {
 /// Every route the server documents: what the iPhone app needs, and `/health`.
 const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/health"),
+    ("get", "/api/caller"),
     ("get", "/api/events"),
     ("get", "/api/repos"),
     ("get", "/api/repos/{id}/worktrees"),
@@ -3439,6 +3440,256 @@ async fn localhost_only_marks_match_the_server() {
             assert_eq!(status, expected, "{method} {path}");
         }
     }
+}
+
+// ── The roles of the keys ────────────────────────────────────────────
+
+/// The `Authorization` values of a person key "iPhone" and a machine key "Build PC".
+struct Keys {
+    person: String,
+    machine: String,
+}
+
+/// Make a person key "iPhone", then (a machine key can't be the first) a machine key "Build PC",
+/// in the database file `db`.
+fn make_keys(db: &Path) -> Keys {
+    use conductor_core::test_helpers::{make_machine_key, make_person_key};
+    Keys {
+        person: format!("Bearer {}", make_person_key(db, "iPhone")),
+        machine: format!("Bearer {}", make_machine_key(db, "Build PC")),
+    }
+}
+
+impl TestServer {
+    /// A test server with a person key and a machine key ([`make_keys`]). The key check reads the
+    /// keys at each request, so they count although the server started before them.
+    async fn spawn_with_keys() -> (Self, Keys) {
+        let server = Self::spawn(|_| {}).await;
+        let keys = make_keys(&server.db_path);
+        (server, keys)
+    }
+}
+
+/// What a `machine` key gets on a route that changes something.
+const ROLE_REFUSAL: &str = "The key \"Build PC\" can only read. Use a person key for this.";
+
+/// `path` with each parameter replaced by a new ID, which nothing has.
+fn with_new_ids(path: &str) -> String {
+    path.split('/')
+        .map(|part| match part.starts_with('{') {
+            true => conductor_core::new_id(),
+            false => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The body of a 403 whose code is `role_not_allowed`, else `None`. Only a 403's body is read:
+/// the event stream never ends.
+async fn role_refusal(resp: reqwest::Response) -> Option<Value> {
+    if resp.status() != 403 {
+        return None;
+    }
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    (body["code"] == "role_not_allowed").then_some(body)
+}
+
+/// Every operation of the document, read from it, so that a new route is covered too: with a
+/// `machine` key each `GET` passes the key check and every other method gets the 403
+/// `role_not_allowed`; a `person` key gets past the check everywhere.
+#[tokio::test]
+async fn a_machine_key_may_only_read_and_a_person_key_may_do_everything() {
+    let (server, keys) = TestServer::spawn_with_keys().await;
+    let client = reqwest::Client::new();
+    let doc = api_document();
+    let mut checked = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            for (role, auth) in [("machine", &keys.machine), ("person", &keys.person)] {
+                let case = format!("{method} {path} with a {role} key");
+                let url = format!("{}{}", server.base, with_new_ids(path));
+                let request = match method.as_str() {
+                    "get" => client.get(url),
+                    // An empty body is refused before a handler can change anything.
+                    "post" => client.post(url).header("content-type", "text/plain"),
+                    "put" => client.put(url).header("content-type", "text/plain"),
+                    "delete" => client.delete(url).header("content-type", "text/plain"),
+                    other => panic!("{case}: teach this test about {other}"),
+                };
+                let resp = request
+                    .header("authorization", auth.as_str())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                assert_ne!(status, 401, "{case}");
+                let refused = role_refusal(resp).await;
+                if role == "machine" && method != "get" {
+                    assert_eq!(status, 403, "{case}");
+                    let expected = error_body("role_not_allowed", ROLE_REFUSAL);
+                    assert_eq!(refused, Some(expected), "{case}");
+                } else {
+                    assert_eq!(refused, None, "{case}");
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 40, "only {checked} operations");
+}
+
+/// The app over the database file `db` behind the checks in front of every route, the key check
+/// included, as `main.rs` wires it on port 3000.
+fn checked_app_over(db: &Path, conn: Connection) -> axum::Router {
+    // A ticket sync never runs `gh` here.
+    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64).with_ticket_fetch(
+        Arc::new(conductor_core::test_helpers::StubTicketFetch::default()),
+    );
+    let config = http_config(3000, &[]);
+    let keys = key_check(db, None);
+    let routes = runkon_routes(db, &config, &keys);
+    let timings = state.timings.clone();
+    with_checks(app_router().merge(routes), &config, keys, 3000, timings).with_state(state)
+}
+
+/// The status and body of `app`'s reply to `method path` with `body` from another machine, with
+/// `auth` as the `Authorization`. Only an error's body is read.
+async fn answer_for_another_machine(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    body: &Value,
+    auth: &str,
+) -> (u16, String) {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost:3000")
+        .header("content-type", "application/json")
+        .header("authorization", auth)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(other_machine));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// On a server with keys, "localhost only" is gone: a person key approves a gate from another
+/// machine. A machine key may not, from anywhere.
+#[tokio::test]
+async fn a_person_key_approves_a_gate_from_another_machine() {
+    let tmp = TestDb::new();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let run = seed_waiting_gate(&conn);
+    let keys = make_keys(tmp.path());
+    let app = checked_app_over(tmp.path(), conn);
+    let path = format!("/api/workflows/runs/{run}/gate/approve");
+    let body = json!({"step_id": "g1"});
+    let gate = || -> String {
+        let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+        conn.query_row(
+            "SELECT status FROM workflow_run_steps WHERE id = 'g1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    let (status, reply) =
+        answer_for_another_machine(&app, "POST", &path, &body, &keys.machine).await;
+    assert_eq!(status, 403, "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply, error_body("role_not_allowed", ROLE_REFUSAL));
+    assert_eq!(gate(), "waiting");
+
+    let (status, reply) =
+        answer_for_another_machine(&app, "POST", &path, &body, &keys.person).await;
+    assert_eq!(status, 200, "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["status"], "approved", "{reply}");
+    assert_eq!(gate(), "completed");
+}
+
+/// The mirror of `localhost_only_marks_match_the_server` on a server with keys: a person key from
+/// another machine gets past the localhost check of every operation marked `x-localhost-only`.
+#[tokio::test]
+async fn a_person_key_passes_every_localhost_only_check_from_another_machine() {
+    let tmp = TestDb::new();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let keys = make_keys(tmp.path());
+    let app = checked_app_over(tmp.path(), conn);
+    let doc = api_document();
+    let marked: Vec<(String, String)> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, item)| {
+            let ops = item.as_object().unwrap().iter();
+            ops.filter(|(_, op)| op[LOCALHOST_ONLY] == true)
+                .map(move |(method, _)| (method.clone(), path.clone()))
+        })
+        .collect();
+    assert!(marked.len() > 10, "{marked:?}");
+    for (method, path) in marked {
+        let case = format!("{method} {path}");
+        let body = json!({});
+        let uri = path
+            .replace("{item_id}", &conductor_core::new_id())
+            .replace(['{', '}'], "");
+        let method = method.to_uppercase();
+        let (status, reply) =
+            answer_for_another_machine(&app, &method, &uri, &body, &keys.person).await;
+        assert_ne!(status, 401, "{case}");
+        assert!(
+            !reply.contains("is only permitted from localhost"),
+            "{case}: {status} {reply}"
+        );
+        assert!(!reply.contains("role_not_allowed"), "{case}: {reply}");
+    }
+}
+
+/// `GET /api/caller` names the key with the id `conductor server key list` shows, for either
+/// role, and says `open_server` on a server that never had a key.
+#[tokio::test]
+async fn get_caller_answers_the_key_or_open_server() {
+    let server = TestServer::spawn(|_| {}).await;
+    let url = format!("{}/api/caller", server.base);
+    let (status, body) = get_json(url.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"kind": "open_server"}));
+
+    let keys = make_keys(&server.db_path);
+    let listed = conductor_core::server_keys::list(&server.conn()).unwrap();
+    for (auth, name, role) in [
+        (&keys.person, "iPhone", "person"),
+        (&keys.machine, "Build PC", "machine"),
+    ] {
+        let id = &listed.iter().find(|key| key.name == name).unwrap().id;
+        let resp = reqwest::Client::new()
+            .get(&url)
+            .header("authorization", auth.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{name}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({"kind": "key", "id": id, "name": name, "role": role})
+        );
+    }
+    // Without a key, now that the server has keys, nothing is answered.
+    let resp = reqwest::get(&url).await.unwrap();
+    assert_eq!(resp.status(), 401);
 }
 
 /// Real failing requests answer with a status, content type and body that the document has.
