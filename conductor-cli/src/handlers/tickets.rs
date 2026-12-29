@@ -488,7 +488,11 @@ mod tests {
             built("github", SourceStep::Sync, Ok(counts)),
             built("jira", SourceStep::Sync, Ok(jira)),
             built("linear", SourceStep::Sync, Ok(unmerged)),
-            built("vantage", SourceStep::BuildSource, Err("vantage was removed")),
+            built(
+                "vantage",
+                SourceStep::BuildSource,
+                Err("vantage was removed"),
+            ),
             built("github", SourceStep::Sync, Err("ticket sync error: boom")),
         ];
         for sync in &syncs {
