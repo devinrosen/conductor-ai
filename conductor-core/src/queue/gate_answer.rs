@@ -17,7 +17,7 @@ use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::actor::{record_action, ActionRecord, Actor, Caller, QueueActionKind};
+use super::actor::{record_action, ActionRecord, Caller, QueueActionKind};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
@@ -138,7 +138,7 @@ pub fn answer_gate(
         authorize_gate(conn, &caller, run_id, step_id)?;
     }
     let (step_id, step_name) = record(conn, run_id, step_id, by, answer)?;
-    record_gate_action(conn, run_id, &step_id, &step_name, answer, caller.actor);
+    record_gate_action(conn, run_id, &step_id, &step_name, answer, &caller);
     // The answer stands, whatever this lookup does.
     let after = after_answer(conn, run_id).unwrap_or_else(|e| {
         tracing::warn!(run_id, "what the answered run waits for: {e}");
@@ -320,7 +320,7 @@ fn record_gate_action(
     step_id: &str,
     step_name: &str,
     answer: GateAnswer<'_>,
-    actor: Actor,
+    by: &Caller,
 ) {
     let (kind, note) = answer.action();
     let mut record = match gate_item(conn, run_id) {
@@ -340,7 +340,7 @@ fn record_gate_action(
     record.run_id = Some(run_id.to_string());
     record.step_id = Some(step_id.to_string());
     record.step_name = Some(step_name.to_string());
-    record_action(conn, actor, kind, record.with_note(note), Utc::now());
+    record_action(conn, by, kind, record.with_note(note), Utc::now());
 }
 
 /// The live queue item whose runs, or their child runs, include `run_id`.
@@ -539,6 +539,7 @@ fn ancestors(conn: &Connection, run_id: &str) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::actor::Actor;
     use crate::queue::{
         add_items, fill_pool, get_item, set_merge_run, set_run, set_state, DEFAULT_WORKFLOW,
     };

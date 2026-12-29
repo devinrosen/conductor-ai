@@ -525,6 +525,58 @@ fn a_person_action_is_not_listed_and_a_recorded_answer_is_not_unrecorded() {
 }
 
 #[test]
+fn an_action_with_a_key_names_it_beside_the_actor_and_a_persons_is_still_not_listed() {
+    let (conn, ids) = filled();
+    let key = RecordedKey {
+        id: "01MB0A7Q2M".into(),
+        name: "iPhone".into(),
+    };
+    let on_one = ActionRecord {
+        repo_id: Some("r1".into()),
+        item_id: Some(ids[0].clone()),
+        ticket: Some("1".into()),
+        ..ActionRecord::default()
+    };
+    let by = |actor| crate::queue::Caller::from(actor).with_key(key.clone());
+    record_action(
+        &conn,
+        by(Actor::Agent),
+        QueueActionKind::Recheck,
+        on_one.clone().with_detail("ready"),
+        at("2026-12-25T04:00:00Z"),
+    );
+    record_action(
+        &conn,
+        by(Actor::Person),
+        QueueActionKind::Move,
+        on_one,
+        at("2026-12-25T05:00:00Z"),
+    );
+    let recap = recap_of(&conn, None);
+    assert_eq!(
+        recap.agent_actions.len(),
+        3,
+        "the person's move isn't listed"
+    );
+    let keyed = &recap.agent_actions[1];
+    assert_eq!(keyed.kind, QueueActionKind::Recheck);
+    assert_eq!(keyed.key.as_ref(), Some(&key));
+    let json = serde_json::to_value(keyed).unwrap();
+    assert_eq!(json["key"], json!({"id": "01MB0A7Q2M", "name": "iPhone"}));
+    let unkeyed = serde_json::to_value(&recap.agent_actions[0]).unwrap();
+    assert!(unkeyed.get("key").is_none(), "{unkeyed}");
+    let text = format_recap(&recap);
+    assert!(
+        text.contains("agent (iPhone): rechecked alpha#1 (ready)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("agent: approved alpha#1 gate review: looks good"),
+        "{text}"
+    );
+}
+
+#[test]
 fn since_takes_a_duration_or_a_time() {
     let now = at(NOW);
     let back = |value: Option<&str>| parse_recap_since(value, now);

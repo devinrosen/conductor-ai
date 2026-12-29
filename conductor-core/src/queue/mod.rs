@@ -154,7 +154,10 @@ pub mod watch;
 #[cfg(test)]
 mod tests;
 
-pub use actor::{actions_between, Actor, Caller, QueueActionKind, StoredAction};
+pub use actor::{
+    actions_between, answerer_with_key, gate_keys, record_action, record_api_action_on_item,
+    ActionRecord, Actor, Caller, QueueActionKind, RecordedKey, StoredAction,
+};
 pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };

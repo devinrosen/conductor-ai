@@ -1219,7 +1219,7 @@ has a summary line, then these sections, each with its JSON field:
 | `since`, `until`, `repo` | The window (RFC 3339) and the repo asked for, or `null` for every repo |
 | `merged` | The items merged in the window: `item_id`, `repo`, `ticket`, `title`, `pr_number`, `merged_at` (the end of the merge run, else the item's last change), and the cost of the ticket, prepare and merge runs (`ticket_run_cost_usd`, `prepare_run_cost_usd`, `merge_run_cost_usd`, each `null` without a run) with their sum in `cost_usd` |
 | `waiting` | The items waiting for a person now, whatever the window: `kind` (`gate`, `failed`, `sign_off`, `already_fixed` or `not_ready`), `reason` (what is asked, as `needs-you` says it), `detail` (the gate's step, or the reason it failed) and `since` |
-| `agent_actions` | What an agent did in the window, oldest first: `at`, `kind`, `actor` (`agent`), `repo`, `ticket`, `item_id`, `run_id`, `step_name` (of a gate), `detail` and the `note` it gave |
+| `agent_actions` | What an agent did in the window, oldest first: `at`, `kind`, `actor` (`agent`), `repo`, `ticket`, `item_id`, `run_id`, `step_name` (of a gate), `detail` and the `note` it gave, and `key` (`{id, name}`) for an action made with a server key. `key` is left out of a row without one, so such a row reads as before. The text names the key beside the actor: `agent (iPhone)` |
 | `not_recorded` | Gate answers from before conductor recorded who answered, in the window: as `agent_actions`, with `actor` `not_recorded` |
 | `events` | The other events: `added` (an item queued), `runner_started`, `usage_hold` (the agent pool held for usage, with its reason and end) and `failure_fixed` (a failed attempt of an item that went on), each with `at`, `kind`, `repo`, `ticket` and `detail` |
 | `totals` | `cost_usd`: the cost of the agent runs in the window, of the repo with `--repo`, a run that crosses an edge counted for its part inside (as `conductor usage rate` counts it). `run_ms`: the time any of the queue items' runs was going in the window, runs that overlap counted once. `merged`: how many merged |
@@ -1227,7 +1227,7 @@ has a summary line, then these sections, each with its JSON field:
 `runner_started` and `usage_hold` are the machine's, not a repo's, so `--repo` keeps them.
 
 **Who did it.** These actions are stored in the `queue_actions` table with whether a person or an
-agent did them, their time and their note:
+agent did them, their time, their note and, for a change over the API, the server key it came with:
 
 | `kind` | The action |
 |---|---|
@@ -1236,18 +1236,43 @@ agent did them, their time and their note:
 | `retry` | `queue retry` and the web retries; `detail` is the retry (`resume`, `start_over`, `close_as_fixed`, `use_finished_run`, ...) and its `after:` ticket |
 | `fixing`, `fixing_clear` | `queue fixing` setting the mark (its note is the note) and clearing it |
 | `recheck` | `queue recheck`; `detail` is `due`, `already_due` or `checking`. `queue answer` records one too, with `answered: <status>` (`answered: due`) |
+| `branch_suites_run`, `branch_suites_accept` | `queue branch-suites --run` and `--accept`; `detail` is the base |
+| `add`, `move`, `remove` | Over the API (#4536): `POST /api/queue`, `/move` and `/remove`; `detail` is the tickets added, or the items moved (and where to) or removed |
+| `pause`, `resume` | `PUT` and `DELETE /api/queue/pause` |
+| `runner_stop`, `runner_cancel_stop`, `runner_drop_holds` | `POST /api/queue/runner/stop`, `/cancel-stop` and `/drop-holds` |
+| `hold`, `hold_clear` | `POST` and `DELETE /api/queue/{item_id}/after`; `detail` is `after:<item>`. The hold of a parked item is its retry, recorded as `retry` |
+| `watch_mode` | `PUT /api/queue/watch-mode`; `detail` is the mode and its `for` |
+| `pool_capacity`, `pool_capacity_reset` | `PUT` and `DELETE /api/pools/{pool}/capacity`; `detail` is the pool and the size |
+| `pool_assign`, `pool_unassign` | `PUT` and `DELETE /api/pool-assignments`; `detail` is the workflow, the pool and the repo |
+| `ticket_sync` | `POST /api/tickets/sync`; `detail` is the repo, or `all repos` |
+| `run_cancel`, `run_pause`, `run_resume`, `run_dismiss` | The run routes `cancel`, `pause` (its reason is the note), `resume` and `dismiss` (`detail` `undo` for `undo=true`); `run_id` is the run |
+| `agent_answer` | `POST /api/worktrees/{id}/agent/feedback/{feedback_id}/respond`; `detail` is the question and its agent run. The answer isn't copied |
+| `push_device_add`, `push_device_remove` | `POST /api/push/devices` (`detail` is its environment) and `DELETE /api/push/devices/{token}`. The token is never stored |
 
 - An MCP tool records an agent.
 - The CLI records an agent when `CLAUDECODE=1` is set, as it is in a Claude Code session, and a
   person otherwise. `--actor person` or `--actor agent` on `queue approve`, `retry`, `recheck`,
   `fixing` and `workflow gate-approve`, `gate-reject` and `gate-feedback` wins over the variable.
 - The web routes and the TUI record a person.
+- **A change over the API** (#4536) adds exactly one row when it succeeds, and a refused one none:
+  a call with a `machine` key, one the route refuses, one that fails. A change that core records
+  already (a gate answer, a retry, a fixing mark, a recheck) still has its one row, with the key;
+  the route adds no second one. A record that fails is logged and the change stands.
+- The row has the key's id (`key_id`, as `conductor server key list` shows it) and a copy of its
+  name at the time (`key_name`). Revoking the key, or a new key with its name, changes no old row.
+  A row from the CLI, the TUI, MCP or a server without keys has both `NULL`.
+- runkon's routes (the queue's and the pools') name the key as their actor, where they named `web`
+  before; on a server without keys they still say `web`.
 - What the runner and workflows do on their own (a gate a resolver answers, a retry the runner
   makes, `workflow resume`) records nothing. A refused change records nothing.
 - The gate's step stores who answered it in `gate_approved_by`, which the run, the apps and the
   PR comments show: an agent's CLI answer (under `CLAUDECODE=1` or with `--actor agent`) as
   `agent for <user>`, which the CLI prints too, a person's as their name, and the MCP tool's as
-  `mcp`.
+  `mcp`. Every step the API returns has `gate_approved_key` beside it: `{id, name}` of the key the
+  gate was answered with, approved or rejected, read from the gate's row; `null` for a gate not
+  answered, or answered without a key. Text for a person puts the two together, `sam (iPhone)`:
+  `workflow run-show`'s gate line (`approved by sam (iPhone) at …`) and the refusal of a gate that
+  was answered already (`already approved by sam (iPhone) at 14:32`).
 
 The recap lists only an agent's actions: a person knows their own. A gate answered before the
 migration that added the table (116, in 0.46.0) has no row, so it is listed under `not_recorded`.

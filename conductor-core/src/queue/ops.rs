@@ -43,7 +43,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
-use super::actor::{record_on_item_id, Actor, QueueActionKind};
+use super::actor::{record_on_item_id, Caller as ActionCaller, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -274,11 +274,11 @@ pub(super) struct ChangeMade {
 }
 
 impl ChangeMade {
-    /// Record it as `actor`'s action. A failure is logged.
-    fn record(&self, conn: &Connection, actor: Actor, now: DateTime<Utc>) {
+    /// Record it as the action of `by`. A failure is logged.
+    fn record(&self, conn: &Connection, by: impl Into<ActionCaller>, now: DateTime<Utc>) {
         record_on_item_id(
             conn,
-            actor,
+            by,
             self.kind,
             &self.item_id,
             self.detail.clone(),
@@ -1083,6 +1083,10 @@ pub struct SettledQueue {
     changes: Changes,
     /// Set once that retry is finished ([`SettledQueue::finish_retry`]).
     finished: Arc<OnceLock<()>>,
+    /// Who made the change: a person, with the server key they came with (#4536).
+    caller: ActionCaller,
+    /// Set when [`SettledQueue::finish_retry`] recorded the change as an action.
+    recorded: Arc<AtomicBool>,
     /// The time the host reads the queue and checks changes at. `None` reads the clock; only a
     /// test sets it.
     now: Option<DateTime<Utc>>,
@@ -1103,8 +1107,21 @@ impl SettledQueue {
             filter,
             read: Arc::default(),
             finished: Arc::default(),
+            caller: ActionCaller::person(),
+            recorded: Arc::default(),
             now: None,
         }
+    }
+
+    /// This queue for a change made by `caller`, whose action is recorded with its key (#4536).
+    pub fn with_caller(self, caller: ActionCaller) -> Self {
+        SettledQueue { caller, ..self }
+    }
+
+    /// Whether this request's change was recorded as an action already: a retry or a fixing mark,
+    /// once [`SettledQueue::finish_retry`] ran. The API server records any other change itself.
+    pub fn recorded(&self) -> bool {
+        self.recorded.load(Ordering::SeqCst)
     }
 
     /// This queue for a retry whose run's turn limits were written before it (#4089): finishing
@@ -1139,8 +1156,8 @@ impl SettledQueue {
     /// the runner releases the items at its next poll. Done once a request, and before the queue is
     /// read for the answer, which shows the item without the forgotten verdict.
     ///
-    /// A retry or fixing mark is also recorded here, as a person's (#4004): runkon's routes are
-    /// the apps'.
+    /// A retry or fixing mark is also recorded here, as the caller's (#4004), with its key
+    /// (#4536): runkon's routes are the apps'.
     pub fn finish_retry(&self) {
         let noted = self.changes.noted();
         let made = self.changes.made();
@@ -1150,7 +1167,8 @@ impl SettledQueue {
         self.finished.get_or_init(|| {
             let conn = lock(&self.conn);
             if let Some(noted) = &noted {
-                noted.record(&conn, Actor::Person, self.clock());
+                noted.record(&conn, &self.caller, self.clock());
+                self.recorded.store(true, Ordering::SeqCst);
             }
             let Some(made) = made else {
                 return;

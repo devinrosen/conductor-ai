@@ -19,6 +19,7 @@ pub mod pools;
 pub mod push;
 pub mod queue_routes;
 pub mod reaper;
+pub(crate) mod recorded;
 pub mod routes;
 pub mod server;
 pub mod state;

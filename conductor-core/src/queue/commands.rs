@@ -208,7 +208,7 @@ pub fn approve_item(
     let item = &approval.item;
     record_on_item(
         conn,
-        caller.actor,
+        &caller,
         QueueActionKind::Approve,
         item,
         detail,
