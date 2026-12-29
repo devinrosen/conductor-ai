@@ -371,6 +371,8 @@ impl QueueConfig {
 }
 
 /// The JSON Schema pattern of what [`parse_duration`] accepts. Change the two together.
+/// A number too large for `u64` fits the pattern but the parser refuses it for overflow, which a
+/// pattern can't say.
 pub(crate) const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
 
 /// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
@@ -687,6 +689,23 @@ mod tests {
             Some(Duration::from_secs(120))
         );
         assert_eq!(QueueConfig::default().give_back_slot_after(), None);
+    }
+
+    /// `DURATION_PATTERN` (the schema) and `parse_duration` (the reader) accept the same strings.
+    /// A number too large for u64 is left out: the parser refuses it for overflow.
+    #[test]
+    fn the_duration_pattern_matches_what_parse_duration_accepts() {
+        let pattern = regex_lite::Regex::new(DURATION_PATTERN).unwrap();
+        for s in [
+            "90s", "2m", "1h", "0s", "", "s", "2", "2 m", " 2m", "2M", "1.5m", "-2m", "2d", "abc",
+            "m2", "2é", "2m\n",
+        ] {
+            assert_eq!(
+                pattern.is_match(s),
+                parse_duration(s).is_some(),
+                "{s:?}: pattern and parser differ"
+            );
+        }
     }
 
     #[test]

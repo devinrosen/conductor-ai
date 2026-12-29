@@ -445,6 +445,21 @@ mod tests {
         }
     }
 
+    /// `MAX_WAIT_PATTERN` (the schema) and `parse_max_wait` (the reader) accept the same strings.
+    #[test]
+    fn the_max_wait_pattern_matches_what_parse_max_wait_accepts() {
+        let pattern = regex_lite::Regex::new(MAX_WAIT_PATTERN).unwrap();
+        for s in [
+            "0", "0m", "30m", "90s", "1h", "", "30", "1.5h", "30 m", "2d", "-1m",
+        ] {
+            assert_eq!(
+                pattern.is_match(s),
+                parse_max_wait(s).is_ok(),
+                "{s:?}: pattern and parser differ"
+            );
+        }
+    }
+
     #[test]
     fn a_repo_table_overrides_only_the_keys_it_sets() {
         let mut config = Config::default();

@@ -647,6 +647,39 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 mod tests {
     use super::*;
 
+    /// `VERSION_PATTERN` (the schema) and `validate_version` (the reader) accept the same strings.
+    #[test]
+    fn the_version_pattern_matches_what_validate_version_accepts() {
+        let pattern = regex_lite::Regex::new(VERSION_PATTERN).unwrap();
+        let nine = "1".repeat(9);
+        let ten = "1".repeat(10);
+        let accepted = [
+            "0.24.0".to_string(),
+            "1.2.3".to_string(),
+            format!("{nine}.{nine}.{nine}"),
+        ];
+        let refused = [
+            String::new(),
+            "1.2".into(),
+            "1.2.3.4".into(),
+            "v1.2.3".into(),
+            "1.2.x".into(),
+            "1..3".into(),
+            "1.2.3-alpha".into(),
+            "../x".into(),
+            format!("{ten}.1.1"),
+        ];
+        for s in accepted.iter().chain(refused.iter()) {
+            assert_eq!(
+                pattern.is_match(s),
+                validate_version(s).is_ok(),
+                "{s:?}: pattern and parser differ"
+            );
+        }
+        assert!(accepted.iter().all(|s| validate_version(s).is_ok()));
+        assert!(refused.iter().all(|s| validate_version(s).is_err()));
+    }
+
     fn repo_with(pin: Option<&str>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
