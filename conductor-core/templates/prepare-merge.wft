@@ -107,6 +107,8 @@ workflow prepare-merge {
     // and the next preparation resolves it in resolve-base-conflict. Every wait has its own
     // conflict-ends-prepare step, but at most one runs: each later wait sits inside an `unless
     // conflict-ends-prepare.base_conflict`, the case of a repeated name the resume rules call safe.
+    // The step must stay pure and idempotent: on a resume its one saved row may match another
+    // occurrence of the name than the one that ran, and the step then simply runs again.
     if wait-for-pr-checks.base_conflict {
       script conflict-ends-prepare {
         run = ".conductor/scripts/conflict-ends-prepare"
