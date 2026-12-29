@@ -78,6 +78,9 @@ running, can't be met or does damage.
 - a check that says what's enough on a busy machine, for example "record the 1-minute load
   average next to each time, and compare like with like".
 
+A criterion that asks for numbers in the PR ("the PR gives the time before and after") is planned:
+the plan lists it with its command, and the PR carries the numbers under `## Measurements`.
+
 "Measured with no other run going" alone can't be met while the queue runs.
 
 **A criterion that needs load** states the load relative to the machine, counting what's already

@@ -143,6 +143,53 @@ done
 order=$(grep -oE '^(## Proof|<!-- conductor-summary-head|Closes #42)' "$stub/edited" | paste -sd '|' -)
 assert_eq "## Proof|<!-- conductor-summary-head|Closes #42" "$order" "the order at the end of the body"
 
+# --- ## Measurements (#4522) ----------------------------------------------------------------
+MEAS_CRIT="The PR gives the time of the import before and after"
+MEAS_PLAN=$(jq -nc --arg c "$MEAS_CRIT" '{summary: "Plan summary text.", risks: [], tasks: [],
+  measurements: [{criterion: $c, command: "time ./import big.csv", commits: ["origin/main", "HEAD"]}]}')
+MEAS_TAKEN=$(jq -nc --arg c "$MEAS_CRIT" '{context: "Changed the builder.", measurements: [{criterion: $c,
+  command: "time ./import big.csv", commit: "before abc1234, after def5678",
+  result: "| | real |\n| --- | --- |\n| before | 4.12 s |\n| after | 0.96 s |", load_avg: "before 1.9, after 2.1"}]}')
+MEAS_VERIFY='{"markers":[],"context":"PASS","passed":true,"checks":[{"name":"run.sh","status":"pass","summary":"all passed"}]}'
+
+case_begin "a plan with one measurement and an implementation that wrote it opens the PR with the section filled in"
+new_case
+run_pap TICKET_SOURCE_ID=42 "PRIOR_CONTEXTS=$(contexts "$(entry plan x "$MEAS_PLAN")" \
+  "$(entry implement 'Changed the builder.' "$MEAS_TAKEN")" "$(entry verify PASS "$MEAS_VERIFY")")"
+assert_exit 0
+assert_marker pr_created
+body=$(cat "$stub/created_body")
+for text in "## Measurements" "**$MEAS_CRIT**" '- Command: `time ./import big.csv`' \
+  '- Commit: `before abc1234, after def5678`' "- 1-minute load average: before 1.9, after 2.1" \
+  "| before | 4.12 s |" "| after | 0.96 s |"; do
+  grep -qF -- "$text" <<< "$body" || fail "the PR body lacks [$text]: $body"
+done
+grep -qF "No measurement for:" <<< "$body" && fail "the PR body names a missing measurement: $body"
+order=$(grep -oE '^(## Implementation|## Measurements|## Verification)$' <<< "$body" | paste -sd '|' -)
+assert_eq "## Implementation|## Measurements|## Verification" "$order" "the order of the sections"
+
+case_begin "an entry missing after that try opens the PR with a line that names it"
+new_case
+run_pap "PRIOR_CONTEXTS=$(contexts "$(entry plan x "$MEAS_PLAN")" "$(entry implement 'Changed the builder.' '{"context":"c"}')" \
+  "$(entry verify PASS "$MEAS_VERIFY")" "$(entry check-measurements x '{"markers":["measurements_missing"],"missing_measurements":"1. x"}')" \
+  "$(entry take-measurements 'Could not take it.' '{"context":"Could not take it.","measurements":[]}')")"
+assert_exit 0
+assert_marker pr_created
+body=$(cat "$stub/created_body")
+grep -qxF "## Measurements" <<< "$body" || fail "the PR body has no ## Measurements: $body"
+grep -qxF "No measurement for: $MEAS_CRIT (the plan asked for it)." <<< "$body" \
+  || fail "the PR body does not name the missing measurement: $body"
+
+case_begin "a ticket without such a criterion gives an empty list, and the PR has no \`## Measurements\` section"
+new_case
+run_pap "PRIOR_CONTEXTS=$(contexts "$(entry plan x '{"summary":"Plan summary text.","risks":[],"tasks":[],"measurements":[]}')" \
+  "$(entry implement 'Changed the builder.' '{"context":"c"}')" "$(entry verify PASS "$MEAS_VERIFY")")"
+assert_exit 0
+assert_marker pr_created
+grep -q "Plan summary text." "$stub/created_body" || fail "body lacks the plan summary"
+grep -qF "## Measurements" "$stub/created_body" && fail "the PR body has a ## Measurements section: $(cat "$stub/created_body")"
+grep -qF "No measurement for:" "$stub/created_body" && fail "the PR body names a missing measurement"
+
 case_begin "no usable contexts falls back to --fill, still with --title"
 new_case
 run_pap 'PRIOR_CONTEXTS=[]'

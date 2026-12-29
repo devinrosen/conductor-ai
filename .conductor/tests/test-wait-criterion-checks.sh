@@ -137,6 +137,15 @@ assert_exit 0
 assert_no_markers
 assert_jq '.merge_gate_prompt == "" and .asked_person == "false" and .shown_criteria == "[]"'
 
+case_begin "a report whose evidence quotes a {{placeholder}} is read, not taken as unfilled"
+new_case
+run_wait "$(report "$(criterion pass "the brief uses {{missing_measurements}}")")"
+assert_exit 0
+assert_marker verified
+assert_jq '.criteria[0].criterion == "the brief uses {{missing_measurements}}"'
+run_wait "{{prior_output}}"
+assert_exit 1
+
 case_begin "Fixture: a check that fails while waiting makes it fail"
 new_case
 check_seq "Pipeline Scripts" pending failure

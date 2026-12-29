@@ -36,6 +36,18 @@ Write the plan to `PLAN.md` in the worktree's git directory, `"$(git rev-parse -
 
 Resolve the absolute path with `git rev-parse --absolute-git-dir` (the file is `<that>/PLAN.md`) and give that absolute path in your closing message only. The user reviewing the plan won't find it among the worktree's files. Keep it out of the FLOW_OUTPUT `summary` and out of any `Plan at …` sentence there: the summary becomes the PR's `## Summary` and the squash commit body, and a local path doesn't belong in the release history.
 
+## Measurements a criterion asks for
+
+Some acceptance criteria ask for a number, an output or a table in the PR: a time before and after, a size, a benchmark table, a command's output. List each one in `measurements`, with the criterion copied word for word from the issue, so the PR doesn't open without it:
+
+- `command`: the command that takes it, run from the worktree's root, as the implement step will run it.
+- `commits`: for a before-and-after, both commits: the base's commit for before (for example `origin/<base branch>`) and the branch head after the change. Leave it out for a single measurement of HEAD.
+- `note`: what to record besides the output, or how to read it, when that isn't plain.
+
+Leave out a criterion marked as a by-hand check: a person takes that one. `measurements` is `[]` when no criterion asks for one; return it empty rather than leaving it out. Name the measurements in `PLAN.md` too, under a "Measurements" heading.
+
+The implement step takes them after its last code change and returns them in its change report. A script checks before the push that each criterion you listed has an entry, gives a missing one one more try, and the PR's `## Measurements` section shows them, with a line for one that is still missing. A measurement command is not a verification command (see below): it is the one kind of command the plan names for implement to run.
+
 ## Removed and flipped tests
 
 Plan to delete a test, or to rewrite it to assert the opposite, only when the ticket asks for that behaviour change. review-pr lists every removed or flipped test (#3986), and each needs a cited decision that only a person gives. Your `summary` becomes the PR's `## Summary`, so never write a citation there or in `PLAN.md` (an issue or commit that "decided" the behaviour goes) unless the ticket itself gives it.

@@ -15,7 +15,7 @@ A commit subject is a conventional commit line ending in `(#<ticket number>)`: `
 
 ### Commands not to run
 
-Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy`, or `cargo fmt`. The verify step runs the build, tests, clippy and fmt as a script, keeping cargo's output out of your context window. If a plan or ticket lists cargo commands as a "definition of done", ignore them; verify owns that work. Exception: the fix-verify brief may list check commands from `.conductor/verify.toml`; that agent runs those, as its brief says.
+Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy`, or `cargo fmt`. The verify step runs the build, tests, clippy and fmt as a script, keeping cargo's output out of your context window. If a plan or ticket lists cargo commands as a "definition of done", ignore them; verify owns that work. Exception: the fix-verify brief may list check commands from `.conductor/verify.toml`; that agent runs those, as its brief says. Exception: the commands of the plan's `measurements` (a time, a size, a benchmark the PR must show); the implement and take-measurements briefs run those, and only those, after the last code change, as their briefs say.
 
 ### Formatting and lint
 
