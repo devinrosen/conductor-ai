@@ -366,7 +366,10 @@ mod tests {
 
     #[test]
     fn paragraphs_are_separated_by_a_blank_line() {
-        assert_eq!(md(json!([p(json!([t("One")])), p(json!([t("Two")]))])), "One\n\nTwo");
+        assert_eq!(
+            md(json!([p(json!([t("One")])), p(json!([t("Two")]))])),
+            "One\n\nTwo"
+        );
     }
 
     #[test]
@@ -396,7 +399,8 @@ mod tests {
         ]}]);
         assert_eq!(md(from_three), "3. a\n4. b");
 
-        let from_one = json!([{ "type": "orderedList", "content": [li(json!([p(json!([t("x")]))]))] }]);
+        let from_one =
+            json!([{ "type": "orderedList", "content": [li(json!([p(json!([t("x")]))]))] }]);
         assert_eq!(md(from_one), "1. x");
     }
 
@@ -430,7 +434,10 @@ mod tests {
     fn link_mark_becomes_a_markdown_link() {
         let content = json!([p(json!([
             t("See "),
-            marked("docs", json!([{ "type": "link", "attrs": { "href": "https://x.test/d" } }])),
+            marked(
+                "docs",
+                json!([{ "type": "link", "attrs": { "href": "https://x.test/d" } }])
+            ),
         ]))]);
         assert_eq!(md(content), "See [docs](https://x.test/d)");
     }
@@ -477,7 +484,11 @@ mod tests {
 
     #[test]
     fn whitespace_stays_outside_emphasis() {
-        let content = json!([p(json!([t("a"), marked(" b ", json!([{ "type": "strong" }])), t("c")]))]);
+        let content = json!([p(json!([
+            t("a"),
+            marked(" b ", json!([{ "type": "strong" }])),
+            t("c")
+        ]))]);
         assert_eq!(md(content), "a **b** c");
     }
 
@@ -521,7 +532,8 @@ mod tests {
 
     #[test]
     fn table_is_a_gfm_table() {
-        let cell = |kind: &str, text: &str| json!({ "type": kind, "content": [p(json!([t(text)]))] });
+        let cell =
+            |kind: &str, text: &str| json!({ "type": kind, "content": [p(json!([t(text)]))] });
         let content = json!([{ "type": "table", "content": [
             { "type": "tableRow", "content": [cell("tableHeader", "Name"), cell("tableHeader", "Notes")] },
             { "type": "tableRow", "content": [cell("tableCell", "a|b"), cell("tableCell", "x")] },

@@ -347,8 +347,8 @@ mod tests {
         let syncer = crate::tickets::TicketSyncer::new(&conn);
 
         // As the old parser stored an ADF description: an empty body.
-        let mut before = parse_jira_issues(&adf_issue_json("PROJ-7"), "https://jira.example.com")
-            .unwrap();
+        let mut before =
+            parse_jira_issues(&adf_issue_json("PROJ-7"), "https://jira.example.com").unwrap();
         before[0].body = String::new();
         syncer.upsert_tickets("r1", &before).unwrap();
 
