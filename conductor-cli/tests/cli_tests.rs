@@ -5473,7 +5473,7 @@ fn workflow_validate_lists_old_setting_names_and_exits_0() {
             "i info: .conductor/verify.toml: `after_review` is the old name of `checks_after_review`",
         ));
     conductor_cmd(dir.path())
-        .args(smoke_args(&dir, &["--all", "--json"]))
+        .args(smoke_args(&dir, &["--all", "--dry-run", "--json"]))
         .assert()
         .success()
         .stderr(predicate::str::contains(
