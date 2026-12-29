@@ -39,6 +39,10 @@ pub enum AgentAction {
     /// `queue branch-suites --accept` (#4491): lifting the hold of a base branch whose device
     /// suites failed, without a pass. Only a person decides that.
     BranchSuitesAccept,
+    /// `server key create` (#4533): making a key for the API server. Only a person does that.
+    ServerKeyCreate,
+    /// `server key revoke` (#4533): revoking a key of the API server. Only a person does that.
+    ServerKeyRevoke,
 }
 
 impl AgentAction {
@@ -53,6 +57,8 @@ impl AgentAction {
             AgentAction::Gate(_) => "answering a gate",
             AgentAction::SetMode => "queue watch-mode",
             AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
+            AgentAction::ServerKeyCreate => "server key create",
+            AgentAction::ServerKeyRevoke => "server key revoke",
         }
     }
 
@@ -84,7 +90,11 @@ impl AgentAction {
     fn is_persons(&self) -> bool {
         matches!(
             self,
-            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept
+            AgentAction::StartAnyway
+                | AgentAction::SetMode
+                | AgentAction::BranchSuitesAccept
+                | AgentAction::ServerKeyCreate
+                | AgentAction::ServerKeyRevoke
         ) || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
     }
 
@@ -111,9 +121,11 @@ impl AgentAction {
                     .collect();
                 (!missing.is_empty() || kinds.is_empty()).then(|| "answer_gates".to_string())
             }
-            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept => {
-                Some("person".to_string())
-            }
+            AgentAction::StartAnyway
+            | AgentAction::SetMode
+            | AgentAction::BranchSuitesAccept
+            | AgentAction::ServerKeyCreate
+            | AgentAction::ServerKeyRevoke => Some("person".to_string()),
         }
     }
 

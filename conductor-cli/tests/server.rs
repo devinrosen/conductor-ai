@@ -1,7 +1,8 @@
 //! `conductor server`: what a start refuses (a server token on a non-loopback plain-HTTP bind, a
 //! `[server] hosts` entry that can't be a host, the names of 0.42 and older), a server that
 //! answers, the names it takes from a fake `tailscale`, the token file of an older conductor moving
-//! over, the rotation of the service's log, and the service commands against a fake `launchctl`.
+//! over, the rotation of the service's log, the service commands against a fake `launchctl`, and
+//! the named keys of `server key create`, `list` and `revoke`, with their refusals.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -473,4 +474,255 @@ fn the_service_is_installed_restarted_and_removed() {
     assert_eq!(status()["loaded"], false);
     let log = std::fs::read_to_string(home.path().join("logs/conductor-server.log")).unwrap();
     assert!(!log.contains('\u{1b}'), "colour codes in the log: {log}");
+}
+
+// ── `conductor server key` (#4533) ──────────────────────────────────────────
+
+/// `conductor server key <args>` in `home`, in an agent's shell when `agent`.
+fn key_cmd(home: &Path, agent: bool, args: &[&str]) -> std::process::Output {
+    let mut cmd = conductor_cmd(home);
+    if agent {
+        cmd.env("CLAUDECODE", "1");
+    }
+    cmd.args(["server", "key"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run conductor server key")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Make a key as a person; returns what stdout had.
+fn create_key(home: &Path, name: &str, role: &str) -> String {
+    let out = key_cmd(home, false, &["create", name, "--role", role]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// `server key list --json`, parsed.
+fn listed_keys(home: &Path, agent: bool) -> serde_json::Value {
+    let out = key_cmd(home, agent, &["list", "--json"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("list --json prints JSON")
+}
+
+/// Every text value of every row of `server_keys`.
+fn stored_key_values(home: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        home.join("conductor.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, role, digest, created_at, last_used_at, revoked_at FROM server_keys",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            (0..7)
+                .map(|i| r.get::<_, Option<String>>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    rows.flat_map(|row| row.unwrap().into_iter().flatten())
+        .collect()
+}
+
+fn is_key_line(line: &str) -> bool {
+    line.strip_prefix("cdk_").is_some_and(|hex| {
+        hex.len() == 64 && hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+    })
+}
+
+#[test]
+fn server_key_create_prints_only_the_key_and_stores_only_its_digest() {
+    let home = tempfile::tempdir().unwrap();
+    let out = key_cmd(home.path(), false, &["create", "iPhone"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let key = stdout.strip_suffix('\n').expect("one line");
+    assert!(!key.contains('\n'), "stdout has one line: {stdout:?}");
+    assert!(is_key_line(key), "stdout: {stdout:?}");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("Made the person key \"iPhone\". It isn't shown again."),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains(key), "the key is printed once");
+
+    let values = stored_key_values(home.path());
+    assert!(
+        values.contains(&conductor_core::server_keys::digest_of(key)),
+        "the digest is stored: {values:?}"
+    );
+    let hex = &key["cdk_".len()..];
+    for value in &values {
+        assert!(!value.contains(hex), "the key is in no column: {value}");
+    }
+}
+
+#[test]
+fn server_key_list_shows_every_key_without_key_or_digest() {
+    let home = tempfile::tempdir().unwrap();
+    // No keys.
+    assert_eq!(
+        listed_keys(home.path(), false),
+        serde_json::json!({ "keys": [] })
+    );
+
+    let phone = create_key(home.path(), "iPhone", "person");
+    let build = create_key(home.path(), "Build PC", "machine");
+    let out = key_cmd(home.path(), false, &["revoke", "Build PC"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let build_again = create_key(home.path(), "Build PC", "machine");
+    let secrets = [phone.trim(), build.trim(), build_again.trim()];
+
+    let listed = listed_keys(home.path(), false);
+    let keys = listed["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 3, "{listed}");
+    for key in keys {
+        let mut fields: Vec<&str> = key.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["created_at", "id", "last_used_at", "name", "revoked_at", "role"],
+            "{key}"
+        );
+        assert!(key["created_at"].as_str().is_some_and(|t| t.ends_with('Z')));
+        assert!(key["last_used_at"].is_null());
+    }
+    assert_eq!(
+        (keys[0]["name"].as_str(), keys[0]["role"].as_str()),
+        (Some("iPhone"), Some("person"))
+    );
+    assert!(keys[0]["revoked_at"].is_null());
+    // The two keys named "Build PC" are told apart by their id.
+    let builds: Vec<&serde_json::Value> = keys.iter().filter(|k| k["name"] == "Build PC").collect();
+    assert_eq!(builds.len(), 2);
+    assert_ne!(builds[0]["id"], builds[1]["id"]);
+    assert!(builds.iter().all(|k| k["role"] == "machine"));
+    assert_eq!(
+        builds.iter().filter(|k| k["revoked_at"].is_string()).count(),
+        1,
+        "one is revoked, one in use"
+    );
+
+    let table = key_cmd(home.path(), false, &["list"]);
+    assert!(table.status.success(), "stderr: {}", text(&table.stderr));
+    let table = text(&table.stdout);
+    for key in keys {
+        assert!(table.contains(key["id"].as_str().unwrap()), "{table}");
+        assert!(table.contains(key["created_at"].as_str().unwrap()), "{table}");
+    }
+    for word in ["iPhone", "Build PC", "person", "machine", "never", "in use"] {
+        assert!(table.contains(word), "{word}: {table}");
+    }
+    let revoked_at = builds
+        .iter()
+        .find_map(|k| k["revoked_at"].as_str())
+        .unwrap();
+    assert!(table.contains(revoked_at), "{table}");
+
+    let json = listed.to_string();
+    for secret in secrets {
+        let digest = conductor_core::server_keys::digest_of(secret);
+        for shown in [&json, &table] {
+            assert!(!shown.contains(&secret["cdk_".len()..]), "a key is shown");
+            assert!(!shown.contains(&digest), "a digest is shown");
+        }
+    }
+}
+
+/// `server key <args>` fails with a message that has `part`.
+fn assert_refused(home: &Path, args: &[&str], part: &str) {
+    let out = key_cmd(home, false, args);
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{args:?} succeeded");
+    assert!(stderr.contains(part), "{args:?}: {stderr}");
+    assert!(text(&out.stdout).is_empty(), "{args:?} printed {:?}", out.stdout);
+}
+
+#[test]
+fn server_key_refuses_bad_names_roles_and_a_machine_key_first() {
+    let home = tempfile::tempdir().unwrap();
+    assert_refused(
+        home.path(),
+        &["create", "Build PC", "--role", "machine"],
+        "the first key in use must be a person key",
+    );
+    assert_refused(home.path(), &["create", ""], "a key needs a name");
+    assert_refused(home.path(), &["create", "   "], "a key needs a name");
+    assert_refused(
+        home.path(),
+        &["create", "iPhone", "--role", "robot"],
+        "give person or machine",
+    );
+    assert_refused(
+        home.path(),
+        &["revoke", "nope"],
+        "no key in use is named \"nope\"",
+    );
+    assert_eq!(
+        listed_keys(home.path(), false),
+        serde_json::json!({ "keys": [] })
+    );
+
+    create_key(home.path(), "iPhone", "person");
+    assert_refused(
+        home.path(),
+        &["create", "iPhone", "--role", "machine"],
+        "a key in use is named \"iPhone\"",
+    );
+    assert_eq!(listed_keys(home.path(), false)["keys"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn server_key_revoke_keeps_the_row_and_frees_the_name() {
+    let home = tempfile::tempdir().unwrap();
+    create_key(home.path(), "iPhone", "person");
+    let first = listed_keys(home.path(), false)["keys"][0].clone();
+
+    let out = key_cmd(home.path(), false, &["revoke", "iPhone"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("Revoked the person key \"iPhone\""));
+
+    let keys = listed_keys(home.path(), false)["keys"].clone();
+    assert_eq!(keys.as_array().unwrap().len(), 1, "the row stays: {keys}");
+    assert_eq!(keys[0]["id"], first["id"]);
+    assert!(keys[0]["revoked_at"].is_string(), "{keys}");
+
+    create_key(home.path(), "iPhone", "person");
+    let keys = listed_keys(home.path(), false)["keys"].clone();
+    assert_eq!(keys.as_array().unwrap().len(), 2, "{keys}");
+    assert_eq!(keys[0]["id"], first["id"]);
+    assert_ne!(keys[1]["id"], first["id"]);
+    assert_eq!(keys[1]["name"], "iPhone");
+    assert!(keys[1]["revoked_at"].is_null());
+}
+
+#[test]
+fn server_key_create_and_revoke_exit_74_in_an_agents_shell_and_list_works() {
+    let home = tempfile::tempdir().unwrap();
+    create_key(home.path(), "iPhone", "person");
+    for args in [&["create", "Laptop"][..], &["revoke", "iPhone"]] {
+        let out = key_cmd(home.path(), true, args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(74), "{args:?}: {stderr}");
+        assert!(stderr.contains("refused for an agent"), "{args:?}: {stderr}");
+        assert!(stderr.contains("server key"), "{args:?}: {stderr}");
+        assert!(text(&out.stdout).is_empty(), "{args:?} printed a key");
+    }
+
+    // Nothing changed, and the agent can list.
+    let keys = listed_keys(home.path(), true)["keys"].clone();
+    assert_eq!(keys.as_array().unwrap().len(), 1, "{keys}");
+    assert_eq!(keys[0]["name"], "iPhone");
+    assert!(keys[0]["revoked_at"].is_null(), "{keys}");
+    let out = key_cmd(home.path(), true, &["list"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("iPhone"));
 }

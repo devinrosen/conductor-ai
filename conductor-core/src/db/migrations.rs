@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 123;
+pub const LATEST_SCHEMA_VERSION: u32 = 124;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -530,6 +530,7 @@ pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (121, add_push_devices),
     (122, add_turn_limits),
     (123, add_agent_stuck_signs),
+    (124, add_server_keys),
 ];
 
 /// Migration 118: `conductor_milestone_trends`, the figures of each finished milestone that
@@ -572,6 +573,21 @@ fn add_turn_limits(tx: &Connection) -> Result<()> {
 /// sign (`agent_stuck_signs`).
 fn add_agent_stuck_signs(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/123_agent_stuck_signs.sql"))?;
+    Ok(())
+}
+
+/// Migration 124 (#4533): the API server's named keys (`server_keys`), and on `queue_actions` the
+/// key that took an action (`key_id`) with a copy of its name (`key_name`), so an old record still
+/// reads well once the key is gone. Both are NULL for the rows there before.
+fn add_server_keys(tx: &Connection) -> Result<()> {
+    tx.execute_batch(include_str!("migrations/124_server_keys.sql"))?;
+    if table_exists(tx, "queue_actions")? {
+        for column in ["key_id", "key_name"] {
+            if !column_exists(tx, "queue_actions", column)? {
+                tx.execute_batch(&format!("ALTER TABLE queue_actions ADD COLUMN {column} TEXT"))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -723,7 +739,7 @@ fn rebuild_workflow_tables(conn: &Connection) -> Result<()> {
 /// rows are copied, a link that can be NULL and names a row that is gone is set to NULL and logged
 /// ([`null_dangling_links`]): the old table may not have had that foreign key. It fails when it
 /// adds any other foreign key violation; one that was there before is left alone. A table that is
-/// missing (a partial schema, in a test) is skipped. Migrations 118 to 123 add no foreign key to
+/// missing (a partial schema, in a test) is skipped. Migrations 118 to 124 add no foreign key to
 /// an existing column, so this is the only place such links need it.
 fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
     if read_schema_version(conn)? >= 117 {
@@ -6873,7 +6889,7 @@ mod tests {
         // Again with the tables there.
         set_version(&conn, 117);
         run(&conn).expect("120 must tolerate what is there");
-        assert_eq!(read_schema_version(&conn).unwrap(), 123);
+        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
     }
 
     #[test]
@@ -6911,7 +6927,7 @@ mod tests {
                 assert!(column_exists(&conn, table, column).unwrap(), "{column}");
             }
         }
-        assert_eq!(read_schema_version(&conn).unwrap(), 123);
+        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
     }
 
     #[test]
@@ -6938,7 +6954,87 @@ mod tests {
                 "{column}"
             );
         }
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    // ── Migration 124 (server keys) ─────────────────────────────────────────
+
+    #[test]
+    fn migration_124_adds_the_server_keys_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert!(!table_exists(&conn, "server_keys").unwrap());
+        run(&conn).expect("124 must migrate a database of 0.42.0");
+        for column in [
+            "id",
+            "name",
+            "role",
+            "digest",
+            "created_at",
+            "last_used_at",
+            "revoked_at",
+        ] {
+            assert!(column_exists(&conn, "server_keys", column).unwrap(), "{column}");
+        }
+        for column in ["key_id", "key_name"] {
+            assert!(column_exists(&conn, "queue_actions", column).unwrap(), "{column}");
+        }
+        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        // Again with the table and the columns there.
+        set_version(&conn, 123);
+        run(&conn).expect("124 must tolerate what is there");
+        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+    }
+
+    #[test]
+    fn migration_124_keeps_the_rows_of_queue_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        let before_124 = &LATER_MIGRATIONS[..LATER_MIGRATIONS.len() - 1];
+        assert_eq!(before_124.last().map(|(version, _)| *version), Some(123));
+        run_own_with(&conn, &RUNKON_FLOW, before_124).expect("migrate to 123");
         assert_eq!(read_schema_version(&conn).unwrap(), 123);
+        assert!(!column_exists(&conn, "queue_actions", "key_id").unwrap());
+        conn.execute_batch(
+            "INSERT INTO queue_actions (id, at, actor, kind, repo_id, item_id, ticket, detail, note)
+             VALUES ('01A', '2026-12-01T10:00:00Z', 'person', 'retry', 'r1', 'i1', '#1', 'rerun', NULL);
+             INSERT INTO queue_actions (id, at, actor, kind, run_id, step_id, step_name, note)
+             VALUES ('01B', '2026-12-02T11:00:00Z', 'agent', 'gate_approve', 'run1', 's1', 'gate', 'ok');",
+        )
+        .unwrap();
+        let rows = |conn: &Connection| -> Vec<Vec<Option<String>>> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id,
+                            step_name, detail, note
+                     FROM queue_actions ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                (0..12).map(|i| row.get::<_, Option<String>>(i)).collect()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let before = rows(&conn);
+        assert_eq!(before.len(), 2);
+
+        run(&conn).expect("124 must migrate a database at 123");
+
+        assert_eq!(read_schema_version(&conn).unwrap(), 124);
+        assert_eq!(rows(&conn), before, "the rows stay as they were");
+        let keys: Vec<(Option<String>, Option<String>)> = conn
+            .prepare("SELECT key_id, key_name FROM queue_actions ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(keys, vec![(None, None), (None, None)]);
     }
 }
 
