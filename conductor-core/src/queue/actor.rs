@@ -584,7 +584,11 @@ fn stored_key(id: Option<String>, name: Option<String>) -> Option<RecordedKey> {
         (Some(id), Some(name)) => Some(RecordedKey { id, name }),
         (None, None) => None,
         (id, name) => {
-            tracing::warn!(?id, ?name, "queue: an action row with half a key; read as without one");
+            tracing::warn!(
+                ?id,
+                ?name,
+                "queue: an action row with half a key; read as without one"
+            );
             None
         }
     }

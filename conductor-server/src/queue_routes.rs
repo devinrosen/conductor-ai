@@ -122,8 +122,16 @@ const RECORDED_ROUTES: &[(&str, &str, conductor_core::queue::QueueActionKind)] =
         ("PUT", PAUSE, Kind::Pause),
         ("DELETE", PAUSE, Kind::Resume),
         ("POST", "/api/queue/runner/stop", Kind::RunnerStop),
-        ("POST", "/api/queue/runner/cancel-stop", Kind::RunnerCancelStop),
-        ("POST", "/api/queue/runner/drop-holds", Kind::RunnerDropHolds),
+        (
+            "POST",
+            "/api/queue/runner/cancel-stop",
+            Kind::RunnerCancelStop,
+        ),
+        (
+            "POST",
+            "/api/queue/runner/drop-holds",
+            Kind::RunnerDropHolds,
+        ),
         ("POST", "/api/queue/{item_id}/retry", Kind::Retry),
         ("POST", "/api/queue/{item_id}/fixing", Kind::Fixing),
         ("DELETE", "/api/queue/{item_id}/fixing", Kind::FixingClear),
@@ -240,14 +248,7 @@ async fn record_change(db_path: std::path::PathBuf, caller: Caller, change: Reco
     match item_id {
         Some(item) => {
             crate::recorded::record_with(db_path, kind, move |conn| {
-                record_api_action_on_item(
-                    conn,
-                    &caller,
-                    kind,
-                    &item,
-                    detail,
-                    chrono::Utc::now(),
-                );
+                record_api_action_on_item(conn, &caller, kind, &item, detail, chrono::Utc::now());
             })
             .await
         }
@@ -1037,7 +1038,11 @@ mod tests {
             let path = pattern.replace("{item_id}", "01ITEM");
             let item = pattern.contains("{item_id}").then(|| "01ITEM".to_string());
             let method = Method::from_bytes(method.as_bytes()).unwrap();
-            assert_eq!(recorded_route(&method, &path), Some((*kind, item)), "{path}");
+            assert_eq!(
+                recorded_route(&method, &path),
+                Some((*kind, item)),
+                "{path}"
+            );
         }
     }
 
