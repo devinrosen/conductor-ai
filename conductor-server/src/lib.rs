@@ -6,6 +6,7 @@ pub mod auth;
 pub mod checks;
 pub mod db_events;
 pub mod error;
+pub(crate) mod error_shape;
 pub mod events;
 pub mod fallback;
 pub mod milestone_sync;

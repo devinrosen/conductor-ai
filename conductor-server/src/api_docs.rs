@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use utoipa::OpenApi;
 
+use crate::error::{NO_SUCH_ROUTE, STATUS_CODES};
 use crate::openapi::ApiDoc;
 use crate::queue_routes;
 use crate::routes::tickets;
@@ -115,6 +116,37 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
         )
         .expect("writing to a String");
     }
+    out.push_str(&render_error_codes());
+    out
+}
+
+/// The codes of the errors that have none of their own, as markdown.
+fn render_error_codes() -> String {
+    let mut out = String::from(
+        "\n## Error codes\n\
+         \n\
+         Every error with a body has `code`, `message` and `ids`; conductor's own routes also \
+         have `error`, the same as `message`, which is deprecated. A refusal has a code of its \
+         own, listed under its operation in [openapi.json](openapi.json). Every other error has \
+         the code of its status:\n\
+         \n\
+         | Status | `code` | When |\n\
+         |---|---|---|\n",
+    );
+    for (status, code) in STATUS_CODES {
+        let reason = status.canonical_reason().unwrap_or_default();
+        writeln!(
+            out,
+            "| {} | `{code}` | {reason}, without a code of its own |",
+            status.as_u16()
+        )
+        .expect("writing to a String");
+    }
+    writeln!(
+        out,
+        "| 404 | `{NO_SUCH_ROUTE}` | A path under `/api` that no route has |"
+    )
+    .expect("writing to a String");
     out
 }
 
@@ -173,6 +205,19 @@ mod tests {
             open.push((indent, key.to_string()));
         }
         assert!(compared > 0);
+    }
+
+    #[test]
+    fn route_page_lists_the_error_codes() {
+        let page = render_routes(&ApiDoc::openapi());
+        let (_, codes) = page
+            .split_once("## Error codes")
+            .expect("an Error codes section");
+        for (status, code) in STATUS_CODES {
+            let row = format!("| {} | `{code}` |", status.as_u16());
+            assert!(codes.contains(&row), "no row {row}");
+        }
+        assert!(codes.contains("| 404 | `no_such_route` |"), "{codes}");
     }
 
     #[test]

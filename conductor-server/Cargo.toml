@@ -24,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The pool routes (`pools`).
 runkon-http = { version = "0.28.1-alpha", features = ["utoipa"] }
+# `RefusedId`, the type of `ids` in every error body (`error`).
+runkon-ops = { version = "0.28.1-alpha", features = ["utoipa"] }
 tower = { version = "0.5", features = ["util"] }
 # `compression-gzip`: answers of 1 KB or more are gzipped for a client that asks (`checks`).
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }

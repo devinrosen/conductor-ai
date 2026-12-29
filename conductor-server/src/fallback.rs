@@ -5,6 +5,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::error::ApiError;
+use crate::error_shape::with_error_shape;
 use crate::openapi::ApiDoc;
 use crate::routes::api_router;
 use crate::state::AppState;
@@ -12,7 +13,7 @@ use crate::state::AppState;
 /// The API routes, the OpenAPI document with its Swagger page, and the 404 fallback, shared by
 /// the server and its tests.
 pub fn app_router() -> Router<AppState> {
-    api_router()
+    with_error_shape(api_router())
         .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
         .fallback(not_found)
 }
@@ -27,7 +28,7 @@ pub(crate) async fn not_found(method: Method, uri: Uri) -> Response {
     // Clients read the JSON body to tell that a route is missing. Echo the path
     // only (not the query string) so query values aren't reflected back.
     if is_api_path(uri.path()) {
-        return ApiError::NotFound(format!("no such API route: {method} {}", uri.path()))
+        return ApiError::NoSuchRoute(format!("no such API route: {method} {}", uri.path()))
             .into_response();
     }
     StatusCode::NOT_FOUND.into_response()
@@ -65,7 +66,8 @@ mod tests {
             "application/json"
         );
         let body = body_json(resp).await;
-        assert_eq!(body["error"], "no such API route: GET /api/notifications");
+        let message = "no such API route: GET /api/notifications";
+        assert_eq!(body, crate::error::error_body("no_such_route", message));
     }
 
     #[tokio::test]
@@ -73,6 +75,8 @@ mod tests {
         let resp = not_found(Method::POST, "/api/nope?token=secret".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let body = body_json(resp).await;
+        assert_eq!(body["code"], "no_such_route");
+        assert_eq!(body["message"], "no such API route: POST /api/nope");
         assert_eq!(body["error"], "no such API route: POST /api/nope");
     }
 
