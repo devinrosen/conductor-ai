@@ -2717,7 +2717,7 @@ impl ConductorQueueHost {
                 let asked = self
                     .repo(conn, &view.repo_id)
                     .and_then(|repo| {
-                        self.with_lookup(|l| l.issue_start_facts(&repo, &item.ticket_source_id))
+                        self.with_lookup(|l| l.issue_start_facts(&repo, &view.ticket_source_id))
                     })
                     .and_then(|facts| {
                         facts.ok_or_else(|| {
