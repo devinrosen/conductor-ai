@@ -7,6 +7,11 @@
 //! `WWW-Authenticate: Bearer`; so does one whose keys can't be read. A server that never had a
 //! key lets every request in. The caller ([`Access`]) goes into the request's extensions.
 //!
+//! The one rule of the roles is here too, so it covers every route, runkon's pool and queue
+//! routes included: a `machine` key may only read (`GET`, and `HEAD`, which the GET handler
+//! answers). Any other method needs a `person` key; a `machine` key gets a 403 with the API's
+//! error body and the code [`ROLE_NOT_ALLOWED`].
+//!
 //! The old server token is one of the keys: the server stores it at its start
 //! ([`conductor_core::server_keys::adopt_token`]).
 
@@ -15,11 +20,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Request, State};
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use conductor_core::server_keys::{self, Access};
+use conductor_core::server_keys::{self, Access, KeyHolder, KeyRole};
 use rusqlite::Connection;
 
 /// What the server logs at its start, at `WARN`, while it has never had a key.
@@ -79,6 +84,30 @@ pub(crate) fn bearer_from(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim())
 }
 
+/// The code of the 403 for a `machine` key on a route that changes something.
+pub const ROLE_NOT_ALLOWED: &str = "role_not_allowed";
+
+/// Whether `method` only reads: `GET`, and `HEAD`, which the GET handler answers.
+fn only_reads(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
+/// Whether the role of `holder` lets it call `method`: a `person` key anything, a `machine` key
+/// only a read.
+fn role_allows(holder: &KeyHolder, method: &Method) -> bool {
+    match holder.role {
+        KeyRole::Person => true,
+        KeyRole::Machine => only_reads(method),
+    }
+}
+
+/// The 403 for the key named `name`, which may only read, on a route that changes something.
+pub(crate) fn role_refused(name: &str) -> Response {
+    let message = format!("The key {name:?} can only read. Use a person key for this.");
+    let body = crate::error::ErrorResponse::new(ROLE_NOT_ALLOWED, message);
+    (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
+}
+
 pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -87,8 +116,8 @@ pub(crate) fn unauthorized() -> Response {
         .into_response()
 }
 
-/// Middleware: refuse every request but `/health` that the keys don't let in, and put the caller
-/// of the others in the request's extensions.
+/// Middleware: refuse every request but `/health` that the keys don't let in, refuse a `machine`
+/// key anything but a read, and put the caller of the others in the request's extensions.
 pub async fn require_key(
     State(keys): State<Arc<KeyCheck>>,
     mut req: Request,
@@ -107,6 +136,17 @@ pub async fn require_key(
             return unauthorized();
         }
     };
+    if let Access::Key(holder) = &caller {
+        if !role_allows(holder, req.method()) {
+            tracing::warn!(
+                method = %req.method(),
+                path = req.uri().path(),
+                key_name = holder.name.as_str(),
+                "refused: a machine key may only read"
+            );
+            return role_refused(&holder.name);
+        }
+    }
     req.extensions_mut().insert(caller);
     next.run(req).await
 }
@@ -187,7 +227,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::routing::get;
-    use conductor_core::test_helpers::{make_person_key, revoke_key, TestDb};
+    use conductor_core::test_helpers::{make_machine_key, make_person_key, revoke_key, TestDb};
     use tower::ServiceExt;
 
     fn app(db: &TestDb) -> Router {
@@ -201,7 +241,10 @@ mod tests {
                         Some(Access::Key(holder)) => holder.name.clone(),
                         _ => "no caller".to_string(),
                     }
-                }),
+                })
+                .post(|| async { "changed" })
+                .put(|| async { "changed" })
+                .delete(|| async { "changed" }),
             )
             .fallback(|| async { StatusCode::NOT_FOUND });
         with_auth(router, KeyCheck::open(db.path()).unwrap())
@@ -335,6 +378,74 @@ mod tests {
         conn.execute_batch("ALTER TABLE server_keys RENAME TO server_keys_gone")
             .unwrap();
         assert_refused(status(app, "/api/repos", Some(&auth)).await).await;
+    }
+
+    async fn call(app: Router, method: Method, auth: Option<&str>) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri("/api/repos");
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    /// A person key "iPhone" and a machine key "Build PC", and the machine key's secret.
+    fn with_machine_key() -> (TestDb, String) {
+        let (db, _secret) = with_key("iPhone");
+        let secret = make_machine_key(db.path(), "Build PC");
+        (db, secret)
+    }
+
+    #[tokio::test]
+    async fn a_machine_key_may_read() {
+        let (db, secret) = with_machine_key();
+        let auth = format!("Bearer {secret}");
+        for method in [Method::GET, Method::HEAD] {
+            let resp = call(app(&db), method.clone(), Some(&auth)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        }
+        let resp = call(app(&db), Method::GET, Some(&auth)).await;
+        assert_eq!(body(resp).await, "Build PC");
+    }
+
+    #[tokio::test]
+    async fn a_machine_key_is_refused_every_change_with_role_not_allowed() {
+        let (db, secret) = with_machine_key();
+        let auth = format!("Bearer {secret}");
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let resp = call(app(&db), method.clone(), Some(&auth)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+            let json: serde_json::Value = serde_json::from_str(&body(resp).await).unwrap();
+            assert_eq!(
+                json,
+                crate::error::error_body(
+                    ROLE_NOT_ALLOWED,
+                    "The key \"Build PC\" can only read. Use a person key for this."
+                ),
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_key_may_change() {
+        let (db, secret) = with_key("iPhone");
+        let auth = format!("Bearer {secret}");
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let resp = call(app(&db), method.clone(), Some(&auth)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+            assert_eq!(body(resp).await, "changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_had_a_key_lets_every_change_in() {
+        let (db, _conn) = TestDb::open();
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let resp = call(app(&db), method.clone(), None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        }
     }
 
     #[test]

@@ -43,22 +43,28 @@ use crate::tailscale::url_host;
 pub(crate) enum CallRefusal {
     /// The server has had a key, and the request doesn't bring one in use.
     NoKey,
-    /// A change from another machine.
+    /// A change from another machine, on a server without a key.
     NotLocal,
 }
 
 pub(crate) const NOT_LOCAL_MESSAGE: &str = "a pool change is only permitted from localhost";
 
-/// Who may see and change the pools and their assignments: the holder of a key in use, once the
-/// server has had a key ([`KeyCheck`]), and a change only from this machine. A proxy here, such as
-/// `tailscale serve`, counts as this machine.
+const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server key, a queue change is only \
+    permitted from localhost; make one with `conductor server key create <name>`";
+
+/// Who may see and change the pools, their assignments and the queue: the holder of a key in use,
+/// from any machine, once the server has had a key ([`KeyCheck`]). On a server that never had a
+/// key a change comes only from this machine: otherwise anyone who can reach the server could
+/// make it. A proxy here, such as `tailscale serve`, counts as this machine.
 pub(crate) fn may_call(
     extensions: &Extensions,
     is_read: bool,
     caller: &Access,
 ) -> Result<(), CallRefusal> {
-    if *caller == Access::Refused {
-        return Err(CallRefusal::NoKey);
+    match caller {
+        Access::Refused => return Err(CallRefusal::NoKey),
+        Access::Key(_) => return Ok(()),
+        Access::Open => {}
     }
     let peer = extensions.get::<ConnectInfo<SocketAddr>>();
     if !is_read && !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
@@ -67,23 +73,9 @@ pub(crate) fn may_call(
     Ok(())
 }
 
-const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server key, a queue change is only \
-    permitted from localhost; make one with `conductor server key create <name>`";
-
-/// Who may see and change the queue: the holder of a key in use, from any machine. On a server
-/// that never had a key a change comes only from this machine: otherwise anyone who can reach the
-/// server could change the queue.
-fn may_call_queue(
-    extensions: &Extensions,
-    is_read: bool,
-    caller: &Access,
-) -> Result<(), CallRefusal> {
-    let with_key = matches!(caller, Access::Key(_));
-    may_call(extensions, is_read || with_key, caller)
-}
-
-/// Whose rule a [`WebAccess`] applies: [`may_call`] for the pools', [`may_call_queue`] for the
-/// queue's ([`crate::queue_routes`]).
+/// Whose routes a [`WebAccess`] guards, which picks what its refusal of a change from another
+/// machine says: the pools' (and their assignments') or the queue's ([`crate::queue_routes`]).
+/// Both follow the one rule of [`may_call`].
 #[derive(Clone, Copy)]
 enum AccessPolicy {
     Pools,
@@ -91,18 +83,6 @@ enum AccessPolicy {
 }
 
 impl AccessPolicy {
-    fn may_call(
-        self,
-        extensions: &Extensions,
-        is_read: bool,
-        caller: &Access,
-    ) -> Result<(), CallRefusal> {
-        match self {
-            AccessPolicy::Pools => may_call(extensions, is_read, caller),
-            AccessPolicy::Queue => may_call_queue(extensions, is_read, caller),
-        }
-    }
-
     fn not_local_message(self) -> &'static str {
         match self {
             AccessPolicy::Pools => NOT_LOCAL_MESSAGE,
@@ -141,7 +121,7 @@ impl WebAccess {
         is_read: bool,
     ) -> Result<(), CallRefusal> {
         let caller = self.keys.caller_of(headers, extensions);
-        self.policy.may_call(extensions, is_read, &caller)
+        may_call(extensions, is_read, &caller)
     }
 
     /// What a [`CallRefusal::NotLocal`] says.

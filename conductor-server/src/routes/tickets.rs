@@ -20,6 +20,7 @@ use crate::routes::queue::check;
 use crate::state::{on_database, AppState};
 
 /// The path of the sync.
+#[cfg(test)]
 pub(crate) const SYNC: &str = "/api/tickets/sync";
 
 /// The sync, which needs a key in use once the server has had one (`keys`), by the rule of the
