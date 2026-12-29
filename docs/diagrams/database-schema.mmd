@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (122 migrations)
+%% Entity-relationship diagram for conductor.db (123 migrations)
 erDiagram
 
     _conductor_meta {
@@ -302,6 +302,16 @@ erDiagram
         int version PK
         text description
         text applied_at
+    }
+
+    server_keys {
+        text id PK
+        text name
+        text role
+        text digest
+        text created_at
+        text last_used_at
+        text revoked_at
     }
 
     step_delay_reports {

@@ -14,6 +14,7 @@ Commands:
   status     Show whether the launchd agent is installed and running, its address, build and log
   restart    Restart the launchd agent, and wait up to 30 seconds until the new server answers /health. When it doesn't, this fails with the end of its log
   token      Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first use. The server requires it as a bearer token on every route but /health
+  key        Make, list and revoke the server's named keys: one for each device or machine
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -128,4 +129,82 @@ Options:
 
   -h, --help
           Print help
+```
+
+## conductor server key
+
+```text
+Make, list and revoke the server's named keys: one for each device or machine
+
+A `person` key may do everything, a `machine` key only read. Only a key's SHA-256 digest is stored. The server doesn't check the keys yet: the token still guards it.
+
+Usage: conductor server key <COMMAND>
+
+Commands:
+  create  Make a key and print it once
+  list    List every key, the revoked ones too, with its id, name, role and times
+  revoke  Revoke the key in use with this name
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server key create
+
+```text
+Make a key and print it once
+
+The key alone goes to stdout, so `conductor server key create iPhone | pbcopy` keeps it off the screen; the words go to stderr. It isn't shown again. A name is unique among the keys in use, and the first key in use must be a person key. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
+
+Usage: conductor server key create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          The key's name, for the device or machine it is for
+
+Options:
+      --role <ROLE>
+          What the key may do: person (everything) or machine (only read)
+
+          [default: person]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server key list
+
+```text
+List every key, the revoked ones too, with its id, name, role and times
+
+Never shows a key or a digest. Two keys that had the same name are told apart by their id. A last use is written at most once an hour, so it can be an hour old.
+
+Usage: conductor server key list [OPTIONS]
+
+Options:
+      --json
+          Print `{ "keys": [...] }`; `last_used_at` is null for a key never used, `revoked_at` null for a key in use
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor server key revoke
+
+```text
+Revoke the key in use with this name
+
+The row stays, with the time it was revoked, and its name can be used for a new key. Refused in an agent's shell (CLAUDECODE=1), with exit 74.
+
+Usage: conductor server key revoke <NAME>
+
+Arguments:
+  <NAME>
+          The name of the key in use
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
 ```

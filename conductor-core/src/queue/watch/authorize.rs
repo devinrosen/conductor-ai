@@ -39,6 +39,10 @@ pub enum AgentAction {
     /// `queue branch-suites --accept` (#4491): lifting the hold of a base branch whose device
     /// suites failed, without a pass. Only a person decides that.
     BranchSuitesAccept,
+    /// `server key create` (#4533): making a key for the API server. Only a person does that.
+    ServerKeyCreate,
+    /// `server key revoke` (#4533): revoking a key of the API server. Only a person does that.
+    ServerKeyRevoke,
 }
 
 impl AgentAction {
@@ -53,6 +57,8 @@ impl AgentAction {
             AgentAction::Gate(_) => "answering a gate",
             AgentAction::SetMode => "queue watch-mode",
             AgentAction::BranchSuitesAccept => "queue branch-suites --accept",
+            AgentAction::ServerKeyCreate => "server key create",
+            AgentAction::ServerKeyRevoke => "server key revoke",
         }
     }
 
@@ -80,12 +86,26 @@ impl AgentAction {
         }
     }
 
+    /// Whether the action is one only a person takes, whatever the mode and the policy say.
+    /// Exhaustive, so a new action has to say which it is.
+    fn is_person_only(&self) -> bool {
+        match self {
+            AgentAction::StartAnyway
+            | AgentAction::SetMode
+            | AgentAction::BranchSuitesAccept
+            | AgentAction::ServerKeyCreate
+            | AgentAction::ServerKeyRevoke => true,
+            AgentAction::Recheck
+            | AgentAction::Retry
+            | AgentAction::Fixing { .. }
+            | AgentAction::SignOff
+            | AgentAction::Gate(_) => false,
+        }
+    }
+
     /// Whether only a person may take it, whatever the mode and the policy say.
     fn is_persons(&self) -> bool {
-        matches!(
-            self,
-            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept
-        ) || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
+        self.is_person_only() || matches!(self, AgentAction::Gate(ask) if ask.is_persons())
     }
 
     /// The key that refuses it under `limits`, or `None` when they allow it.
@@ -111,9 +131,13 @@ impl AgentAction {
                     .collect();
                 (!missing.is_empty() || kinds.is_empty()).then(|| "answer_gates".to_string())
             }
-            AgentAction::StartAnyway | AgentAction::SetMode | AgentAction::BranchSuitesAccept => {
-                Some("person".to_string())
-            }
+            // The person-only actions (see `is_person_only`). Named, not `_`, so a new action
+            // has to get a limit decision here instead of being allowed by default.
+            AgentAction::StartAnyway
+            | AgentAction::SetMode
+            | AgentAction::BranchSuitesAccept
+            | AgentAction::ServerKeyCreate
+            | AgentAction::ServerKeyRevoke => Some("person".to_string()),
         }
     }
 
