@@ -357,10 +357,12 @@ pub(super) struct HostState {
     /// that unchanged heads are never tried again. A poll keeps only the pairs whose heads the
     /// poll before it read.
     trials: HashMap<(String, String), Trial>,
-    /// Each item's PR head, by item id, kept across polls while what it was read from (the item's
-    /// state and its worktree's branch) is unchanged, so that a poll with unchanged
-    /// heads runs no git command. `None` when it has none.
-    heads: HashMap<String, (HeadStamp, Option<String>)>,
+    /// Each item's PR head that was read, by item id, kept across polls while what it was read
+    /// from (the item's state and its worktree's branch) is unchanged and it is younger than
+    /// [`HEAD_REFRESH_EVERY`], so that most polls run no git command. A push to the branch moves
+    /// the head without changing either, so the age bounds how long an old head is used. Only a
+    /// head that was read is kept: a failed or empty read is tried again at the next poll.
+    heads: HashMap<String, (HeadStamp, String)>,
     /// The items whose PR head this poll used, so the trials of heads no poll uses are dropped.
     heads_used: HashSet<String>,
     /// The items whose missing PR head was logged, so that one that lasts is logged once.
@@ -373,12 +375,24 @@ pub(super) struct HostState {
     trial_warnings: usize,
 }
 
-/// What a PR head was read from: the item's state and its worktree's branch. A
-/// head read from the same stamp is still the head.
+/// How long a PR head that was read is used before it is read again, because a push to the
+/// branch moves it without any change the queue sees.
+pub(super) const HEAD_REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a PR head was read from: the item's state and its worktree's branch, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeadStamp {
     state: QueueState,
-    branch: Option<String>,
+    branch: String,
+    read_at: DateTime<Utc>,
+}
+
+impl HeadStamp {
+    /// Whether a head read under `self` is still the head of `view` on `branch` at `now`.
+    fn holds(&self, view: &QueueItem, branch: &str, now: DateTime<Utc>) -> bool {
+        let every = chrono::Duration::seconds(HEAD_REFRESH_EVERY.as_secs() as i64);
+        self.state == view.state && self.branch == branch && now - self.read_at < every
+    }
 }
 
 /// What a trial merge of two PR heads found (#4587). One that failed holds nothing, and is
@@ -806,7 +820,7 @@ impl ConductorQueueHost {
                 .heads
                 .iter()
                 .filter(|(id, _)| used.contains(*id))
-                .filter_map(|(_, (_, head))| head.clone())
+                .map(|(_, (_, head))| head.clone())
                 .collect();
             state.heads.retain(|id, _| used.contains(id));
             state
@@ -2474,42 +2488,51 @@ impl ConductorQueueHost {
         }
     }
 
-    /// `view`'s PR head: the commit of its worktree's branch, read again only when the item's
-    /// state or its branch changed. `None` when it has none or it can't be read, which is
-    /// logged once while it lasts.
+    /// `view`'s PR head: the commit of its worktree's branch, read again when the item's state
+    /// or its branch changed or the head is [`HEAD_REFRESH_EVERY`] old. `None` when it has none
+    /// or it can't be read, which is logged once while it lasts and tried again at the next
+    /// poll.
     fn pr_head_of(&self, conn: &Connection, repo: &Repo, view: &QueueItem) -> Option<String> {
-        let branch = match view.worktree_id.as_deref() {
-            Some(worktree) => worktree_branch(conn, worktree),
-            None => Ok(None),
-        };
-        let stamp = HeadStamp {
-            state: view.state,
-            branch: branch.as_ref().ok().cloned().flatten(),
-        };
-        {
-            let mut state = self.state();
-            state.heads_used.insert(view.id.clone());
-            if let Some((was, head)) = state.heads.get(&view.id) {
-                if *was == stamp {
-                    return head.clone();
+        let now = self.now();
+        let read = match view.worktree_id.as_deref() {
+            Some(worktree) => worktree_branch(conn, worktree)
+                .map_err(|e| e.to_string())
+                .and_then(|branch| branch.ok_or_else(|| "it has no worktree branch".to_string())),
+            None => Err("it has no worktree branch".to_string()),
+        }
+        .and_then(|branch| {
+            {
+                let mut state = self.state();
+                state.heads_used.insert(view.id.clone());
+                if let Some((stamp, head)) = state.heads.get(&view.id) {
+                    if stamp.holds(view, &branch, now) {
+                        return Ok((branch, head.clone(), true));
+                    }
                 }
             }
-        }
-        let read = branch.and_then(|branch| match branch {
-            Some(branch) => self
-                .launcher
-                .pr_head(repo, &branch)
-                .map(|head| head.ok_or_else(|| format!("its branch {branch} has no commit"))),
-            None => Ok(Err("it has no worktree branch".to_string())),
+            match self.launcher.pr_head(repo, &branch) {
+                Ok(Some(head)) => Ok((branch, head, false)),
+                Ok(None) => Err(format!("its branch {branch} has no commit")),
+                Err(e) => Err(e.to_string()),
+            }
         });
-        let (head, why) = match read {
-            Ok(Ok(head)) => (Some(head), None),
-            Ok(Err(why)) => (None, Some(why)),
-            Err(e) => (None, Some(e.to_string())),
-        };
         let mut state = self.state();
-        match why {
-            Some(why) => {
+        state.heads_used.insert(view.id.clone());
+        match read {
+            Ok((branch, head, cached)) => {
+                state.headless_logged.remove(&view.id);
+                if !cached {
+                    let stamp = HeadStamp {
+                        state: view.state,
+                        branch,
+                        read_at: now,
+                    };
+                    state.heads.insert(view.id.clone(), (stamp, head.clone()));
+                }
+                Some(head)
+            }
+            Err(why) => {
+                state.heads.remove(&view.id);
                 if state.headless_logged.insert(view.id.clone()) {
                     tracing::warn!(
                         "queue: no PR head of {} to try a merge with ({why}); it makes nothing \
@@ -2517,13 +2540,9 @@ impl ConductorQueueHost {
                         view.label()
                     );
                 }
-            }
-            None => {
-                state.headless_logged.remove(&view.id);
+                None
             }
         }
-        state.heads.insert(view.id.clone(), (stamp, head.clone()));
-        head
     }
 
     /// What the trial merge of `view`'s head `own` with `other`'s head `theirs` found, tried only
