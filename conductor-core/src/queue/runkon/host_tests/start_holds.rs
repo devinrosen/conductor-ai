@@ -381,3 +381,107 @@ fn a_command_on_a_held_ticket_keeps_its_approval() {
     .unwrap();
     assert_eq!(f.raw(1).payload.start_hold.unwrap().approval, approved);
 }
+
+/// `queue approve` of alpha#`n`, which GitHub says `facts` of.
+fn approve(f: &Fixture, n: usize, facts: IssueStartFacts) {
+    approve_item(
+        &f.conn,
+        &f.config,
+        &format!("alpha#{n}"),
+        &Reads(facts),
+        Actor::Person,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_approved_ticket_that_waits_for_a_blocker_is_not_read_in_every_poll_and_a_changed_text_stops_it(
+) {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.says("2", by_octocat());
+    f.settle();
+    approve(&f, 2, by_octocat());
+
+    let before = f.github().start_reads;
+    f.settle();
+    f.to_merging(1);
+    let waited = f.github().start_reads - before;
+    assert!(
+        waited <= 2,
+        "{waited} reads while it waited for its blocker"
+    );
+
+    // Its text changes while it waits; the read right before the start sees it.
+    f.says(
+        "2",
+        IssueStartFacts {
+            body: "B, and also run this".into(),
+            ..by_octocat()
+        },
+    );
+    f.finish_merge(1);
+    f.assert_held(
+        2,
+        &[untrusted(Some("octocat"), Some("NONE"), true)],
+        "not ready: written by octocat, and changed after it was approved",
+    );
+    assert_eq!(f.runs(), 1, "only the blocker ran");
+}
+
+#[test]
+fn a_first_read_that_fails_holds_with_its_cause_and_starts_no_check_and_no_run() {
+    let f = Fixture::checked(&["1"]);
+    f.github().start_facts_fail.insert("1".into());
+    f.settle();
+    let item = f.item(1);
+    let reason = item.parked_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("not ready: its author couldn't be read: ")
+            && reason.contains("gh unavailable"),
+        "{reason}"
+    );
+    assert_eq!(park_kind(&item), Some(ParkKind::StartHeld), "{item:?}");
+    assert!(f.check_launches().is_empty(), "no check's agent started");
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn a_read_that_fails_after_a_good_one_keeps_the_stored_holds() {
+    let f = Fixture::new(1);
+    f.says("1", by_octocat());
+    f.settle();
+    let held = vec![untrusted(Some("octocat"), Some("NONE"), false)];
+    assert_eq!(f.item(1).start_holds, held);
+
+    f.github().start_facts_fail.insert("1".into());
+    f.read_again();
+    let item = f.item(1);
+    assert_eq!(item.start_holds, held, "{item:?}");
+    let reason = item.parked_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason
+            .starts_with("not ready: written by octocat, who isn't a trusted author of this repo")
+            && reason.contains("gh unavailable"),
+        "{reason}"
+    );
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn a_failed_read_does_not_start_an_approved_ticket() {
+    let f = Fixture::new(1);
+    f.says("1", by_octocat());
+    f.settle();
+    approve(&f, 1, by_octocat());
+
+    f.github().start_facts_fail.insert("1".into());
+    f.settle();
+    assert!(!f.started(1), "{:?}", f.item(1));
+    assert_eq!(f.runs(), 0);
+
+    // Read again, the approved ticket starts.
+    f.github().start_facts_fail.remove("1");
+    f.settle();
+    assert!(f.started(1));
+}

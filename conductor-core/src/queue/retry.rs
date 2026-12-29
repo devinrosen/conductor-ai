@@ -1245,16 +1245,15 @@ pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
 
 /// What ends the start hold of `item` (#4600), in words, for a refusal.
 pub(super) fn start_hold_next(label: &str, item: &QueueItem) -> String {
-    if super::start_hold::has_triage(&item.start_holds) {
-        format!(
-            "take the label off once you have read it: `{}`",
-            super::start_hold::triage_command(&item.ticket_source_id)
-        )
-    } else {
-        format!(
-            "start it once you have read it: `{}`",
-            super::start_hold::approve_command(label)
-        )
+    use super::start_hold::HoldEnd;
+    match super::start_hold::hold_end(label, &item.ticket_source_id, &item.start_holds) {
+        Some(HoldEnd::TakeLabelOff(command)) => {
+            format!("take the label off once you have read it: `{command}`")
+        }
+        Some(HoldEnd::Approve(command)) => {
+            format!("start it once you have read it: `{command}`")
+        }
+        None => String::new(),
     }
 }
 

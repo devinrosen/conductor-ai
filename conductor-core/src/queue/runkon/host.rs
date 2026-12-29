@@ -2652,9 +2652,9 @@ impl ConductorQueueHost {
     /// its check or its ticket run. Its labels and author are read every [`READINESS_EVERY`]
     /// while it waits, and every [`CHECK_REFRESH_EVERY`], or when a sync saw the ticket, while it
     /// is held, at most [`MAX_START_READS_PER_TICK`] tickets per poll: one past that waits for
-    /// the next poll, as an unread ticket never starts. A ticket a person approved is read again
-    /// in the poll that would start it, so that the approval is checked against the text of that
-    /// moment. The holds found are written to the payload when they change.
+    /// the next poll, as an unread ticket never starts. With `fresh`, the kept read is skipped:
+    /// the gate asks so for a ticket a person approved once nothing else keeps it, so that the
+    /// approval is checked against the text of that moment. The holds found are written to the payload when they change.
     ///
     /// The issue is read with the REST call of [`MergeLookup::issue_start_facts`] and not with
     /// the ready check's `gh issue view`, which has no `authorAssociation`; the check's own read
@@ -2669,6 +2669,7 @@ impl ConductorQueueHost {
         item: &RunkonItem,
         view: &QueueItem,
         now: DateTime<Utc>,
+        fresh: bool,
     ) -> HostResult<Option<String>> {
         if item.is_parked() || !before_start(item) {
             return Ok(None);
@@ -2698,12 +2699,10 @@ impl ConductorQueueHost {
             .state()
             .start_reads
             .get(&item.id)
-            .filter(|read| read.synced == synced && now - read.at < every)
-            .map(|read| (self.judge_start_read(read, stored, approval), read.at))
-            // The approval is for the text of the moment it starts: a ticket it would let
-            // start is read once more in this poll.
-            .filter(|(judged, at)| !(judged.holds.is_empty() && approval.is_some() && *at < now))
-            .map(|(judged, _)| judged);
+            // `fresh`: the approval is for the text of the moment the ticket starts, so the
+            // kept read isn't used.
+            .filter(|read| !fresh && read.synced == synced && now - read.at < every)
+            .map(|read| self.judge_start_read(read, stored, approval));
         let judged = match kept {
             Some(judged) => judged,
             None => {
@@ -2943,7 +2942,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         // A ticket nobody has read, or by an untrusted author (#4600): neither its check's agent
         // nor its ticket run starts, and it takes no place and no usage admission.
         if matches!(phase.name.as_str(), CHECK_PHASE | RUN_PHASE) {
-            if let Some(reason) = self.start_held(&conn, item, &view, now)? {
+            if let Some(reason) = self.start_held(&conn, item, &view, now, false)? {
                 return Ok(StartGate::NotYet { reason });
             }
         }
@@ -2981,6 +2980,21 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 None => self.merge_waits(&conn, &snapshot, item, &view, now)?,
                 waits => waits,
             },
+        };
+        // Nothing else keeps it: a ticket a person approved is read once more, so that the
+        // approval is checked against the text of the moment it starts. While it waits, the
+        // kept read counts as for any other ticket.
+        let wait = match wait {
+            None if matches!(phase.name.as_str(), CHECK_PHASE | RUN_PHASE)
+                && item
+                    .payload
+                    .start_hold
+                    .as_ref()
+                    .is_some_and(|r| r.approval.is_some()) =>
+            {
+                self.start_held(&conn, item, &view, now, true)?
+            }
+            wait => wait,
         };
         Ok(match wait {
             Some(reason) => StartGate::NotYet { reason },

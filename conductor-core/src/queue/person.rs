@@ -121,24 +121,27 @@ pub fn person_request(
         // Held before it starts (#4600): a person takes the label off, or starts a ticket by an
         // untrusted author once they read it.
         ParkKind::StartHeld => {
-            let action = if super::start_hold::has_triage(&item.start_holds) {
-                RequestAction {
+            use super::start_hold::HoldEnd;
+            let end =
+                super::start_hold::hold_end(&label, &item.ticket_source_id, &item.start_holds);
+            let action = match end {
+                Some(HoldEnd::TakeLabelOff(command)) => RequestAction {
                     action: ActionKind::AnswerOnTicket {
                         url: item.ticket_url.clone(),
                     },
-                    does: format!(
-                        "Read the ticket, then take the label off: `{}`.",
-                        super::start_hold::triage_command(&item.ticket_source_id)
-                    ),
-                }
-            } else {
-                RequestAction {
+                    does: format!("Read the ticket, then take the label off: `{command}`."),
+                },
+                Some(HoldEnd::Approve(command)) => RequestAction {
+                    action: ActionKind::StartAnyway,
+                    does: format!("Starts the ticket once you have read it: `{command}`."),
+                },
+                None => RequestAction {
                     action: ActionKind::StartAnyway,
                     does: format!(
                         "Starts the ticket once you have read it: `{}`.",
                         super::start_hold::approve_command(&label)
                     ),
-                }
+                },
             };
             (PersonRequestKind::NotReady, vec![action], None)
         }

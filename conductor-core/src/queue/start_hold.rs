@@ -242,13 +242,36 @@ pub fn add_note(label: &str, reason: &str) -> String {
     format!("{label} will be held: {reason}")
 }
 
+/// How a person ends the first of `holds`, with the command that does it. The one place that
+/// chooses it: callers only word what they say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldEnd {
+    /// Take the label `needs-triage` off the issue.
+    TakeLabelOff(String),
+    /// Start the ticket with `queue approve`.
+    Approve(String),
+}
+
+impl HoldEnd {
+    /// The command to run.
+    pub fn command(&self) -> &str {
+        match self {
+            HoldEnd::TakeLabelOff(c) | HoldEnd::Approve(c) => c,
+        }
+    }
+}
+
+/// How a person ends the hold of the ticket `label` (`<repo>#<n>`, issue `number`).
+pub fn hold_end(label: &str, number: &str, holds: &[TicketHold]) -> Option<HoldEnd> {
+    Some(match holds.first()? {
+        TicketHold::NeedsTriage => HoldEnd::TakeLabelOff(triage_command(number)),
+        TicketHold::UntrustedAuthor { .. } => HoldEnd::Approve(approve_command(label)),
+    })
+}
+
 /// What a person runs to end the hold of the ticket `label` (`<repo>#<n>`, issue `number`).
 pub fn next_command(label: &str, number: &str, holds: &[TicketHold]) -> Option<String> {
-    let first = holds.first()?;
-    Some(match first {
-        TicketHold::NeedsTriage => triage_command(number),
-        TicketHold::UntrustedAuthor { .. } => approve_command(label),
-    })
+    hold_end(label, number, holds).map(|end| end.command().to_string())
 }
 
 /// The command a person runs to start the ticket `label` (`<repo>#<n>`) with `queue approve`.
@@ -302,6 +325,19 @@ mod tests {
             next_command("alpha#2", "2", &[untrusted(Some("o"), None, false)]).as_deref(),
             Some("conductor queue approve alpha#2")
         );
+    }
+
+    #[test]
+    fn the_end_of_a_hold_is_chosen_once() {
+        assert_eq!(
+            hold_end("alpha#2", "2", &[TicketHold::NeedsTriage]),
+            Some(HoldEnd::TakeLabelOff(triage_command("2")))
+        );
+        assert_eq!(
+            hold_end("alpha#2", "2", &[untrusted(Some("o"), None, false)]),
+            Some(HoldEnd::Approve("conductor queue approve alpha#2".into()))
+        );
+        assert_eq!(hold_end("alpha#2", "2", &[]), None);
     }
 
     #[test]
