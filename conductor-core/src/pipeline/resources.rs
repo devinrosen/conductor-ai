@@ -787,11 +787,19 @@ mod tests {
             let waits = format!(
                 "script {step} {{ run = \"a.sh\" env = {{ PART = \"checks\" SPLIT = \"wait\" }} }}"
             );
-            assert_eq!(pool_in(&def(&waits), &base, step), "", "{step} with SPLIT = wait");
+            assert_eq!(
+                pool_in(&def(&waits), &base, step),
+                "",
+                "{step} with SPLIT = wait"
+            );
             let runs = format!(
                 "script {step} {{ run = \"a.sh\" env = {{ PART = \"checks\" SPLIT = \"run\" }} }}"
             );
-            assert_eq!(pool_in(&def(&runs), &base, step), COMPUTE_POOL, "{step} with SPLIT = run");
+            assert_eq!(
+                pool_in(&def(&runs), &base, step),
+                COMPUTE_POOL,
+                "{step} with SPLIT = run"
+            );
         }
         // Another step with SPLIT = "run" isn't one of them.
         let other = def("script my-checks { run = \"a.sh\" env = { SPLIT = \"run\" } }");
@@ -823,13 +831,22 @@ mod tests {
         ] {
             assert_eq!(pool_in(def, &table, step), pool, "{step}");
         }
-        assert_eq!(pool_in(&def(UNSPLIT_APPROVAL_CHECKS), &table, "approval-checks"), "a");
-        assert_eq!(pool_in(&def(UNSPLIT_MERGED_CHECKS), &table, "merged-checks"), "b");
+        assert_eq!(
+            pool_in(&def(UNSPLIT_APPROVAL_CHECKS), &table, "approval-checks"),
+            "a"
+        );
+        assert_eq!(
+            pool_in(&def(UNSPLIT_MERGED_CHECKS), &table, "merged-checks"),
+            "b"
+        );
 
         let own = def(
             "script approval-checks { run = \"a.sh\" resource = \"x\" env = { SPLIT = \"run\" } }",
         );
-        assert_eq!(pool_in(&own, &base_step_resources(), "approval-checks"), "x");
+        assert_eq!(
+            pool_in(&own, &base_step_resources(), "approval-checks"),
+            "x"
+        );
         assert_eq!(pool_in(&own, &table, "approval-checks"), "x");
     }
 
@@ -894,7 +911,12 @@ mod tests {
                     .iter()
                     .find(|(wf, name, _)| *wf == def.name && *name == step.name);
                 if let Some((_, _, reason)) = excepted {
-                    assert!(!reason.trim().is_empty(), "{}: {}: no reason", def.name, step.name);
+                    assert!(
+                        !reason.trim().is_empty(),
+                        "{}: {}: no reason",
+                        def.name,
+                        step.name
+                    );
                     used.insert((def.name.clone(), step.name.clone()));
                 } else {
                     assert!(

@@ -791,7 +791,10 @@ fn with_every_check_covered_approval_checks_is_skipped() {
     );
     assert!(!steps.contains(&"approval-checks".to_string()), "{steps:?}");
     assert!(steps.contains(&"approval-outcome".to_string()), "{steps:?}");
-    assert_eq!(it.lines("env"), ["checks:wait m3rg3d 4pprov3d", "outcome m3rg3d"]);
+    assert_eq!(
+        it.lines("env"),
+        ["checks:wait m3rg3d 4pprov3d", "outcome m3rg3d"]
+    );
 }
 
 /// A check left to run (#4617): it runs once, in approval-checks, with the wait's evidence.
@@ -802,7 +805,13 @@ fn a_check_left_runs_once_in_approval_checks_with_the_waits_evidence() {
     assert_run_completed(&it, &run);
     assert_eq!(
         it.log(),
-        ["base-in", "wait", "checks:wait", "checks:run", "device-pending"]
+        [
+            "base-in",
+            "wait",
+            "checks:wait",
+            "checks:run",
+            "device-pending"
+        ]
     );
     assert_eq!(
         it.lines("env"),
@@ -823,17 +832,36 @@ fn a_resume_goes_on_from_wait_for_approval_results_or_approval_checks() {
         (
             12,
             "fail-once-wait",
-            ["base-in", "wait", "checks:wait", "checks:wait", "checks:run", "device-pending"],
+            [
+                "base-in",
+                "wait",
+                "checks:wait",
+                "checks:wait",
+                "checks:run",
+                "device-pending",
+            ],
         ),
         (
             13,
             "fail-once-run",
-            ["base-in", "wait", "checks:wait", "checks:run", "checks:run", "device-pending"],
+            [
+                "base-in",
+                "wait",
+                "checks:wait",
+                "checks:run",
+                "checks:run",
+                "device-pending",
+            ],
         ),
     ] {
         let it = iterate(&format!("7.7.{n}"), &["base-moved", stop]);
         let run = it.run_ci_at_approval(None);
-        assert_eq!(run.status, WorkflowRunStatus::Stopped, "{stop}: {:?}", it.log());
+        assert_eq!(
+            run.status,
+            WorkflowRunStatus::Stopped,
+            "{stop}: {:?}",
+            it.log()
+        );
         let resumed = it.resume(&run.id);
         assert_run_completed(&it, &resumed);
         assert_eq!(it.log(), want, "{stop}");
@@ -864,7 +892,10 @@ fn a_run_of_ci_at_approval_created_before_the_split_finishes_with_its_stored_def
         it.log(),
         ["base-in", "wait", "checks:", "checks:", "device-pending"]
     );
-    assert_eq!(it.lines("env"), ["checks: m3rg3d 4pprov3d", "outcome m3rg3d"]);
+    assert_eq!(
+        it.lines("env"),
+        ["checks: m3rg3d 4pprov3d", "outcome m3rg3d"]
+    );
     let steps = it.completed(&resumed.id);
     assert!(
         !steps.contains(&"wait-for-approval-results".to_string()),

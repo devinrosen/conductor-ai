@@ -1098,7 +1098,11 @@ fn the_approval_section_comes_from_the_checks_step_after_a_hand_over() {
             "ci_evidence": json!({"head": TESTED}).to_string(),
         })),
     );
-    let split = [quick.clone(), hand_over.clone(), approval(TESTED, json!([]))];
+    let split = [
+        quick.clone(),
+        hand_over.clone(),
+        approval(TESTED, json!([])),
+    ];
     assert_eq!(verification_at(&split, Some(TESTED)), unsplit);
     // A hand-over whose checks failed says nothing about the commit: the quick check stays.
     let failed = [quick, hand_over, approval(TESTED, json!(["suites_failed"]))];

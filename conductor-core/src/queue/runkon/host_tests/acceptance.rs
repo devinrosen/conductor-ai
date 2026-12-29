@@ -1803,9 +1803,21 @@ fn a_run_waits_for_ci_in_external_and_runs_its_checks_in_compute() {
     w.settle();
     let run = w.run_of(&id);
     for (wf, wait, checks) in [
-        ("prepare-merge", "wait-for-acceptance-checks", "acceptance-checks"),
-        ("reverify-acceptance-fix", "wait-for-fixed-checks", "fixed-checks"),
-        ("ci-at-approval", "wait-for-approval-results", "approval-checks"),
+        (
+            "prepare-merge",
+            "wait-for-acceptance-checks",
+            "acceptance-checks",
+        ),
+        (
+            "reverify-acceptance-fix",
+            "wait-for-fixed-checks",
+            "fixed-checks",
+        ),
+        (
+            "ci-at-approval",
+            "wait-for-approval-results",
+            "approval-checks",
+        ),
         ("merge-prepared", "wait-for-merged-results", "merged-checks"),
     ] {
         let wait_pool = base_pool_of(wf, wait);
