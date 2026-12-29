@@ -5492,6 +5492,58 @@ fn workflow_validate_lists_old_setting_names_and_exits_0() {
         .stdout(predicate::str::contains("Old setting names").not());
 }
 
+/// A verify.toml with the old name of `[flaky] budget` and a bare-number `timeout` (#4606).
+const OLD_DURATION_NAMES: &str = "[flaky]\nbudget_secs = 120\n[stages]\ntimeout = 1800\n";
+
+/// `pipeline drift` lists `[flaky] budget_secs` with its new name, `[flaky] budget`, and exits 0
+/// (#4606). A bare number in `timeout` is no old name, so it isn't listed.
+#[test]
+fn pipeline_drift_lists_flaky_budget_secs_and_exits_0() {
+    let dir = repo_with_setting_names("8.2.5", "", OLD_DURATION_NAMES);
+    let drift = |json: bool| {
+        let mut args = vec!["pipeline", "drift"];
+        if json {
+            args.push("--json");
+        }
+        let out = conductor_cmd(dir.path())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = drift(false);
+    assert!(text.contains("Old setting names (1)"), "{text}");
+    assert!(
+        text.contains(".conductor/verify.toml: `[flaky] budget_secs` → `[flaky] budget`"),
+        "{text}"
+    );
+    assert!(!text.contains("`[stages] timeout`"), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&drift(true)).unwrap();
+    assert_eq!(v["drift"], false);
+    let names = v["old_setting_names"].as_array().unwrap();
+    assert_eq!(names.len(), 1, "{v}");
+    assert_eq!(names[0]["file"], ".conductor/verify.toml");
+    assert_eq!(names[0]["old"], "`[flaky] budget_secs`");
+    assert_eq!(names[0]["new"], "`[flaky] budget`");
+}
+
+/// `workflow validate` lists `[flaky] budget_secs` as the old name of `[flaky] budget`, as
+/// information, and still passes (#4606). A bare number in `timeout` isn't listed.
+#[test]
+fn workflow_validate_lists_flaky_budget_secs_and_exits_0() {
+    let dir = repo_with_setting_names("8.2.6", "", OLD_DURATION_NAMES);
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["--all"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "i info: .conductor/verify.toml: `[flaky] budget_secs` is the old name of `[flaky] budget`",
+        ))
+        .stdout(predicate::str::contains("`[stages] timeout`").not());
+}
+
 /// conductor-ai's own pipeline files under `.conductor/`, except `tests/` and the paths the
 /// base excludes (`pipeline/base.toml`): what a released base contains.
 fn real_base_files() -> Vec<(String, String)> {

@@ -1553,6 +1553,12 @@ fn an_old_and_a_new_name_together_are_refused_naming_both() {
 fn every_verify_rename_of_the_table_is_read_by_the_parser() {
     use crate::pipeline::setting_names::{SettingsFile, RENAMES};
     for r in RENAMES.iter().filter(|r| r.file == SettingsFile::Verify) {
+        // `[flaky] budget_secs` is a number and `budget` a duration string, so the two names
+        // take different forms; `flaky_budget_and_its_old_name_budget_secs_give_the_same_result`
+        // covers that pair.
+        if r.old == "budget_secs" {
+            continue;
+        }
         let text = |key: &str, value: &str| {
             let line = format!("{key} = \"{value}\"");
             match r.table {
@@ -2000,9 +2006,9 @@ fn stages_order_must_name_each_stage_once() {
     rejects(
         "[stages]\ntimeout = 0\n",
         Some(2),
-        "`timeout` must be a whole number from 1 to 86400",
+        "`timeout` must be a duration from \"1s\" to \"24h\"",
     );
-    rejects("[stages]\ntimeout = \"60\"\n", Some(2), "(unquoted)");
+    rejects("[stages]\ntimeout = \"60\"\n", Some(2), "such as \"30m\"");
     rejects(
         "[stages]\nfoo = 1\n",
         Some(2),
@@ -2040,8 +2046,156 @@ fn flaky_settings_parse_and_check_their_ranges() {
     rejects(
         "[flaky]\nbudget = 1\n",
         Some(2),
-        "unknown key `budget` in [flaky]",
+        "`budget` must be a duration from \"0s\" to \"24h\"",
     );
+    rejects(
+        "[flaky]\nbudget_s = 1\n",
+        Some(2),
+        "unknown key `budget_s` in [flaky]",
+    );
+}
+
+// --- #4606: one way to write a duration ------------------------------------------------------
+
+#[test]
+fn flaky_budget_and_its_old_name_budget_secs_give_the_same_result() {
+    for (old, new) in [
+        ("budget_secs = 30", "budget = \"30s\""),
+        ("budget_secs = 120", "budget = \"2m\""),
+        ("budget_secs = 0", "budget = \"0s\""),
+        ("budget_secs = 86400", "budget = \"24h\""),
+    ] {
+        let a = ok(&format!("[flaky]\nreruns = 3\n{old}\n"));
+        let b = ok(&format!("[flaky]\nreruns = 3\n{new}\n"));
+        assert_eq!(a.flaky, b.flaky, "{old} / {new}");
+    }
+    assert_eq!(ok("[flaky]\nbudget = \"30s\"\n").flaky.budget_secs, 30);
+    assert_eq!(ok("[flaky]\nbudget = \"0s\"\n").flaky.budget_secs, 0);
+}
+
+#[test]
+fn flaky_budget_takes_only_a_duration_in_its_range() {
+    for bad in [
+        "budget = \"25h\"",
+        "budget = 120",
+        "budget = \"120\"",
+        "budget = \"2 m\"",
+        "budget = \"1.5h\"",
+        "budget = true",
+    ] {
+        let text = format!("[flaky]\n{bad}\n");
+        rejects(
+            &text,
+            Some(2),
+            "`budget` must be a duration from \"0s\" to \"24h\"",
+        );
+        rejects(&text, Some(2), "such as \"120s\"");
+    }
+    // The old name keeps its own form and range.
+    rejects(
+        "[flaky]\nbudget_secs = \"120s\"\n",
+        Some(2),
+        "`budget_secs` must be a whole number from 0 to 86400",
+    );
+    rejects(
+        "[flaky]\nbudget_secs = 86401\n",
+        Some(2),
+        "`budget_secs` must be a whole number from 0 to 86400",
+    );
+}
+
+#[test]
+fn flaky_budget_under_both_names_is_refused_naming_both() {
+    for (text, line) in [
+        ("[flaky]\nbudget_secs = 120\nbudget = \"2m\"\n", 3),
+        ("[flaky]\nbudget = \"2m\"\nbudget_secs = 120\n", 3),
+    ] {
+        rejects(text, Some(line), "`[flaky] budget_secs`");
+        rejects(text, Some(line), "`[flaky] budget`");
+        rejects(text, Some(line), "keep only `[flaky] budget`");
+    }
+}
+
+#[test]
+fn a_timeout_takes_a_duration_or_a_bare_number_of_seconds() {
+    for t in ["\"30m\"", "\"1800s\"", "1800"] {
+        let c = ok(&format!("[stages]\ntimeout = {t}\n"));
+        assert_eq!(c.stages.timeout, Some(1800), "[stages] timeout = {t}");
+
+        let c = ok(&format!(
+            "[commands]\nbuild = {{ run = \"make\", timeout = {t} }}\n\
+             test = [{{ run = \"make test\", timeout = {t} }}]\n"
+        ));
+        let cmds = c.commands.expect("command mode");
+        assert_eq!(
+            cmds.option("build", 0),
+            (None, Some(1800)),
+            "build timeout = {t}"
+        );
+        assert_eq!(
+            cmds.option("test", 0),
+            (None, Some(1800)),
+            "test timeout = {t}"
+        );
+
+        let c = ok(&format!(
+            "[[test_when]]\npaths = [\"ios/**\"]\nrun = \"x\"\ntimeout = {t}\n"
+        ));
+        assert_eq!(
+            c.test_when[0].timeout,
+            Some(1800),
+            "[[test_when]] timeout = {t}"
+        );
+    }
+    assert_eq!(
+        ok("[stages]\ntimeout = \"1h\"\n").stages.timeout,
+        Some(3600)
+    );
+    assert_eq!(ok("[stages]\ntimeout = \"1s\"\n").stages.timeout, Some(1));
+    assert_eq!(
+        ok("[stages]\ntimeout = \"24h\"\n").stages.timeout,
+        Some(86_400)
+    );
+}
+
+#[test]
+fn an_invalid_timeout_is_refused_showing_a_valid_one() {
+    for t in [
+        "\"0s\"",
+        "\"25h\"",
+        "0",
+        "86401",
+        "-5",
+        "\"30 m\"",
+        "\"1.5h\"",
+        "\"1800\"",
+        "\"30min\"",
+        "true",
+    ] {
+        for (text, line) in [
+            (format!("[stages]\ntimeout = {t}\n"), 2),
+            (
+                format!("[commands]\ntest = [{{ run = \"x\", timeout = {t} }}]\n"),
+                2,
+            ),
+            (
+                format!("[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\ntimeout = {t}\n"),
+                4,
+            ),
+        ] {
+            rejects(
+                &text,
+                Some(line),
+                "`timeout` must be a duration from \"1s\" to \"24h\"",
+            );
+            rejects(&text, Some(line), "such as \"30m\"");
+            rejects(
+                &text,
+                Some(line),
+                "a whole number of seconds from 1 to 86400",
+            );
+        }
+    }
 }
 
 #[test]
@@ -2152,7 +2306,7 @@ fn a_command_table_is_checked() {
     rejects(
         "[commands]\ntest = [{ run = \"x\", timeout = 0 }]\n",
         Some(2),
-        "`timeout` must be a whole number from 1",
+        "`timeout` must be a duration from \"1s\" to \"24h\"",
     );
 }
 

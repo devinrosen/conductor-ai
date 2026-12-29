@@ -973,6 +973,30 @@ assert_eq "pass" "$(flaky_status)" "flaky status"
 assert_eq "1" "$(rerun_calls)" "rerun calls"
 assert_jq '[.checks[] | select(.name == "flaky tests") | .summary][0] | contains("time cap")'
 
+# [flaky] budget (#4606), and its old name budget_secs, set the same time cap in the file.
+for budget in 'budget = "0s"' 'budget_secs = 0'; do
+  case_begin "flaky: [flaky] $budget in verify.toml stops new reruns as VERIFY_RERUN_BUDGET=0 does"
+  REPO_CONFIG="$CONDUCTOR_AI_CONFIG
+
+[flaky]
+$budget"
+  new_repo "$PASSING"
+  commit_file "$repo" conductor-core/src/x.rs "fn helper() {}" base
+  base_on_main
+  commit_file "$repo" conductor-core/src/x.rs "fn helper() {}
+
+#[test]
+fn new_test() {
+    assert!(true);
+}" change
+  run_script verify.sh FEATURE_BASE_BRANCH=main
+  assert_exit 0
+  assert_eq "pass" "$(flaky_status)" "flaky status"
+  assert_eq "1" "$(rerun_calls)" "rerun calls"
+  assert_jq '[.checks[] | select(.name == "flaky tests") | .summary][0] | contains("time cap")'
+  unset REPO_CONFIG
+done
+
 case_begin "flaky: a failing main nextest run skips the reruns"
 new_repo "$PASSING"
 commit_file "$repo" conductor-core/src/x.rs "fn helper() {}" base

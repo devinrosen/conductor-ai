@@ -236,6 +236,32 @@ assert_jq '[.checks[] | .summary] == ["timed out after 1 s", "timed out after 2 
 assert_jq '[.checks[] | .seconds] | all(. < 10)'
 cd / || exit 1
 
+case_begin "config: a timeout written as a duration ends it as the bare number does (#4606)"
+cmd_repo '[commands]
+test = [{ run = "sleep 30", timeout = "1s" }, "sleep 30"]
+
+[stages]
+timeout = "2s"'
+change
+verify VERIFY_STAGE=test
+assert_jq '[.checks[] | .summary] == ["timed out after 1 s", "timed out after 2 s"]'
+assert_jq '[.checks[] | .seconds] | all(. < 10)'
+cd / || exit 1
+
+case_begin "config: a timeout out of range is a config error showing a valid duration (#4606)"
+cmd_repo '[commands]
+test = ["true"]
+
+[stages]
+timeout = "0s"'
+change
+verify
+assert_jq '.passed == false and .checks[0].name == "verify config"'
+assert_context_contains '`timeout` must be a duration from "1s" to "24h"'
+assert_context_contains 'such as "30m"'
+assert_context_contains '.conductor/verify.toml:5'
+cd / || exit 1
+
 case_begin "config: a reader that can't read the output falls back to the exit code, with a note"
 cmd_repo '[commands]
 test = [{ run = "echo nothing useful; exit 1", reader = "cargo" }]'

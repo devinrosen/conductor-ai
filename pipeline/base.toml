@@ -44,6 +44,7 @@ version = "0.48.0"
 # Set to "0.45.0" since the 0.45.0 release: verify.sh passes --passed-suites to conductor pipeline verify in merge-prepared (#4410; with an older conductor verify.sh warns and runs the suites that merged-base-suites passed again).
 # Set to "0.47.0" since the 0.47.0 release: device-on-base.sh calls conductor pipeline device-on-base and verify.sh passes --device-on-base (#4492; with an older conductor the device suites run at the merge as before).
 # Raise it to "0.49.0" with the 0.49.0 release: lib-pr-checks.sh reads [ci] runs_on_prs through lib-setting-names.sh, and a repo on this base may write the new setting names (#4605), which an older conductor's pipeline.toml and verify.toml parsers refuse.
+# Raise it to "0.49.0" with the 0.49.0 release: a repo on this base may write [flaky] budget and a duration string for timeout in verify.toml (#4606), which an older conductor's verify.toml parser refuses.
 min_conductor = "0.47.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
