@@ -853,10 +853,12 @@ mod tests {
             BTreeSet::from(["code", "message", "ids", "error"]),
             "{schema:#}"
         );
-        assert_eq!(schema["properties"]["error"]["deprecated"], true, "{schema:#}");
         assert_eq!(
-            schema["properties"]["ids"]["items"]["$ref"],
-            "#/components/schemas/RefusedId",
+            schema["properties"]["error"]["deprecated"], true,
+            "{schema:#}"
+        );
+        assert_eq!(
+            schema["properties"]["ids"]["items"]["$ref"], "#/components/schemas/RefusedId",
             "{schema:#}"
         );
         assert_ne!(schema["properties"]["code"]["deprecated"], true);

@@ -4045,7 +4045,10 @@ async fn a_push_device_body_that_cant_be_read_is_a_422() {
     assert_eq!(resp.status(), 422);
     let body: Value = resp.json().await.unwrap();
     let message = body["message"].as_str().unwrap_or_default();
-    assert!(message.starts_with("Failed to parse the request body as JSON"), "{body}");
+    assert!(
+        message.starts_with("Failed to parse the request body as JSON"),
+        "{body}"
+    );
     assert_eq!(body, error_body("invalid_request", message));
 }
 

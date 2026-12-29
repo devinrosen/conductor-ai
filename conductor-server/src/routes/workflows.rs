@@ -1079,12 +1079,9 @@ pub async fn pause_workflow_run(
     .map_err(|e| ApiError::Internal(format!("pause task failed: {e}")))?;
     match paused {
         Ok(paused) => Ok(Json(paused)),
-        Err(conductor_core::queue::PauseError::Refused { message, .. }) => {
-            Err(ApiError::Conflict(Box::new(ErrorResponse::new(
-                "run_not_pausable",
-                message,
-            ))))
-        }
+        Err(conductor_core::queue::PauseError::Refused { message, .. }) => Err(ApiError::Conflict(
+            Box::new(ErrorResponse::new("run_not_pausable", message)),
+        )),
         Err(conductor_core::queue::PauseError::Failed(e)) => Err(ApiError::Core(e)),
     }
 }
@@ -1132,9 +1129,9 @@ pub async fn dismiss_workflow_run(
     let db = state.db.lock().await;
 
     let run = conductor_core::workflow::dismiss_run(&db, &id, !undo).map_err(|e| match e {
-        ConductorError::RunNotDismissable(message) => ApiError::Conflict(Box::new(
-            ErrorResponse::new("run_not_dismissable", message),
-        )),
+        ConductorError::RunNotDismissable(message) => {
+            ApiError::Conflict(Box::new(ErrorResponse::new("run_not_dismissable", message)))
+        }
         other => ApiError::Core(other),
     })?;
 

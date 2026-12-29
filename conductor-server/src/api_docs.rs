@@ -210,7 +210,9 @@ mod tests {
     #[test]
     fn route_page_lists_the_error_codes() {
         let page = render_routes(&ApiDoc::openapi());
-        let (_, codes) = page.split_once("## Error codes").expect("an Error codes section");
+        let (_, codes) = page
+            .split_once("## Error codes")
+            .expect("an Error codes section");
         for (status, code) in STATUS_CODES {
             let row = format!("| {} | `{code}` |", status.as_u16());
             assert!(codes.contains(&row), "no row {row}");

@@ -114,8 +114,7 @@ fn gate_refusal_response(refusal: GateRefusal) -> Response {
         GateRefusalReason::AlreadyAnswered { .. } => (StatusCode::CONFLICT, refusal.message()),
         GateRefusalReason::NotWaiting { .. } => (StatusCode::CONFLICT, refusal.to_string()),
     };
-    let body =
-        ErrorResponse::new(refusal.code(), error).with_waiting_gates(refusal.waiting_gates);
+    let body = ErrorResponse::new(refusal.code(), error).with_waiting_gates(refusal.waiting_gates);
     (status, axum::Json(body)).into_response()
 }
 
@@ -232,7 +231,11 @@ impl IntoResponse for ApiError {
                 (status, msg)
             }
         };
-        (status, axum::Json(ErrorResponse::for_status(status, message))).into_response()
+        (
+            status,
+            axum::Json(ErrorResponse::for_status(status, message)),
+        )
+            .into_response()
     }
 }
 
@@ -323,7 +326,10 @@ mod tests {
     #[test]
     fn a_status_the_table_lacks_gets_the_code_of_its_class() {
         assert_eq!(code_for_status(StatusCode::GONE), "invalid_request");
-        assert_eq!(code_for_status(StatusCode::GATEWAY_TIMEOUT), "internal_error");
+        assert_eq!(
+            code_for_status(StatusCode::GATEWAY_TIMEOUT),
+            "internal_error"
+        );
     }
 
     #[tokio::test]
