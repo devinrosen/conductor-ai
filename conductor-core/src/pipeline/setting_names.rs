@@ -16,7 +16,10 @@
 //! The base's scripts have their own copy of the keys they read, in
 //! `.conductor/scripts/lib-setting-names.sh`.
 //!
-//! Part 2 of #4499 (how a duration is written) adds its renames to the same table.
+//! Part 2 of #4499 (#4606, one way to write a duration) renames `[flaky] budget_secs`, a number
+//! of seconds, to `[flaky] budget`, a duration string; `values` stays empty, because the type of
+//! the value changes and the parser reads each name in its own form. A bare number in `timeout`
+//! still means seconds: it is no old name, so it isn't listed.
 
 use std::path::Path;
 
@@ -122,6 +125,15 @@ pub const RENAMES: &[Rename] = &[
         old: "detect_diff",
         new: "pick_reviewers_from",
         values: &[("full", "full-diff"), ("scope", "review-scope")],
+    },
+    Rename {
+        file: SettingsFile::Verify,
+        table: &["flaky"],
+        rules: false,
+        is_table: false,
+        old: "budget_secs",
+        new: "budget",
+        values: &[],
     },
 ];
 
@@ -488,6 +500,65 @@ mod tests {
                 assert!(err.contains(name), "{text}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn check_lists_flaky_budget_secs_as_the_old_name_of_budget() {
+        let found = check(
+            SettingsFile::Verify,
+            &raw("[flaky]\nbudget_secs = 120\n[stages]\ntimeout = 1800\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            [OldSettingName {
+                file: ".conductor/verify.toml".to_string(),
+                old: "`[flaky] budget_secs`".to_string(),
+                new: "`[flaky] budget`".to_string(),
+            }]
+        );
+        assert_eq!(
+            check(SettingsFile::Verify, &raw("[flaky]\nbudget = \"120s\"\n")),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_bare_number_timeout_is_no_old_name() {
+        for text in [
+            "[stages]\ntimeout = 1800\n",
+            "[commands]\ntest = [{ run = \"x\", timeout = 1800 }]\n",
+            "[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\ntimeout = 1800\n",
+        ] {
+            assert_eq!(check(SettingsFile::Verify, &raw(text)), Ok(vec![]), "{text}");
+        }
+    }
+
+    #[test]
+    fn check_refuses_budget_secs_and_budget_together_naming_both() {
+        let err = check(
+            SettingsFile::Verify,
+            &raw("[flaky]\nbudget_secs = 1\nbudget = \"1s\"\n"),
+        )
+        .unwrap_err();
+        assert!(err.contains("`[flaky] budget_secs`"), "{err}");
+        assert!(err.contains("`[flaky] budget`"), "{err}");
+    }
+
+    #[test]
+    fn old_names_in_lists_flaky_budget_secs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
+        std::fs::write(
+            dir.path().join(".conductor/verify.toml"),
+            "[flaky]\nbudget_secs = 120\n",
+        )
+        .unwrap();
+        let found = old_names_in(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].file, ".conductor/verify.toml");
+        assert_eq!(found[0].old, "`[flaky] budget_secs`");
+        assert_eq!(found[0].new, "`[flaky] budget`");
     }
 
     #[test]

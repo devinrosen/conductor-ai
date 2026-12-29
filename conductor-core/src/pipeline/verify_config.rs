@@ -34,12 +34,18 @@
 //!
 //! The stage runner's keys (#4114), all mode-neutral and all defaulting to the behaviour before
 //! them: `[stages]` (`order`, a permutation of the four [`Stage`] names, and `timeout`, the
-//! default time limit of every command in seconds), `[flaky]` (the changed-test rerun:
-//! `enabled`, `reruns`, `max_tests`, `budget_secs`), `[output]` (`context_chars`,
+//! default time limit of every command), `[flaky]` (the changed-test rerun:
+//! `enabled`, `reruns`, `max_tests`, `budget`, once `budget_secs`), `[output]` (`context_chars`,
 //! `max_failures`), `[commands] device` (commands for checks that need something scarce, such as
 //! a simulator), a `[commands]` command written as an inline table `{ run, reader, timeout }`,
 //! and `stage`, `reader` and `timeout` on a `[[test_when]]` entry. An unknown stage or reader
 //! name is an error at its line.
+//!
+//! A duration (#4606) is one string form, a whole number and `s`, `m` or `h` (`"30m"`), read by
+//! the parser `[queue] give_back_slot_after` uses. `timeout`, in `[stages]`, on a `[commands]`
+//! command and on a `[[test_when]]` entry, takes one from `"1s"` to `"24h"`, or a bare whole
+//! number of seconds, which is no old name. `[flaky] budget` takes one from `"0s"` to `"24h"`;
+//! its old name `budget_secs` takes a whole number of seconds.
 //!
 //! `[commands] device_paths` (#4594): the relative globs of the code the `device` commands
 //! cover, so the device stage covers no other code ([`super::verify_run::memo::covers`]).
@@ -73,6 +79,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use toml::Spanned;
 
+use super::queue_config::parse_duration;
 use super::setting_names::{self, Rename, SettingsFile};
 
 /// The config file, relative to the repo or worktree root.
@@ -287,6 +294,7 @@ pub struct FlakySettings {
     pub enabled: bool,
     pub reruns: u32,
     pub max_tests: u32,
+    /// `budget` (`budget_secs` under its old name), in seconds: no new rerun starts after it.
     pub budget_secs: u64,
 }
 
@@ -392,6 +400,17 @@ pub const TEST_WHEN_MAX_REPEAT: i64 = 100;
 
 /// The largest time limit accepted, in seconds (a day), to catch typos.
 pub const MAX_SECONDS: i64 = 86_400;
+
+/// A whole number of seconds as a duration in its largest exact unit: `"24h"`, `"30m"`, `"1s"`,
+/// `"0s"`.
+fn fmt_secs(secs: u64) -> String {
+    match secs {
+        0 => "0s".to_string(),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
 
 /// One `[[test_pattern]]` entry (#3986): a test declaration review-pr's detect-removed-tests
 /// step recognises, in addition to the built-in Rust, Swift and JS/TS ones, in the files
@@ -1201,7 +1220,7 @@ impl Builder<'_> {
                             run = Some(s);
                         }
                         "reader" => reader = Some(self.reader_value(v, kat)?),
-                        "timeout" => timeout = Some(self.seconds("timeout", v, kat)?),
+                        "timeout" => timeout = Some(self.timeout("timeout", v, kat)?),
                         "run_early" => {
                             return Err(self.src.err_at(
                                 kat,
@@ -1243,10 +1262,55 @@ impl Builder<'_> {
         })
     }
 
-    /// A whole number of seconds, at least 1.
-    fn seconds(&self, name: &str, value: Raw, at: usize) -> R<u64> {
-        self.int_in(name, value, at, 1, MAX_SECONDS)
-            .map(|n| n as u64)
+    /// A time limit (#4606): a duration from `"1s"` to `"24h"`, or a bare whole number of
+    /// seconds from 1 to [`MAX_SECONDS`], in seconds.
+    fn timeout(&self, name: &str, value: Raw, at: usize) -> R<u64> {
+        let max = MAX_SECONDS as u64;
+        let secs = match value {
+            Raw::Int(n) => u64::try_from(n).ok(),
+            Raw::Str(s) => parse_duration(&s).map(|d| d.as_secs()),
+            _ => None,
+        };
+        match secs {
+            Some(n) if (1..=max).contains(&n) => Ok(n),
+            _ => Err(self.src.err_at(
+                at,
+                format!(
+                    "`{name}` must be a duration from \"{}\" to \"{}\", a whole number and s, m \
+                     or h such as \"30m\", or a whole number of seconds from 1 to {max}",
+                    fmt_secs(1),
+                    fmt_secs(max),
+                ),
+            )),
+        }
+    }
+
+    /// A duration (#4606), a string only, from `min` to `max` seconds, in seconds. `example` is
+    /// a valid value for the message.
+    fn duration_in(
+        &self,
+        name: &str,
+        value: Raw,
+        at: usize,
+        (min, max): (u64, u64),
+        example: &str,
+    ) -> R<u64> {
+        let secs = match value {
+            Raw::Str(s) => parse_duration(&s).map(|d| d.as_secs()),
+            _ => None,
+        };
+        match secs {
+            Some(n) if (min..=max).contains(&n) => Ok(n),
+            _ => Err(self.src.err_at(
+                at,
+                format!(
+                    "`{name}` must be a duration from \"{}\" to \"{}\", a whole number and s, m \
+                     or h such as \"{example}\"",
+                    fmt_secs(min),
+                    fmt_secs(max),
+                ),
+            )),
+        }
     }
 
     /// A whole number from `min` to `max` (unquoted).
@@ -1301,7 +1365,7 @@ impl Builder<'_> {
                     }
                     self.cfg.stages.order = order;
                 }
-                "timeout" => self.cfg.stages.timeout = Some(self.seconds(&name, value, at)?),
+                "timeout" => self.cfg.stages.timeout = Some(self.timeout(&name, value, at)?),
                 _ => return Err(self.unknown_key(at, &name, "stages")),
             }
         }
@@ -1313,15 +1377,22 @@ impl Builder<'_> {
         for (key, value) in entries {
             let at = key.span().start;
             let name = key.into_inner();
-            match name.as_str() {
+            let renamed = self.rename(&["flaky"], &name, at)?;
+            match renamed.map_or(name.as_str(), |(r, _)| r.new) {
                 "enabled" => self.cfg.flaky.enabled = self.boolean(&name, value, at)?,
                 "reruns" => self.cfg.flaky.reruns = self.int_in(&name, value, at, 1, 100)? as u32,
                 "max_tests" => {
                     self.cfg.flaky.max_tests = self.int_in(&name, value, at, 0, 100_000)? as u32
                 }
-                "budget_secs" => {
+                // The old name, `budget_secs`, takes a whole number of seconds; the new one only
+                // a duration (#4606).
+                "budget" if matches!(renamed, Some((_, true))) => {
                     self.cfg.flaky.budget_secs =
                         self.int_in(&name, value, at, 0, MAX_SECONDS)? as u64
+                }
+                "budget" => {
+                    self.cfg.flaky.budget_secs =
+                        self.duration_in(&name, value, at, (0, MAX_SECONDS as u64), "120s")?
                 }
                 _ => return Err(self.unknown_key(at, &name, "flaky")),
             }
@@ -1450,7 +1521,7 @@ impl Builder<'_> {
                         };
                     }
                     "reader" => reader = Some(self.reader_value(value, at)?),
-                    "timeout" => timeout = Some(self.seconds(&name, value, at)?),
+                    "timeout" => timeout = Some(self.timeout(&name, value, at)?),
                     _ => return Err(self.unknown_key(at, &name, "test_when")),
                 }
             }

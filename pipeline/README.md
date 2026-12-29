@@ -301,7 +301,7 @@ like any script step.
 ## Old setting names
 
 Some settings of `.conductor/pipeline.toml` and `.conductor/verify.toml` got clearer names in
-0.49.0 (#4605). The meaning and the default of each stay the same:
+0.49.0 (#4605, #4606). The meaning and the default of each stay the same:
 
 | File | Old name | New name |
 |---|---|---|
@@ -311,8 +311,13 @@ Some settings of `.conductor/pipeline.toml` and `.conductor/verify.toml` got cle
 | `verify.toml` | `after_review = "quick"` / `"full"` | [`checks_after_review`](#a-quick-check-after-a-review-fix-checks_after_review), same values |
 | `verify.toml` | `[review] code = "all-except"` / `"listed"` | [`[review] files_are_code = "unless-listed"` / `"if-listed"`](#repo-configuration-conductorverifytoml) |
 | `verify.toml` | `[review] detect_diff = "full"` / `"scope"` | [`[review] pick_reviewers_from = "full-diff"` / `"review-scope"`](#repo-configuration-conductorverifytoml) |
+| `verify.toml` | `[flaky] budget_secs = 120` (seconds) | [`[flaky] budget = "120s"`](#repo-configuration-conductorverifytoml), a duration |
 
 The top-level `base` of `pipeline.toml`, the pipeline base's version, keeps its name.
+
+A duration is written one way (#4606): a string with a whole number and `s`, `m` or `h`, such as
+`"30m"`. `timeout` in `verify.toml` keeps its name and also takes a bare whole number, read as
+seconds; that is no old name, so it keeps working and isn't listed.
 
 - **The old names keep working,** in conductor and in the base's scripts, with no date for their
   removal. An old key takes only its old values, and a new key only its new ones:
@@ -2068,13 +2073,13 @@ pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the t
 
 [stages]                        # verify's stages (conductor 0.38.0+, below)
 order = ["build", "lint", "test", "device"] # default. A run of every stage takes this order
-timeout = 1800                  # default: none. Seconds every command may run before it is ended
+timeout = "30m"                 # default: none. How long every command may run before it is ended: "1s" to "24h"
 
 [flaky]                         # the rerun of the tests a change adds or edits (cargo mode)
 enabled = true                  # default: true
 reruns = 5                      # default: 5 (1 to 100). VERIFY_RERUNS wins
 max_tests = 50                  # default: 50. More changed tests than this skips the rerun. VERIFY_RERUN_MAX_TESTS wins
-budget_secs = 120               # default: 120. No new rerun starts after this. VERIFY_RERUN_BUDGET wins
+budget = "120s"                 # default: "120s" ("0s" to "24h"). No new rerun starts after this. VERIFY_RERUN_BUDGET (seconds) wins
 
 [output]                        # the size of verify's result
 context_chars = 6000            # default: 6000. The FAIL part of the context is cut to this
@@ -2110,7 +2115,7 @@ A `build`, `test`, `lint` or `device` command can also be an inline table, to ch
 output is read and how long it may run (conductor 0.38.0+):
 
 ```toml
-test = [{ run = "go test ./...", reader = "exit-code", timeout = 600 }]
+test = [{ run = "go test ./...", reader = "exit-code", timeout = "10m" }]
 ```
 
 `reader` is `nextest` (nextest's statuses, `Summary` line, LEAK lines and panics), `cargo`
@@ -2118,7 +2123,8 @@ test = [{ run = "go test ./...", reader = "exit-code", timeout = 600 }]
 configured command (the error-like lines and the failing test names a known runner printed).
 A reader that finds nothing it knows in a failing command's output falls back to `exit-code`
 and says so in the detail: `reader cargo could not read the output; read by exit code`.
-`timeout` is in seconds and wins over `[stages] timeout`; a command that runs out of time has its
+`timeout` is a duration, a whole number and `s`, `m` or `h`, from `"1s"` to `"24h"` (a bare whole
+number is read as seconds), and wins over `[stages] timeout`; a command that runs out of time has its
 process group ended (SIGTERM, then SIGKILL 5 s later) and fails as `timed out after N s`.
 
 With a `[commands]` table the repo needs no `Cargo.toml`, and each command runs with `bash -c`
@@ -2211,7 +2217,7 @@ repeat = 3                      # default 1
   nextest and the flaky rerun) and before the smokes, as check `test_when: <run>` (cut to 60
   characters and numbered like the command checks). An entry with `stage = "device"` runs in
   the `device` stage instead (conductor 0.38.0+); `stage` takes only `test` and `device`.
-  `reader` and `timeout` work as on a `[commands]` command; the default reader is `exit-code`. It runs with `bash -c` from the repo root,
+  `reader` and `timeout` (a duration such as `"30m"`) work as on a `[commands]` command; the default reader is `exit-code`. It runs with `bash -c` from the repo root,
   with `FEATURE_BASE_BRANCH` in its environment so a script can scope its own run, up to
   `repeat` times, and stops at the first failure. A failure in any run fails verify like any
   other check, with that run's `Command:`, a `Failing tests:` line and its error lines, and the
@@ -3040,8 +3046,9 @@ error belongs to no stage.
   list (`failure_count` counts them all).
 - **Errors.** An `order` that doesn't name each of `lint`, `build`, `test` and `device` once
   (``unknown stage `bild` in [stages] order; …``), a `[[test_when]] stage` other than `test` or
-  `device`, an unknown `reader`, and a `timeout` or number out of its range are config errors
-  naming the line.
+  `device`, an unknown `reader`, a number out of its range, and a `timeout` or `[flaky] budget`
+  that isn't a duration in its range (`"1s"` to `"24h"` for `timeout`, `"0s"` to `"24h"` for
+  `budget`) are config errors naming the line; the message shows a valid one.
 
 Every command runs in its own process group, with the engine's `CONDUCTOR_*` and `FLOW_*`
 variables removed. `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` stay, and so do
