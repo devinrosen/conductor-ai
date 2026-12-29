@@ -928,7 +928,7 @@ mod tests {
         };
         let with = |name: &str| Caller::person().with_key(key(name));
         let answer = |name: &str, kind, record, at| {
-            record_action(&conn, &with(name), kind, record, at);
+            record_action(&conn, with(name), kind, record, at);
         };
         answer("iPhone", QueueActionKind::GateApprove, gate("r1", "a"), at);
         // A key-less answer, and one of another kind on the same step, change nothing for `b`.

@@ -28,7 +28,7 @@ pub(crate) fn caller_in(extensions: &Extensions) -> Caller {
 }
 
 /// The caller of the request, as a handler's argument: `RequestCaller(caller): RequestCaller`.
-pub(crate) struct RequestCaller(pub Caller);
+pub struct RequestCaller(pub Caller);
 
 impl<S: Send + Sync> FromRequestParts<S> for RequestCaller {
     type Rejection = std::convert::Infallible;
