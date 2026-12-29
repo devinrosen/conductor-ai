@@ -7,7 +7,8 @@
 # after_review = "quick" (#4367) verify-build, wait-for-merged-results, merged-checks and
 # merged-suites (the last of each).
 #   - read-prepared or sync-base said prepare_again: passes their reason and files on
-#     (not_prepared, conflict, head_moved).
+#     (not_prepared, conflict, head_moved). read-prepared says conflict when GitHub says the PR
+#     conflicts and it has no record for its head (#4628), sync-base when the merge conflicts.
 #   - merged-base-suites, wait-for-merged-results, merged-checks or merged-suites has
 #     suites_failed, merged-build, verify or
 #     verify-build has has_failures, or wait-for-merged-checks

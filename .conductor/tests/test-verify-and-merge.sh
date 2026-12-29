@@ -15,6 +15,8 @@ source "$(dirname "$0")/lib.sh"
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   pr.json       what `gh pr view` prints (merged: state/mergeCommit are overridden once `gh pr merge` ran)
+#   mergeable.seq/  numbered files (0, 1, ...), one consumed per `gh pr view` without --jq, the last
+#                 repeating: each overrides pr.json's mergeable, and `-` leaves the field out (#4628)
 #   reviews.json  one JSON array: the PR's reviews
 #   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (printed one per line)
 #   checks.json   what `gh pr checks --required` prints (checks.rc: its exit code, checks.err: its stderr)
@@ -98,6 +100,14 @@ case "$1 $2" in
         jq -r '.baseRefName' "$d/pr.json"; exit 0 ;;
       *" --jq .body "*) jq -r '.body' "$d/pr.json"; exit 0 ;;
     esac
+    if [ -d "$d/mergeable.seq" ]; then
+      n=$(cat "$d/mergeable.n" 2>/dev/null || echo 0)
+      last=$(ls "$d/mergeable.seq" | sort -n | tail -1)
+      [ "$n" -gt "$last" ] && n=$last
+      echo $((n + 1)) > "$d/mergeable.n"
+      jq -c --arg m "$(cat "$d/mergeable.seq/$n")" 'if $m == "-" then del(.mergeable) else .mergeable = $m end' "$d/pr.json"
+      exit 0
+    fi
     if [ -f "$d/merge" ]; then
       jq -c '.state = "MERGED" | .mergeCommit = {oid: "feedface00000000000000000000000000000000"}' "$d/pr.json"
     else
@@ -6744,6 +6754,19 @@ grep -qF 'never advise writing or editing a `## Decisions` section' "$REPO_ROOT/
 
 # Since #4216 these blocks are in prepare-merge, verify-and-merge's first part: the structural checks
 # read it instead of verify-and-merge, which now only calls prepare-merge and merge-prepared.
+
+# unwrapped FILE — a copy of prepare-merge FILE without its `unless conflict-ends-prepare.base_conflict`
+# wraps (1.15.0, #4628), their contents two spaces less indented, so that the checks of the parts
+# inside read each one at the level it has without them. Prints the copy's path. The wraps
+# themselves are checked in "prepare-merge: a wait that finds a conflict ends the preparation".
+unwrapped() {
+  local out
+  out="$(scratch_dir)/$(basename "$1")"
+  awk '/^  unless conflict-ends-prepare\.base_conflict \{$/ { w = 1; next }
+    w && /^  \}$/ { w = 0; next }
+    w { sub(/^  /, "") } { print }' "$1" > "$out"
+  printf '%s\n' "$out"
+}
 case_begin "prepare-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   # The template is not in the pipeline base.
@@ -6812,24 +6835,25 @@ case_begin "prepare-merge: one fix after a failed verification, in its own block
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   grep -qE '^    auto_fix default = "true"$' "$wf" || fail "$wf: no auto_fix input defaulting to true"
-  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  post=$(awk '/^    script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'AUTO_FIX = "{{auto_fix}}"'*) ;; *) fail "$wf: post-verification doesn't pass AUTO_FIX" ;; esac
-  block=$(awk '/^  if post-verification\.try_fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  # Inside the wrap that skips it after a conflict (#4628), so two spaces more.
+  block=$(awk '/^    if post-verification\.try_fix \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
   if [ -z "$block" ]; then
     fail "$wf has no if post-verification.try_fix block"
     continue
   fi
   order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "fix-failed-verification fix-outcome wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
+  assert_eq "fix-failed-verification fix-outcome wait-for-fix-checks conflict-ends-prepare recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
   # After the fix, the rest is skipped when a person is asked instead (#4171).
-  skipped=$(printf '%s\n' "$block" | awk '/^    unless fix-outcome\.accept_unverified \{/ { p = 1 } p { print } p && /^    \}/ { exit }')
+  skipped=$(printf '%s\n' "$block" | awk '/^      unless fix-outcome\.accept_unverified \{/ { p = 1 } p { print } p && /^      \}/ { exit }')
   order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the steps skipped for accept_unverified"
+  assert_eq "wait-for-fix-checks conflict-ends-prepare recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the steps skipped for accept_unverified"
   for want in 'head_sha           = "{{head_sha}}"' 'first_verification = "{{first_verification}}"'; do
     grep -qF "$want" <<< "$block" || fail "$wf: the block doesn't pass $want"
   done
   # Between post-verification and check-summary.
-  awk '/^  script post-verification \{/ { a = NR } /^  if post-verification\.try_fix \{/ { b = NR } /^  script check-summary \{/ { c = NR }
+  awk '/^    script post-verification \{/ { a = NR } /^    if post-verification\.try_fix \{/ { b = NR } /^    script check-summary \{/ { c = NR }
     END { exit !(a && b && c && a < b && b < c) }' "$wf" || fail "$wf: the block is not between post-verification and check-summary"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-fix/ { p = 1 } p && /env *=/ { print; exit }')
   for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"' 'DEFER_BASE = "true"' 'SIGNED_OFF = "{{sign_off}}"'; do
@@ -6838,7 +6862,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.14.0 since #4521, the wait for a check a criterion depends on (1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.15.0 since #4628, the end of a preparation whose PR starts to conflict (1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -6846,7 +6870,7 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.14.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.15.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6872,13 +6896,14 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   for input in person_note note_prompt; do
     grep -qE "^    $input default = \"\"$" "$wf" || fail "$wf has no $input input"
   done
-  note=$(awk '/^  script note-fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  uw=$(unwrapped "$wf")
+  note=$(awk '/^  script note-fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$uw")
   for want in 'STAGE = "note"' 'PERSON_NOTE = "{{person_note}}"'; do
     grep -qF "$want" <<< "$note" || fail "$wf: note-fix lacks $want"
   done
-  block=$(awk '/^  if note-fix\.fix_from_note \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  block=$(awk '/^  if note-fix\.fix_from_note \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$uw")
   order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "fix-failed-verification wait-for-note-fix-checks recheck-after-note-fix" "$order" "$wf: the note-fix block's steps"
+  assert_eq "fix-failed-verification wait-for-note-fix-checks conflict-ends-prepare recheck-after-note-fix" "$order" "$wf: the note-fix block's steps"
   for want in 'first_verification = "{{note_prompt}}"' 'person_note        = "{{person_note}}"' 'head_sha           = "{{head_sha}}"'; do
     grep -qF "$want" <<< "$block" || fail "$wf: the note-fix block doesn't pass $want"
   done
@@ -6890,7 +6915,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   # and the verification.
   awk '/^  if check-pr-ready\.base_conflicts \{/ { a = NR } /^  script note-fix \{/ { b = NR } /^  if note-fix\.fix_from_note \{/ { c = NR }
     /^  script device-on-base \{/ { d = NR } /^    script device-pending \{/ { e = NR }
-    END { exit !(a && b && c && d && e && a < b && b < c && c < d && d < e) }' "$wf" \
+    END { exit !(a && b && c && d && e && a < b && b < c && c < d && d < e) }' "$uw" \
     || fail "$wf: the note fix is not between the conflict block and device-on-base, before device-pending"
 done
 # Why a PR is prepared again (#4351): prepare-merge takes the queue's records and passes them to each
@@ -6999,8 +7024,9 @@ checks_shape() {
 case_begin "prepare-merge: the checks run before verify-acceptance, the wait for CI and the device ones apart (#3980, #4364, #4400)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
-  checks_shape "$wf" wait-for-acceptance-checks acceptance-checks merged-suites check-proof merged_from post-verification
-  grep -qE '^          suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
+  checks_shape "$(unwrapped "$wf")" wait-for-acceptance-checks acceptance-checks merged-suites check-proof merged_from post-verification
+  # Inside the wrap of the fix block, and its `unless wait-for-fix-checks.base_conflict` (#4628).
+  grep -qE '^              suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
   # Before #4216 the reverify-resolved-base call got suites_from = "{{synced_from}}" here; the
   # conflict after the gate now sends the PR back to be prepared again, so nothing calls it.
 done
@@ -7078,28 +7104,29 @@ grep -q '{{#if checks_report}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.
 case_begin "prepare-merge: the wait for still-running checks comes after verify-acceptance (#4187)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
-  block=$(awk '/^  if check-pr-ready\.checks_pending \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  uw=$(unwrapped "$wf")
+  block=$(awk '/^  if check-pr-ready\.checks_pending \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$uw")
   if [ -z "$block" ]; then
     fail "$wf has no if check-pr-ready.checks_pending block"
     continue
   fi
   order=$(printf '%s\n' "$block" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "wait-for-pending-checks recheck-after-checks" "$order" "$wf: the checks_pending block's steps"
-  [ "$(grep -cE '^  if check-pr-ready\.checks_pending \{' "$wf")" = "1" ] || fail "$wf: more than one checks_pending block"
+  assert_eq "wait-for-pending-checks conflict-ends-prepare recheck-after-checks" "$order" "$wf: the checks_pending block's steps"
+  [ "$(grep -cE '^  if check-pr-ready\.checks_pending \{' "$uw")" = "1" ] || fail "$wf: more than one checks_pending block"
   # The checks, then verify-acceptance, then the wait and the recheck, then post-verification, so
   # CI runs while the agent verifies and a failing check or a push refuses before the report.
   awk '/^  script wait-for-acceptance-checks \{/ { a = NR } /^          call verify-acceptance \{/ && !b { b = NR }
     /^  if check-pr-ready\.checks_pending \{/ { c = NR } /^  script post-verification \{/ { d = NR }
-    END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
+    END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$uw" \
     || fail "$wf: the checks_pending block is not between verify-acceptance and post-verification"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-checks/ { p = 1 } p && /env *=/ { print; exit }')
   for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"'; do
     case "$recheck" in *"$want"*) ;; *) fail "$wf: recheck-after-checks lacks $want" ;; esac
   done
-  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.14.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.15.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -7199,6 +7226,167 @@ assert_marker checks_green
 assert_eq "2" "$(cat "$stub/checks.n")" "polls"
 assert_stderr_contains "could not read release/0.22.2's classic branch protection"
 case "$STDERR" in *"Warning: could not read the required checks"*) fail "a protection 403 fell back: $STDERR" ;; esac
+
+# --- wait-for-pr-checks.sh: a PR that starts to conflict with its base (#4628) ---
+
+# mergeable_seq VALUE... — what each `gh pr view` says the PR's mergeable is, the last repeating.
+mergeable_seq() {
+  local i=0 v
+  mkdir -p "$stub/mergeable.seq"
+  for v in "$@"; do echo "$v" > "$stub/mergeable.seq/$i"; i=$((i + 1)); done
+}
+CONFLICT_REASON="PR #7 conflicts with its base release/0.22.2, and GitHub starts no checks until that is resolved (not registered yet: Test)"
+
+case_begin "wait: head matches, CONFLICTING, a required check not registered: ends after two such reads, naming the conflict and the base branch (#4628)"
+new_case
+set_pr '.mergeable = "CONFLICTING"'
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+assert_exit 0
+assert_marker base_conflict
+assert_no_marker checks_green
+assert_no_marker checks_failed
+assert_jq ".context == \"$CONFLICT_REASON\""
+# Two reads, not one: GitHub's value can lag a push.
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+# The default refuses at once, with the same reason, also with ON_FAIL=report: checks_failed would
+# start a CI fix for checks that never ran.
+for on_fail in refuse report; do
+  rm -f "$stub/checks.n"
+  run_wait REQUIRED_CHECKS="Clippy,Test" ON_FAIL="$on_fail"
+  assert_exit 1
+  assert_stop_marker
+  assert_last_stderr "FLOW_STOP: not merged: $CONFLICT_REASON"
+  assert_eq "" "$STDOUT" "a refusal emits no markers"
+  assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+done
+# A context the base branch's rules require that hasn't registered counts too (#4269).
+new_case
+set_pr '.mergeable = "CONFLICTING"'
+printf 'Clippy\nTest\n' > "$stub/rules.contexts"
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+run_wait ON_CONFLICT=report
+assert_exit 0
+assert_marker base_conflict
+assert_jq ".context == \"$CONFLICT_REASON\""
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+
+case_begin "wait: one CONFLICTING read followed by MERGEABLE: the wait goes on (#4628)"
+new_case
+mergeable_seq CONFLICTING MERGEABLE
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 2 "$ALL_PASS"
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+assert_exit 0
+assert_marker checks_green
+assert_no_marker base_conflict
+assert_eq "3" "$(cat "$stub/checks.n")" "polls"
+# Still pending: it waits to the timeout as before, never base_conflict.
+new_case
+mergeable_seq CONFLICTING MERGEABLE
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required checks still running on ${head:0:7} after"
+case "$STDERR" in *"conflicts with its base"*) fail "named a conflict after one read: $STDERR" ;; esac
+# The reads must be in a row: CONFLICTING, MERGEABLE, CONFLICTING doesn't end at the third.
+new_case
+mergeable_seq CONFLICTING MERGEABLE CONFLICTING
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 2 '[{"name":"Clippy","bucket":"pending"}]' 8
+seq 3 '[{"name":"Clippy","bucket":"pending"}]' 8
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+assert_exit 0
+assert_marker base_conflict
+assert_eq "4" "$(cat "$stub/checks.n")" "polls"
+
+case_begin "wait: CONFLICTING with every required check registered: the wait goes on until they finish (#4628)"
+for on_conflict in report refuse; do
+  new_case
+  set_pr '.mergeable = "CONFLICTING"'
+  seq 0 '[{"name":"Clippy","bucket":"pending"},{"name":"Test","bucket":"pending"}]' 8
+  seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+  seq 2 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+  seq 3 "$ALL_PASS"
+  run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT="$on_conflict"
+  assert_exit 0
+  assert_marker checks_green
+  assert_no_marker base_conflict
+  assert_eq "4" "$(cat "$stub/checks.n")" "polls"
+done
+# A failing check is a failing check, conflict or not.
+new_case
+set_pr '.mergeable = "CONFLICTING"'
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+
+case_begin "wait: UNKNOWN: the wait goes on as today (#4628)"
+for m in UNKNOWN -; do
+  new_case
+  mergeable_seq "$m"
+  seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+  run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "required checks still running on ${head:0:7} after"
+  assert_stderr_contains "Test"
+  case "$STDERR" in *"conflicts with its base"*) fail "mergeable $m named a conflict: $STDERR" ;; esac
+  # And it ends green once the checks pass.
+  new_case
+  mergeable_seq "$m"
+  seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+  seq 1 '[{"name":"Clippy","bucket":"pending"}]' 8
+  seq 2 "$ALL_PASS"
+  run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report
+  assert_exit 0
+  assert_marker checks_green
+  assert_eq "3" "$(cat "$stub/checks.n")" "polls"
+done
+
+case_begin "wait: CONFLICTING while the PR head isn't the local head doesn't count (#4628)"
+new_case
+set_pr '.mergeable = "CONFLICTING" | .headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report WAIT_TIMEOUT=3
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is not the local head ${head:0:7}"
+assert_stdout_not_contains "base_conflict"
+
+case_begin "wait: CONFLICTING with no check reported and none named waits out the grace as before (#4628)"
+new_case
+set_pr '.mergeable = "CONFLICTING"'
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_wait EMPTY_GRACE=3 ON_CONFLICT=report
+assert_exit 0
+assert_marker checks_green
+assert_eq "4" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+
+case_begin "wait: an invalid ON_CONFLICT fails; a placeholder is refuse; a dry run doesn't read the PR (#4628)"
+new_case
+run_wait ON_CONFLICT=sometimes
+assert_exit 1
+assert_stderr_contains "ON_CONFLICT must be refuse or report, got 'sometimes'"
+assert_no_stop_marker
+set_pr '.mergeable = "CONFLICTING"'
+seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT='{{on_conflict}}'
+assert_exit 1
+assert_last_stderr "FLOW_STOP: not merged: $CONFLICT_REASON"
+rm -f "$stub/checks.calls"
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=report DRY_RUN=true
+assert_exit 0
+assert_marker checks_green
+assert_no_marker base_conflict
+[ ! -f "$stub/checks.calls" ] || fail "a dry run read the checks"
 
 case_begin "squash-merge: a required context not registered on the head is not green; ON_REFUSED=report says merge_refused (#4269)"
 new_case
@@ -7496,6 +7684,57 @@ assert_exit 0
 assert_no_markers
 assert_jq ".prepared_head == \"$head\" and .head_sha == \"$head\""
 
+case_begin "read-prepared: a PR that conflicts with no record for its head is prepared again for the conflict (#4628)"
+sync_case
+git fetch -q origin
+prepared_base=$(git merge-base HEAD "origin/$BASE")
+# record_for HEAD — the PR's one comment, a readable record of a preparation of HEAD.
+record_for() {
+  set_record "## Prepared for merge
+
+<!-- conductor:prepared-head $1 -->
+<!-- conductor:prepared-base $prepared_base -->
+<!-- conductor:prepared-evidence $(b64 "$(jq -nc --arg h "$1" --arg b "$prepared_base" --arg base "$BASE" \
+    '{head: $h, base: $b, base_branch: $base, verdict: "verified", criteria: []}')") -->"
+}
+old=1111111111111111111111111111111111111111
+set_pr '.mergeable = "CONFLICTING"'
+run_read
+assert_prepare_again conflict
+assert_jq '.files == "" and .prepared_head == "" and .head_sha == ""'
+assert_context_contains "PR #7 conflicts with its base $BASE"
+# A record of an earlier preparation, before the PR started to conflict.
+record_for "$old"
+run_read
+assert_prepare_again conflict
+assert_jq '.files == "" and .prepared_head == ""'
+assert_context_contains "its record is for 1111111, not its head ${head:0:7}"
+# UNKNOWN, MERGEABLE or no value: as before.
+for m in UNKNOWN MERGEABLE missing; do
+  if [ "$m" = missing ]; then set_pr 'del(.mergeable)'; else set_pr ".mergeable = \"$m\""; fi
+  echo '[]' > "$stub/comments.json"
+  run_read
+  assert_prepare_again not_prepared
+  record_for "$old"
+  run_read
+  assert_exit 0
+  assert_no_markers
+  assert_jq ".prepare_again == \"false\" and .prepared_head == \"$old\""
+done
+# The record for the PR head is left to sync-base, which finds the conflict itself.
+set_pr '.mergeable = "CONFLICTING"'
+record_for "$head"
+run_read
+assert_exit 0
+assert_no_markers
+assert_jq ".prepare_again == \"false\" and .prepared_head == \"$head\""
+# A dry run without a record goes on with the PR head, as before.
+echo '[]' > "$stub/comments.json"
+run_read DRY_RUN=true
+assert_exit 0
+assert_no_markers
+assert_jq ".prepared_head == \"$head\""
+
 # step_ctx STEP MARKERS_JSON [OUTPUT_JSON] — one prior_contexts entry.
 step_ctx() {
   local o="${3:-}"
@@ -7638,6 +7877,12 @@ assert_prepare_again not_prepared
 run_script prepared-outcome.sh PRIOR_CONTEXTS='{{prior_contexts}}'
 assert_exit 1
 assert_no_stop_marker
+
+case_begin "prepared-outcome: read-prepared's conflict for a PR with no record for its head passes on (#4628)"
+run_outcome "$(step_ctx read-prepared '["prepare_again"]' '{"prepare_again":"true","reason":"conflict","files":""}')"
+assert_prepare_again conflict
+assert_jq '.files == "" and .checks == ""'
+assert_context_contains "Prepare again (conflict)"
 
 case_begin "prepared-outcome: a failed or unfinished check after a refused merge is checks_failed (#4269)"
 REFUSED=$(step_ctx squash-merge '["merge_refused"]')
@@ -7945,5 +8190,90 @@ for kind in wf wft; do
     grep -qxF "$f" <<< "$prepare" || fail "$f has a gate outside prepare-merge.$kind's calls"
   done
 done
+
+# pm_waits FILE — the script steps of FILE that run wait-for-pr-checks, in order.
+pm_waits() {
+  awk '/^ *script [a-z0-9-]+ *\{/ { name = $2 }
+    name != "" && /^ *run *= *"\.conductor\/scripts\/wait-for-pr-checks(\.sh)?"/ { print name; name = "" }' "$1" | paste -sd ' ' -
+}
+# conflict_cover FILE WAITS — "checked NAME" for each step after the first of WAITS, and "uncovered
+# NAME after WAIT" for one that can run after WAIT reported base_conflict: one not inside an `unless
+# WAIT.base_conflict` or `unless conflict-ends-prepare.base_conflict` (nor, for conflict-ends-prepare,
+# inside `if WAIT.base_conflict`). check-pr-ready emits only one of base_merged, needs_rereview and
+# base_conflicts, so a wait in one of those blocks doesn't cover the steps of another.
+conflict_cover() {
+  wf_body "$1" | awk -v waits="$2" '
+    BEGIN { n = split(waits, ws, " "); for (i = 1; i <= n; i++) iswait[ws[i]] = 1 }
+    function has(f,   i) { for (i = 1; i <= d; i++) if (st[i] == f) return 1; return 0 }
+    function excl(l) { return l ~ /^if check-pr-ready\.(base_merged|needs_rereview|base_conflicts) \{$/ }
+    { line = $0; sub(/^ +/, "", line) }
+    line ~ /^(script|call workflow|call|gate) [a-z0-9_-]+/ {
+      name = (line ~ /^call workflow /) ? $3 : $2
+      if (d == 1) top = line
+      if (seen) {
+        print "checked " name
+        for (w in wexcl) {
+          if (wexcl[w] != "" && excl(top) && top != wexcl[w]) continue
+          if (has("unless " w ".base_conflict {") || has("unless conflict-ends-prepare.base_conflict {")) continue
+          if (name == "conflict-ends-prepare" && has("if " w ".base_conflict {")) continue
+          print "uncovered " name " after " w
+        }
+      }
+      if (name in iswait) { seen = 1; wexcl[name] = excl(top) ? top : "" }
+    }
+    line ~ /\{$/ { if (d == 1 && line !~ /^(script|call|gate) /) top = line; st[++d] = line; next }
+    line == "}" { d-- }'
+}
+
+case_begin "prepare-merge: every wait-for-pr-checks step leads to a new preparation on base_conflict, not to a stop for a person (#4628)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  waits=$(pm_waits "$wf")
+  assert_eq "wait-for-pr-checks wait-for-rereview-checks wait-for-start-conflict-checks wait-for-note-fix-checks wait-for-device-checks wait-for-pending-checks wait-for-fix-checks" \
+    "$waits" "$wf: the waits for checks"
+  for w in $waits; do
+    env_line=$(awk -v s="$w" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
+    case "$env_line" in *'ON_CONFLICT = "report"'*) ;; *) fail "$wf: $w lacks ON_CONFLICT = \"report\"" ;; esac
+    # Right after the wait: `if WAIT.base_conflict { script conflict-ends-prepare }`.
+    next_line=$(wf_body "$wf" | awk -v s="$w" '$0 ~ "^ *script " s " \\{" { p = 1; pre = substr($0, 1, match($0, /[^ ]/) - 1); next }
+      p == 1 && $0 == pre "}" { p = 2; next } p == 2 && NF { sub(/^ +/, ""); print; exit }')
+    assert_eq "if $w.base_conflict {" "$next_line" "$wf: the line after $w"
+    block=$(awk -v s="$w" '$0 ~ "^ *if " s "\\.base_conflict \\{" { p = 1; pre = substr($0, 1, match($0, /[^ ]/) - 1) }
+      p { print } p && $0 == pre "}" { exit }' "$wf")
+    assert_eq "conflict-ends-prepare" "$(steps_of "$block")" "$wf: the steps on $w.base_conflict"
+    for want in 'run = ".conductor/scripts/conflict-ends-prepare"' 'PRIOR_OUTPUT = "{{prior_output}}"'; do
+      grep -qF "$want" <<< "$block" || fail "$wf: conflict-ends-prepare after $w lacks $want"
+    done
+  done
+  # Nothing after a conflict runs: no agent, workflow, gate or record, so the run completes and
+  # the queue prepares the PR again.
+  cover=$(conflict_cover "$wf" "$waits")
+  uncovered=$(grep '^uncovered ' <<< "$cover")
+  [ -z "$uncovered" ] || fail "$wf: steps that run after a conflict: $(paste -sd ',' - <<< "$uncovered")"
+  for name in iterate-pr review-pr resolve-base-conflict fix-failed-verification verify-at-approval-review \
+    verify-acceptance refresh-summary reverify-acceptance-fix post-verification merge-gate human_review \
+    record-rejection record-approval record-prepared; do
+    grep -qx "checked $name" <<< "$cover" || fail "$wf: $name wasn't checked"
+  done
+  # Every call, of a workflow or an agent, after the first wait is among them.
+  for name in $(wf_body "$wf" | awk -v w="${waits%% *}" '$0 ~ "script " w " \\{" { p = 1 } p && /^ *call / { print ($2 == "workflow") ? $3 : $2 }'); do
+    grep -qx "checked $name" <<< "$cover" || fail "$wf: the call of $name wasn't checked"
+  done
+  # The check finds a missing wrap: without them, record-prepared runs after a conflict.
+  grep -qx "uncovered record-prepared after wait-for-fix-checks" <<< "$(conflict_cover "$(unwrapped "$wf")" "$waits")" \
+    || fail "$wf: the check doesn't find record-prepared outside the wraps"
+  if grep -qE '^ *stop( |$)' <<< "$(wf_body "$wf")"; then fail "$wf has a stop"; fi
+done
+# conflict-ends-prepare passes the wait's reason on, completes, and stops nothing.
+run_script conflict-ends-prepare.sh PRIOR_OUTPUT="{\"markers\":[\"base_conflict\"],\"context\":\"$CONFLICT_REASON\"}"
+assert_exit 0
+assert_no_stop_marker
+assert_jq '.markers == ["base_conflict"]'
+assert_context_contains "$CONFLICT_REASON"
+assert_context_contains "prepare-merge ends without recording it as prepared, and the PR is prepared again"
+run_script conflict-ends-prepare.sh PRIOR_OUTPUT='{{prior_output}}'
+assert_exit 0
+assert_jq '.markers == ["base_conflict"]'
+assert_context_contains "conflicts with its base"
 
 finish
