@@ -911,7 +911,11 @@ fn a_failing_or_slow_hook_doesnt_undo_or_fail_create() {
         std::fs::write(home.path().join("config.toml"), key_hook_config(run, extra)).unwrap();
         let started = Instant::now();
         let out = key_cmd(home.path(), false, &["create", "iPhone", "--yes"]);
-        assert!(out.status.success(), "{name} hook: stderr: {}", text(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{name} hook: stderr: {}",
+            text(&out.stderr)
+        );
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{name} hook: create waited for the hook past its deadline"

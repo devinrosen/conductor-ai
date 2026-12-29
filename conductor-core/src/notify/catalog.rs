@@ -685,10 +685,16 @@ const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
 ];
 
 const SERVER_KEY_CREATED_FIELDS: &[EventField] = &[
-    f("key_id", "The key's ID, as `conductor server key list` shows it"),
+    f(
+        "key_id",
+        "The key's ID, as `conductor server key list` shows it",
+    ),
     f("key_name", "The key's name"),
     f("key_role", "`person`; a machine key sends no event"),
-    f("timestamp", "RFC 3339 time the key was made, its `created_at`"),
+    f(
+        "timestamp",
+        "RFC 3339 time the key was made, its `created_at`",
+    ),
 ];
 
 /// Every event `[[notify.hooks]]` can match, in display order.

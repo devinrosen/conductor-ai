@@ -100,15 +100,16 @@ async fn until_not_in_use(db_path: PathBuf, holder: KeyHolder, every: Duration) 
         tokio::time::sleep(every).await;
         let path = db_path.clone();
         let id = holder.id.clone();
-        let read = crate::timings::spawn_blocking(move || {
-            match conductor_core::db::open_database_read_only(&path) {
-                Ok(Some(conn)) => server_keys::in_use(&conn, &id).map_err(|e| e.to_string()),
-                Ok(None) => Err("the database is gone".to_string()),
-                Err(e) => Err(e.to_string()),
-            }
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+        let read =
+            crate::timings::spawn_blocking(
+                move || match conductor_core::db::open_database_read_only(&path) {
+                    Ok(Some(conn)) => server_keys::in_use(&conn, &id).map_err(|e| e.to_string()),
+                    Ok(None) => Err("the database is gone".to_string()),
+                    Err(e) => Err(e.to_string()),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
         match read {
             Ok(true) => {}
             Ok(false) => {

@@ -178,6 +178,9 @@ fn dispatch_and_wait(
     event: &Event,
     args: &WorktreeEventArgs<'_>,
 ) {
-    let context = format!("{}/{} ({})", args.repo_slug, args.worktree_slug, args.worktree_id);
+    let context = format!(
+        "{}/{} ({})",
+        args.repo_slug, args.worktree_slug, args.worktree_id
+    );
     super::wait::dispatch_and_wait(conn, hooks, event, args.repo_slug, &context);
 }
