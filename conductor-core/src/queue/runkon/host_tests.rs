@@ -552,7 +552,7 @@ impl QueueLauncher for FakeLauncher {
         if fake.trial_fails {
             return Err(ConductorError::Git(SubprocessFailure::from_message(
                 "git merge-tree",
-                "git merge-tree has no --write-tree (git older than 2.38)",
+                "git merge-tree has no --write-tree (git older than 2.38)".to_string(),
             )));
         }
         let conflicts = fake.conflicts.contains(&(a.into(), b.into()))
