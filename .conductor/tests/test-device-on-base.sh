@@ -176,8 +176,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   case "$(env_of merged-base-suites)" in *'DEVICE_ON_BASE = "{{device_on_base}}"'*) ;; *) fail "$wf: merged-base-suites doesn't get DEVICE_ON_BASE" ;; esac
   case "$(env_of verify)" in *'VERIFY_DEVICE_ON_BASE = "{{device_on_base}}"'*) ;; *) fail "$wf: verify doesn't get VERIFY_DEVICE_ON_BASE" ;; esac
   # With after_review = "quick": the device part (merged-suites) sits under the marker's unless.
-  quick=$(awk '/^                unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^                \}/ { exit }' <<< "$synced")
-  grep -qE '^                  script merged-suites \{' <<< "$quick" || fail "$wf: the quick path's merged-suites isn't under unless device-on-base.device_on_base"
+  # (It is nested one unless and one if deeper since #4617 split the checks.)
+  quick=$(awk '/^                  unless device-on-base\.device_on_base \{/ { p = 1 } p { print } p && /^                  \}/ { exit }' <<< "$synced")
+  grep -qE '^                    script merged-suites \{' <<< "$quick" || fail "$wf: the quick path's merged-suites isn't under unless device-on-base.device_on_base"
   post=$(awk '/script post-prepared \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'DEVICE_ON_BASE_NOTE = "{{device_on_base_note}}"'*) ;; *) fail "$wf: post-prepared doesn't get DEVICE_ON_BASE_NOTE" ;; esac
 done
