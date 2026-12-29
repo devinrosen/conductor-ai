@@ -1760,6 +1760,7 @@ fn downstream_conductor_ai() {
         vec![
             ".conductor",
             "pipeline",
+            "docs/schemas",
             ".github/workflows/ci.yml",
             "conductor-server"
         ]
