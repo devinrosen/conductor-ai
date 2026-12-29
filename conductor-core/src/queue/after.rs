@@ -258,6 +258,14 @@ pub(super) fn check_target(
             "{target_label} isn't ready; answer its questions on the ticket, or run `conductor \
              queue approve {target_label}` to start it anyway, first"
         ),
+        Some(ParkKind::StartHeld) => format!(
+            "{target_label} wasn't started ({}); {}, first",
+            target
+                .parked_reason
+                .as_deref()
+                .unwrap_or("held before it starts"),
+            super::retry::start_hold_next(&target_label, target)
+        ),
         _ => return Ok(()),
     };
     Err(unavailable(needs))
@@ -540,6 +548,13 @@ fn check_markable(conn: &Connection, item: &QueueItem, now: DateTime<Utc>) -> Re
         Some(ParkKind::Settling) => Some(format!(
             "{label} wasn't started: its ticket changed while it was being checked, and it is \
              checked again once its edits settle. Nothing failed, so there is nothing to fix"
+        )),
+        Some(ParkKind::StartHeld) => Some(format!(
+            "{label} wasn't started ({}); nothing failed, so there is nothing to fix: {}",
+            item.parked_reason
+                .as_deref()
+                .unwrap_or("held before it starts"),
+            super::retry::start_hold_next(&label, item)
         )),
         None => Some(match waiting_after(conn, item).filter(|a| !a.hold) {
             Some(after) => format!("{label} already waits for {} to merge", after.label()),

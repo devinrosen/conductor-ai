@@ -435,11 +435,12 @@ fn mcp_queue_add_remove_and_clear() {
     // A new item has few fields set; the cleared ones have the rest of the same struct.
     let mut report = added["content"][0].clone();
     let new_items = report.as_object_mut().unwrap().remove("added").unwrap();
-    // No fixture ticket has an unresolved blocker, so neither field is ever set.
+    // No fixture ticket has an unresolved blocker or needs a start hold (#4600), so no field is ever
+    // set.
     assert_every_field_seen(
         "conductor_queue_add",
         &[&report],
-        &["blocker_warnings", "held_by"],
+        &["blocker_warnings", "held_by", "will_be_held"],
     );
     let clear = &cleared[0]["content"][0];
     assert_every_field_seen(
@@ -447,6 +448,8 @@ fn mcp_queue_add_remove_and_clear() {
         &[&new_items, &clear["removed"], &clear["in_flight"]],
         &[
             "[].check.settling_until",
+            // Empty unless a ticket needs triage or its author isn't trusted (#4600).
+            "[].start_holds",
             "[].transient_retry_at",
             // Set by `queue retry --fix-from-note` (#4251) on an item that is then queued for
             // its next merge run; the seeded queue has none.

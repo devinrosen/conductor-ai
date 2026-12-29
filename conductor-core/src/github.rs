@@ -1277,6 +1277,17 @@ pub fn current_user_login() -> Result<String> {
     Ok(LOGIN.get_or_init(|| login).clone())
 }
 
+/// One label of an issue, as both `gh issue view --json labels` and the REST API give it.
+#[derive(Deserialize)]
+struct IssueLabel {
+    name: String,
+}
+
+/// The names of `labels`.
+fn label_names(labels: Vec<IssueLabel>) -> Vec<String> {
+    labels.into_iter().map(|l| l.name).collect()
+}
+
 /// An issue's title, body, label names and comments, oldest comment first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueText {
@@ -1315,10 +1326,6 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
         body: String,
     }
     #[derive(Deserialize)]
-    struct Label {
-        name: String,
-    }
-    #[derive(Deserialize)]
     struct Issue {
         #[serde(default)]
         title: String,
@@ -1327,7 +1334,7 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
         #[serde(default)]
         comments: Vec<Comment>,
         #[serde(default)]
-        labels: Vec<Label>,
+        labels: Vec<IssueLabel>,
     }
     let issue: Issue = serde_json::from_slice(stdout).map_err(|e| {
         ConductorError::TicketSync(format!(
@@ -1337,7 +1344,7 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
     Ok(IssueText {
         title: issue.title,
         body: issue.body,
-        labels: issue.labels.into_iter().map(|l| l.name).collect(),
+        labels: label_names(issue.labels),
         comments: issue
             .comments
             .into_iter()
@@ -1346,6 +1353,72 @@ fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
                 body: c.body,
             })
             .collect(),
+    })
+}
+
+/// What the queue reads of an issue before it starts anything for it (#4600): its text, labels
+/// and who wrote it. [`fetch_issue_text`] can't give it: `gh issue view --json` has no
+/// `authorAssociation`, so this is read with the REST call, and the two share the parsing of
+/// the labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueStartFacts {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    /// The author's login; `None` when GitHub doesn't say (a deleted account).
+    pub author: Option<String>,
+    /// GitHub's `author_association` (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `NONE`,
+    /// ...); `None` when GitHub doesn't give one.
+    pub author_association: Option<String>,
+}
+
+/// Read issue `issue_number`'s title, body, labels, author and `author_association` with one
+/// `gh api repos/{owner}/{repo}/issues/{n}` call (#4600). `gh issue view --json` has no
+/// `authorAssociation`, so this uses the REST call.
+pub fn fetch_issue_start_facts(
+    owner: &str,
+    repo: &str,
+    issue_number: &str,
+) -> Result<IssueStartFacts> {
+    let path = format!("repos/{owner}/{repo}/issues/{issue_number}");
+    let output = run_gh(&["api", &path])?;
+    parse_issue_start_facts(&output.stdout, issue_number)
+}
+
+/// Parse the `gh api repos/{o}/{r}/issues/{n}` output of issue `issue_number`.
+fn parse_issue_start_facts(stdout: &[u8], issue_number: &str) -> Result<IssueStartFacts> {
+    #[derive(Deserialize)]
+    struct User {
+        #[serde(default)]
+        login: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Issue {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        labels: Vec<IssueLabel>,
+        #[serde(default)]
+        user: Option<User>,
+        #[serde(default)]
+        author_association: Option<String>,
+    }
+    let issue: Issue = serde_json::from_slice(stdout).map_err(|e| {
+        ConductorError::TicketSync(format!(
+            "unreadable `gh api` output of issue {issue_number}: {e}"
+        ))
+    })?;
+    Ok(IssueStartFacts {
+        title: issue.title.unwrap_or_default(),
+        body: issue.body.unwrap_or_default(),
+        labels: label_names(issue.labels),
+        author: issue
+            .user
+            .and_then(|u| u.login)
+            .filter(|login| !login.is_empty()),
+        author_association: issue.author_association.filter(|a| !a.is_empty()),
     })
 }
 
@@ -2316,6 +2389,32 @@ mod tests {
         assert!(bare.labels.is_empty());
         let err = parse_issue_text(b"not json", "7").unwrap_err();
         assert!(err.to_string().contains("gh issue view 7"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_issue_start_facts() {
+        let issue = parse_issue_start_facts(
+            br#"{"title":"T","body":"B","labels":[{"id":1,"name":"needs-triage"},{"name":"bug"}],
+                "user":{"login":"octocat","id":1},"author_association":"NONE"}"#,
+            "7",
+        )
+        .unwrap();
+        assert_eq!(issue.title, "T");
+        assert_eq!(issue.body, "B");
+        assert_eq!(issue.labels, ["needs-triage", "bug"]);
+        assert_eq!(issue.author.as_deref(), Some("octocat"));
+        assert_eq!(issue.author_association.as_deref(), Some("NONE"));
+
+        let gone =
+            parse_issue_start_facts(br#"{"title":"T","body":null,"labels":[],"user":null}"#, "7")
+                .unwrap();
+        assert_eq!(gone.body, "");
+        assert!(gone.labels.is_empty());
+        assert_eq!(gone.author, None, "a deleted account has no login");
+        assert_eq!(gone.author_association, None);
+
+        let err = parse_issue_start_facts(b"not json", "7").unwrap_err();
+        assert!(err.to_string().contains("issue 7"), "{err}");
     }
 
     #[test]

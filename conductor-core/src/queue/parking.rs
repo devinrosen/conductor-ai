@@ -69,6 +69,11 @@ pub enum ParkKind {
     /// `transient_retry_at` (#4265). It needs no person and holds its dependents, as a settling
     /// item does.
     TransientRetry,
+    /// Held before it starts (#4600): its ticket has the label `needs-triage`, or its author isn't
+    /// trusted (`start_holds`). Shown as `not-ready`, as a ticket its check held: a person takes
+    /// the label off, or starts it with `queue approve`. runkon's item isn't parked: it waits,
+    /// and the host doesn't start it.
+    StartHeld,
 }
 
 /// The reason prefix of a held item (#3920). The hold is stored as a merge-lane park
@@ -88,6 +93,7 @@ impl ParkKind {
             ParkKind::Settling => "settling",
             ParkKind::Held => "held",
             ParkKind::TransientRetry => "retrying",
+            ParkKind::StartHeld => "not-ready",
         }
     }
 }
@@ -138,6 +144,9 @@ pub(super) fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
     match (item.state, item.sign_off, item.parked_from) {
         (QueueState::Failed, _, _) => Some(ParkKind::Failed),
         (QueueState::Parked, _, Some(ParkedFrom::Run)) if held => Some(ParkKind::NotReady),
+        (QueueState::Parked, _, Some(ParkedFrom::Run)) if !item.start_holds.is_empty() => {
+            Some(ParkKind::StartHeld)
+        }
         (QueueState::Parked, _, Some(ParkedFrom::Run)) if item.already_fixed.is_some() => {
             Some(ParkKind::AlreadyFixed)
         }
@@ -166,8 +175,8 @@ pub fn hold_reason(item: &QueueItem) -> Option<&str> {
 }
 
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
-/// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
-/// ready or settling. A held item (#3920) is not a root: its dependents wait on its PR's merge as pending
+/// sign-off, it waits for a person to confirm it is already fixed, its check held it as not
+/// ready or settling, or it is held before it starts (#4600). A held item (#3920) is not a root: its dependents wait on its PR's merge as pending
 /// items. Whether an item needs a person, which also counts an
 /// open gate, is [`super::person::needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
@@ -181,6 +190,7 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
                 | ParkKind::NotReady
                 | ParkKind::Settling
                 | ParkKind::TransientRetry
+                | ParkKind::StartHeld
         )
     )
 }

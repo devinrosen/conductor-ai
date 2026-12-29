@@ -53,6 +53,7 @@ use crate::queue::hold::{end_reason, EndCause, PersonNeed};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
 use crate::queue::runner::sent_back_reason;
+use crate::queue::start_hold::{self, TicketHold};
 use crate::queue::{
     hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold, ItemSendBack,
     ParkKind, ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict,
@@ -177,6 +178,9 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         cost_capped_cents: None,
         // A command that takes the item out of its park drops it ([`super::super::store::remap`]).
         finished_run: item.finished_run.clone(),
+        // The view shows only the holds; a command keeps the record
+        // ([`super::super::store::remap`]).
+        start_hold: None,
     };
     let mut mapped = RunkonItem {
         id,
@@ -324,8 +328,9 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
         Some(ParkKind::TransientRetry) => parked(item, ParkKind::Failed, facts.retry.as_ref()),
         // It doesn't prepare either: a person merges the PR (#3920).
         Some(ParkKind::Held) => Ok(Place::at(waiting(PREPARE_PHASE))),
-        // A dependency park held back a `pending` or `ready` item.
-        Some(ParkKind::Waiting) => not_started(item),
+        // A dependency park held back a `pending` or `ready` item, and a start hold (#4600) one
+        // that hasn't started: runkon's item waits, and the host doesn't start it.
+        Some(ParkKind::Waiting | ParkKind::StartHeld) => not_started(item),
         None => match item.state {
             QueueState::Pending | QueueState::Ready => not_started(item),
             QueueState::Running => Ok(with_run(
@@ -895,7 +900,40 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         after_release: payload.after_release.clone(),
         milestone_mismatch: payload.milestone_mismatch.clone(),
         finished_run: payload.finished_run.clone(),
+        start_holds: start_holds_of(item).to_vec(),
     })
+}
+
+/// The start holds of `item` (#4600) while they hold it: it isn't parked and hasn't started
+/// ([`before_start`]). Empty otherwise: an item that started isn't stopped.
+pub(in crate::queue) fn start_holds_of(item: &RunkonItem) -> &[TicketHold] {
+    if item.park.is_some() || !before_start(item) {
+        return &[];
+    }
+    item.payload.start_holds()
+}
+
+/// Whether nothing has started for `item`'s ticket: it has no worktree, PR or ticket run, and
+/// waits for its check (which isn't running) or its ticket run, with no run to resume.
+pub(in crate::queue) fn before_start(item: &RunkonItem) -> bool {
+    let payload = &item.payload;
+    if payload.worktree_id.is_some() || payload.pr_number.is_some() || payload.runs.run.is_some() {
+        return false;
+    }
+    match &item.phase {
+        PhaseState::Pending => true,
+        PhaseState::InPhase { name, step, .. } if name.as_str() == CHECK_PHASE => {
+            matches!(step, PhaseStep::Waiting | PhaseStep::Done)
+        }
+        PhaseState::InPhase {
+            name,
+            step: PhaseStep::Waiting,
+            run_id: None,
+            resume: None,
+            ..
+        } => name.as_str() == RUN_PHASE,
+        PhaseState::InPhase { .. } | PhaseState::Done { .. } => false,
+    }
 }
 
 /// What conductor keeps in the details of a send-back's reason (#4351).
@@ -952,7 +990,11 @@ pub(in crate::queue) fn to_view(item: &RunkonItem, facts: RowFacts) -> Result<Qu
 /// The stored state of `item`. An error for a phase conductor doesn't have.
 fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
     let payload = &item.payload;
-    if item.park.is_some() || payload.waits_behind.is_some() || payload.hold_merge.is_some() {
+    if item.park.is_some()
+        || payload.waits_behind.is_some()
+        || payload.hold_merge.is_some()
+        || !start_holds_of(item).is_empty()
+    {
         return Ok(QueueState::Parked);
     }
     let awaits_start = if waits_for_retry(item) || facts.blocked {
@@ -1023,6 +1065,11 @@ fn park_columns(
         };
         let reason = Some(park_text(&park.reason, after)).filter(|r| !r.is_empty());
         return (Some(from), reason, None);
+    }
+    // Held before it starts (#4600): shown as a ticket held as not ready, before a wait behind
+    // another item, which the runner sets again.
+    if let Some(reason) = start_hold::reason(start_holds_of(item)) {
+        return (Some(ParkedFrom::Run), Some(reason), None);
     }
     if let Some(behind) = &item.payload.waits_behind {
         return (

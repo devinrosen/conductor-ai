@@ -105,6 +105,7 @@ stall_min_samples = 20
 stall_default_minutes = 45
 stall_repeat_minutes = 30
 agent_minutes = 15
+trusted_authors = ["my-bot[bot]"]
 
 [queue.pools]
 gpu = 2

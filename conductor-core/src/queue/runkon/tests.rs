@@ -192,6 +192,7 @@ impl Db {
             after_release: None,
             milestone_mismatch: None,
             finished_run: None,
+            start_holds: Vec::new(),
         };
         change(&mut row);
         row
@@ -261,6 +262,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         after_release,
         milestone_mismatch,
         finished_run,
+        start_holds,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -296,6 +298,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("after_release", format!("{after_release:?}")),
         ("milestone_mismatch", format!("{milestone_mismatch:?}")),
         ("finished_run", format!("{finished_run:?}")),
+        ("start_holds", format!("{start_holds:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
         out.insert(

@@ -33,6 +33,7 @@
           "repo_slug": "alpha",
           "resume_from_step": null,
           "sign_off": null,
+          "start_holds": [],
           "state": "pending",
           "ticket_id": "<ticket alpha#101>",
           "ticket_source_id": "101",
@@ -75,6 +76,7 @@
           "repo_slug": "alpha",
           "resume_from_step": null,
           "sign_off": null,
+          "start_holds": [],
           "state": "pending",
           "ticket_id": "<ticket alpha#draft-1>",
           "ticket_source_id": "draft-1",
@@ -109,7 +111,8 @@
           "reason": "already queued",
           "ticket": "alpha#3"
         }
-      ]
+      ],
+      "will_be_held": []
     }
   ],
   "isError": false

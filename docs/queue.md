@@ -1484,6 +1484,8 @@ stall_default_minutes = 45  # the limit of a step with too little history
 stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays stalled
 agent_minutes = 15          # how long a request may wait in an agent's hands; 0 counts as 1.
                             # See "What a person is told of"
+trusted_authors = ["my-bot[bot]"]  # logins whose tickets start like an owner's. See
+                                   # "Tickets nobody has read, and untrusted authors"
 
 [queue.pools]        # places in the pools that repos name for their own steps
 compute = 2          # builds and test suites; 2 places when it isn't listed
@@ -3363,6 +3365,54 @@ verdict.
 `skipped` or `overridden`), `note`, `run_id`, `fingerprint`, and the ticket's stored `verdict`,
 `questions` and `checked_at`. `queue status` shows a due or running check in WAITS ON, and a
 failed one's note. `queue add` says how many tickets will be checked.
+
+### Tickets nobody has read, and untrusted authors
+
+Before a GitHub ticket starts, the runner reads its labels and its author from GitHub, and holds
+it in two cases (#4600). A held ticket starts no check, no worktree and no run, and no agent
+works from its text.
+
+- **The label `needs-triage`.** Nobody has read the ticket yet. Conductor never adds the label:
+  a person, or a GitHub rule of the repo, puts it on. The hold ends when the label is off: take
+  it off with `gh issue edit <n> --remove-label needs-triage`, and the ticket starts within five
+  minutes, at the runner's next read. `queue approve` doesn't end this hold: it is refused with
+  that command.
+- **An author who isn't trusted.** The author's association with the repo must be `OWNER`,
+  `MEMBER` or `COLLABORATOR`, or `[queue] trusted_authors` in `~/.conductor/config.toml` must
+  list their login (compared without regard to case), for example a bot of your own. Any other
+  author (`CONTRIBUTOR`, `NONE`, ...) holds the ticket, and so does an author who can't be read
+  (a deleted account). The hold ends with a person's `conductor queue approve <ticket>`, once
+  they have read the ticket. The approval is for the title and body that were read when it was
+  given: if either changes before the ticket starts, it is held again, and needs another
+  approval. Its first run is not held again later.
+
+With both, the label is shown first, and has to come off before the approval.
+
+- **Only a person.** An agent's `queue approve` (or `queue retry`) of a held ticket is refused in
+  every watch mode, `night` too, with the hold's reason; nothing changes.
+- **With the ready check off too.** Both holds apply to tickets added with `--no-check` and to
+  repos with `queue_check = false`. With the check on, a held ticket is checked only after its
+  hold ends.
+- **Reading.** The runner reads a waiting ticket at most once a minute, and every five minutes
+  while it is held, and at once after a ticket sync changes it. Until the first read succeeds
+  the ticket is held, with the error as its reason; a failed read later keeps the holds of the
+  last one. Tickets outside GitHub, and items that already have a worktree, a PR or a run, aren't
+  read.
+- **Shown.** The item is `parked` with `not ready` as its state, `needs_person` set, and the
+  reason in `parked_reason` (for example `not ready: has the label needs-triage`). `queue status
+  --json`, `queue show --json`, `conductor_queue_status` and `GET /api/queue` also give each
+  hold in `start_holds`: `{"kind": "needs_triage"}`, or `{"kind": "untrusted_author", "author":
+  "<login or null>", "author_association": "<association or null>", "changed_since_approval":
+  <bool>}`. `queue add` accepts such a ticket and prints `<ticket> will be held: <why>`.
+
+What isn't covered:
+
+- **Comments.** Only the title and body are judged; an untrusted author's comment on a trusted
+  ticket can still reach an agent that reads the comments.
+- **Tickets outside GitHub** (Jira) aren't read, so they aren't held.
+- **Runs started outside the queue** (`conductor workflow run`, MCP) aren't held.
+- **An agent with the owner's GitHub login** can take the label off itself; the hold stops only
+  an agent that goes through the queue's own commands.
 
 ### Rules of your own
 
