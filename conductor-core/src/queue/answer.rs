@@ -213,7 +213,7 @@ pub fn answer_item_at(
         .map_err(|e| posted(AnswerStep::Recheck, "checking it again", &e))?;
     record_on_item(
         conn,
-        caller.actor,
+        &caller,
         QueueActionKind::Recheck,
         &item,
         Some(format!("answered: {}", recheck.status.name())),

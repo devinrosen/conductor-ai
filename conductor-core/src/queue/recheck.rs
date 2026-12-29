@@ -174,7 +174,7 @@ fn recheck_loaded(
     let detail = Some(outcome.status.name());
     record_on_item(
         conn,
-        caller.actor,
+        &caller,
         QueueActionKind::Recheck,
         item,
         detail,

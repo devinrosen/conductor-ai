@@ -6,9 +6,11 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::{Extension, Json};
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::push_devices::{self, PushDevice, PushEnvironment};
+use conductor_core::queue::{ActionRecord, QueueActionKind};
+use conductor_core::server_keys::Access;
 use serde::Deserialize;
 
 use crate::error::{ApiError, ErrorResponse};
@@ -71,22 +73,32 @@ fn invalid_to_422(err: ConductorError) -> ApiError {
 /// custom data, so an app with several servers can say which one it is from.
 pub async fn register_device(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     body: Result<Json<RegisterDevice>, JsonRejection>,
 ) -> Result<Json<PushDevice>, ApiError> {
+    let caller = crate::recorded::caller_of(access.as_deref());
     ensure_configured(&state).await?;
     let Json(body) = body.map_err(|e| ApiError::UnprocessableEntity(e.body_text()))?;
     let kinds = body.kinds.unwrap_or_else(push_devices::default_kinds);
     let db_path = state.db_path.clone();
     let device = crate::timings::spawn_blocking(move || -> CoreResult<PushDevice> {
         let conn = conductor_core::db::open_database(&db_path)?;
-        push_devices::register(
+        let device = push_devices::register(
             &conn,
             &body.token,
             body.environment,
             &kinds,
             body.server_ref.as_deref(),
             chrono::Utc::now(),
-        )
+        )?;
+        // Never the token (#4536): the environment alone.
+        let mut record = ActionRecord::default();
+        if let Ok(serde_json::Value::String(environment)) = serde_json::to_value(body.environment)
+        {
+            record = record.with_detail(environment);
+        }
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::PushDeviceAdd, record);
+        Ok(device)
     })
     .await?
     .map_err(invalid_to_422)?;
@@ -107,13 +119,19 @@ pub async fn register_device(
 /// Remove a device: it gets no more pushes. A token that isn't registered is no error.
 pub async fn remove_device(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Path(token): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let caller = crate::recorded::caller_of(access.as_deref());
     ensure_configured(&state).await?;
     let db_path = state.db_path.clone();
     crate::timings::spawn_blocking(move || -> CoreResult<bool> {
         let conn = conductor_core::db::open_database(&db_path)?;
-        push_devices::remove(&conn, &token)
+        let removed = push_devices::remove(&conn, &token)?;
+        // Never the token (#4536).
+        let record = ActionRecord::default();
+        crate::recorded::record_on(&conn, &caller, QueueActionKind::PushDeviceRemove, record);
+        Ok(removed)
     })
     .await??;
     Ok(StatusCode::NO_CONTENT)

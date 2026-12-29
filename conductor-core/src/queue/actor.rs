@@ -9,6 +9,7 @@
 //!
 //! A record that fails is logged and the action stands: it was made already.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -94,6 +95,8 @@ pub struct Caller {
     pub actor: Actor,
     /// The machine's watch modes, when the caller is limited by them.
     modes: Option<super::watch::WatchModes>,
+    /// The server key the caller came with (#4536): only an API call has one.
+    key: Option<RecordedKey>,
 }
 
 impl Caller {
@@ -107,6 +110,7 @@ impl Caller {
         Caller {
             actor: Actor::Agent,
             modes: Some(config.watch_modes()),
+            key: None,
         }
     }
 
@@ -127,6 +131,30 @@ impl Caller {
         Caller {
             actor,
             modes: (in_agent_shell || actor == Actor::Agent).then(|| config.watch_modes()),
+            key: None,
+        }
+    }
+
+    /// This caller, come with the server key `key` (#4536): what it does is recorded with the
+    /// key's id and name.
+    pub fn with_key(self, key: impl Into<RecordedKey>) -> Self {
+        Caller {
+            key: Some(key.into()),
+            ..self
+        }
+    }
+
+    /// The server key the caller came with; `None` from the CLI, the TUI, MCP and on a server
+    /// without keys.
+    pub fn key(&self) -> Option<&RecordedKey> {
+        self.key.as_ref()
+    }
+
+    /// Who acted, as a row of `queue_actions` records it.
+    pub fn by(&self) -> ActionBy {
+        ActionBy {
+            actor: self.actor,
+            key: self.key.clone(),
         }
     }
 
@@ -155,7 +183,59 @@ impl Caller {
 impl From<Actor> for Caller {
     /// A caller recorded as `actor` whom no watch mode limits.
     fn from(actor: Actor) -> Self {
-        Caller { actor, modes: None }
+        Caller {
+            actor,
+            modes: None,
+            key: None,
+        }
+    }
+}
+
+/// The server key an action was taken with (#4536): its id, as `server key list` shows it, and
+/// its name at the time, a copy that a revoke or a reuse of the name doesn't change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecordedKey {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<&crate::server_keys::KeyHolder> for RecordedKey {
+    fn from(holder: &crate::server_keys::KeyHolder) -> Self {
+        RecordedKey {
+            id: holder.id.clone(),
+            name: holder.name.clone(),
+        }
+    }
+}
+
+/// Who took an action, as a row records it: the actor, and the server key when it came over the
+/// API with one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionBy {
+    pub actor: Actor,
+    pub key: Option<RecordedKey>,
+}
+
+impl From<Actor> for ActionBy {
+    /// `actor`, without a key.
+    fn from(actor: Actor) -> Self {
+        ActionBy { actor, key: None }
+    }
+}
+
+impl From<&Caller> for ActionBy {
+    fn from(caller: &Caller) -> Self {
+        caller.by()
+    }
+}
+
+/// Who answered, with the name of the key they answered with when there was one: `sam (iPhone)`,
+/// as text for a person shows it (#4536).
+pub fn answerer_with_key(by: &str, key_name: Option<&str>) -> String {
+    match key_name {
+        Some(key) => format!("{by} ({key})"),
+        None => by.to_string(),
     }
 }
 
@@ -184,6 +264,53 @@ pub enum QueueActionKind {
     /// `queue branch-suites --accept` (#4491): a person lifted a base branch's hold without a
     /// pass (`detail` is the base).
     BranchSuitesAccept,
+    // The changes over the API (#4536). `detail` says what was changed.
+    /// Tickets added to the queue (`detail`: the tickets).
+    Add,
+    /// Items moved in the queue order (`detail`: how).
+    Move,
+    /// Items taken out of the queue (`detail`: the items).
+    Remove,
+    /// The runner paused.
+    Pause,
+    /// The pause ended.
+    Resume,
+    /// The runner told to stop.
+    RunnerStop,
+    /// The stop called off.
+    RunnerCancelStop,
+    /// The runner's holds dropped.
+    RunnerDropHolds,
+    /// An item held behind another one (`detail`: the other item).
+    Hold,
+    /// An item's hold behind another one released.
+    HoldClear,
+    /// The watch mode set or ended (`detail`: the mode).
+    WatchMode,
+    /// A pool's size set (`detail`: the pool and the size).
+    PoolCapacity,
+    /// A pool's size set back to the configured one (`detail`: the pool).
+    PoolCapacityReset,
+    /// A workflow assigned to a pool (`detail`: the workflow and the pool).
+    PoolAssign,
+    /// A workflow's pool assignment removed (`detail`: the workflow).
+    PoolUnassign,
+    /// A repo's tickets synced (`detail`: what was synced).
+    TicketSync,
+    /// A run cancelled (`run_id`).
+    RunCancel,
+    /// A run paused (`run_id`).
+    RunPause,
+    /// A run resumed (`run_id`).
+    RunResume,
+    /// A finished run dismissed (`run_id`).
+    RunDismiss,
+    /// An agent's question answered (`detail`: the question's id). The answer isn't copied.
+    AgentAnswer,
+    /// A device registered for push notices (`detail`: at most its platform; never its token).
+    PushDeviceAdd,
+    /// A device's registration for push notices removed.
+    PushDeviceRemove,
 }
 
 impl QueueActionKind {
@@ -234,15 +361,15 @@ pub(crate) fn from_serde_name<T: serde::de::DeserializeOwned>(name: &str) -> Opt
 
 /// An action to record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ActionRecord {
-    pub(crate) repo_id: Option<String>,
-    pub(crate) item_id: Option<String>,
-    pub(crate) ticket: Option<String>,
-    pub(crate) run_id: Option<String>,
-    pub(crate) step_id: Option<String>,
-    pub(crate) step_name: Option<String>,
-    pub(crate) detail: Option<String>,
-    pub(crate) note: Option<String>,
+pub struct ActionRecord {
+    pub repo_id: Option<String>,
+    pub item_id: Option<String>,
+    pub ticket: Option<String>,
+    pub run_id: Option<String>,
+    pub step_id: Option<String>,
+    pub step_name: Option<String>,
+    pub detail: Option<String>,
+    pub note: Option<String>,
 }
 
 impl ActionRecord {
@@ -256,15 +383,14 @@ impl ActionRecord {
         }
     }
 
-    /// Only the recap tests set a detail, so the method exists for them alone.
-    #[cfg(test)]
-    pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
+    /// With `detail`: what was changed.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
     /// With `note`, when one was given: a blank note is none.
-    pub(crate) fn with_note(mut self, note: Option<&str>) -> Self {
+    pub fn with_note(mut self, note: Option<&str>) -> Self {
         self.note = note
             .map(str::trim)
             .filter(|note| !note.is_empty())
@@ -289,6 +415,8 @@ pub struct StoredAction {
     pub step_name: Option<String>,
     pub detail: Option<String>,
     pub note: Option<String>,
+    /// The server key it was taken with (#4536); `None` without one.
+    pub key: Option<RecordedKey>,
 }
 
 /// How `queue_actions.at` is written: one form, so that the window's bounds compare as text.
@@ -300,12 +428,12 @@ pub(crate) fn stored_time(at: DateTime<Utc>) -> String {
 /// action has been made already.
 pub(crate) fn record_action(
     conn: &Connection,
-    actor: Actor,
+    by: impl Into<ActionBy>,
     kind: QueueActionKind,
     record: ActionRecord,
     at: DateTime<Utc>,
 ) {
-    if let Err(e) = insert_action(conn, actor, kind, &record, at) {
+    if let Err(e) = insert_action(conn, &by.into(), kind, &record, at) {
         tracing::warn!(
             kind = kind.name(),
             item = record.item_id.as_deref().unwrap_or_default(),
@@ -315,11 +443,36 @@ pub(crate) fn record_action(
     }
 }
 
+/// Record a change made over the API (#4536) by `caller`, with the key it came with. A failure
+/// is logged, never returned: the change stands.
+pub fn record_api_action(
+    conn: &Connection,
+    caller: &Caller,
+    kind: QueueActionKind,
+    record: ActionRecord,
+    at: DateTime<Utc>,
+) {
+    record_action(conn, caller, kind, record, at);
+}
+
+/// [`record_api_action`] for a change of the item `item_id`, which is looked up for its repo and
+/// ticket. When it can't be read (it was removed), the change is recorded with the ID alone.
+pub fn record_api_action_on_item(
+    conn: &Connection,
+    caller: &Caller,
+    kind: QueueActionKind,
+    item_id: &str,
+    detail: Option<String>,
+    at: DateTime<Utc>,
+) {
+    record_on_item_id(conn, caller, kind, item_id, detail, None, at);
+}
+
 /// Record `actor`'s action `kind` on `item`, with the `detail` and the `note` when there are
 /// some: the one place an action on an item is put together.
 pub(crate) fn record_on_item(
     conn: &Connection,
-    actor: Actor,
+    by: impl Into<ActionBy>,
     kind: QueueActionKind,
     item: &QueueItem,
     detail: Option<String>,
@@ -328,14 +481,14 @@ pub(crate) fn record_on_item(
 ) {
     let mut record = ActionRecord::on_item(item);
     record.detail = detail;
-    record_action(conn, actor, kind, record.with_note(note), now);
+    record_action(conn, by, kind, record.with_note(note), now);
 }
 
 /// [`record_on_item`] for the item `item_id`, which is looked up. When it can't be read, the
 /// action is recorded with the ID alone.
 pub(crate) fn record_on_item_id(
     conn: &Connection,
-    actor: Actor,
+    by: impl Into<ActionBy>,
     kind: QueueActionKind,
     item_id: &str,
     detail: Option<String>,
@@ -343,7 +496,7 @@ pub(crate) fn record_on_item_id(
     now: DateTime<Utc>,
 ) {
     match super::store::get_item(conn, item_id) {
-        Ok(item) => record_on_item(conn, actor, kind, &item, detail, note, now),
+        Ok(item) => record_on_item(conn, by, kind, &item, detail, note, now),
         Err(e) => {
             tracing::warn!("queue: the item {item_id} of a recorded action: {e}");
             let record = ActionRecord {
@@ -351,27 +504,30 @@ pub(crate) fn record_on_item_id(
                 detail,
                 ..ActionRecord::default()
             };
-            record_action(conn, actor, kind, record.with_note(note), now);
+            record_action(conn, by, kind, record.with_note(note), now);
         }
     }
 }
 
 fn insert_action(
     conn: &Connection,
-    actor: Actor,
+    by: &ActionBy,
     kind: QueueActionKind,
     record: &ActionRecord,
     at: DateTime<Utc>,
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO queue_actions \
-         (id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, detail, note) \
+         (id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, detail, note, \
+          key_id, key_name) \
          VALUES (:id, :at, :actor, :kind, :repo_id, :item_id, :ticket, :run_id, :step_id, \
-                 :step_name, :detail, :note)",
+                 :step_name, :detail, :note, :key_id, :key_name)",
         named_params! {
             ":id": crate::new_id(),
             ":at": stored_time(at),
-            ":actor": actor.name(),
+            ":actor": by.actor.name(),
+            ":key_id": by.key.as_ref().map(|key| key.id.as_str()),
+            ":key_name": by.key.as_ref().map(|key| key.name.as_str()),
             ":kind": kind.name(),
             ":repo_id": record.repo_id,
             ":item_id": record.item_id,
@@ -393,11 +549,11 @@ pub fn actions_between(
     to: DateTime<Utc>,
     repo_id: Option<&str>,
 ) -> Result<Vec<StoredAction>> {
-    type ActionRow = (String, String, String, String, [Option<String>; 8]);
+    type ActionRow = (String, String, String, String, [Option<String>; 10]);
     let rows: Vec<ActionRow> = query_collect(
         conn,
         "SELECT id, at, actor, kind, repo_id, item_id, ticket, run_id, step_id, step_name, \
-                detail, note \
+                detail, note, key_id, key_name \
          FROM queue_actions \
          WHERE at >= :from AND at <= :to AND (:repo IS NULL OR repo_id = :repo) \
          ORDER BY at, id",
@@ -421,6 +577,8 @@ pub fn actions_between(
                     r.get(9)?,
                     r.get(10)?,
                     r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
                 ],
             ))
         },
@@ -432,7 +590,8 @@ pub fn actions_between(
             tracing::warn!(id, actor, kind, "queue: an action row that can't be read");
             continue;
         };
-        let [repo_id, item_id, ticket, run_id, step_id, step_name, detail, note] = fields;
+        let [repo_id, item_id, ticket, run_id, step_id, step_name, detail, note, key_id, key_name] =
+            fields;
         actions.push(StoredAction {
             id,
             at,
@@ -446,9 +605,61 @@ pub fn actions_between(
             step_name,
             detail,
             note,
+            key: stored_key(key_id, key_name),
         });
     }
     Ok(actions)
+}
+
+/// The key of a row, from its `key_id` and `key_name`; `None` without an id. A name is copied
+/// with every id, so one missing is shown as empty rather than losing the id.
+fn stored_key(id: Option<String>, name: Option<String>) -> Option<RecordedKey> {
+    id.map(|id| RecordedKey {
+        id,
+        name: name.unwrap_or_default(),
+    })
+}
+
+/// The keys that answered the gates `steps` (each a run's id and a step's id), by step id, read in
+/// one statement for the whole list (#4536). Each gate has its newest answer; a gate answered
+/// without a key, or not answered, isn't in the map.
+pub fn gate_keys(
+    conn: &Connection,
+    steps: &[(&str, &str)],
+) -> Result<HashMap<String, RecordedKey>> {
+    if steps.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let runs: HashSet<&str> = steps.iter().map(|(run, _)| *run).collect();
+    let wanted: HashSet<(&str, &str)> = steps.iter().copied().collect();
+    let step_ids: Vec<&str> = steps.iter().map(|(_, step)| *step).collect();
+    let runs: Vec<&str> = runs.into_iter().collect();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = query_collect(
+        conn,
+        "SELECT run_id, step_id, key_id, key_name \
+         FROM queue_actions \
+         WHERE run_id IN (SELECT value FROM json_each(:runs)) \
+           AND step_id IN (SELECT value FROM json_each(:steps)) \
+           AND kind IN ('gate_approve', 'gate_reject') \
+         ORDER BY at, id",
+        named_params! {
+            ":runs": serde_json::json!(runs).to_string(),
+            ":steps": serde_json::json!(step_ids).to_string(),
+        },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let mut keys = HashMap::new();
+    for (run_id, step_id, key_id, key_name) in rows {
+        if !wanted.contains(&(run_id.as_str(), step_id.as_str())) {
+            continue;
+        }
+        // The newest answer counts, also one without a key.
+        match stored_key(key_id, key_name) {
+            Some(key) => keys.insert(step_id, key),
+            None => keys.remove(&step_id),
+        };
+    }
+    Ok(keys)
 }
 
 /// When `queue_actions` was made (migration 116): an action before it has no row. `None` when
@@ -562,6 +773,31 @@ mod tests {
             (Fixing, "fixing"),
             (FixingClear, "fixing_clear"),
             (Recheck, "recheck"),
+            (BranchSuitesRun, "branch_suites_run"),
+            (BranchSuitesAccept, "branch_suites_accept"),
+            (Add, "add"),
+            (Move, "move"),
+            (Remove, "remove"),
+            (Pause, "pause"),
+            (Resume, "resume"),
+            (RunnerStop, "runner_stop"),
+            (RunnerCancelStop, "runner_cancel_stop"),
+            (RunnerDropHolds, "runner_drop_holds"),
+            (Hold, "hold"),
+            (HoldClear, "hold_clear"),
+            (WatchMode, "watch_mode"),
+            (PoolCapacity, "pool_capacity"),
+            (PoolCapacityReset, "pool_capacity_reset"),
+            (PoolAssign, "pool_assign"),
+            (PoolUnassign, "pool_unassign"),
+            (TicketSync, "ticket_sync"),
+            (RunCancel, "run_cancel"),
+            (RunPause, "run_pause"),
+            (RunResume, "run_resume"),
+            (RunDismiss, "run_dismiss"),
+            (AgentAnswer, "agent_answer"),
+            (PushDeviceAdd, "push_device_add"),
+            (PushDeviceRemove, "push_device_remove"),
         ];
         for (kind, name) in kinds {
             assert_eq!(kind.name(), name);
@@ -616,5 +852,119 @@ mod tests {
         assert_eq!(window(at - hour, at + hour, Some("r1")).len(), 1);
         assert!(window(at - hour, at + hour, Some("r2")).is_empty());
         assert!(window(at + hour, at + hour + hour, None).is_empty());
+    }
+
+    fn keyed_caller(db: &std::path::Path, name: &str) -> Caller {
+        let conn = crate::db::open_database(db).unwrap();
+        let holder = crate::server_keys::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|key| key.name == name && key.revoked_at.is_none())
+            .unwrap();
+        Caller::person().with_key(RecordedKey {
+            id: holder.id,
+            name: holder.name,
+        })
+    }
+
+    #[test]
+    fn a_keyed_row_is_read_back_with_its_key_and_one_without_has_none() {
+        let conn = create_test_conn();
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 8, 0, 0).unwrap();
+        let key = RecordedKey {
+            id: "01MB0A7Q2M".into(),
+            name: "iPhone".into(),
+        };
+        let caller = Caller::person().with_key(key.clone());
+        record_api_action(
+            &conn,
+            &caller,
+            QueueActionKind::Pause,
+            ActionRecord::default().with_detail("lunch"),
+            at,
+        );
+        let resume = ActionRecord::default();
+        record_action(&conn, Actor::Person, QueueActionKind::Resume, resume, at);
+        let hour = chrono::Duration::hours(1);
+        let found = actions_between(&conn, at - hour, at + hour, None).unwrap();
+        let by_kind = |kind| found.iter().find(|a| a.kind == kind).unwrap();
+        assert_eq!(by_kind(QueueActionKind::Pause).key.as_ref(), Some(&key));
+        assert_eq!(by_kind(QueueActionKind::Pause).actor, Actor::Person);
+        let detail = by_kind(QueueActionKind::Pause).detail.clone();
+        assert_eq!(detail.as_deref(), Some("lunch"));
+        assert_eq!(by_kind(QueueActionKind::Resume).key, None);
+    }
+
+    #[test]
+    fn a_rows_key_keeps_its_id_and_name_after_a_revoke_and_a_reuse_of_the_name() {
+        let (db, conn) = crate::test_helpers::TestDb::open();
+        crate::test_helpers::make_person_key(db.path(), "iPhone");
+        let first = keyed_caller(db.path(), "iPhone");
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 8, 0, 0).unwrap();
+        let gate = |step: &str| ActionRecord {
+            run_id: Some("run1".into()),
+            step_id: Some(step.into()),
+            ..ActionRecord::default()
+        };
+        record_api_action(&conn, &first, QueueActionKind::GateApprove, gate("s1"), at);
+        crate::test_helpers::make_person_key(db.path(), "Mac");
+        crate::test_helpers::revoke_key(db.path(), "iPhone");
+        crate::test_helpers::make_person_key(db.path(), "iPhone");
+        let second = keyed_caller(db.path(), "iPhone");
+        assert_ne!(first.key().unwrap().id, second.key().unwrap().id);
+        record_api_action(&conn, &second, QueueActionKind::GateReject, gate("s2"), at);
+
+        let hour = chrono::Duration::hours(1);
+        let found = actions_between(&conn, at - hour, at + hour, None).unwrap();
+        let of = |kind| found.iter().find(|a| a.kind == kind).unwrap().key.clone();
+        assert_eq!(of(QueueActionKind::GateApprove).as_ref(), first.key());
+        assert_eq!(of(QueueActionKind::GateReject).as_ref(), second.key());
+        let keys = gate_keys(&conn, &[("run1", "s1"), ("run1", "s2")]).unwrap();
+        assert_eq!(keys.get("s1"), first.key());
+        assert_eq!(keys.get("s2"), second.key());
+    }
+
+    #[test]
+    fn gate_keys_has_the_newest_answer_of_each_asked_gate_only() {
+        let conn = create_test_conn();
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 8, 0, 0).unwrap();
+        let key = |name: &str| RecordedKey {
+            id: format!("id-{name}"),
+            name: name.into(),
+        };
+        let gate = |run: &str, step: &str| ActionRecord {
+            run_id: Some(run.into()),
+            step_id: Some(step.into()),
+            ..ActionRecord::default()
+        };
+        let with = |name: &str| Caller::person().with_key(key(name));
+        let answer = |name: &str, kind, record, at| {
+            record_api_action(&conn, &with(name), kind, record, at);
+        };
+        answer("iPhone", QueueActionKind::GateApprove, gate("r1", "a"), at);
+        // A key-less answer, and one of another kind on the same step, change nothing for `b`.
+        let reject = QueueActionKind::GateReject;
+        record_action(&conn, Actor::Person, reject, gate("r1", "b"), at);
+        answer("Mac", QueueActionKind::Retry, gate("r1", "b"), at);
+        // A later answer of `c` wins.
+        answer("iPhone", QueueActionKind::GateApprove, gate("r1", "c"), at);
+        let later = at + chrono::Duration::minutes(1);
+        answer("Mac", QueueActionKind::GateReject, gate("r1", "c"), later);
+        // The same step id under another run isn't asked for.
+        answer("iPad", QueueActionKind::GateApprove, gate("r2", "d"), at);
+
+        let asked = [("r1", "a"), ("r1", "b"), ("r1", "c"), ("r1", "d")];
+        let keys = gate_keys(&conn, &asked).unwrap();
+        assert_eq!(keys.get("a"), Some(&key("iPhone")));
+        assert_eq!(keys.get("b"), None);
+        assert_eq!(keys.get("c"), Some(&key("Mac")));
+        assert_eq!(keys.get("d"), None);
+        assert!(gate_keys(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_answerer_with_a_key_is_named_with_it_in_brackets() {
+        assert_eq!(answerer_with_key("sam", Some("iPhone")), "sam (iPhone)");
+        assert_eq!(answerer_with_key("sam", None), "sam");
     }
 }

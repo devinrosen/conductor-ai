@@ -1,4 +1,4 @@
-//! How many statements `GET /api/workflows/runs/{id}`, `GET /api/pools` and
+//! How many statements `GET /api/workflows/runs/{id}`, its steps (#4536), `GET /api/pools` and
 //! `GET /api/pool-assignments` run (#4498): at most a fixed number, the same with 5 as with 50
 //! steps or places. The statements of opening a connection aren't counted, and neither are those
 //! runkon-pool runs itself to read the pools (`PoolOps::list`): they are a fixed number that
@@ -43,11 +43,13 @@ const HOST: &str = "localhost:3000";
 const RUN_DETAIL: &str = "/api/workflows/runs/{id}";
 const POOLS: &str = "/api/pools";
 const ASSIGNMENTS: &str = "/api/pool-assignments";
+const STEPS: &str = "/api/workflows/runs/{id}/steps";
 
 /// The most statements each route may run.
 const RUN_DETAIL_LIMIT: u64 = 25;
 const POOLS_LIMIT: u64 = 20;
 const ASSIGNMENTS_LIMIT: u64 = 20;
+const STEPS_LIMIT: u64 = 15;
 
 /// The statements runkon-pool runs when a route reads the pools: opening its store checks the
 /// schema (4), and `PoolOps::list` reads the places and waiters (6) and then the specs twice (8
@@ -292,6 +294,39 @@ fn assign_review_runs(conn: &Connection, now: DateTime<Utc>) {
     assign(conn, &Config::default().queue, &request, now).unwrap();
 }
 
+/// A run `gates-run` with `n` gates, each approved with the server key `iPhone` (#4536).
+fn run_with_answered_gates(conn: &Connection, n: usize, now: DateTime<Utc>) {
+    use conductor_core::queue::{record_api_action, ActionRecord, Caller, QueueActionKind};
+    worktree(conn);
+    run(conn, "gates-run", "ticket-to-pr", "running", None);
+    let caller = Caller::person().with_key(queue::RecordedKey {
+        id: "01MB0A7Q2M".into(),
+        name: "iPhone".into(),
+    });
+    let at = "2026-12-21T10:00:00Z";
+    for j in 0..n {
+        let step = format!("gate-{j}");
+        let position = i64::try_from(j).unwrap();
+        conductor_core::test_helpers::insert_test_approval_gate(
+            conn,
+            &step,
+            "gates-run",
+            position,
+            at,
+            "completed",
+            Some("sam"),
+            Some(at),
+            None,
+        );
+        let record = ActionRecord {
+            run_id: Some("gates-run".into()),
+            step_id: Some(step),
+            ..ActionRecord::default()
+        };
+        record_api_action(conn, &caller, QueueActionKind::GateApprove, record, now);
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The counts
 // ---------------------------------------------------------------------------------------
@@ -324,6 +359,30 @@ async fn the_run_detail_runs_a_bounded_number_of_statements() {
         counts.push((n, db.statements(RUN_DETAIL, RUNKON_POOL_READS)));
     }
     assert_bounded(RUN_DETAIL, RUN_DETAIL_LIMIT, &counts);
+}
+
+/// The keys of a run's answered gates are read in one statement for the whole list, not one for
+/// each step (#4536).
+#[tokio::test]
+async fn the_steps_list_reads_the_keys_of_its_gates_in_one_statement() {
+    let mut counts = Vec::new();
+    for n in [5, 50] {
+        let db = Db::new(|conn, now| run_with_answered_gates(conn, n, now));
+        let steps = db.get("/api/workflows/runs/gates-run/steps").await;
+        let steps = steps.as_array().unwrap();
+        assert_eq!(steps.len(), n);
+        for step in steps {
+            assert_eq!(step["gate_approved_by"], "sam", "{step}");
+            assert_eq!(
+                step["gate_approved_key"],
+                json!({"id": "01MB0A7Q2M", "name": "iPhone"}),
+                "{step}"
+            );
+        }
+        // The steps use the server's own connection: it opens none.
+        counts.push((n, db.statements(STEPS, 0)));
+    }
+    assert_bounded(STEPS, STEPS_LIMIT, &counts);
 }
 
 #[tokio::test]

@@ -9,11 +9,12 @@ use axum::extract::{Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{
     self, runner, QueueRecap, QueueReport, QueueTrends, RecheckStatus, RetryAction, RetryRequest,
 };
+use conductor_core::server_keys::Access;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::KeyCheck;
@@ -55,7 +56,7 @@ pub(crate) async fn check(
     next: Next,
 ) -> Response {
     match access.check(request.headers(), request.extensions(), false) {
-        Ok(()) => next.run(request).await,
+        Ok(_) => next.run(request).await,
         Err(refusal) => access.refusal_response(refusal),
     }
 }
@@ -284,9 +285,11 @@ pub struct QueueRetryResponse {
 /// it become ready. Takes no body. Same as `conductor queue retry --close-as-fixed`.
 pub async fn close_queue_item_as_fixed(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::CloseAsFixed).await
+    let caller = crate::recorded::caller_of(access.as_deref());
+    retry(state, item_id, RetryRequest::CloseAsFixed, caller).await
 }
 
 #[utoipa::path(
@@ -312,9 +315,11 @@ pub async fn close_queue_item_as_fixed(
 /// runner starts it. Takes no body. Same as `conductor queue retry --fix-from-note`.
 pub async fn fix_queue_item_from_note(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::FixFromNote).await
+    let caller = crate::recorded::caller_of(access.as_deref());
+    retry(state, item_id, RetryRequest::FixFromNote, caller).await
 }
 
 #[utoipa::path(
@@ -342,15 +347,18 @@ pub async fn fix_queue_item_from_note(
 /// starts. Takes no body. Same as `conductor queue retry --use-finished-run`.
 pub async fn use_queue_item_finished_run(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
-    retry(state, item_id, RetryRequest::UseFinishedRun).await
+    let caller = crate::recorded::caller_of(access.as_deref());
+    retry(state, item_id, RetryRequest::UseFinishedRun, caller).await
 }
 
 async fn retry(
     state: AppState,
     item_id: String,
     request: RetryRequest,
+    caller: queue::Caller,
 ) -> Result<Json<QueueRetryResponse>, ApiError> {
     let response = with_queue_conn(&state, move |conn, runner_running| {
         let outcome = queue::retry_item_by_id(
@@ -358,7 +366,7 @@ async fn retry(
             &item_id,
             &request,
             &queue::GhIssueCloser,
-            queue::Actor::Person,
+            caller,
         )?;
         Ok(QueueRetryResponse {
             status: "retrying",
@@ -427,11 +435,13 @@ pub struct QueueRecheckResponse {
 /// queue recheck`.
 pub async fn recheck_queue_item(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueueRecheckResponse>, ApiError> {
     let config = state.config.read().await.clone();
+    let caller = crate::recorded::caller_of(access.as_deref());
     let response = with_queue_conn(&state, move |conn, runner_running| {
-        let outcome = queue::recheck_item_by_id(conn, &config, &item_id, queue::Actor::Person)?;
+        let outcome = queue::recheck_item_by_id(conn, &config, &item_id, caller)?;
         Ok(QueueRecheckResponse {
             status: outcome.status,
             message: outcome.message(runner_running),
@@ -476,8 +486,10 @@ pub struct WatchModeRequest {
 /// is up the mode is `off` again. Same as `conductor queue watch-mode <mode> --for <duration>`.
 pub async fn put_watch_mode(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Json(request): Json<WatchModeRequest>,
 ) -> Result<Json<queue::watch::WatchModeStatus>, ApiError> {
+    let person = crate::recorded::caller_of(access.as_deref());
     let modes = state.config.read().await.watch_modes();
     let mode = with_queue_conn(&state, move |conn, _| {
         let duration = request
@@ -485,9 +497,16 @@ pub async fn put_watch_mode(
             .as_deref()
             .map(queue::watch::parse_for)
             .transpose()?;
-        let person = queue::Caller::person();
         let now = chrono::Utc::now();
-        queue::watch::set_watch_mode(conn, &modes, &request.mode, duration, &person, now)
+        let set =
+            queue::watch::set_watch_mode(conn, &modes, &request.mode, duration, &person, now)?;
+        let mut detail = request.mode.clone();
+        if let Some(duration) = request.duration.as_deref() {
+            detail.push_str(&format!(" for {duration}"));
+        }
+        let record = queue::ActionRecord::default().with_detail(detail);
+        crate::recorded::record_on(conn, &person, queue::QueueActionKind::WatchMode, record);
+        Ok(set)
     })
     .await?;
     // No event: the queue watcher sends `queue_changed` when the list it shows changes.
