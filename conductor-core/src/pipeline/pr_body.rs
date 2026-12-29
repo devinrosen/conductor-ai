@@ -30,7 +30,8 @@
 //!   at approval. A device stage left to the base branch (`on_base`, #4492) gets one with its
 //!   note: it didn't run on this head, and when it last passed for the PR.
 //!   In a repo with `after_review = "quick"` (#4367) the section comes from the latest of verify,
-//!   a passed `quick-check` and passed `approval-checks`: what the quick check ran and that CI runs
+//!   a passed `quick-check` and passed `approval-checks` (or `wait-for-approval-results`, when it
+//!   ended the checks itself, #4617): what the quick check ran and that CI runs
 //!   the rest, or the table of what ran where on the approved commit. It carries
 //!   `<!-- conductor:quick-check <sha> -->` and never the record above, so that no later step
 //!   skips a check because of it.
@@ -497,7 +498,10 @@ impl<'a> Ctx<'a> {
             if is_step(e, "quick-check") && o.get("passed") == Some(&Value::Bool(true)) {
                 return self.quick_check_section(&o).map(Some);
             }
-            if is_step(e, "approval-checks") {
+            // The checks' result is wait-for-approval-results' when nothing was left for
+            // approval-checks (#4617); after a hand-over the wait's entry has no report and the
+            // loop goes on to the checks step's.
+            if is_step(e, "approval-checks") || is_step(e, "wait-for-approval-results") {
                 if let Some(text) = self.approval_section(&o, &self.entries[at + 1..])? {
                     return Ok(Some(text));
                 }
@@ -545,7 +549,8 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
-    /// What ran where on the approved commit, from `approval-checks` and the entries `after` it;
+    /// What ran where on the approved commit, from `approval-checks` (or the wait step that ended
+    /// the checks, `wait-for-approval-results`) and the entries `after` it;
     /// `None` when a check failed or nothing was reported.
     fn approval_section(
         &self,

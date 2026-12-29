@@ -1,7 +1,7 @@
 ---
 name: merge-prepared
 description: "verify-and-merge's second part: bring a prepared PR up to its latest base, check the merged head when the base moved, post the verification and squash-merge it, or end with prepare_again"
-version: "1.6.0"
+version: "1.7.0"
 target_types:
   - worktree
 hints:
@@ -13,6 +13,7 @@ hints:
   - "The build first (1.5.0, #4595): without after_review = \"quick\", merged-build (verify.sh with VERIFY_STAGE = \"build\" and FEATURE_BASE_BRANCH = \"{{base_branch}}\") runs before merged-base-suites, so a merged head that doesn't build is found before the slow suites. merged-base-suites, verify and wait-for-merged-checks sit in `unless merged-build.has_failures`, and prepared-outcome counts its failure as failed_after_base, naming the failing build check. verify's build stage then reports that pass on the same clean head without building again (conductor's stage memo); a dirty tree or a changed file the build covers builds again. Keep the name: it must differ from the quick path's verify-build, which prepared-outcome reads separately"
   - "The device suites on the base branch (1.4.0, #4492, conductor 0.47.0 or later): inside `if sync-base.base_synced` the device-on-base step runs device-on-base.sh first, as in prepare-merge, for the merged head. merged-base-suites gets DEVICE_ON_BASE = \"{{device_on_base}}\" (merged-suites.sh then runs no stage = \"device\" [[test_when]] entry), verify gets VERIFY_DEVICE_ON_BASE = \"{{device_on_base}}\" (verify.sh passes --device-on-base, and conductor decides again before it leaves the device stage out as on_base), the merged-suites step of the ci_after_base path sits under `unless device-on-base.device_on_base`, and post-prepared gets DEVICE_ON_BASE_NOTE = \"{{device_on_base_note}}\", so its comment says the device suites didn't run on the merged head. When the base didn't move the step doesn't run, and the placeholders stay unfilled, which every script reads as empty. Since 1.6.0 (#4594) the step passes PROOF_RULE = \"false\": merge-prepared has no check-proof, so device-on-base.sh reads no proof tests and conductor leaves the proof rule out."
   - "The tests on the merged head in CI (1.2.0, #4367, conductor 0.44.0 or later): after-base-mode.sh emits ci_after_base when .conductor/verify.toml says after_review = \"quick\". Then verify-build (verify.sh with VERIFY_STAGE = \"build\"), wait-for-ci-merged-checks, merged-checks (acceptance-checks.sh, PART = \"checks\", MERGED_FROM = \"{{synced_from}}\") and, when it leaves a device check, merged-suites (PART = \"device\") replace merged-base-suites and verify, each only when the one before passed. Without the setting nothing changes. Copy after-base-mode.sh, acceptance-checks.sh, ci-check-result.sh and verified-sha.sh too. The setting needs CI on the repo's PRs with a `ran: <check>` step after each check"
+  - "The wait for CI apart from the checks (1.7.0, #4617), as in prepare-merge 1.12.0: inside `if wait-for-ci-merged-checks.checks_green`, the wait-for-merged-results step runs acceptance-checks.sh with PART = \"checks\" and SPLIT = \"wait\": it reads verify's record and waits for CI's results, and when nothing is left it ends the checks itself, with the same outputs. Else it emits checks_left (and device_checks_left) and the evidence as ci_evidence, and the merged-checks step, inside `if wait-for-merged-results.checks_left`, runs the same script with SPLIT = \"run\" and CI_EVIDENCE = \"{{ci_evidence}}\", without waiting again. merged-suites sits in `unless wait-for-merged-results.suites_failed` and `unless merged-checks.suites_failed`, and runs on `wait-for-merged-results.device_checks_left`. conductor puts the wait step in the external pool and merged-checks, with SPLIT = \"run\", in compute (a repo's [resources] can move either); an unsplit merged-checks holds no place, as before. prepared-outcome.sh reads a failure from either step and names it merged-checks on both paths: copy it and acceptance-checks.sh of the same version"
   - "prepared-outcome.sh reads the steps above from prior_contexts and emits prepare_again (\"true\" or \"false\"), reason (not_prepared, conflict, head_moved, failed_after_base: any failure of the build, the suites, verify or the checks after the base moved, or checks_failed: a check failed or didn't finish after a refused merge), files, checks and base_moved, with the marker prepare_again when true. post-prepared and squash-merge sit in `unless prepared-outcome.prepare_again`, so a prepare_again run ends completed with nothing merged; verify-and-merge stops on it with stop-prepare-again.sh. The milestone queue reads these outputs"
   - "post-prepared.sh posts the merge's short verification comment (the prepared head, the merged head, and whether the base moved and verify passed on it), once per merged head. squash-merge passes --match-head-commit with the head sync-base left, refuses a withheld review with no recorded sign-off (REVIEW_WITHHELD and SIGNED_OFF_SHA from the record), and reads the head's required checks again just before the merge (it sources lib-pr-checks.sh and lib-gh-retry.sh), refusing when one is failing or still running; an empty list merges. wait-for-pr-checks.sh and squash-merge.sh also read the contexts the base branch's rules require (rulesets and classic protection, through gh api), and count one not registered on the head yet as pending; when the rules can't be read they warn and use gh pr checks --required alone (#4269)"
   - "squash-merge runs with ON_REFUSED = \"report\": required checks still pending, or a merge GitHub refuses because the base branch policy prohibits it, emit merge_refused with nothing merged. The `if squash-merge.merge_refused` block then runs wait-for-refused-checks (wait-for-pr-checks.sh, ON_FAIL = \"report\"), prepared-outcome again under the same name (its checks_failed gives prepare_again with reason checks_failed; the queue and verify-and-merge read the last prepared-outcome) and, under `if wait-for-refused-checks.checks_green`, retry-squash-merge: squash-merge once more without ON_REFUSED"
@@ -128,8 +129,8 @@ workflow merge-prepared {
         }
       }
 
-      // A build here, while CI runs. Then only what CI has no result for: merged-checks counts the
-      // files the merge brought in as changed too, so it covers the suites that only the incoming
+      // A build here, while CI runs. Then only what CI has no result for: the checks count the
+      // files the merge brought in as changed too, so they cover the suites that only the incoming
       // base touches, and merged-suites takes the device pool only when a device check is left.
       // Each step runs only when the one before it passed; prepared-outcome names the failure.
       if after-base-mode.ci_after_base {
@@ -146,19 +147,37 @@ workflow merge-prepared {
           }
 
           if wait-for-ci-merged-checks.checks_green {
-            script merged-checks {
+            // Two steps run the script (#4617), as in prepare-merge: wait-for-merged-results (the
+            // `external` pool) waits up to 30 minutes for CI's results, and merged-checks (the
+            // `compute` pool) runs what is left with the evidence the wait gathered
+            // (ci_evidence), without waiting again. When nothing is left the wait step ends the
+            // checks itself, with the same report, and merged-checks is skipped. The timeouts
+            // (seconds) must fit the wait, and the slowest run of the checks.
+            script wait-for-merged-results {
               run     = ".conductor/scripts/acceptance-checks"
-              env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
-              timeout = 9000
+              env     = { PART = "checks" SPLIT = "wait" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+              timeout = 3000
             }
 
-            unless merged-checks.suites_failed {
-              if merged-checks.device_checks_left {
-                unless device-on-base.device_on_base {
-                  script merged-suites {
-                    run     = ".conductor/scripts/acceptance-checks"
-                    env     = { PART = "device" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
-                    timeout = 5400
+            if wait-for-merged-results.checks_left {
+              script merged-checks {
+                run     = ".conductor/scripts/acceptance-checks"
+                env     = { PART = "checks" SPLIT = "run" CI_EVIDENCE = "{{ci_evidence}}" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+                timeout = 7200
+              }
+            }
+
+            // A failure when nothing was left is the wait step's; merged-checks.suites_failed is
+            // false when it was skipped. device_checks_left is the wait step's on both paths.
+            unless wait-for-merged-results.suites_failed {
+              unless merged-checks.suites_failed {
+                if wait-for-merged-results.device_checks_left {
+                  unless device-on-base.device_on_base {
+                    script merged-suites {
+                      run     = ".conductor/scripts/acceptance-checks"
+                      env     = { PART = "device" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+                      timeout = 5400
+                    }
                   }
                 }
               }

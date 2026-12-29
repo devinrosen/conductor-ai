@@ -720,6 +720,127 @@ assert_stderr_contains "no usable evidence from the wait step"
 assert_eq 1 "$(ran '^nextest run ')" "test runs"
 assert_row "cargo nextest -p core" "1 of 3 tests aren't in CI's list of passed tests"
 
+# --- ci-at-approval and merge-prepared split the same way (#4617) --------------------------------
+
+WF_DIR="$(dirname "$SCRIPTS")/workflows"
+# step_block FILE STEP — the lines of script STEP in FILE, from its `script` line to its closing brace.
+step_block() {
+  awk -v s="$2" '
+    !p && $0 ~ ("^ *script " s " \\{") { p = 1; d = 0 }
+    p { print; t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t); d += o - c; if (d <= 0) exit }' "$1"
+}
+# split_shape WF WAIT CHECKS — WAIT and CHECKS of WF run part checks of acceptance-checks.sh with
+# SPLIT = "wait" and SPLIT = "run", the checks step with the wait's evidence and inside
+# `if WAIT.checks_left`, and without the old 9000 s timeout of one step.
+split_shape() {
+  local file="$WF_DIR/$1.wf" wait checks left
+  [ -f "$file" ] || { fail "no $1.wf"; return 0; }
+  # Spaces squashed: ci-at-approval.wf aligns its env.
+  wait=$(step_block "$file" "$2" | tr -s ' ')
+  checks=$(step_block "$file" "$3" | tr -s ' ')
+  for want in 'acceptance-checks"' 'PART = "checks"' 'SPLIT = "wait"' 'timeout = 3000'; do
+    grep -qF -- "$want" <<< "$wait" || fail "$1: $2 lacks [$want]: $wait"
+  done
+  for want in 'acceptance-checks"' 'PART = "checks"' 'SPLIT = "run"' 'CI_EVIDENCE = "{{ci_evidence}}"' 'timeout = 7200'; do
+    grep -qF -- "$want" <<< "$checks" || fail "$1: $3 lacks [$want]: $checks"
+  done
+  if grep -qF 'CI_EVIDENCE' <<< "$wait"; then fail "$1: $2 passes CI_EVIDENCE"; fi
+  left=$(awk -v w="$2" -v c="$3" '$0 ~ ("^ *if " w "\\.checks_left \\{") { p = NR } p && $0 ~ ("^ *script " c " \\{") { print "inside"; exit }' "$file")
+  assert_eq inside "$left" "$1: $3 inside if $2.checks_left"
+}
+
+for split in "ci-at-approval wait-for-approval-results approval-checks" "merge-prepared wait-for-merged-results merged-checks"; do
+  read -r wf wait_step checks_step <<< "$split"
+
+  case_begin "$wf: $wait_step waits with SPLIT = wait, and $checks_step runs what is left with SPLIT = run (#4617)"
+  split_shape "$wf" "$wait_step" "$checks_step"
+
+  case_begin "$wf, every check covered by CI: $checks_step is skipped, and $wait_step's report is the one of one step (#4617)"
+  new_repo
+  # verify ran all but fmt on this commit, and CI passed fmt.
+  record "$HEAD_SHA" '["test targets compile","cargo clippy -p core","cargo nextest -p core"]'
+  ci completed "$FMT_OK"
+  checks checks
+  assert_exit 0
+  one=$(same_result)
+  : > "$STUB/calls"
+  two_steps
+  assert_exit 0
+  assert_no_run_step
+  assert_no_marker checks_left
+  assert_eq "" "$(cat "$STUB/calls")" "$wf: commands run"
+  assert_eq "$one" "$(same_result)" "$wf: the report of $wait_step"
+
+  case_begin "$wf, a check left to run: it runs once, in $checks_step, with the report of one step (#4617)"
+  new_repo
+  ci completed "$FMT_OK"
+  ci_tests $'core m::one\ncore m::two\n' ""
+  machine m::one m::two mac::only
+  checks checks
+  assert_exit 0
+  one=$(same_result)
+  : > "$STUB/calls"
+  two_steps
+  on_wait
+  assert_marker checks_left
+  assert_eq "" "$(wait_calls)" "$wf: commands of $wait_step"
+  on_run
+  assert_exit 0
+  assert_eq 1 "$(run_calls | grep -c '^nextest run ')" "$wf: test runs in $checks_step"
+  assert_eq "$one" "$(same_result)" "$wf: the report of $checks_step"
+
+  case_begin "$wf, a check that failed in CI: the same failure as one step, from $checks_step or from $wait_step (#4617)"
+  new_repo
+  ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+  checks checks
+  assert_marker suites_failed
+  one=$(same_result)
+  two_steps
+  on_run
+  assert_exit 0
+  assert_eq "$one" "$(same_result)" "$wf: the failure of $checks_step"
+  new_repo
+  record "$HEAD_SHA" '["test targets compile","cargo clippy -p core","cargo nextest -p core"]'
+  ci completed '[["fmt","failure"],["ran: cargo fmt","skipped"]]'
+  checks checks
+  one=$(same_result)
+  two_steps
+  assert_no_run_step
+  assert_eq "$one" "$(same_result)" "$wf: the failure of $wait_step"
+
+  case_begin "$wf, CI late: the progress line in $wait_step, then the check runs in $checks_step as in one step (#4617)"
+  new_repo
+  ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
+  echo 1000 > "$STUB/clock"
+  checks checks ACCEPTANCE_CI_WAIT=2
+  one=$(same_result)
+  echo 1000 > "$STUB/clock"
+  : > "$STUB/calls"
+  two_steps ACCEPTANCE_CI_WAIT=2
+  on_wait
+  assert_marker checks_left
+  assert_stderr_contains '<<<PROGRESS>>> {"doing":"waiting for CI: cargo fmt, tests","done":0,"total":2}'
+  on_run
+  assert_exit 0
+  assert_no_progress
+  assert_eq 1 "$(run_calls | grep -c '^fmt ')" "$wf: fmt runs once"
+  assert_eq "$one" "$(same_result)" "$wf: the report after CI came late"
+
+  case_begin "$wf, no CI run: the grace in $wait_step, then everything runs in $checks_step as in one step (#4617)"
+  new_repo
+  checks checks ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+  one=$(same_result)
+  : > "$STUB/calls"
+  two_steps ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=0
+  on_wait
+  assert_marker checks_left
+  assert_eq "" "$(wait_calls)" "$wf: commands of $wait_step"
+  on_run
+  assert_exit 0
+  assert_all_ran
+  assert_eq "$one" "$(same_result)" "$wf: the report without a CI run"
+done
+
 case_begin "two steps, a bad SPLIT fails the step"
 new_repo
 checks checks SPLIT=both

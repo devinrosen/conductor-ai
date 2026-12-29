@@ -3,13 +3,18 @@
 # fix (#4367)?
 #
 # OUTCOME says which question:
-#   checks (default)  after the checks. Reads the last wait-for-approval-checks, approval-checks,
-#           device-pending and verify-device entries of PRIOR_CONTEXTS:
+#   checks (default)  after the checks. Reads the last wait-for-approval-checks,
+#           wait-for-approval-results, approval-checks, device-pending and verify-device entries
+#           of PRIOR_CONTEXTS. The checks' result is wait-for-approval-results' when it ran
+#           without the marker checks_left (it ended the checks itself, #4617), else
+#           approval-checks', which must then have run. A run stored before the split has no
+#           wait-for-approval-results, and its approval-checks did both. A failure reads the same
+#           on both paths:
 #             - all passed: no marker, the run goes on as approved;
 #             - a required CI check failed, a check of verify.toml failed, or the device stage
 #               failed: the marker needs_ci_fix, and ci_failures for the fix-ci-failures brief: the
 #               failed CI checks, the failed `ran:` checks and the failing tests, from
-#               ci-check-result.sh --report, approval-checks' suite_report or the device result.
+#               ci-check-result.sh --report, the checks' suite_report or the device result.
 #               When CI's report can't be read it names the failed CI checks and says so;
 #             - it fails (exit 1) when CI hadn't finished at the wait's limit, since nothing is
 #               known to be broken; when a result is missing; and when CI_FIX_ROUNDS says that this
@@ -71,7 +76,15 @@ has() { jq -e --arg m "$2" '.markers | any(.[]; . == $m)' <<< "$1" > /dev/null; 
 ran() { jq -e '.ran' <<< "$1" > /dev/null; }
 
 WAIT=$(step wait-for-approval-checks) || fail "could not read the wait for CI"
-CHECKS=$(step approval-checks) || fail "could not read the checks' result"
+RESULTS=$(step wait-for-approval-results) || fail "could not read the wait for CI's results"
+# The step that reported the checks' result: see the top of this file.
+if ran "${RESULTS}" && ! has "${RESULTS}" checks_left; then
+  CHECKS="${RESULTS}"
+  CHECKS_STEP="wait-for-approval-results"
+else
+  CHECKS=$(step approval-checks) || fail "could not read the checks' result"
+  CHECKS_STEP="approval-checks"
+fi
 PENDING=$(step device-pending) || fail "could not read device-pending"
 DEVICE=$(step verify-device) || fail "could not read the device stage's result"
 SHORT="${HEAD_SHA:-}"
@@ -122,13 +135,13 @@ elif ! has "${WAIT}" checks_green; then
 elif ! ran "${CHECKS}"; then
   fail "the checks CI has no result for did not run on ${SHORT}"
 elif has "${CHECKS}" suites_failed; then
-  FAILURES=$(jq -r --arg sha "${SHORT}" '
+  FAILURES=$(jq -r --arg sha "${SHORT}" --arg step "${CHECKS_STEP}" '
     (.out.suite_report // "" | if type == "string" then (try fromjson catch {}) else . end) as $r
     | "Checks of .conductor/verify.toml that failed on \($sha):",
       ([($r.checks // [])[]? | objects | select(.result == "fail")
         | "- `\(.command)`" + (if (.tests // "") == "" then "" else ": failing tests: \(.tests)" end)
           + (if (.excerpt // "") == "" then "" else "\n\n" + (.excerpt | tostring)[0:2000] + "\n" end)]
-       | if length == 0 then "- \($r.summary // "unknown; see the step approval-checks")" else .[] end)' <<< "${CHECKS}") \
+       | if length == 0 then "- \($r.summary // "unknown; see the step \($step)")" else .[] end)' <<< "${CHECKS}") \
     || fail "could not read which check failed on ${SHORT}"
 elif ! ran "${PENDING}"; then
   fail "nothing says whether the device stage is pending on ${SHORT}"

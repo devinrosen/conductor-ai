@@ -1178,7 +1178,7 @@ by its name, so `verify-acceptance`, an agent step, is `agent`.
 | Any other `verify-*` | `tests` | its own name |
 | `precheck-tests` (no longer called, but older runs have it), `analyze-lint` | `tests` | its own name |
 | `merged-suites`, `merged-base-suites`, `fixed-suites`, `resolved-suites` | `tests` | `merged-suites` |
-| `wait-for-*-checks` | `ci` | its own name |
+| `wait-for-*-checks`, `wait-for-approval-results`, `wait-for-merged-results` | `ci` | its own name |
 | Any other script | `other` | its own name |
 
 **Failures** (`failures`, for each repo listed). The steps that failed on their own in the last 30
@@ -1895,19 +1895,24 @@ to about twice its usual time, so the pipeline base's CPU-heavy script steps tak
 `verify-test` and `verify-device` (#4115), `analyze-lint`, `reanalyze-lint`, `precheck-tests` (kept
 for runs started before 0.39.0), `acceptance-checks` (prepare-merge) and `fixed-checks`
 (reverify-acceptance-fix), which run a PR's checks before the acceptance verification (#4364,
-#4400), `merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`. With the default 2
+#4400), `approval-checks` (ci-at-approval) and `merged-checks` (merge-prepared), which run what CI
+has no result for (#4617, only when the step sets `SPLIT = "run"`), merge-prepared's
+`merged-build` and `merged-base-suites` (#4617), which build and test the merged head,
+`merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`. With the default 2
 places, a third queued run that gets to a verify stage is suspended until one of the first two ends
 its step.
 
-- **The wait for CI is a step of its own.** `acceptance-checks` and `fixed-checks` never wait for CI:
-  `wait-for-acceptance-checks` and `wait-for-fixed-checks` do that before them, in the
-  [`external`](#the-external-pool) pool. When the wait leaves nothing to run, as it often does, the
-  wait step ends the checks itself, with the same report, and the checks step is skipped, so no
-  `compute` place is waited for. `merged-suites` and `fixed-suites` run only the device checks
-  those steps leave.
-- **Not in it:** `approval-checks` (ci-at-approval) and `merged-checks` (merge-prepared), which also
-  run checks of verify.toml. They can wait up to 30 minutes for CI in the same step, and would hold
-  a place meanwhile.
+- **The wait for CI is a step of its own.** `acceptance-checks`, `fixed-checks`, `approval-checks`
+  and `merged-checks` never wait for CI: `wait-for-acceptance-checks`, `wait-for-fixed-checks`,
+  `wait-for-approval-results` and `wait-for-merged-results` do that before them, in the
+  [`external`](#the-external-pool) pool (#4400, #4617). When the wait leaves nothing to run, as it
+  often does, the wait step ends the checks itself, with the same report, and the checks step is
+  skipped, so no `compute` place is waited for. `merged-suites` and `fixed-suites` run only the
+  device checks those steps leave. `merged-build` and `merged-base-suites` never wait.
+- **Not in it:** the unsplit `approval-checks` and `merged-checks` of a pipeline base older than
+  0.49.0, which set no `SPLIT`. They wait up to 30 minutes for CI in the same step, and would hold a
+  place meanwhile, so a step of those names gets a default `compute` place only with
+  `SPLIT = "run"`. A repo's `[resources]` entry for either still gives it that pool, on both shapes.
 - **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
   changes it live.
 - **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
@@ -1936,9 +1941,11 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   `wait-for-rereview-checks`, `wait-for-start-conflict-checks`, `wait-for-acceptance-checks`
   and `wait-for-criterion-checks` (prepare-merge), `wait-for-fixed-checks` and
   `wait-for-fixed-criterion-checks` (reverify-acceptance-fix), `wait-for-approval-checks`
-  (ci-at-approval) and `wait-for-release-checks` (release). `wait-for-acceptance-checks` and
-  `wait-for-fixed-checks` wait for the CI results their checks step would use (#4400), and end at
-  once when there is nothing to wait for. `wait-for-criterion-checks` and
+  (ci-at-approval) and `wait-for-release-checks` (release), and the waits for CI's results
+  `wait-for-acceptance-checks` (prepare-merge), `wait-for-fixed-checks` (reverify-acceptance-fix),
+  `wait-for-approval-results` (ci-at-approval) and `wait-for-merged-results` (merge-prepared). These
+  four wait for the CI results their checks step would use (#4400, #4617), after the waits for the
+  required checks, and end at once when there is nothing to wait for. `wait-for-criterion-checks` and
   `wait-for-fixed-criterion-checks` wait for the checks an acceptance criterion depends on (#4521),
   after the acceptance agent, and end at once when no criterion does. A step that asks GitHub once, or retries a `gh` call, isn't one.
 - **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
