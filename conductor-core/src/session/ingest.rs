@@ -9,7 +9,8 @@
 //!    (the `failed` arm is the reaper's "once more" pass after a `kill -9`). New complete
 //!    lines are read from `agent_runs.transcript_offset`; then, in one IMMEDIATE
 //!    transaction, the offset is compare-and-swapped (the claim: a second poller that read
-//!    the same range finds it moved and writes nothing), session totals are written, per-turn
+//!    the same range finds it moved and writes nothing), session totals are written (the cost
+//!    as the run's own part, so a takeover doesn't count the headless run again), per-turn
 //!    usage is merged into the turn's `result` event and `num_turns` is set.
 //! 2. **Denial check** for `waiting_for_feedback` runs with a pending permission request: a
 //!    rejection or interrupt entry newer than the request moves the run to `idle`. This scan
@@ -373,15 +374,20 @@ fn apply_metrics(
     // Session totals: the latest cost-state is exact and cumulative. Messages after it (or all
     // of them when there is none) are added on top and marked estimated. `cost_usd` is left
     // alone then: transcripts no longer carry per-entry cost and we don't price tokens.
+    // The cost is the run's own part of the session's: see [`own_session_cost`].
     let latest = parsed.latest_cost_state();
     if let Some((_, cs)) = latest {
+        let cost = match cs.cost_usd {
+            Some(total) => Some(own_session_cost(&tx, run_id, total)?),
+            None => None,
+        };
         tx.execute(
             "UPDATE agent_runs SET cost_usd = COALESCE(:cost, cost_usd), \
              input_tokens = :i, output_tokens = :o, cache_read_input_tokens = :cr, \
              cache_creation_input_tokens = :cc, duration_ms = COALESCE(:dur, duration_ms), \
              usage_estimated = 0 WHERE id = :id",
             named_params! {
-                ":cost": cs.cost_usd, ":i": cs.tokens.input, ":o": cs.tokens.output,
+                ":cost": cost, ":i": cs.tokens.input, ":o": cs.tokens.output,
                 ":cr": cs.tokens.cache_read, ":cc": cs.tokens.cache_creation,
                 ":dur": cs.api_duration_ms, ":id": run_id,
             },
@@ -419,6 +425,51 @@ fn apply_metrics(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+const EARLIER_SESSION_COST_SQL: &str = "SELECT COALESCE(SUM(a.cost_usd), 0) FROM agent_runs a \
+     WHERE a.session_id = :session AND a.id != :id AND a.runtime != :interactive AND ";
+
+/// The part of a session's cost `total` that is `run_id`'s own.
+///
+/// A transcript's cost-state covers the whole session, also across `claude --resume`. An
+/// interactive takeover (`session/takeover.rs`) resumes the session of a headless run, whose
+/// row already holds its own cost, so the takeover row takes only what the session cost on
+/// top of that: `total` less the counted non-interactive runs on the same session. The rows
+/// together then count the session once. An ordinary interactive session has no such rows and
+/// keeps `total`. A result below zero (a total lower than what was recorded before) is 0.
+fn own_session_cost(conn: &Connection, run_id: &str, total: f64) -> Result<f64> {
+    let session: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM agent_runs WHERE id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(session) = session.filter(|s| !s.is_empty()) else {
+        return Ok(total);
+    };
+    let sql = format!(
+        "{EARLIER_SESSION_COST_SQL}{}",
+        crate::usage::counted_agent_run("a")
+    );
+    let earlier: f64 = conn.query_row(
+        &sql,
+        named_params! { ":session": session, ":id": run_id, ":interactive": INTERACTIVE_RUNTIME },
+        |r| r.get(0),
+    )?;
+    let own = total - earlier;
+    if own < 0.0 {
+        tracing::debug!(
+            run_id,
+            total,
+            earlier,
+            "session cost is below what its other runs recorded; recording 0"
+        );
+        return Ok(0.0);
+    }
+    Ok(own)
 }
 
 /// A run's `prompt` and `result` events, loaded once per pass.
@@ -713,6 +764,52 @@ mod tests {
         let again = TranscriptIngester::new().poll(&conn, now());
         assert_eq!(again, IngestStats::default());
         assert_eq!(usage_of(&conn, "result", "P1").unwrap()["messages"], 3);
+    }
+
+    const SESSION_COST_STATE: &str =
+        r#"{"type":"cost-state","totalCostUSD":2.25,"totalAPIDuration":1000,"modelUsage":{}}"#;
+
+    fn cost_of(conn: &Connection, id: &str) -> Option<f64> {
+        conn.query_row(
+            "SELECT cost_usd FROM agent_runs WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn takeover_row_records_only_its_own_part_of_the_session_cost() {
+        let (conn, _d, _path) = setup("idle", &format!("{SESSION_COST_STATE}\n"));
+        // The headless run the takeover resumed: same session, its own cost recorded.
+        conn.execute(
+            "INSERT INTO agent_runs (id, worktree_id, repo_id, session_id, prompt, status, \
+             started_at, runtime, cost_usd) \
+             VALUES ('h-1', 'w1', 'r1', 'r-1', 'p', 'completed', '2026-11-03T16:00:00+00:00', \
+             'claude', 1.5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET parent_run_id = 'h-1' WHERE id = 'r-1'",
+            [],
+        )
+        .unwrap();
+
+        let stats = TranscriptIngester::new().poll(&conn, now());
+        assert_eq!(stats.metrics_applied, 1);
+        let own = cost_of(&conn, "r-1").unwrap();
+        assert!((own - 0.75).abs() < 1e-9, "{own}");
+        let both = own + cost_of(&conn, "h-1").unwrap();
+        assert!((both - 2.25).abs() < 1e-9, "{both}");
+    }
+
+    #[test]
+    fn session_without_other_runs_records_the_full_cost() {
+        let (conn, _d, _path) = setup("idle", &format!("{SESSION_COST_STATE}\n"));
+        TranscriptIngester::new().poll(&conn, now());
+        let cost = cost_of(&conn, "r-1").unwrap();
+        assert!((cost - 2.25).abs() < 1e-9, "{cost}");
     }
 
     #[test]
