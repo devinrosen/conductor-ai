@@ -792,7 +792,9 @@ impl ConductorQueueHost {
                 .into_values()
                 .flatten()
                 .collect();
-            state.trials.retain(|(a, b), _| heads.contains(a) && heads.contains(b));
+            state
+                .trials
+                .retain(|(a, b), _| heads.contains(a) && heads.contains(b));
             state.conflict_waits.clear();
             // A moved item makes the lookups old, but polls the wake signal starts must not ask
             // GitHub more often than polls every `poll_secs` did (#4130): `moved` waits for the
@@ -830,7 +832,9 @@ impl ConductorQueueHost {
         state.failed_steps.retain(|id, _| known.contains(id));
         state.split.retain(|id, _| known.contains(id));
         let views: HashSet<&str> = snapshot.views.iter().map(|v| v.id.as_str()).collect();
-        state.headless_logged.retain(|id| views.contains(id.as_str()));
+        state
+            .headless_logged
+            .retain(|id| views.contains(id.as_str()));
         Ok(())
     }
 
@@ -2411,7 +2415,9 @@ impl ConductorQueueHost {
         snapshot: &Snapshot,
         view: &QueueItem,
     ) -> Option<QueueItem> {
-        let ahead = ahead_of(&snapshot.views, view, |o| self.never_ahead(conn, snapshot, o));
+        let ahead = ahead_of(&snapshot.views, view, |o| {
+            self.never_ahead(conn, snapshot, o)
+        });
         if ahead.is_empty() {
             return None;
         }
@@ -2432,7 +2438,9 @@ impl ConductorQueueHost {
             })
         })?;
         let ahead_id = found.id.clone();
-        self.state().conflict_waits.insert(view.id.clone(), ahead_id);
+        self.state()
+            .conflict_waits
+            .insert(view.id.clone(), ahead_id);
         Some(found.clone())
     }
 

@@ -793,7 +793,11 @@ impl Shared {
     /// that it waits for before it prepares (#4587). A note that no longer holds, because that
     /// item is no longer ahead, isn't shown.
     fn conflict_ahead(&self, item: &QueueItem) -> Option<&QueueItem> {
-        let wait = self.notes.conflict_waits.iter().find(|w| w.item_id == item.id)?;
+        let wait = self
+            .notes
+            .conflict_waits
+            .iter()
+            .find(|w| w.item_id == item.id)?;
         let ahead = self.items.iter().find(|i| i.id == wait.ahead_id)?;
         let held = !ahead.may_finish() || self.at_gate.contains(&ahead.id);
         (is_ahead(ahead, item) && !held).then_some(ahead)

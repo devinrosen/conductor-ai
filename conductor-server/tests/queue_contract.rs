@@ -331,7 +331,10 @@ async fn an_approved_item_names_the_conflicting_item_ahead_of_it() {
     );
     let path = format!("/api/queue/{approved}");
     let (_, one) = server.json("GET", &path, LOCALHOST, "").await;
-    assert_eq!(one["detail"]["waiting_for_merge"], shown["waiting_for_merge"]);
+    assert_eq!(
+        one["detail"]["waiting_for_merge"],
+        shown["waiting_for_merge"]
+    );
 
     queue::seed_conflict_wait(&server.conn, &approved, server.fixture.item(fx::MERGED));
     let (_, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
