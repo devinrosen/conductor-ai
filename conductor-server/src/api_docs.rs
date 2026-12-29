@@ -243,9 +243,7 @@ mod tests {
         };
         let read = row("| GET | `/api/repos` |");
         assert!(
-            read.ends_with(
-                "| reads | `machine` or `person` | anyone who can reach the server |"
-            ),
+            read.ends_with("| reads | `machine` or `person` | anyone who can reach the server |"),
             "{read}"
         );
         let local = row("| POST | `/api/workflows/runs/{id}/gate/approve` |");
