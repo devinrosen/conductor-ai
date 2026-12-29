@@ -2323,7 +2323,10 @@ mod tests {
         // None: neither the text nor the JSON has the section.
         let r = report(vec![], vec![]);
         assert!(!render_drift_text(&r).contains("Old setting names"));
-        assert!(serde_json::to_value(&r).unwrap().get("old_setting_names").is_none());
+        assert!(serde_json::to_value(&r)
+            .unwrap()
+            .get("old_setting_names")
+            .is_none());
     }
 
     #[test]

@@ -1570,7 +1570,13 @@ fn every_verify_rename_of_the_table_is_read_by_the_parser() {
             .iter()
             .map(|(old, new)| {
                 let c = ok(&text(r.old, old));
-                assert_eq!(c, ok(&text(r.new, new)), "{} = {old} -> {} = {new}", r.old, r.new);
+                assert_eq!(
+                    c,
+                    ok(&text(r.new, new)),
+                    "{} = {old} -> {} = {new}",
+                    r.old,
+                    r.new
+                );
                 c
             })
             .collect();

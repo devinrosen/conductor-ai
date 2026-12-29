@@ -40,7 +40,8 @@ pub fn after_review_problem(root: &Path, cfg: &VerifyConfig) -> Option<String> {
     let why = match read_pipeline_toml(root) {
         Err(e) => format!("whether CI runs on the repo's PRs can't be read: {e}"),
         Ok(Some(p)) if p.ci.as_ref().is_some_and(|ci| !ci.runs_on_prs) => {
-            "pipeline.toml says `[ci] runs_on_prs = false`: no CI runs on the repo's PRs".to_string()
+            "pipeline.toml says `[ci] runs_on_prs = false`: no CI runs on the repo's PRs"
+                .to_string()
         }
         Ok(_) => {
             let (found, unread) = scan_ran_steps(root);
@@ -218,7 +219,11 @@ mod tests {
 
     #[test]
     fn full_needs_nothing() {
-        for config in ["", "after_review = \"full\"", "checks_after_review = \"full\""] {
+        for config in [
+            "",
+            "after_review = \"full\"",
+            "checks_after_review = \"full\"",
+        ] {
             let files = [(".conductor/pipeline.toml", "[ci]\npr_checks = false\n")];
             assert_eq!(problem(config, &files), None);
         }

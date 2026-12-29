@@ -356,7 +356,10 @@ mod tests {
                 assert_eq!(r.new_value(new), None, "{new} is no old value");
             }
         }
-        assert_eq!(current(SettingsFile::Verify, &["review"], "code_names"), "code_names");
+        assert_eq!(
+            current(SettingsFile::Verify, &["review"], "code_names"),
+            "code_names"
+        );
         // The top-level `base`, the pipeline base's version, keeps its name.
         assert_eq!(find(SettingsFile::Pipeline, &[], "base"), None);
     }
@@ -365,9 +368,11 @@ mod tests {
     fn check_lists_each_old_name_with_its_new_one() {
         let found = check(
             SettingsFile::Pipeline,
-            &raw("base = \"0.49.0\"\n[ci]\npr_checks = false\n[resources]\nverify = \"s\"\n\
+            &raw(
+                "base = \"0.49.0\"\n[ci]\npr_checks = false\n[resources]\nverify = \"s\"\n\
                   [[queue.hold_merge]]\nbase = \"main\"\nreason = \"QA\"\n\
-                  [[queue.hold_merge]]\nbase = \"x\"\nreason = \"QA\"\n"),
+                  [[queue.hold_merge]]\nbase = \"x\"\nreason = \"QA\"\n",
+            ),
         )
         .unwrap();
         let pairs: Vec<(&str, &str)> = found
@@ -379,15 +384,20 @@ mod tests {
             [
                 ("`[ci] pr_checks`", "`[ci] runs_on_prs`"),
                 ("`[resources]`", "`[step_pools]`"),
-                ("`base` in `[[queue.hold_merge]]`", "`base_branch` in `[[queue.hold_merge]]`"),
+                (
+                    "`base` in `[[queue.hold_merge]]`",
+                    "`base_branch` in `[[queue.hold_merge]]`"
+                ),
             ]
         );
         assert!(found.iter().all(|o| o.file == ".conductor/pipeline.toml"));
 
         let found = check(
             SettingsFile::Verify,
-            &raw("after_review = \"quick\"\n[review]\ncode = \"all-except\"\n\
-                  detect_diff = \"full\"\n"),
+            &raw(
+                "after_review = \"quick\"\n[review]\ncode = \"all-except\"\n\
+                  detect_diff = \"full\"\n",
+            ),
         )
         .unwrap();
         let pairs: Vec<(&str, &str)> = found
@@ -451,7 +461,11 @@ mod tests {
             (
                 SettingsFile::Pipeline,
                 "[[queue.finish_on_approve]]\nbase = \"m\"\nbase_branch = \"m\"\nreason = \"QA\"\n",
-                &["`[[queue.finish_on_approve]]` rule 1", "`base`", "`base_branch`"][..],
+                &[
+                    "`[[queue.finish_on_approve]]` rule 1",
+                    "`base`",
+                    "`base_branch`",
+                ][..],
             ),
             (
                 SettingsFile::Verify,
@@ -486,7 +500,11 @@ mod tests {
             "[ci]\npr_checks = false\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join(".conductor/verify.toml"), "after_review = [").unwrap();
+        std::fs::write(
+            dir.path().join(".conductor/verify.toml"),
+            "after_review = [",
+        )
+        .unwrap();
         let found = old_names_in(dir.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].old, "`[ci] pr_checks`");

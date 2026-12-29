@@ -960,7 +960,11 @@ impl Builder<'_> {
         let Some((r, old)) = setting_names::find(SettingsFile::Verify, table, name) else {
             return Ok(None);
         };
-        if self.renamed.iter().any(|(seen, was_old)| *seen == r && *was_old != old) {
+        if self
+            .renamed
+            .iter()
+            .any(|(seen, was_old)| *seen == r && *was_old != old)
+        {
             return Err(self.src.err_at(at, r.both_names_message(None)));
         }
         self.renamed.push((r, old));

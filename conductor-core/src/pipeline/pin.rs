@@ -1255,14 +1255,25 @@ mod tests {
             let old = parse_pipeline_toml(&text_with(r, r.old), "t").unwrap();
             let new = parse_pipeline_toml(&text_with(r, r.new), "t").unwrap();
             assert_eq!(old, new, "{} -> {}", r.old, r.new);
-            assert_ne!(old, PipelineToml::default(), "{}: the setting was read", r.new);
+            assert_ne!(
+                old,
+                PipelineToml::default(),
+                "{}: the setting was read",
+                r.new
+            );
         }
         assert_eq!(n, 4);
     }
 
     #[test]
     fn ci_runs_on_prs_and_pr_checks_give_the_same_value() {
-        let of = |text: &str| parse_pipeline_toml(text, "t").unwrap().ci.unwrap().runs_on_prs;
+        let of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .ci
+                .unwrap()
+                .runs_on_prs
+        };
         for value in [false, true] {
             assert_eq!(
                 of(&format!("[ci]\nruns_on_prs = {value}\n")),
@@ -1346,7 +1357,6 @@ mod tests {
 
     #[test]
     fn versions_compare_numerically() {
-
         use std::cmp::Ordering::*;
         assert_eq!(compare_versions("0.25.10", "0.25.9"), Greater);
         assert_eq!(compare_versions("0.25.1", "0.25.1"), Equal);

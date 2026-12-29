@@ -4020,7 +4020,9 @@ fn pipeline_verify_config_errors_name_the_file_and_line() {
         .args(["pipeline", "verify-config", "--file", "custom.toml"])
         .assert()
         .code(1)
-        .stderr("custom.toml: [review] `not_code_globs` needs files_are_code = \"unless-listed\"\n");
+        .stderr(
+            "custom.toml: [review] `not_code_globs` needs files_are_code = \"unless-listed\"\n",
+        );
 
     // --file and --repo are exclusive.
     conductor_cmd(home.path())
