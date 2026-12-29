@@ -58,10 +58,7 @@ fn remove_legacy_entry(path: &Path) -> Result<bool> {
             path.display()
         );
     }
-    let Some(servers) = value
-        .get_mut("mcpServers")
-        .and_then(|v| v.as_object_mut())
-    else {
+    let Some(servers) = value.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
         return Ok(false);
     };
     if servers.remove(SERVER_NAME).is_none() {
@@ -149,7 +146,11 @@ impl ClaudeCli {
             } else {
                 stderr.trim().to_string()
             };
-            bail!("`claude {}` failed ({}): {detail}", args.join(" "), out.status);
+            bail!(
+                "`claude {}` failed ({}): {detail}",
+                args.join(" "),
+                out.status
+            );
         }
         Ok(out)
     }
@@ -192,7 +193,8 @@ impl ClaudeCli {
 /// `claude mcp get`. Every error carries the command to run by hand.
 fn install_with(claude: &ClaudeCli, exe: &Path, settings_path: &Path) -> Result<()> {
     let manual = claude.manual_add_command(exe);
-    let with_manual = |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nRegister it by hand:\n  {manual}");
+    let with_manual =
+        |e: anyhow::Error| anyhow::anyhow!("{e:#}\n\nRegister it by hand:\n  {manual}");
 
     let removed_legacy = remove_legacy_entry(settings_path)?;
     let exe_str = exe.display().to_string();

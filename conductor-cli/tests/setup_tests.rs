@@ -186,7 +186,10 @@ fn install_registers_via_claude_mcp_add_then_get() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("registered in Claude Code"), "{stdout}");
-    assert!(stdout.contains("claude plugin install conductor@conductor-ai"), "{stdout}");
+    assert!(
+        stdout.contains("claude plugin install conductor@conductor-ai"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -331,7 +334,11 @@ fn install_fails_when_mcp_add_fails() {
     let out = cmd.output().unwrap();
 
     assert_failed_with_manual_command(&out);
-    assert!(text(&out).contains("stub: mcp add failed"), "{}", text(&out));
+    assert!(
+        text(&out).contains("stub: mcp add failed"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -343,7 +350,11 @@ fn install_fails_when_mcp_get_fails() {
     let out = cmd.output().unwrap();
 
     assert_failed_with_manual_command(&out);
-    assert!(text(&out).contains("stub: mcp get failed"), "{}", text(&out));
+    assert!(
+        text(&out).contains("stub: mcp get failed"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
