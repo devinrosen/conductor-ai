@@ -305,7 +305,16 @@ fn an_item_stops_waiting_when_the_item_ahead_is_parked() {
 #[test]
 fn an_item_stops_waiting_when_the_item_ahead_is_cancelled() {
     let f = Fixture::second_waits_for_first(2);
-    set_state(&f.conn, &f.item(1).id, QueueState::Cancelled, None).unwrap();
+    // Cancelling an item ends its run and takes it out of the queue.
+    let id = f.item(1).id;
+    let run = f
+        .launches_of(PREPARE_WORKFLOW)
+        .into_iter()
+        .find(|l| l.item == id)
+        .unwrap()
+        .run;
+    f.set_run_status(&run, "cancelled");
+    crate::queue::remove_item(&f.conn, &f.item(1).id).unwrap();
     f.second_prepares();
 }
 

@@ -98,10 +98,13 @@ pub(crate) fn merge_tree(dir: &Path, a: &str, b: &str) -> Result<TrialMerge> {
     let failed = |message: String| {
         ConductorError::Git(SubprocessFailure::from_message("git merge-tree", message))
     };
-    let (status, _, stderr) = run_output_with_timeout(cmd, GIT_TIMEOUT).map_err(failed)?;
+    let (status, stdout, stderr) = run_output_with_timeout(cmd, GIT_TIMEOUT).map_err(failed)?;
+    // A conflict prints the tree it wrote first; an unknown commit also exits 1 but prints
+    // nothing on stdout.
+    let wrote_tree = !String::from_utf8_lossy(&stdout).trim().is_empty();
     match status.code() {
         Some(0) => Ok(TrialMerge::Clean),
-        Some(1) => Ok(TrialMerge::Conflicts),
+        Some(1) if wrote_tree => Ok(TrialMerge::Conflicts),
         _ => {
             let stderr = String::from_utf8_lossy(&stderr);
             let first = stderr.lines().next().unwrap_or("").trim().to_string();
