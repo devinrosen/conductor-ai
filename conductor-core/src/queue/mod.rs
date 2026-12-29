@@ -155,8 +155,8 @@ pub mod watch;
 mod tests;
 
 pub use actor::{
-    actions_between, answerer_with_key, gate_keys, record_api_action, record_api_action_on_item,
-    ActionBy, ActionRecord, Actor, Caller, QueueActionKind, RecordedKey, StoredAction,
+    actions_between, answerer_with_key, gate_keys, record_action, record_api_action_on_item,
+    ActionRecord, Actor, Caller, QueueActionKind, RecordedKey, StoredAction,
 };
 pub use after::{
     BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,

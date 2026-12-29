@@ -3,14 +3,14 @@
 //! Without `[notifications.apns]` nothing is pushed, and both routes answer 501, so the app falls
 //! back to its local notifications.
 
+use crate::recorded::RequestCaller;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::{Extension, Json};
+use axum::Json;
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::push_devices::{self, PushDevice, PushEnvironment};
 use conductor_core::queue::{ActionRecord, QueueActionKind};
-use conductor_core::server_keys::Access;
 use serde::Deserialize;
 
 use crate::error::{ApiError, ErrorResponse};
@@ -73,10 +73,9 @@ fn invalid_to_422(err: ConductorError) -> ApiError {
 /// custom data, so an app with several servers can say which one it is from.
 pub async fn register_device(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     body: Result<Json<RegisterDevice>, JsonRejection>,
 ) -> Result<Json<PushDevice>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     ensure_configured(&state).await?;
     let Json(body) = body.map_err(|e| ApiError::UnprocessableEntity(e.body_text()))?;
     let kinds = body.kinds.unwrap_or_else(push_devices::default_kinds);
@@ -118,10 +117,9 @@ pub async fn register_device(
 /// Remove a device: it gets no more pushes. A token that isn't registered is no error.
 pub async fn remove_device(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Path(token): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     ensure_configured(&state).await?;
     let db_path = state.db_path.clone();
     crate::timings::spawn_blocking(move || -> CoreResult<bool> {

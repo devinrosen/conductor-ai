@@ -7,10 +7,10 @@
 
 use std::path::PathBuf;
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::Extensions;
-use conductor_core::queue::{
-    record_api_action, ActionRecord, Caller, QueueActionKind, RecordedKey,
-};
+use conductor_core::queue::{record_action, ActionRecord, Caller, QueueActionKind, RecordedKey};
 use conductor_core::server_keys::Access;
 use rusqlite::Connection;
 
@@ -27,6 +27,17 @@ pub(crate) fn caller_in(extensions: &Extensions) -> Caller {
     caller_of(extensions.get::<Access>())
 }
 
+/// The caller of the request, as a handler's argument: `RequestCaller(caller): RequestCaller`.
+pub(crate) struct RequestCaller(pub Caller);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestCaller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(RequestCaller(caller_in(&parts.extensions)))
+    }
+}
+
 /// Record `caller`'s change `kind` on `conn`, now.
 pub(crate) fn record_on(
     conn: &Connection,
@@ -34,7 +45,7 @@ pub(crate) fn record_on(
     kind: QueueActionKind,
     record: ActionRecord,
 ) {
-    record_api_action(conn, caller, kind, record, chrono::Utc::now());
+    record_action(conn, caller, kind, record, chrono::Utc::now());
 }
 
 /// Record `caller`'s change `kind` on a connection of its own to `db_path`, off the async
@@ -45,8 +56,21 @@ pub(crate) async fn record(
     kind: QueueActionKind,
     record: ActionRecord,
 ) {
+    record_with(db_path, kind, move |conn| {
+        record_on(conn, &caller, kind, record)
+    })
+    .await;
+}
+
+/// Run `write`, which records a change `kind`, on a connection of its own to `db_path`, off the
+/// async threads: the one place that opens it and logs a failure to.
+pub(crate) async fn record_with(
+    db_path: PathBuf,
+    kind: QueueActionKind,
+    write: impl FnOnce(&Connection) + Send + 'static,
+) {
     let written = crate::state::on_database(db_path, move |conn| {
-        record_on(conn, &caller, kind, record);
+        write(conn);
         Ok(())
     })
     .await;

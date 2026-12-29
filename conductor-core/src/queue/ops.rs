@@ -43,7 +43,7 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
-use super::actor::{record_on_item_id, ActionBy, Caller as ActionCaller, QueueActionKind};
+use super::actor::{record_on_item_id, Caller as ActionCaller, QueueActionKind};
 use super::after::{check_action, check_mark, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
@@ -275,7 +275,7 @@ pub(super) struct ChangeMade {
 
 impl ChangeMade {
     /// Record it as the action of `by`. A failure is logged.
-    fn record(&self, conn: &Connection, by: impl Into<ActionBy>, now: DateTime<Utc>) {
+    fn record(&self, conn: &Connection, by: impl Into<ActionCaller>, now: DateTime<Utc>) {
         record_on_item_id(
             conn,
             by,

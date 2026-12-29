@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::recorded::RequestCaller;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -1036,10 +1037,9 @@ pub async fn get_gate_plan(
 /// Cancel a workflow run.
 pub async fn cancel_workflow(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     // Its own connection: cancelling waits up to 5 seconds for each agent to exit.
     let run_id = id.clone();
     crate::timings::spawn_blocking(move || -> conductor_core::error::Result<()> {
@@ -1100,11 +1100,10 @@ pub struct PauseWorkflowRequest {
 /// from the step the run paused before. Who pauses is the user the server runs as.
 pub async fn pause_workflow_run(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<conductor_core::queue::RunPause>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     // As for a gate answer: an empty body with a JSON content type gives no reason.
     let reason = if body.trim_ascii().is_empty() {
         None
@@ -1243,11 +1242,10 @@ pub async fn dismiss_workflow_run(
 /// step of the root.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Path(id): Path<String>,
     Json(req): Json<ResumeWorkflowRequest>,
 ) -> Result<(StatusCode, Json<RunActionResponse>), ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     let config = state.config.read().await.clone();
     let options = ResumeOptions {
         step: req.from_step,

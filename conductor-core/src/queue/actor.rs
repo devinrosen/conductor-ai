@@ -150,14 +150,6 @@ impl Caller {
         self.key.as_ref()
     }
 
-    /// Who acted, as a row of `queue_actions` records it.
-    pub fn by(&self) -> ActionBy {
-        ActionBy {
-            actor: self.actor,
-            key: self.key.clone(),
-        }
-    }
-
     /// Whether a watch mode limits the caller.
     pub fn is_limited(&self) -> bool {
         self.modes.is_some()
@@ -209,24 +201,9 @@ impl From<&crate::server_keys::KeyHolder> for RecordedKey {
     }
 }
 
-/// Who took an action, as a row records it: the actor, and the server key when it came over the
-/// API with one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionBy {
-    pub actor: Actor,
-    pub key: Option<RecordedKey>,
-}
-
-impl From<Actor> for ActionBy {
-    /// `actor`, without a key.
-    fn from(actor: Actor) -> Self {
-        ActionBy { actor, key: None }
-    }
-}
-
-impl From<&Caller> for ActionBy {
+impl From<&Caller> for Caller {
     fn from(caller: &Caller) -> Self {
-        caller.by()
+        caller.clone()
     }
 }
 
@@ -426,9 +403,9 @@ pub(crate) fn stored_time(at: DateTime<Utc>) -> String {
 
 /// Record that `actor` took the action `kind` at `at`. A failure is logged, never returned: the
 /// action has been made already.
-pub(crate) fn record_action(
+pub fn record_action(
     conn: &Connection,
-    by: impl Into<ActionBy>,
+    by: impl Into<Caller>,
     kind: QueueActionKind,
     record: ActionRecord,
     at: DateTime<Utc>,
@@ -443,19 +420,7 @@ pub(crate) fn record_action(
     }
 }
 
-/// Record a change made over the API (#4536) by `caller`, with the key it came with. A failure
-/// is logged, never returned: the change stands.
-pub fn record_api_action(
-    conn: &Connection,
-    caller: &Caller,
-    kind: QueueActionKind,
-    record: ActionRecord,
-    at: DateTime<Utc>,
-) {
-    record_action(conn, caller, kind, record, at);
-}
-
-/// [`record_api_action`] for a change of the item `item_id`, which is looked up for its repo and
+/// [`record_action`] for a change of the item `item_id`, which is looked up for its repo and
 /// ticket. When it can't be read (it was removed), the change is recorded with the ID alone.
 pub fn record_api_action_on_item(
     conn: &Connection,
@@ -472,7 +437,7 @@ pub fn record_api_action_on_item(
 /// some: the one place an action on an item is put together.
 pub(crate) fn record_on_item(
     conn: &Connection,
-    by: impl Into<ActionBy>,
+    by: impl Into<Caller>,
     kind: QueueActionKind,
     item: &QueueItem,
     detail: Option<String>,
@@ -488,7 +453,7 @@ pub(crate) fn record_on_item(
 /// action is recorded with the ID alone.
 pub(crate) fn record_on_item_id(
     conn: &Connection,
-    by: impl Into<ActionBy>,
+    by: impl Into<Caller>,
     kind: QueueActionKind,
     item_id: &str,
     detail: Option<String>,
@@ -511,7 +476,7 @@ pub(crate) fn record_on_item_id(
 
 fn insert_action(
     conn: &Connection,
-    by: &ActionBy,
+    by: &Caller,
     kind: QueueActionKind,
     record: &ActionRecord,
     at: DateTime<Utc>,
@@ -526,8 +491,8 @@ fn insert_action(
             ":id": crate::new_id(),
             ":at": stored_time(at),
             ":actor": by.actor.name(),
-            ":key_id": by.key.as_ref().map(|key| key.id.as_str()),
-            ":key_name": by.key.as_ref().map(|key| key.name.as_str()),
+            ":key_id": by.key().map(|key| key.id.as_str()),
+            ":key_name": by.key().map(|key| key.name.as_str()),
             ":kind": kind.name(),
             ":repo_id": record.repo_id,
             ":item_id": record.item_id,
@@ -611,13 +576,18 @@ pub fn actions_between(
     Ok(actions)
 }
 
-/// The key of a row, from its `key_id` and `key_name`; `None` without an id. A name is copied
-/// with every id, so one missing is shown as empty rather than losing the id.
+/// The key of a row, from its `key_id` and `key_name`. Both are written together, so a row with
+/// only one of them is damaged: it is logged and read as without a key, so that a key's name is
+/// always a real one.
 fn stored_key(id: Option<String>, name: Option<String>) -> Option<RecordedKey> {
-    id.map(|id| RecordedKey {
-        id,
-        name: name.unwrap_or_default(),
-    })
+    match (id, name) {
+        (Some(id), Some(name)) => Some(RecordedKey { id, name }),
+        (None, None) => None,
+        (id, name) => {
+            tracing::warn!(?id, ?name, "queue: an action row with half a key; read as without one");
+            None
+        }
+    }
 }
 
 /// The keys that answered the gates `steps` (each a run's id and a step's id), by step id, read in
@@ -692,6 +662,21 @@ mod tests {
     use super::*;
     use crate::test_helpers::create_test_conn;
     use chrono::TimeZone;
+
+    #[test]
+    fn a_row_with_half_a_key_is_read_as_without_one() {
+        let key = |id: &str, name: &str| RecordedKey {
+            id: id.into(),
+            name: name.into(),
+        };
+        assert_eq!(
+            stored_key(Some("k1".into()), Some("iPhone".into())),
+            Some(key("k1", "iPhone"))
+        );
+        assert_eq!(stored_key(None, None), None);
+        assert_eq!(stored_key(Some("k1".into()), None), None);
+        assert_eq!(stored_key(None, Some("iPhone".into())), None);
+    }
 
     #[test]
     fn the_cli_actor_is_a_person_without_the_variable() {
@@ -876,7 +861,7 @@ mod tests {
             name: "iPhone".into(),
         };
         let caller = Caller::person().with_key(key.clone());
-        record_api_action(
+        record_action(
             &conn,
             &caller,
             QueueActionKind::Pause,
@@ -906,13 +891,13 @@ mod tests {
             step_id: Some(step.into()),
             ..ActionRecord::default()
         };
-        record_api_action(&conn, &first, QueueActionKind::GateApprove, gate("s1"), at);
+        record_action(&conn, &first, QueueActionKind::GateApprove, gate("s1"), at);
         crate::test_helpers::make_person_key(db.path(), "Mac");
         crate::test_helpers::revoke_key(db.path(), "iPhone");
         crate::test_helpers::make_person_key(db.path(), "iPhone");
         let second = keyed_caller(db.path(), "iPhone");
         assert_ne!(first.key().unwrap().id, second.key().unwrap().id);
-        record_api_action(&conn, &second, QueueActionKind::GateReject, gate("s2"), at);
+        record_action(&conn, &second, QueueActionKind::GateReject, gate("s2"), at);
 
         let hour = chrono::Duration::hours(1);
         let found = actions_between(&conn, at - hour, at + hour, None).unwrap();
@@ -939,7 +924,7 @@ mod tests {
         };
         let with = |name: &str| Caller::person().with_key(key(name));
         let answer = |name: &str, kind, record, at| {
-            record_api_action(&conn, &with(name), kind, record, at);
+            record_action(&conn, &with(name), kind, record, at);
         };
         answer("iPhone", QueueActionKind::GateApprove, gate("r1", "a"), at);
         // A key-less answer, and one of another kind on the same step, change nothing for `b`.

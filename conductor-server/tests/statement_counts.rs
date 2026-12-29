@@ -296,7 +296,7 @@ fn assign_review_runs(conn: &Connection, now: DateTime<Utc>) {
 
 /// A run `gates-run` with `n` gates, each approved with the server key `iPhone` (#4536).
 fn run_with_answered_gates(conn: &Connection, n: usize, now: DateTime<Utc>) {
-    use conductor_core::queue::{record_api_action, ActionRecord, Caller, QueueActionKind};
+    use conductor_core::queue::{record_action, ActionRecord, Caller, QueueActionKind};
     worktree(conn);
     run(conn, "gates-run", "ticket-to-pr", "running", None);
     let caller = Caller::person().with_key(queue::RecordedKey {
@@ -323,7 +323,7 @@ fn run_with_answered_gates(conn: &Connection, n: usize, now: DateTime<Utc>) {
             step_id: Some(step),
             ..ActionRecord::default()
         };
-        record_api_action(conn, &caller, QueueActionKind::GateApprove, record, now);
+        record_action(conn, &caller, QueueActionKind::GateApprove, record, now);
     }
 }
 

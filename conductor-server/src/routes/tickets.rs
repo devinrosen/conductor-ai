@@ -2,15 +2,15 @@
 //! waiting for the server's timer. It goes through [`crate::ticket_sync::TicketSyncs`], so a repo
 //! that is syncing already isn't synced twice: the request gets that sync's result.
 
+use crate::recorded::RequestCaller;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::middleware;
 use axum::routing::post;
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::RepoManager;
-use conductor_core::server_keys::Access;
 use conductor_core::tickets::RepoSyncSummary;
 use serde::{Deserialize, Serialize};
 
@@ -76,10 +76,9 @@ pub struct TicketSyncResponse {
 /// `/api/events`. Takes no body. Same as `conductor tickets sync`.
 pub async fn sync_tickets(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Query(query): Query<TicketSyncQuery>,
 ) -> Result<Json<TicketSyncResponse>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let asked = query.repo.clone();

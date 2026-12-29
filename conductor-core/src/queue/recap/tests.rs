@@ -537,10 +537,7 @@ fn an_action_with_a_key_names_it_beside_the_actor_and_a_persons_is_still_not_lis
         ticket: Some("1".into()),
         ..ActionRecord::default()
     };
-    let by = |actor| crate::queue::actor::ActionBy {
-        actor,
-        key: Some(key.clone()),
-    };
+    let by = |actor| crate::queue::Caller::from(actor).with_key(key.clone());
     record_action(
         &conn,
         by(Actor::Agent),

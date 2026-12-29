@@ -16,7 +16,7 @@ use runkon_queue::{ItemId, QueueStore as _};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::actor::{record_on_item, ActionBy, Actor, Caller, QueueActionKind};
+use super::actor::{record_on_item, Actor, Caller, QueueActionKind};
 use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, command_at, CommandOps, ResolvedAdd};
@@ -644,7 +644,7 @@ pub(super) fn retry_loaded(
         item,
         action,
         target.as_ref(),
-        caller.by(),
+        &caller,
         turn_limit_retry,
         now,
     );
@@ -714,7 +714,7 @@ fn record_retry(
     item: &QueueItem,
     action: RetryAction,
     target: Option<&QueueItem>,
-    by: ActionBy,
+    by: &Caller,
     turn_limit: bool,
     now: DateTime<Utc>,
 ) {

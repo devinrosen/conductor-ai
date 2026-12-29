@@ -10,14 +10,15 @@
 //! for them: closing an item as already fixed, which closes its issue too, and fixing the PR from a
 //! gate's note. So has the recheck of a ticket that hasn't started (#4303).
 
+use crate::error::{failed, refusal_response};
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::any;
-use axum::{Json, Router};
+use axum::Router;
 use conductor_core::error::ConductorError;
 use conductor_core::queue::ops::{QueueSummary, SettledQueue};
 use conductor_core::queue::pools::PoolOps;
@@ -108,6 +109,58 @@ struct RecordedChange {
     detail: Option<String>,
 }
 
+/// The changes of runkon's queue routes that are recorded (#4536), and so the one place that
+/// knows these routes' methods and paths: the method, the path (`{item_id}` stands for the item
+/// of a change of one item) and what the change is recorded as. Core records a retry and a fixing
+/// mark itself ([`SettledQueue::recorded`]); these rows are for one it didn't.
+const RECORDED_ROUTES: &[(&str, &str, conductor_core::queue::QueueActionKind)] = {
+    use conductor_core::queue::QueueActionKind as Kind;
+    &[
+        ("POST", LIST, Kind::Add),
+        ("POST", "/api/queue/move", Kind::Move),
+        ("POST", "/api/queue/remove", Kind::Remove),
+        ("PUT", PAUSE, Kind::Pause),
+        ("DELETE", PAUSE, Kind::Resume),
+        ("POST", "/api/queue/runner/stop", Kind::RunnerStop),
+        ("POST", "/api/queue/runner/cancel-stop", Kind::RunnerCancelStop),
+        ("POST", "/api/queue/runner/drop-holds", Kind::RunnerDropHolds),
+        ("POST", "/api/queue/{item_id}/retry", Kind::Retry),
+        ("POST", "/api/queue/{item_id}/fixing", Kind::Fixing),
+        ("DELETE", "/api/queue/{item_id}/fixing", Kind::FixingClear),
+        ("POST", "/api/queue/{item_id}/after", Kind::Hold),
+        ("DELETE", "/api/queue/{item_id}/after", Kind::HoldClear),
+    ]
+};
+
+/// What a request with `method` and `path` changes, when [`RECORDED_ROUTES`] has it, and the item
+/// it changes when it is a change of one item.
+fn recorded_route(
+    method: &Method,
+    path: &str,
+) -> Option<(conductor_core::queue::QueueActionKind, Option<String>)> {
+    RECORDED_ROUTES.iter().find_map(|(m, pattern, kind)| {
+        if *m != method.as_str() {
+            return None;
+        }
+        item_of_route(pattern, path).map(|item| (*kind, item))
+    })
+}
+
+/// Whether `path` is the route `pattern`; the item of the route when it has `{item_id}`.
+fn item_of_route(pattern: &str, path: &str) -> Option<Option<String>> {
+    let mut item = None;
+    let mut wanted = pattern.split('/');
+    let mut actual = path.split('/');
+    loop {
+        match (wanted.next(), actual.next()) {
+            (None, None) => return Some(item),
+            (Some("{item_id}"), Some(id)) if !id.is_empty() => item = Some(id.to_string()),
+            (Some(want), Some(got)) if want == got => {}
+            _ => return None,
+        }
+    }
+}
+
 /// What `request` changes, when it is a change of runkon's queue routes, and `request` with its
 /// body as it was. The body is read loosely, for the detail only: runkon refuses one it can't
 /// read, and a refusal records nothing.
@@ -116,37 +169,8 @@ async fn recorded_change(
 ) -> Result<(Request, Option<RecordedChange>), Box<Response>> {
     use conductor_core::queue::QueueActionKind as Kind;
 
-    let path = request.uri().path().to_string();
-    let method = request.method().clone();
-    // A change of one item: `/api/queue/{item_id}/{change}`.
-    let item_change = path
-        .strip_prefix("/api/queue/")
-        .and_then(|rest| rest.split_once('/'))
-        .filter(|(item, change)| !item.is_empty() && !change.contains('/'));
-    let (kind, item_id) = match (&method, path.as_str()) {
-        (&Method::POST, LIST) => (Kind::Add, None),
-        (&Method::POST, "/api/queue/move") => (Kind::Move, None),
-        (&Method::POST, "/api/queue/remove") => (Kind::Remove, None),
-        (&Method::PUT, PAUSE) => (Kind::Pause, None),
-        (&Method::DELETE, PAUSE) => (Kind::Resume, None),
-        (&Method::POST, "/api/queue/runner/stop") => (Kind::RunnerStop, None),
-        (&Method::POST, "/api/queue/runner/cancel-stop") => (Kind::RunnerCancelStop, None),
-        (&Method::POST, "/api/queue/runner/drop-holds") => (Kind::RunnerDropHolds, None),
-        _ => {
-            let Some((item, change)) = item_change else {
-                return Ok((request, None));
-            };
-            let kind = match (&method, change) {
-                // Core records a retry and a fixing mark; these are for one it didn't.
-                (&Method::POST, "retry") => Kind::Retry,
-                (&Method::POST, "fixing") => Kind::Fixing,
-                (&Method::DELETE, "fixing") => Kind::FixingClear,
-                (&Method::POST, "after") => Kind::Hold,
-                (&Method::DELETE, "after") => Kind::HoldClear,
-                _ => return Ok((request, None)),
-            };
-            (kind, Some(item.to_string()))
-        }
+    let Some((kind, item_id)) = recorded_route(request.method(), request.uri().path()) else {
+        return Ok((request, None));
     };
     let reads_body = matches!(kind, Kind::Add | Kind::Move | Kind::Remove | Kind::Hold);
     if !reads_body {
@@ -206,34 +230,34 @@ fn change_detail(kind: conductor_core::queue::QueueActionKind, body: &[u8]) -> O
 
 /// Record `change`, made by `caller`, on a connection of its own. A failure is logged.
 async fn record_change(db_path: std::path::PathBuf, caller: Caller, change: RecordedChange) {
-    let kind = change.kind;
-    let written = crate::state::on_database(db_path, move |conn| {
-        let now = chrono::Utc::now();
-        match change.item_id.as_deref() {
-            Some(item) => conductor_core::queue::record_api_action_on_item(
-                conn,
-                &caller,
-                change.kind,
-                item,
-                change.detail,
-                now,
-            ),
-            None => {
-                let record = conductor_core::queue::ActionRecord {
-                    detail: change.detail,
-                    ..Default::default()
-                };
-                conductor_core::queue::record_api_action(conn, &caller, change.kind, record, now);
-            }
+    use conductor_core::queue::{record_api_action_on_item, ActionRecord};
+
+    let RecordedChange {
+        kind,
+        item_id,
+        detail,
+    } = change;
+    match item_id {
+        Some(item) => {
+            crate::recorded::record_with(db_path, kind, move |conn| {
+                record_api_action_on_item(
+                    conn,
+                    &caller,
+                    kind,
+                    &item,
+                    detail,
+                    chrono::Utc::now(),
+                );
+            })
+            .await
         }
-        Ok(())
-    })
-    .await;
-    if let Err(e) = written {
-        tracing::warn!(
-            kind = kind.name(),
-            "/api/queue: recording who made the change: {e}"
-        );
+        None => {
+            let record = ActionRecord {
+                detail,
+                ..Default::default()
+            };
+            crate::recorded::record(db_path, caller, kind, record).await
+        }
     }
 }
 
@@ -374,12 +398,6 @@ struct PauseExtras {
     except: Vec<String>,
     /// runkon's fields (`reason`, `until`, `allow`), for the pause conductor stores itself.
     wire: serde_json::Value,
-}
-
-/// An error answer in the one shape every client reads: `{code, message, ids: []}`.
-fn refusal_response(status: StatusCode, code: &str, message: &str) -> Response {
-    let body = serde_json::json!({"code": code, "message": message, "ids": []});
-    (status, Json(body)).into_response()
 }
 
 /// A refused request, as runkon refuses one.
@@ -995,17 +1013,6 @@ fn rewritten(mut parts: axum::http::response::Parts, body: Vec<u8>) -> Response 
     Response::from_parts(parts, Body::from(body))
 }
 
-/// A queue that can't be shown: runkon's own answer to a failure, an `ErrorBody` whose code is
-/// `failed`. What went wrong is logged.
-fn failed(what: &str, e: impl std::fmt::Display) -> Response {
-    tracing::warn!("/api/queue: {what}: {e}");
-    refusal_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "failed",
-        "something went wrong on the server; its log says what",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -1021,6 +1028,31 @@ mod tests {
 
     use super::*;
     use crate::test_helpers::empty_state;
+
+    #[test]
+    fn every_recorded_route_is_found_by_its_method_and_path() {
+        let mut seen = std::collections::HashSet::new();
+        for (method, pattern, kind) in RECORDED_ROUTES {
+            assert!(seen.insert((*method, *pattern)), "{method} {pattern} twice");
+            let path = pattern.replace("{item_id}", "01ITEM");
+            let item = pattern.contains("{item_id}").then(|| "01ITEM".to_string());
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(recorded_route(&method, &path), Some((*kind, item)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_no_recorded_route_is_not_found() {
+        for (method, path) in [
+            (Method::GET, "/api/queue"),
+            (Method::POST, "/api/queue/01ITEM/unknown"),
+            (Method::POST, "/api/queue//retry"),
+            (Method::POST, "/api/queue/01ITEM/retry/more"),
+            (Method::PUT, "/api/queue/01ITEM/retry"),
+        ] {
+            assert_eq!(recorded_route(&method, path), None, "{method} {path}");
+        }
+    }
 
     const LOCALHOST: &str = "127.0.0.1:4000";
 

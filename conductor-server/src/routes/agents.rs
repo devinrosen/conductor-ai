@@ -1,5 +1,6 @@
 use axum::extract::{Path, Query, State};
-use axum::{Extension, Json};
+use crate::recorded::RequestCaller;
+use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,6 @@ use conductor_core::agent::{
 use conductor_core::error::{ConductorError, Result as CoreResult};
 
 use conductor_core::queue::{ActionRecord, QueueActionKind};
-use conductor_core::server_keys::Access;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
@@ -350,11 +350,10 @@ pub struct SubmitFeedbackBody {
 )]
 pub async fn submit_feedback(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Path((worktree_id, feedback_id)): Path<(String, String)>,
     Json(body): Json<SubmitFeedbackBody>,
 ) -> Result<Json<FeedbackRequest>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     let db = state.db.lock().await;
     let mgr = AgentManager::new(&db);
 

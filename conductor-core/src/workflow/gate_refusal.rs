@@ -165,16 +165,12 @@ pub(crate) struct AnswerTarget {
 pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<AnswerTarget>> {
     let sql = format!(
         "SELECT s.workflow_run_id, s.step_name, {gate}, {open}, s.status, s.gate_approved_by,
-                s.gate_approved_at, s.ended_at,
-                (SELECT a.key_name FROM queue_actions a
-                 WHERE a.run_id = s.workflow_run_id AND a.step_id = s.id
-                   AND a.kind IN ('gate_approve', 'gate_reject')
-                 ORDER BY a.at DESC, a.id DESC LIMIT 1)
+                s.gate_approved_at, s.ended_at
          FROM workflow_run_steps s WHERE s.id = :id",
         gate = gate_step_sql("s"),
         open = takes_answer_sql("s"),
     );
-    Ok(conn
+    let target = conn
         .query_row(&sql, named_params! { ":id": step_id }, |r| {
             Ok(AnswerTarget {
                 run_id: r.get(0)?,
@@ -185,10 +181,19 @@ pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<A
                 answered_by: r.get(5)?,
                 approved_at: r.get(6)?,
                 ended_at: r.get(7)?,
-                answer_key: r.get(8)?,
+                answer_key: None,
             })
         })
-        .optional()?)
+        .optional()?;
+    // The key comes from the one lookup of the keys of answered gates.
+    Ok(match target {
+        Some(mut target) => {
+            let mut keys = crate::queue::gate_keys(conn, &[(target.run_id.as_str(), step_id)])?;
+            target.answer_key = keys.remove(step_id).map(|key| key.name);
+            Some(target)
+        }
+        None => None,
+    })
 }
 
 impl AnswerTarget {

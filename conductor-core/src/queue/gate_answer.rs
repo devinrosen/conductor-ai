@@ -17,7 +17,7 @@ use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::actor::{record_action, ActionBy, ActionRecord, Caller, QueueActionKind};
+use super::actor::{record_action, ActionRecord, Caller, QueueActionKind};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
@@ -138,7 +138,7 @@ pub fn answer_gate(
         authorize_gate(conn, &caller, run_id, step_id)?;
     }
     let (step_id, step_name) = record(conn, run_id, step_id, by, answer)?;
-    record_gate_action(conn, run_id, &step_id, &step_name, answer, caller.by());
+    record_gate_action(conn, run_id, &step_id, &step_name, answer, &caller);
     // The answer stands, whatever this lookup does.
     let after = after_answer(conn, run_id).unwrap_or_else(|e| {
         tracing::warn!(run_id, "what the answered run waits for: {e}");
@@ -320,7 +320,7 @@ fn record_gate_action(
     step_id: &str,
     step_name: &str,
     answer: GateAnswer<'_>,
-    by: ActionBy,
+    by: &Caller,
 ) {
     let (kind, note) = answer.action();
     let mut record = match gate_item(conn, run_id) {

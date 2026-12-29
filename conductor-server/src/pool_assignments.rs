@@ -5,6 +5,7 @@
 //! routes' own rule, [`crate::pools::may_call`]: a key in use once the server has had one, from
 //! any machine, and on a server without a key a change only from this machine.
 
+use crate::recorded::RequestCaller;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -13,14 +14,13 @@ use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::queue::assignments::{
     self, AssignRequest, Assigned, Assignment, RunsChoice, Unassigned,
 };
 use conductor_core::queue::{ActionRecord, QueueActionKind};
-use conductor_core::server_keys::Access;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -153,10 +153,9 @@ pub struct PoolAssignRequest {
 /// accepted. Same as `conductor queue pool assign`.
 pub async fn assign(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     body: Bytes,
 ) -> Result<Json<Assigned>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     let asked = serde_json::from_slice::<PoolAssignRequest>(&body).map_err(|e| {
         ApiError::Core(ConductorError::InvalidInput(format!(
             "invalid request body: {e}"
@@ -218,10 +217,9 @@ pub struct PoolUnassignQuery {
 /// pool unassign`.
 pub async fn unassign(
     State(state): State<AppState>,
-    access: Option<Extension<Access>>,
+    RequestCaller(caller): RequestCaller,
     Query(query): Query<PoolUnassignQuery>,
 ) -> Result<Json<Unassigned>, ApiError> {
-    let caller = crate::recorded::caller_of(access.as_deref());
     on_db(&state, move |conn, config| {
         let repo = query.repo.as_deref();
         let now = chrono::Utc::now();
