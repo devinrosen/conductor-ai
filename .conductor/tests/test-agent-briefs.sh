@@ -15,6 +15,8 @@
 # verify-acceptance warms a probe only with probe-copy.sh, never with a `cp` of its own (#4563).
 # The plan, implement, take-measurements and verify-acceptance briefs describe the measurements a
 # criterion asks for, and the schemas and pipeline/README.md have them (#4522).
+# review-architecture flags a stand-in value for "none" or "no limit" with its four exceptions, and
+# the implement and implement-ticket briefs carry the same line (#4625).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -311,5 +313,16 @@ for field in criterion command 'commits?'; do
   awk '/^  measurements:$/ { on = 1; next } on && /^  [^ ]/ { exit } on { print }' "$SCHEMAS/task-plan.yaml" \
     | grep -xF "      ${field}:" >/dev/null || fail "task-plan.yaml's measurements has no $field"
 done
+
+case_begin "review-architecture flags a stand-in for none or no limit, and the implementing briefs carry the line (#4625)"
+check_phrases "$AGENTS/review-architecture.md" 'stands for "none", "no limit" or "unknown"' \
+  'an enum with data, an optional, or a sum type' 'Name the type to use instead' \
+  'For the stand-in check: a type that only reads or writes a format someone else defines' \
+  "For the stand-in check: a public field, column or setting whose shape can't change" \
+  'For the stand-in check: shell scripts, and languages with no such type' \
+  'For the stand-in check: stand-in values that were already there' 'go in `off_diff_findings`'
+STAND_IN='When a new type, field or return value needs to say "none", "no limit" or "unknown", use the type your language has for it'
+check_phrases "$AGENTS/implement.md" "$STAND_IN"
+check_phrases "$AGENTS/implement-ticket.md" "$STAND_IN"
 
 finish

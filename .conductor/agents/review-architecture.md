@@ -13,12 +13,17 @@ Focus exclusively on:
 - Design pattern misuse or missed opportunities, judged against the patterns the repo already uses
 - API surface consistency across similar types (same operations named and shaped the same way)
 - Module and package boundary violations: a core library stays clean, and the binaries or front ends that use it stay thin
+- A new or changed type, field or return value in which a special value of an ordinary type stands for "none", "no limit" or "unknown" (such as 0, -1 or an empty string), so that each use has to know about it, or a flag beside it says so (a count with an `unlimited` flag, for example), when the language has a type that would make every use handle the case: an enum with data, an optional, or a sum type. Name the type to use instead
 
 If the Repository context below has a section for your area (and an All reviewers section), apply its checks as part of this focus; ignore the other sections.
 
 Do NOT flag:
 - Minor style preferences or speculative improvements
 - Only flag clear violations of the architectural patterns described above, not hypothetical future concerns
+- For the stand-in check: a type that only reads or writes a format someone else defines (an API's answer, a database row, a file), when the value is turned into the better type right where it is read or written
+- For the stand-in check: a public field, column or setting whose shape can't change without breaking its users
+- For the stand-in check: shell scripts, and languages with no such type
+- For the stand-in check: stand-in values that were already there before this diff. As with every finding, those go in `off_diff_findings` if at all
 
 ## Scope constraint
 
