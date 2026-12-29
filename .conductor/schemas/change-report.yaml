@@ -22,3 +22,22 @@ fields:
       no_test?:
         type: string
         desc: "With no tests: why no test can prove it, and what does"
+  measurements?:
+    type: array
+    desc: "The measurements the plan lists, taken after the last code change and commit, one entry per planned criterion. They become the PR's `## Measurements` section. A later agent that takes one returns the whole list, with the entries taken before"
+    items:
+      criterion:
+        type: string
+        desc: "The criterion, copied word for word as the plan lists it"
+      command:
+        type: string
+        desc: "The command that was run"
+      commit:
+        type: string
+        desc: "The short SHA measured; for a before-and-after both, as `before <sha>, after <sha>`"
+      result:
+        type: string
+        desc: "The numbers, the output or the table, as markdown"
+      load_avg?:
+        type: string
+        desc: "For a time: the 1-minute load average when it was taken, next to each time when there are several (for example `before 2.1, after 1.8`)"

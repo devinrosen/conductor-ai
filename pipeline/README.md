@@ -1493,6 +1493,9 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
   (shell and jq), so it doesn't depend on the installed conductor, and `update-pr-smokes.sh` puts an
   updated one in the body the same way ([The proof of each
   criterion](#the-proof-of-each-criterion)).
+- `pr-body.sh` builds the `## Measurements` section the same way, with `lib-measurements.sh`, and
+  puts it above `## Proof of the criteria` ([Measurements a criterion asks
+  for](#measurements-a-criterion-asks-for)).
 - `update-pr-smokes.sh` renders the `## Smokes` and `## Verification` sections through
   `pr-body.sh` (so an override of it still decides the text) and splices them into the PR body
   with `conductor pipeline pr-body --section smokes|verification --replace-in <body file>
@@ -2428,6 +2431,42 @@ How closely a state can be told depends on the kind of test:
   its own `verify-acceptance` brief: `proof`, `proven_by` and `test_gap` are all optional. A repo's
   own `pr-body.sh` keeps the section only if it prints it: `PR_BODY_SECTION=proof` asks for it alone,
   and `lib-criteria-proof.sh` has the functions.
+
+#### Measurements a criterion asks for
+
+Some criteria ask for a number, an output or a table in the PR, for example "the PR gives the time
+before and after". The pipeline plans each one and checks for it before the PR opens, so the PR
+doesn't reach the merge without it (#4522).
+
+1. **The plan** returns `measurements` (`schemas/task-plan.yaml`, required): each such criterion in
+   the issue's words, with its `command` and, for a before-and-after, both `commits`. It is `[]`
+   when there is none. A criterion marked as a by-hand check is left out.
+2. **implement** takes each one after its last code change and commit, and returns it in its
+   change report's `measurements` (`schemas/change-report.yaml`): the criterion, the command, the
+   commit, the `result` (the numbers, output or table) and, for a time, the 1-minute `load_avg`.
+   Running these commands is the one exception to the developer context's *Commands not to run*.
+3. **`check-measurements`** (`check-measurements.sh`, in `ticket-to-pr` after verify and before
+   the push) compares the plan's list with the last list a later step returned, by the criterion's
+   text with case and spacing ignored. When one is missing it emits `measurements_missing` and
+   `missing_measurements`, the criteria one a line.
+4. **`take-measurements`** runs once on that marker, with the missing names, and returns the whole
+   list. There is no second retry.
+5. **In the PR.** `pr-body.sh` writes `## Measurements`, above `## Proof of the criteria` and
+   `## Verification`: per criterion the command, the commit, the load average and the result,
+   then a line `No measurement for: <criterion> (the plan asked for it).` for each planned one
+   that is still missing. The PR opens and the run goes on either way. The section is left out
+   when the plan lists none and no step took one.
+6. **`verify-acceptance`** reads the section as evidence. When commits after an entry's changed
+   the measured code, it takes the measurement again if the command runs in under 10 minutes, and
+   otherwise says at which commit the numbers were taken. A "No measurement for:" line is no
+   evidence.
+
+- **Only `ticket-to-pr`** checks: `quick-fix-pr` has no plan. A `measurements` list another
+  workflow's agent returns still shows in its PR body, since `pr-body.sh` is shared.
+- **Overrides.** A repo's own `plan` brief or schema without `measurements` keeps working: a
+  missing list counts as empty, and the PR has no section. A repo's own `pr-body.sh` keeps the
+  section only if it prints it: `PR_BODY_SECTION=measurements` asks for it alone, and
+  `lib-measurements.sh` has the functions.
 
 #### Skipping a repeated suite at merge: the verified SHA
 
@@ -3551,6 +3590,9 @@ flowchart TD
   fmt_fix_pre_verify[["fmt-fix-pre-verify"]]
   verify("verify")
   fmt_fix[["fmt-fix"]]
+  check_measurements[["check-measurements"]]
+  if_check_measurements_measurements_missing{"if check-measurements.measurements_missing"}
+  take_measurements["take-measurements"]
   hook_context[["hook-context"]]
   hook_before_push("hook-before-push")
   class hook_before_push optional
@@ -3597,7 +3639,11 @@ flowchart TD
   if_merge_base_before_verify -->|"else"| fmt_fix_pre_verify
   fmt_fix_pre_verify --> verify
   verify --> fmt_fix
-  fmt_fix --> hook_context
+  fmt_fix --> check_measurements
+  check_measurements --> if_check_measurements_measurements_missing
+  if_check_measurements_measurements_missing -->|"check-measurements.measurements_missing"| take_measurements
+  take_measurements --> hook_context
+  if_check_measurements_measurements_missing -->|"else"| hook_context
   hook_context --> hook_before_push
   hook_before_push --> push_and_pr
   push_and_pr --> unless_push_and_pr_no_changes
