@@ -8821,13 +8821,17 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         tools_at,
     );
 
-    // A `gh` that leaves a mark when it runs.
+    // A `gh` that leaves a mark when it runs. `gh --version` is the startup check for
+    // missing prerequisites, not a use of GitHub, so it leaves none.
     let bin = tempfile::tempdir().unwrap();
     let marker = bin.path().join("gh-ran");
     let gh = bin.path().join("gh");
     std::fs::write(
         &gh,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", marker.display()),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\necho \"$@\" >> '{}'\n",
+            marker.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
