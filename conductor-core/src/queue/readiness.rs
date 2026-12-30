@@ -1223,10 +1223,12 @@ pub(super) fn item_facts(
     policy: GateLookup,
     now: DateTime<Utc>,
 ) -> Result<ItemFacts> {
-    Ok(items_facts(conn, &[item], policy, GateLookup::Lenient, now)?
-        .0
-        .remove(&item.id)
-        .unwrap_or_default())
+    Ok(
+        items_facts(conn, &[item], policy, GateLookup::Lenient, now)?
+            .0
+            .remove(&item.id)
+            .unwrap_or_default(),
+    )
 }
 
 /// [`item_facts`] as it was read before #4562, one query for each fact of the item. Kept so that

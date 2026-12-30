@@ -54,8 +54,8 @@ use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
     delayed_steps, evaluate_stored, item_facts, items_facts, own_run_usage_limit, running_step,
-    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, Readiness,
-    StatusEntry, WaitingForMerge, WaitingOn,
+    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry,
+    WaitingForMerge, WaitingOn,
 };
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
