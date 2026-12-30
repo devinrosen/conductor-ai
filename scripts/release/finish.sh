@@ -50,12 +50,22 @@
 #      installed: `conductor server restart`, or `conductor server install` with the host, port
 #      and --allow-plain-http it had when it still runs conductor-web. Its server must then run
 #      the new build; a failure is left over with the command to run, and doesn't keep the queue
-#      paused. Then each running server outside that agent
+#      paused (`conductor server status` and `restart` need launchd, so they stay macOS only).
+#      Then each running server outside that agent
 #      that predates the install (`conductor dev processes --json`, kind server or web, stale)
-#      is reported as a manual restart step with its PID, where it runs (launchd job, tmux pane
-#      or tty, when known) and why it's stale; nothing is signalled and no job is changed. For an
-#      old conductor-web the step says to start `conductor server run` there, or gives the
-#      move-server.sh command that changes its launchd job. Then `conductor queue run` with the
+#      is reported as a manual restart step with its PID, where it runs (launchd job, systemd
+#      user or system unit, tmux pane or tty, when known) and why it's stale; nothing is
+#      signalled and no launchd job is changed. For an old conductor-web the step says to start
+#      `conductor server run` there, or gives the move-server.sh command that changes its
+#      launchd job. A server (kind server) in a systemd user unit is the exception: its unit
+#      comes from /proc/<pid>/cgroup (FINISH_PROC_ROOT, default /proc, is for the tests), and
+#      when `systemctl --user show <unit> -p MainPID,KillMode` gives that pid as MainPID and
+#      KillMode=process, it runs `systemctl --user restart <unit>` and waits up to
+#      FINISH_UNIT_WAIT_SECS (default 30) for a new main process that `conductor dev processes
+#      --json` lists as not stale. A failure is left over with the command, and doesn't keep the
+#      queue paused, as for the launchd agent. With another KillMode a restart would also stop
+#      the workflow runs the server started, so it stays a manual step with that reason and the
+#      command. A system unit is only named. Then `conductor queue run` with the
 #      new binary when a runner was up before, then
 #      `conductor pipeline fetch X.Y.Z` (downloads the base into the
 #      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
@@ -75,14 +85,16 @@
 #      --in-flight changes nothing then.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, and restart each stale
 #      server step 4 reported (a manual step, not a leftover), plus anything steps 1-4 could not
-#      do (a missing `claude` or a failed plugin update included).
+#      do (a missing `claude`, a failed plugin update, or a launchd agent or systemd user unit
+#      not on the new build after its restart included).
 #
 # --in-flight: see step 4.
 #
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
 # prints each action it would take instead of taking it, the plugin commands included.
 # It lists the running servers it would report as needing a restart (when
-# the installed conductor predates `dev processes --json`, it says so), and reads the queue
+# the installed conductor predates `dev processes --json`, it says so), and the systemd user
+# unit restart it would run (it calls only `systemctl --user show`), and reads the queue
 # status and live runs to print the pause, wait, runner restart and resume it would make.
 # It doesn't pull; when the script differs on origin/main it says it would re-exec the
 # updated copy, and carries on with the current one.
@@ -169,17 +181,65 @@ launchd_label_for() {
   launchctl list 2>/dev/null | awk -v p="$1" '!f && $1 == p { print $3; f = 1 }' || true
 }
 
+# systemd_unit_for PID — sets unit to the systemd service PID runs in, from
+# $proc_root/PID/cgroup (the cgroup v2 `0::` line, else the v1 `name=systemd` one), and
+# unit_scope to `user` (a service under user@N.service) or `system` (one under system.slice).
+# Both are empty for anything else: a scope (a login session, a tmux spawn), no file, no /proc.
+systemd_unit_for() {
+  local cg line path='' last
+  unit= unit_scope=
+  cg=$(cat "$proc_root/$1/cgroup" 2>/dev/null) || return 0
+  while IFS= read -r line; do
+    case $line in
+      0::*) path=${line#0::}; break ;;
+      *:name=systemd:*) path=${line#*:name=systemd:} ;;
+    esac
+  done <<<"$cg"
+  last=${path##*/}
+  [[ $last == *.service ]] || return 0
+  if [[ $path =~ /user@[0-9]+\.service/ && ! $last =~ ^user@[0-9]+\.service$ ]]; then
+    unit_scope=user
+  elif [[ $path == /system.slice/* ]]; then
+    unit_scope=system
+  else
+    return 0
+  fi
+  unit=$last
+}
+
+# user_unit_props UNIT — sets unit_main_pid and unit_kill_mode from
+# `systemctl --user show UNIT -p MainPID,KillMode`, in whatever order it prints them. Returns 1
+# when there is no systemctl or the command fails (no user bus, say).
+user_unit_props() {
+  local out line
+  unit_main_pid= unit_kill_mode=
+  command -v systemctl >/dev/null || return 1
+  out=$(systemctl --user show "$1" -p MainPID,KillMode 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case $line in
+      MainPID=*) unit_main_pid=${line#MainPID=} ;;
+      KillMode=*) unit_kill_mode=${line#KillMode=} ;;
+    esac
+  done <<<"$out"
+  return 0
+}
+
 # Sets step to the restart step for the server PID $2 of kind $1 (`server`, or `web`: a
 # conductor-web of 0.42 or older), stale for the reason $3, with where it runs: a launchd job,
-# "tmux pane <session:win.pane>", else "tty <tty>", else nothing. An old server has to become
-# `conductor server run`; in a launchd job, move-server.sh changes that.
+# "systemd user unit <unit>" or "systemd system unit <unit>", else "tmux pane
+# <session:win.pane>", else "tty <tty>", else nothing. Also sets unit and unit_scope
+# (systemd_unit_for). An old server has to become `conductor server run`; in a launchd job,
+# move-server.sh changes that.
 restart_step() {
   local kind=$1 pid=$2 reason=$3 tty pane label where='' name how=''
   label=$(launchd_label_for "$pid")
+  systemd_unit_for "$pid"
   tty=$(server_tty "$pid")
   pane=$(tmux_pane_for_tty "$tty")
   if [[ -n $label ]]; then
     where="launchd job $label"
+  elif [[ -n $unit ]]; then
+    where="systemd $unit_scope unit $unit"
   elif [[ -n $pane ]]; then
     where="tmux pane ${pane#* }"
   elif [[ -n $tty ]]; then
@@ -199,6 +259,59 @@ restart_step() {
   step="restart $name pid $pid${where:+ ($where)}: ${reason:-predates the install}$how"
 }
 
+# plan_server KIND PID REASON — restart_step, then sets unit_action: `restart` for a server
+# (kind `server`) that is the main process of a systemd user unit with KillMode=process, which
+# restart_user_unit restarts; `blocked` for one with another KillMode, whose restart would also
+# stop the workflow runs it started (the step then says so and gives the command); else empty,
+# and the step stays as restart_step made it.
+plan_server() {
+  restart_step "$@"
+  unit_action=
+  [[ $1 == server && $unit_scope == user ]] || return 0
+  user_unit_props "$unit" || return 0
+  [[ $unit_main_pid == "$2" ]] || return 0
+  if [[ $unit_kill_mode == process ]]; then
+    unit_action=restart
+  else
+    unit_action=blocked
+    step+="; its KillMode is ${unit_kill_mode:-unknown}, so a restart also stops workflow runs it started; once none is running: systemctl --user restart $unit"
+  fi
+}
+
+# restart_user_unit UNIT OLD_PID — restart the systemd user unit UNIT, whose main process was
+# OLD_PID, and wait up to unit_wait_secs for a new main process that `conductor dev processes
+# --json` lists as not stale. A failure is left over with the command, and doesn't keep the
+# queue paused, as for the launchd agent.
+restart_user_unit() {
+  local u=$1 old=$2 why rec deadline
+  echo "the conductor server is the systemd user unit $u; running: systemctl --user restart $u"
+  if ! systemctl --user restart "$u"; then
+    why="systemctl --user restart $u failed"
+  else
+    deadline=$((SECONDS + unit_wait_secs))
+    while :; do
+      if ! user_unit_props "$u" || [[ ! $unit_main_pid =~ ^[0-9]+$ || $unit_main_pid == 0 || $unit_main_pid == "$old" ]]; then
+        why="it has no new main process"
+      else
+        rec=$(conductor dev processes --json 2>/dev/null \
+          | jq -c --argjson p "$unit_main_pid" 'first(.[] | select(.pid == $p)) // empty' 2>/dev/null) || rec=
+        if [[ -z $rec ]]; then
+          why="conductor dev processes doesn't list its new process"
+        elif jq -e '.stale' >/dev/null 2>&1 <<<"$rec"; then
+          why="it still runs an old build ($(jq -r '.reason // "no reason given"' <<<"$rec"))"
+        else
+          echo "the server unit runs build $(jq -r '.git_sha // "unknown"' <<<"$rec"), pid $unit_main_pid"
+          return 0
+        fi
+      fi
+      (( SECONDS < deadline )) || break
+      sleep 1
+    done
+  fi
+  echo "warning: the server unit isn't on the new build: $why"
+  leftover "update the server unit ($why): systemctl --user restart $u; then check: conductor dev processes"
+}
+
 # server_records FILTER — the servers in `conductor dev processes --json` that the jq FILTER
 # selects, one per line: kind, pid and reason separated by $fs. Returns 1 when the command or its
 # JSON fails.
@@ -210,8 +323,9 @@ server_records() {
     <<<"$json" 2>/dev/null
 }
 
-# Step 4's check after the install: each stale server becomes a manual restart step. Nothing is
-# signalled.
+# Step 4's check after the install: each stale server becomes a manual restart step, but for one
+# that is the main process of a systemd user unit with KillMode=process, which is restarted
+# (plan_server). Nothing is signalled.
 report_stale_servers() {
   local records kind pid reason step
   if ! records=$(server_records .stale); then
@@ -225,7 +339,11 @@ report_stale_servers() {
   fi
   while IFS=$fs read -r -u 3 kind pid reason; do
     [[ -n $pid ]] || continue
-    restart_step "$kind" "$pid" "$reason"
+    plan_server "$kind" "$pid" "$reason"
+    if [[ $unit_action == restart ]]; then
+      restart_user_unit "$unit" "$pid"
+      continue
+    fi
     echo "needs a restart by hand: $step"
     manual_step "$step"
   done 3<<<"$records"
@@ -247,8 +365,12 @@ dry_run_stale_servers() {
   fi
   while IFS=$fs read -r -u 3 kind pid reason; do
     [[ -n $pid ]] || continue
-    restart_step "$kind" "$pid" "$reason"
-    echo "[dry-run] would report: $step"
+    plan_server "$kind" "$pid" "$reason"
+    if [[ $unit_action == restart ]]; then
+      echo "[dry-run] would run: systemctl --user restart $unit, and check the server's build"
+    else
+      echo "[dry-run] would report: $step"
+    fi
   done 3<<<"$records"
 }
 
@@ -322,6 +444,9 @@ number_env() { # NAME DEFAULT — a whole number of seconds from the environment
 queue_wait_secs=$(number_env FINISH_QUEUE_WAIT_SECS 1800)
 queue_poll_secs=$(number_env FINISH_QUEUE_POLL_SECS 10)
 runner_stop_secs=$(number_env FINISH_RUNNER_STOP_SECS 120)
+unit_wait_secs=$(number_env FINISH_UNIT_WAIT_SECS 30)
+# Where /proc is, for systemd_unit_for; the tests point it at a stand-in.
+proc_root=${FINISH_PROC_ROOT:-/proc}
 
 # The items `in_flight` counts, as `repo#ticket (state)`. An item whose run is paused
 # (`queue pause --in-flight`, `workflow pause`) isn't in flight.
