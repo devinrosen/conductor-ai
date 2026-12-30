@@ -33,7 +33,7 @@ use runkon_queue::{
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
-    phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, HandOff, RunKind,
+    phases, pool_of, run_kind, unassigned_pool_with, CheckRecord, ConductorItem, HandOff, RunKind,
     CHECK_PHASE, HANDOFF_PHASE, MAX_SEND_BACKS_TO_PREPARE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
     TICKET_BLOCKERS,
 };
@@ -47,7 +47,7 @@ use crate::db;
 use crate::disk::{gb_of, FreeSpace, GB};
 use crate::error::{ConductorError, Result};
 use crate::github::IssueStartFacts;
-use crate::queue::assignments::{resolve, Runs};
+use crate::queue::assignments::{every_source, winner, Runs};
 use crate::queue::base_check::{lane_key, with_base_conflict_note};
 use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
@@ -611,9 +611,12 @@ fn assigned_pool(
     now: DateTime<Utc>,
     unassigned: impl FnOnce() -> Result<PoolKey>,
 ) -> Result<PoolKey> {
-    let assigned = resolve(conn, queue, workflow, Some(repo_id), Runs::Queue, now)?;
-    let slug = slug_by_id(conn, repo_id)?;
-    match assigned.key_for_item(&slug, base_branch) {
+    let assigned = PoolLookup::new(conn, queue, now, &mut PoolFacts::default()).assigned(
+        workflow,
+        repo_id,
+        base_branch,
+    )?;
+    match assigned {
         Some(pool) => Ok(pool),
         None => unassigned(),
     }
@@ -629,29 +632,164 @@ pub(in crate::queue) fn phase_pool(
     phase: &PhaseDef,
     now: DateTime<Utc>,
 ) -> Result<PoolKey> {
-    let kind = run_kind(&phase.name);
-    let payload = &item.payload;
-    if let Some(run_id) = kept_run(item, phase) {
-        return match get_run_place(conn, run_id)?.pool {
-            Some(pool) => Ok(pool),
-            None => unassigned_pool(conn, payload, kind),
-        };
+    PoolLookup::new(conn, queue, now, &mut PoolFacts::default()).phase_pool(item, phase)
+}
+
+/// What [`phase_pool`] reads, kept as it is read: the pools that runs keep, the slugs of repos
+/// and the assignments of every source. Asked about many items, it reads each fact once, and
+/// [`Self::read`] reads those of a list of items at once, so that `queue status` asks the pool of
+/// each item in a fixed number of queries (#4666). Kept for one moment only: the live
+/// assignments are those of that moment.
+#[derive(Debug, Default)]
+pub(in crate::queue) struct PoolFacts {
+    /// The pool each run keeps, by run ID; `None` for a run without one, or that doesn't exist.
+    run_pools: HashMap<String, Option<PoolKey>>,
+    /// The slug of each repo, by repo ID.
+    slugs: HashMap<String, String>,
+    /// The assignments of all three sources ([`crate::queue::assignments::every_source`]).
+    assignments: Option<Vec<crate::queue::assignments::Assignment>>,
+}
+
+impl PoolFacts {
+    /// The pools the runs of `items` keep and the slugs of their repos, in two queries however
+    /// many items there are. The assignments are read at the first question that needs them.
+    pub(in crate::queue) fn read(conn: &Connection, items: &[&RunkonItem]) -> Result<Self> {
+        // The runs a phase may keep ([`kept_run`]): the one it runs, or the one a retry resumes.
+        let runs = db::unique_ids(
+            items
+                .iter()
+                .flat_map(|item| match &item.phase {
+                    PhaseState::InPhase { run_id, resume, .. } => [
+                        run_id.as_deref(),
+                        resume.as_ref().map(|r| r.run_id.as_str()),
+                    ],
+                    _ => [None, None],
+                })
+                .flatten(),
+        );
+        let mut places = crate::workflow::manager::place::get_run_places(conn, &runs)?;
+        let run_pools: HashMap<String, Option<PoolKey>> = runs
+            .iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    places.remove(*id).and_then(|place| place.pool),
+                )
+            })
+            .collect();
+        let repos = db::unique_ids(items.iter().map(|item| item.payload.repo_id.as_str()));
+        let slugs: Vec<(String, String)> = db::query_by_ids(
+            conn,
+            "SELECT id, slug FROM repos WHERE id IN (SELECT value FROM json_each(:ids))",
+            &repos,
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Self {
+            run_pools,
+            slugs: slugs.into_iter().collect(),
+            assignments: None,
+        })
     }
-    let workflow = match kind {
-        RunKind::Ticket => payload.workflow.as_str(),
-        RunKind::Merge => merge_workflow(item),
-        RunKind::Handoff => handoff_workflow(item).unwrap_or(phase.workflow.as_str()),
-        RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
-    };
-    assigned_pool(
-        conn,
-        queue,
-        workflow,
-        &payload.repo_id,
-        &payload.base_branch,
-        now,
-        || unassigned_pool(conn, payload, kind),
-    )
+}
+
+/// [`phase_pool`]'s rule, with its facts from [`PoolFacts`]: those kept there, else read from the
+/// database and kept.
+pub(in crate::queue) struct PoolLookup<'a> {
+    conn: &'a Connection,
+    queue: &'a QueueConfig,
+    now: DateTime<Utc>,
+    facts: &'a mut PoolFacts,
+}
+
+impl<'a> PoolLookup<'a> {
+    pub(in crate::queue) fn new(
+        conn: &'a Connection,
+        queue: &'a QueueConfig,
+        now: DateTime<Utc>,
+        facts: &'a mut PoolFacts,
+    ) -> Self {
+        Self {
+            conn,
+            queue,
+            now,
+            facts,
+        }
+    }
+
+    /// [`phase_pool`] of `item`.
+    pub(in crate::queue) fn phase_pool(
+        &mut self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+    ) -> Result<PoolKey> {
+        let kind = run_kind(&phase.name);
+        let payload = &item.payload;
+        if let Some(run_id) = kept_run(item, phase) {
+            return match self.run_pool(run_id)? {
+                Some(pool) => Ok(pool),
+                None => self.unassigned_pool(payload, kind),
+            };
+        }
+        let workflow = match kind {
+            RunKind::Ticket => payload.workflow.as_str(),
+            RunKind::Merge => merge_workflow(item),
+            RunKind::Handoff => handoff_workflow(item).unwrap_or(phase.workflow.as_str()),
+            RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
+        };
+        match self.assigned(workflow, &payload.repo_id, &payload.base_branch)? {
+            Some(pool) => Ok(pool),
+            None => self.unassigned_pool(payload, kind),
+        }
+    }
+
+    /// The pool the rules assign a new run of `workflow` on `base_branch` of the repo `repo_id`;
+    /// `None` when they assign none ([`assigned_pool`]).
+    fn assigned(
+        &mut self,
+        workflow: &str,
+        repo_id: &str,
+        base_branch: &str,
+    ) -> Result<Option<PoolKey>> {
+        // As `resolve` reads them: the repo's slug, then the assignments.
+        let slug = self.slug(repo_id)?;
+        let assigned = match &self.facts.assignments {
+            Some(all) => winner(all.clone(), workflow, Some(&slug), Runs::Queue),
+            None => {
+                let all = every_source(self.conn, self.queue, self.now)?;
+                let assigned = winner(all.clone(), workflow, Some(&slug), Runs::Queue);
+                self.facts.assignments = Some(all);
+                assigned
+            }
+        };
+        Ok(assigned.key_for_item(&slug, base_branch))
+    }
+
+    /// [`unassigned_pool`](super::item::unassigned_pool) of `item`.
+    fn unassigned_pool(&mut self, item: &ConductorItem, kind: RunKind) -> Result<PoolKey> {
+        unassigned_pool_with(item, kind, |repo_id| self.slug(repo_id))
+    }
+
+    /// The pool the run `run_id` keeps ([`get_run_place`]).
+    fn run_pool(&mut self, run_id: &str) -> Result<Option<PoolKey>> {
+        if let Some(pool) = self.facts.run_pools.get(run_id) {
+            return Ok(pool.clone());
+        }
+        let pool = get_run_place(self.conn, run_id)?.pool;
+        self.facts
+            .run_pools
+            .insert(run_id.to_string(), pool.clone());
+        Ok(pool)
+    }
+
+    /// The slug of the repo `repo_id` ([`slug_by_id`]).
+    fn slug(&mut self, repo_id: &str) -> Result<String> {
+        if let Some(slug) = self.facts.slugs.get(repo_id) {
+            return Ok(slug.clone());
+        }
+        let slug = slug_by_id(self.conn, repo_id)?;
+        self.facts.slugs.insert(repo_id.to_string(), slug.clone());
+        Ok(slug)
+    }
 }
 
 impl ConductorQueueHost {

@@ -340,15 +340,32 @@ pub(crate) fn last_answers(
 }
 
 /// Whether the `merging` `item`'s run waits for a person and gave its place up meanwhile. Other
-/// merges, and ready items of its base, pass it then.
+/// merges, and ready items of its base, pass it then. [`merge_at_gate_with`] read from the
+/// database.
 pub(crate) fn merge_at_gate(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    merge_at_gate_with(
+        item,
+        || -> Result<bool> { Ok(try_waiting_gate(conn, item)?.is_some()) },
+        |run_id| can_yield(conn, run_id),
+    )
+}
+
+/// [`merge_at_gate`] with what it reads given: `at_gate`, whether the item's run waits at a gate
+/// for a person ([`try_waiting_gate`]), and `can_yield` of its merge run ([`can_yield_of`]). Each
+/// is asked only of a `merging` item with a merge run, so that `queue status` can answer from what
+/// it read of all its items at once (#4666).
+pub(crate) fn merge_at_gate_with<E>(
+    item: &QueueItem,
+    at_gate: impl FnOnce() -> std::result::Result<bool, E>,
+    can_yield: impl FnOnce(&str) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, E> {
     if item.state != QueueState::Merging {
         return Ok(false);
     }
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return Ok(false);
     };
-    Ok(try_waiting_gate(conn, item)?.is_some() && can_yield(conn, run_id)?)
+    Ok(at_gate()? && can_yield(run_id)?)
 }
 
 /// Whether the run can handle a base that moved while it waited. Read from the workflow it
@@ -361,7 +378,12 @@ fn can_yield(conn: &Connection, run_id: &str) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(snapshot.flatten().is_some_and(|s| names_base_sync(&s)))
+    Ok(can_yield_of(snapshot.flatten().as_deref()))
+}
+
+/// [`can_yield`] of a run whose stored definition is `snapshot`.
+pub(crate) fn can_yield_of(snapshot: Option<&str>) -> bool {
+    snapshot.is_some_and(names_base_sync)
 }
 
 /// Whether `def` brings a moved base into the branch after its gate, itself or by calling
@@ -415,8 +437,18 @@ pub(crate) fn held_merge<'a>(
     pools: &[PoolView],
     item: &QueueItem,
 ) -> Result<Option<(String, &'a QueueItem)>> {
-    let mut facts = DbFacts(conn);
-    let Some((wait, ahead)) = held_merge_ahead(&mut facts, items, pools, item)? else {
+    held_merge_with(&mut DbFacts(conn), items, pools, item)
+}
+
+/// [`held_merge`] over any source of the facts: `queue status` answers it from the runs of its
+/// items read at once (#4666).
+pub(crate) fn held_merge_with<'a, F: RunWaitFacts>(
+    facts: &mut F,
+    items: &'a [QueueItem],
+    pools: &[PoolView],
+    item: &QueueItem,
+) -> std::result::Result<Option<(String, &'a QueueItem)>, F::Err> {
+    let Some((wait, ahead)) = held_merge_ahead(facts, items, pools, item)? else {
         return Ok(None);
     };
     let step = match facts.last_answer(&wait)? {
