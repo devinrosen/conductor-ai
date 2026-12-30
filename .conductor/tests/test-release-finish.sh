@@ -129,7 +129,12 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
 # server and the location text is the same everywhere. launchctl answers `list` with
-# $LAUNCHCTL_LIST and logs anything else to $CALLS.
+# $LAUNCHCTL_LIST and logs anything else to $CALLS. systemctl, always on PATH so no case can reach
+# a real systemd: `--user show` logs to $CALLS.probe, prints $UNIT_SHOW (or $UNIT_SHOW_AFTER,
+# when set, once a restart succeeded) and exits UNIT_SHOW_RC; `--user restart` logs to $CALLS
+# and exits UNIT_RESTART_RC, and on success copies $PROCESSES_AFTER, when set, over
+# $PROCESSES_FILE, so the new process shows up; anything else logs to $CALLS. FINISH_PROC_ROOT
+# is an empty stand-in for /proc, so no case reads the real one (#4644).
 RSTUB=$(scratch_dir)
 cat > "$RSTUB/gh" <<'STUBEOF'
 #!/bin/sh
@@ -248,7 +253,32 @@ if [ "$1 $2 $3" = "-o tty= -p" ]; then
 fi
 exec /bin/ps "$@"
 STUBEOF
-chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps"
+cat > "$RSTUB/systemctl" <<'STUBEOF'
+#!/bin/sh
+case "$1 $2" in
+  "--user show")
+    echo "systemctl $*" >> "$CALLS.probe"
+    if [ -n "${UNIT_SHOW_AFTER:-}" ] && [ -f "$CALLS.unit-restarted" ]; then
+      printf '%s\n' "$UNIT_SHOW_AFTER"
+    else
+      printf '%s\n' "${UNIT_SHOW:-}"
+    fi
+    exit "${UNIT_SHOW_RC:-0}" ;;
+  "--user restart")
+    echo "systemctl $*" >> "$CALLS"
+    rc=${UNIT_RESTART_RC:-0}
+    if [ "$rc" = 0 ]; then
+      : > "$CALLS.unit-restarted"
+      if [ -n "${PROCESSES_AFTER:-}" ]; then cp "$PROCESSES_AFTER" "$PROCESSES_FILE"; fi
+    fi
+    exit "$rc" ;;
+esac
+echo "systemctl $*" >> "$CALLS"
+exit 0
+STUBEOF
+chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps" "$RSTUB/systemctl"
+EMPTY_PROC=$(scratch_dir)
+export FINISH_PROC_ROOT="$EMPTY_PROC"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
 # new_release_clone — new_clone plus an install-cli.sh stub (it exits INSTALL_CLI_RC) and a
@@ -670,6 +700,189 @@ assert_stdout_contains "would restart the server's launchd agent, if installed"
 assert_stdout_contains "would report: restart conductor-web pid $WEB_PID"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_agent_case
+
+# --- A server in a systemd user unit (#4644) ----------------------------------------------------
+USER_UNIT=/user.slice/user-1000.slice/user@1000.service/app.slice/conductor-server.service
+UNIT_RESTART="systemctl --user restart conductor-server.service"
+
+# new_unit_fixture CGROUP_PATH — a /proc stand-in where $WEB_PID's cgroup is CGROUP_PATH.
+new_unit_fixture() {
+  FINISH_PROC_ROOT=$(scratch_dir)
+  export FINISH_PROC_ROOT
+  mkdir -p "$FINISH_PROC_ROOT/$WEB_PID"
+  printf '0::%s\n' "$1" > "$FINISH_PROC_ROOT/$WEB_PID/cgroup"
+}
+
+# unit_show MAINPID KILLMODE — what `systemctl --user show -p MainPID,KillMode` prints, here
+# with KillMode first, so the order isn't relied on.
+unit_show() { printf 'KillMode=%s\nMainPID=%s' "$2" "$1"; }
+
+# write_after PID STALE — $PROCESSES_AFTER: the server unit's new process PID, on build eff57b55.
+write_after() {
+  local reason=null
+  if [ "$2" = true ]; then reason='"binary rebuilt after process started"'; fi
+  PROCESSES_AFTER=$(scratch_dir)/after.json
+  export PROCESSES_AFTER
+  printf '[{"kind":"server","pid":%s,"exe":"/usr/local/bin/conductor","git_sha":"eff57b55","started_at":"","cwd":null,"disk_git_sha":null,"stale":%s,"reason":%s}]\n' \
+    "$1" "$2" "$reason" > "$PROCESSES_AFTER"
+}
+
+end_unit_case() {
+  unset UNIT_SHOW UNIT_SHOW_AFTER UNIT_SHOW_RC UNIT_RESTART_RC PROCESSES_AFTER
+  export FINISH_PROC_ROOT="$EMPTY_PROC"
+  end_web_fixture
+}
+
+case_begin "systemd user unit: a stale server with KillMode=process is restarted once after the install, and its build checked"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+UNIT_SHOW_AFTER=$(unit_show 40112 process)
+export UNIT_SHOW UNIT_SHOW_AFTER
+write_after 40112 false
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+$UNIT_RESTART
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+assert_stdout_contains "the conductor server is the systemd user unit conductor-server.service; running: $UNIT_RESTART"
+assert_stdout_contains "the server unit runs build eff57b55, pid 40112"
+assert_stdout_not_contains "Left over from this run"
+if grep -qF "pid $WEB_PID" <<<"$(manual_section)"; then fail "the restarted server is a manual step: $STDOUT"; fi
+end_unit_case
+
+case_begin "systemd user unit: with another KillMode nothing is restarted, and the manual step has the reason and the command"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" control-group)
+export UNIT_SHOW
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "  restart the conductor server pid $WEB_PID (systemd user unit conductor-server.service): binary rebuilt after process started; its KillMode is control-group, so a restart also stops workflow runs it started; once none is running: $UNIT_RESTART" <<<"$(manual_section)" \
+  || fail "the blocked unit is not under the manual steps: $STDOUT"
+if grep -q "^systemctl" "$CALLS"; then fail "ran systemctl: $(cat "$CALLS")"; fi
+end_unit_case
+
+case_begin "systemd user unit: a failed restart is left over with the command, and the queue resumes"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+export UNIT_SHOW UNIT_RESTART_RC=1
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+grep -qF "update the server unit ($UNIT_RESTART failed): $UNIT_RESTART; then check: conductor dev processes" <<<"$(leftover_section)" \
+  || fail "the failed restart is not left over: $STDOUT"
+grep -qxF "conductor queue resume" "$CALLS" || fail "the queue was not resumed: $(cat "$CALLS")"
+end_unit_case
+
+case_begin "systemd user unit: one still on the old build, or with no new main process, after the restart is left over"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+UNIT_SHOW_AFTER=$(unit_show 40112 process)
+export UNIT_SHOW UNIT_SHOW_AFTER
+write_after 40112 true
+GH_ASSETS="$ASSETS" FINISH_UNIT_WAIT_SECS=1 run_release_finish 0.9.9
+assert_exit 1
+grep -qF "update the server unit (it still runs an old build (binary rebuilt after process started)): $UNIT_RESTART; then check: conductor dev processes" <<<"$(leftover_section)" \
+  || fail "the old build is not left over: $STDOUT"
+grep -qxF "conductor queue resume" "$CALLS" || fail "the queue was not resumed: $(cat "$CALLS")"
+# MainPID unchanged after the restart.
+unset UNIT_SHOW_AFTER PROCESSES_AFTER
+write_web true server
+rm -f "$CALLS" "$CALLS.unit-restarted"
+GH_ASSETS="$ASSETS" FINISH_UNIT_WAIT_SECS=0 run_release_finish 0.9.9
+assert_exit 1
+grep -qF "update the server unit (it has no new main process): $UNIT_RESTART; then check: conductor dev processes" <<<"$(leftover_section)" \
+  || fail "the unchanged main process is not left over: $STDOUT"
+end_unit_case
+
+case_begin "systemd user unit: a server that isn't stale isn't restarted"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web false server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+export UNIT_SHOW
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "no running server predates the install"
+if grep -q "^systemctl" "$CALLS"; then fail "ran systemctl: $(cat "$CALLS")"; fi
+end_unit_case
+
+case_begin "systemd user unit: one whose main process is another pid is named, and not restarted"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show 99999 process)
+export UNIT_SHOW
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "  restart the conductor server pid $WEB_PID (systemd user unit conductor-server.service): binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the unit is not named under the manual steps: $STDOUT"
+if grep -q "^systemctl" "$CALLS"; then fail "ran systemctl: $(cat "$CALLS")"; fi
+end_unit_case
+
+case_begin "systemd system unit: named in the manual step, and not restarted"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture /system.slice/conductor-server.service
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+export UNIT_SHOW
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "  restart the conductor server pid $WEB_PID (systemd system unit conductor-server.service): binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the system unit is not named under the manual steps: $STDOUT"
+if grep -q "^systemctl" "$CALLS" "$CALLS.probe"; then fail "ran systemctl: $(cat "$CALLS" "$CALLS.probe")"; fi
+end_unit_case
+
+case_begin "systemd user unit: --dry-run prints the restart and calls only systemctl --user show"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+new_unit_fixture "$USER_UNIT"
+UNIT_SHOW=$(unit_show "$WEB_PID" process)
+export UNIT_SHOW
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "[dry-run] would run: $UNIT_RESTART, and check the server's build"
+assert_stdout_not_contains "would report: restart the conductor server"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+grep -qxF "systemctl --user show conductor-server.service -p MainPID,KillMode" "$CALLS.probe" \
+  || fail "no systemctl --user show: $(cat "$CALLS.probe")"
+other_systemctl=$(grep -v "^systemctl --user show " "$CALLS.probe" | grep "^systemctl" || true)
+if [ -n "$other_systemctl" ]; then
+  fail "dry run called another systemctl command: $(cat "$CALLS.probe")"
+fi
+end_unit_case
 
 # --- The queue hold around the install (#4232) -----------------------------------------------
 # queue_seq STATUS... — `queue status --json` answers these in turn, then the last one again.
