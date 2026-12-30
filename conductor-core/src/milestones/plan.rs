@@ -112,7 +112,7 @@ pub enum WaitsFor {
         /// The blocker as a person reads it: `<slug>#<number>`, with the repo's slug when it is
         /// registered. Only for the text of `conductor plan`.
         #[serde(skip)]
-        shown_as: String,
+        shown_as: Option<String>,
     },
 }
 
@@ -136,6 +136,9 @@ pub enum PlanWarning {
         number: u64,
         url: String,
     },
+    /// The data of `repo` is stale or was never synced, and asking for a sync failed with
+    /// `error`, so the plan can't promise one is coming.
+    SyncRequestFailed { repo: String, error: String },
 }
 
 /// One `After:` line of a description.
@@ -241,9 +244,9 @@ pub fn plan(
     if !shown.is_empty() {
         plan.repos.retain(|repo| shown.contains(&repo.repo));
         plan.warnings.retain(|warning| match warning {
-            PlanWarning::NotAnAddress { repo, .. } | PlanWarning::NotRegistered { repo, .. } => {
-                shown.contains(repo)
-            }
+            PlanWarning::NotAnAddress { repo, .. }
+            | PlanWarning::NotRegistered { repo, .. }
+            | PlanWarning::SyncRequestFailed { repo, .. } => shown.contains(repo),
             PlanWarning::Circle { milestones } => {
                 milestones.iter().any(|m| shown.contains(&m.repo))
             }
@@ -256,7 +259,13 @@ pub fn plan(
         };
         match store::request(conn, id, now) {
             Ok(()) => repo.sync_requested = true,
-            Err(e) => tracing::warn!("repo {}: couldn't ask for a milestone sync: {e}", repo.repo),
+            Err(e) => {
+                tracing::warn!("repo {}: couldn't ask for a milestone sync: {e}", repo.repo);
+                plan.warnings.push(PlanWarning::SyncRequestFailed {
+                    repo: repo.repo.clone(),
+                    error: e.to_string(),
+                });
+            }
         }
     }
     Ok(plan)
@@ -478,10 +487,7 @@ fn state_of(
             if blocker.state != MilestoneIssueState::Open || within {
                 continue;
             }
-            let shown_as = match &blocker.repo {
-                Some(repo) => format!("{repo}#{number}"),
-                None => blocker.reference.clone(),
-            };
+            let shown_as = blocker.repo.as_ref().map(|repo| format!("{repo}#{number}"));
             waits_for.push(WaitsFor::Ticket {
                 ticket: ticket.number,
                 blocker: blocker.reference.clone(),

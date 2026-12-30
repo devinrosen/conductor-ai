@@ -123,11 +123,7 @@ fn state_text(slug: &str, state: &PlanState) -> String {
                         blocker,
                         shown_as,
                     } => {
-                        let blocker = if shown_as.is_empty() {
-                            blocker
-                        } else {
-                            shown_as
-                        };
+                        let blocker = shown_as.as_deref().unwrap_or(blocker);
                         format!("#{ticket} for {blocker}")
                     }
                 })
@@ -184,6 +180,9 @@ fn warning_text(plan: &Plan, warning: &PlanWarning) -> String {
                 ),
                 [] => String::new(),
             }
+        }
+        PlanWarning::SyncRequestFailed { repo, error } => {
+            format!("{repo}: couldn't ask for a sync, so the data may stay old: {error}")
         }
         PlanWarning::NotRegistered { repo, number, url } => {
             let other = parse_milestone_address(url).map_or(url.clone(), |(name, _)| name);
@@ -284,7 +283,7 @@ mod tests {
                                 WaitsFor::Ticket {
                                     ticket: 52,
                                     blocker: "me/my-lib#18".to_string(),
-                                    shown_as: "my-lib#18".to_string(),
+                                    shown_as: Some("my-lib#18".to_string()),
                                 },
                             ]),
                         ),
@@ -377,7 +376,7 @@ mod tests {
                 WaitsFor::Ticket {
                     ticket: 7,
                     blocker: "them/other#2".to_string(),
-                    shown_as: String::new(),
+                    shown_as: None,
                 },
             ],
         };
@@ -415,6 +414,13 @@ mod tests {
             }),
             "my-app \"Faster lists\": \"After: https://github.com/them/other/milestone/3\" \
              can't be read: them/other isn't registered here."
+        );
+        assert_eq!(
+            text(PlanWarning::SyncRequestFailed {
+                repo: "my-app".to_string(),
+                error: "db locked".to_string(),
+            }),
+            "my-app: couldn't ask for a sync, so the data may stay old: db locked"
         );
         assert_eq!(
             render_warnings(&Plan {

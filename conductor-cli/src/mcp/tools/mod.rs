@@ -1921,8 +1921,9 @@ fn all_tools() -> Vec<Tool> {
              of it is in this machine's queue and not finished), done (it has tickets and all \
              are closed), waits (with `waits_for`: `kind` milestone, or ticket with `ticket` and \
              its open outside `blocker`) or ready. `warnings` are lines that can't be followed: \
-             `kind` not_an_address (`repo`, `number`, `text`), circle (`milestones`) or \
-             not_registered (`repo`, `number`, `url`). Reads only stored data and never asks \
+             `kind` not_an_address (`repo`, `number`, `text`), circle (`milestones`), \
+             not_registered (`repo`, `number`, `url`) or sync_request_failed (`repo`, `error`: \
+             asking for a sync failed). Reads only stored data and never asks \
              GitHub. Same JSON as `conductor plan --json`.",
             schema_typed(&[(
                 "repo",

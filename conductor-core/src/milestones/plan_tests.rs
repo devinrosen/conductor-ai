@@ -516,7 +516,7 @@ fn a_milestone_waits_for_the_ones_it_comes_after_then_its_tickets_blockers() {
     let ticket = |ticket: u64, blocker: &str, shown_as: &str| WaitsFor::Ticket {
         ticket,
         blocker: blocker.to_string(),
-        shown_as: shown_as.to_string(),
+        shown_as: Some(shown_as.to_string()),
     };
     assert_eq!(
         faster.state,
@@ -593,7 +593,7 @@ fn the_json_has_the_shapes_of_the_ticket() {
                 WaitsFor::Ticket {
                     ticket: 52,
                     blocker: "me/my-lib#18".to_string(),
-                    shown_as: "my-lib#18".to_string(),
+                    shown_as: Some("my-lib#18".to_string()),
                 },
             ],
         }),
@@ -688,6 +688,48 @@ fn stale_data_requests_a_sync_and_fresh_data_does_not() {
     assert_eq!(repo(&plan, "my-app").milestones, Some(vec![]));
     let requested = repos_to_sync(&conn, SyncReason::Requested, now()).unwrap();
     assert_eq!(requested, ["r1"]);
+}
+
+#[test]
+fn a_failed_sync_request_is_a_warning_and_not_a_promise() {
+    let conn = db();
+    store_synced(
+        &conn,
+        "r1",
+        "me/my-app",
+        &[],
+        &[],
+        now() - TimeDelta::minutes(12),
+    );
+    for event in ["INSERT", "UPDATE"] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER refuse_{event} BEFORE {event} ON milestone_syncs \
+             BEGIN SELECT RAISE(ABORT, 'no requests'); END;"
+        ))
+        .unwrap();
+    }
+    let plan = run(&conn);
+    assert!(!repo(&plan, "my-app").sync_requested);
+    let warnings: Vec<_> = plan
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            PlanWarning::SyncRequestFailed { repo, error } => Some((repo.as_str(), error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 2, "{:?}", plan.warnings);
+    assert!(warnings.iter().all(|(_, e)| e.contains("no requests")));
+    assert_eq!(
+        warnings.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+        ["my-app", "my-lib"]
+    );
+    // Only the repos shown carry their warnings.
+    let only = run_for(&conn, &["my-lib"]).unwrap();
+    assert!(only.warnings.iter().all(|w| matches!(
+        w,
+        PlanWarning::SyncRequestFailed { repo, .. } if repo == "my-lib"
+    )));
 }
 
 #[test]
