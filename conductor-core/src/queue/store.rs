@@ -586,6 +586,18 @@ pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     live_items_on(&Stores::on(conn)?, conn)
 }
 
+/// `(repo ID, ticket number)` of each ticket with a queue item that isn't finished, for
+/// `conductor plan` (#4581). The number is the ticket's source ID, as the item has it.
+pub(crate) fn unfinished_ticket_numbers(
+    conn: &Connection,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    Ok(list_live_items(conn)?
+        .into_iter()
+        .filter(|item| !item.state.is_finished())
+        .map(|item| (item.repo_id, item.ticket_source_id))
+        .collect())
+}
+
 /// [`list_live_items`] through `stores`, for a caller that reads the pools through them too.
 pub(crate) fn live_items_on(stores: &Stores<'_>, conn: &Connection) -> Result<Vec<QueueItem>> {
     Ok(views(stores.open_rows(conn)?))

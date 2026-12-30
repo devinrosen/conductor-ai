@@ -339,6 +339,9 @@ fn run(cli: Cli) -> Result<()> {
         Commands::NeedsYou { json } => {
             handlers::needs_you::handle_needs_you(&conductor.conn, &conductor.config, json)?
         }
+        Commands::Plan { repo, json } => {
+            handlers::plan::handle_plan(&conductor.conn, &conductor.config, &repo, json)?
+        }
         Commands::Statusline { .. } => unreachable!("statusline is dispatched in main()"),
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
         Commands::Notifications { command } => handlers::notifications::handle_notifications(
