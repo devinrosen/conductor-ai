@@ -4990,8 +4990,11 @@ fn pipeline_review_acceptance_reads_a_withheld_reviews_sign_off_from_the_merge_g
     );
 
     // An approval whose gate row has no commit can't be read: exit 1, stderr, nothing on stdout.
-    conn.execute("DELETE FROM workflow_run_steps WHERE workflow_run_id = 'p2'", [])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM workflow_run_steps WHERE workflow_run_id = 'p2'",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 's1'",
         [test_withheld_gate_output(4645, "", true)],
@@ -5017,7 +5020,15 @@ fn pipeline_review_acceptance_reads_a_withheld_reviews_sign_off_from_the_merge_g
         &["--withheld-review"],
         &["--withheld-review", "--for-run", "p2"],
         &["--withheld-review", "--pr", "4645"],
-        &["--withheld-review", "--for-run", "p2", "--pr", "4645", "--head", HEAD],
+        &[
+            "--withheld-review",
+            "--for-run",
+            "p2",
+            "--pr",
+            "4645",
+            "--head",
+            HEAD,
+        ],
         &["--withheld-review", "--gate-run", "p1"],
     ];
     for args in bad {

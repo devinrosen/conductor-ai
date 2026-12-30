@@ -196,7 +196,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             withheld_review,
         } => match (withheld_review, for_run.as_deref(), pr) {
             (true, Some(for_run), Some(pr)) => handle_withheld_review(for_run, pr),
-            _ => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
+            _ => handle_review_acceptance(
+                gate_run.as_deref(),
+                for_run.as_deref(),
+                pr,
+                head.as_deref(),
+            ),
         },
         PipelineCommands::AcceptedTests {
             gate_run,

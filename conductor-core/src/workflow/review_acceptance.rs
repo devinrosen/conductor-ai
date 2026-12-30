@@ -498,12 +498,14 @@ pub fn withheld_sign_off_for_pr(
         if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(unreadable(&gate, "the gate's row has no commit"));
         }
-        let recorded = answer_records(conn, &gate)?.into_iter().any(|(markers, output)| {
-            has_marker(markers.as_deref(), ANSWER_MARKER)
-                && output
-                    .and_then(|o| serde_json::from_str::<AnswerOutput>(&o).ok())
-                    .is_some_and(|a| a.signed_off_sha.eq_ignore_ascii_case(&head))
-        });
+        let recorded = answer_records(conn, &gate)?
+            .into_iter()
+            .any(|(markers, output)| {
+                has_marker(markers.as_deref(), ANSWER_MARKER)
+                    && output
+                        .and_then(|o| serde_json::from_str::<AnswerOutput>(&o).ok())
+                        .is_some_and(|a| a.signed_off_sha.eq_ignore_ascii_case(&head))
+            });
         if !recorded {
             return Err(unreadable(
                 &gate,
@@ -763,7 +765,12 @@ fn answer_records(
             ":role": SCRIPT_ROLE,
             ":since": gate.approved_at,
         },
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        },
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -1553,7 +1560,12 @@ mod tests {
         signed: Option<&str>,
     ) {
         repo_run(conn, run, "prepare-merge");
-        merge_stop(conn, run, position, &test_withheld_gate_output(7, head, asked));
+        merge_stop(
+            conn,
+            run,
+            position,
+            &test_withheld_gate_output(7, head, asked),
+        );
         pushback_gate(conn, run, position + 1, status, Some("devin"), approved);
         if let Some(sha) = signed {
             let (id, started) = at(run, position + 2);
@@ -1617,7 +1629,16 @@ mod tests {
         withheld_gate(&conn, "p2", 24, OTHER_HEAD, true, "completed", false, None);
         assert_eq!(not_signed_off(withheld(&conn)), WITHHELD_REJECTED);
         // A newer approval after the rejection decides again.
-        withheld_gate(&conn, "p3", 34, OTHER_HEAD, true, "completed", true, Some(OTHER_HEAD));
+        withheld_gate(
+            &conn,
+            "p3",
+            34,
+            OTHER_HEAD,
+            true,
+            "completed",
+            true,
+            Some(OTHER_HEAD),
+        );
         assert_eq!(signed_off_by(withheld(&conn)).head_sha, OTHER_HEAD);
     }
 
