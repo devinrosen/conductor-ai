@@ -1730,14 +1730,20 @@ fn all_tools() -> Vec<Tool> {
              and test suites), `external` (steps that wait on GitHub's CI or another outside \
              source) and the repos' own. \
              Each of `pools` has `key` (the name the other pool tools take), `id` (for the web \
-             routes), `is_pattern`, `capacity` (its places now, null for no limit), `unlimited`, \
-             `external` (its holders wait on an outside source), `default_capacity` (the \
-             config's), `override_capacity` and `override_until` (a size set live, null when there \
-             is none), `sized_by` (the key or pattern the size comes from), and `holders` and \
+             routes), `is_pattern`, `size` (its size, an object tagged by `kind`: `limited` with \
+             `places` (its places now), `default` (the config's, null when none) and `live` (a \
+             size set live, `{places, until}` with `until` null when it stays until a reset; null \
+             when none); `unlimited` (no limit: nobody waits); `external` (no limit, and its \
+             holders wait on an outside source); `not_configured` (nothing sizes it any more, so \
+             it has no places). Show a pool of a `kind` you don't know without a size), \
+             `sized_by` (the key or pattern the size comes from), and `holders` and \
              `waiters` (the next one first), each with `label` (its ticket or workflow), `holder` \
              and `since`. A `holder` of kind `process` is a command run with `conductor queue pool \
              run`; its `label` is the command, with the run and step or the process ID it belongs \
-             to. There can be more holders than places after a size was lowered. \
+             to. There can be more holders than places after a size was lowered. `capacity`, \
+             `unlimited`, `external`, `default_capacity`, `override_capacity` and `override_until` \
+             are deprecated: they say what `size` says, keep their values, and a later release \
+             removes them. \
              `assignments` says which runs use which pool: `workflow` (`*` for every workflow \
              without an assignment of its own), `repo` (null for all), `runs` (`queue`: the runs \
              the queue starts; `outside`: all others), `pool` (null: they take no place), `source` \

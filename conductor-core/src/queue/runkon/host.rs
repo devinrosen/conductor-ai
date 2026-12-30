@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
-use runkon_pool::Holder;
+use runkon_pool::{Holder, PoolCapacity};
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
     PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
@@ -2193,9 +2193,18 @@ impl ConductorQueueHost {
         if holds_place {
             return Ok(None);
         }
-        // A pool that isn't there yet has one place, and an unlimited one is never full.
-        let Some(capacity) = this_pool.map_or(Some(1), |p| p.capacity) else {
-            return Ok(None);
+        // A pool that isn't there yet has one place, and one with no limit is never full.
+        let capacity = match this_pool.map(|p| &p.size) {
+            None => 1,
+            Some(PoolCapacity::Limited { places, .. }) => *places,
+            // Nothing sizes it any more, so it has no places.
+            Some(PoolCapacity::NotConfigured) => 0,
+            Some(PoolCapacity::Unlimited | PoolCapacity::External) => return Ok(None),
+            // A kind this conductor doesn't know: runkon's own limit for it.
+            Some(size) => match size.limit() {
+                Some(limit) => limit,
+                None => return Ok(None),
+            },
         };
         let capacity = capacity as usize;
         let position = snapshot

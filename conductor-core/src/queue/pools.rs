@@ -21,6 +21,7 @@ pub use runkon_ops::{
     CapacityReset, CapacitySet, ChangeWatcher, HolderView, OpError, PoolOps, PoolView, Refusal,
     RefusalCode, SetCapacity, Topic,
 };
+pub use runkon_pool::{LiveCapacity, PoolCapacity, SpecCapacity};
 
 use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
 use super::branch_suites::BRANCH_SUITES_PRIORITY;
@@ -309,8 +310,16 @@ pub fn full_pool_note(
     let Some(pool) = resolve(conn, config, workflow, repo_id, Runs::Outside, now)?.key() else {
         return Ok(None);
     };
-    let (Some(places), holders) = places_of(conn, config, &pool, now)? else {
-        return Ok(None);
+    let (size, holders) = places_of(conn, config, &pool, now)?;
+    let places = match size {
+        PoolCapacity::Limited { places, .. } => places,
+        PoolCapacity::NotConfigured => 0,
+        PoolCapacity::Unlimited | PoolCapacity::External => return Ok(None),
+        // A kind this conductor doesn't know: runkon's own limit for it.
+        size => match size.limit() {
+            Some(limit) => limit,
+            None => return Ok(None),
+        },
     };
     if u32::try_from(holders.len()).is_ok_and(|held| held < places) {
         return Ok(None);
@@ -436,13 +445,28 @@ pub(super) fn live_sizes(views: &[PoolView]) -> Vec<LivePoolSize> {
     views
         .iter()
         .filter(|view| view.sized_by.as_ref().is_some_and(|by| by.key == view.key))
-        .filter_map(|view| {
-            Some(LivePoolSize {
+        .filter_map(|view| match &view.size {
+            PoolCapacity::Limited {
+                live: Some(live),
+                default,
+                ..
+            } => Some(LivePoolSize {
                 pool: view.key.to_string(),
-                capacity: view.override_capacity?,
-                default_capacity: view.default_capacity,
-                until: view.override_until.map(|until| until.to_rfc3339()),
-            })
+                capacity: live.places,
+                default_capacity: *default,
+                until: live.until.map(|until| until.to_rfc3339()),
+            }),
+            PoolCapacity::Limited { live: None, .. }
+            | PoolCapacity::Unlimited
+            | PoolCapacity::External
+            | PoolCapacity::NotConfigured => None,
+            // A kind this conductor doesn't know: runkon's own live size for it, if any.
+            size => size.live().map(|live| LivePoolSize {
+                pool: view.key.to_string(),
+                capacity: live.places,
+                default_capacity: size.default(),
+                until: live.until.map(|until| until.to_rfc3339()),
+            }),
         })
         .collect()
 }
@@ -491,7 +515,9 @@ pub(super) fn external_steps(
     items: &[QueueItem],
     views: &[PoolView],
 ) -> HashMap<String, String> {
-    let external = views.iter().filter(|view| view.external);
+    let external = views
+        .iter()
+        .filter(|view| matches!(view.size, PoolCapacity::External));
     let holders: Vec<&Holder> = external
         .flat_map(|view| &view.holders)
         .map(|held| &held.holder)
@@ -1046,8 +1072,8 @@ mod tests {
         let typed = " merge:alpha/release/1.2 ";
         let set = set_pool_size(&db.pools, typed, 3, None, db.now).unwrap();
         assert_eq!(set.pools[0].key.as_str(), "merge:alpha/release/1.2");
-        assert_eq!(db.view("merge:alpha/release/1.2").capacity, Some(3));
-        assert_eq!(db.view("merge:*").capacity, Some(1));
+        assert_eq!(db.view("merge:alpha/release/1.2").size.limit(), Some(3));
+        assert_eq!(db.view("merge:*").size.limit(), Some(1));
 
         let key = "merge:alpha/release/1.2";
         let reset = reset_pool_size(&db.pools, key, db.now).unwrap();
@@ -1061,11 +1087,28 @@ mod tests {
         let db = sized();
         set_pool_size(&db.pools, "agent", 2, Some("1h"), db.now).unwrap();
         let view = db.view("agent");
-        let until = view.override_until.unwrap();
+        let until = view.size.live().and_then(|live| live.until).unwrap();
         assert_eq!((until - db.now).num_minutes(), 60);
-        assert_eq!((view.capacity, view.default_capacity), (Some(2), Some(1)));
+        assert_eq!(
+            view.size,
+            PoolCapacity::Limited {
+                places: 2,
+                default: Some(1),
+                live: Some(LiveCapacity {
+                    places: 2,
+                    until: Some(until)
+                }),
+            }
+        );
         let after = db.pools.get("agent", until).unwrap();
-        assert_eq!((after.capacity, after.override_capacity), (Some(1), None));
+        assert_eq!(
+            after.size,
+            PoolCapacity::Limited {
+                places: 1,
+                default: Some(1),
+                live: None
+            }
+        );
 
         for length in ["0m", "soon", "31d", ""] {
             let refused = set_pool_size(&db.pools, "agent", 3, Some(length), db.now);
@@ -1075,7 +1118,7 @@ mod tests {
             assert!(message.contains("size"), "{message}");
             assert!(!message.contains("pause"), "{message}");
         }
-        assert_eq!(db.view("agent").capacity, Some(2));
+        assert_eq!(db.view("agent").size.limit(), Some(2));
     }
 
     #[test]
@@ -1114,7 +1157,10 @@ mod tests {
         }
         assert_eq!(db.refused(" external "), REFUSED);
 
+        assert_eq!(db.view("external").size, PoolCapacity::External);
         let view = serde_json::to_value(db.view("external")).unwrap();
+        assert_eq!(view["size"]["kind"], "external", "{view}");
+        // The deprecated fields keep their values.
         assert_eq!(view["external"], true, "{view}");
         assert_eq!(view["unlimited"], true, "{view}");
         assert!(view["capacity"].is_null(), "{view}");
@@ -1128,7 +1174,7 @@ mod tests {
     #[test]
     fn opening_the_pools_records_no_size() {
         let db = db(&[("agent", 4)]);
-        assert_eq!(db.view("agent").default_capacity, Some(4));
+        assert_eq!(db.view("agent").size.default(), Some(4));
         assert_eq!(list_pools(&db.pools, db.now).unwrap().pools.len(), 1);
         let missing = db._dir.path().join("none.db");
         assert!(open_pools(&missing).is_err());
@@ -1145,7 +1191,7 @@ mod tests {
         assert!(place.is_some());
         set_pool_size(&db.pools, "merge:*", 2, None, db.now).unwrap();
         // The lane has the pattern's size, and isn't one that was set itself.
-        assert_eq!(db.view("merge:alpha/main").capacity, Some(2));
+        assert_eq!(db.view("merge:alpha/main").size.limit(), Some(2));
         let views = list_pools(&db.pools, db.now).unwrap().pools;
         assert_eq!(
             live_sizes(&views),

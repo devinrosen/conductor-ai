@@ -20,7 +20,7 @@
 //! takes the time, so that tests don't wait for leases.
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Fenced, Holder, Place, PoolKey, PoolStore as _};
+use runkon_pool::{Fenced, Holder, Place, PoolCapacity, PoolKey, PoolStore as _};
 use rusqlite::Connection;
 
 use super::outside::{reap_unserved, OUTSIDE_PRIORITY};
@@ -325,7 +325,10 @@ impl<'c> PoolLine<'c> {
         let view = open_pools_of(self.conn)?.get(self.pool.id().as_str(), now)?;
         let mut said = if !view.holders.is_empty() {
             format!("taken by {}", names(view.holders.iter()))
-        } else if view.capacity == Some(0) {
+        } else if matches!(
+            view.size,
+            PoolCapacity::Limited { places: 0, .. } | PoolCapacity::NotConfigured
+        ) {
             "it is held, with no places".to_string()
         } else {
             "nobody has a place in it".to_string()

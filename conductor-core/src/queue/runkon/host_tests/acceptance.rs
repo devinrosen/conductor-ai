@@ -17,7 +17,7 @@ use runkon_flow::traits::persistence::{
     StepUpdate,
 };
 use runkon_flow::types::{GatePlace, NO_AGENT_POOL};
-use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _};
+use runkon_pool::{Holder, Place, PoolCapacity, PoolKey, PoolStatus, PoolStore as _};
 use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
 use rusqlite::{named_params, Connection};
 
@@ -935,9 +935,15 @@ impl World {
     fn assert_pools_fit(&self) {
         let mut over = self.over.borrow_mut();
         for status in self.engines.pools.status(self.now.get()).unwrap() {
-            // An unlimited pool fits any number.
-            let Some(capacity) = status.capacity else {
-                continue;
+            let capacity = match &status.size {
+                PoolCapacity::Limited { places, .. } => *places,
+                PoolCapacity::NotConfigured => 0,
+                // A pool with no limit fits any number.
+                PoolCapacity::Unlimited | PoolCapacity::External => continue,
+                size => match size.limit() {
+                    Some(limit) => limit,
+                    None => continue,
+                },
             };
             let capacity = usize::try_from(capacity).unwrap();
             let taken = status.places.len();
@@ -1309,7 +1315,7 @@ fn two_at_once(for_: Option<&str>) -> (World, [String; 3], [String; 2]) {
 /// once both are done.
 fn assert_back_to_one(w: &World, ids: &[String; 3], runs: &[String; 2]) {
     w.settle();
-    assert_eq!(w.engines.pool(&agent_pool()).unwrap().capacity, Some(1));
+    assert_eq!(w.engines.pool(&agent_pool()).unwrap().size.limit(), Some(1));
     assert!(runs.iter().all(|run| w.engines.has_place(run)));
 
     w.engines.leave(&runs[0]);
@@ -1392,8 +1398,8 @@ fn a_live_size_outlasts_the_runner() {
     w.settle();
     assert!(ids.iter().all(|id| w.engines.has_place(&w.run_of(id))));
     let pool = w.engines.pool(&agent_pool()).unwrap();
-    assert_eq!(pool.default_capacity, Some(1));
-    assert_eq!(pool.override_capacity, Some(2));
+    assert_eq!(pool.size.default(), Some(1));
+    assert_eq!(pool.size.live().map(|live| live.places), Some(2));
 }
 
 /// A run that finds its pool full is suspended: a hook on `run.suspended` hears of it, the run
@@ -1605,7 +1611,7 @@ fn a_third_verify_waits_for_a_compute_place() {
     assert!(!w.engines.enter_pool(&three, "verify", Some(&compute)));
     w.settle();
 
-    assert_eq!(w.engines.pool(&compute).unwrap().capacity, Some(2));
+    assert_eq!(w.engines.pool(&compute).unwrap().size.limit(), Some(2));
     let mut both = vec![one.clone(), two.clone()];
     both.sort();
     assert_eq!(sorted_holders(&w, &compute), both);
@@ -1726,8 +1732,8 @@ fn five_runs_hold_an_external_place_at_once() {
     w.settle();
 
     let status = w.engines.pool(&external).unwrap();
-    assert!(status.external && status.waiters.is_empty(), "{status:?}");
-    assert_eq!(status.capacity, None);
+    assert_eq!(status.size, PoolCapacity::External, "{status:?}");
+    assert!(status.waiters.is_empty(), "{status:?}");
     runs.sort();
     assert_eq!(sorted_holders(&w, &external), runs);
     assert_eq!(w.engines.holders(&agent_pool()), Vec::<String>::new());

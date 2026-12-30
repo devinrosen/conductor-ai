@@ -15,7 +15,7 @@ use std::time::Instant;
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::{
     Fenced, Holder, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus, PoolStore,
-    SqlitePoolStore,
+    SpecCapacity, SqlitePoolStore,
 };
 use rusqlite::Connection;
 
@@ -245,8 +245,15 @@ pub(crate) fn reset_unlisted_pools(
         if is_reserved_pool(&status.pool) || config.pools.contains_key(status.pool.as_str()) {
             continue;
         }
-        let own = own_size(db, config, &status.pool)?.map_or(1, |spec| spec.capacity);
-        if status.default_capacity.is_some_and(|size| size != own) {
+        let own = match own_size(db, config, &status.pool)?.map(|spec| spec.size) {
+            None => 1,
+            Some(SpecCapacity::Limited { places }) => places,
+            // As `PoolSpec::new(.., 0)` stored it before the size was one value.
+            Some(SpecCapacity::Unlimited | SpecCapacity::External) => 0,
+            // A kind this conductor doesn't know: runkon's own places for it.
+            Some(size) => size.places().unwrap_or(0),
+        };
+        if status.size.default().is_some_and(|size| size != own) {
             stale.push(PoolSpec::new(status.pool, own));
         }
     }
@@ -435,6 +442,7 @@ impl PoolStore for RunPoolStore {
 mod tests {
     use super::super::item::{merge_pool, pool_specs, EXTERNAL_POOL};
     use super::*;
+    use runkon_pool::PoolCapacity;
     use crate::test_helpers::t0;
 
     fn config(pools: &[(&str, u32)]) -> QueueConfig {
@@ -468,10 +476,16 @@ mod tests {
             .map(|place| place.is_some())
     }
 
+    /// The places `pool` has: `None` when it isn't in use or has no limit.
     fn size(db: &Path, pool: &PoolKey) -> Option<u32> {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
         let mut status = store.status(t0()).unwrap().into_iter();
-        status.find(|s| s.pool == *pool)?.capacity
+        match status.find(|s| s.pool == *pool)?.size {
+            PoolCapacity::Limited { places, .. } => Some(places),
+            PoolCapacity::NotConfigured => Some(0),
+            PoolCapacity::Unlimited | PoolCapacity::External => None,
+            size => size.limit(),
+        }
     }
 
     /// The connection a pool store opens on is in WAL mode at `synchronous = NORMAL`, and the
@@ -547,8 +561,8 @@ mod tests {
             }
             let status = store.status(t0()).unwrap();
             let status = status.iter().find(|s| s.pool == external).unwrap();
-            assert!(status.external && status.unlimited, "{status:?}");
-            assert_eq!((status.capacity, status.places.len()), (None, 5));
+            assert_eq!(status.size, PoolCapacity::External, "{status:?}");
+            assert_eq!(status.places.len(), 5);
             // A runner that starts leaves it as it is.
             start(db, &config(&[]));
             assert!(take(&store, &external, "r6").unwrap());

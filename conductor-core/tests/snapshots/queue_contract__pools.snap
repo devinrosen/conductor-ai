@@ -20,6 +20,15 @@
       "key": "agent",
       "override_capacity": 1,
       "override_until": "<time>",
+      "size": {
+        "default": 2,
+        "kind": "limited",
+        "live": {
+          "places": 1,
+          "until": "<time>"
+        },
+        "places": 1
+      },
       "sized_by": {
         "id": "agent",
         "key": "agent"
@@ -47,6 +56,12 @@
       "key": "check",
       "override_capacity": null,
       "override_until": null,
+      "size": {
+        "default": 1,
+        "kind": "limited",
+        "live": null,
+        "places": 1
+      },
       "sized_by": {
         "id": "check",
         "key": "check"
@@ -64,6 +79,12 @@
       "key": "merge:*",
       "override_capacity": null,
       "override_until": null,
+      "size": {
+        "default": 1,
+        "kind": "limited",
+        "live": null,
+        "places": 1
+      },
       "sized_by": {
         "id": "merge:*",
         "key": "merge:*"
@@ -91,6 +112,12 @@
       "key": "merge:alpha/main",
       "override_capacity": null,
       "override_until": null,
+      "size": {
+        "default": 1,
+        "kind": "limited",
+        "live": null,
+        "places": 1
+      },
       "sized_by": {
         "id": "merge:*",
         "key": "merge:*"
