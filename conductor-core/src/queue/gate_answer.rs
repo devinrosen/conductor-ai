@@ -19,6 +19,7 @@ use rusqlite::{named_params, Connection};
 
 use super::actor::{record_action, ActionRecord, Caller, QueueActionKind};
 use super::pool_wait::item_slot_wait;
+use super::pools::limit_of;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
@@ -513,10 +514,8 @@ fn is_full(pool: &PoolView, item: Option<&QueueItem>, tree: &HashSet<String>) ->
     if pool.holders.iter().any(|held| own(&held.holder)) {
         return false;
     }
-    // An unlimited pool (no capacity) is never full.
-    pool.capacity.is_some_and(|capacity| {
-        pool.holders.len() >= usize::try_from(capacity).unwrap_or(usize::MAX)
-    })
+    let held = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
+    limit_of(&pool.size).is_some_and(|limit| held >= limit)
 }
 
 /// The run `run_id` and every run above it.
@@ -623,6 +622,83 @@ mod tests {
             };
             assert_eq!(approve(&conn, &run, &step), want);
             assert_eq!(get_item(&conn, &item).unwrap().state, QueueState::Gated);
+        }
+    }
+
+    /// A pool of `size` whose places `holders` other runs have.
+    fn pool_view(size: serde_json::Value, holders: usize) -> PoolView {
+        let holders: Vec<_> = (0..holders)
+            .map(|n| {
+                serde_json::json!({
+                    "holder": { "kind": "run", "run_id": format!("other-{n}"), "step": "implement" },
+                    "label": format!("other-{n}"),
+                    "since": "2026-01-01T00:00:00Z",
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "agent",
+            "key": "agent",
+            "is_pattern": false,
+            "size": size,
+            "sized_by": { "id": "agent", "key": "agent" },
+            "holders": holders,
+            "waiters": [],
+        }))
+        .unwrap()
+    }
+
+    /// A pool with 0 places is full; an unlimited and an external one never are, however many
+    /// hold a place (#4636).
+    #[test]
+    fn an_answered_gate_finds_a_pool_full_by_the_kind_of_its_size() {
+        let limited = |places: u32| serde_json::json!({ "kind": "limited", "places": places, "default": places, "live": null });
+        let live_zero = serde_json::json!({
+            "kind": "limited", "places": 0, "default": 2, "live": { "places": 0, "until": null }
+        });
+        let cases = [
+            ("0 places", limited(0), 0, true),
+            ("0 places set live", live_zero, 0, true),
+            ("1 place, taken", limited(1), 1, true),
+            ("2 places, 1 taken", limited(2), 1, false),
+            (
+                "not configured",
+                serde_json::json!({ "kind": "not_configured" }),
+                0,
+                true,
+            ),
+            (
+                "unlimited",
+                serde_json::json!({ "kind": "unlimited" }),
+                0,
+                false,
+            ),
+            (
+                "unlimited, held",
+                serde_json::json!({ "kind": "unlimited" }),
+                5,
+                false,
+            ),
+            (
+                "external",
+                serde_json::json!({ "kind": "external" }),
+                0,
+                false,
+            ),
+            (
+                "external, held",
+                serde_json::json!({ "kind": "external" }),
+                5,
+                false,
+            ),
+        ];
+        let tree = HashSet::from(["answered-run".to_string()]);
+        for (case, size, holders, full) in cases {
+            assert_eq!(
+                is_full(&pool_view(size, holders), None, &tree),
+                full,
+                "{case}"
+            );
         }
     }
 

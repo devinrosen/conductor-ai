@@ -57,6 +57,7 @@ use crate::queue::conflict_wait::{
     ahead_of, conflict_reason, never_ahead_by_state, pair_key, TrialMerge,
 };
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
+use crate::queue::pools::limit_of;
 use crate::queue::priority::{
     combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
     MAX_RANK,
@@ -2331,9 +2332,11 @@ impl ConductorQueueHost {
         if holds_place {
             return Ok(None);
         }
-        // A pool that isn't there yet has one place, and an unlimited one is never full.
-        let Some(capacity) = this_pool.map_or(Some(1), |p| p.capacity) else {
-            return Ok(None);
+        // A pool that isn't there yet has one place, and one with no limit is never full.
+        let capacity = match this_pool.map(|p| limit_of(&p.size)) {
+            None => 1,
+            Some(Some(limit)) => limit,
+            Some(None) => return Ok(None),
         };
         let capacity = capacity as usize;
         let position = snapshot

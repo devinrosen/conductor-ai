@@ -23,6 +23,12 @@
           "key": "agent",
           "override_capacity": null,
           "override_until": null,
+          "size": {
+            "default": 2,
+            "kind": "limited",
+            "live": null,
+            "places": 2
+          },
           "sized_by": {
             "id": "agent",
             "key": "agent"

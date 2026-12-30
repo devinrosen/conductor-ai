@@ -21,6 +21,15 @@
         "key": "merge:alpha/main",
         "override_capacity": 2,
         "override_until": "<time>",
+        "size": {
+          "default": null,
+          "kind": "limited",
+          "live": {
+            "places": 2,
+            "until": "<time>"
+          },
+          "places": 2
+        },
         "sized_by": {
           "id": "merge:alpha~2Fmain",
           "key": "merge:alpha/main"
