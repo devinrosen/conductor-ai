@@ -76,7 +76,7 @@ pub(crate) fn item_costs(
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
 /// Only tests ask about a single run.
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
     let id = run_id.to_string();
     Ok(run_costs(conn, std::slice::from_ref(&id))?

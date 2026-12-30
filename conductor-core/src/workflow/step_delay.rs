@@ -243,7 +243,7 @@ impl<'a> StepDelays<'a> {
     /// one before a slow one, then the one longest past its limit. `awake` is how long the
     /// machine has been awake ([`crate::process_utils::awake_for`]): a step can't have made
     /// progress while it slept. [`Self::of_runs`] of the one run; the queue asks about many.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(test)]
     pub(crate) fn of_run(
         &mut self,
         conn: &Connection,

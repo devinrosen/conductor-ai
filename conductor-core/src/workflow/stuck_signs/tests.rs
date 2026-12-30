@@ -408,7 +408,7 @@ fn the_signs_of_many_trees_are_those_of_each_tree() {
             "{root}"
         );
     }
-    assert_eq!(trees["shared"], [of_shared.clone()]);
+    assert_eq!(trees["shared"], std::slice::from_ref(&of_shared));
     assert_eq!(trees["first"].len(), 2);
     assert!(!trees.contains_key("bare"));
     assert!(signs_of_run_tree(&conn, "bare").unwrap().is_empty());
