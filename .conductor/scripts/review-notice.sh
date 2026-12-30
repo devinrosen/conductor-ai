@@ -2,7 +2,7 @@
 # review-notice.sh — review-pr's pipeline-notice step: the self-review notice and the
 # pipeline.toml pin-change section for submit-review (#3641).
 # Env vars: BASE_BRANCH (from resolve-pr-base), PR_NUMBER (only for a `gh pr view` fallback
-# when BASE_BRANCH is empty or an unsubstituted placeholder).
+# when BASE_BRANCH is empty).
 #
 # Emits a FLOW_OUTPUT block with:
 #   pipeline_notice           markdown for the review body (a `> [!WARNING]` block, with the
@@ -47,9 +47,9 @@ for lib in lib-gh-retry.sh lib-review-pipeline.sh lib-pin-change.sh lib-review-n
 done
 
 BASE_BRANCH="${BASE_BRANCH:-}"
-if [ -z "${BASE_BRANCH}" ] || [[ "${BASE_BRANCH}" == *"{{"* ]]; then
+if [ -z "${BASE_BRANCH}" ]; then
   BASE_BRANCH=""
-  if [ -n "${PR_NUMBER:-}" ] && [[ "${PR_NUMBER}" != *"{{"* ]]; then
+  if [ -n "${PR_NUMBER:-}" ]; then
     BASE_BRANCH=$(gh pr view "${PR_NUMBER}" --json baseRefName -q .baseRefName 2>/dev/null || true)
   fi
 fi

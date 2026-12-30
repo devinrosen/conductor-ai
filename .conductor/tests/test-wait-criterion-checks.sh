@@ -143,7 +143,7 @@ run_wait "$(report "$(criterion pass "the brief uses {{missing_measurements}}")"
 assert_exit 0
 assert_marker verified
 assert_jq '.criteria[0].criterion == "the brief uses {{missing_measurements}}"'
-run_wait "{{prior_output}}"
+run_wait ""
 assert_exit 1
 
 case_begin "Fixture: a check that fails while waiting makes it fail"
@@ -238,7 +238,7 @@ run_wait "$R" DRY_RUN=true
 assert_exit 0
 assert_jq '.criteria[0].status == "needs_check"'
 assert_eq "" "$(cat "$stub/calls")" "gh calls"
-run_wait '{{prior_output}}' DRY_RUN=true
+run_wait "" DRY_RUN=true
 assert_exit 0
 assert_jq '.markers == [] and (.criteria == null)'
 

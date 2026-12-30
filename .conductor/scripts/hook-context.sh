@@ -7,7 +7,7 @@
 # that the call passes on as plain inputs (see pipeline/README.md, Hooks).
 #
 # Every field is always emitted, as a string, with "" when the value isn't known, so the
-# call's {{hook_*}} placeholders are never left as literal text. Never fails because of gh.
+# call's {{hook_*}} variables always have a value. Never fails because of gh.
 #
 # A wrapper since #3707: this script resolves the PR number and URL (gh) and the head SHA
 # (git), and `conductor pipeline hook-context` (conductor-core's pipeline::hook_context,
@@ -21,7 +21,7 @@
 #                   holding it, when it is too large for the environment)
 #   PR_NUMBER       the PR number, when known
 #   PR_URL          the PR URL, when known
-# An empty value, or a placeholder the engine left literal ({{pr_url}}), counts as unset.
+# An empty value counts as unset.
 #
 # Emits: hook_pr_number, hook_pr_url, hook_head_sha, hook_verify_result (passed/failed),
 # hook_verify_failures, hook_verify_runs, hook_review_verdict (approved/changes_requested),
@@ -53,13 +53,6 @@ source "$(lib_path lib-pipeline-conductor.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
 
-unset_if_placeholder() {
-  case "$1" in
-    '{{'*'}}') echo "" ;;
-    *) echo "$1" ;;
-  esac
-}
-
 # Anything but a JSON array counts as [] (the command decides). A value too large for the
 # environment arrives as PRIOR_CONTEXTS_FILE (#4413): the command reads that file itself, so the
 # value is exported only when it didn't come from one. A file that can't be read fails the
@@ -67,8 +60,8 @@ unset_if_placeholder() {
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 [ -n "${PRIOR_CONTEXTS_FILE-}" ] || export PRIOR_CONTEXTS
 
-pr_number=$(unset_if_placeholder "${PR_NUMBER:-}")
-pr_url=$(unset_if_placeholder "${PR_URL:-}")
+pr_number="${PR_NUMBER:-}"
+pr_url="${PR_URL:-}"
 case "$pr_number" in
   *[!0-9]*) pr_number="" ;;
 esac

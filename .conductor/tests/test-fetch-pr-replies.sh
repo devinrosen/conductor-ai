@@ -185,10 +185,10 @@ run_fetch PREVIOUS_NEEDS_CHECK=false
 assert_exit 0
 assert_no_markers
 
-case_begin "an unsubstituted PREVIOUS_NEEDS_CHECK counts as false"
+case_begin "an empty PREVIOUS_NEEDS_CHECK counts as false"
 new_case
 echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/reviews.json"
-run_fetch 'PREVIOUS_NEEDS_CHECK={{previous_needs_check}}'
+run_fetch PREVIOUS_NEEDS_CHECK=
 assert_exit 0
 assert_no_markers
 

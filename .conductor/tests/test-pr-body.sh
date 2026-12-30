@@ -88,11 +88,11 @@ body "$(contexts "$(entry verify PASS "$VERIFY_PASS")")"
 assert_exit 0
 assert_eq "" "$STDOUT" "stdout"
 
-case_begin "unsubstituted template exits non-zero without stderr"
-body '{{prior_contexts}}'
+case_begin "a blank PRIOR_CONTEXTS (only whitespace) exits non-zero without stderr"
+body '   '
 assert_exit_nonzero
 assert_eq "" "$STDERR" "stderr"
-body $'  {{prior_contexts}}\n'
+body $'  \n'
 assert_exit_nonzero
 assert_eq "" "$STDERR" "stderr"
 

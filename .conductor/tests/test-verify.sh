@@ -423,7 +423,7 @@ for v in true 1; do
   assert_exit 0
   assert_eq "pipeline verify --stage device --early" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_EARLY=$v)"
 done
-for v in false "" "{{early_device}}"; do
+for v in false ""; do
   run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device "VERIFY_EARLY=$v"
   assert_exit 0
   assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_EARLY=$v)"
@@ -451,7 +451,7 @@ for v in true 1; do
 done
 run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_DEVICE_ON_BASE=true
 assert_eq "pipeline verify --stage device --device-on-base" "$(cat "$TEST_TMP/args")" "the arguments (device stage)"
-for v in false "" "{{device_on_base}}"; do
+for v in false ""; do
   run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" "VERIFY_DEVICE_ON_BASE=$v"
   assert_exit 0
   assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEVICE_ON_BASE=$v)"
@@ -481,7 +481,7 @@ new_repo "$PASSING"
 run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" 'VERIFY_PASSED_SUITES={"run":"r1"}'
 assert_exit 0
 assert_eq 'pipeline verify --passed-suites {"run":"r1"}' "$(cat "$TEST_TMP/args")" "the arguments"
-for v in "" "{{suites_passed_record}}"; do
+for v in ""; do
   run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" "VERIFY_PASSED_SUITES=$v"
   assert_exit 0
   assert_eq "pipeline verify" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_PASSED_SUITES=$v)"

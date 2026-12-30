@@ -598,8 +598,7 @@ CHECKS_PENDING=""
 WAIT_FOR_RERUN=""
 PENDING=""
 # CONFIRM (a boolean input) and AUTO_REREVIEW (an input with a default) always have a
-# value when the workflow's inputs resolve. The engine turns an unresolved placeholder
-# into an empty string, so an empty value means the input wasn't passed: refuse rather
+# value when the workflow's inputs resolve, so an empty value means the input wasn't passed: refuse rather
 # than read it as "off" (#3449, #3454).
 CONFIRM="${CONFIRM:-}"
 AUTO_REREVIEW="${AUTO_REREVIEW:-}"
@@ -614,9 +613,8 @@ ASK_SIGN_OFF="${ASK_SIGN_OFF-false}"
 AFTER_GATE="${AFTER_GATE-false}"
 case "${ASK_SIGN_OFF}" in true | false) ;; *) fail "ASK_SIGN_OFF must be true or false, got '${ASK_SIGN_OFF}' (the workflow's ask_sign_off input has no value)" ;; esac
 case "${AFTER_GATE}" in true | false) ;; *) fail "AFTER_GATE must be true or false, got '${AFTER_GATE}'" ;; esac
-# Empty or an unresolved placeholder when no gate ran.
+# Empty when no gate ran.
 SIGNED_OFF_SHA="${SIGNED_OFF_SHA:-}"
-[[ "${SIGNED_OFF_SHA}" == *"{{"* ]] && SIGNED_OFF_SHA=""
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit: '${SIGNED_OFF_SHA}'"
 DEFER_BASE="${DEFER_BASE:-false}"
 case "${DEFER_BASE}" in true | false) ;; *) fail "DEFER_BASE must be true or false, got '${DEFER_BASE}'" ;; esac
@@ -624,19 +622,16 @@ POST_CONFLICT="${POST_CONFLICT:-false}"
 case "${POST_CONFLICT}" in true | false) ;; *) fail "POST_CONFLICT must be true or false, got '${POST_CONFLICT}'" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
-# number_or_default NAME DEFAULT: unset, empty or an unresolved {{…}} takes the default;
-# anything else must be a whole number.
+# number_or_default NAME DEFAULT: unset or empty takes the default; anything else must be a
+# whole number.
 number_or_default() {
   local v="${!1:-}"
-  [[ "${v}" == *"{{"* ]] && v=""
   [ -n "${v}" ] || v="$2"
   [[ "${v}" =~ ^[0-9]+$ ]] || fail "$1 must be a whole number, got '${v}'"
   printf -v "$1" '%s' "${v}"
 }
 number_or_default EMPTY_CHECKS_POLLS 8
 number_or_default EMPTY_CHECKS_INTERVAL 15
-# ticket_source_id is injected only when the run has a ticket; it isn't a declared input.
-[[ "${TICKET_SOURCE_ID:-}" == *"{{"* ]] && TICKET_SOURCE_ID=""
 
 # 1. The PR for this branch.
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")

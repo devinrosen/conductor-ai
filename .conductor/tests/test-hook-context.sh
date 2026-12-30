@@ -102,10 +102,10 @@ assert_exit 0
 assert_all_strings
 assert_jq '[.hook_verify_result, .hook_verify_failures, .hook_verify_runs, .hook_review_verdict, .hook_review_rounds, .hook_review_blocking, .hook_review_summary, .hook_pr_created] | all(. == "")'
 
-case_begin "literal placeholders and a failing gh leave the PR fields empty"
+case_begin "empty values and a failing gh leave the PR fields empty"
 new_stub
 touch "$stub/view.fail"
-run_hc 'PRIOR_CONTEXTS={{prior_contexts}}' 'PR_NUMBER={{pr_number}}' 'PR_URL={{pr_url}}'
+run_hc PRIOR_CONTEXTS= PR_NUMBER= PR_URL=
 assert_exit 0
 assert_all_strings
 assert_jq '.hook_pr_number == "" and .hook_pr_url == ""'
@@ -113,13 +113,13 @@ has_call "pr view" || fail "gh pr view was not called"
 
 case_begin "no PR values resolve the PR with gh"
 new_stub
-run_hc 'PRIOR_CONTEXTS=[]' 'PR_NUMBER={{pr_number}}' 'PR_URL={{pr_url}}'
+run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER= PR_URL=
 assert_exit 0
 assert_jq ".hook_pr_number == \"7\" and .hook_pr_url == \"$URL\""
 
 case_begin "a PR URL with a literal number: the number comes from the URL, no gh call"
 new_stub
-run_hc 'PRIOR_CONTEXTS=[]' 'PR_NUMBER={{pr_number}}' "PR_URL=$URL"
+run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER= "PR_URL=$URL"
 assert_exit 0
 assert_jq ".hook_pr_number == \"7\" and .hook_pr_url == \"$URL\""
 [ ! -s "$stub/calls" ] || fail "gh was called: $(cat "$stub/calls")"

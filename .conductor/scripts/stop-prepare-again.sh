@@ -6,19 +6,19 @@
 # verify-and-merge does.
 #
 # Env vars: REASON (conflict, failed_after_base, checks_failed, head_moved or not_prepared), FILES (the
-# conflicting files), CHECKS (the failing checks), PR_NUMBER, BASE_BRANCH. An unfilled `{{...}}`
-# reads as empty.
+# conflicting files), CHECKS (the failing checks), PR_NUMBER, BASE_BRANCH. Empty means
+# not set.
 #
 # The stop reason must contain neither "a person must approve" nor a `verify-and-merge:` prefix:
 # the queue reads the first as a sign-off request, and the second is an error's, not a stop's.
 set -uo pipefail
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}" | tr '\r\n' '  '; }
-REASON=$(clean REASON)
-FILES=$(clean FILES)
-CHECKS=$(clean CHECKS)
-PR=$(clean PR_NUMBER)
-BASE=$(clean BASE_BRANCH)
+oneline() { printf '%s' "${!1:-}" | tr '\r\n' '  '; }
+REASON=$(oneline REASON)
+FILES=$(oneline FILES)
+CHECKS=$(oneline CHECKS)
+PR=$(oneline PR_NUMBER)
+BASE=$(oneline BASE_BRANCH)
 BASE="${BASE:-the base}"
 PR_NAME="PR #${PR:-?}"
 

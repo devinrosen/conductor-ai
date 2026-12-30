@@ -25,16 +25,15 @@ source "$(lib_path lib-release-config.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-PR_NUMBER=$(clean PR_NUMBER)
-PR_URL=$(clean PR_URL)
-MERGE_COMMIT=$(clean MERGE_COMMIT)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-MILESTONE=$(clean MILESTONE)
-AFTER_MERGE=$(clean AFTER_MERGE)
-DRY_RUN=$(clean DRY_RUN)
-REPO_SLUG=$(clean REPO_SLUG)
+VERSION=${VERSION:-}
+PR_NUMBER=${PR_NUMBER:-}
+PR_URL=${PR_URL:-}
+MERGE_COMMIT=${MERGE_COMMIT:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+MILESTONE=${MILESTONE:-}
+AFTER_MERGE=${AFTER_MERGE:-}
+DRY_RUN=${DRY_RUN:-}
+REPO_SLUG=${REPO_SLUG:-}
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || { echo "release: PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read" >&2; exit 1; }

@@ -16,7 +16,7 @@
 #                      gate's answer from PLAN_GATE_FEEDBACK (the defaults kept when empty, else
 #                      the feedback quoted). verify-acceptance reads it to mark a deferred
 #                      criterion `deferred` instead of `fail` (#3423). PLAN_GATE_FEEDBACK unset or
-#                      the literal {{human_review.feedback}} (the gate never ran) omits it.
+#                      empty (the gate never ran) omits it.
 #   ## Measurements    the measurements the plan's criteria ask for (#4522), from the last entry
 #                      other than the plan with a `measurements` list: per criterion the command,
 #                      the commit, the numbers and the load average, then a "No measurement for:"
@@ -57,8 +57,8 @@
 # which reaches the reviewers (#3484), PR_BODY_SECTION=proof only the ## Proof of the
 # criteria section (#4365), for update-pr-smokes.sh, and PR_BODY_SECTION=measurements only the
 # ## Measurements section (#4522). Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
-# back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset, empty or
-# itself a bare {{...}} template; exit non-zero with the reason on stderr when it can't be
+# back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset or empty;
+# exit non-zero with the reason on stderr when it can't be
 # parsed.
 #
 # A wrapper since #3708: `conductor pipeline pr-body` (conductor-core's pipeline::pr_body,
@@ -79,13 +79,10 @@ source "$(lib_path lib-env-value.sh)" || exit 1
 # command reads itself; a file that can't be read exits 1 with the reason on stderr.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || exit 1
 contexts="${PRIOR_CONTEXTS}"
-# Exit 1 (no stderr) only when the value is empty or is itself an unsubstituted template
-# such as {{prior_contexts}} (#3350). Step outputs inside a real array may mention {{var}}
-# freely, so don't scan the JSON for braces.
+# Exit 1 (no stderr) only when the value is empty (#3350).
 trimmed="${contexts#"${contexts%%[![:space:]]*}"}"
 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-tmpl_re='^\{\{[[:alnum:]_.]+\}\}$'
-if [ -z "$trimmed" ] || [[ "$trimmed" =~ $tmpl_re ]]; then
+if [ -z "$trimmed" ]; then
   exit 1
 fi
 

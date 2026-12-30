@@ -145,7 +145,7 @@ case_begin "step 1 reason: an empty or invalid version refuses before anything i
 setup
 check LIBRARY_VERSION=""
 assert_refused "library_version is empty"
-check HOST_VERSION='{{host_version}}'
+check HOST_VERSION=
 assert_refused "host_version is empty"
 check HOST_VERSION=next
 assert_refused "host_version 'next' is not a version"

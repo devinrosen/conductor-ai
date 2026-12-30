@@ -25,7 +25,7 @@
 #                        it there (`--device-on-base`, conductor 0.47.0 or later, #4492): the
 #                        command asks `pipeline device-on-base` itself, and when it says yes
 #                        nothing of the device stage runs and the stage is `on_base`, a pass,
-#                        with no record. "1" too; empty or an unfilled `{{...}}` is nothing.
+#                        with no record. "1" too; empty is nothing.
 #                        Ignored with VERIFY_STAGE other than device, VERIFY_SUMMARY, VERIFY_DEFER
 #                        and VERIFY_EARLY. A runner without `--device-on-base` runs the device
 #                        stage, with a warning.
@@ -33,8 +33,7 @@
 #                        (merged-suites.sh's suites_passed_record, #4410), passed on as
 #                        `--passed-suites` (conductor 0.45.0 or later): the command reports each
 #                        as passed without running it, when the record's head is HEAD, the tree
-#                        is clean and its run is this one. Empty or an unfilled `{{...}}` is
-#                        nothing. A runner without `--passed-suites` runs the suites again, with
+#                        is clean and its run is this one. Empty is nothing. A runner without `--passed-suites` runs the suites again, with
 #                        a warning.
 #   FEATURE_BASE_BRANCH  the base branch the change is diffed against (default main)
 #   VERIFY_CONFIG, VERIFY_CRATES, VERIFY_RERUNS, VERIFY_RERUN_MAX_TESTS, VERIFY_RERUN_BUDGET,
@@ -100,7 +99,6 @@ case "${VERIFY_DEVICE_ON_BASE:-}" in
     ;;
 esac
 passed_suites="${VERIFY_PASSED_SUITES:-}"
-case "${passed_suites}" in *"{{"*) passed_suites="" ;; esac
 
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"

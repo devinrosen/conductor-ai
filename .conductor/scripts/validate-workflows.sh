@@ -43,7 +43,7 @@ config_ok=1
 vc_load || config_ok=0
 
 pr_files=""
-if [ -n "${BASE_BRANCH:-}" ] && [[ "${BASE_BRANCH}" != *"{{"* ]]; then
+if [ -n "${BASE_BRANCH:-}" ]; then
   pr_files=$(git diff --name-only "origin/${BASE_BRANCH}...HEAD" 2>/dev/null || true)
 fi
 tpl_re=""

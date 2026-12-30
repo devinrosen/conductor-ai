@@ -179,9 +179,12 @@ release_test_lines() {
 release_check_lines() {
   local unread="**Checks:** Not read in this run; look at the PR."
   jq -r --arg unread "${unread}" '
+    # {{ arrives: check names and links read from GitHub, which go into a gate prompt; a gate
+    # prompt keeps an unknown {{name}} literally, so they must not bring one.
     def name: (.name // "") | tostring | gsub("[\\r\\n\\t]+"; " ") | gsub("`"; "") | gsub("\\{\\{"; "")
       | if test("[^ ]") then . else "(unnamed)" end;
     def link: (.link // "") | tostring
+      # {{ arrives: a link read from GitHub (see name above).
       | if startswith("https://") and (test("\\s") | not) and (contains("{{") | not) then ": " + . else "." end;
     [ (if type == "array" then .[] else empty end) | objects | select(.step == "wait-for-release-checks") ] | last
     | ((.structured_output // "") | if type == "string" then (try fromjson catch {}) else . end) as $out

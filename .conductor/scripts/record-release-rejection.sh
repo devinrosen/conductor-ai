@@ -20,15 +20,13 @@ source "$(lib_path lib-release-config.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 NOTE="${NOTE:-}"
-[ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
 [[ "${NOTE}" =~ [^[:space:]] ]] || NOTE=""
-PR_NUMBER=$(clean PR_NUMBER)
-REPO=$(clean REPO)
-HEAD_SHA=$(clean HEAD_SHA)
-WORKFLOW_RUN_ID=$(clean WORKFLOW_RUN_ID)
-DRY_RUN=$(clean DRY_RUN)
+PR_NUMBER=${PR_NUMBER:-}
+REPO=${REPO:-}
+HEAD_SHA=${HEAD_SHA:-}
+WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID:-}
+DRY_RUN=${DRY_RUN:-}
 
 REASON="release rejected at the gate${NOTE:+: ${NOTE}}; the PR stays open"
 stop() {

@@ -1916,7 +1916,10 @@ HEAD, and the call passes the same fixed set of values as inputs:
 | `pr_created` | `true` when this run's last `push-and-pr` created the PR (its `pr_created` marker), `false` when it found the PR already open or had no changes (#3629) | no `push-and-pr` in this workflow's contexts (`iterate-pr`, and `hook-before-push` in `ticket-to-pr` and `quick-fix-pr`) |
 
 - Every value is always passed, as a string, and `""` when it isn't known; a hook never gets a
-  literal `{{name}}` in a real run. A hook declares the ones it reads with `default = ""`, so a
+  literal `{{name}}`. A script, the base's or a repo's own, reads an empty value as "not set" and
+  doesn't check for `{{` ([Template variables](../docs/workflow/language.md#template-variables)):
+  since conductor 0.51.0 the engine never passes the text of a variable without a value, so a
+  repo's own script that still checks for `{{` keeps working, the check just never matches. A hook declares the ones it reads with `default = ""`, so a
   hand run of the hook works, and ignores the rest (undeclared inputs are accepted).
 - A hook reads them like any input: `{{verify_result}}` in a script's `env`, or in an agent's
   prompt.
@@ -1944,8 +1947,8 @@ HEAD, and the call passes the same fixed set of values as inputs:
   review. To pass more (the `blocking_findings`, `reviewed_by` of the `review-aggregator`
   structured output), a repo overrides `hook-context.sh` (layered resolution) to export more
   `hook_*` fields, and the calling workflow to pass them: the base calls pass only the eleven above. A repo that overrides `hook-context.sh` must export
-  every key the base calls pass (now including `hook_pr_created`), or the hook gets the literal
-  `{{hook_*}}` text.
+  every key the base calls pass (now including `hook_pr_created`), or the hook gets its declared
+  default (`""`) for it.
 - `hook-context.sh` resolves the PR (gh) and HEAD (git) and gets the rest from `conductor
   pipeline hook-context --pr-number … --pr-url … --head-sha … --format json` (conductor-core's
   `pipeline::hook_context`, conductor 0.29.0 or later, #3707), which reads `PRIOR_CONTEXTS` from
@@ -1953,8 +1956,9 @@ HEAD, and the call passes the same fixed set of values as inputs:
   always exits 0. When the command can't run (an older conductor), every
   value is empty and stderr says why, so the hook still runs on its defaults.
 - Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
-  hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
-  hook's scripts and stops at its first agent step, but don't expect clean values in a smoke.
+  hook gets its defaults (`""`): the engine leaves an input whose variable has no value out
+  (conductor 0.51.0 or later; an older one passed the literal `{{hook_*}}` text). The smoke also
+  skips the hook's scripts and stops at its first agent step.
 - `hook-before-review` and `hook-reviewers` keep their own inputs (above): they run inside
   `review-pr`, which can't see its caller's verify.
 

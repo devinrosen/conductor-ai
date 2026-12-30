@@ -12,11 +12,11 @@
 # approval. When the flag isn't "true" or "false", lib-review-notice.sh computes both here).
 # SCOPE / SINCE (the scope review-pr ran with; "full" and "" when unset).
 # SCOPE_PATHS (review-scope.sh's scope_paths, #4211: a JSON array of files an incremental review
-# was limited to, the re-review after a base conflict; empty, [], unreadable or a placeholder: no
+# was limited to, the re-review after a base conflict; empty, [] or unreadable: no
 # limit). The scope line counts only those files and reads "the base merge and its resolution",
 # the detectors re-run within them, and the payload records them as `paths`.
 # PRIOR_CONTEXTS (review-pr's prior_contexts: fetch-previous-round's entry gives the previous
-# round's blocking findings and head for "Since the last review"; unset or a placeholder: no
+# round's blocking findings and head for "Since the last review"; unset or empty: no
 # such section).
 # REVIEW_HEAD (review-scope.sh's review_head: the local HEAD the reviewers diffed, captured
 # before they ran, #3860). It is the reviewed commit: the commit marker, the hook's
@@ -25,7 +25,7 @@
 # stale: it is still posted, anchored to REVIEW_HEAD, with a "Stale review" section, never as
 # an approval, and FLOW_OUTPUT has stale: true. When the PR head is behind REVIEW_HEAD (an
 # ancestor of it), the reviewed commit was never pushed: the step fails before dismissing,
-# filing or posting anything (#4170). Unset or a placeholder (an older review-pr.wf or
+# filing or posting anything (#4170). Unset or empty (an older review-pr.wf or
 # review-scope.sh override): the PR head read here is recorded, as before, with a warning.
 #
 # Body sections (#3665, lib-review-sections.sh), each switched by `[review]` in
@@ -99,7 +99,7 @@ source "$(lib_path lib-env-value.sh)"
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
 # ---------------------------------------------------------------------------
-if [ -z "${PR_NUMBER:-}" ] || [[ "${PR_NUMBER}" == *"{{"* ]]; then
+if [ -z "${PR_NUMBER:-}" ]; then
   PR_NUMBER=$(gh pr view --json number -q .number 2>/dev/null || true)
 fi
 
@@ -124,14 +124,12 @@ SHOW_SKIPPED_REVIEWERS=$(review_setting skipped_reviewers true)
 SHOW_SINCE_LAST_REVIEW=$(review_setting since_last_review true)
 SHOW_COVERAGE=$(review_setting coverage true)
 
-# The scope review-pr ran with; an unsubstituted placeholder counts as unset.
+# The scope review-pr ran with; empty counts as full.
 REVIEW_SCOPE_VAL="${SCOPE:-full}"
 REVIEW_SINCE_VAL="${SINCE:-}"
-[[ "${REVIEW_SCOPE_VAL}" == *"{{"* ]] && REVIEW_SCOPE_VAL="full"
-[[ "${REVIEW_SINCE_VAL}" == *"{{"* ]] && REVIEW_SINCE_VAL=""
 # The files an incremental review was limited to (#4211): a JSON array, "[]" for no limit.
 REVIEW_PATHS_VAL="[]"
-if [ "${REVIEW_SCOPE_VAL}" = "incremental" ] && [ -n "${SCOPE_PATHS:-}" ] && [[ "${SCOPE_PATHS}" != *"{{"* ]]; then
+if [ "${REVIEW_SCOPE_VAL}" = "incremental" ] && [ -n "${SCOPE_PATHS:-}" ]; then
   if printf '%s' "${SCOPE_PATHS}" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
     REVIEW_PATHS_VAL=$(printf '%s' "${SCOPE_PATHS}" | jq -c '[.[] | select(. != "")]')
   else
@@ -147,7 +145,7 @@ fi
 STEP_STARTED_EPOCH=$(date +%s)
 POSTED_REVIEW_CLOCK_SKEW=120
 
-# Only the exact string "false" turns filing off. An unset or unsubstituted
+# Only the exact string "false" turns filing off. An unset or empty
 # value keeps the default behaviour (#3090).
 FILE_OFF_DIFF_ENABLED="true"
 [ "${FILE_OFF_DIFF:-true}" = "false" ] && FILE_OFF_DIFF_ENABLED="false"
@@ -178,8 +176,8 @@ PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'
 # ---------------------------------------------------------------------------
 # One base for both the off-diff filter and the self-review check (#3293):
 # review-pr passes it in from resolve-pr-base; ask GitHub only when it's
-# missing or still an unsubstituted placeholder.
-if [ -z "${BASE_BRANCH:-}" ] || [[ "${BASE_BRANCH}" == *"{{"* ]]; then
+# missing.
+if [ -z "${BASE_BRANCH:-}" ]; then
   BASE_BRANCH=$(gh pr view "${PR_NUMBER}" --json baseRefName -q .baseRefName 2>/dev/null || true)
 fi
 if [ -z "${BASE_BRANCH}" ]; then
@@ -562,7 +560,6 @@ PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || {
   PRIOR_CONTEXTS=""
 }
 if [ "${SHOW_SINCE_LAST_REVIEW}" = "true" ] && [ -n "${PRIOR_CONTEXTS:-}" ] \
-    && [[ "${PRIOR_CONTEXTS}" != *"{{"* ]] \
     && jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PREV_ROUND=$(jq -c '
     def json_obj: strings | try fromjson catch empty | objects;
@@ -610,7 +607,7 @@ fi
 # notice and isn't counted as an approval (#3293). review-pr's pipeline-notice step computes the
 # notice (lib-review-notice.sh) and passes it in as REVIEW_NOTICE / REVIEW_NOTICE_WITHHOLD, so an
 # overriding submit-review.sh gets it too (#3641). Compute it here only when the flag is missing
-# or a placeholder: an older review-pr.wf override that doesn't pass it.
+# or empty: an older review-pr.wf override that doesn't pass it.
 if [ "${REVIEW_NOTICE_WITHHOLD:-}" = "true" ] || [ "${REVIEW_NOTICE_WITHHOLD:-}" = "false" ]; then
   REVIEW_NOTICE="${REVIEW_NOTICE:-}"
 else
@@ -1027,9 +1024,7 @@ ${ISSUE_BODY}"; then
   FILED_LINE="- [#${ISSUE_NUMBER} — ${TITLE}](${ISSUE_URL}) — \`${FILE_LINE_REF}\` (${SEVERITY})"
 
   # Upsert as a conductor ticket and link to source ticket (best-effort)
-  if [ -n "${TICKET_SOURCE_ID:-}" ] && [ -n "${CONDUCTOR_REPO:-}" ] \
-      && [[ "${TICKET_SOURCE_ID}" != *"{{"* ]] \
-      && [[ "${CONDUCTOR_REPO}" != *"{{"* ]]; then
+  if [ -n "${TICKET_SOURCE_ID:-}" ] && [ -n "${CONDUCTOR_REPO:-}" ]; then
     UPSERT_LABELS=$(IFS=,; echo "${REQUESTED_LABELS[*]}")
 
     conductor tickets upsert "${CONDUCTOR_REPO}" \

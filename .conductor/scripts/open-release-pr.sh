@@ -38,16 +38,15 @@ fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-RELEASE=$(clean RELEASE_BRANCH)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-VERSION=$(clean VERSION)
-REPO=$(clean REPO)
-MERGE_METHOD=$(clean MERGE_METHOD)
-NOTES_FILE=$(clean NOTES_FILE)
-DRY_RUN=$(clean DRY_RUN)
-INTERVAL=$(clean HEAD_POLL_INTERVAL); [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
-LIMIT=$(clean HEAD_POLL_LIMIT); [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
+RELEASE=${RELEASE_BRANCH:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+VERSION=${VERSION:-}
+REPO=${REPO:-}
+MERGE_METHOD=${MERGE_METHOD:-}
+NOTES_FILE=${NOTES_FILE:-}
+DRY_RUN=${DRY_RUN:-}
+INTERVAL=${HEAD_POLL_INTERVAL:-}; [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
+LIMIT=${HEAD_POLL_LIMIT:-}; [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
 [[ "${RELEASE}" == release/* ]] || fail "no valid release branch (got '${RELEASE}')"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"
 [ -n "${VERSION}" ] || fail "no version"

@@ -34,7 +34,6 @@ fail() {
   exit 1
 }
 
-# An unsubstituted placeholder isn't valid JSON, so the object check covers it.
 if [ -z "$PRIOR_OUTPUT" ] \
   || ! echo "$PRIOR_OUTPUT" | jq -e 'type == "object"' >/dev/null 2>&1; then
   fail "No structured draft from draft-gh-issue (PRIOR_OUTPUT is empty or not a JSON object)"

@@ -10,8 +10,8 @@
 # Env:
 #   PRIOR_CONTEXTS     the engine's prior_contexts JSON array (or PRIOR_CONTEXTS_FILE, a file
 #                      holding it, when it is too large for the environment: #4413)
-#   MAX_REVIEW_ROUNDS  the round cap, a positive integer counting the first review. Empty, a
-#                      placeholder the engine left literal, or anything else falls back to 3.
+#   MAX_REVIEW_ROUNDS  the round cap, a positive integer counting the first review. Empty or
+#                      anything else falls back to 3.
 #   PR_NUMBER          the PR under review; recorded with the stop (below)
 #
 # Rounds: round k is the k-th review-aggregator entry in PRIOR_CONTEXTS (reused reviews, full
@@ -93,10 +93,7 @@ MAX="${MAX_REVIEW_ROUNDS:-}"
 MAX_NOTE=""
 if [[ ! "${MAX}" =~ ^[1-9][0-9]{0,5}$ ]]; then
   if [ -n "${MAX}" ]; then
-    case "${MAX}" in
-      '{{'*'}}') ;;
-      *) MAX_NOTE=" (MAX_REVIEW_ROUNDS \"${MAX}\" is not a positive integer; using ${DEFAULT_MAX_REVIEW_ROUNDS})" ;;
-    esac
+    MAX_NOTE=" (MAX_REVIEW_ROUNDS \"${MAX}\" is not a positive integer; using ${DEFAULT_MAX_REVIEW_ROUNDS})"
   fi
   MAX="${DEFAULT_MAX_REVIEW_ROUNDS}"
 fi
