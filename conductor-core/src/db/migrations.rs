@@ -6555,6 +6555,9 @@ mod tests {
                 true
             } else if object.0.starts_with("runkon_") {
                 schema_after.iter().any(|(name, _)| *name == object.0)
+            } else if object.0 == "tickets" {
+                // Migration 125 adds columns to it.
+                schema_after.iter().any(|(name, _)| *name == object.0)
             } else if REBUILT_WORKFLOW_TABLES.contains(&object.0.as_str()) {
                 // Migration 115 adds columns and migration 117 rebuilds the table.
                 schema_after.iter().any(|(name, _)| *name == object.0)
