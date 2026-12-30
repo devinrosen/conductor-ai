@@ -410,16 +410,14 @@ impl QueueDriver {
         &self.runner
     }
 
-    /// Wait until the thread of the merged cleanup in flight, if any, has ended, so that a test's
-    /// database isn't removed while that thread has it open (#4461).
+    /// Wait until every thread the driver started is over, and with it its database connection:
+    /// the merged cleanup in flight (#4461) and the release lookups (#4478). Every fixture that
+    /// owns a driver calls this before its database is removed or its driver replaced (#4682), so
+    /// a new thread that holds a connection has to be waited for here, and each fixture waits
+    /// for it too. Takes no result, so it doesn't move the queue on.
     #[cfg(test)]
-    pub(super) fn wait_for_merged_cleanup(&self) {
+    pub(super) fn wait_for_threads(&self) {
         self.merged_cleanups.wait_for_running();
-    }
-
-    /// Wait until the thread of the release lookups in flight, if any, has ended (#4478).
-    #[cfg(test)]
-    pub(super) fn wait_for_release_lookups(&self) {
         self.release_lookups.wait_for_running();
     }
 
