@@ -27,12 +27,12 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use runkon_ops::MarkBeingFixed;
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use super::parking::{self, park_kind_at, ParkKind};
 use super::retry::{unavailable, RetryAction};
-use super::store::find_state;
+use super::store::find_states;
 use super::{clear_park, list_live_items, resolve_item, QueueItem, QueueState, QueueStatusAfter};
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
@@ -108,14 +108,27 @@ impl QueueStatusAfter {
 
 /// `(repo slug, source id)` of a ticket, `None` when its row is gone.
 fn ticket_names(conn: &Connection, ticket_id: &str) -> Result<Option<(String, String)>> {
-    Ok(conn
-        .query_row(
-            "SELECT r.slug, t.source_id FROM tickets t JOIN repos r ON r.id = t.repo_id \
-             WHERE t.id = :id",
-            named_params! { ":id": ticket_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    Ok(ticket_names_of(conn, &[ticket_id])?.remove(ticket_id))
+}
+
+/// [`ticket_names`] of each of `ticket_ids`, by ticket ID, in one query; a ticket whose row is
+/// gone isn't in the map.
+fn ticket_names_of(
+    conn: &Connection,
+    ticket_ids: &[&str],
+) -> Result<HashMap<String, (String, String)>> {
+    let ids = crate::db::unique_ids(ticket_ids.iter().copied());
+    let rows: Vec<(String, String, String)> = crate::db::query_by_ids(
+        conn,
+        "SELECT t.id, r.slug, t.source_id FROM tickets t JOIN repos r ON r.id = t.repo_id \
+         WHERE t.id IN (SELECT value FROM json_each(:ids))",
+        &ids,
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, slug, source)| (id, (slug, source)))
+        .collect())
 }
 
 /// `<repo>#<n>` of a ticket, or its id when its row is gone.
@@ -131,35 +144,97 @@ pub(super) fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String>
 /// keeps the stored hold, but a parked or failed item shows what it needs instead, and the hold
 /// shows again after its retry. A failed lookup is logged and gives `None`: `queue status` must not fail on it.
 pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusAfter> {
-    let (item_id, ticket_id, action, hold) = match (&item.after, &item.hold) {
-        (Some(after), _) => (&after.item_id, &after.ticket_id, after.action, false),
-        (None, Some(hold)) if super::hold::may_hold(item.state).is_ok() => (
+    waitings_after(conn, &[item], &HashMap::new()).remove(&item.id)
+}
+
+/// What an item waits for by [`waiting_after`]'s rule: the item, its ticket, the action and
+/// whether it is a hold.
+type AfterTarget<'a> = (&'a String, &'a String, RetryAction, bool);
+
+/// The ticket names and the stored states [`waitings_after`] reads: by ticket ID and by item ID.
+type AfterFacts = (
+    HashMap<String, (String, String)>,
+    HashMap<String, QueueState>,
+);
+
+/// What `item` waits for by [`waiting_after`]'s rule; `None` when it waits for nothing.
+fn after_target(item: &QueueItem) -> Option<AfterTarget<'_>> {
+    match (&item.after, &item.hold) {
+        (Some(after), _) => Some((&after.item_id, &after.ticket_id, after.action, false)),
+        (None, Some(hold)) if super::hold::may_hold(item.state).is_ok() => Some((
             &hold.item_id,
             &hold.ticket_id,
             RetryAction::MergeAgain,
             true,
-        ),
-        (None, _) => return None,
-    };
-    let looked_up = (|| -> Result<QueueStatusAfter> {
-        let (repo, ticket) =
-            ticket_names(conn, ticket_id)?.unwrap_or_else(|| (String::new(), ticket_id.clone()));
-        let state = find_state(conn, item_id)?.filter(|s| *s != QueueState::Cancelled);
-        Ok(QueueStatusAfter {
-            item_id: item_id.clone(),
-            repo,
-            ticket,
-            state,
-            action,
-            from_step: (action == RetryAction::Resume)
-                .then(|| item.resume_from_step.clone())
-                .flatten(),
-            hold,
-        })
+        )),
+        (None, _) => None,
+    }
+}
+
+/// [`waiting_after`] of each of `items`, by item ID, in a fixed number of queries however many
+/// there are (#4666): one for the tickets waited for, and one read of the queue for the states of
+/// the items waited for that `known` (item ID → stored state, as [`find_states`] reads it) doesn't
+/// have. An item that waits for nothing isn't in the map; a failed lookup is logged for each item
+/// it leaves out.
+pub(super) fn waitings_after(
+    conn: &Connection,
+    items: &[&QueueItem],
+    known: &HashMap<String, QueueState>,
+) -> HashMap<String, QueueStatusAfter> {
+    let waiting: Vec<(&QueueItem, AfterTarget<'_>)> = items
+        .iter()
+        .filter_map(|item| Some((*item, after_target(item)?)))
+        .collect();
+    if waiting.is_empty() {
+        return HashMap::new();
+    }
+    let looked_up = (|| -> Result<AfterFacts> {
+        let ticket_ids: Vec<&str> = waiting.iter().map(|(_, t)| t.1.as_str()).collect();
+        let tickets = ticket_names_of(conn, &ticket_ids)?;
+        let unknown: Vec<&str> = crate::db::unique_ids(
+            waiting
+                .iter()
+                .map(|(_, t)| t.0.as_str())
+                .filter(|id| !known.contains_key(*id)),
+        );
+        let mut states = find_states(conn, &unknown)?;
+        states.extend(known.iter().map(|(id, state)| (id.clone(), *state)));
+        Ok((tickets, states))
     })();
-    looked_up
-        .map_err(|e| tracing::warn!("retry-after lookup failed for {}: {e}", item.label()))
-        .ok()
+    let (tickets, states) = match looked_up {
+        Ok(found) => found,
+        Err(e) => {
+            for (item, _) in &waiting {
+                tracing::warn!("retry-after lookup failed for {}: {e}", item.label());
+            }
+            return HashMap::new();
+        }
+    };
+    waiting
+        .into_iter()
+        .map(|(item, (item_id, ticket_id, action, hold))| {
+            let (repo, ticket) = tickets
+                .get(ticket_id)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), ticket_id.clone()));
+            let state = states
+                .get(item_id)
+                .copied()
+                .filter(|s| *s != QueueState::Cancelled);
+            let after = QueueStatusAfter {
+                item_id: item_id.clone(),
+                repo,
+                ticket,
+                state,
+                action,
+                from_step: (action == RetryAction::Resume)
+                    .then(|| item.resume_from_step.clone())
+                    .flatten(),
+                hold,
+            };
+            (item.id.clone(), after)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -459,14 +534,16 @@ pub(crate) fn push_head(dir: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------------------
 
 /// The failed item `spec` names, and its being-fixed mark with `note` for `hours` (default
-/// [`FIXING_DEFAULT_HOURS`], 1 to [`FIXING_MAX_HOURS`]) from `now`. Refused for anything but a
-/// failed item: a sign-off, an already-fixed item, one that waits and one that didn't fail each
-/// have their own next step.
+/// [`FIXING_DEFAULT_HOURS`], 1 to [`FIXING_MAX_HOURS`]) from `now`, cut to `cap` when one is
+/// given (an agent's `fixes` longest, #4629). Refused for anything but a failed item: a
+/// sign-off, an already-fixed item, one that waits and one that didn't fail each have their own
+/// next step.
 pub(super) fn mark_for(
     conn: &Connection,
     spec: &str,
     note: &str,
     hours: Option<u32>,
+    cap: Option<std::time::Duration>,
     now: DateTime<Utc>,
 ) -> Result<(QueueItem, MarkBeingFixed)> {
     let note = check_note(note)?;
@@ -478,9 +555,13 @@ pub(super) fn mark_for(
     }
     let item = resolve_item(conn, spec)?;
     check_markable(conn, &item, now)?;
+    let mut length = chrono::Duration::hours(i64::from(hours));
+    if let Some(cap) = cap.and_then(|c| chrono::Duration::from_std(c).ok()) {
+        length = length.min(cap);
+    }
     let mark = MarkBeingFixed {
         note: note.to_string(),
-        until: now + chrono::Duration::hours(i64::from(hours)),
+        until: now + length,
     };
     Ok((item, mark))
 }

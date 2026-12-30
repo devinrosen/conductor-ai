@@ -2318,8 +2318,7 @@
       "answer_gates": [],
       "answer_holds": false,
       "cost_cap_usd": null,
-      "fix_attempts": 0,
-      "fix_hours": 0,
+      "fixes": null,
       "retry": false
     },
     "mode": "off",

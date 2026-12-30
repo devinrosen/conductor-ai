@@ -11,7 +11,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 
 | Method | Path | What it does | Effect | Role | Without a key |
 |---|---|---|---|---|---|
-| GET | `/api/agent/runs` | List the newest agent runs of all repos, up to 500. | reads | `machine` or `person` | anyone who can reach the server |
+| GET | `/api/agent/runs` | List the agent runs of all repos, newest first: 50 by default and at most 500. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}` | Get one agent run. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}/feedback` | List the questions an agent run has asked, with their answers. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | `machine` or `person` | anyone who can reach the server |

@@ -1296,22 +1296,30 @@ Three are built in:
 | `answer_holds` | false | true | true |
 | `answer_gates` | `[]` | `[]` | `["plan", "review_stop", "pipeline", "removed_tests"]` |
 | `retry` | false | true | true |
-| `fix_attempts` (per item) | 0 | 0 | 1 |
-| `fix_hours` (per attempt) | 0 | 0 | 1 |
+| `fixes` | `"none"` | `"none"` | `{ attempts = 1, longest = "1h" }` |
 | `cost_cap_usd` | none | 20 | 20 |
 
 `~/.conductor/config.toml` changes them or adds others, so each machine has its own:
 
 ```toml
 [queue.watch_modes.night]
-fix_attempts = 2       # the other keys keep night's built-in values
+fixes = { attempts = 2, longest = "1h" }   # the other keys keep night's built-in values
 
 [queue.watch_modes.weekend]   # a new mode: keys left out have off's values
 retry = true
+fixes = "none"
 ```
 
 `off` can't be changed. An unknown key or gate kind, a mode name that isn't letters, digits, `-` and
 `_`, or a cap that isn't above 0 is an error in the config that names it.
+
+**`fixes`** is how far an agent may go with fixes: `attempts`, how many `queue fixing` marks it may
+set on an item since it was queued, and `longest`, the longest a mark lasts. Both parts are needed:
+`attempts` is 1 or more, and `longest` a duration of a minute or more (`"90s"`, `"30m"`, `"1h"`).
+`"none"` means an agent may not mark an item as being fixed. A missing part, 0 attempts, a
+`longest` under a minute or a bare number is an error that names the part. Left out, `fixes` keeps
+the value it is laid over, as the other keys do. Its old names are in
+[Old setting names](../pipeline/README.md#old-setting-names).
 
 ### Picking one
 
@@ -1325,7 +1333,8 @@ conductor queue watch-mode off
 The mode is stored in the database (in `_conductor_meta`), not in the config, and applies at once.
 `--for` takes `30m`, `10h` or `2d`; when the time is up the mode is `off` again. The default is
 `off`, and so is a mode set earlier that the config no longer has. `--json` prints `mode`, `until`
-(RFC 3339, or `null`) and `limits` (the six keys).
+(RFC 3339, or `null`) and `limits` (the five keys, with `fixes` as `null` or
+`{ "attempts": 1, "longest": "1h" }`).
 
 `queue status` prints a `Watch mode:` line, and `queue status --json`, MCP `conductor_queue_status`
 and `GET /api/queue` have `watch_mode` with the same fields. `PUT /api/queue/watch-mode` with
@@ -1343,15 +1352,15 @@ also with `--actor person`, or with `--actor agent`) is refused, and no MCP tool
 answer_holds = true
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
 retry = true
-fix_attempts = 1
-fix_hours = 1
+fixes = { attempts = 1, longest = "1h" }
 cost_cap_usd = 20
 ```
 
 It is read from the repo's registered checkout each time it is needed, as `[[queue.hold_merge]]`
 is, so a PR can't widen its own item's policy. A key it leaves out has `off`'s value. For each key
-the stricter of mode and policy applies: false over true, the gate kinds both list, the lower
-number. A policy without `cost_cap_usd` leaves the mode's cap.
+the stricter of mode and policy applies: false over true, the gate kinds both list, no fixes when
+either has `"none"`, else the fewer attempts and the shorter `longest`, each on its own. A policy
+without `cost_cap_usd` leaves the mode's cap.
 
 **A repo without `[queue.agent]` allows agents nothing**, in every mode, and so does one whose
 `pipeline.toml` can't be read. conductor-ai's own policy has `night`'s values.
@@ -1368,7 +1377,7 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
 | `queue recheck`, `queue answer` | `answer_holds` |
 | Approve or reject a gate, `queue approve` for a sign-off | the gate's kind in `answer_gates` |
 | `queue retry` (any option, also `--after` and `--close-as-fixed`) | `retry` |
-| `queue fixing` (setting a mark) | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
+| `queue fixing` (setting a mark) | an attempt of `fixes` left for the item; the mark lasts at most its `longest` |
 | `queue retry` of an item whose agent step stopped at its turn limit twice in a row ([A step stopped at its turn limit](#a-step-stopped-at-its-turn-limit)) | `retry`, and also: no agent retried such a park of the item before, the worktree changed between the two stops, and the item's recorded cost is under its `cost_cap_usd` |
 | `queue approve` of a ticket held as not ready, or held only by blockers that aren't synced tickets (start it anyway) | a person |
 | A gate of a kind not listed below, a release's gate, a criterion only a person can check | a person |
@@ -1381,9 +1390,9 @@ agent's shell, the TUI and the web routes are a person's and are never limited.
   confirmation, is a person's.
 - Every gate an agent answers is checked, in a queue item's run or not, against the policy of the
   run's repo.
-- **`fix_attempts`** counts the item's `queue fixing` marks set by an agent since it was queued,
-  also those set under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the detail
-  `limited`). A longer `--for` is cut to `fix_hours`. Clearing a mark isn't limited.
+- **The attempts of `fixes`** count the item's `queue fixing` marks set by an agent since it was
+  queued, also those set under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the
+  detail `limited`). A longer `--for` is cut to `longest`. Clearing a mark isn't limited.
 - **A turn-limit retry** counts the item's retries by an agent of such a park since it was queued,
   also those made under `CLAUDECODE=1 --actor person` (their `queue_actions` row has the detail
   `turn_limit`). A diff that couldn't be read counts as no change. `agent_may` and the
@@ -1524,7 +1533,7 @@ implement = 3
 max_wait = "30m"     # a waiter older than this moves up one rank; "0" turns it off
 
 [queue.watch_modes.night]  # change a built-in watch mode, or add one: see "Watch modes"
-fix_attempts = 2
+fixes = { attempts = 2, longest = "1h" }
 notify = "unhandled"       # what a person is told of in it: unhandled (default), all or none
 
 [[queue.pool_assignments]]  # the pool that a workflow's runs use

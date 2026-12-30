@@ -45,6 +45,26 @@ pub fn get_run_place(conn: &Connection, run_id: &str) -> Result<RunPlace> {
     Ok(run_place_of(started_by, pool))
 }
 
+/// [`get_run_place`] of each of `run_ids`, by run ID, in one query however many there are
+/// (#4666). A run that doesn't exist isn't in the map: its place is the default one.
+pub(crate) fn get_run_places(
+    conn: &Connection,
+    run_ids: &[&str],
+) -> Result<std::collections::HashMap<String, RunPlace>> {
+    let ids = crate::db::unique_ids(run_ids.iter().copied());
+    let rows: Vec<(String, Option<String>, Option<String>)> = crate::db::query_by_ids(
+        conn,
+        "SELECT id, started_by, place_pool FROM workflow_runs \
+         WHERE id IN (SELECT value FROM json_each(:ids))",
+        &ids,
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, started_by, pool)| (id, run_place_of(started_by, pool)))
+        .collect())
+}
+
 /// The [`RunPlace`] of a run whose row has `started_by` and `place_pool`.
 pub(crate) fn run_place_of(started_by: Option<String>, pool: Option<String>) -> RunPlace {
     RunPlace {

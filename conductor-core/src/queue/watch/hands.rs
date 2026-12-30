@@ -467,8 +467,9 @@ mod tests {
             answer_holds: Some(true),
             answer_gates: Some(GateKind::ALL.to_vec()),
             retry: Some(true),
-            fix_attempts: Some(1),
-            fix_hours: Some(1),
+            fixes: Some(Some(
+                crate::queue::watch::Fixes::new(1, std::time::Duration::from_secs(3600)).unwrap(),
+            )),
             cost_cap_usd: None,
         })
     }

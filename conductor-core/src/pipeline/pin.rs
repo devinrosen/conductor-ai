@@ -1309,6 +1309,11 @@ mod tests {
                 let list = r.table.last().unwrap();
                 format!("[[queue.{list}]]\n{key} = \"release/*\"\nreason = \"QA merges it\"\n")
             }
+            // Both old names are parts of `fixes`: each text has both.
+            "fixes" if key == "fixes" => {
+                "[queue.agent]\nfixes = { attempts = 2, longest = \"3h\" }\n".to_string()
+            }
+            "fixes" => "[queue.agent]\nfix_attempts = 2\nfix_hours = 3\n".to_string(),
             other => panic!("no pipeline.toml text for the renamed setting `{other}`"),
         }
     }
@@ -1331,7 +1336,7 @@ mod tests {
                 r.new
             );
         }
-        assert_eq!(n, 4);
+        assert_eq!(n, 6);
     }
 
     #[test]

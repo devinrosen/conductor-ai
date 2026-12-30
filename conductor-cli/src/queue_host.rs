@@ -91,13 +91,27 @@ pub fn watch_mode(
         return Ok(serde_json::to_string_pretty(&status)?);
     }
     let verb = if mode.is_some() { "Set" } else { "Now" };
-    Ok(format!(
+    let mut text = format!(
         "{verb}: watch mode {}\nAn agent may: {}.\nA repo's [queue.agent] can allow less, and a \
          repo without one allows agents nothing.\nThe modes: {}.",
         status.line(),
         status.limits.summary(),
         modes.names().join(", ")
-    ))
+    );
+    text.push_str(&old_fix_names_note(modes.old_names()));
+    Ok(text)
+}
+
+/// The line that names the old names of `fixes` config.toml uses (#4629), or nothing.
+fn old_fix_names_note(old: &[String]) -> String {
+    if old.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nconfig.toml uses an old name, read as `fixes`: {}. Write `fixes = {{ attempts = N, \
+         longest = \"1h\" }}` or `fixes = \"none\"` instead.",
+        old.join(", ")
+    )
 }
 
 /// `queue recheck`: check a ticket that hasn't started again (the checks live in
@@ -1003,12 +1017,14 @@ fn dead_runner(status: &RunnerStatus, config: &Config, now: DateTime<Utc>) -> Op
     Some((status.pid?, left)).filter(|(_, left)| *left > 0)
 }
 
-/// `exe queue run --foreground` on the database `db_path`, without `CLAUDECODE`: the runner isn't
-/// an agent, also when the MCP server or an agent's shell starts it (#3999).
+/// `exe queue run --foreground` on the database `db_path`, without
+/// [`run_env::DROPPED_FOR_RUNS`](crate::run_env::DROPPED_FOR_RUNS): the runner isn't an agent,
+/// also when the MCP server or an agent's shell starts it (#3999), and its runs build in their own
+/// worktree's `target/` (#4673).
 fn runner_command(exe: &Path, db_path: Option<&Path>) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.args(["queue", "run", "--foreground"])
-        .env_remove(queue::actor::AGENT_ENV);
+    cmd.args(["queue", "run", "--foreground"]);
+    crate::run_env::remove_from(&mut cmd);
     if let Some(db) = db_path {
         cmd.env("CONDUCTOR_DB_PATH", db);
     }
@@ -1058,13 +1074,19 @@ mod tests {
     use conductor_core::test_helpers::t0;
 
     #[test]
-    fn the_runner_is_started_without_claudecode() {
+    fn the_runner_is_started_without_claudecode_or_a_target_dir() {
         let cmd = runner_command(Path::new("/bin/conductor"), Some(Path::new("/tmp/c.db")));
         let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(
-            envs.contains(&(std::ffi::OsStr::new(queue::actor::AGENT_ENV), None)),
-            "{envs:?}"
-        );
+        for name in [
+            queue::actor::AGENT_ENV,
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {envs:?}"
+            );
+        }
         assert!(envs.contains(&(
             std::ffi::OsStr::new("CONDUCTOR_DB_PATH"),
             Some(std::ffi::OsStr::new("/tmp/c.db"))
@@ -1509,5 +1531,32 @@ mod tests {
             got = std::fs::read_to_string(&log).unwrap();
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn watch_mode_names_an_old_name_of_fixes_in_config_toml_and_its_json_doesnt() {
+        use conductor_core::test_helpers::create_test_conn;
+
+        let conn = create_test_conn();
+        let config: Config =
+            toml::from_str("[queue.watch_modes.night]\nfix_attempts = 2\n").unwrap();
+        let text = watch_mode(&conn, &config, None, None, false, &queue::Caller::person()).unwrap();
+        assert!(
+            text.contains(
+                "config.toml uses an old name, read as `fixes`: \
+                 `[queue.watch_modes.night] fix_attempts`."
+            ),
+            "{text}"
+        );
+        let json = watch_mode(&conn, &config, None, None, true, &queue::Caller::person()).unwrap();
+        assert!(!json.contains("fix_attempts"), "{json}");
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["limits"]["fixes"], serde_json::Value::Null);
+
+        // The new name: no note.
+        let config: Config =
+            toml::from_str("[queue.watch_modes.night]\nfixes = \"none\"\n").unwrap();
+        let text = watch_mode(&conn, &config, None, None, false, &queue::Caller::person()).unwrap();
+        assert!(!text.contains("old name"), "{text}");
     }
 }

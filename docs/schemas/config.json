@@ -161,6 +161,42 @@
       },
       "type": "object"
     },
+    "Fixes": {
+      "additionalProperties": false,
+      "description": "How far an agent may go with fixes: both parts are needed.",
+      "properties": {
+        "attempts": {
+          "description": "How many `queue fixing` marks an agent may set on an item since it was queued: 1 or more.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "longest": {
+          "description": "The longest a mark an agent sets lasts: a duration of a minute or more, such as \"1h\" or \"30m\".",
+          "pattern": "^[0-9]+[smh]$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempts",
+        "longest"
+      ],
+      "type": "object"
+    },
+    "FixesSetting": {
+      "anyOf": [
+        {
+          "description": "No fixes: an agent may not mark an item as being fixed.",
+          "enum": [
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "$ref": "#/definitions/Fixes"
+        }
+      ]
+    },
     "GateKind": {
       "description": "The kinds of gate a mode may let an agent answer.",
       "oneOf": [
@@ -699,7 +735,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/WatchModeTable"
           },
-          "description": "`[queue.watch_modes.<name>]`: the owner's changes to the built-in watch modes (`day`,\n`night`) and modes of their own (#3999). A built-in keeps its values for the keys a table\nleaves out, and a new mode takes `off`'s. `off` can't be changed. Which mode is in force is\nstored in the database (`conductor queue watch-mode`).\n\nA table may also set `notify` (#4473): what a person is told of while the mode is in force\n(`unhandled`, the default, `all` or `none`).",
+          "description": "`[queue.watch_modes.<name>]`: the owner's changes to the built-in watch modes (`day`,\n`night`) and modes of their own (#3999). A built-in keeps its values for the keys a table\nleaves out, and a new mode takes `off`'s. `off` can't be changed. Which mode is in force is\nstored in the database (`conductor queue watch-mode`).\n\nA table may also set `notify` (#4473): what a person is told of while the mode is in force\n(`unhandled`, the default, `all` or `none`).\n\nThe old names of `fixes`, `fix_attempts` and `fix_hours`, are read as `fixes` (#4629).",
           "type": "object"
         }
       },
@@ -1031,6 +1067,24 @@
     },
     "WatchModeTable": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "fix_attempts",
+              "fixes"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "fix_hours",
+              "fixes"
+            ]
+          }
+        }
+      ],
       "description": "`[queue.watch_modes.<name>]` in config.toml: the keys of a [`ModeOverride`], and `notify`,\nwhich a repo's `[queue.agent]` doesn't have (#4473).",
       "properties": {
         "answer_gates": {
@@ -1060,22 +1114,26 @@
           ]
         },
         "fix_attempts": {
-          "description": "How many `queue fixing` marks an agent may set on an item since it was queued.",
-          "format": "uint32",
+          "deprecated": true,
+          "description": "Old name of a part of `fixes`; still read, 0 meaning \"none\". Don't set it with `fixes`.",
+          "maximum": 4294967295,
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "fix_hours": {
-          "description": "The longest a mark an agent sets lasts, in hours.",
-          "format": "uint32",
+          "deprecated": true,
+          "description": "Old name of a part of `fixes`; still read, 0 meaning \"none\". Don't set it with `fixes`.",
+          "maximum": 4294967295,
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
+        },
+        "fixes": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FixesSetting"
+            }
+          ],
+          "description": "How far an agent may go with fixes: `\"none\"`, or `{ attempts = 1, longest = \"1h\" }`, how\nmany `queue fixing` marks it may set on an item since it was queued and the longest one\nlasts. Both parts are needed."
         },
         "notify": {
           "anyOf": [

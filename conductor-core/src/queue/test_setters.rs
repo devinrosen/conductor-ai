@@ -820,6 +820,46 @@ pub fn insert_unfinished_items(
         .collect()
 }
 
+/// [`insert_unfinished_items`], with what else `queue status` shows of each item (#4666): each
+/// `running` item's step started two hours before `now`, far past the default limit, has a stuck
+/// sign and a usage limit on its run, and its merge held after the first item, which is `gated`.
+pub fn insert_status_items(
+    conn: &Connection,
+    repo_id: &str,
+    count: usize,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let ids = insert_unfinished_items(conn, repo_id, count, now);
+    let first = super::get_item(conn, &ids[0]).unwrap();
+    let started = (now - Duration::hours(2)).to_rfc3339();
+    for (i, id) in ids.iter().enumerate().filter(|(i, _)| i % 3 == 2) {
+        let label = format!("unfinished-{i}");
+        let run = format!("run-{label}");
+        conn.execute(
+            "UPDATE workflow_run_steps SET started_at = ?1 WHERE id = ?2",
+            params![started, format!("step-{label}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_stuck_signs (workflow_run_id, step_name, iteration, sign, step_id, \
+             agent_run_id, detail, turn, seen_at) \
+             VALUES (?1, 'implement', 0, 'no_change', ?2, NULL, 'no change in 30 turns', 30, ?3)",
+            params![run, format!("step-{label}"), started],
+        )
+        .unwrap();
+        let resets = (now + Duration::hours(1)).to_rfc3339();
+        crate::workflow::manager::usage_resume::record_usage_limit(conn, &run, &resets).unwrap();
+        edit_item(conn, id, |item| {
+            item.hold = Some(super::ItemHold {
+                item_id: first.id.clone(),
+                ticket_id: first.ticket_id.clone(),
+            });
+        })
+        .unwrap();
+    }
+    ids
+}
+
 /// A ticket `label` of `repo_id` that the queue merged into `base`: queued at `queued`, its ticket
 /// run going from 10 to 30 minutes later and its merge run from 40 to 50 minutes later.
 pub fn insert_merged_ticket(
