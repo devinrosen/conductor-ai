@@ -35,6 +35,14 @@
 #                   from check-pr-ready too: whether the review was withheld, the changed
 #                   review-pipeline files (a JSON array), the PR's link and the head. An unset
 #                   REVIEW_WITHHELD is false: the run's workflow definition is older than it.
+#   EARLIER_SIGNED_OFF_SHA, EARLIER_SIGNED_OFF_RUN, BASE_BRANCH
+#                   check-pr-ready's earlier_signed_off_sha and earlier_signed_off_run (#4649): an
+#                   earlier prepare-merge run's sign-off of the withheld review that still covers
+#                   the head, and the base branch. With both valid the prompt leaves the withheld
+#                   review out and asked_sign_off is "false": the gate opens only when something else
+#                   needs a person, and otherwise the context says when it was signed off. Unset,
+#                   empty, an unfilled `{{...}}`, a SHA that isn't 40 hex characters or a run ID that
+#                   isn't one counts as none, and the gate asks as before.
 #   DEVICE_ON_BASE_NOTE  device-on-base.sh's device_on_base_note (#4492): when the device suites
 #                   were left to the base branch, a prompt that asks gets a line with it, naming
 #                   the commit they last passed on for the PR and how often the base runs them.
@@ -52,7 +60,9 @@
 # review-acceptance` reads when the gate was approved, as iterate-pr's review stop does:
 # review_stop_pr, review_stop_head, review_stop_review_id, review_stop_incomplete,
 # review_stop_findings and review_stop_sign_offs (lib-findings.sh); their empty values otherwise.
-# Here the last two are the same list: every finding asked about is a sign-off one. From
+# Here the last two are the same list: every finding asked about is a sign-off one. When the prompt
+# asks about a withheld review it also records sign_off_pr and sign_off_head, the PR and the head it
+# asks a sign-off for, which a later prepare-merge run reads (#4649); empty strings otherwise. From
 # review_stop_sign_offs an approval accepts the tests for the rest of the PR (#4381,
 # record-gate-answer.sh).
 # Fails closed: an unreadable report, findings or file list, or a CONFIRM or REVIEW_WITHHELD that isn't
@@ -90,6 +100,16 @@ if [ "${REVIEW_WITHHELD}" = "true" ]; then
     || fail "could not read which review-pipeline files the PR changes; nothing was merged"
 fi
 [[ "${PR_URL:-}" =~ ^https://[^[:space:]]+$ ]] && URL="${PR_URL}"
+# An earlier run's sign-off that covers the head (header): the withheld review isn't asked about.
+EARLIER=""
+if [ "${REVIEW_WITHHELD}" = "true" ] && [[ "${EARLIER_SIGNED_OFF_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+  && [[ "${EARLIER_SIGNED_OFF_RUN:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then
+  BASE="${BASE_BRANCH:-}"
+  case "${BASE}" in "" | *"{{"*) BASE="the base branch" ;; esac
+  EARLIER="the changes to the review pipeline were signed off at ${EARLIER_SIGNED_OFF_SHA:0:7} in run ${EARLIER_SIGNED_OFF_RUN}"
+  [ "${EARLIER_SIGNED_OFF_SHA}" = "${HEAD_SHA}" ] || EARLIER="${EARLIER}, and only merges of ${BASE} came after"
+  REVIEW_WITHHELD=false
+fi
 
 HEAD_SHA="${HEAD_SHA:-}"
 DEVICE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
@@ -154,7 +174,7 @@ fi
 # File names come from the PR as well: each is one line of inline code, without backticks.
 OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson withheld "${REVIEW_WITHHELD}" \
   --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" --argjson unv "${UNVERIFIED}" \
-  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
+  --argjson so "${SIGN_OFF}" --argjson norecord "${NO_REVIEW_RECORD}" --arg devnote "${DEVICE_NOTE}" --arg earlier "${EARLIER}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
   ($devnote | crit_line(1000)) as $dev
   | (if $dev == "" then [] else [ "**Device suites:** \($dev).", "" ] end) as $device
   | [ .criteria[] | select(crit_status == "needs_person") ] as $ask
@@ -261,9 +281,9 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
           + (if $dev == "" then "" else " **Device suites:** \($dev)." end)
           + " Approve to squash-merge, or reject to leave the PR open.") }
     else
-      { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
+      { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; \(if $earlier == "" then "merging" else "\($earlier). Merging" end) without a gate.", merge_gate_prompt: "" }
     end
-  | . + {asked_findings: ($asked | tojson)} + $record
+  | . + {asked_findings: ($asked | tojson), sign_off_pr: (if $withheld then $n else "" end), sign_off_head: (if $withheld then $sha else "" end)} + $record
 ' <<< "${REPORT}") || fail "could not build the gate prompt; nothing was merged"
 
 printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${OUTPUT}"

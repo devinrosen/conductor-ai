@@ -4897,6 +4897,149 @@ fn pipeline_review_acceptance_never_creates_or_migrates_the_database() {
     }
 }
 
+#[test]
+fn pipeline_review_acceptance_reads_a_withheld_reviews_sign_off_from_the_merge_gate() {
+    use conductor_core::test_helpers::{
+        insert_test_merge_answer, insert_test_merge_gate_stop, insert_test_pushback_gate,
+        insert_test_repo, insert_test_wf_run, open_test_db_file, test_withheld_gate_output,
+    };
+    const HEAD: &str = "2684e75000000000000000000000000000000000";
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "p1", "prepare-merge", "completed", None);
+    insert_test_wf_run(&conn, "p2", "prepare-merge", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let asked = test_withheld_gate_output(4645, HEAD, true);
+    insert_test_merge_gate_stop(&conn, "s1", "p1", 1, "2026-12-29T11:59:00Z", &asked);
+    insert_test_pushback_gate(
+        &conn,
+        "s2",
+        "p1",
+        2,
+        "2026-12-29T11:59:30Z",
+        "completed",
+        Some("owner"),
+        Some("2026-12-29T12:00:00Z"),
+        None,
+    );
+    insert_test_merge_answer(&conn, "s3", "p1", 3, "2026-12-29T12:00:10Z", HEAD);
+    let withheld = ["--withheld-review", "--for-run", "p2", "--pr", "4645"];
+
+    // Approved: the fields of an acceptance, without those about findings.
+    let approved = review_acceptance(home.path(), &withheld);
+    assert_eq!(
+        approved,
+        serde_json::json!({
+            "accepted": true, "reason": "", "run_id": "p1", "gate_step_id": "s2",
+            "pr_number": 4645, "head_sha": HEAD, "accepted_by": "owner",
+            "accepted_at": "2026-12-29T12:00:00Z", "note": null, "via": "merge_gate",
+        })
+    );
+    for gone in ["review_id", "findings", "sign_offs", "recorded"] {
+        assert!(approved.get(gone).is_none(), "{gone}");
+    }
+
+    // No earlier gate asked about this PR; the calling run's own gate doesn't count either.
+    let none = review_acceptance(
+        home.path(),
+        &["--withheld-review", "--for-run", "p2", "--pr", "4646"],
+    );
+    let not_asked = serde_json::json!({"accepted": false,
+        "reason": "no earlier prepare-merge run asked about the withheld review of this PR"});
+    assert_eq!(none, not_asked);
+    assert_eq!(
+        review_acceptance(
+            home.path(),
+            &["--withheld-review", "--for-run", "p1", "--pr", "4645"]
+        ),
+        not_asked
+    );
+
+    // A newer gate that asked only about a criterion is skipped.
+    let criterion = test_withheld_gate_output(4645, HEAD, false);
+    insert_test_merge_gate_stop(&conn, "s4", "p2", 1, "2026-12-30T09:00:00Z", &criterion);
+    insert_test_pushback_gate(
+        &conn,
+        "s5",
+        "p2",
+        2,
+        "2026-12-30T09:00:30Z",
+        "completed",
+        Some("owner"),
+        None,
+        Some("no"),
+    );
+    insert_test_wf_run(&conn, "p3", "prepare-merge", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let from_p3 = ["--withheld-review", "--for-run", "p3", "--pr", "4645"];
+    assert_eq!(review_acceptance(home.path(), &from_p3)["run_id"], "p1");
+
+    // A newer rejection of the withheld review decides.
+    conn.execute(
+        "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 's4'",
+        [test_withheld_gate_output(4645, HEAD, true)],
+    )
+    .unwrap();
+    assert_eq!(
+        review_acceptance(home.path(), &from_p3),
+        serde_json::json!({"accepted": false,
+            "reason": "the newest answer about the withheld review is a rejection"})
+    );
+
+    // An approval whose gate row has no commit can't be read: exit 1, stderr, nothing on stdout.
+    conn.execute(
+        "DELETE FROM workflow_run_steps WHERE workflow_run_id = 'p2'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 's1'",
+        [test_withheld_gate_output(4645, "", true)],
+    )
+    .unwrap();
+    conductor_cmd(home.path())
+        .args(["pipeline", "review-acceptance"])
+        .args(withheld)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("can't be read"));
+
+    // Without --withheld-review the command answers as before, and the forms that mix them are
+    // usage errors.
+    let old = review_acceptance(
+        home.path(),
+        &["--for-run", "p2", "--pr", "4645", "--head", HEAD],
+    );
+    assert_eq!(old["accepted"], false);
+    assert!(old["reason"].as_str().unwrap().contains("PR #4645"));
+    let bad: [&[&str]; 5] = [
+        &["--withheld-review"],
+        &["--withheld-review", "--for-run", "p2"],
+        &["--withheld-review", "--pr", "4645"],
+        &[
+            "--withheld-review",
+            "--for-run",
+            "p2",
+            "--pr",
+            "4645",
+            "--head",
+            HEAD,
+        ],
+        &["--withheld-review", "--gate-run", "p1"],
+    ];
+    for args in bad {
+        conductor_cmd(home.path())
+            .args(["pipeline", "review-acceptance"])
+            .args(args)
+            .assert()
+            .code(2);
+    }
+}
+
 /// The JSON `pipeline accepted-tests` prints with `args` in `repo`.
 fn accepted_tests(
     home: &std::path::Path,
