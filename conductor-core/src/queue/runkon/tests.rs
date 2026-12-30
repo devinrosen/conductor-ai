@@ -1024,8 +1024,9 @@ fn a_database_of_0_35_opens_with_its_queue_unchanged() {
     let sizes: Vec<_> = sizes
         .iter()
         .map(|s| {
-            let (default, live) = (s.default_capacity, s.override_capacity);
-            (s.key.as_str(), default, live, s.override_until)
+            let live = s.size.live();
+            let (live, until) = (live.map(|l| l.places), live.and_then(|l| l.until));
+            (s.key.as_str(), s.size.default(), live, until)
         })
         .collect();
     assert_eq!(
@@ -1163,8 +1164,9 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
     let sizes: Vec<_> = sizes
         .iter()
         .map(|s| {
-            let (default, live) = (s.default_capacity, s.override_capacity);
-            (s.key.as_str(), default, live, s.override_until)
+            let live = s.size.live();
+            let (live, until) = (live.map(|l| l.places), live.and_then(|l| l.until));
+            (s.key.as_str(), s.size.default(), live, until)
         })
         .collect();
     assert_eq!(
@@ -1234,7 +1236,8 @@ fn each_repo_and_base_merges_in_a_pool_of_its_own() {
         specs
             .iter()
             .filter(|s| s.key.covers(key))
-            .map(|s| s.capacity)
+            // An unlimited spec, as its JSON says, has 0.
+            .map(|s| s.size.places().unwrap_or(0))
             .collect()
     };
     assert_eq!(sizes(&pool(fx::READY)), [1]);

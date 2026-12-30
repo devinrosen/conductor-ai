@@ -59,7 +59,7 @@ fn outside(conn: &Connection, config: &QueueConfig, workflow: &str) -> (String, 
 fn capacity(conn: &Connection, pool: &str) -> Option<u32> {
     let views = Stores::on(conn).unwrap().pool_views(t0()).unwrap();
     let of_pool = views.iter().find(|view| view.key.as_str() == pool);
-    of_pool.and_then(|view| view.capacity)
+    of_pool.and_then(|view| view.size.limit())
 }
 
 #[test]
