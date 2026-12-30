@@ -53,9 +53,9 @@ use super::item_wait::item_waits;
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
-    delayed_steps, evaluate_stored, item_facts, own_run_usage_limit, running_step,
-    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry,
-    WaitingForMerge, WaitingOn,
+    delayed_steps, evaluate_stored, item_facts, items_facts, own_run_usage_limit, running_step,
+    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, ItemRuns, Readiness,
+    StatusEntry, WaitingForMerge, WaitingOn,
 };
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
@@ -652,10 +652,30 @@ struct Shared {
     external: HashMap<String, String>,
     /// The merging items that wait for a person, and hold nothing meanwhile.
     at_gate: HashSet<String>,
+    /// The facts of each item as read with the list, by item id ([`status_facts`]). An item read
+    /// again on its own has none here.
+    facts: HashMap<String, ItemFacts>,
     awake: Option<Duration>,
     /// What the runner last noted: the releases it watches and the conductor that pipeline
     /// bases need (#3819).
     notes: RunnerNotes,
+}
+
+/// The [`ItemFacts`] of each of `items` at `now`, by item id, read in a fixed number of queries
+/// however many items there are (#4562). A failed lookup is logged: the items it covers are read
+/// on their own when shown.
+fn status_facts(
+    conn: &Connection,
+    items: &[QueueItem],
+    now: DateTime<Utc>,
+) -> HashMap<String, ItemFacts> {
+    let items: Vec<&QueueItem> = items.iter().collect();
+    let runs = ItemRuns::read_or_none(conn, &items);
+    items_facts(conn, &items, GateLookup::Lenient, now, &runs).unwrap_or_else(|e| {
+        // Lenient lookups log their errors and don't return them; kept for safety.
+        tracing::warn!("queue items lookup failed: {e}");
+        HashMap::new()
+    })
 }
 
 impl Shared {
@@ -681,6 +701,7 @@ impl Shared {
             rows.into_iter().map(|row| (row.item, row.view)).unzip();
         let pools = stores.pool_views(now)?;
         let external = external_steps(conn, &items, &pools);
+        let facts = status_facts(conn, &items, now);
         let at_gate = items
             .iter()
             .filter(|item| {
@@ -703,6 +724,7 @@ impl Shared {
             pools,
             external,
             at_gate,
+            facts,
             awake: crate::process_utils::awake_for(),
             notes: read_notes(conn).unwrap_or_else(|e| {
                 tracing::warn!("reading the queue runner's notes: {e}");
@@ -745,6 +767,8 @@ impl Shared {
     /// Put `row`, read on its own, in its item's place.
     fn put(&mut self, row: Row, readiness: Readiness) -> usize {
         let id = row.item.id;
+        // The facts read with the list are of the item as it was then.
+        self.facts.remove(&row.view.id);
         match self.index.get(&id) {
             Some(&at) => {
                 self.stored[at] = row.item;
@@ -860,16 +884,20 @@ impl State<'_> {
     /// from every entry, once they are all there ([`read_queue`]).
     fn entry(&mut self, conn: &Connection, item: &OpsItem) -> Result<Option<StatusEntry>> {
         let at = self.position(conn, item)?;
-        let Some((at, shared)) = at.zip(self.shared.as_ref()) else {
+        let Some((at, shared)) = at.zip(self.shared.as_mut()) else {
             return Ok(None);
         };
         let now = self.now;
         let mut item = shared.items[at].clone();
         // An item that waits for a release to ship stays `pending`, whatever its blockers (#3819).
         let waiting_for_release = shared.release_wait(&item);
-        if waiting_for_release.is_some() && item.state == QueueState::Ready {
+        let shown_pending = waiting_for_release.is_some() && item.state == QueueState::Ready;
+        if shown_pending {
             item.state = QueueState::Pending;
         }
+        // The facts read with the list are of the item as listed: one shown in another state
+        // reads its own.
+        let listed = shared.facts.remove(&item.id).filter(|_| !shown_pending);
         let ItemFacts {
             waiting_gate,
             waiting_for_slot,
@@ -877,11 +905,14 @@ impl State<'_> {
             person_request,
             gate_reasons: _,
             run_status,
-        } = item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
-            // Lenient lookups log their errors and don't return them; kept for safety.
-            tracing::warn!("queue item {} lookup failed: {e}", item.label());
-            ItemFacts::default()
-        });
+        } = match listed {
+            Some(facts) => facts,
+            None => item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
+                // Lenient lookups log their errors and don't return them; kept for safety.
+                tracing::warn!("queue item {} lookup failed: {e}", item.label());
+                ItemFacts::default()
+            }),
+        };
         let mut delays = StepDelays::new(&self.config.queue, self.limits);
         let delayed_step = delayed_steps(conn, &item, &mut delays, now, shared.awake)
             .into_iter()
@@ -2263,5 +2294,104 @@ mod tests {
         );
         assert!(read(r#"{"repo": "alpha", "ticket": "1", "ticket_id": "x"}"#).is_err());
         assert!(read(r#"{"ticket": "1"}"#).is_err());
+    }
+
+    /// The facts that the status read reads with the list of a queue with `count` unfinished
+    /// items, a third each at a person gate, failed and running ([`status_facts`]): the facts,
+    /// how many statements reading them ran, and those statements grouped.
+    fn counted_status_facts(count: usize) -> (HashMap<String, ItemFacts>, u64, String) {
+        let conn = create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/nonexistent/status");
+        crate::queue::test_setters::insert_unfinished_items(&conn, "r1", count, t0());
+        let stores = Stores::on(&conn).unwrap();
+        let items: Vec<QueueItem> = stores
+            .open_rows(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.view)
+            .collect();
+        assert_eq!(items.len(), count);
+        let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (facts, log) = crate::db::with_statement_log(|| {
+            crate::db::with_statement_sink(&sink, || status_facts(&conn, &items, t0()))
+        });
+        let statements = sink.load(std::sync::atomic::Ordering::Relaxed);
+        (facts, statements, crate::db::statement_report(&log))
+    }
+
+    /// `queue status` reads the gate, retry, slot wait and run status of all its items at once
+    /// (#4562): as many statements with 50 unfinished items as with 5.
+    #[test]
+    fn the_status_read_of_item_facts_runs_the_same_statements_for_any_number_of_items() {
+        let (few, few_count, few_report) = counted_status_facts(5);
+        let (many, many_count, many_report) = counted_status_facts(50);
+        // The facts are there: each gated item's gate and each running item's run status.
+        let gates = |facts: &HashMap<String, ItemFacts>| {
+            facts.values().filter(|f| f.waiting_gate.is_some()).count()
+        };
+        let running = |facts: &HashMap<String, ItemFacts>| {
+            facts
+                .values()
+                .filter(|f| f.run_status == Some(crate::workflow::WorkflowRunStatus::Running))
+                .count()
+        };
+        let requests = |facts: &HashMap<String, ItemFacts>| {
+            facts.values().filter(|f| f.person_request.is_some()).count()
+        };
+        assert_eq!((gates(&few), running(&few)), (2, 1), "{few_report}");
+        assert_eq!((gates(&many), running(&many)), (17, 16), "{many_report}");
+        assert_eq!(requests(&few), 4, "the gated and the failed items");
+        assert_eq!(requests(&many), 34, "the gated and the failed items");
+        assert_eq!(
+            few_count, many_count,
+            "with 5 unfinished items:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
+    /// The facts of each entry of `queue status`, read for all items at once (#4562), are those
+    /// that reading each item on its own gives, for a queue with an item in every state.
+    #[test]
+    fn the_status_read_gives_the_facts_of_the_one_by_one_reading() {
+        use crate::queue::readiness::item_facts_one_by_one;
+        fn debug(value: &dyn std::fmt::Debug) -> String {
+            format!("{value:?}")
+        }
+        let conn = create_test_conn();
+        crate::test_helpers::queue_fixture::seed(&conn);
+        let read = read(&conn, ItemFilter::All).unwrap();
+        assert!(read.entries.len() >= 20, "{}", read.entries.len());
+        for entry in &read.entries {
+            let label = entry.item.label();
+            let one =
+                item_facts_one_by_one(&conn, &entry.item, GateLookup::Lenient, t0()).unwrap();
+            assert_eq!(
+                debug(&entry.waiting_gate),
+                debug(&one.waiting_gate),
+                "{label}"
+            );
+            assert_eq!(
+                debug(&entry.waiting_for_slot),
+                debug(&one.waiting_for_slot),
+                "{label}"
+            );
+            assert_eq!(debug(&entry.retry), debug(&one.retry), "{label}");
+            assert_eq!(entry.run_status, one.run_status, "{label}");
+            // The read drops the request of an item whose run is paused.
+            let paused = matches!(entry.wait, Some(Wait::Resource(ResourceWait::Paused { .. })));
+            if !paused {
+                assert_eq!(
+                    debug(&entry.person_request),
+                    debug(&one.person_request),
+                    "{label}"
+                );
+            }
+        }
+        // The comparison covers each fact.
+        let entries = &read.entries;
+        assert!(entries.iter().any(|e| e.waiting_gate.is_some()), "a gate");
+        assert!(entries.iter().any(|e| e.waiting_for_slot.is_some()), "a slot");
+        assert!(entries.iter().any(|e| e.retry.is_some()), "a retry");
+        assert!(entries.iter().any(|e| e.person_request.is_some()), "a request");
+        assert!(entries.iter().any(|e| e.run_status.is_some()), "a status");
     }
 }

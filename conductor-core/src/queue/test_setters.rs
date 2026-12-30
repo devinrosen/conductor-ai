@@ -742,6 +742,85 @@ pub fn insert_item_on_base(
     (item, ticket)
 }
 
+/// `count` unfinished items of `repo_id` on `main`, queued before `now`, by turns: `gated` at a
+/// waiting person gate of its run, `parked` as failed after its run failed, and `running` with a
+/// running step. Labels `unfinished-0` and up; returns the items' IDs.
+pub fn insert_unfinished_items(
+    conn: &Connection,
+    repo_id: &str,
+    count: usize,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    (0..count)
+        .map(|i| {
+            let label = format!("unfinished-{i}");
+            let queued = now - Duration::minutes(i as i64 + 1);
+            let (item, _) = insert_item_on_base(conn, repo_id, &label, "main", queued);
+            let run = format!("run-{label}");
+            let step = format!("step-{label}");
+            let started = (now - Duration::seconds(i as i64 + 1)).to_rfc3339();
+            match i % 3 {
+                0 => {
+                    insert_test_wf_run(conn, &run, DEFAULT_WORKFLOW, "waiting", None);
+                    insert_test_wf_step(
+                        conn,
+                        &step,
+                        &run,
+                        "review",
+                        "gate",
+                        "waiting",
+                        2,
+                        &started,
+                        None,
+                        None,
+                    );
+                    conn.execute(
+                        "UPDATE workflow_run_steps SET gate_type = 'human_approval' WHERE id = ?1",
+                        [step.as_str()],
+                    )
+                    .unwrap();
+                    edit_item(conn, &item, |item| {
+                        item.state = QueueState::Gated;
+                        item.workflow_run_id = Some(run.clone());
+                    })
+                    .unwrap();
+                }
+                1 => {
+                    insert_test_wf_run(conn, &run, DEFAULT_WORKFLOW, "failed", Some("tests"));
+                    edit_item(conn, &item, |item| {
+                        item.workflow_run_id = Some(run.clone());
+                    })
+                    .unwrap();
+                    park_item(conn, &item, "tests failed", ParkedFrom::Run, None, None, None)
+                        .unwrap();
+                }
+                _ => {
+                    insert_test_wf_run(conn, &run, DEFAULT_WORKFLOW, "running", None);
+                    insert_test_wf_step(
+                        conn,
+                        &step,
+                        &run,
+                        "implement",
+                        "actor",
+                        "running",
+                        1,
+                        &started,
+                        None,
+                        None,
+                    );
+                    edit_item(conn, &item, |item| {
+                        item.state = QueueState::Running;
+                        item.workflow_run_id = Some(run.clone());
+                    })
+                    .unwrap();
+                }
+            }
+            item
+        })
+        .collect()
+}
+
 /// A ticket `label` of `repo_id` that the queue merged into `base`: queued at `queued`, its ticket
 /// run going from 10 to 30 minutes later and its merge run from 40 to 50 minutes later.
 pub fn insert_merged_ticket(

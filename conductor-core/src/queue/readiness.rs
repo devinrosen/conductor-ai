@@ -27,7 +27,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::ops::{read_evaluated, read_queue_at, ItemFilter, QueueRead};
 use super::person::{person_request, NeedsPerson};
-use super::pool_wait::{item_slot_wait, WaitingForSlot};
+use super::pool_wait::{item_slot_wait, item_slot_wait_with, KnownFacts, WaitingForSlot};
 use super::retry::{retry_plan_or_none, retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
 use super::watch::KnownGateReasons;
@@ -1215,8 +1215,23 @@ pub(super) struct ItemFacts {
 }
 
 /// The [`ItemFacts`] of `item` at `now`, worked out the same way for `queue status` and
-/// `queue wait` (#3924); `policy` says what a failed gate lookup does.
+/// `queue wait` (#3924); `policy` says what a failed gate lookup does. [`items_facts`] of the one
+/// item.
 pub(super) fn item_facts(
+    conn: &Connection,
+    item: &QueueItem,
+    policy: GateLookup,
+    now: DateTime<Utc>,
+) -> Result<ItemFacts> {
+    let runs = ItemRuns::read_or_none(conn, &[item]);
+    Ok(items_facts(conn, &[item], policy, now, &runs)?
+        .remove(&item.id)
+        .unwrap_or_default())
+}
+
+/// [`item_facts`] as it was read before #4562, one query for each fact of the item. Kept so that
+/// tests can show the batched reading gives the same answers.
+pub(super) fn item_facts_one_by_one(
     conn: &Connection,
     item: &QueueItem,
     policy: GateLookup,
@@ -1239,6 +1254,91 @@ pub(super) fn item_facts(
     })
 }
 
+/// The runs that queue items are on ([`own_run_id`]), each with its place, read once for many
+/// items (#4562): what their slot wait, run status and pause are worked out from.
+#[derive(Debug, Default)]
+pub(super) struct ItemRuns {
+    rows: HashMap<String, crate::workflow::AncestorRow>,
+}
+
+impl ItemRuns {
+    /// The own runs of `items`, in a fixed number of queries however many items there are.
+    pub(super) fn read(conn: &Connection, items: &[&QueueItem]) -> Result<Self> {
+        let seeds: Vec<String> =
+            crate::db::unique_ids(items.iter().filter_map(|item| own_run_id(item)))
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let mut ancestry = crate::workflow::RunAncestry::read(conn, &seeds)?;
+        // Only the items' own runs are asked about, not their ancestors.
+        let rows = seeds
+            .iter()
+            .filter_map(|id| ancestry.rows.remove_entry(id))
+            .collect();
+        Ok(Self { rows })
+    }
+
+    /// [`Self::read`] for a status or a wait, which a failed read must not fail: it is logged
+    /// and gives no runs, so no item has a slot wait or a run status, as when each lookup fails.
+    pub(super) fn read_or_none(conn: &Connection, items: &[&QueueItem]) -> Self {
+        Self::read(conn, items).unwrap_or_else(|e| {
+            tracing::warn!("run lookup failed for the queue's items: {e}");
+            Self::default()
+        })
+    }
+
+    /// Whether the run `item` is on is paused (#3911): `waiting` on a pause of its tree, as
+    /// [`super::wait::item_run_is_paused`] reads it.
+    pub(super) fn is_paused(&self, item: &QueueItem) -> bool {
+        own_run_id(item)
+            .and_then(|run_id| self.rows.get(run_id))
+            .is_some_and(|row| super::run_wait::paused_wait(&row.run).is_some())
+    }
+
+    /// The status of the run `item` is on, as [`own_run_status`] reads it.
+    fn status(&self, item: &QueueItem) -> Option<WorkflowRunStatus> {
+        own_run_id(item)
+            .and_then(|run_id| self.rows.get(run_id))
+            .map(|row| row.run.status.clone())
+    }
+}
+
+/// The [`ItemFacts`] of each of `items` at `now`, as [`item_facts`] gives them, but in a fixed
+/// number of queries however many items there are (#4562): item ID → facts. `runs` are the
+/// items' own runs ([`ItemRuns`]). With [`GateLookup::Strict`] a failed gate lookup fails them
+/// all; any other failed lookup is logged and leaves that fact out of every item.
+pub(super) fn items_facts(
+    conn: &Connection,
+    items: &[&QueueItem],
+    policy: GateLookup,
+    now: DateTime<Utc>,
+    runs: &ItemRuns,
+) -> Result<HashMap<String, ItemFacts>> {
+    let mut facts = request_facts_with(conn, items, policy, now, None)?;
+    let waits: Vec<super::pool_wait::PoolWait> = runs
+        .rows
+        .values()
+        .filter_map(|row| super::pool_wait::pool_wait_of(&row.run))
+        .collect();
+    let answers = super::pool_wait::last_answers(conn, &waits.iter().collect::<Vec<_>>())
+        .map_err(|e| tracing::warn!("last answer lookup failed for the queue's items: {e}"))
+        .ok();
+    let mut known = KnownFacts {
+        rows: &runs.rows,
+        answers: answers.as_ref(),
+    };
+    for item in items {
+        let waiting_for_slot = item_slot_wait_with(&mut known, item).unwrap_or_else(|e| {
+            tracing::warn!("slot wait lookup failed for {}: {e}", item.label());
+            None
+        });
+        let entry = facts.entry(item.id.clone()).or_default();
+        entry.waiting_for_slot = waiting_for_slot;
+        entry.run_status = runs.status(item);
+    }
+    Ok(facts)
+}
+
 /// The open gate, the retry plan and the person request of each of `items` at `now`, as
 /// [`item_facts`] gives them with [`GateLookup::Lenient`], but in a fixed number of queries
 /// however many items there are: item ID → facts. The slot and the run status, which only a
@@ -1250,19 +1350,39 @@ pub(super) fn request_facts(
     now: DateTime<Utc>,
     known_runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
 ) -> HashMap<String, ItemFacts> {
+    // A lenient lookup logs its errors and returns none.
+    request_facts_with(conn, items, GateLookup::Lenient, now, known_runs).unwrap_or_default()
+}
+
+/// [`request_facts`], with `policy` saying what a failed gate lookup does.
+fn request_facts_with(
+    conn: &Connection,
+    items: &[&QueueItem],
+    policy: GateLookup,
+    now: DateTime<Utc>,
+    known_runs: Option<&HashMap<String, crate::workflow::ConductorWorkflowRun>>,
+) -> Result<HashMap<String, ItemFacts>> {
     let runs: Vec<&str> = items
         .iter()
         .filter_map(|item| gate_tree_run(item))
         .collect();
-    let trees = waiting_gates_in_trees(conn, &runs).unwrap_or_else(|e| {
-        tracing::warn!("waiting gate lookup failed for the queue's items: {e}");
-        HashMap::new()
-    });
+    let trees = match waiting_gates_in_trees(conn, &runs) {
+        Ok(trees) => trees,
+        Err(e) if policy == GateLookup::Strict => {
+            return Err(ConductorError::Workflow(format!(
+                "waiting gate lookup failed for the queue's items: {e}"
+            )));
+        }
+        Err(e) => {
+            tracing::warn!("waiting gate lookup failed for the queue's items: {e}");
+            HashMap::new()
+        }
+    };
     let mut plans = retry_plans(conn, items, known_runs).unwrap_or_else(|e| {
         tracing::warn!("retry lookup failed for the queue's items: {e}");
         HashMap::new()
     });
-    items
+    Ok(items
         .iter()
         .map(|item| {
             let gate = gate_tree_run(item)
@@ -1300,7 +1420,7 @@ pub(super) fn request_facts(
             };
             (item.id.clone(), facts)
         })
-        .collect()
+        .collect())
 }
 
 /// The request a person has to answer for each of the open items `rows` at `now`, in queue
