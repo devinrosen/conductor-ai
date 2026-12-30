@@ -88,11 +88,15 @@ impl Fixes {
     /// Both parts, checked: `attempts` 1 or more, `longest` a minute or more. The error names
     /// the part.
     pub fn new(attempts: u32, longest: Duration) -> std::result::Result<Fixes, String> {
-        Fixes::checked(i64::from(attempts), longest)
+        Fixes::checked(i64::from(attempts), longest, None)
     }
 
     /// The checks of [`Fixes::new`], on an `attempts` that a file may write as less than 0.
-    fn checked(attempts: i64, longest: Duration) -> std::result::Result<Fixes, String> {
+    fn checked(
+        attempts: i64,
+        longest: Duration,
+        written: Option<&str>,
+    ) -> std::result::Result<Fixes, String> {
         if attempts < 1 {
             return Err(format!(
                 "`fixes`: `attempts` must be 1 or more, not {attempts}; `fixes = \"none\"` \
@@ -102,10 +106,11 @@ impl Fixes {
         let attempts = u32::try_from(attempts)
             .map_err(|_| format!("`fixes`: `attempts` is too large: {attempts}"))?;
         if longest < MIN_FIX_LONGEST {
+            // A file's own text, so "0m" is not answered with "0s".
+            let shown = written.map_or_else(|| duration_text(longest), str::to_string);
             return Err(format!(
-                "`fixes`: `longest` must be a minute or more, not \"{}\"; `fixes = \"none\"` \
-                 allows no fixes",
-                duration_text(longest)
+                "`fixes`: `longest` must be a minute or more, not \"{shown}\"; `fixes = \"none\"` \
+                 allows no fixes"
             ));
         }
         Ok(Fixes { attempts, longest })
@@ -145,13 +150,17 @@ impl Fixes {
                 ))
             }
         };
+        let mut written = None;
         let longest = match part("longest")? {
-            toml::Value::String(text) => parse_duration(text).ok_or_else(|| {
-                format!(
-                    "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
-                     \"{text}\""
-                )
-            })?,
+            toml::Value::String(text) => {
+                written = Some(text.as_str());
+                parse_duration(text).ok_or_else(|| {
+                    format!(
+                        "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", \
+                         not \"{text}\""
+                    )
+                })?
+            }
             other => {
                 return Err(format!(
                     "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
@@ -159,7 +168,7 @@ impl Fixes {
                 ))
             }
         };
-        Fixes::checked(attempts, longest)
+        Fixes::checked(attempts, longest, written)
     }
 
     /// "1 fix of 1h", "2 fixes of 30m".
@@ -1153,7 +1162,7 @@ mod tests {
             Fixes::new(0, Duration::from_secs(3600)).unwrap_err()
         );
         assert_eq!(
-            Fixes::from_value(&table(1, "0m")).unwrap_err(),
+            Fixes::from_value(&table(1, "0s")).unwrap_err(),
             Fixes::new(1, Duration::ZERO).unwrap_err()
         );
         assert!(Fixes::from_value(&table(-1, "1h"))
