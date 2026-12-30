@@ -194,8 +194,11 @@ impl RunWaitFacts for DbFacts<'_> {
 /// answer is read from the database.
 pub(crate) struct KnownFacts<'r> {
     pub(crate) rows: &'r HashMap<String, crate::workflow::AncestorRow>,
-    pub(crate) answers: Option<&'r HashMap<(String, String), (String, String)>>,
+    pub(crate) answers: Option<&'r LastAnswers>,
 }
+
+/// The last answer of each wait, keyed by the run and the step it waits on (#4562).
+pub(crate) type LastAnswers = HashMap<(String, String), (String, String)>;
 
 impl RunWaitFacts for KnownFacts<'_> {
     type Err = String;
