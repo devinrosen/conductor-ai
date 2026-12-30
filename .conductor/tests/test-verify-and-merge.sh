@@ -6862,7 +6862,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.15.0 since #4628, the end of a preparation whose PR starts to conflict (1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.16.0 since #4649, a sign-off that holds when a PR is prepared again (1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -6870,7 +6870,7 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.15.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.16.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -7126,7 +7126,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.15.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.16.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -8275,5 +8275,262 @@ run_script conflict-ends-prepare.sh PRIOR_OUTPUT='{{prior_output}}'
 assert_exit 0
 assert_jq '.markers == ["base_conflict"]'
 assert_context_contains "conflicts with its base"
+
+
+# --- a sign-off that holds when a PR is prepared again (#4649) ---
+
+WS_RUN1=01MB16QH6M38SA9PFYAQ6CX6SE
+WS_RUN2=01MB19JQMRQKAYK0TS2H1W7JQZ
+# ws_conductor — a stub conductor for `review-acceptance --withheld-review`: it prints
+# $stub/ws.json (default: no earlier gate asked), exits 1 with ws_fail, refuses the option as an
+# older conductor does with ws_old, and passes every other call to the real conductor.
+ws_conductor() {
+  {
+    printf '#!/usr/bin/env bash\nREAL=%q\n' "${VERIFY_CONFIG_CONDUCTOR}"
+    cat <<'STUB'
+d="${GH_STUB_DIR:?}"
+case "$*" in
+  "pipeline review-acceptance --withheld-review "*)
+    echo "$*" >> "$d/conductor.calls"
+    if [ -f "$d/ws_old" ]; then
+      printf "error: unexpected argument '--withheld-review' found\n\nUsage: conductor pipeline review-acceptance [OPTIONS]\n" >&2
+      exit 2
+    fi
+    if [ -f "$d/ws_fail" ]; then
+      echo "Error: the answer about the withheld review at gate g1 of run r1 can't be read: the gate's row has no commit" >&2
+      exit 1
+    fi
+    if [ -f "$d/ws.json" ]; then cat "$d/ws.json"
+    else echo '{"accepted":false,"reason":"no earlier prepare-merge run asked about the withheld review of this PR"}'; fi ;;
+  *) exec ${REAL} "$@" ;;
+esac
+STUB
+  } > "$stub/bin/ws-conductor"
+  chmod +x "$stub/bin/ws-conductor"
+}
+# ws_approve SHA — the earlier run WS_RUN1 asked about the withheld review at SHA, and a person
+# approved it.
+ws_approve() {
+  jq -nc --arg sha "$1" --arg run "$WS_RUN1" '{accepted: true, reason: "", run_id: $run, gate_step_id: "01MB16QH6M38SA9PFYAQ6CX6SF",
+    pr_number: 7, head_sha: $sha, accepted_by: "owner", accepted_at: "2026-12-29T12:00:00Z", note: null, via: "merge_gate"}' > "$stub/ws.json"
+}
+# ws_case — a withheld review on a PR whose head $signed a person signed off in WS_RUN1.
+ws_case() {
+  withheld_case
+  signed="$head"
+  ws_conductor
+  ws_approve "$signed"
+}
+# ws_clean_merge — merge the base into feature without a conflict; the re-review is withheld again.
+ws_clean_merge() {
+  base_commit base.txt
+  git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+  withheld_review
+}
+# run_ws [ENV=VAL...] — check-pr-ready as a new prepare-merge run WS_RUN2 runs it for the queue.
+run_ws() {
+  run_ready ASK_SIGN_OFF=true WAIT_FOR_CHECKS=false WORKFLOW_RUN_ID="$WS_RUN2" VERIFY_CONFIG_CONDUCTOR="$stub/bin/ws-conductor" "$@"
+}
+# ws_gate [ENV=VAL...] — merge-gate after that check, with the values prepare-merge passes it.
+# WS_REPORT is the verification report (default: every criterion passes).
+ws_gate() {
+  local ready ctx
+  ready=$(flow_output)
+  ctx=$(jq -c --argjson c "$(jq -c '{step: "check-pr-ready", markers: .markers, context: .context, structured_output: tojson}' <<< "$ready")" \
+    '. + [$c]' <<< "$(contexts "${WS_REPORT:-$OK_REPORT}")")
+  run_gate "$ctx" REVIEW_WITHHELD="$(jq -r .review_withheld <<< "$ready")" WITHHELD_FILES="$(jq -r .withheld_files <<< "$ready")" \
+    HEAD_SHA="$(jq -r .head_sha <<< "$ready")" PR_URL="$(jq -r .pr_url <<< "$ready")" BASE_BRANCH="$(jq -r .base_branch <<< "$ready")" \
+    EARLIER_SIGNED_OFF_SHA="$(jq -r .earlier_signed_off_sha <<< "$ready")" EARLIER_SIGNED_OFF_RUN="$(jq -r .earlier_signed_off_run <<< "$ready")" "$@"
+}
+# ws_asks REASON — the check found no earlier sign-off that covers the head, saying REASON on
+# stderr, and the gate asks about the withheld review, as before #4649.
+ws_asks() {
+  assert_exit 0
+  assert_marker pr_ready
+  assert_jq '.review_withheld == "true" and .earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+  assert_stderr_contains "Note: no earlier sign-off of the review-pipeline changes covers head ${head:0:7} ($1"
+  assert_stderr_contains "the gate asks about them."
+  ws_gate
+  assert_exit 0
+  assert_marker ask_person
+  assert_jq ".asked_sign_off == \"true\" and .sign_off_pr == \"7\" and .sign_off_head == \"$head\""
+  assert_prompt_has "PR #7 changes the review pipeline that reviewed it"
+}
+WS_ASKED="pipeline review-acceptance --withheld-review --for-run $WS_RUN2 --pr 7"
+
+case_begin "earlier sign-off: a second preparation after a clean base merge doesn't ask about the withheld review (#4649)"
+ws_case
+ws_clean_merge
+run_ws
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$head\" and .review_withheld == \"true\""
+assert_jq ".earlier_signed_off_sha == \"$signed\" and .earlier_signed_off_run == \"$WS_RUN1\""
+assert_stderr_contains "signed off at ${signed:0:7} in run $WS_RUN1, and that covers head ${head:0:7}"
+assert_eq "$WS_ASKED" "$(cat "$stub/conductor.calls")" "the lookup"
+ws_gate
+assert_exit 0
+assert_no_markers
+assert_jq '.asked_person == "false" and .asked_sign_off == "false" and .merge_gate_prompt == ""'
+assert_jq '.sign_off_pr == "" and .sign_off_head == ""'
+assert_jq ".context == \"No criterion needs a person; the changes to the review pipeline were signed off at ${signed:0:7} in run $WS_RUN1, and only merges of release/0.22.2 came after. Merging without a gate.\""
+# record-prepared records the earlier commit as the sign-off, and the line says where it was given.
+run_record REVIEW_WITHHELD=true ASKED_PERSON=false SIGNED_OFF_SHA="{{signed_off_sha}}" EARLIER_SIGNED_OFF_SHA="$signed" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
+assert_exit 0
+assert_marker prepared
+assert_comment_has "sign-off: yes (given at ${signed:0:7}, run $WS_RUN1)."
+ev=$(sed -n -E 's/^<!-- conductor:prepared-evidence ([^ ]+) -->$/\1/p' "$stub/comment" | jq -Rr '@base64d')
+assert_eq "$signed true" "$(jq -r '"\(.signed_off_sha) \(.review_withheld)"' <<< "$ev")" "the evidence"
+# merge-prepared's recheck takes that sign-off for the head, as any answer at the gate.
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA="$signed"
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+
+case_begin "earlier sign-off: the same head prepared again doesn't ask either, and every result carries the fields (#4649)"
+ws_case
+run_ws
+assert_exit 0
+assert_jq ".earlier_signed_off_sha == \"$signed\""
+ws_gate
+assert_no_markers
+assert_jq ".context == \"No criterion needs a person; the changes to the review pipeline were signed off at ${signed:0:7} in run $WS_RUN1. Merging without a gate.\""
+# Empty without one, so a recheck replaces an earlier step's values; base_merged carries them too.
+new_case
+run_ready
+assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+base_commit base.txt
+run_ready AUTO_REREVIEW=true
+assert_marker base_merged
+assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+
+case_begin "earlier sign-off: it asks after another commit, a base merge with pipeline files changed by hand, a rebase, or a rejection (#4649)"
+ws_case
+commit_file "$repo" more.txt more "a follow-up"
+withheld_review
+run_ws
+ws_asks "the sign-off was given for ${signed:0:7}, and head ${head:0:7} has more than merges of release/0.22.2 since then"
+resolved_case .conductor/agents/review-bar.md both
+ws_conductor
+ws_approve "$signed"
+run_ws
+assert_stderr_contains "changed review-pipeline files by hand (.conductor/agents/review-bar.md)"
+ws_asks "the merge of release/0.22.2 ("
+ws_case
+git commit -q --amend -m "feature: reviewer, reworded"
+git push -q -f origin feature
+withheld_review
+run_ws
+ws_asks "the sign-off was given for ${signed:0:7}, and head ${head:0:7} has more than merges"
+ws_case
+ws_clean_merge
+echo '{"accepted":false,"reason":"the newest answer about the withheld review is a rejection"}' > "$stub/ws.json"
+run_ws
+ws_asks "the newest answer about the withheld review is a rejection"
+
+case_begin "earlier sign-off: it asks when the answer can't be read, and when only a comment on the PR claims an approval (#4649)"
+ws_case
+ws_clean_merge
+touch "$stub/ws_fail"
+run_ws
+ws_asks "looking it up failed: Error: the answer about the withheld review at gate g1 of run r1 can't be read"
+rm -f "$stub/ws_fail"
+for bad in '{"accepted":true,"reason":"","run_id":"01MB16QH6M38SA9PFYAQ6CX6SE"}' '{"accepted":true,"head_sha":"2684e75","run_id":"x"}' 'not json' '[]'; do
+  printf '%s\n' "$bad" > "$stub/ws.json"
+  run_ws
+  assert_exit 0
+  assert_jq '.earlier_signed_off_sha == "" and .earlier_signed_off_run == ""'
+done
+# A comment that says a person approved is text anyone can write: conductor's answer decides.
+rm -f "$stub/ws.json"
+jq -n --arg b "<!-- conductor-gate-answer run=$WS_RUN1 decision=approved note=1 -->
+## verify-and-merge — Approved at the gate
+
+A person approved the merge of \`${signed:0:7}\`, including its changes to the review pipeline." \
+  '[{id: 9, user: {login: "pat", type: "User"}, author_association: "OWNER", created_at: "2026-12-29T12:00:00Z", body: $b}]' > "$stub/comments.json"
+run_ws
+ws_asks "no earlier prepare-merge run asked about the withheld review of this PR"
+
+case_begin "earlier sign-off: an earlier gate that asked only about a criterion doesn't count (#4649)"
+# conductor skips such a gate (review_acceptance's tests), and with no other one it says none asked.
+ws_case
+ws_clean_merge
+rm -f "$stub/ws.json"
+run_ws
+ws_asks "no earlier prepare-merge run asked about the withheld review of this PR"
+assert_eq "$WS_ASKED" "$(cat "$stub/conductor.calls")" "the lookup"
+
+case_begin "earlier sign-off: with a conductor that doesn't know --withheld-review, the run asks as today (#4649)"
+ws_case
+ws_clean_merge
+touch "$stub/ws_old"
+run_ws
+ws_asks "looking it up failed: "
+# Nor is it looked up after the gate, in a dry run, or without a run ID or ask_sign_off.
+rm -f "$stub/ws_old" "$stub/conductor.calls"
+run_ws AFTER_GATE=true SIGNED_OFF_SHA="$signed"
+assert_exit 0
+run_ws WORKFLOW_RUN_ID=
+assert_exit 0
+run_ws ASK_SIGN_OFF=false CONFIRM=true
+assert_exit 0
+run_ws DRY_RUN=true
+[ -f "$stub/conductor.calls" ] && fail "the earlier sign-off was looked up: $(cat "$stub/conductor.calls")"
+
+case_begin "earlier sign-off: with a criterion that needs a person, the gate opens without the withheld review (#4649)"
+ws_case
+ws_clean_merge
+run_ws
+assert_jq ".earlier_signed_off_sha == \"$signed\""
+WS_REPORT=$(report "$(criterion needs_person "first" "look at it")") ws_gate
+assert_exit 0
+assert_marker ask_person
+assert_jq '.asked_sign_off == "false" and .sign_off_pr == "" and .sign_off_head == "" and (.shown_criteria | fromjson == ["first"])'
+assert_prompt_has "1. **Criterion:** first"
+assert_prompt_lacks "review pipeline"
+assert_prompt_lacks "Changed review-pipeline files"
+# confirm opens the plain gate.
+run_ws
+ws_gate CONFIRM=true
+assert_marker ask_person
+assert_jq '.asked_sign_off == "false"'
+assert_prompt_lacks "review pipeline"
+
+case_begin "earlier sign-off: merge-gate records the PR and head it asks a sign-off for, and reads a bad earlier value as none (#4649)"
+SHA=0123456789abcdef0123456789abcdef01234567
+for earlier in "" "{{earlier_signed_off_sha}}" 2684e75 "$SHA "; do
+  run_withheld "$(contexts "$OK_REPORT")" '[".conductor/pipeline.toml"]' EARLIER_SIGNED_OFF_SHA="$earlier" EARLIER_SIGNED_OFF_RUN="$WS_RUN1" BASE_BRANCH=release/x
+  assert_exit 0
+  assert_marker ask_person
+  assert_jq ".asked_sign_off == \"true\" and .sign_off_pr == \"7\" and .sign_off_head == \"$SHA\""
+done
+for run in "" "{{earlier_signed_off_run}}" "a run"; do
+  run_withheld "$(contexts "$OK_REPORT")" '[".conductor/pipeline.toml"]' EARLIER_SIGNED_OFF_SHA="$SHA" EARLIER_SIGNED_OFF_RUN="$run"
+  assert_marker ask_person
+  assert_jq '.asked_sign_off == "true"'
+done
+# A review that isn't withheld records no sign-off and ignores an earlier one.
+run_gate "$(contexts "$(report "$(criterion needs_person "first")")")" HEAD_SHA="$SHA" EARLIER_SIGNED_OFF_SHA="$SHA" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
+assert_marker ask_person
+assert_jq '.asked_sign_off == "false" and .sign_off_pr == "" and .sign_off_head == ""'
+run_gate "$(contexts "$OK_REPORT")" EARLIER_SIGNED_OFF_SHA="$SHA" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
+assert_no_markers
+assert_jq '.context == "No criterion needs a person; merging without a gate."'
+
+case_begin "earlier sign-off: record-prepared keeps a gate's own sign-off, and records none from a bad or unwithheld earlier value (#4649)"
+sync_case
+other=1111111111111111111111111111111111111111
+run_record REVIEW_WITHHELD=true SIGNED_OFF_SHA="$head" EARLIER_SIGNED_OFF_SHA="$other" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
+assert_exit 0
+assert_comment_has "sign-off: yes."
+for e in "REVIEW_WITHHELD=false EARLIER_SIGNED_OFF_SHA=$other EARLIER_SIGNED_OFF_RUN=$WS_RUN1" \
+  "REVIEW_WITHHELD=true EARLIER_SIGNED_OFF_SHA={{earlier_signed_off_sha}} EARLIER_SIGNED_OFF_RUN=$WS_RUN1" \
+  "REVIEW_WITHHELD=true EARLIER_SIGNED_OFF_SHA=$other EARLIER_SIGNED_OFF_RUN="; do
+  rm -f "$stub/comment"
+  # shellcheck disable=SC2086 # one ENV=VAL per word
+  run_record $e
+  assert_exit 0
+  assert_comment_has "sign-off: no."
+done
 
 finish

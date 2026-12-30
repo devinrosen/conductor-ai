@@ -133,6 +133,15 @@
 # covers SIGNED_OFF_SHA and merges of the base on top of it, unless a review-pipeline file was
 # changed by hand in one of them. These refusals must not contain "a person must approve": the
 # queue reads that as a request for `queue approve`.
+# A sign-off from an earlier prepare-merge run (#4649): with ASK_SIGN_OFF=true, not AFTER_GATE and
+# outside a dry run, a withheld review looks for the newest answer about it at the human_review gate
+# of an earlier prepare-merge run of the PR (lib-sign-off.sh's earlier_sign_off, through
+# `conductor pipeline review-acceptance --withheld-review`; the gate's row, never a comment). When it
+# was an approval and it covers the head by the rule above (the same head, or only merges of the
+# base with no review-pipeline file changed by hand), earlier_signed_off_sha and
+# earlier_signed_off_run name it, and merge-gate.sh doesn't ask about the withheld review again.
+# In every other case, including an answer that can't be read and a conductor without the option,
+# they are empty and the gate asks, with a note on stderr saying why.
 # ASK_SIGN_OFF and AFTER_GATE count as false when unset: a base merge can bring in this script
 # while the run still has an older workflow definition. Set to anything but true or false, they
 # fail the run.
@@ -176,7 +185,9 @@
 # ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
 # ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
-# check for them), rereview_since (empty unless needs_rereview or base_conflicts, and empty for a
+# check for them), earlier_signed_off_sha and earlier_signed_off_run (an earlier run's sign-off of
+# the withheld review that covers the head, #4649 above; always present, empty without one, so a
+# recheck replaces an earlier step's values), rereview_since (empty unless needs_rereview or base_conflicts, and empty for a
 # sign-off finding a person answered), rereview_scope (review-pr's scope input: "full" for a
 # sign-off finding a person answered, with base_conflicts or base merges changed by hand after an
 # acceptance or a review with blocking findings "resolution" or "full" as above, otherwise "incremental"), sign_off_findings (the
@@ -216,6 +227,8 @@ source "$(lib_path lib-review-delivery.sh)"
 source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-sign-off.sh
+source "$(lib_path lib-sign-off.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -548,36 +561,27 @@ emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
     --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" \
-    --arg scope "${6:-incremental}" --arg so "$(sign_off_out "$1")" --arg so_id "$(sign_off_id_out "$1")" '
+    --arg scope "${6:-incremental}" --arg so "$(sign_off_out "$1")" --arg so_id "$(sign_off_id_out "$1")" --arg esha "${EARLIER_SIGNED_OFF_SHA}" --arg erun "${EARLIER_SIGNED_OFF_RUN}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
+     earlier_signed_off_sha: $esha, earlier_signed_off_run: $erun,
      pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, rereview_scope: $scope, linked_issues: $issues, required_checks: $req,
      conflict_files: $conflicts, sign_off_findings: $so, sign_off_review_id: $so_id}
     + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-# sign_off_covers_head: after the gate, does the answer given for SIGNED_OFF_SHA cover PR_HEAD?
-# Returns only when it does.
+# sign_off_covers_head: after the gate, does the answer given for SIGNED_OFF_SHA cover PR_HEAD
+# (lib-sign-off.sh's sign_off_gap)? Returns only when it does.
 sign_off_covers_head() {
-  local rc=0 c files again="run verify-and-merge again to be asked"
+  local rc=0 again="run verify-and-merge again to be asked"
   [ -n "${SIGNED_OFF_SHA}" ] \
     || refuse "head ${PR_HEAD:0:7} needs a sign-off for the review pipeline, and nobody was asked to sign that off before the merge; ${again}"
-  [ "${SIGNED_OFF_SHA}" != "${PR_HEAD}" ] || return 0
-  files=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
-    || fail "could not fetch origin/${BASE_BRANCH} to check the head against the sign-off: ${files}"
-  base_merges_since "${SIGNED_OFF_SHA}" "${PR_HEAD}" "${BASE_BRANCH}" || rc=$?
+  sign_off_gap "${SIGNED_OFF_SHA}" "${PR_HEAD}" "${BASE_BRANCH}" || rc=$?
   case "${rc}" in
     0) ;;
-    1 | 2) refuse "the sign-off was given for ${SIGNED_OFF_SHA:0:7}, and head ${PR_HEAD:0:7} has more than merges of ${BASE_BRANCH} since then; ${again}" ;;
-    *) fail "could not list commits ${SIGNED_OFF_SHA:0:7}..${PR_HEAD:0:7}: ${BASE_MERGE_ERROR}" ;;
+    2) fail "${SIGN_OFF_GAP}" ;;
+    *) refuse "${SIGN_OFF_GAP}; ${again}" ;;
   esac
-  for c in ${BASE_MERGES}; do
-    hand_changed_files "${c}" \
-      || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}), so the sign-off for ${SIGNED_OFF_SHA:0:7} may not cover it; ${again}"
-    files=$(printf '%s\n' "${HAND_CHANGED_FILES}" | review_pipeline_files_in_range "${c}^1" "${c}" | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
-    [ -z "${files}" ] \
-      || refuse "the merge of ${BASE_BRANCH} (${c:0:7}) changed review-pipeline files by hand (${files}), which the sign-off for ${SIGNED_OFF_SHA:0:7} doesn't cover; ${again}"
-  done
 }
 PR_URL=""
 SIGN_OFF_FINDINGS="[]"
@@ -973,6 +977,8 @@ fi
 if is_true "${REVIEW_WITHHELD}" && is_true "${AFTER_GATE}"; then
   sign_off_covers_head
 fi
+# An earlier prepare-merge run's sign-off that still covers the head (#4649, header).
+is_true "${AFTER_GATE}" || earlier_sign_off
 if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   # GitHub says it conflicts, yet there is nothing to merge: refuse as before.
   [ -z "${GH_CONFLICT}" ] || refuse "${GH_CONFLICT_MSG}"
@@ -1082,9 +1088,9 @@ jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
   --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" \
   --arg rerun "${CI_RERUN_CONTEXT:+ ${CI_RERUN_CONTEXT}.}" \
-  --arg so "$(sign_off_out pr_ready)" --arg so_id "$(sign_off_id_out pr_ready)" '
+  --arg so "$(sign_off_out pr_ready)" --arg so_id "$(sign_off_id_out pr_ready)" --arg esha "${EARLIER_SIGNED_OFF_SHA}" --arg erun "${EARLIER_SIGNED_OFF_RUN}" '
   {markers: ["pr_ready"], rereview_since: "", rereview_scope: "incremental", base_deferred: $deferred,
-   pr_url: $url, review_withheld: $withheld, withheld_files: $files,
+   pr_url: $url, review_withheld: $withheld, withheld_files: $files, earlier_signed_off_sha: $esha, earlier_signed_off_run: $erun,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).\($rerun)",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,
    conflict_files: "", sign_off_findings: $so, sign_off_review_id: $so_id}
