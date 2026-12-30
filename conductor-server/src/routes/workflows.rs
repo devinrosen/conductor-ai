@@ -244,6 +244,7 @@ pub struct WorkflowRunResponse {
     estimated_remaining_ms: Option<i64>,
     /// Confidence level for the remaining-time estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     estimate_confidence: Option<conductor_core::workflow::Confidence>,
     /// Lower bound (p25) of `estimated_remaining_ms`, covering the same steps.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -547,6 +547,7 @@ dependencies = [
  "reqwest",
  "runkon-http",
  "runkon-ops",
+ "runkon-test-support",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2835,7 +2836,7 @@ dependencies = [
 [[package]]
 name = "runkon-anthropic"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2849,7 +2850,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "libc",
@@ -2871,7 +2872,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow-executors"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2885,7 +2886,7 @@ dependencies = [
 [[package]]
 name = "runkon-google"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2899,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "runkon-http"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "axum",
  "chrono",
@@ -2919,7 +2920,7 @@ dependencies = [
 [[package]]
 name = "runkon-notify"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "serde",
  "serde_json",
@@ -2931,7 +2932,7 @@ dependencies = [
 [[package]]
 name = "runkon-ops"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2947,7 +2948,7 @@ dependencies = [
 [[package]]
 name = "runkon-pool"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2960,7 +2961,7 @@ dependencies = [
 [[package]]
 name = "runkon-queue"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2977,7 +2978,7 @@ dependencies = [
 [[package]]
 name = "runkon-runtimes"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "libc",
  "serde",
@@ -2990,7 +2991,7 @@ dependencies = [
 [[package]]
 name = "runkon-sql-check"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "regex-lite",
  "rusqlite",
@@ -3003,7 +3004,7 @@ dependencies = [
 [[package]]
 name = "runkon-stats"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -3017,12 +3018,14 @@ dependencies = [
 [[package]]
 name = "runkon-test-support"
 version = "0.28.1-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#7e2d0397a80c9d803f15307d433ac3993c2166d2"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.29.0-alpha#b21719fdd4d6e526a240de7bff0c998c3a287559"
 dependencies = [
  "chrono",
  "libc",
  "runkon-sql-check",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

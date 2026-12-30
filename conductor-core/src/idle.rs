@@ -140,6 +140,7 @@ pub struct IdleStatus {
     pub since: Option<String>,
     /// Why conductor is idle now. It can change inside a spell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub reason: Option<IdleReason>,
     /// The notification's title, as the `conductor.idle` hook event's.
     #[serde(default, skip_serializing_if = "Option::is_none")]

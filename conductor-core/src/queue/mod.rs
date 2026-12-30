@@ -2203,6 +2203,7 @@ pub struct QueueStatusItem {
     /// (#4473): `in_agent_hands`, `until`, `left_by_agent` and `reason`. Only `queue status
     /// --json` and `conductor_queue_status` set it, for an item with a request; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub agent_handling: Option<watch::AgentHandling>,
     /// Whether an agent may answer the item's request now, and why not (#4514): `allowed`,
     /// `kinds` and `reason`. A waiting gate is checked as its answer (the same value is in
@@ -2213,6 +2214,7 @@ pub struct QueueStatusItem {
     /// status --json` and `conductor_queue_status` set it (each item of `queue wait --json` has
     /// it too); absent otherwise, and from `GET /api/queue`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub agent_may: Option<watch::AgentMay>,
 }
 
@@ -2276,6 +2278,7 @@ pub struct QueueStatusGate {
     /// Whether an agent may answer the gate now, and why not (#4514): see the item's
     /// `agent_may`. Absent where the item's is.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub agent_may: Option<watch::AgentMay>,
 }
 
