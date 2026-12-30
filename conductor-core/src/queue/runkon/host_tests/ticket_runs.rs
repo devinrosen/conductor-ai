@@ -896,14 +896,34 @@ fn the_readers_and_the_host_name_the_same_pool() {
     assign(&f.conn, &f.config.queue, &request, f.now.get()).unwrap();
 
     let mut of_the_ticket_run = Vec::new();
+    let items: Vec<_> = f
+        .store
+        .list()
+        .unwrap()
+        .iter()
+        .map(|stored| stored.decode::<ConductorItem>().unwrap())
+        .collect();
+    // What the status reads of all its items at once names the same pools (#4666).
+    let listed = &mut crate::queue::runkon::host::PoolFacts::read(
+        &f.conn,
+        &items.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
     for stored in f.store.list().unwrap() {
         let item = stored.decode::<ConductorItem>().unwrap();
         let read = stored.decode::<StoredPayload>().unwrap();
         for name in &item.phases {
             let phase = f.host.phases().get(name).unwrap();
             let pool = f.host.pool(&item, phase).unwrap();
-            let shown = shown_pool(&f.conn, &f.config, &read, phase, f.now.get());
+            let alone = &mut Default::default();
+            let shown = shown_pool(&f.conn, &f.config, alone, &read, phase, f.now.get());
             assert_eq!(shown, pool, "{name} of item {}", item.id);
+            let shown = shown_pool(&f.conn, &f.config, listed, &read, phase, f.now.get());
+            assert_eq!(
+                shown, pool,
+                "{name} of item {} with the list's facts",
+                item.id
+            );
             if name.as_str() == RUN_PHASE {
                 of_the_ticket_run.push(pool);
             }

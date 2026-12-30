@@ -383,3 +383,38 @@ fn the_watch_reads_the_log_at_most_once_a_second() {
     assert_eq!(watch.poll_with(start, &mut tree), None, "too soon");
     assert!(watch.poll_with(start + POLL_INTERVAL, &mut tree).is_some());
 }
+
+/// The signs of many trees, read at once (#4666), are those of each tree on its own: a run in two
+/// trees gives its signs to both, and no roots read nothing.
+#[test]
+fn the_signs_of_many_trees_are_those_of_each_tree() {
+    let conn = create_test_conn();
+    for run in ["first", "second", "shared", "bare"] {
+        insert_test_wf_run(&conn, run, "ticket-to-pr", "running", None);
+    }
+    link_child(&conn, "first", "shared");
+    let own = seen_on("first", "implement", 0, "step-a");
+    let of_shared = seen_on("shared", "review", 0, "step-b");
+    let of_second = seen_on("second", "implement", 0, "step-c");
+    for seen in [&own, &of_shared, &of_second] {
+        assert!(record(&conn, seen).unwrap());
+    }
+
+    let trees = signs_of_run_trees(&conn, &["first", "second", "shared", "bare"]).unwrap();
+    for root in ["first", "second", "shared"] {
+        assert_eq!(
+            trees[root],
+            signs_of_run_tree(&conn, root).unwrap(),
+            "{root}"
+        );
+    }
+    assert_eq!(trees["shared"], std::slice::from_ref(&of_shared));
+    assert_eq!(trees["first"].len(), 2);
+    assert!(!trees.contains_key("bare"));
+    assert!(signs_of_run_tree(&conn, "bare").unwrap().is_empty());
+
+    let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let none = crate::db::with_statement_sink(&sink, || signs_of_run_trees(&conn, &[]).unwrap());
+    assert!(none.is_empty());
+    assert_eq!(sink.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

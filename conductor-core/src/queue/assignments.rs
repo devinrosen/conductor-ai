@@ -440,7 +440,7 @@ fn has_ended(until: Option<&str>, now: DateTime<Utc>) -> bool {
 
 /// The assignments of all three sources at `now`, also those that another of the same workflow
 /// and repo wins over.
-fn every_source(
+pub(crate) fn every_source(
     conn: &Connection,
     config: &QueueConfig,
     now: DateTime<Utc>,
@@ -493,7 +493,14 @@ pub fn resolve(
     ))
 }
 
-fn winner(all: Vec<Assignment>, workflow: &str, repo: Option<&str>, runs: Runs) -> Assignment {
+/// Of `all` ([`every_source`]), the assignment [`resolve`] gives for a run of `workflow` in the
+/// repo with slug `repo`.
+pub(crate) fn winner(
+    all: Vec<Assignment>,
+    workflow: &str,
+    repo: Option<&str>,
+    runs: Runs,
+) -> Assignment {
     all.into_iter()
         .filter(|a| a.covers(workflow, repo, runs))
         .max_by_key(|a| (a.specificity(), a.source))

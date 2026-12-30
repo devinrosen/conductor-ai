@@ -817,7 +817,7 @@ pub struct RowFacts {
 /// start. Times have runkon's precision, whole microseconds.
 pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
     let payload = &item.payload;
-    let state = state_of(item, &facts)?;
+    let state = state_of(item, facts.blocked)?;
     let label = format!("{}#{}", facts.names.repo_slug, facts.names.ticket_source_id);
     let after = AfterLabel {
         other: facts.after_label.as_deref(),
@@ -990,8 +990,16 @@ pub(in crate::queue) fn to_view(item: &RunkonItem, facts: RowFacts) -> Result<Qu
     Ok(view)
 }
 
-/// The stored state of `item`. An error for a phase conductor doesn't have.
-fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
+/// The state of `item` as its row shows it, before the ready check settles a `pending` one
+/// ([`from_runkon`]'s): it needs nothing from outside the store. An error for a phase conductor
+/// doesn't have.
+pub(in crate::queue) fn stored_state(item: &RunkonItem) -> Result<QueueState> {
+    state_of(item, !item.payload.unblocked)
+}
+
+/// The stored state of `item`, `blocked` when a ticket that blocks it isn't done. An error for a
+/// phase conductor doesn't have.
+fn state_of(item: &RunkonItem, blocked: bool) -> Result<QueueState> {
     let payload = &item.payload;
     if item.park.is_some()
         || payload.waits_behind.is_some()
@@ -1000,7 +1008,7 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
     {
         return Ok(QueueState::Parked);
     }
-    let awaits_start = if waits_for_retry(item) || facts.blocked {
+    let awaits_start = if waits_for_retry(item) || blocked {
         QueueState::Pending
     } else {
         QueueState::Ready

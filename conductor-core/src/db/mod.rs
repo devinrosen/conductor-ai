@@ -128,7 +128,8 @@ pub(crate) fn open_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
 /// rusqlite has one profile slot per connection, so the recorder, installed last, chains to the
 /// statement count's callback, which chains to the trace's; it does nothing in a build without `test-helpers`. The open paths below install the
 /// trace right after opening, so that it sees the migrations, and only the recorder after them, so
-/// that their SQL isn't recorded.
+/// that their SQL isn't recorded. Only the test helpers open such connections.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn install_profilers(conn: &mut Connection) {
     trace::install(conn);
     record::install(conn);
