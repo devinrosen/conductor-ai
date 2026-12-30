@@ -150,16 +150,15 @@ impl Fixes {
                 ))
             }
         };
-        let mut written = None;
-        let longest = match part("longest")? {
+        let (longest, written) = match part("longest")? {
             toml::Value::String(text) => {
-                written = Some(text.as_str());
-                parse_duration(text).ok_or_else(|| {
+                let longest = parse_duration(text).ok_or_else(|| {
                     format!(
                         "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", \
                          not \"{text}\""
                     )
-                })?
+                })?;
+                (longest, Some(text.as_str()))
             }
             other => {
                 return Err(format!(
