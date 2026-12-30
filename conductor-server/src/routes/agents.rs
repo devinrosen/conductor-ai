@@ -14,7 +14,7 @@ use conductor_core::queue::{ActionRecord, QueueActionKind};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
-use crate::routes::workflows::effective_runs_limit;
+use crate::routes::paging::Page;
 use crate::state::AppState;
 
 // ── Agent runs ────────────────────────────────────────────────────────
@@ -58,16 +58,10 @@ pub async fn list_all_agent_runs(
         })
         .transpose()?;
 
+    let page = Page::from_query(params.limit, params.offset);
     let db = state.db.lock().await;
     let mgr = AgentManager::new(&db);
-    let runs = mgr.list_agent_runs(
-        None,
-        None,
-        status.as_ref(),
-        effective_runs_limit(params.limit),
-        params.offset.unwrap_or(0),
-        false,
-    )?;
+    let runs = mgr.list_agent_runs(None, None, status.as_ref(), page.limit, page.offset, false)?;
     Ok(Json(runs))
 }
 

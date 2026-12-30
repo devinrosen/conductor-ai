@@ -28,6 +28,7 @@ use conductor_core::workflow::{
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
 use crate::notify::{fire_workflow_notification, NotificationCtx, WorkflowNotificationArgs};
+use crate::routes::paging::Page;
 use crate::state::AppState;
 
 /// The status a finished run is announced with: `completed`, `stopped` for a run that
@@ -478,17 +479,6 @@ fn applied_filters_header(
     )])
 }
 
-/// The number of runs a run list answers when it isn't given a `limit`.
-pub(crate) const DEFAULT_RUNS_LIMIT: usize = 50;
-/// The most runs a run list answers, whatever its `limit`.
-pub(crate) const MAX_RUNS_LIMIT: usize = 500;
-
-/// A run list's `limit`: [`DEFAULT_RUNS_LIMIT`] when none is given, otherwise clamped to
-/// 1..=[`MAX_RUNS_LIMIT`].
-pub(crate) fn effective_runs_limit(limit: Option<usize>) -> usize {
-    limit.unwrap_or(DEFAULT_RUNS_LIMIT).clamp(1, MAX_RUNS_LIMIT)
-}
-
 /// Resolve `include_inactive`: an explicit value wins; naming a worktree or asking
 /// only for terminal statuses (run history) includes runs on inactive worktrees.
 fn default_include_inactive(
@@ -610,6 +600,7 @@ fn list_runs_page(
     let top_level_only = params.top_level_only.unwrap_or(false);
     let exclude_dismissed = params.exclude_dismissed.unwrap_or(false);
     let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
+    let page = Page::from_query(params.limit, params.offset);
     let runs = conductor_core::workflow::list_workflow_runs_page(
         db,
         &conductor_core::workflow::WorkflowRunListFilter {
@@ -621,8 +612,8 @@ fn list_runs_page(
             include_inactive,
             include_dry_run: params.include_dry_run.unwrap_or(false),
             top_level_only,
-            limit: effective_runs_limit(params.limit),
-            offset: params.offset.unwrap_or(0),
+            limit: page.limit,
+            offset: page.offset,
             exclude_dismissed,
         },
     )?;
@@ -1614,14 +1605,6 @@ mod tests {
             .iter()
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect()
-    }
-
-    #[test]
-    fn runs_limit_default_and_clamp() {
-        assert_eq!(effective_runs_limit(None), 50);
-        assert_eq!(effective_runs_limit(Some(10_000)), 500);
-        assert_eq!(effective_runs_limit(Some(0)), 1);
-        assert_eq!(effective_runs_limit(Some(20)), 20);
     }
 
     #[test]

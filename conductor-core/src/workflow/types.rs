@@ -169,60 +169,82 @@ impl BlockedOn {
     }
 }
 
+// The run as `/api` shows it, and the run as a list shows it (#4496): one macro writes the
+// fields they share and the copy from a `WorkflowRun` once. Each view names only the fields
+// between `error` and `parent_workflow_run_id` that set it apart, and how to fill them.
+macro_rules! api_run_view {
+    (
+        $(#[$meta:meta])*
+        $name:ident, |$run:ident| { $($prelude:tt)* }
+        { $($(#[$fmeta:meta])* $field:ident : $ty:ty = $init:expr),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Serialize)]
+        pub struct $name {
+            pub id: String,
+            pub workflow_name: String,
+            pub parent_run_id: String,
+            pub status: WorkflowRunStatus,
+            pub dry_run: bool,
+            pub trigger: String,
+            pub started_at: String,
+            pub ended_at: Option<String>,
+            pub result_summary: Option<String>,
+            /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+            /// stopped.
+            ///
+            /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
+            pub error: Option<String>,
+            $($(#[$fmeta])* pub $field: $ty,)*
+            pub parent_workflow_run_id: Option<String>,
+            pub iteration: i64,
+            pub blocked_on: Option<BlockedOn>,
+            pub workflow_title: Option<String>,
+            pub total_duration_ms: Option<i64>,
+            pub dismissed: bool,
+        }
+
+        impl From<&WorkflowRun> for $name {
+            fn from($run: &WorkflowRun) -> Self {
+                $($prelude)*
+                Self {
+                    id: $run.id.clone(),
+                    workflow_name: $run.workflow_name.clone(),
+                    parent_run_id: $run.parent_run_id.clone(),
+                    status: $run.status.clone(),
+                    dry_run: $run.dry_run,
+                    trigger: $run.trigger.clone(),
+                    started_at: $run.started_at.clone(),
+                    ended_at: $run.ended_at.clone(),
+                    result_summary: $run.result_summary.clone(),
+                    error: $run.error.clone(),
+                    $($field: $init,)*
+                    parent_workflow_run_id: $run.parent_workflow_run_id.clone(),
+                    iteration: $run.iteration,
+                    blocked_on: $run
+                        .waiting_on
+                        .as_ref()
+                        .and_then(BlockedOn::from_waiting_on),
+                    workflow_title: $run.workflow_title.clone(),
+                    total_duration_ms: $run.total_duration_ms,
+                    dismissed: $run.dismissed,
+                }
+            }
+        }
+    };
+}
+
 // A run as `/api` shows it: runkon 0.15's `WorkflowRun`, with `blocked_on` in the old shape
 // in place of runkon's `waiting_on` (#3982). Its schema keeps the name `WorkflowRun` and
 // runkon 0.15's doc comments, so docs/api/ is unchanged.
-/// A workflow run record from the database.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "openapi", schema(as = WorkflowRun))]
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiWorkflowRun {
-    pub id: String,
-    pub workflow_name: String,
-    pub parent_run_id: String,
-    pub status: WorkflowRunStatus,
-    pub dry_run: bool,
-    pub trigger: String,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub result_summary: Option<String>,
-    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
-    /// stopped.
-    ///
-    /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
-    pub error: Option<String>,
-    pub definition_snapshot: Option<String>,
-    pub inputs: HashMap<String, String>,
-    pub parent_workflow_run_id: Option<String>,
-    pub iteration: i64,
-    pub blocked_on: Option<BlockedOn>,
-    pub workflow_title: Option<String>,
-    pub total_duration_ms: Option<i64>,
-    pub dismissed: bool,
-}
-
-impl From<&WorkflowRun> for ApiWorkflowRun {
-    fn from(run: &WorkflowRun) -> Self {
-        Self {
-            id: run.id.clone(),
-            workflow_name: run.workflow_name.clone(),
-            parent_run_id: run.parent_run_id.clone(),
-            status: run.status.clone(),
-            dry_run: run.dry_run,
-            trigger: run.trigger.clone(),
-            started_at: run.started_at.clone(),
-            ended_at: run.ended_at.clone(),
-            result_summary: run.result_summary.clone(),
-            error: run.error.clone(),
-            definition_snapshot: run.definition_snapshot.clone(),
-            inputs: run.inputs.clone(),
-            parent_workflow_run_id: run.parent_workflow_run_id.clone(),
-            iteration: run.iteration,
-            blocked_on: run.waiting_on.as_ref().and_then(BlockedOn::from_waiting_on),
-            workflow_title: run.workflow_title.clone(),
-            total_duration_ms: run.total_duration_ms,
-            dismissed: run.dismissed,
-        }
+api_run_view! {
+    /// A workflow run record from the database.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[cfg_attr(feature = "openapi", schema(as = WorkflowRun))]
+    ApiWorkflowRun, |run| {}
+    {
+        definition_snapshot: Option<String> = run.definition_snapshot.clone(),
+        inputs: HashMap<String, String> = run.inputs.clone(),
     }
 }
 
@@ -236,70 +258,31 @@ fn serialize_api_run<S: serde::Serializer>(
 /// The longest input value, in characters (not bytes), that a run list sends in `inputs` (#4496).
 pub const LISTED_INPUT_MAX_CHARS: usize = 1000;
 
-/// A workflow run as a run list shows it: without `definition_snapshot`, and without the inputs
-/// longer than 1,000 characters, which `inputs_left_out` names. `GET /api/workflows/runs/{id}`
-/// has both in full.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "openapi", schema(as = ListedWorkflowRun))]
-#[derive(Debug, Clone, Serialize)]
-pub struct ApiListedWorkflowRun {
-    pub id: String,
-    pub workflow_name: String,
-    pub parent_run_id: String,
-    pub status: WorkflowRunStatus,
-    pub dry_run: bool,
-    pub trigger: String,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub result_summary: Option<String>,
-    /// Why the run failed, or, for a `stopped` run, the reason it stopped.
-    pub error: Option<String>,
-    /// Every input of at most 1,000 characters; the longer ones are named in `inputs_left_out`.
-    pub inputs: HashMap<String, String>,
-    /// The names of the inputs left out of `inputs` because they are longer than 1,000
-    /// characters, sorted. Empty when none was. `GET /api/workflows/runs/{id}` has them.
-    pub inputs_left_out: Vec<String>,
-    pub parent_workflow_run_id: Option<String>,
-    pub iteration: i64,
-    pub blocked_on: Option<BlockedOn>,
-    pub workflow_title: Option<String>,
-    pub total_duration_ms: Option<i64>,
-    pub dismissed: bool,
-}
-
-impl From<&WorkflowRun> for ApiListedWorkflowRun {
-    fn from(run: &WorkflowRun) -> Self {
+api_run_view! {
+    /// A workflow run as a run list shows it: without `definition_snapshot`, and without the
+    /// inputs longer than 1,000 characters, which `inputs_left_out` names.
+    /// `GET /api/workflows/runs/{id}` has both in full.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[cfg_attr(feature = "openapi", schema(as = ListedWorkflowRun))]
+    ApiListedWorkflowRun, |run| {
         let (long, short): (Vec<_>, Vec<_>) = run
             .inputs
             .iter()
             .partition(|(_, value)| value.chars().count() > LISTED_INPUT_MAX_CHARS);
-        let inputs = short
+        let mut left_out: Vec<String> = long.into_iter().map(|(name, _)| name.clone()).collect();
+        left_out.sort();
+        let kept: HashMap<String, String> = short
             .into_iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        let mut inputs_left_out: Vec<String> =
-            long.into_iter().map(|(name, _)| name.clone()).collect();
-        inputs_left_out.sort();
-        Self {
-            id: run.id.clone(),
-            workflow_name: run.workflow_name.clone(),
-            parent_run_id: run.parent_run_id.clone(),
-            status: run.status.clone(),
-            dry_run: run.dry_run,
-            trigger: run.trigger.clone(),
-            started_at: run.started_at.clone(),
-            ended_at: run.ended_at.clone(),
-            result_summary: run.result_summary.clone(),
-            error: run.error.clone(),
-            inputs,
-            inputs_left_out,
-            parent_workflow_run_id: run.parent_workflow_run_id.clone(),
-            iteration: run.iteration,
-            blocked_on: run.waiting_on.as_ref().and_then(BlockedOn::from_waiting_on),
-            workflow_title: run.workflow_title.clone(),
-            total_duration_ms: run.total_duration_ms,
-            dismissed: run.dismissed,
-        }
+    }
+    {
+        /// Every input of at most 1,000 characters; the longer ones are named in
+        /// `inputs_left_out`.
+        inputs: HashMap<String, String> = kept,
+        /// The names of the inputs left out of `inputs` because they are longer than 1,000
+        /// characters, sorted. Empty when none was. `GET /api/workflows/runs/{id}` has them.
+        inputs_left_out: Vec<String> = left_out,
     }
 }
 
