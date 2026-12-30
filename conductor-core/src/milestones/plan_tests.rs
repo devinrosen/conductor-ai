@@ -409,7 +409,7 @@ fn a_milestone_of_a_repo_never_synced_is_not_known_yet() {
         title: None,
     };
     let uses = planned(&plan, "my-app", 1);
-    assert_eq!(uses.after, [unknown.clone()]);
+    assert_eq!(uses.after, std::slice::from_ref(&unknown));
     assert_eq!(
         uses.state,
         PlanState::Waits {
