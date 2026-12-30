@@ -878,7 +878,8 @@ assert_stdout_not_contains "would report: restart the conductor server"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 grep -qxF "systemctl --user show conductor-server.service -p MainPID,KillMode" "$CALLS.probe" \
   || fail "no systemctl --user show: $(cat "$CALLS.probe")"
-if grep "^systemctl" "$CALLS.probe" | grep -qv "^systemctl --user show "; then
+other_systemctl=$(grep -v "^systemctl --user show " "$CALLS.probe" | grep "^systemctl" || true)
+if [ -n "$other_systemctl" ]; then
   fail "dry run called another systemctl command: $(cat "$CALLS.probe")"
 fi
 end_unit_case
