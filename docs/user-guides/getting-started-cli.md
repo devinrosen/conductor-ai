@@ -329,6 +329,19 @@ To add it to another status line, join the two in the `statusLine` setting of `~
 
 `--no-color`, or `NO_COLOR` in the environment, prints the line without colors.
 
+
+## The plan of the milestones
+
+`conductor plan` lists the open milestones of each GitHub repo in the owner's order, which comes from `After: https://github.com/<owner>/<repo>/milestone/<number>` lines in the milestones' descriptions ([Naming a milestone](../milestones.md#naming-a-milestone)). Each line has the milestone's number, its title, how many of its tickets are closed out of all (umbrellas not counted) and its state: `running` (a ticket of it is in this machine's queue), `done` (all its tickets are closed), `waits for …` (the milestones it comes after that are still open, and the open blockers of its tickets outside it) or `ready`. Milestones with no order come last, under `no order given:`, by number.
+
+```bash
+conductor plan
+conductor plan --repo my-repo   # repeat --repo for more repos
+conductor plan --json           # the answer of the conductor_plan MCP tool
+```
+
+It reads only what the milestone sync stored and never asks GitHub. Each repo's line says how old its data is and why its last sync failed; when the data is older than 5 minutes, or the repo was never synced, it asks the API server for a sync and says `new sync requested`. Lines it can't follow, such as a circle or a title in place of an address, are warnings on stderr, and the command still exits 0.
+
 ## Resuming failed runs
 
 ```bash
