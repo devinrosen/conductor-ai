@@ -78,6 +78,43 @@ fn a_start_over_forgets_the_run() {
     assert_eq!(view(&conn, &id).workflow_run_id, None);
 }
 
+/// The run a retry resumes keeps its stored copy: a resume never records it again, so without the
+/// copy the item would forget it once it leaves the `run` phase (#4664).
+#[test]
+fn a_resume_keeps_the_runs_copy() {
+    let conn = create_test_conn();
+    let id = failed(&conn, ParkedFrom::Run);
+    insert_test_worktree(&conn, "w1", "r1", "one", "/tmp/one");
+    insert_test_wf_run(&conn, "run1", "ticket-to-pr", "failed", None);
+    let at = "2026-01-01T00:00:01Z";
+    insert_test_wf_step(
+        &conn,
+        "s1",
+        "run1",
+        "verify",
+        "actor",
+        "failed",
+        0,
+        at,
+        None,
+        Some("boom"),
+    );
+    edit_item(&conn, &id, |item| {
+        item.workflow_run_id = Some("run1".into());
+        item.worktree_id = Some("w1".into());
+    })
+    .unwrap();
+
+    let resume = RetryOption::ResumeFrom {
+        run_id: "run1".into(),
+        step: Some("verify".into()),
+    };
+    let queue = retried(conn, &id, Some(resume));
+    let conn = lock(&queue.conn);
+    assert_eq!(stored(&conn, &id).payload.runs.run.as_deref(), Some("run1"));
+    assert_eq!(view(&conn, &id).workflow_run_id.as_deref(), Some("run1"));
+}
+
 #[test]
 fn a_resume_without_a_step_takes_the_failed_one() {
     let conn = create_test_conn();
