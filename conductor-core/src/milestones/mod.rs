@@ -39,8 +39,8 @@ use crate::github_deps::RepoRef;
 use crate::issue_source::{IssueSource, IssueSourceManager};
 use crate::ticket_source::TicketSource;
 pub use plan::{
-    parse_after_lines, parse_milestone_address, plan, AfterLine, MilestoneRef, Plan,
-    PlanState, PlanWarning, PlannedMilestone, RepoPlan, TicketCount, WaitsFor,
+    parse_after_lines, parse_milestone_address, plan, AfterLine, MilestoneRef, Plan, PlanState,
+    PlanWarning, PlannedMilestone, RepoPlan, TicketCount, WaitsFor,
 };
 use store::{Contents, RepoRow, StoredBlocker, StoredTicket, SyncRow};
 
@@ -212,7 +212,10 @@ pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
     let tx = conn.unchecked_transaction()?;
     let known = KnownRepos::read(&tx)?;
     let repos = read_milestones(&tx, &known)?;
-    let repos = repos.into_iter().map(|(_, milestones)| milestones).collect();
+    let repos = repos
+        .into_iter()
+        .map(|(_, milestones)| milestones)
+        .collect();
     Ok(MilestoneList { repos })
 }
 

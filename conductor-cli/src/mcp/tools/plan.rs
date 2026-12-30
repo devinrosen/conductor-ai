@@ -13,9 +13,14 @@ pub(super) fn tool_plan(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let repos = list_arg!(args, "repo");
-    let plan = plan(&conductor.conn, &conductor.config, &repos, chrono::Utc::now())
-        .map_err(|e| e.to_string())
-        .and_then(|p| serde_json::to_string_pretty(&p).map_err(|e| e.to_string()));
+    let plan = plan(
+        &conductor.conn,
+        &conductor.config,
+        &repos,
+        chrono::Utc::now(),
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|p| serde_json::to_string_pretty(&p).map_err(|e| e.to_string()));
     match plan {
         Ok(t) => tool_ok(t),
         Err(e) => tool_err(e),
@@ -62,18 +67,22 @@ mod tests {
                 SeedMilestone::new("me/my-app", 12, "Keys and roles", Some(&after(11))),
                 SeedMilestone::new("me/my-app", 9, "Old ideas", Some("After: 1.5.0")),
             ],
-            &[SeedTicket::new(52, 12, S::Open)
-                .blocked_by(SeedBlocker::new("me/my-lib", 18, S::Open))],
+            &[
+                SeedTicket::new(52, 12, S::Open).blocked_by(SeedBlocker::new(
+                    "me/my-lib",
+                    18,
+                    S::Open,
+                )),
+            ],
             synced,
         );
         store_failed(conn, "r1", "HTTP 502", synced);
 
         let got = tool_json(&conductor, json!({}));
         // The plan's own JSON.
-        let mut want = serde_json::to_value(
-            plan(conn, &conductor.config, &[], chrono::Utc::now()).unwrap(),
-        )
-        .unwrap();
+        let mut want =
+            serde_json::to_value(plan(conn, &conductor.config, &[], chrono::Utc::now()).unwrap())
+                .unwrap();
         assert_eq!(got, want);
         // In the ticket's shape.
         let synced_at = got["repos"][0]["synced_at"].clone();

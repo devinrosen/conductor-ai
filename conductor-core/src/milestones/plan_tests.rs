@@ -105,7 +105,8 @@ fn address(github: &str, number: u64) -> AfterLine {
 
 #[test]
 fn one_after_line_is_read() {
-    let lines = parse_after_lines("Faster lists.\n\nAfter: https://github.com/me/my-app/milestone/12");
+    let lines =
+        parse_after_lines("Faster lists.\n\nAfter: https://github.com/me/my-app/milestone/12");
     assert_eq!(lines, [address("me/my-app", 12)]);
 }
 
@@ -255,7 +256,12 @@ fn a_line_to_another_repo_orders_across_repos() {
     );
     sync_lib(
         &conn,
-        &[milestone("me/my-lib", 2, "Pool types", &[after("me/my-app", 5)])],
+        &[milestone(
+            "me/my-lib",
+            2,
+            "Pool types",
+            &[after("me/my-app", 5)],
+        )],
         &[],
     );
     let plan = run(&conn);
@@ -391,7 +397,11 @@ fn milestones_with_no_line_come_last_by_number() {
 #[test]
 fn a_milestone_of_a_repo_never_synced_is_not_known_yet() {
     let conn = db();
-    sync_app(&conn, &[app(1, "Uses pools", &[after("me/my-lib", 4)])], &[]);
+    sync_app(
+        &conn,
+        &[app(1, "Uses pools", &[after("me/my-lib", 4)])],
+        &[],
+    );
     let plan = run(&conn);
     let unknown = MilestoneRef {
         repo: "my-lib".to_string(),
@@ -497,8 +507,7 @@ fn a_milestone_waits_for_the_ones_it_comes_after_then_its_tickets_blockers() {
             SeedTicket::new(54, 14, S::Open)
                 .umbrella()
                 .blocked_by(SeedBlocker::new("me/my-lib", 21, S::Open)),
-            SeedTicket::new(55, 14, S::Done)
-                .blocked_by(SeedBlocker::new("me/my-lib", 22, S::Open)),
+            SeedTicket::new(55, 14, S::Done).blocked_by(SeedBlocker::new("me/my-lib", 22, S::Open)),
             SeedTicket::new(60, 12, S::Open),
         ],
     );
@@ -557,8 +566,7 @@ fn running_wins_over_done_and_waits_and_done_wins_over_waits() {
         ],
         &[
             SeedTicket::new(10, 1, S::Open),
-            SeedTicket::new(20, 2, S::Open)
-                .blocked_by(SeedBlocker::new("me/my-lib", 18, S::Open)),
+            SeedTicket::new(20, 2, S::Open).blocked_by(SeedBlocker::new("me/my-lib", 18, S::Open)),
             SeedTicket::new(30, 3, S::Done),
             SeedTicket::new(40, 4, S::Done),
         ],

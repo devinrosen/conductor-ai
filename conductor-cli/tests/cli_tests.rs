@@ -8777,7 +8777,11 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
         "r-app",
         "me/my-app",
         &[
-            app(9, "Old ideas", Some("Ideas for later.\nAfter: 1.5.0".to_string())),
+            app(
+                9,
+                "Old ideas",
+                Some("Ideas for later.\nAfter: 1.5.0".to_string()),
+            ),
             app(11, "1.4.1", None),
             app(12, "Keys and roles", Some(after("my-app", 11))),
             app(
@@ -8956,7 +8960,11 @@ fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
     )
     .unwrap();
     assert_eq!(requested, ["r-app", "r-docs"]);
-    assert!(!marker.exists(), "gh ran: {:?}", std::fs::read_to_string(&marker));
+    assert!(
+        !marker.exists(),
+        "gh ran: {:?}",
+        std::fs::read_to_string(&marker)
+    );
 
     // An unknown repo is refused as `queue status --repo` refuses it.
     let refused = plan(&["--repo", "nope"]).code(1).get_output().clone();

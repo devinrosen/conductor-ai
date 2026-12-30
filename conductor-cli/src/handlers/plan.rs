@@ -65,9 +65,8 @@ fn render_plan(plan: &Plan, now: DateTime<Utc>) -> String {
             } else if std::mem::take(&mut ordered) {
                 out.push_str("  no order given:\n");
             }
-            let line = format!(
-                "  {number:<w_number$}  {title:<w_title$}    {count:<w_count$}   {state}"
-            );
+            let line =
+                format!("  {number:<w_number$}  {title:<w_title$}    {count:<w_count$}   {state}");
             out.push_str(line.trim_end());
             out.push('\n');
         }
@@ -124,7 +123,11 @@ fn state_text(slug: &str, state: &PlanState) -> String {
                         blocker,
                         shown_as,
                     } => {
-                        let blocker = if shown_as.is_empty() { blocker } else { shown_as };
+                        let blocker = if shown_as.is_empty() {
+                            blocker
+                        } else {
+                            shown_as
+                        };
                         format!("#{ticket} for {blocker}")
                     }
                 })
@@ -413,6 +416,12 @@ mod tests {
             "my-app \"Faster lists\": \"After: https://github.com/them/other/milestone/3\" \
              can't be read: them/other isn't registered here."
         );
-        assert_eq!(render_warnings(&Plan { repos: vec![], warnings: vec![] }), "");
+        assert_eq!(
+            render_warnings(&Plan {
+                repos: vec![],
+                warnings: vec![]
+            }),
+            ""
+        );
     }
 }

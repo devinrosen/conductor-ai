@@ -396,15 +396,11 @@ fn build(
         let (repo, list) = &read[nodes[i].repo];
         let milestone = nodes[i].milestone;
         let mut after: Vec<MilestoneRef> = preds[i].iter().map(|&j| reference(j)).collect();
-        after.extend(
-            unknown[i]
-                .iter()
-                .map(|(repo, number)| MilestoneRef {
-                    repo: repo.clone(),
-                    number: *number,
-                    title: None,
-                }),
-        );
+        after.extend(unknown[i].iter().map(|(repo, number)| MilestoneRef {
+            repo: repo.clone(),
+            number: *number,
+            title: None,
+        }));
         after.sort_by(|a, b| (&a.repo, a.number).cmp(&(&b.repo, b.number)));
         let running = |number: u64| unfinished.contains(&(repo.row.id.clone(), number.to_string()));
         let (tickets, state) = state_of(&list.repo, milestone, &after, &running);
