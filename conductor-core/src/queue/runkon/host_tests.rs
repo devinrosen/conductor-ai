@@ -1040,12 +1040,10 @@ impl Fixture {
         }
     }
 
-    /// Wait until the thread of the merged cleanup in flight, if any, has ended, and with it its
-    /// database connection. Takes no result, so it doesn't move the queue on.
+    /// Wait until the driver's threads have ended, through the wait `World` uses too. Takes no
+    /// result, so it doesn't move the queue on.
     fn wait_for_cleanup(&self) {
-        let driver = self.driver.borrow();
-        driver.wait_for_merged_cleanup();
-        driver.wait_for_release_lookups();
+        self.driver.borrow().wait_for_threads();
     }
 
     fn db(&self) -> PathBuf {
