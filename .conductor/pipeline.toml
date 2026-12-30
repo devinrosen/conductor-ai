@@ -28,8 +28,8 @@ answer_holds = true
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
 retry = true
 cost_cap_usd = 20
-# The old names of `fixes` (#4629), which the installed 0.50 binaries read, until the release
-# commit gives the new name.
-# Rename it with the 0.51.0 release: fixes = { attempts = 1, longest = "1h" }
+# The old names of `fixes` (#4629). 0.51.0 is the first that reads the new name, and the conductor
+# that runs a release reads this file after the release commit, so the rename waits for 0.52.0.
+# Rename it with the 0.52.0 release: fixes = { attempts = 1, longest = "1h" }
 fix_attempts = 1
 fix_hours = 1
