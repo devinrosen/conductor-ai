@@ -41,18 +41,42 @@ pub(crate) fn over_cost_state(state: QueueState) -> bool {
 /// The cost `item` has recorded, its runs and their child runs together, in US dollars. `None`
 /// when its state has no cost to show ([`costed_state`]); `Some(0.0)` when nothing is recorded
 /// yet. A run that no longer exists counts nothing.
+/// [`item_costs`] of the one item.
 pub(crate) fn item_cost(conn: &Connection, item: &QueueItem) -> Result<Option<f64>> {
-    if !costed_state(item.state) {
-        return Ok(None);
+    Ok(item_costs(conn, &[item])?.remove(&item.id).flatten())
+}
+
+/// [`item_cost`] of each of `items`, by item ID, with one [`run_costs`] read of all their runs
+/// however many there are (#4666).
+pub(crate) fn item_costs(
+    conn: &Connection,
+    items: &[&QueueItem],
+) -> Result<HashMap<String, Option<f64>>> {
+    let costed: Vec<(&QueueItem, Vec<String>)> = items
+        .iter()
+        .filter(|item| costed_state(item.state))
+        .map(|item| (*item, item.run_ids()))
+        .collect();
+    let run_ids: Vec<String> = costed
+        .iter()
+        .flat_map(|(_, runs)| runs.iter().cloned())
+        .collect();
+    let costs = run_costs(conn, &run_ids)?;
+    let mut out: HashMap<String, Option<f64>> =
+        items.iter().map(|item| (item.id.clone(), None)).collect();
+    for (item, runs) in costed {
+        let mut total = 0.0;
+        for run_id in &runs {
+            total += costs.get(run_id).copied().unwrap_or(0.0);
+        }
+        out.insert(item.id.clone(), Some(run_stats::round_cost(total)));
     }
-    let mut total = 0.0;
-    for run_id in item.run_ids() {
-        total += run_cost(conn, &run_id)?;
-    }
-    Ok(Some(run_stats::round_cost(total)))
+    Ok(out)
 }
 
 /// The run-tree cost of `run_id`: the stored figure of a run that has ended, else the live sum.
+/// Only tests ask about a single run.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn run_cost(conn: &Connection, run_id: &str) -> Result<f64> {
     let id = run_id.to_string();
     Ok(run_costs(conn, std::slice::from_ref(&id))?
@@ -346,5 +370,44 @@ pub(crate) mod tests {
             assert_eq!(run_cost(&conn, id).unwrap(), cost, "{id}");
         }
         assert!(run_costs(&conn, &[]).unwrap().is_empty());
+    }
+
+    /// The costs of many items, read with one read of their runs (#4666), are those of each item
+    /// on its own: two items that share a run both count it, an item in a state without a cost
+    /// has none, and no items read nothing.
+    #[test]
+    fn the_costs_of_many_items_are_those_of_each_item() {
+        let conn = create_test_conn();
+        let base = queued_item(&conn);
+        for (run, cost) in [("run1", 3.0), ("run2", 1.25), ("merge1", 2.5)] {
+            insert_test_wf_run(&conn, run, "wf", "running", None);
+            spend(&conn, run, cost);
+        }
+        let item = |id: &str, state, run: &str, merge: Option<&str>| {
+            let mut item = base.clone();
+            item.id = id.to_string();
+            item.state = state;
+            item.workflow_run_id = Some(run.to_string());
+            item.merge_run_id = merge.map(String::from);
+            item
+        };
+        let items = [
+            item("a", QueueState::Merging, "run1", Some("merge1")),
+            item("b", QueueState::Running, "merge1", None),
+            item("c", QueueState::Running, "run2", None),
+            item("d", QueueState::Parked, "run2", None),
+        ];
+        let costs = item_costs(&conn, &items.iter().collect::<Vec<_>>()).unwrap();
+        for item in &items {
+            assert_eq!(costs[&item.id], item_cost(&conn, item).unwrap(), "{}", item.id);
+        }
+        assert_eq!(costs["a"], Some(5.5));
+        assert_eq!(costs["b"], Some(2.5));
+        assert_eq!(costs["d"], None);
+
+        let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let none = crate::db::with_statement_sink(&sink, || item_costs(&conn, &[]).unwrap());
+        assert!(none.is_empty());
+        assert_eq!(sink.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

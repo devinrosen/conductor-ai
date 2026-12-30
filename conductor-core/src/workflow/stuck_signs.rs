@@ -24,7 +24,7 @@
 //! [`StuckWatch`] drives it from the log file while the step runs, and [`note_seen`] records a sign
 //! and sends its notification. All SQL on `agent_stuck_signs` is here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AgentsConfig, Config};
 use crate::db::query_collect;
 use crate::error::Result;
-use crate::workflow::RUN_TREE_CTE;
+use crate::workflow::ROOTS_TREE_CTE;
 
 /// How many turns apart the worktree's state is read while nothing else asks for it.
 pub const SAMPLE_TURNS: u32 = 5;
@@ -580,18 +580,51 @@ pub fn unreported_of_run_tree(conn: &Connection, root: &str) -> Result<Vec<Stuck
 }
 
 fn select_in_tree(conn: &Connection, root: &str, filter: &str) -> Result<Vec<StuckSignSeen>> {
+    Ok(select_in_trees(conn, &[root], filter)?
+        .remove(root)
+        .unwrap_or_default())
+}
+
+/// [`signs_of_run_tree`] of each of `roots`, in one query however many there are (#4666): root →
+/// its signs, the first seen first. A sign of a run in the trees of two roots is in each. A root
+/// without signs isn't in the map; no roots read nothing.
+pub fn signs_of_run_trees(
+    conn: &Connection,
+    roots: &[&str],
+) -> Result<HashMap<String, Vec<StuckSignSeen>>> {
+    select_in_trees(conn, roots, "")
+}
+
+/// The signs of the trees of `roots` that `filter` (a leading `AND` clause on the table) keeps,
+/// by root, each tree's in the order of [`select_in_tree`].
+fn select_in_trees(
+    conn: &Connection,
+    roots: &[&str],
+    filter: &str,
+) -> Result<HashMap<String, Vec<StuckSignSeen>>> {
+    let roots = crate::db::unique_ids(roots.iter().copied());
+    let mut out: HashMap<String, Vec<StuckSignSeen>> = HashMap::new();
+    if roots.is_empty() {
+        return Ok(out);
+    }
     let rows = query_collect(
         conn,
         &format!(
-            "{RUN_TREE_CTE}
-             SELECT {COLUMNS} FROM agent_stuck_signs \
-             WHERE workflow_run_id IN (SELECT id FROM tree) {filter} \
+            "{ROOTS_TREE_CTE},
+             runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+             SELECT {COLUMNS}, t.root FROM runs t \
+             JOIN agent_stuck_signs ON workflow_run_id = t.id {filter} \
              ORDER BY seen_at, step_name"
         ),
-        named_params! { ":root": root },
-        from_row,
+        named_params! { ":roots": crate::db::json_ids(&roots)? },
+        |r| Ok((r.get::<_, String>(9)?, from_row(r)?)),
     )?;
-    Ok(rows.into_iter().flatten().collect())
+    for (root, sign) in rows {
+        if let Some(sign) = sign {
+            out.entry(root).or_default().push(sign);
+        }
+    }
+    Ok(out)
 }
 
 /// The signs of `signs` that the attempt (step row) `step_id` saw.

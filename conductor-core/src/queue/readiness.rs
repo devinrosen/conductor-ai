@@ -27,8 +27,8 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::ops::{read_evaluated, read_queue_at, ItemFilter, QueueRead};
 use super::person::{person_request, NeedsPerson};
-use super::pool_wait::{item_slot_wait, item_slot_wait_with, KnownFacts, WaitingForSlot};
-use super::retry::{retry_plan_or_none, retry_plans, RetryPlan};
+use super::pool_wait::{item_slot_wait_with, KnownFacts, WaitingForSlot};
+use super::retry::{retry_plans, RetryPlan};
 use super::store::{Row, Stores, TicketItems};
 use super::watch::KnownGateReasons;
 use super::{
@@ -44,10 +44,11 @@ use crate::tickets::{
 };
 use crate::waits::gate_kind::classify_with_preceding;
 use crate::waits::{
-    classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
-    ResourceWait, Wait,
+    run_usage_limit, GateWait, PersonRequest, PersonRequestKind, ResourceWait, Wait,
 };
-use crate::workflow::step_delay::{running_steps, RunningStep, StepDelay, StepDelays, StepLimits};
+use crate::workflow::step_delay::{
+    running_steps_in_trees, RunningStep, StepDelay, StepDelays, StepLimits,
+};
 use crate::workflow::stuck_signs::StuckSignSeen;
 use crate::workflow::{
     waiting_gates_in_tree, waiting_gates_in_trees, GateType, WaitGateSummary, WorkflowRun,
@@ -1131,6 +1132,7 @@ fn asks_a_person(g: &WaitGateSummary) -> bool {
 
 /// [`try_waiting_gate`] for `queue status`, which a failed lookup must not fail: it is logged
 /// and gives `None`.
+#[cfg(any(test, feature = "test-helpers"))]
 fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
     try_waiting_gate(conn, item).unwrap_or_else(|e| {
         tracing::warn!("{e}");
@@ -1140,8 +1142,9 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
 
 /// The place that the run of `item` waits for ([`item_slot_wait`]). A failed lookup is logged and
 /// gives `None`, like [`waiting_gate`].
+#[cfg(any(test, feature = "test-helpers"))]
 fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
-    item_slot_wait(conn, item).unwrap_or_else(|e| {
+    super::pool_wait::item_slot_wait(conn, item).unwrap_or_else(|e| {
         tracing::warn!("slot wait lookup failed for {}: {e}", item.label());
         None
     })
@@ -1150,6 +1153,7 @@ fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlo
 /// The kind of the open person gate `gate`. A failed lookup is logged and, like a gate the
 /// mapping says a resource decides (`pr_approval`, the only one that reaches here), gives a plain
 /// [`PersonRequestKind::Gate`], so whether the item needs a person doesn't change.
+#[cfg(any(test, feature = "test-helpers"))]
 fn gate_kind(conn: &Connection, gate: &WaitGateSummary) -> PersonRequestKind {
     let step = match crate::workflow::get_step_by_id(conn, &gate.step_id) {
         Ok(Some(step)) => step,
@@ -1165,7 +1169,7 @@ fn gate_kind(conn: &Connection, gate: &WaitGateSummary) -> PersonRequestKind {
             return PersonRequestKind::Gate;
         }
     };
-    match classify_waiting_gate(conn, &step, &gate.workflow_name) {
+    match crate::waits::classify_waiting_gate(conn, &step, &gate.workflow_name) {
         Ok(GateWait::Person(kind)) => kind,
         Ok(GateWait::Resource(_)) => PersonRequestKind::Gate,
         Err(e) => {
@@ -1180,6 +1184,7 @@ fn gate_kind(conn: &Connection, gate: &WaitGateSummary) -> PersonRequestKind {
 
 /// The person request of `item` at `now`, given its open gate and retry plan. The gate's kind is
 /// classified here, so `queue status` and `queue wait` (#3924) ask the same question.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(super) fn entry_person_request(
     conn: &Connection,
     item: &QueueItem,
@@ -1244,7 +1249,7 @@ pub(super) fn item_facts_one_by_one(
         GateLookup::Strict => try_waiting_gate(conn, item)?,
         GateLookup::Lenient => waiting_gate(conn, item),
     };
-    let retry = retry_plan_or_none(conn, item);
+    let retry = super::retry::retry_plan_or_none(conn, item);
     let person_request =
         entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
     Ok(ItemFacts {
@@ -1262,6 +1267,9 @@ pub(super) fn item_facts_one_by_one(
 #[derive(Debug, Default)]
 pub(super) struct ItemRuns {
     rows: HashMap<String, crate::workflow::AncestorRow>,
+    /// The last answers of the runs' pool waits, when [`items_facts`] read them; `None` until
+    /// then, or when that read failed.
+    answers: Option<super::pool_wait::LastAnswers>,
 }
 
 impl ItemRuns {
@@ -1278,7 +1286,10 @@ impl ItemRuns {
             .iter()
             .filter_map(|id| ancestry.rows.remove_entry(id))
             .collect();
-        Ok(Self { rows })
+        Ok(Self {
+            rows,
+            answers: None,
+        })
     }
 
     /// [`Self::read`] for a status or a wait, which a failed read must not fail: it is logged
@@ -1304,6 +1315,33 @@ impl ItemRuns {
             .and_then(|run_id| self.rows.get(run_id))
             .map(|row| row.run.status.clone())
     }
+
+    /// The row of the run `run_id`, when it is the own run of one of the items read.
+    pub(super) fn row(&self, run_id: &str) -> Option<&crate::workflow::AncestorRow> {
+        self.rows.get(run_id)
+    }
+
+    /// The runs read and the last answers of their waits, as the rules of a wait read them.
+    pub(super) fn known(&self) -> KnownFacts<'_> {
+        KnownFacts {
+            rows: &self.rows,
+            answers: self.answers.as_ref(),
+        }
+    }
+
+    /// [`own_run_usage_limit`] of `item`, from its run read here. `None` too when its run wasn't.
+    pub(super) fn usage_limit(&self, item: &QueueItem) -> Option<ResourceWait> {
+        if !matches!(
+            item.state,
+            QueueState::Running | QueueState::Preparing | QueueState::Merging
+        ) {
+            return None;
+        }
+        let run_id = own_run_id(item)?;
+        self.rows
+            .get(run_id)
+            .and_then(|row| run_usage_limit(&row.run))
+    }
 }
 
 /// The [`ItemFacts`] of each of `items` at `now`, as [`item_facts`] gives them, but in a fixed
@@ -1328,13 +1366,11 @@ pub(super) fn items_facts(
         .values()
         .filter_map(|row| super::pool_wait::pool_wait_of(&row.run))
         .collect();
-    let answers = super::pool_wait::last_answers(conn, &waits.iter().collect::<Vec<_>>())
+    let mut runs = runs;
+    runs.answers = super::pool_wait::last_answers(conn, &waits.iter().collect::<Vec<_>>())
         .map_err(|e| tracing::warn!("last answer lookup failed for the queue's items: {e}"))
         .ok();
-    let mut known = KnownFacts {
-        rows: &runs.rows,
-        answers: answers.as_ref(),
-    };
+    let mut known = runs.known();
     for item in items {
         let waiting_for_slot = item_slot_wait_with(&mut known, item).unwrap_or_else(|e| {
             tracing::warn!("slot wait lookup failed for {}: {e}", item.label());
@@ -1531,7 +1567,7 @@ pub(super) fn own_run_id(item: &QueueItem) -> Option<&str> {
 
 /// The steps past their limit in [`own_run_id`]'s run and the runs below it, the worst first
 /// (#4003). A failed lookup is logged and gives none: it never fails `queue status` or
-/// `queue wait`.
+/// `queue wait`. [`items_delayed_steps`] of the one item.
 pub(super) fn delayed_steps(
     conn: &Connection,
     item: &QueueItem,
@@ -1539,36 +1575,123 @@ pub(super) fn delayed_steps(
     now: DateTime<Utc>,
     awake: Option<std::time::Duration>,
 ) -> Vec<StepDelay> {
-    let Some(run_id) = own_run_id(item) else {
-        return Vec::new();
-    };
-    delays.of_run(conn, run_id, now, awake).unwrap_or_else(|e| {
-        tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
-        Vec::new()
+    let steps = own_running_steps(conn, &[item]);
+    items_delayed_steps(conn, &[item], &steps, delays, now, awake)
+        .remove(&item.id)
+        .unwrap_or_default()
+}
+
+/// The running steps in the trees of the own runs of `items` ([`own_run_id`]), by run, in one
+/// query however many there are (#4666): what [`items_delayed_steps`] and [`items_running_steps`]
+/// are worked out from. A failed lookup is logged and gives none.
+pub(super) fn own_running_steps(
+    conn: &Connection,
+    items: &[&QueueItem],
+) -> HashMap<String, Vec<RunningStep>> {
+    let roots: Vec<&str> = items.iter().filter_map(|item| own_run_id(item)).collect();
+    running_steps_in_trees(conn, &roots).unwrap_or_else(|e| {
+        tracing::warn!("lookup of the running steps failed for the queue's items: {e}");
+        HashMap::new()
     })
 }
 
-/// The stuck signs seen in the item's runs and the runs below them (#4090), the first seen first.
-/// A failed lookup is logged and gives none: it never fails `queue status`.
-pub(super) fn stuck_signs(conn: &Connection, item: &QueueItem) -> Vec<StuckSignSeen> {
-    let mut signs: Vec<StuckSignSeen> = item
-        .run_ids()
+/// [`delayed_steps`] of each of `items`, by item ID, from the running steps of their own runs
+/// (`steps`, [`own_running_steps`]): their working times and last changes in a fixed number of
+/// queries (#4666). An item without delayed steps isn't in the map. A failed lookup is logged and
+/// gives none.
+pub(super) fn items_delayed_steps(
+    conn: &Connection,
+    items: &[&QueueItem],
+    steps: &HashMap<String, Vec<RunningStep>>,
+    delays: &mut StepDelays<'_>,
+    now: DateTime<Utc>,
+    awake: Option<std::time::Duration>,
+) -> HashMap<String, Vec<StepDelay>> {
+    let roots: std::collections::HashSet<&str> =
+        items.iter().filter_map(|item| own_run_id(item)).collect();
+    let steps: HashMap<String, Vec<RunningStep>> = steps
         .iter()
-        .flat_map(|run| crate::workflow::stuck_signs::signs_of_run_tree_or_none(conn, run))
+        .filter(|(root, _)| roots.contains(root.as_str()))
+        .map(|(root, steps)| (root.clone(), steps.clone()))
         .collect();
-    signs.sort_by(|a, b| a.seen_at.cmp(&b.seen_at));
-    signs
+    let by_root = delays
+        .of_runs(conn, &steps, now, awake)
+        .unwrap_or_else(|e| {
+            tracing::warn!("lookup of slow and stalled steps failed for the queue's items: {e}");
+            HashMap::new()
+        });
+    items
+        .iter()
+        .filter_map(|item| {
+            let delays = by_root.get(own_run_id(item)?)?;
+            Some((item.id.clone(), delays.clone()))
+        })
+        .collect()
+}
+
+/// The stuck signs seen in the item's runs and the runs below them (#4090), the first seen first.
+/// A failed lookup is logged and gives none: it never fails `queue status`. [`items_stuck_signs`]
+/// of the one item.
+pub(super) fn stuck_signs(conn: &Connection, item: &QueueItem) -> Vec<StuckSignSeen> {
+    items_stuck_signs(conn, &[item])
+        .remove(&item.id)
+        .unwrap_or_default()
+}
+
+/// [`stuck_signs`] of each of `items`, by item ID, in one query however many there are (#4666).
+/// An item without signs isn't in the map. A failed lookup is logged and gives none.
+pub(super) fn items_stuck_signs(
+    conn: &Connection,
+    items: &[&QueueItem],
+) -> HashMap<String, Vec<StuckSignSeen>> {
+    let runs: Vec<(&QueueItem, Vec<String>)> =
+        items.iter().map(|item| (*item, item.run_ids())).collect();
+    let roots: Vec<&str> = runs
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().map(String::as_str))
+        .collect();
+    if roots.is_empty() {
+        return HashMap::new();
+    }
+    let trees = crate::workflow::stuck_signs::signs_of_run_trees(conn, &roots).unwrap_or_else(|e| {
+        tracing::warn!("reading the stuck signs failed for the queue's items: {e}");
+        HashMap::new()
+    });
+    runs.into_iter()
+        .filter_map(|(item, ids)| {
+            let mut signs: Vec<StuckSignSeen> = ids
+                .iter()
+                .filter_map(|run| trees.get(run))
+                .flatten()
+                .cloned()
+                .collect();
+            signs.sort_by(|a, b| a.seen_at.cmp(&b.seen_at));
+            (!signs.is_empty()).then(|| (item.id.clone(), signs))
+        })
+        .collect()
 }
 
 /// The step at work in [`own_run_id`]'s run and the runs below it (#4123): the one to show, when
 /// there are several ([`shown_step`]). A failed lookup is logged and gives `None`.
+/// [`items_running_steps`] of the one item.
 pub(super) fn running_step(conn: &Connection, item: &QueueItem) -> Option<RunningStep> {
-    let run_id = own_run_id(item)?;
-    let steps = running_steps(conn, run_id).unwrap_or_else(|e| {
-        tracing::warn!(run_id, "lookup of the running step failed: {e}");
-        Vec::new()
-    });
-    shown_step(steps)
+    let steps = own_running_steps(conn, &[item]);
+    items_running_steps(&[item], &steps).remove(&item.id)
+}
+
+/// [`running_step`] of each of `items`, by item ID, from the running steps of their own runs
+/// (`steps`, [`own_running_steps`]). An item without one isn't in the map.
+pub(super) fn items_running_steps(
+    items: &[&QueueItem],
+    steps: &HashMap<String, Vec<RunningStep>>,
+) -> HashMap<String, RunningStep> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let steps = steps.get(own_run_id(item)?)?.clone();
+            Some((item.id.clone(), shown_step(steps)?))
+        })
+        .collect()
 }
 
 /// Of steps that run in parallel, the one to show: one that reported progress before one that
@@ -1585,6 +1708,7 @@ fn shown_step(steps: Vec<RunningStep>) -> Option<RunningStep> {
 
 /// The status of [`own_run_id`]'s run (#3951). A failed lookup or an unknown status is logged
 /// and gives `None`: it never fails `queue status` or `queue wait`.
+#[cfg(any(test, feature = "test-helpers"))]
 fn own_run_status(conn: &Connection, item: &QueueItem) -> Option<WorkflowRunStatus> {
     let run_id = own_run_id(item)?;
     let status = match crate::workflow::get_workflow_run_status(conn, run_id) {
@@ -1648,7 +1772,7 @@ pub(super) fn item_run_lag(
 }
 
 /// The usage limit of the run a `running`, `preparing` or `merging` item is on, as a `Usage`
-/// wait. A failed lookup is logged and gives `None`.
+/// wait. A failed lookup is logged and gives `None`. [`ItemRuns::usage_limit`] of the one item.
 pub(super) fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
     if !matches!(
         item.state,
@@ -1657,8 +1781,8 @@ pub(super) fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option
         return None;
     }
     let run_id = own_run_id(item)?;
-    match crate::workflow::get_workflow_run(conn, run_id) {
-        Ok(run) => run.as_ref().and_then(run_usage_limit),
+    match ItemRuns::read(conn, &[item]) {
+        Ok(runs) => runs.usage_limit(item),
         Err(e) => {
             tracing::warn!(run_id, "usage limit lookup failed: {e}");
             None
