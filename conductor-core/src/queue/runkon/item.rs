@@ -167,7 +167,8 @@ pub const TICKET_BLOCKERS: &str = "ticket_blockers";
 
 /// The last run of each phase, for the phases whose run the item's
 /// [`PhaseState`](runkon_queue::PhaseState) doesn't hold. Where the phase state holds one, that
-/// one counts.
+/// one counts. The ticket run's copy (`run`) is kept even while the phase holds or resumes it:
+/// a resumed run is never recorded again, and the item reads the copy once it leaves the phase.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseRuns {
     #[serde(default, skip_serializing_if = "Option::is_none")]
