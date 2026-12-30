@@ -310,7 +310,8 @@ macro_rules! ancestors_cte {
 }
 
 /// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
-/// (depth 0 is `:id` itself).
+/// (depth 0 is `:id` itself). Only tests walk the ancestors of one run this way.
+#[cfg(test)]
 pub(crate) const ANCESTORS_CTE: &str = ancestors_cte!("id = :id");
 
 /// Recursive CTE yielding `tree(root, id, depth)` for each run of the JSON array `:roots` and all
