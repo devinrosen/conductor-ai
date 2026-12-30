@@ -50,9 +50,7 @@ pub fn dropped_note(names: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn getter(
-        set: &'static [(&'static str, &'static str)],
-    ) -> impl Fn(&str) -> Option<OsString> {
+    fn getter(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
         move |name| {
             set.iter()
                 .find(|(k, _)| *k == name)

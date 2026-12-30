@@ -1602,7 +1602,9 @@ fn a_background_run_drops_the_target_dir_variables_and_a_step_may_set_its_own() 
     let mut cmd = conductor_cmd(home.path());
     cmd.envs(SHARED_TARGET_ENV)
         .args(["workflow", "run", "target-env", "r", "wt", "--background"]);
-    output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT).assert().success();
+    output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT)
+        .assert()
+        .success();
     assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset unset");
     assert_eq!(std::fs::read_to_string(&own).unwrap(), "own");
 }
@@ -1772,7 +1774,10 @@ fn queue_run_says_on_stderr_when_it_drops_a_target_dir_variable() {
         !without_err.contains("CARGO_") && !without_err.contains("not passing"),
         "stderr: {without_err}"
     );
-    assert!(with_out.starts_with("Queue runner starting (pid _,"), "{with_out}");
+    assert!(
+        with_out.starts_with("Queue runner starting (pid _,"),
+        "{with_out}"
+    );
     assert!(!with_out.contains("CARGO_"), "{with_out}");
     assert_eq!(with_out, without_out);
 }
