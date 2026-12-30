@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
-use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup};
+use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup, WithheldLookup};
 use rusqlite::Connection;
 
 use crate::commands::{
@@ -193,7 +193,11 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             for_run,
             pr,
             head,
-        } => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
+            withheld_review,
+        } => match (withheld_review, for_run.as_deref(), pr) {
+            (true, Some(for_run), Some(pr)) => handle_withheld_review(for_run, pr),
+            _ => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
+        },
         PipelineCommands::AcceptedTests {
             gate_run,
             for_run,
@@ -729,6 +733,40 @@ fn handle_review_acceptance(
     };
     println!("{}", acceptance_json(&lookup)?);
     Ok(0)
+}
+
+/// Run `pipeline review-acceptance --withheld-review`: print whether a person signed off the PR's
+/// withheld review at an earlier prepare-merge run's merge gate (#4649). An answer that can't be
+/// read is an error: stderr and exit 1, nothing on stdout.
+fn handle_withheld_review(for_run: &str, pr: u64) -> Result<i32> {
+    let lookup = match open_db_read_only()? {
+        Some(conn) => match review_acceptance::repo_of_run(&conn, for_run)? {
+            Some(repo_id) => {
+                review_acceptance::withheld_sign_off_for_pr(&conn, &repo_id, for_run, pr)?
+            }
+            None => not_signed_off("the run that asks is not in the database or has no repo"),
+        },
+        None => not_signed_off("there is no conductor database"),
+    };
+    let value = match lookup {
+        WithheldLookup::SignedOff(sign_off) => {
+            let mut value = serde_json::to_value(&sign_off)?;
+            value["accepted"] = true.into();
+            value["reason"] = "".into();
+            value
+        }
+        WithheldLookup::NotSignedOff { reason } => {
+            serde_json::json!({ "accepted": false, "reason": reason })
+        }
+    };
+    println!("{value}");
+    Ok(0)
+}
+
+fn not_signed_off(reason: &str) -> WithheldLookup {
+    WithheldLookup::NotSignedOff {
+        reason: reason.to_string(),
+    }
 }
 
 /// Open the conductor database read-only; `None` when there is none.

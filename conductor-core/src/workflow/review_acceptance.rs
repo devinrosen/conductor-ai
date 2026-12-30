@@ -32,6 +32,13 @@
 //! row, never from a comment: the gate's record step, when the gate's approval counts as above
 //! and was posted, and review-pr's `accepted-tests` step, for a person's reply. Whether a record
 //! still holds is `pipeline::accepted_tests`' question.
+//!
+//! The merge gate has a fourth use, in [`withheld_sign_off_for_pr`] (#4649): its answer about a
+//! withheld review, when `merge-gate` asked a person to sign off a PR that changes the review
+//! pipeline. A later `prepare-merge` run of the same PR reads it, so that a sign-off holds for its
+//! head and the clean base merges after it (`lib-sign-off.sh` decides that) and isn't asked again.
+//! Only a gate whose `merge-gate` row recorded `asked_sign_off`, `sign_off_pr` and
+//! `sign_off_head` counts; one that asked only about a criterion is passed over.
 
 use std::collections::BTreeSet;
 
@@ -39,7 +46,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::RUN_TREE_CTE;
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 use crate::pipeline::{AcceptedTest, AcceptedVia};
 use crate::usage::parse_time;
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
@@ -374,6 +381,151 @@ fn reply_acceptances(
     Ok(tests)
 }
 
+/// A person's sign-off of a withheld review at an earlier `prepare-merge` merge gate (#4649).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WithheldSignOff {
+    /// The `prepare-merge` run that asked.
+    pub run_id: String,
+    pub gate_step_id: String,
+    pub pr_number: u64,
+    /// The head the gate asked about, the full SHA.
+    pub head_sha: String,
+    /// Who answered the gate, as conductor recorded it.
+    pub accepted_by: String,
+    pub accepted_at: String,
+    pub note: Option<String>,
+    /// Always the merge gate.
+    pub via: AcceptedVia,
+}
+
+/// What [`withheld_sign_off_for_pr`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithheldLookup {
+    SignedOff(Box<WithheldSignOff>),
+    NotSignedOff {
+        /// One line, for a note on stderr.
+        reason: String,
+    },
+}
+
+pub const WITHHELD_REJECTED: &str = "the newest answer about the withheld review is a rejection";
+pub const WITHHELD_NOT_ASKED: &str =
+    "no earlier prepare-merge run asked about the withheld review of this PR";
+
+/// What `merge-gate.sh` records about the withheld review it asked about (#4649).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SignOffOutput {
+    asked_sign_off: String,
+    sign_off_pr: String,
+    sign_off_head: String,
+}
+
+/// What `record-gate-answer.sh` records for an approval.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AnswerOutput {
+    signed_off_sha: String,
+}
+
+/// The marker the merge gate's record step emits once a person's answer is posted.
+const ANSWER_MARKER: &str = "answer_recorded";
+
+fn unreadable(gate: &GateRow, why: &str) -> ConductorError {
+    ConductorError::Workflow(format!(
+        "the answer about the withheld review at gate {} of run {} can't be read: {why}",
+        gate.id, gate.run_id
+    ))
+}
+
+/// The newest answer about the withheld review of PR `pr_number` at the merge gate of an earlier
+/// `prepare-merge` run in `repo_id`, other than `calling_run_id` and not a dry run (#4649, module
+/// doc). A gate that didn't ask about the withheld review of this PR, or has no answer yet, is
+/// passed over. A completed gate without an approval is a rejection. An approval that can't be
+/// trusted or read (superseded, answered by a gate resolver, no commit, no recorded answer for that
+/// commit) is an error, so the caller asks again.
+pub fn withheld_sign_off_for_pr(
+    conn: &Connection,
+    repo_id: &str,
+    calling_run_id: &str,
+    pr_number: u64,
+) -> Result<WithheldLookup> {
+    let gates = gates(
+        conn,
+        "",
+        &[PREPARE_WORKFLOW],
+        &format!("{REPO_OF_RUN_SQL} = :id AND r.id <> :run"),
+        named_params! { ":id": repo_id, ":run": calling_run_id },
+    )?;
+    let pr = pr_number.to_string();
+    for gate in gates {
+        let Some(stop) = stop_before(conn, &gate)? else {
+            continue;
+        };
+        if stop.role != SCRIPT_ROLE
+            || stop.status != "completed"
+            || !has_marker(stop.markers.as_deref(), gate.kind.marker)
+        {
+            continue;
+        }
+        let out: SignOffOutput = stop
+            .output
+            .as_deref()
+            .and_then(|o| serde_json::from_str(o).ok())
+            .unwrap_or_default();
+        if out.asked_sign_off != "true" || out.sign_off_pr != pr {
+            continue;
+        }
+        let Some(approved_at) = gate.approved_at.as_deref() else {
+            if gate.status == "completed" {
+                return Ok(WithheldLookup::NotSignedOff {
+                    reason: WITHHELD_REJECTED.to_string(),
+                });
+            }
+            continue;
+        };
+        if gate.status != "completed" {
+            return Err(unreadable(&gate, "the approved gate was superseded"));
+        }
+        let accepted_by = gate
+            .approved_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|by| !by.is_empty() && !by.starts_with(GATE_RESOLVER_ACTOR_PREFIX))
+            .ok_or_else(|| unreadable(&gate, "a person didn't answer it"))?
+            .to_string();
+        let head = out.sign_off_head;
+        if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(unreadable(&gate, "the gate's row has no commit"));
+        }
+        let recorded = answer_records(conn, &gate)?.into_iter().any(|(markers, output)| {
+            has_marker(markers.as_deref(), ANSWER_MARKER)
+                && output
+                    .and_then(|o| serde_json::from_str::<AnswerOutput>(&o).ok())
+                    .is_some_and(|a| a.signed_off_sha.eq_ignore_ascii_case(&head))
+        });
+        if !recorded {
+            return Err(unreadable(
+                &gate,
+                "no recorded answer signs off the commit it asked about",
+            ));
+        }
+        return Ok(WithheldLookup::SignedOff(Box::new(WithheldSignOff {
+            run_id: gate.run_id.clone(),
+            gate_step_id: gate.id.clone(),
+            pr_number,
+            head_sha: head.to_ascii_lowercase(),
+            accepted_by,
+            accepted_at: approved_at.to_string(),
+            note: gate.feedback.clone().filter(|note| !note.trim().is_empty()),
+            via: gate.kind.via,
+        })));
+    }
+    Ok(WithheldLookup::NotSignedOff {
+        reason: WITHHELD_NOT_ASKED.to_string(),
+    })
+}
+
 /// The newest review stop in a run tree, such as a `ticket-to-pr` run's. Void when a
 /// `review-pr` run started after the gate opened: that review decides then.
 pub fn acceptance_in_tree(conn: &Connection, root_run_id: &str) -> Result<AcceptanceLookup> {
@@ -590,6 +742,18 @@ const RECORDED_SQL: &str = "SELECT markers_out, structured_output FROM workflow_
 /// The outputs of the steps after the gate that posted its acceptance on the PR; empty when none
 /// did.
 fn record_outputs(conn: &Connection, gate: &GateRow) -> Result<Vec<Option<String>>> {
+    Ok(answer_records(conn, gate)?
+        .into_iter()
+        .filter(|(markers, _)| has_marker(markers.as_deref(), RECORD_MARKER))
+        .map(|(_, output)| output)
+        .collect())
+}
+
+/// The markers and outputs of the gate's completed record steps after its answer.
+fn answer_records(
+    conn: &Connection,
+    gate: &GateRow,
+) -> Result<Vec<(Option<String>, Option<String>)>> {
     let mut stmt = conn.prepare(RECORDED_SQL)?;
     let rows = stmt.query_map(
         named_params! {
@@ -599,16 +763,9 @@ fn record_outputs(conn: &Connection, gate: &GateRow) -> Result<Vec<Option<String
             ":role": SCRIPT_ROLE,
             ":since": gate.approved_at,
         },
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?)),
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
     )?;
-    let mut outputs = Vec::new();
-    for row in rows {
-        let (markers, output) = row?;
-        if has_marker(markers.as_deref(), RECORD_MARKER) {
-            outputs.push(output);
-        }
-    }
-    Ok(outputs)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Did a `review-pr` run of the tree start after `since`? A time that can't be read counts as
@@ -639,11 +796,12 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
 mod tests {
     use super::*;
     use crate::test_helpers::{
-        insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_gate_stop,
-        insert_test_merge_record, insert_test_pushback_gate, insert_test_pushback_record,
-        insert_test_pushback_stop, insert_test_reply_acceptances, insert_test_repo,
-        insert_test_review_stop, insert_test_step_output, insert_test_wf_run, insert_test_worktree,
-        set_test_accepted_tests, setup_db, test_accepted_test, test_review_stop_output,
+        insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_answer,
+        insert_test_merge_gate_stop, insert_test_merge_record, insert_test_pushback_gate,
+        insert_test_pushback_record, insert_test_pushback_stop, insert_test_reply_acceptances,
+        insert_test_repo, insert_test_review_stop, insert_test_step_output, insert_test_wf_run,
+        insert_test_worktree, set_test_accepted_tests, setup_db, test_accepted_test,
+        test_review_stop_output, test_withheld_gate_output,
     };
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1378,6 +1536,191 @@ mod tests {
         pushback(&conn, "p1", 4, HEAD, "false");
         pushback_gate(&conn, "p1", 5, "completed", Some("devin"), true);
         is_refused(for_pr(&conn), false);
+    }
+
+    /// A `prepare-merge` run `run` whose merge gate, at `position`, asked about the withheld review
+    /// of PR #7 at `head` (or, with `asked` false, about something else), answered by `by` with
+    /// `status`; `signed` adds the record step with the head it signed off.
+    #[allow(clippy::too_many_arguments)]
+    fn withheld_gate(
+        conn: &Connection,
+        run: &str,
+        position: i64,
+        head: &str,
+        asked: bool,
+        status: &str,
+        approved: bool,
+        signed: Option<&str>,
+    ) {
+        repo_run(conn, run, "prepare-merge");
+        merge_stop(conn, run, position, &test_withheld_gate_output(7, head, asked));
+        pushback_gate(conn, run, position + 1, status, Some("devin"), approved);
+        if let Some(sha) = signed {
+            let (id, started) = at(run, position + 2);
+            insert_test_merge_answer(conn, &id, run, position + 2, &started, sha);
+        }
+    }
+
+    /// Run `p1` signed off PR #7 at [`HEAD`].
+    fn signed_off() -> Connection {
+        let conn = setup_db();
+        withheld_gate(&conn, "p1", 14, HEAD, true, "completed", true, Some(HEAD));
+        conn
+    }
+
+    /// The lookup a new `prepare-merge` run `p9` of repo `r1` makes for PR #7.
+    fn withheld(conn: &Connection) -> Result<WithheldLookup> {
+        withheld_sign_off_for_pr(conn, "r1", "p9", 7)
+    }
+
+    #[track_caller]
+    fn not_signed_off(lookup: Result<WithheldLookup>) -> String {
+        match lookup.unwrap() {
+            WithheldLookup::NotSignedOff { reason } => reason,
+            other => panic!("signed off: {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn signed_off_by(lookup: Result<WithheldLookup>) -> WithheldSignOff {
+        match lookup.unwrap() {
+            WithheldLookup::SignedOff(s) => *s,
+            other => panic!("not signed off: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_approved_withheld_review_is_a_sign_off_of_its_head() {
+        let conn = signed_off();
+        let s = signed_off_by(withheld(&conn));
+        assert_eq!(
+            s,
+            WithheldSignOff {
+                run_id: "p1".into(),
+                gate_step_id: "p1-15".into(),
+                pr_number: 7,
+                head_sha: HEAD.into(),
+                accepted_by: "devin".into(),
+                accepted_at: "2026-01-01T00:15:30Z".into(),
+                note: Some("ok".into()),
+                via: AcceptedVia::MergeGate,
+            }
+        );
+        // The findings lookups don't read it: it accepted no finding.
+        is_refused(for_pr(&conn), false);
+    }
+
+    #[test]
+    fn the_newest_answer_decides_and_a_rejection_is_not_a_sign_off() {
+        let conn = signed_off();
+        // on_reject = continue completes the row, without an approval time.
+        withheld_gate(&conn, "p2", 24, OTHER_HEAD, true, "completed", false, None);
+        assert_eq!(not_signed_off(withheld(&conn)), WITHHELD_REJECTED);
+        // A newer approval after the rejection decides again.
+        withheld_gate(&conn, "p3", 34, OTHER_HEAD, true, "completed", true, Some(OTHER_HEAD));
+        assert_eq!(signed_off_by(withheld(&conn)).head_sha, OTHER_HEAD);
+    }
+
+    #[test]
+    fn without_an_earlier_gate_that_asked_there_is_no_sign_off() {
+        let conn = setup_db();
+        assert_eq!(not_signed_off(withheld(&conn)), WITHHELD_NOT_ASKED);
+        let conn = signed_off();
+        // Another PR, another repo, the calling run itself, a dry run, another workflow.
+        assert_eq!(
+            not_signed_off(withheld_sign_off_for_pr(&conn, "r1", "p9", 8)),
+            WITHHELD_NOT_ASKED
+        );
+        assert_eq!(
+            not_signed_off(withheld_sign_off_for_pr(&conn, "r2", "p9", 7)),
+            WITHHELD_NOT_ASKED
+        );
+        assert_eq!(
+            not_signed_off(withheld_sign_off_for_pr(&conn, "r1", "p1", 7)),
+            WITHHELD_NOT_ASKED
+        );
+        for change in ["dry_run = 1", "workflow_name = 'iterate-pr'"] {
+            let conn = signed_off();
+            conn.execute(&format!("UPDATE workflow_runs SET {change}"), [])
+                .unwrap();
+            assert_eq!(not_signed_off(withheld(&conn)), WITHHELD_NOT_ASKED);
+        }
+    }
+
+    #[test]
+    fn a_gate_that_asked_only_about_a_criterion_is_skipped() {
+        let conn = setup_db();
+        withheld_gate(&conn, "p1", 14, HEAD, false, "completed", true, Some(""));
+        assert_eq!(not_signed_off(withheld(&conn)), WITHHELD_NOT_ASKED);
+        // Behind it, an older answer about the withheld review still decides.
+        let conn = signed_off();
+        withheld_gate(&conn, "p2", 24, OTHER_HEAD, false, "completed", false, None);
+        assert_eq!(signed_off_by(withheld(&conn)).run_id, "p1");
+        // So does a gate from before #4649, which recorded no PR.
+        let conn = signed_off();
+        repo_run(&conn, "p2", "prepare-merge");
+        merge_stop(&conn, "p2", 24, NO_FINDINGS);
+        pushback_gate(&conn, "p2", 25, "completed", Some("devin"), false);
+        assert_eq!(signed_off_by(withheld(&conn)).run_id, "p1");
+    }
+
+    #[test]
+    fn a_gate_without_an_answer_is_skipped() {
+        for status in ["waiting", "timed_out", "failed"] {
+            let conn = signed_off();
+            withheld_gate(&conn, "p2", 24, OTHER_HEAD, true, status, false, None);
+            assert_eq!(signed_off_by(withheld(&conn)).run_id, "p1", "{status}");
+        }
+    }
+
+    #[test]
+    fn an_approval_that_cant_be_read_is_an_error() {
+        let cases: [(&str, fn(&Connection)); 6] = [
+            ("no commit", |conn| {
+                conn.execute(
+                    "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 'p1-14'",
+                    [test_withheld_gate_output(7, "", true)],
+                )
+                .unwrap();
+            }),
+            ("a resolver answered", |conn| {
+                conn.execute(
+                    "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_review' WHERE id = 'p1-15'",
+                    [],
+                )
+                .unwrap();
+            }),
+            ("superseded", |conn| {
+                conn.execute(
+                    "UPDATE workflow_run_steps SET status = 'failed' WHERE id = 'p1-15'",
+                    [],
+                )
+                .unwrap();
+            }),
+            ("no record", |conn| {
+                conn.execute("DELETE FROM workflow_run_steps WHERE id = 'p1-16'", [])
+                    .unwrap();
+            }),
+            ("a record for another commit", |conn| {
+                conn.execute("DELETE FROM workflow_run_steps WHERE id = 'p1-16'", [])
+                    .unwrap();
+                let (id, started) = at("p1", 16);
+                insert_test_merge_answer(conn, &id, "p1", 16, &started, OTHER_HEAD);
+            }),
+            ("a record that wasn't posted", |conn| {
+                conn.execute(
+                    "UPDATE workflow_run_steps SET markers_out = '[]' WHERE id = 'p1-16'",
+                    [],
+                )
+                .unwrap();
+            }),
+        ];
+        for (what, change) in cases {
+            let conn = signed_off();
+            change(&conn);
+            let err = withheld(&conn).expect_err(what).to_string();
+            assert!(err.contains("can't be read"), "{what}: {err}");
+        }
     }
 
     #[test]

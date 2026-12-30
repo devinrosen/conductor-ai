@@ -2665,6 +2665,11 @@ pub enum PipelineCommands {
     /// run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the
     /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh; only
     /// it reads the merge gate, and only one that asked about removed or flipped tests.
+    /// `--withheld-review` with `--for-run` and `--pr` reads the newest answer at the merge gate
+    /// of an earlier prepare-merge run about that PR, in the calling run's repo, whose gate asked
+    /// a person to sign off the withheld review of a PR that changes the review pipeline (#4649);
+    /// a gate that asked only about something else is skipped. It takes no `--head`:
+    /// check-pr-ready.sh decides whether the answer's commit covers the PR's head.
     /// The rules are conductor-core's `workflow::review_acceptance`. Opens the database
     /// read-only and never migrates it.
     ///
@@ -2672,9 +2677,12 @@ pub enum PipelineCommands {
     /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
     /// `accepted_at`, `note`, `findings`, `sign_offs` (those of the findings about a removed or
     /// flipped test), `via` (`review_stop`, `pushback` or `merge_gate`) and `recorded` (posted
-    /// on the PR).
+    /// on the PR). With `--withheld-review` an approval has `run_id`, `gate_step_id`,
+    /// `pr_number`, `head_sha` (the commit the gate asked about), `accepted_by`, `accepted_at`,
+    /// `note` and `via` (`merge_gate`), and none of the fields about findings.
     ///
-    /// Exit status: 0 for either answer, 1 on an error.
+    /// Exit status: 0 for either answer, 1 on an error, which includes an answer about a
+    /// withheld review that can't be read (such as a gate row without its commit).
     ReviewAcceptance {
         /// The iterate-pr run whose review stop to read
         #[arg(
@@ -2685,14 +2693,28 @@ pub enum PipelineCommands {
         )]
         gate_run: Option<String>,
         /// The run that asks; its repo is searched for the review stop
-        #[arg(long, value_name = "RUN_ID", requires = "pr", requires = "head")]
+        #[arg(long, value_name = "RUN_ID", requires = "pr")]
         for_run: Option<String>,
         /// The PR number
         #[arg(long, value_name = "N", requires = "for_run")]
         pr: Option<u64>,
         /// The reviewed commit, the full SHA
-        #[arg(long, value_name = "SHA", requires = "for_run")]
+        #[arg(
+            long,
+            value_name = "SHA",
+            requires = "for_run",
+            required_unless_present_any = ["gate_run", "withheld_review"]
+        )]
         head: Option<String>,
+        /// Read the answer about the PR's withheld review at an earlier prepare-merge run's
+        /// merge gate, not an acceptance of findings
+        #[arg(
+            long,
+            requires = "for_run",
+            requires = "pr",
+            conflicts_with_all = ["head", "gate_run"]
+        )]
+        withheld_review: bool,
     },
     /// Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of
     /// JSON.

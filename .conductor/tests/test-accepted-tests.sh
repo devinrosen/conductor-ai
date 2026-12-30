@@ -420,4 +420,53 @@ assert_exit 0
 assert_jq '.accepted_tests == [] and .accepted_tests_listed == "false" and .reply_acceptances == []'
 assert_stderr_contains "$D/missing.json"
 
+
+case_begin "merge gate: a later prepare-merge run reads the sign-off of a withheld review from the gate's rows (#4649)"
+# withheld_lookup — `review-acceptance --withheld-review` as run p2, a later prepare-merge of PR #7.
+withheld_lookup() {
+  STDOUT=$(env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$DB_HOME" "$VERIFY_CONFIG_CONDUCTOR" \
+    pipeline review-acceptance --withheld-review --for-run p2 --pr 7 2>"$TEST_TMP/lookup.err")
+  EXIT=$?
+  STDERR=$(cat "$TEST_TMP/lookup.err")
+}
+if "$VERIFY_CONFIG_CONDUCTOR" pipeline review-acceptance --help 2>/dev/null | grep -q -- --withheld-review; then
+  new_pr
+  answer_merge_gate approved .
+  assert_jq ".signed_off_sha == \"$reviewed\""
+  db_run p2 prepare-merge
+  withheld_lookup
+  assert_exit 0
+  assert_eq "true p1 m2 7 $reviewed devin merge_gate" \
+    "$(jq -r '[.accepted, .run_id, .gate_step_id, .pr_number, .head_sha, .accepted_by, .via] | map(tostring) | join(" ")' <<< "$STDOUT")" "the sign-off"
+  # The run that asked doesn't read its own gate.
+  STDOUT=$(env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$DB_HOME" "$VERIFY_CONFIG_CONDUCTOR" \
+    pipeline review-acceptance --withheld-review --for-run p1 --pr 7)
+  assert_eq false "$(jq -r '.accepted' <<< "$STDOUT")" "p1's own gate"
+  # A rejection is the newest answer, and nothing is signed off.
+  new_pr
+  answer_merge_gate rejected .
+  db_run p2 prepare-merge
+  withheld_lookup
+  assert_exit 0
+  assert_eq '{"accepted":false,"reason":"the newest answer about the withheld review is a rejection"}' "$STDOUT" "a rejection"
+  # A gate that asked only about removed tests isn't an answer about the withheld review.
+  new_pr
+  answer_merge_gate approved . "$(sign_off asks_first 2)"
+  db_run p2 prepare-merge
+  withheld_lookup
+  assert_exit 0
+  assert_eq "no earlier prepare-merge run asked about the withheld review of this PR" "$(jq -r '.reason' <<< "$STDOUT")" "a gate about tests"
+  # The record of the approval is part of the proof: without it the answer can't be read.
+  new_pr
+  answer_merge_gate approved .
+  sql "DELETE FROM workflow_run_steps WHERE id = 'm3';"
+  db_run p2 prepare-merge
+  withheld_lookup
+  assert_exit 1
+  assert_eq "" "$STDOUT" "stdout of an error"
+  assert_stderr_contains "can't be read"
+else
+  echo "    skipped: $VERIFY_CONFIG_CONDUCTOR has no review-acceptance --withheld-review (conductor 0.50.1)"
+fi
+
 finish
