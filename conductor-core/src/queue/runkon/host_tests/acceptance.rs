@@ -138,7 +138,13 @@ struct Engines {
     /// [`MERGE_DEF`] as a run stores it.
     merge_snapshot: String,
     state: Mutex<EngineState>,
+    /// What the merged cleanup's thread calls before it returns ([`World::on_clean`]). Apart from
+    /// `state`, so that a hook that blocks never holds the lock the test's polls need.
+    on_clean: Mutex<Option<CleanHook>>,
 }
+
+/// A hook of [`Engines::on_clean`].
+type CleanHook = Arc<dyn Fn() + Send + Sync>;
 
 fn place_lease() -> Duration {
     Duration::seconds(LEASE_SECS)
@@ -176,6 +182,7 @@ impl Engines {
                 now: Utc::now(),
                 ..EngineState::default()
             }),
+            on_clean: Mutex::default(),
         }
     }
 
@@ -680,8 +687,12 @@ impl QueueLauncher for Engines {
         Ok(Box::new(FakeBaseCheck(Arc::new(Mutex::new(Some(passed))))))
     }
 
-    /// The worktrees have no folders.
+    /// The worktrees have no folders. Calls the hook of [`World::on_clean`] first, if one is set.
     fn clean_merged(&self, _: &Connection, _: &Config, _: &str) -> Result<MergedWorktreeCleanup> {
+        let hook = self.on_clean.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(MergedWorktreeCleanup::AlreadyGone)
     }
 
@@ -715,6 +726,15 @@ struct World {
     /// The pools whose size goes below what is taken ([`World::expect_over`]), with how many
     /// places each may still have taken.
     over: RefCell<HashMap<PoolKey, usize>>,
+}
+
+impl Drop for World {
+    /// The fields, `dir` with the database among them, are dropped only after this returns. A
+    /// thread of the driver that still has the database open would otherwise leave its `-wal`
+    /// and `-shm` behind (#4682, as #4461 for `Fixture`).
+    fn drop(&mut self) {
+        self.wait_for_threads();
+    }
 }
 
 fn agent_pool() -> PoolKey {
@@ -860,6 +880,25 @@ impl World {
             now: Cell::new(now),
             over: RefCell::default(),
         }
+    }
+
+    /// Wait until the threads the driver started have ended, with their database connections,
+    /// through the same wait as [`super::Fixture`]. Takes no result, so it doesn't move the queue
+    /// on.
+    fn wait_for_threads(&self) {
+        self.driver.borrow().wait_for_threads();
+    }
+
+    /// Run `next` in place of the driver, once the old one's threads have ended: they aren't
+    /// waited for once it is gone.
+    fn replace_driver(&self, next: QueueDriver) {
+        self.wait_for_threads();
+        *self.driver.borrow_mut() = next;
+    }
+
+    /// Have the merged cleanup's thread call `hook` before it returns.
+    fn on_clean(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.engines.on_clean.lock().unwrap() = Some(Arc::new(hook));
     }
 
     /// Queue ticket `n` into `main`. Returns its item.
@@ -1386,7 +1425,7 @@ fn a_live_size_outlasts_the_runner() {
     let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
         panic!("the first runner stopped");
     };
-    *w.driver.borrow_mut() = *next;
+    w.replace_driver(*next);
 
     let ids = ["1", "2"].map(|n| w.add(n));
     w.settle();
@@ -1527,7 +1566,7 @@ fn a_run_that_waits_for_the_simulator_goes_on_with_the_next_runner() {
     let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
         panic!("the first runner stopped");
     };
-    *w.driver.borrow_mut() = *next;
+    w.replace_driver(*next);
     w.settle();
     assert!(w.engines.resumes_of(&two).is_empty());
     assert_eq!(w.engines.holders(&simulator), [one.as_str()]);
@@ -2855,5 +2894,54 @@ fn a_second_runner_is_refused_until_the_first_one_stops() {
 
     w.driver.borrow().runner().shutdown(w.now.get()).unwrap();
     let next = start_runner(&w.conn, &w.config, &w.engines);
-    assert!(matches!(next, Started::Runner(_)));
+    let Started::Runner(next) = next else {
+        panic!("the stopped runner still refuses");
+    };
+    next.wait_for_threads();
+}
+
+#[test]
+fn the_world_waits_for_a_cleanup_held_back_at_the_end_of_a_test() {
+    let w = World::new(1);
+    let returned = Arc::new(AtomicBool::new(false));
+    let seen = returned.clone();
+    // After `w`, so that a failing assertion drops it first and the hook's `recv` returns.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    w.on_clean(move || {
+        let _ = wait.lock().unwrap().recv();
+        seen.store(true, Ordering::SeqCst);
+    });
+
+    let id = w.add("1");
+    w.settle();
+    w.finish_run(&id);
+    w.settle();
+    assert_eq!(w.item(&id).state, QueueState::Merging);
+    w.engines.finish(&w.merge_run_of(&id));
+    // Polled until the cleanup's thread has started, and no more: the hook holds it back.
+    let mut polls = 0;
+    while w.driver.borrow().merged_cleanup_thread_finished() != Some(false) {
+        polls += 1;
+        assert!(polls <= 40, "no cleanup started after the merge");
+        w.poll();
+    }
+
+    // The item is merged, and the thread, with its connection, is still there.
+    assert_eq!(w.item(&id).state, QueueState::Merged);
+    assert_eq!(
+        w.driver.borrow().merged_cleanup_thread_finished(),
+        Some(false)
+    );
+    assert!(!returned.load(Ordering::SeqCst));
+
+    release.send(()).unwrap();
+    // What the world's `Drop` calls.
+    w.wait_for_threads();
+
+    assert!(returned.load(Ordering::SeqCst));
+    assert_eq!(
+        w.driver.borrow().merged_cleanup_thread_finished(),
+        Some(true)
+    );
 }
