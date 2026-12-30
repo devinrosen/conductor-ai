@@ -77,7 +77,7 @@ assert_jq ".paired_library_path == \"$LIB_DIR\" and .paired_allow == \"\""
 
 case_begin "host_version defaults to the base branch's, and the library to runkon"
 setup
-check HOST_VERSION='{{host_version}}' LIBRARY=""
+check HOST_VERSION= LIBRARY=""
 assert_exit 0
 assert_jq '.paired_host_version == "0.42.0" and .paired_library == "runkon"'
 

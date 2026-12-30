@@ -19,7 +19,7 @@
 # accepted-tests.sh. The aggregator decides, not the reviewer.
 #
 # Env: BASE_BRANCH (from resolve-pr-base), PR_NUMBER, TICKET_SOURCE_ID (the ticket the PR
-# implements, "" or a placeholder for none), WORKFLOW_RUN_ID (this run, whose repo is searched for
+# implements, "" for none), WORKFLOW_RUN_ID (this run, whose repo is searched for
 # acceptances; without it none are looked up), DRY_RUN ("true": don't edit the PR body).
 #
 # Exports, always all of them (exported variables persist across iterate-pr's loop iterations):
@@ -70,12 +70,11 @@ note() {
 }
 
 BASE="${BASE_BRANCH:-}"
-if [ -z "${BASE}" ] || [[ "${BASE}" == *"{{"* ]]; then
+if [ -z "${BASE}" ]; then
   note "BASE_BRANCH is not set (the workflow must run resolve-pr-base first)"
 fi
 
 TICKET="${TICKET_SOURCE_ID:-}"
-[[ "${TICKET}" == *"{{"* ]] && TICKET=""
 if [ -z "${TICKET}" ]; then
   TICKET_LINE="Ticket: none"
 elif [[ "${TICKET}" =~ ^[0-9]+$ ]]; then
@@ -105,7 +104,6 @@ CONFIG_ERROR=$(jq -r '.config_error // ""' <<< "${REPORT}")
 SECTION=$(jq -r '.section // ""' <<< "${REPORT}")
 
 PR="${PR_NUMBER:-}"
-[[ "${PR}" == *"{{"* ]] && PR=""
 
 # The tests a person accepted earlier on this PR (#4312).
 ACCEPTED="[]"

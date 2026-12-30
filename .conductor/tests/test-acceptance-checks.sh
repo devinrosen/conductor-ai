@@ -416,7 +416,7 @@ assert_eq "" "$(cat "$STUB/calls")" "commands run"
 assert_row "$DEVICE" "verify passed it on this commit"
 
 case_begin "a failing device check is named; without evidence every device check runs"
-for evidence in "" '{{checks_evidence}}'; do
+for evidence in ""; do
   device_repo
   touch "$STUB/fail-ui"
   checks device EVIDENCE="$evidence"
@@ -695,7 +695,7 @@ done
 case_begin "two steps: the checks step without usable evidence reads CI once, without waiting"
 new_repo
 ci in_progress '[["fmt",null],["ran: cargo fmt",null]]'
-for evidence in "" '{{ci_evidence}}' '{"head":"0123456"}'; do
+for evidence in "" '{"head":"0123456"}'; do
   : > "$STUB/gh"
   : > "$STUB/calls"
   checks checks SPLIT=run CI_EVIDENCE="$evidence" ACCEPTANCE_CI_WAIT=60 ACCEPTANCE_CI_GRACE=60

@@ -36,11 +36,10 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 # shellcheck source=lib-branch-home.sh
 source "$(lib_path lib-branch-home.sh)"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-DRY_RUN=$(clean DRY_RUN)
-PREVIOUS_CONDUCTOR=$(clean PREVIOUS_CONDUCTOR)
+VERSION=${VERSION:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+DRY_RUN=${DRY_RUN:-}
+PREVIOUS_CONDUCTOR=${PREVIOUS_CONDUCTOR:-}
 fail() { printf 'release: %s\n' "$*" >&2; exit 1; }
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "conductor-ai versions are X.Y.Z, got '${VERSION}'"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"

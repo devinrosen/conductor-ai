@@ -8,10 +8,9 @@
 # Env: VERSION, REPO (owner/name), MERGE_COMMIT.
 set -uo pipefail
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-REPO=$(clean REPO)
-MERGE_COMMIT=$(clean MERGE_COMMIT)
+VERSION=${VERSION:-}
+REPO=${REPO:-}
+MERGE_COMMIT=${MERGE_COMMIT:-}
 [ -n "${VERSION}" ] || VERSION="X.Y.Z"
 
 RUN=""

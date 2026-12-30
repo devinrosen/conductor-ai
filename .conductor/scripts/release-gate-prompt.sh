@@ -27,15 +27,14 @@ fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-PR_NUMBER=$(clean PR_NUMBER)
-PR_URL=$(clean PR_URL)
-HEAD_SHA=$(clean HEAD_SHA)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-MERGE_METHOD=$(clean MERGE_METHOD)
-CHECK_BEFORE_MERGE=$(clean CHECK_BEFORE_MERGE)
-DRY_RUN=$(clean DRY_RUN)
+VERSION=${VERSION:-}
+PR_NUMBER=${PR_NUMBER:-}
+PR_URL=${PR_URL:-}
+HEAD_SHA=${HEAD_SHA:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+MERGE_METHOD=${MERGE_METHOD:-}
+CHECK_BEFORE_MERGE=${CHECK_BEFORE_MERGE:-}
+DRY_RUN=${DRY_RUN:-}
 [ -n "${MERGE_METHOD}" ] || MERGE_METHOD=rebase
 [ -n "${VERSION}" ] || fail "no version"
 if [ "${DRY_RUN}" != "true" ]; then

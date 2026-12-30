@@ -3,7 +3,7 @@
 # Called as a script step in iterate-pr and quick-fix-pr before the human_review gate.
 #
 # Env:
-#   PR_NUMBER       the PR under review; the branch's PR when empty or a literal placeholder
+#   PR_NUMBER       the PR under review; the branch's PR when empty
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array. quick-fix-pr doesn't pass it: its
 #                   gate has its own prompt, and approving it accepts nothing.
 #
@@ -88,7 +88,7 @@ emit() {
 }
 
 # pr_number is injected only when the branch has a PR; not a declared input (#3454).
-if [ -z "${PR_NUMBER:-}" ] || [[ "${PR_NUMBER}" == *"{{"* ]]; then
+if [ -z "${PR_NUMBER:-}" ]; then
   PR_NUMBER=$(gh pr view --json number -q .number 2>/dev/null || true)
 fi
 if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then

@@ -23,8 +23,7 @@
 #   and rereview_since (HEAD_SHA), for the incremental review of the new commits.
 # - STAGE=note (note-fix, in prepare-merge, #4251): pure, and reads only PERSON_NOTE. Emits the fix_from_note marker when
 #   PERSON_NOTE, the note of the human_review gate a person rejected (the queue's `retry
-#   --fix-from-note`), is set: not empty, not blank and not the unfilled `{{person_note}}`
-#   placeholder. prepare-merge then calls fix-failed-verification with the note.
+#   --fix-from-note`), is set: not empty and not blank. prepare-merge then calls fix-failed-verification with the note.
 #
 # With PERSON_NOTE (fix-failed-verification's person_note), the fix is for a person's note
 # instead of a failed verification: STAGE=check refuses every decline with the agent's reason
@@ -92,9 +91,8 @@ emit() { # JSON — print it as the FLOW_OUTPUT block and exit
   exit 0
 }
 
-# The person's note (header): empty when unset, blank or the unfilled placeholder.
+# The person's note (header): empty when unset or blank.
 PERSON_NOTE="${PERSON_NOTE:-}"
-[ "${PERSON_NOTE}" = '{{person_note}}' ] && PERSON_NOTE=""
 [[ "${PERSON_NOTE}" =~ [^[:space:]] ]] || PERSON_NOTE=""
 
 # STAGE=note (note-fix, in prepare-merge): whether to fix the PR from a person's note first.
@@ -240,9 +238,7 @@ PUSH_OUT=$(git_push_retry origin "HEAD:refs/heads/${HEAD_BRANCH}") \
 # table cell, with the separator escaped, and no HTML comment opener: the comment is posted as a
 # trusted author, so one could forge a pipeline marker.
 FIX_REPORT="${FIX_REPORT:-}"
-# Only the whole unfilled placeholder: a real report may well mention double braces.
-if [ "${FIX_REPORT}" = "{{fix_report}}" ] \
-  || ! printf '%s' "${FIX_REPORT}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+if ! printf '%s' "${FIX_REPORT}" | jq -e 'type == "object"' >/dev/null 2>&1; then
   FIX_REPORT='{"unavailable":true}'
 fi
 COMMITS=$(git log --reverse --format='- `%h` %s' "${HEAD_SHA}..HEAD")

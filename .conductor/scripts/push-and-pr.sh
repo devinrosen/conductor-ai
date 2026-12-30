@@ -100,12 +100,12 @@ if [ -n "$pr_title" ]; then
 fi
 
 # Link the ticket so close-linked-issues.yml closes it on a release-branch merge.
-# Only a numeric ID counts (rejects empty, Jira keys, an unsubstituted template).
+# Only a numeric ID counts (rejects empty and Jira keys).
 # The line is added with `gh pr edit` after creating the PR, so it lands on both
 # the built body and the --fill one. An existing PR's body is left alone.
 #
 # A ticket workflow (ticket-to-pr, quick-fix-pr) passes TICKET_SOURCE_ID; when the
-# run has no ticket it arrives empty or as the unsubstituted {{ticket_source_id}}.
+# run has no ticket it arrives empty.
 # Then a new PR gets no Closes line, so say so in the step output and the context
 # instead of dropping it silently (#3711). An unset TICKET_SOURCE_ID (a workflow
 # with no ticket) or a Jira key (a real ticket with no GitHub Closes line) gets
@@ -114,7 +114,7 @@ ticket_id="${TICKET_SOURCE_ID:-}"
 no_ticket=0
 if [ -n "${TICKET_SOURCE_ID+set}" ]; then
   case "$ticket_id" in
-    ''|'{{'*'}}') no_ticket=1 ;;
+    '') no_ticket=1 ;;
   esac
 fi
 case "$ticket_id" in

@@ -17,7 +17,7 @@
 # review_scope_line SCOPE SINCE COMMITS FILES [LIMITED]
 #   The "**Scope:**" line: the full PR or the commits since the last review, with the commit
 #   and file counts when known (COMMITS / FILES empty or not a number: left out). Prints
-#   nothing for an unknown SCOPE (empty or an unsubstituted placeholder). A non-empty LIMITED
+#   nothing for an unknown or empty SCOPE. A non-empty LIMITED
 #   on an incremental scope is the re-review after a base conflict, limited to the PR's files
 #   (#4211): the line reads "the base merge and its resolution since `sha` (N files)", without
 #   the commit count, which would count the base's commits.
@@ -97,7 +97,6 @@ _count_noun() {
 
 review_scope_line() {
   local scope="$1" since="$2" commits="$3" files="$4" limited="${5:-}" parts=""
-  [[ "${since}" == *"{{"* ]] && since=""
   [[ "${commits}" =~ ^[0-9]+$ ]] || commits=""
   [[ "${files}" =~ ^[0-9]+$ ]] || files=""
   case "${scope}" in

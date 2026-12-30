@@ -35,7 +35,6 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
-case "${BASE_BRANCH:-}" in *"{{"*) BASE_BRANCH='' ;; esac
 [ -n "${BASE_BRANCH:-}" ] || fail "no base branch"
 
 emit() { # MARKER CONTEXT [JSON-EXTRA]

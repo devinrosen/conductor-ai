@@ -82,6 +82,7 @@ ci_rerun_safe_line() {
   jq -Rrs --argjson max "${1:-200}" '
     gsub("[\\p{Cc}\\p{Cf}\\s]+"; " ") | gsub("^ | $"; "")
     | if length > $max then .[0:$max] + "…" else . end
+    # {{ arrives: CI log and GitHub text, which a later prompt must not read as a placeholder.
     | gsub("<<<"; "< < <") | gsub(">>>"; "> > >") | gsub("\\{\\{"; "{ {") | gsub("FLOW_"; "FLOW-")
     | gsub("person must approve"; "person has to approve"; "i")'
 }
@@ -306,10 +307,12 @@ _ci_workflow_jobs() {
 _ci_followers() {
   jq -rn --argjson jobs "$1" --arg rows "$2" '
     def esc: gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)");
+    # {{ arrives: GitHub Actions expressions (${{ matrix.x }}) in the job names of a workflow file.
     def pattern: [splits("\\$\\{\\{.*?\\}\\}")] | map(esc) | join(".*");
     def rank($name):
       . as $t | (pattern) as $p
       | if $t == $name then 3
+        # {{ arrives: a job name with a GitHub Actions expression (${{ matrix.x }}).
         elif ($t | contains("${{")) and ($p | test("[A-Za-z0-9]")) and ($name | test("^" + $p + "$")) then 2
         elif $name | test("^" + $p + "( \\(.*\\))?$") then 1
         else 0 end;

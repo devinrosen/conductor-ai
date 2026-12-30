@@ -817,7 +817,7 @@ assert_no_stop_marker
 run_ready EMPTY_CHECKS_INTERVAL=1.5
 assert_exit 1
 assert_stderr_contains "EMPTY_CHECKS_INTERVAL must be a whole number"
-run_ready EMPTY_CHECKS_POLLS="{{empty_checks_polls}}"
+run_ready EMPTY_CHECKS_POLLS=
 assert_exit 0
 
 case_begin "a conflicting PR is refused"
@@ -882,36 +882,24 @@ run_ready AUTO_REREVIEW=true
 assert_marker base_merged
 assert_jq ".merged_from == \"$head\""
 
-case_begin "AUTO_REREVIEW or CONFIRM empty or an unresolved placeholder: refused up front (#3454)"
+case_begin "AUTO_REREVIEW or CONFIRM empty: refused up front (#3454)"
 new_case
 run_ready AUTO_REREVIEW=
-assert_exit 1
-assert_stderr_contains "AUTO_REREVIEW must be true or false"
-run_ready AUTO_REREVIEW="{{auto_rereview}}"
 assert_exit 1
 assert_stderr_contains "AUTO_REREVIEW must be true or false"
 run_ready CONFIRM=
 assert_exit 1
 assert_stderr_contains "CONFIRM must be true or false"
-run_ready CONFIRM="{{confirm}}"
-assert_exit 1
-assert_stderr_contains "CONFIRM must be true or false"
 
-case_begin "SIGNED_OFF empty or an unresolved placeholder: refused up front (#3496)"
+case_begin "SIGNED_OFF empty: refused up front (#3496)"
 new_case
 run_ready SIGNED_OFF=
 assert_exit 1
 assert_stderr_contains "SIGNED_OFF must be true or false"
-run_ready SIGNED_OFF="{{sign_off}}"
-assert_exit 1
-assert_stderr_contains "SIGNED_OFF must be true or false"
 
-case_begin "WAIT_FOR_CHECKS empty or an unresolved placeholder: refused up front (#3480)"
+case_begin "WAIT_FOR_CHECKS empty: refused up front (#3480)"
 new_case
 run_ready WAIT_FOR_CHECKS=
-assert_exit 1
-assert_stderr_contains "WAIT_FOR_CHECKS must be true or false"
-run_ready WAIT_FOR_CHECKS="{{wait_for_checks}}"
 assert_exit 1
 assert_stderr_contains "WAIT_FOR_CHECKS must be true or false"
 
@@ -2138,7 +2126,7 @@ assert_stop_marker
 
 case_begin "accepted findings: no workflow run ID means no lookup and no acceptance"
 accepted_case
-for id in "" "{{workflow_run_id}}"; do
+for id in ""; do
   run_accepted WORKFLOW_RUN_ID="$id"
   assert_exit 1
   assert_stderr_contains "not All Clear"
@@ -2762,7 +2750,7 @@ assert_jq '.review_withheld == "true" and .withheld_files == "[]"'
 
 case_begin "ask_sign_off: set but not true or false fails"
 withheld_case
-for v in "" "{{ask_sign_off}}" ask; do
+for v in "" ask; do
   run_ready ASK_SIGN_OFF="$v"
   assert_exit 1
   assert_stderr_contains "ASK_SIGN_OFF must be true or false"
@@ -2906,7 +2894,7 @@ assert_exit 1
 assert_stop_marker
 assert_stderr_contains "the sign-off was given for ${signed:0:7}"
 assert_no_sign_off_phrase
-for sha in "" "{{signed_off_sha}}"; do
+for sha in ""; do
   for e in ASK_SIGN_OFF=true CONFIRM=true; do
     run_after_gate SIGNED_OFF_SHA="$sha" "$e"
     assert_exit 1
@@ -3375,10 +3363,10 @@ run_wait EMPTY_GRACE=-1
 assert_exit 1
 assert_stderr_contains "EMPTY_GRACE must be a number of seconds, got '-1'"
 
-case_begin "wait: an unresolved placeholder takes the default"
+case_begin "wait: an empty WAIT_TIMEOUT takes the default"
 new_case
 seq 0 "$ALL_PASS"
-run_wait REQUIRED_CHECKS="Clippy,Test" WAIT_TIMEOUT='{{wait_timeout}}'
+run_wait REQUIRED_CHECKS="Clippy,Test" WAIT_TIMEOUT=
 assert_exit 0
 assert_marker checks_green
 
@@ -3594,13 +3582,13 @@ assert_exit 1
 assert_stderr_contains "could not read all checks for PR #7"
 assert_no_stop_marker
 
-case_begin "wait all: an invalid WAIT_ALL_CHECKS fails; a placeholder is false; a dry run has no check_results (#4105)"
+case_begin "wait all: an invalid WAIT_ALL_CHECKS fails; an empty one is false; a dry run has no check_results (#4105)"
 new_case
 run_wait WAIT_ALL_CHECKS=yes
 assert_exit 1
 assert_stderr_contains "WAIT_ALL_CHECKS must be true or false, got 'yes'"
 assert_no_stop_marker
-run_wait WAIT_ALL_CHECKS='{{wait_all}}'
+run_wait WAIT_ALL_CHECKS=
 assert_exit 0
 assert_jq 'has("check_results") | not'
 run_wait_all DRY_RUN=true
@@ -3738,9 +3726,9 @@ assert_marker verified
 grep -qF "**Device suites:** the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab." "$stub/comment" || fail "the report lacks the device note: $(cat "$stub/comment")"
 grep -qF "### Checks before the verification" "$stub/comment" || fail "the note isn't under the checks: $(cat "$stub/comment")"
 new_case
-run_post "$OK_REPORT" DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
+run_post "$OK_REPORT" DEVICE_ON_BASE_NOTE=
 assert_exit 0
-grep -qF "Device suites" "$stub/comment" && fail "an unfilled note was shown: $(cat "$stub/comment")"
+grep -qF "Device suites" "$stub/comment" && fail "an empty note was shown: $(cat "$stub/comment")"
 
 case_begin "post-verification: a check read from CI renders its https link"
 new_case
@@ -4026,7 +4014,7 @@ assert_stop_marker
 assert_stderr_contains "had not been shown at human_review"
 
 case_begin "post-verification: shown criteria that can't be read are an error, without a post"
-for shown in '' '{{shown_criteria}}' '"first"'; do
+for shown in '' '"first"'; do
   new_case
   run_post "$OK_REPORT" SHOWN_CRITERIA="$shown"
   assert_exit 1
@@ -4197,8 +4185,8 @@ run_post "$(echo "$OK_REPORT" | jq -c '.defects = []')"
 assert_exit 0
 assert_comment_lacks 'Other defects'
 
-case_begin "post-verification: AUTO_FIX off, unset, empty or unfilled refuses as before (#3876)"
-for af in "AUTO_FIX=false" "AUTO_FIX=" "AUTO_FIX={{auto_fix}}" ""; do
+case_begin "post-verification: AUTO_FIX off, unset or empty refuses as before (#3876)"
+for af in "AUTO_FIX=false" "AUTO_FIX=" ""; do
   new_case
   run_post "$BAD_REPORT" $af
   assert_exit 1
@@ -4295,8 +4283,8 @@ assert_stop_marker
 assert_stderr_contains "a path-triggered suite failed on ${head:0:7}"
 assert_comment_lacks "$FIX_LINE"
 
-case_begin "post-verification: an empty or unfilled SUITE_REPORT reads PRIOR_OUTPUT as before (#3980)"
-for v in "" '{{suite_report}}'; do
+case_begin "post-verification: an empty SUITE_REPORT reads PRIOR_OUTPUT as before (#3980)"
+for v in ""; do
   new_case
   run_post "$OK_REPORT" SUITE_REPORT="$v"
   assert_exit 0
@@ -4371,7 +4359,7 @@ assert_comment_has "| criterion pass | pass | evidence pass |"
 grep -qxF "| --- | --- | --- |" "$stub/comment" || fail "the table's columns: $(cat "$stub/comment")"
 assert_comment_lacks "Proven by"
 
-case_begin "post-verification: a passing report shows both tables, and none for empty or unfilled values (#4364)"
+case_begin "post-verification: a passing report shows both tables, and none for empty values (#4364)"
 new_case
 run_post "$OK_REPORT" CHECKS_REPORT="$TABLE" DEVICE_REPORT="device table <!-- forged -->"
 assert_exit 0
@@ -4379,7 +4367,7 @@ assert_marker verified
 assert_comment_has "### Checks before the verification"
 assert_comment_has "device table &lt;!-- forged -->"
 new_case
-run_post "$OK_REPORT" CHECKS_REPORT="" DEVICE_REPORT='{{device_report}}'
+run_post "$OK_REPORT" CHECKS_REPORT="" DEVICE_REPORT=
 assert_exit 0
 assert_comment_lacks "### Checks before the verification"
 
@@ -4477,7 +4465,7 @@ assert_stderr_contains "a path-triggered suite failed on ${head:0:7}"
 assert_comment_has "$SUITE_LINE"
 
 case_begin "post-verification: no usable PRIOR_CONTEXTS keeps PRIOR_OUTPUT (#4187)"
-for v in "" '{{prior_contexts}}' 'not json' '{"step":"verify-acceptance"}' "$(va_contexts)"; do
+for v in "" 'not json' '{"step":"verify-acceptance"}' "$(va_contexts)"; do
   new_case
   run_post "$OK_REPORT" PRIOR_CONTEXTS="$v"
   assert_exit 0
@@ -4576,7 +4564,7 @@ assert_jq '.merge_gate_prompt == ""'
 run_gate "$(contexts "$(report "$(criterion pass)")")" CONFIRM=true DEVICE_ON_BASE_NOTE="the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab"
 assert_marker ask_person
 assert_prompt_has "**Device suites:** the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab."
-run_gate "$(contexts "$(report "$(criterion needs_person "first" "x")")")" DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
+run_gate "$(contexts "$(report "$(criterion needs_person "first" "x")")")" DEVICE_ON_BASE_NOTE=
 assert_prompt_lacks "Device suites"
 
 case_begin "merge-gate: confirm alone asks with the plain prompt"
@@ -4633,7 +4621,7 @@ for ctx in "" "not json" "[]" '{}' '[{"step":"verify-acceptance","context":"VERI
 done
 
 case_begin "merge-gate: a CONFIRM that isn't true or false fails"
-for confirm in "" "{{confirm}}" yes; do
+for confirm in "" yes; do
   run_gate "$(contexts "$OK_REPORT")" CONFIRM="$confirm"
   assert_exit 1
   assert_stderr_contains "CONFIRM must be true or false"
@@ -4702,7 +4690,7 @@ assert_no_markers
 assert_jq '.asked_sign_off == "false"'
 
 case_begin "merge-gate: unreadable sign-off inputs fail"
-for v in "" "{{review_withheld}}" yes; do
+for v in "" yes; do
   run_gate "$(contexts "$OK_REPORT")" REVIEW_WITHHELD="$v"
   assert_exit 1
   assert_stderr_contains "REVIEW_WITHHELD must be true or false"
@@ -4844,7 +4832,7 @@ assert_comment_has "> on my phone &lt;!-- x"
 
 case_begin "record-gate-answer: an approval without a note says so"
 new_case
-for note in "" "  " "{{human_review.feedback}}"; do
+for note in "" "  "; do
   run_answer approved "$note"
   assert_exit 0
   assert_comment_has "No note was given."
@@ -4873,7 +4861,7 @@ assert_comment_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
 assert_comment_has '- `tests/b.sh`: flipped test ## accepts &lt;!-- x'
 run_answer approved "fine" ASKED_FINDINGS="[$GF1]" DRY_RUN=true
 assert_jq '.markers == ["answer_recorded"]'
-for v in "" "[]" "{{asked_findings}}"; do
+for v in "" "[]"; do
   run_answer approved "fine" ASKED_FINDINGS="$v"
   assert_exit 0
   assert_jq '.markers == ["answer_recorded"] and .accepted_findings_sha == ""'
@@ -4967,7 +4955,7 @@ done
 
 case_begin "record-gate-answer: an unreadable ASKED_SIGN_OFF fails an approval, not a rejection"
 new_case
-for v in "" "{{asked_sign_off}}"; do
+for v in ""; do
   run_answer approved "fine" ASKED_SIGN_OFF="$v"
   assert_exit 1
   assert_no_stop_marker
@@ -5421,10 +5409,10 @@ ours
 theirs
 >>>>>>> base"
 attempt=$(git rev-parse HEAD)
-run_push_merge CONFLICT_FILES="{{conflict_files}}"
+run_push_merge CONFLICT_FILES=
 assert_refused
 last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
-case "$last" in *"conflicts in:"*) fail "an unresolved placeholder was named: $STDERR" ;; esac
+case "$last" in *"conflicts in:"*) fail "an empty file list was named: $STDERR" ;; esac
 assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 run_push_merge RESTORE_ON_REFUSE=maybe
@@ -5733,7 +5721,7 @@ done
 case_begin "acceptance-fix check: an unreadable report stops and resets (#3876)"
 sync_case
 fix_commit
-run_fix check PRIOR_OUTPUT='{{prior_output}}'
+run_fix check PRIOR_OUTPUT=
 assert_fix_refused
 assert_stderr_contains "could not be read"
 
@@ -5858,7 +5846,7 @@ assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comm
 case_begin "acceptance-fix push: no fix report still pushes, and says it is unavailable (#3876)"
 sync_case
 fix_commit
-run_fix push FIX_REPORT='{{fix_report}}'
+run_fix push FIX_REPORT=
 assert_exit 0
 assert_pushed
 assert_comment_has "report is unavailable"
@@ -5936,7 +5924,7 @@ case_begin "acceptance-fix note: the marker only for a real note (#4251)"
 run_fix note PERSON_NOTE="$NOTE_TEXT"
 assert_exit 0
 assert_marker fix_from_note
-for none in "" "   " '{{person_note}}'; do
+for none in "" "   "; do
   run_fix note PERSON_NOTE="$none"
   assert_exit 0
   assert_no_markers
@@ -6047,14 +6035,14 @@ assert_stdout_contains "still here"
 
 case_begin "squash-merge: a withheld review needs the sign-off from the gate (#3846)"
 new_case
-for sha in "" "{{signed_off_sha}}" abc1234; do
+for sha in "" abc1234; do
   run_merge REVIEW_WITHHELD=true SIGNED_OFF_SHA="$sha"
   assert_exit 1
   assert_stop_marker
   assert_stderr_contains "no sign-off at the gate is recorded"
   case "$STDERR" in *"a person must approve"*) fail "reads as a request for queue approve: $STDERR" ;; esac
 done
-for v in "" "{{review_withheld}}"; do
+for v in ""; do
   run_merge REVIEW_WITHHELD="$v"
   assert_exit 1
   assert_stderr_contains "REVIEW_WITHHELD must be true or false"
@@ -6447,7 +6435,7 @@ for fv in "$(first_verification '.failed_criteria += [{criterion: "second", evid
   "$(first_verification 'del(.incomplete_checks)')" \
   "$(first_verification '.incomplete_checks = "0"')" \
   "$(first_verification '.failed_criteria = []')" \
-  "not json" "{{first_verification}}" ""; do
+  "not json" ""; do
   sync_case
   fix_commit
   run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$fv"
@@ -6542,7 +6530,6 @@ refused_as_before() { # [ENV=VAL...]
 }
 refused_as_before ACCEPTED_UNVERIFIED='["it works"]'
 refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED=
-refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='{{accepted_unverified}}'
 refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='[]'
 refused_as_before SHOWN_CRITERIA='[]'
 
@@ -6655,7 +6642,7 @@ assert_exit 0
 assert_comment_has "these criteria hold"
 assert_comment_has "- first"
 assert_comment_has "- second"
-for v in "" "[]" "{{accepted_unverified}}"; do
+for v in "" "[]"; do
   rm -f "$stub/comment"
   run_answer approved "fine" ACCEPTED_UNVERIFIED="$v"
   assert_exit 0
@@ -7370,7 +7357,7 @@ assert_exit 0
 assert_marker checks_green
 assert_eq "4" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 
-case_begin "wait: an invalid ON_CONFLICT fails; a placeholder is refuse; a dry run doesn't read the PR (#4628)"
+case_begin "wait: an invalid ON_CONFLICT fails; an empty one is refuse; a dry run doesn't read the PR (#4628)"
 new_case
 run_wait ON_CONFLICT=sometimes
 assert_exit 1
@@ -7378,7 +7365,7 @@ assert_stderr_contains "ON_CONFLICT must be refuse or report, got 'sometimes'"
 assert_no_stop_marker
 set_pr '.mergeable = "CONFLICTING"'
 seq 0 '[{"name":"Clippy","bucket":"pending"}]' 8
-run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT='{{on_conflict}}'
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_CONFLICT=
 assert_exit 1
 assert_last_stderr "FLOW_STOP: not merged: $CONFLICT_REASON"
 rm -f "$stub/checks.calls"
@@ -7437,7 +7424,7 @@ for v in sometimes yes; do
   assert_stderr_contains "ON_REFUSED must be refuse or report"
 done
 assert_eq "2" "$(wc -l < "$stub/merge.attempts" | tr -d ' ')" "merge attempts"
-run_merge ON_REFUSED="{{on_refused}}"
+run_merge ON_REFUSED=
 assert_exit 0
 assert_marker merged
 
@@ -7573,7 +7560,7 @@ case_begin "record-prepared: findings nobody accepted for this head are refused 
 sync_case
 SO_CTX=$(jq -c --argjson f "[$GF1]" --arg h "$head" '. + [{step: "recheck-after-fix", markers: ["pr_ready"], context: "c",
   structured_output: ({sign_off_findings: ($f | tojson), sign_off_review_id: "55", head_sha: $h} | tojson)}]' <<< "$PREPARED_CTX")
-for sha in "" "{{accepted_findings_sha}}" 1111111111111111111111111111111111111111; do
+for sha in "" 1111111111111111111111111111111111111111; do
   run_record PRIOR_CONTEXTS="$SO_CTX" ACCEPTED_FINDINGS_SHA="$sha"
   assert_refused
   assert_stderr_contains "run verify-and-merge again to be asked"
@@ -7874,7 +7861,7 @@ assert_prepare_again conflict
 assert_jq '.files == "shared.txt"'
 run_outcome "$(step_ctx read-prepared '["prepare_again"]' '{"reason":"not_prepared"}')"
 assert_prepare_again not_prepared
-run_script prepared-outcome.sh PRIOR_CONTEXTS='{{prior_contexts}}'
+run_script prepared-outcome.sh PRIOR_CONTEXTS=
 assert_exit 1
 assert_no_stop_marker
 
@@ -7997,8 +7984,8 @@ run_post BASE_MOVED=true CI_AFTER_BASE=true DEVICE_ON_BASE_NOTE="the device suit
 assert_exit 0
 grep -qF "it builds, and CI passed on it; the device suites didn't run on this head: they run on the base branch release/x every 3 merges ([queue.branch_suites]), and they last passed for this PR at 0123456789ab." "$stub/comment" || fail "the comment doesn't carry the note: $(cat "$stub/comment")"
 rm "$stub/comment"
-run_post BASE_MOVED=true DEVICE_ON_BASE_NOTE="{{device_on_base_note}}"
-grep -qF "was merged without conflict; verify passed on it." "$stub/comment" || fail "an unfilled note changed the comment: $(cat "$stub/comment")"
+run_post BASE_MOVED=true DEVICE_ON_BASE_NOTE=
+grep -qF "was merged without conflict; verify passed on it." "$stub/comment" || fail "an empty note changed the comment: $(cat "$stub/comment")"
 rm "$stub/comment"
 run_post DRY_RUN=true
 assert_exit 0
@@ -8271,7 +8258,7 @@ assert_no_stop_marker
 assert_jq '.markers == ["base_conflict"]'
 assert_context_contains "$CONFLICT_REASON"
 assert_context_contains "prepare-merge ends without recording it as prepared, and the PR is prepared again"
-run_script conflict-ends-prepare.sh PRIOR_OUTPUT='{{prior_output}}'
+run_script conflict-ends-prepare.sh PRIOR_OUTPUT=
 assert_exit 0
 assert_jq '.markers == ["base_conflict"]'
 assert_context_contains "conflicts with its base"
@@ -8375,7 +8362,7 @@ assert_jq '.asked_person == "false" and .asked_sign_off == "false" and .merge_ga
 assert_jq '.sign_off_pr == "" and .sign_off_head == ""'
 assert_jq ".context == \"No criterion needs a person; the changes to the review pipeline were signed off at ${signed:0:7} in run $WS_RUN1, and only merges of release/0.22.2 came after. Merging without a gate.\""
 # record-prepared records the earlier commit as the sign-off, and the line says where it was given.
-run_record REVIEW_WITHHELD=true ASKED_PERSON=false SIGNED_OFF_SHA="{{signed_off_sha}}" EARLIER_SIGNED_OFF_SHA="$signed" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
+run_record REVIEW_WITHHELD=true ASKED_PERSON=false SIGNED_OFF_SHA= EARLIER_SIGNED_OFF_SHA="$signed" EARLIER_SIGNED_OFF_RUN="$WS_RUN1"
 assert_exit 0
 assert_marker prepared
 assert_comment_has "sign-off: yes (given at ${signed:0:7}, run $WS_RUN1)."
@@ -8498,13 +8485,13 @@ assert_prompt_lacks "review pipeline"
 
 case_begin "earlier sign-off: merge-gate records the PR and head it asks a sign-off for, and reads a bad earlier value as none (#4649)"
 SHA=0123456789abcdef0123456789abcdef01234567
-for earlier in "" "{{earlier_signed_off_sha}}" 2684e75 "$SHA "; do
+for earlier in "" 2684e75 "$SHA "; do
   run_withheld "$(contexts "$OK_REPORT")" '[".conductor/pipeline.toml"]' EARLIER_SIGNED_OFF_SHA="$earlier" EARLIER_SIGNED_OFF_RUN="$WS_RUN1" BASE_BRANCH=release/x
   assert_exit 0
   assert_marker ask_person
   assert_jq ".asked_sign_off == \"true\" and .sign_off_pr == \"7\" and .sign_off_head == \"$SHA\""
 done
-for run in "" "{{earlier_signed_off_run}}" "a run"; do
+for run in "" "a run"; do
   run_withheld "$(contexts "$OK_REPORT")" '[".conductor/pipeline.toml"]' EARLIER_SIGNED_OFF_SHA="$SHA" EARLIER_SIGNED_OFF_RUN="$run"
   assert_marker ask_person
   assert_jq '.asked_sign_off == "true"'
@@ -8524,7 +8511,7 @@ run_record REVIEW_WITHHELD=true SIGNED_OFF_SHA="$head" EARLIER_SIGNED_OFF_SHA="$
 assert_exit 0
 assert_comment_has "sign-off: yes."
 for e in "REVIEW_WITHHELD=false EARLIER_SIGNED_OFF_SHA=$other EARLIER_SIGNED_OFF_RUN=$WS_RUN1" \
-  "REVIEW_WITHHELD=true EARLIER_SIGNED_OFF_SHA={{earlier_signed_off_sha}} EARLIER_SIGNED_OFF_RUN=$WS_RUN1" \
+  "REVIEW_WITHHELD=true EARLIER_SIGNED_OFF_SHA= EARLIER_SIGNED_OFF_RUN=$WS_RUN1" \
   "REVIEW_WITHHELD=true EARLIER_SIGNED_OFF_SHA=$other EARLIER_SIGNED_OFF_RUN="; do
   rm -f "$stub/comment"
   # shellcheck disable=SC2086 # one ENV=VAL per word

@@ -54,13 +54,12 @@ source "$(lib_path lib-version.sh)"
 refuse() { printf 'FLOW_STOP: release not ready: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-BASE_BRANCH=$(clean BASE_BRANCH)
-VERSION=$(clean VERSION)
-DRY_RUN=$(clean DRY_RUN)
-REPO_SLUG=$(clean REPO_SLUG)
+BASE_BRANCH=${BASE_BRANCH:-}
+VERSION=${VERSION:-}
+DRY_RUN=${DRY_RUN:-}
+REPO_SLUG=${REPO_SLUG:-}
 number_or_default() { # NAME DEFAULT
-  local v; v=$(clean "$1")
+  local v; v=${!1:-}
   [ -n "${v}" ] || v="$2"
   [[ "${v}" =~ ^[0-9]+$ ]] || fail "$1 must be a number of seconds, got '${v}'"
   printf '%s' "${v}"

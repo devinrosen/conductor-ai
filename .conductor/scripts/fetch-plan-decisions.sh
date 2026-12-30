@@ -48,14 +48,13 @@ emit_text() {
 input="${PLAN_DECISIONS:-}"
 trimmed="${input#"${input%%[![:space:]]*}"}"
 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-tmpl_re='^\{\{[[:alnum:]_.]+\}\}$'
-if [ -n "${trimmed}" ] && ! [[ "${trimmed}" =~ ${tmpl_re} ]]; then
+if [ -n "${trimmed}" ]; then
   emit_text "${trimmed}" "input"
   exit 0
 fi
 
 # pr_number is injected only when the branch has a PR; not a declared input.
-if [ -z "${PR_NUMBER:-}" ] || [[ "${PR_NUMBER}" == *"{{"* ]]; then
+if [ -z "${PR_NUMBER:-}" ]; then
   PR_NUMBER=$(gh pr view --json number -q .number 2>/dev/null || true)
 fi
 if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then

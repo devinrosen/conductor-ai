@@ -902,8 +902,8 @@ case "$last" in
 esac
 
 case_begin "stop-release-checks: stops without a readable reason too"
-for ctx in '' 'not json' '[]' '{{prior_contexts}}'; do
-  run_script stop-release-checks.sh WORKFLOW_RUN_ID='{{workflow_run_id}}' PRIOR_CONTEXTS="$ctx"
+for ctx in '' 'not json' '[]'; do
+  run_script stop-release-checks.sh WORKFLOW_RUN_ID= PRIOR_CONTEXTS="$ctx"
   assert_exit 1
   assert_stderr_contains "FLOW_STOP: not merged: a required check of the release PR failed or didn't finish;"
 done

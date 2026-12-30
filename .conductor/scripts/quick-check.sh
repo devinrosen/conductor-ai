@@ -66,7 +66,7 @@ since=$(git rev-parse --verify --quiet "refs/remotes/origin/${branch}^{commit}" 
 [ -n "${since}" ] || full "the last pushed commit of ${branch:-this checkout} isn't known"
 
 base="${FEATURE_BASE_BRANCH:-}"
-case "${base}" in "" | *"{{"*) base=main ;; esac
+case "${base}" in "") base=main ;; esac
 rc=0
 out=$("${cmd[@]}" pipeline quick-check --base "${base}" --since "${since}") || rc=$?
 [ "${rc}" -ne 143 ] || exit 143

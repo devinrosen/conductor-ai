@@ -21,14 +21,13 @@ source "$(lib_path lib-release-config.sh)"
 
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-PR_NUMBER=$(clean PR_NUMBER)
-REPO=$(clean REPO)
-APPROVED_HEAD=$(clean APPROVED_HEAD)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-DRY_RUN=$(clean DRY_RUN)
-INTERVAL=$(clean MERGE_POLL_INTERVAL); [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
-LIMIT=$(clean MERGE_POLL_LIMIT); [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
+PR_NUMBER=${PR_NUMBER:-}
+REPO=${REPO:-}
+APPROVED_HEAD=${APPROVED_HEAD:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+DRY_RUN=${DRY_RUN:-}
+INTERVAL=${MERGE_POLL_INTERVAL:-}; [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
+LIMIT=${MERGE_POLL_LIMIT:-}; [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
 
 emit() { # CONTEXT MERGE_COMMIT
   jq -n --arg c "$1" --arg s "$2" '{markers: [], context: $c, release_merge_commit: $s}' \

@@ -61,11 +61,10 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
-case "${BASE_BRANCH:-}" in "" | *"{{"*) fail "no base branch" ;; esac
+case "${BASE_BRANCH:-}" in "") fail "no base branch" ;; esac
 case "${ASKED:-}" in true | false) ;; *) fail "ASKED must be true or false, got '${ASKED:-}'" ;; esac
 case "${BASE_DEFERRED:-}" in true | false) ;; *) fail "BASE_DEFERRED must be true or false, got '${BASE_DEFERRED:-}'" ;; esac
 PREPARE_AGAIN="${PREPARE_AGAIN:-false}"
-case "${PREPARE_AGAIN}" in *"{{"*) PREPARE_AGAIN=false ;; esac
 case "${PREPARE_AGAIN}" in true | false) ;; *) fail "PREPARE_AGAIN must be true or false, got '${PREPARE_AGAIN}'" ;; esac
 
 # emit MARKERS(JSON array) SHA CONTEXT: adds synced_from (HEAD_SHA) with base_synced or
