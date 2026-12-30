@@ -108,7 +108,7 @@ fn parked_at_the_cap(cost: f64) -> (Fixture, String) {
     let (f, run) = running_at_cost(cost);
     crate::test_helpers::set_watch_mode(&f.conn, "night");
     f.poll();
-    let pause = get_workflow_run(&f.conn, &run).unwrap().unwrap().pause;
+    let pause = get_workflow_run(&f.conn, &run).unwrap().unwrap().pause.clone();
     assert_eq!(pause.map(|p| p.by).as_deref(), Some(COST_CAP_BY));
     pause_takes_effect(&f, "review");
     f.poll();
