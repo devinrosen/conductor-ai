@@ -8,7 +8,7 @@ mod umbrella;
 mod unresolved;
 
 pub use flow::{ticket_flow, FlowWeek, KindCounts, Pace, RepoFlow, TicketFlow};
-pub use kind::{kind_of, TicketKind};
+pub use kind::{kinds_of, TicketKind};
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub use sync_all::{
     sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_repos,
@@ -110,6 +110,13 @@ impl ClosedAs {
             ClosedAs::Done => "done",
             ClosedAs::NotPlanned => "not_planned",
         }
+    }
+
+    /// The `ClosedAs` of a stored `tickets.closed_as`, the inverse of [`ClosedAs::as_str`].
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [ClosedAs::Done, ClosedAs::NotPlanned]
+            .into_iter()
+            .find(|c| c.as_str() == value)
     }
 
     /// The `ClosedAs` of GitHub's `stateReason` (any case): `NOT_PLANNED` and `DUPLICATE` are

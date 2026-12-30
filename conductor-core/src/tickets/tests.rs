@@ -4272,3 +4272,12 @@ mod closed_reads {
         assert_eq!(flow(&conn).synced_at, None);
     }
 }
+
+#[test]
+fn closed_as_reads_back_what_it_writes_and_nothing_else() {
+    for closed_as in [ClosedAs::Done, ClosedAs::NotPlanned] {
+        assert_eq!(ClosedAs::from_stored(closed_as.as_str()), Some(closed_as));
+    }
+    assert_eq!(ClosedAs::from_stored("duplicate"), None);
+    assert_eq!(ClosedAs::from_stored(""), None);
+}

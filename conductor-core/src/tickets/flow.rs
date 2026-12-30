@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::kind::{kind_of, TicketKind};
 use super::umbrella_numbers;
+use super::ClosedAs;
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -131,13 +132,7 @@ struct Counted {
     open: bool,
     filed_at: Option<DateTime<Utc>>,
     /// When and how it was closed; only for a ticket that is closed.
-    closed: Option<(DateTime<Utc>, Closed)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Closed {
-    Done,
-    NotPlanned,
+    closed: Option<(DateTime<Utc>, ClosedAs)>,
 }
 
 /// The flow of the repo `repo` (a slug), or of every registered repo by slug, as of `now`, with
@@ -161,7 +156,7 @@ where
     }
     // `list` orders the repos by slug.
     let repos: Vec<Repo> = match repo {
-        Some(slug) => vec![crate::queue::find_repo(conn, config, slug)?],
+        Some(slug) => vec![RepoManager::new(conn, config).get_by_slug(slug)?],
         None => RepoManager::new(conn, config).list()?,
     };
     let repos = repos
@@ -235,8 +230,8 @@ where
                 week.filed.add(t.kind);
             }
             match t.closed {
-                Some((at, Closed::Done)) if within(at) => week.done.add(t.kind),
-                Some((at, Closed::NotPlanned)) if within(at) => week.not_planned.add(t.kind),
+                Some((at, ClosedAs::Done)) if within(at) => week.done.add(t.kind),
+                Some((at, ClosedAs::NotPlanned)) if within(at) => week.not_planned.add(t.kind),
                 _ => {}
             }
         }
@@ -302,7 +297,14 @@ fn counted_tickets(conn: &Connection, repo_id: &str) -> Result<Vec<Counted>> {
     let named_as_umbrella: HashSet<u64> = umbrella_numbers(conn, repo_id)?;
     let mut counted = Vec::with_capacity(rows.len());
     for (source_id, state, labels, filed_at, closed_at, closed_as) in rows {
-        let label_names: Vec<String> = serde_json::from_str(&labels).unwrap_or_default();
+        let label_names: Vec<String> = serde_json::from_str(&labels).unwrap_or_else(|e| {
+            tracing::warn!(
+                repo_id,
+                source_id,
+                "ticket flow: unreadable labels, counted with none: {e}"
+            );
+            Vec::new()
+        });
         let labelled_umbrella = label_names
             .iter()
             .any(|l| l.eq_ignore_ascii_case(UMBRELLA_LABEL));
@@ -313,18 +315,22 @@ fn counted_tickets(conn: &Connection, repo_id: &str) -> Result<Vec<Counted>> {
             continue;
         }
         let is_closed = state == "closed";
-        let closed_as = match closed_as.as_deref() {
-            Some("done") => Some(Closed::Done),
-            Some("not_planned") => Some(Closed::NotPlanned),
-            _ => None,
-        };
-        let closed = match (
-            is_closed,
-            closed_at.as_deref().and_then(parse_time),
-            closed_as,
-        ) {
-            (true, Some(at), Some(how)) => Some((at, how)),
-            _ => None,
+        let closed = if is_closed {
+            let at = closed_at.as_deref().and_then(parse_time);
+            let how = closed_as.as_deref().and_then(ClosedAs::from_stored);
+            if at.is_none() || how.is_none() {
+                // Not yet synced since the migration, or bad data: it is in no week's closed.
+                tracing::warn!(
+                    repo_id,
+                    source_id,
+                    closed_at = ?closed_at,
+                    closed_as = ?closed_as,
+                    "ticket flow: closed ticket without a usable closing date or reason, not counted as closed"
+                );
+            }
+            at.zip(how)
+        } else {
+            None
         };
         counted.push(Counted {
             kind: kind_of("github", &labels, ""),

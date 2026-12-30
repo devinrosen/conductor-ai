@@ -32,7 +32,7 @@ use super::QueueState;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::tickets::{kind_of, TicketKind};
+use crate::tickets::{kinds_of, TicketKind};
 use crate::workflow::manager::failure_chain::run_failure_leaves;
 use crate::workflow::run_stats::round_cost;
 use crate::workflow::{failed_root_runs_since, WorkflowRun, WorkflowStepStatus};
@@ -397,21 +397,7 @@ fn fill_kinds(conn: &Connection, group: &Group, figures: &mut MilestoneTrends) -
         return Ok(());
     }
     let ids: Vec<&str> = group.tickets.keys().map(String::as_str).collect();
-    let json =
-        serde_json::to_string(&ids).map_err(|e| ConductorError::InvalidInput(e.to_string()))?;
-    let mut stmt = conn.prepare(
-        "SELECT source_id, source_type, labels, raw_json FROM tickets \
-         WHERE id IN (SELECT value FROM json_each(?1))",
-    )?;
-    let kinds: HashMap<String, Option<TicketKind>> = stmt
-        .query_map([json], |row| {
-            let source_id: String = row.get(0)?;
-            let source_type: String = row.get(1)?;
-            let labels: String = row.get(2)?;
-            let raw_json: String = row.get(3)?;
-            Ok((source_id, kind_of(&source_type, &labels, &raw_json)))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
+    let kinds = kinds_of(conn, &ids)?;
     for ticket in &mut figures.tickets {
         ticket.kind = kinds.get(&ticket.ticket).copied().flatten();
     }

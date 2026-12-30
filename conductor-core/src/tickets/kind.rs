@@ -30,10 +30,34 @@ pub const KINDS: &[(TicketKind, &[&str], &[&str])] = &[
     ),
 ];
 
+/// The kind of each ticket of `ids` (ticket IDs), as it is now, by one query. A ticket that
+/// isn't stored is left out of the map; one with no kind maps to `None`. Keyed by `source_id`.
+pub fn kinds_of(
+    conn: &rusqlite::Connection,
+    ids: &[&str],
+) -> crate::error::Result<std::collections::HashMap<String, Option<TicketKind>>> {
+    let json = serde_json::to_string(ids)
+        .map_err(|e| crate::error::ConductorError::InvalidInput(e.to_string()))?;
+    let mut stmt = conn.prepare(
+        "SELECT source_id, source_type, labels, raw_json FROM tickets \
+         WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let kinds = stmt
+        .query_map([json], |row| {
+            let source_id: String = row.get(0)?;
+            let source_type: String = row.get(1)?;
+            let labels: String = row.get(2)?;
+            let raw_json: String = row.get(3)?;
+            Ok((source_id, kind_of(&source_type, &labels, &raw_json)))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(kinds)
+}
+
 /// The kind of a ticket of `source_type` with the stored `labels_json` (a JSON list of names)
 /// and `raw_json`: by its labels for GitHub, by `fields.issuetype.name` for Jira. `None` when
 /// nothing in [`KINDS`] fits, or for another source.
-pub fn kind_of(source_type: &str, labels_json: &str, raw_json: &str) -> Option<TicketKind> {
+pub(super) fn kind_of(source_type: &str, labels_json: &str, raw_json: &str) -> Option<TicketKind> {
     match source_type {
         "github" => {
             let labels: Vec<String> = serde_json::from_str(labels_json).unwrap_or_default();

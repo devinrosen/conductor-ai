@@ -153,6 +153,19 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
+/// Add each `(column, definition)` of `columns` that `table` doesn't have yet, so a database an
+/// earlier build left with some of them recovers.
+fn add_columns_if_missing(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    for (column, definition) in columns {
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
@@ -583,13 +596,11 @@ fn add_agent_stuck_signs(tx: &Connection) -> Result<()> {
 fn add_server_keys(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/124_server_keys.sql"))?;
     if table_exists(tx, "queue_actions")? {
-        for column in ["key_id", "key_name"] {
-            if !column_exists(tx, "queue_actions", column)? {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE queue_actions ADD COLUMN {column} TEXT"
-                ))?;
-            }
-        }
+        add_columns_if_missing(
+            tx,
+            "queue_actions",
+            &[("key_id", "TEXT"), ("key_name", "TEXT")],
+        )?;
     }
     Ok(())
 }
@@ -600,20 +611,18 @@ fn add_server_keys(tx: &Connection) -> Result<()> {
 fn add_ticket_flow(tx: &Connection) -> Result<()> {
     tx.execute_batch(include_str!("migrations/125_ticket_flow.sql"))?;
     if table_exists(tx, "tickets")? {
-        for (column, definition) in [
-            ("filed_at", "TEXT"),
-            ("closed_at", "TEXT"),
-            (
-                "closed_as",
-                "TEXT CHECK (closed_as IN ('done', 'not_planned'))",
-            ),
-        ] {
-            if !column_exists(tx, "tickets", column)? {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE tickets ADD COLUMN {column} {definition}"
-                ))?;
-            }
-        }
+        add_columns_if_missing(
+            tx,
+            "tickets",
+            &[
+                ("filed_at", "TEXT"),
+                ("closed_at", "TEXT"),
+                (
+                    "closed_as",
+                    "TEXT CHECK (closed_as IN ('done', 'not_planned'))",
+                ),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -2547,17 +2556,15 @@ fn run_to_106(conn: &Connection) -> Result<()> {
             // Add only the columns still missing, so a database an earlier build left with
             // some of them recovers; the transaction rolls back on error.
             let tx = conn.unchecked_transaction()?;
-            for column in [
-                "pipeline_base_version",
-                "pipeline_base_sha256",
-                "pipeline_overrides",
-            ] {
-                if !column_exists(&tx, "workflow_runs", column)? {
-                    tx.execute_batch(&format!(
-                        "ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"
-                    ))?;
-                }
-            }
+            add_columns_if_missing(
+                &tx,
+                "workflow_runs",
+                &[
+                    ("pipeline_base_version", "TEXT"),
+                    ("pipeline_base_sha256", "TEXT"),
+                    ("pipeline_overrides", "TEXT"),
+                ],
+            )?;
             tx.commit()?;
         }
         bump_version(conn, 98)?;
