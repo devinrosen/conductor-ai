@@ -12,6 +12,7 @@ mod gates;
 mod issues;
 mod needs_you;
 mod pipeline;
+mod plan;
 mod prs;
 mod queue;
 mod repos;
@@ -33,6 +34,8 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_run_stats",
     "conductor_usage",
     "conductor_needs_you",
+    // Reads the stored milestones; writes only a sync request, and never asks GitHub.
+    "conductor_plan",
     "conductor_queue_pool_list",
     "conductor_queue_milestone_report",
     "conductor_queue_recap",
@@ -1904,6 +1907,33 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
+            "conductor_plan",
+            "The open milestones of each GitHub repo in the owner's order, and what each waits \
+             for. The order comes from `After: https://github.com/<owner>/<repo>/milestone/<number>` \
+             lines in the milestones' descriptions; \"blocked by\" links stay what the queue \
+             reads. `repos` by slug, each with `synced_at`, `error` (why the last sync failed), \
+             `sync_requested` (its data was older than 5 minutes or never synced, so a sync was \
+             asked of the API server) and `milestones` in the plan's order (null when never \
+             synced): `number`, `title`, `url`, `order_given` (false for those listed last, by \
+             number, with no order given), `after` (the still open milestones its own lines \
+             name: `repo`, `number`, `title`, which is null for a repo never synced), `tickets` \
+             (`closed` and `total`, umbrellas not counted) and `state`: `kind` running (a ticket \
+             of it is in this machine's queue and not finished), done (it has tickets and all \
+             are closed), waits (with `waits_for`: `kind` milestone, or ticket with `ticket` and \
+             its open outside `blocker`) or ready. `warnings` are lines that can't be followed: \
+             `kind` not_an_address (`repo`, `number`, `text`), circle (`milestones`), \
+             not_registered (`repo`, `number`, `url`) or sync_request_failed (`repo`, `error`: \
+             asking for a sync failed). Reads only stored data and never asks \
+             GitHub. Same JSON as `conductor plan --json`.",
+            schema_typed(&[(
+                "repo",
+                "string_list",
+                "Only these repos: slugs, as an array of strings or comma-separated (default: \
+                 every GitHub repo). An unknown repo is an error",
+                false,
+            )]),
+        ),
+        Tool::new(
             "conductor_list_repos",
             "List all registered repos and their slugs. Includes active run counts per repo \
              (running, waiting, pending) so you can triage work across repos at a glance. \
@@ -2345,6 +2375,7 @@ pub(super) fn dispatch_tool(
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
         "conductor_needs_you" => needs_you::tool_needs_you(conductor),
+        "conductor_plan" => plan::tool_plan(conductor, args),
         "conductor_queue_status" => queue::tool_queue_status(conductor, args),
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),

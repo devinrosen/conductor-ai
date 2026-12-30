@@ -9,8 +9,17 @@ Each release has a GitHub milestone and a `release/X.Y.Z` branch.
 **A planned milestone has a name that says what it is about, and no version:** "Keys and roles", not "0.48.0". It gets its version when it is next to start. The version depends on what ends up in the milestone, and the order of later milestones changes often. With a number from the start, each change means renumbering the ones after it, and every text that names them.
 
 - **Give it its version before anything uses it:** before cutting the release branch, queuing the tickets (also with `--after-release`) or pairing with a runkon milestone. The queue finds `release/X.Y.Z` by the milestone's title, and the release scripts, `Pairs with` and the pairing checks use the version too. Rename the milestone; its tickets, links and web address stay the same.
-- **Point to tickets, not to milestones.** In issues, milestone descriptions and notes, write "waits for #123", and add the "blocked by" link. That stays true when the ticket moves to another milestone. To name a milestone anyway, link its address (`https://github.com/<owner>/<repo>/milestone/<number>`), whose number doesn't change when it is renamed.
-- **Order planned milestones with "blocked by" links between their tickets** where one needs the other. Don't write "after X.Y.Z" in a description.
+- **Point to tickets, not to milestones.** In issues, milestone descriptions and notes, write "waits for #123", and add the "blocked by" link. That stays true when the ticket moves to another milestone. To name a milestone anyway, as an `After:` line does, link its address (`https://github.com/<owner>/<repo>/milestone/<number>`), whose number doesn't change when it is renamed.
+- **"Blocked by" links stay for tickets that need each other.** They are what the queue reads, and it holds an item until its blockers merge.
+- **The owner's order of planned milestones goes in an `After:` line** in the description of the later one, with the address of the one before it:
+
+  ```
+  After: https://github.com/<owner>/<repo>/milestone/<number>
+  ```
+
+  The line stands alone, one address per line, and case and spaces around it don't matter. A milestone may have several, also to other repos. `conductor plan` and the MCP tool `conductor_plan` read them: the open milestones in that order, and what each waits for. A line they can't follow (a circle, text that isn't an address, a repo not registered here) is a warning. The order changes nothing in what the queue holds or starts.
+- **Don't write a version or a title in prose**, such as "after X.Y.Z": it goes stale when the milestone is renamed, and nothing reads it.
+- **A public repo's `After:` line names public repos only.** Descriptions are public.
 - A milestone that is running, or queued behind the one that is, keeps its version.
 
 ## Choosing the version

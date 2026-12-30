@@ -5,6 +5,7 @@ pub mod mcp;
 pub mod needs_you;
 pub mod notifications;
 pub mod pipeline;
+pub mod plan;
 pub mod queue;
 pub mod repo;
 pub mod server;
