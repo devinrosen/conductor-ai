@@ -119,15 +119,10 @@ impl AgentAction {
         match self {
             AgentAction::Recheck => (!limits.answer_holds).then(|| "answer_holds".to_string()),
             AgentAction::Retry => (!limits.retry).then(|| "retry".to_string()),
-            AgentAction::Fixing { marks } => {
-                if *marks >= limits.fix_attempts {
-                    Some("fix_attempts".to_string())
-                } else if limits.fix_hours == 0 {
-                    Some("fix_hours".to_string())
-                } else {
-                    None
-                }
-            }
+            AgentAction::Fixing { marks } => match &limits.fixes {
+                Some(fixes) if *marks < fixes.attempts() => None,
+                _ => Some("fixes".to_string()),
+            },
             AgentAction::SignOff | AgentAction::Gate(_) => {
                 let kinds = self.gate_kinds().unwrap_or_default();
                 let missing: Vec<&str> = kinds
@@ -155,14 +150,12 @@ impl AgentAction {
                 let names: Vec<&str> = kinds.iter().map(|k| k.name()).collect();
                 format!("`answer_gates` to have {}", names.join(", "))
             }
-            _ if key == "fix_attempts" => {
-                let marks = match self {
-                    AgentAction::Fixing { marks } => *marks,
-                    _ => 0,
-                };
-                format!("a `fix_attempts` left (an agent marked it {marks} times already)")
-            }
-            _ if key == "fix_hours" => "`fix_hours` of 1 or more".to_string(),
+            _ if key == "fixes" => match self {
+                AgentAction::Fixing { marks } if *marks > 0 => {
+                    format!("an attempt left in `fixes` (an agent marked it {marks} times already)")
+                }
+                _ => "`fixes` to allow a fix".to_string(),
+            },
             _ => format!("`{key}`"),
         }
     }
@@ -650,10 +643,14 @@ mod tests {
             answer_holds: Some(true),
             answer_gates: Some(GateKind::ALL.to_vec()),
             retry: Some(true),
-            fix_attempts: Some(1),
-            fix_hours: Some(1),
+            fixes: Some(Some(fixes(1, 1))),
             cost_cap_usd: Some(20.0),
         })
+    }
+
+    fn fixes(attempts: u32, hours: u64) -> crate::queue::watch::Fixes {
+        crate::queue::watch::Fixes::new(attempts, std::time::Duration::from_secs(hours * 3600))
+            .unwrap()
     }
 
     fn gate(kinds: &[GateKind]) -> AgentAction {
@@ -728,7 +725,7 @@ mod tests {
         let cases = [
             (AgentAction::Recheck, "answer_holds"),
             (AgentAction::Retry, "retry"),
-            (AgentAction::Fixing { marks: 0 }, "fix_attempts"),
+            (AgentAction::Fixing { marks: 0 }, "fixes"),
             (AgentAction::SignOff, "answer_gates"),
             (gate(&[GateKind::Plan]), "answer_gates"),
         ];
@@ -753,8 +750,7 @@ mod tests {
             answer_holds: over.answer_holds.or(Some(true)),
             answer_gates: over.answer_gates.or(Some(GateKind::ALL.to_vec())),
             retry: over.retry.or(Some(true)),
-            fix_attempts: over.fix_attempts.or(Some(1)),
-            fix_hours: over.fix_hours.or(Some(1)),
+            fixes: over.fixes.or(Some(Some(fixes(1, 1)))),
             cost_cap_usd: over.cost_cap_usd,
         };
         let policy_key = |key: &str| (RefusedBy::Policy, key.to_string());
@@ -782,21 +778,11 @@ mod tests {
             refused(
                 AgentAction::Fixing { marks: 0 },
                 all(ModeOverride {
-                    fix_attempts: Some(0),
+                    fixes: Some(None),
                     ..Default::default()
                 })
             ),
-            policy_key("fix_attempts")
-        );
-        assert_eq!(
-            refused(
-                AgentAction::Fixing { marks: 0 },
-                all(ModeOverride {
-                    fix_hours: Some(0),
-                    ..Default::default()
-                })
-            ),
-            policy_key("fix_hours")
+            policy_key("fixes")
         );
         let only_plan = all(ModeOverride {
             answer_gates: Some(vec![GateKind::Plan]),
@@ -824,8 +810,7 @@ mod tests {
         .is_ok());
         // The lower numbers and the lower cap are the ones in force.
         let lower = all(ModeOverride {
-            fix_attempts: Some(5),
-            fix_hours: Some(3),
+            fixes: Some(Some(fixes(5, 3))),
             cost_cap_usd: Some(4.0),
             ..Default::default()
         });
@@ -838,10 +823,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (limits.fix_attempts, limits.fix_hours, limits.cost_cap_usd),
-            (1, 1, Some(4.0))
+            (limits.fixes, limits.cost_cap_usd),
+            (Some(fixes(1, 1)), Some(4.0))
         );
-        // An agent's marks count against `fix_attempts`.
+        // An agent's marks count against the attempts of `fixes`.
         let r = decide(
             &AgentAction::Fixing { marks: 1 },
             "night",
@@ -850,7 +835,13 @@ mod tests {
             &night_policy(),
         )
         .unwrap_err();
-        assert_eq!((r.by, r.key.as_str()), (RefusedBy::Mode, "fix_attempts"));
+        assert_eq!((r.by, r.key.as_str()), (RefusedBy::Mode, "fixes"));
+        assert!(
+            r.message
+                .contains("an attempt left in `fixes` (an agent marked it 1 times already)"),
+            "{}",
+            r.message
+        );
     }
 
     #[test]

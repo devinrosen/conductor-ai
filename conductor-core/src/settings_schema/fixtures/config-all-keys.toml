@@ -127,8 +127,7 @@ max_wait = "30m"
 answer_holds = true
 answer_gates = ["plan", "removed_tests"]
 retry = true
-fix_attempts = 1
-fix_hours = 2
+fixes = { attempts = 1, longest = "2h" }
 cost_cap_usd = 10.0
 notify = "all"
 

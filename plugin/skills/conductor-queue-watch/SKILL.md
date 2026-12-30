@@ -28,7 +28,7 @@ What an agent may do with queue items comes from the machine's **watch mode** (`
   | `queue answer` and `queue recheck` (answering a held ticket) | `answer_holds` |
   | A gate answer (approve or reject), `queue approve` of a sign-off | the gate's kind in `answer_gates` (`plan`, `review_stop`, `pipeline`, `removed_tests`) |
   | Any `queue retry`, also `--after` and `--close-as-fixed` | `retry` |
-  | A `queue fixing` mark | a `fix_attempts` left for the item; the mark lasts at most `fix_hours` |
+  | A `queue fixing` mark | an attempt of `fixes` left for the item; the mark lasts at most its `longest` |
   | `queue approve` of a ticket held as not ready (start it anyway) | always a person |
 
 - **The repo's policy** (`[queue.agent]`) can only narrow the mode, and a repo without one allows nothing.
@@ -57,7 +57,7 @@ A row applies only when the item's `agent_may.allowed` is true. Otherwise the it
 | Outcome | Needs | Do | Leave it when |
 |---|---|---|---|
 | Not ready (`not_ready`) | `answer_holds` | Post the check's suggested answers with `conductor_queue_answer` (`queue answer <ticket> --body-file <file>`), which posts, syncs and checks again in one call, when you agree with all of them and they stay inside the ticket's scope. | An answer would change the scope, is a design choice, or you would answer differently |
-| Failed run or merge (`parked`) | `retry`; to fix, `fix_attempts` and `fix_hours` | A cause outside the ticket (a flaky check, a full disk that has space again): retry from the failed step, `conductor_queue_retry` with `resume` and `from_step` (`queue retry <ticket> --from-step <step>`), or `merge_again` for a merge (`queue retry <ticket>`). Else, with a fix attempt left: mark it with `conductor_queue_fixing` (`queue fixing <ticket> --note <text> --for <hours>`, at most `fix_hours`), fix within the ticket's scope in the item's worktree, run the repo's build and lint, then retry from the failed step. A retry ends the mark. | The time of the attempt has passed (the mark ran out and the item is `parked` again) or the `fix_attempts` are used up: clear the mark (`conductor_queue_fixing` with `clear: true`, `queue fixing <ticket> --clear`) and leave it |
+| Failed run or merge (`parked`) | `retry`; to fix, `fixes` (its `attempts` and `longest`) | A cause outside the ticket (a flaky check, a full disk that has space again): retry from the failed step, `conductor_queue_retry` with `resume` and `from_step` (`queue retry <ticket> --from-step <step>`), or `merge_again` for a merge (`queue retry <ticket>`). Else, with a fix attempt left: mark it with `conductor_queue_fixing` (`queue fixing <ticket> --note <text> --for <hours>`, at most the `longest` of `fixes`), fix within the ticket's scope in the item's worktree, run the repo's build and lint, then retry from the failed step. A retry ends the mark. | The time of the attempt has passed (the mark ran out and the item is `parked` again) or the `attempts` of `fixes` are used up: clear the mark (`conductor_queue_fixing` with `clear: true`, `queue fixing <ticket> --clear`) and leave it |
 | Review stop at a gate (`gate_waiting`) | `review_stop` | Check each finding against the code on the PR's branch. Approve (`conductor_approve_gate`) when it is wrong, handled or not worth a round. Reject once (`conductor_reject_gate` with `feedback`) when it is clearly real. | It comes back after that one rejection |
 | Pipeline-change sign-off (a `pipeline` gate, or `sign_off: needed`) | `pipeline` | First check that `agent_may.allowed` is true: a gate that also has a criterion only a person can check is the owner's. Then read the whole diff (`gh pr diff`). Approve when there is no problem: `conductor_approve_gate`, or `conductor_queue_approve` (`queue approve <ticket>`) for `sign_off: needed`. | Any doubt about what it changes for other repos |
 | Removed or changed tests (a `removed_tests` gate) | `removed_tests` | Approve (`conductor_approve_gate`) when the ticket asks for the behaviour change, or another test covers the same thing. | Neither is clearly true |
@@ -164,7 +164,7 @@ The merge asks a person: the review posted as a COMMENT and needs a sign-off, or
    - `resume` with `from_step` (the recommended step, or another): the run can go on from where it stopped.
    - `start_over`: a new run.
    - Pass `after: <ticket>` when it has to wait for another queued ticket to merge first.
-3. If it needs a fix first (a bug in the pipeline, a broken base, a test to repair), mark it with `conductor_queue_fixing` (`ticket`, `note` saying what is being done, `hours` if more than the default 4) while you work, then retry it. A retry ends the mark. The mark lasts at most the mode's `fix_hours`, and the owner's instructions may set less.
+3. If it needs a fix first (a bug in the pipeline, a broken base, a test to repair), mark it with `conductor_queue_fixing` (`ticket`, `note` saying what is being done, `hours` if more than the default 4) while you work, then retry it. A retry ends the mark. The mark lasts at most the `longest` of the mode's `fixes`, and the owner's instructions may set less.
 
 ### `parked`: already fixed
 

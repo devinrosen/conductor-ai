@@ -93,6 +93,9 @@ pub fn schema(kind: SettingsSchema) -> Value {
     if let Some(file) = kind.renames() {
         add_old_names(&mut value, file);
     }
+    if kind == SettingsSchema::Config {
+        add_old_fix_keys(&mut value);
+    }
     value
 }
 
@@ -215,28 +218,71 @@ fn add_old_names(root: &mut Value, file: SettingsFile) {
                 rename.old
             )
         });
-        if !properties.contains_key(rename.old) {
-            properties.insert(rename.old.to_string(), old_name_schema(new, rename.new));
+        let schema = if rename.part {
+            part_name_schema(rename.new)
+        } else {
+            old_name_schema(new, rename.new)
+        };
+        add_old_name(table, rename.old, rename.new, schema);
+    }
+}
+
+/// Add the old name `old` of `new` to `table`, as `schema` unless the types have it already,
+/// and refuse the two names together, as the reader does. An old name stands in for a required
+/// new one.
+fn add_old_name(table: &mut Map<String, Value>, old: &str, new: &str, schema: Value) {
+    let properties = table
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("a table has properties");
+    if !properties.contains_key(old) {
+        properties.insert(old.to_string(), schema);
+    }
+    let mut rules = vec![json!({ "not": { "required": [old, new] } })];
+    if let Some(required) = table.get_mut("required").and_then(Value::as_array_mut) {
+        if let Some(i) = required.iter().position(|n| n == new) {
+            required.remove(i);
+            rules.push(json!({
+                "anyOf": [{ "required": [new] }, { "required": [old] }]
+            }));
         }
-        let mut rules = vec![json!({ "not": { "required": [rename.old, rename.new] } })];
-        if let Some(required) = table.get_mut("required").and_then(Value::as_array_mut) {
-            if let Some(i) = required.iter().position(|n| n == rename.new) {
-                required.remove(i);
-                rules.push(json!({
-                    "anyOf": [{ "required": [rename.new] }, { "required": [rename.old] }]
-                }));
-            }
-            if required.is_empty() {
-                table.remove("required");
-            }
-        }
-        let all_of = table
-            .entry("allOf")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(list) = all_of.as_array_mut() {
-            list.extend(rules);
+        if required.is_empty() {
+            table.remove("required");
         }
     }
+    let all_of = table
+        .entry("allOf")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = all_of.as_array_mut() {
+        list.extend(rules);
+    }
+}
+
+/// The old names of `fixes` in config.toml's `[queue.watch_modes.<name>]` (#4629), which has no
+/// table of renames: added to its table as pipeline.toml's are from theirs.
+fn add_old_fix_keys(root: &mut Value) {
+    let table = root
+        .pointer_mut("/definitions/WatchModeTable")
+        .and_then(Value::as_object_mut)
+        .expect("the config schema has WatchModeTable");
+    for old in crate::queue::watch::OLD_FIX_KEYS {
+        add_old_name(table, old, "fixes", part_name_schema("fixes"));
+    }
+}
+
+/// The schema of an old name that is a part of `new_name` (a [`setting_names::Rename::part`]):
+/// a whole number, 0 meaning `"none"`, marked deprecated.
+fn part_name_schema(new_name: &str) -> Value {
+    json!({
+        "description": format!(
+            "Old name of a part of `{new_name}`; still read, 0 meaning \"none\". Don't set it \
+             with `{new_name}`."
+        ),
+        "type": "integer",
+        "minimum": 0,
+        "maximum": u32::MAX,
+        "deprecated": true,
+    })
 }
 
 /// The schema of an old name: its new name's, `new`, marked deprecated.

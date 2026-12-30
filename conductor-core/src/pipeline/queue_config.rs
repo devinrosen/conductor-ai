@@ -46,8 +46,13 @@ pub struct QueueConfig {
     pub give_back_slot_after: Option<String>,
     /// `[queue.agent]`: the most that any watch mode may let an agent do with this repo's queue
     /// items (#3999). Read from the registered checkout ([`read_agent_policy`]). Without it an
-    /// agent may do nothing here.
-    #[serde(default)]
+    /// agent may do nothing here. The old names of `fixes`, `fix_attempts` and `fix_hours`, are
+    /// read as `fixes` (#4629).
+    #[serde(
+        default,
+        deserialize_with = "crate::queue::watch::modes::deserialize_policy"
+    )]
+    #[schemars(with = "Option<crate::queue::watch::ModeOverride>")]
     pub agent: Option<crate::queue::watch::ModeOverride>,
     /// `[queue.branch_suites]`: run the device suites on the base branch after every so many of
     /// the queue's merges into it (#4491). Off when absent. Read from the registered checkout at
@@ -868,6 +873,137 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not of a repo's `[queue.agent]`"), "{err}");
+    }
+
+    /// The `[queue.agent]` of a pipeline.toml's text, or why it is refused.
+    fn policy_of(text: &str) -> std::result::Result<crate::queue::watch::ModeOverride, String> {
+        crate::pipeline::pin::parse_pipeline_toml(text, "pipeline.toml")
+            .map(|p| p.queue.and_then(|q| q.agent).expect("a [queue.agent]"))
+            .map_err(|e| e.to_string())
+    }
+
+    fn fixes(attempts: u32, secs: u64) -> crate::queue::watch::Fixes {
+        crate::queue::watch::Fixes::new(attempts, Duration::from_secs(secs)).unwrap()
+    }
+
+    #[test]
+    fn fixes_is_read_as_a_value_and_as_none_in_pipeline_toml() {
+        let policy =
+            policy_of("[queue.agent]\nfixes = { attempts = 2, longest = \"30m\" }\n").unwrap();
+        assert_eq!(policy.fixes, Some(Some(fixes(2, 1800))));
+        assert_eq!(policy.over_off().fixes, Some(fixes(2, 1800)));
+        let policy = policy_of("[queue.agent]\nretry = true\nfixes = \"none\"\n").unwrap();
+        assert_eq!(policy.fixes, Some(None));
+        assert_eq!(policy.over_off().fixes, None);
+        // Left out, it is `off`'s: none.
+        let policy = policy_of("[queue.agent]\nretry = true\n").unwrap();
+        assert_eq!((policy.fixes, policy.over_off().fixes), (None, None));
+    }
+
+    #[test]
+    fn a_bad_fixes_is_refused_in_pipeline_toml_naming_the_part() {
+        for (value, named) in [
+            ("{ attempts = 1 }", "`longest` is missing"),
+            ("{ longest = \"1h\" }", "`attempts` is missing"),
+            (
+                "{ attempts = 0, longest = \"1h\" }",
+                "`attempts` must be 1 or more",
+            ),
+            (
+                "{ attempts = 1, longest = \"0m\" }",
+                "`longest` must be a minute or more, not \"0m\"",
+            ),
+            (
+                "{ attempts = 1, longest = 1 }",
+                "`longest` must be a duration",
+            ),
+            ("\"never\"", "`fixes` must be \"none\" or a table"),
+        ] {
+            let err = policy_of(&format!("[queue.agent]\nfixes = {value}\n")).unwrap_err();
+            assert!(err.contains(named), "{value}: {err}");
+            assert!(err.contains("pipeline.toml"), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_old_names_give_the_policy_they_gave_before_in_pipeline_toml() {
+        // Before #4629 the two numbers were laid over `off`'s, 0 and 0, and an agent could fix
+        // only when both were above 0.
+        for (old, new) in [
+            ("fix_attempts = 2\nfix_hours = 3", Some(fixes(2, 3 * 3600))),
+            ("fix_attempts = 1\nfix_hours = 1", Some(fixes(1, 3600))),
+            ("fix_attempts = 2", None),
+            ("fix_hours = 3", None),
+            ("fix_attempts = 0\nfix_hours = 3", None),
+            ("fix_attempts = 2\nfix_hours = 0", None),
+        ] {
+            let policy = policy_of(&format!("[queue.agent]\nretry = true\n{old}\n")).unwrap();
+            assert_eq!(policy.over_off().fixes, new, "{old}");
+            assert_eq!(policy.fixes, Some(new), "{old}: read as `fixes`");
+        }
+        for old in ["fix_attempts = 1", "fix_hours = 1"] {
+            let err = policy_of(&format!(
+                "[queue.agent]\n{old}\nfixes = {{ attempts = 1, longest = \"1h\" }}\n"
+            ))
+            .unwrap_err();
+            let key = old.split(' ').next().unwrap();
+            assert!(err.contains(&format!("`[queue.agent] {key}`")), "{err}");
+            assert!(err.contains("keep only `[queue.agent] fixes`"), "{err}");
+        }
+        let err = policy_of("[queue.agent]\nfix_hours = \"1h\"\n").unwrap_err();
+        assert!(err.contains("`fix_hours` must be a whole number"), "{err}");
+    }
+
+    /// conductor-ai's own `[queue.agent]` (#4629) holds the old names of `fixes` under a marker
+    /// that bump.sh turns into `fixes` in the 0.51.0 release commit. As it is, and with the
+    /// marker applied as bump.sh applies it, it gives the same policy: `night`'s, so that an agent
+    /// may do here what it could before in every mode.
+    #[test]
+    fn conductor_ais_policy_is_nights_under_the_old_and_the_new_names() {
+        use crate::queue::watch::{modes::built_in, Limits};
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let text = std::fs::read_to_string(root.join(".conductor/pipeline.toml")).unwrap();
+        // The marker and the setting lines under it, up to a blank line, a comment, a table
+        // header or the end of the file, become the setting.
+        let mut renamed = Vec::new();
+        let mut skipping = false;
+        for line in text.lines() {
+            let t = line.trim_start();
+            if skipping && !(t.is_empty() || t.starts_with('#') || t.starts_with('[')) {
+                continue;
+            }
+            skipping = false;
+            let marker = line
+                .strip_prefix("# Rename it with the ")
+                .and_then(|rest| rest.split_once(" release: "));
+            match marker {
+                Some((_, setting)) => {
+                    renamed.push(setting);
+                    skipping = true;
+                }
+                None => renamed.push(line),
+            }
+        }
+        let renamed = renamed.join("\n");
+        assert!(renamed.contains("\nfixes = {"), "{renamed}");
+        assert!(!renamed.contains("fix_attempts"), "{renamed}");
+        let old = policy_of(&text).unwrap();
+        let new = policy_of(&renamed).unwrap();
+        assert_eq!(old, new);
+        assert_eq!(old.over_off(), Limits::night());
+        assert_eq!(Limits::night().fixes, Some(fixes(1, 3600)));
+        // In each built-in mode, the limits in force are the mode's (with the policy's cap).
+        for mode in ["off", "day", "night"] {
+            let mode_limits = built_in(mode).unwrap();
+            assert_eq!(
+                mode_limits.stricter(&new.over_off()),
+                Limits {
+                    cost_cap_usd: Some(20.0),
+                    ..mode_limits
+                },
+                "{mode}"
+            );
+        }
     }
 
     fn write_pipeline_toml(root: &Path, body: &str) {

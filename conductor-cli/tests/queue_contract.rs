@@ -103,7 +103,7 @@ impl Home {
     fn let_agents_act(&self) {
         std::fs::write(
             self.dir.path().join("config.toml"),
-            "[queue.watch_modes.night]\nfix_attempts = 5\nfix_hours = 4\n",
+            "[queue.watch_modes.night]\nfixes = { attempts = 5, longest = \"4h\" }\n",
         )
         .unwrap();
         let repos: Vec<String> = self
@@ -117,9 +117,10 @@ impl Home {
         for (n, repo_id) in repos.iter().enumerate() {
             let checkout = self.dir.path().join(format!("checkout-{n}"));
             th::let_agents_act(&self.conn, repo_id, &checkout);
-            let policy = th::NIGHT_POLICY
-                .replace("fix_attempts = 1", "fix_attempts = 5")
-                .replace("fix_hours = 1", "fix_hours = 4");
+            let policy = th::NIGHT_POLICY.replace(
+                "fixes = { attempts = 1, longest = \"1h\" }",
+                "fixes = { attempts = 5, longest = \"4h\" }",
+            );
             th::write_pipeline_toml(&checkout, &policy);
         }
     }

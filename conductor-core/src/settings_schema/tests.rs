@@ -464,6 +464,37 @@ fn an_old_name_fits_alone_and_not_with_its_new_name() {
 }
 
 #[test]
+fn fixes_and_its_old_names_fit_as_the_readers_take_them() {
+    for (kind, table) in [
+        (SettingsSchema::Pipeline, "[queue.agent]"),
+        (SettingsSchema::Config, "[queue.watch_modes.night]"),
+    ] {
+        for value in ["\"none\"", "{ attempts = 2, longest = \"30m\" }"] {
+            let text = format!("{table}\nfixes = {value}\n");
+            assert_fits_and_reads(kind, &text, &text);
+        }
+        let old = format!("{table}\nfix_attempts = 2\nfix_hours = 0\n");
+        assert_fits_and_reads(kind, &old, &old);
+        for bad in [
+            "fixes = { attempts = 1 }",
+            "fixes = { longest = \"1h\" }",
+            "fixes = { attempts = 0, longest = \"1h\" }",
+            "fixes = { attempts = 1, longest = 1 }",
+            "fixes = \"never\"",
+            "fix_hours = 1\nfixes = \"none\"",
+            "fix_attempts = -1",
+        ] {
+            assert_both_refuse(kind, &format!("{table}\n{bad}\n"));
+        }
+    }
+    let schema = schema(SettingsSchema::Config);
+    let properties = &schema["definitions"]["WatchModeTable"]["properties"];
+    for old in crate::queue::watch::OLD_FIX_KEYS {
+        assert_eq!(properties[old]["deprecated"], Value::Bool(true), "{old}");
+    }
+}
+
+#[test]
 fn the_config_schema_holds_no_path_of_this_machine() {
     let text = render(SettingsSchema::Config);
     assert!(text.contains("\"default\": \"~/.conductor/workspaces\""));
