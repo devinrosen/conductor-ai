@@ -26,7 +26,8 @@ use rusqlite::Connection;
 use super::outside::{reap_unserved, OUTSIDE_PRIORITY};
 use super::pause::{parse_length, LengthError};
 use super::pools::{
-    describe_holder, open_pools_of, queue_items_of_runs, run_label, ticket_name, HolderView,
+    describe_holder, limit_of, open_pools_of, queue_items_of_runs, run_label, ticket_name,
+    HolderView,
 };
 use super::priority::{combine, stage_of, TableRanking};
 use super::runkon::item::step_pool_problem;
@@ -325,7 +326,7 @@ impl<'c> PoolLine<'c> {
         let view = open_pools_of(self.conn)?.get(self.pool.id().as_str(), now)?;
         let mut said = if !view.holders.is_empty() {
             format!("taken by {}", names(view.holders.iter()))
-        } else if view.capacity == Some(0) {
+        } else if limit_of(&view.size) == Some(0) {
             "it is held, with no places".to_string()
         } else {
             "nobody has a place in it".to_string()

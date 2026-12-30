@@ -21,7 +21,8 @@ use conductor_core::queue::assignments::{
 };
 use conductor_core::queue::display::external_wait_text;
 use conductor_core::queue::pools::{
-    self, describe_holder, HolderView, LivePoolSize, PoolOverview, PoolView, WaiterRank,
+    self, describe_holder, HolderView, LiveCapacity, LivePoolSize, PoolCapacity, PoolOverview,
+    PoolView, WaiterRank,
 };
 use conductor_core::queue::priority::WaiterKey;
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
@@ -718,10 +719,17 @@ pub fn unassign_pool(
 /// A pool, its holders and its waiters, each waiter with where it stands among `ranks`.
 fn render_pool(pool: &PoolView, ranks: &[WaiterRank]) -> String {
     let each = if pool.is_pattern { " each" } else { "" };
-    let size = pool.capacity.map_or("no limit".to_string(), places);
+    let size = match &pool.size {
+        PoolCapacity::Limited { places: n, .. } => places(*n),
+        PoolCapacity::Unlimited | PoolCapacity::External => "no limit".to_string(),
+        // Nothing sizes it any more, so it has no places.
+        PoolCapacity::NotConfigured => places(0),
+        // A kind this conductor doesn't know: shown without a size, as runkon asks.
+        _ => "size unknown".to_string(),
+    };
     let mut out = format!("{}: {size}{each} ({})", pool.key, size_source(pool));
     for holder in &pool.holders {
-        let holder = if pool.external {
+        let holder = if matches!(pool.size, PoolCapacity::External) {
             describe_external_holder(holder)
         } else {
             describe_holder(holder)
@@ -754,7 +762,7 @@ fn describe_rank(rank: &WaiterRank) -> String {
 /// Where `pool`'s size comes from: the config, or set live, and by which pattern. An unlimited pool
 /// has none.
 fn size_source(pool: &PoolView) -> String {
-    if pool.unlimited {
+    if matches!(pool.size, PoolCapacity::Unlimited | PoolCapacity::External) {
         return "built in".to_string();
     }
     let Some(by) = &pool.sized_by else {
@@ -765,11 +773,22 @@ fn size_source(pool: &PoolView) -> String {
     } else {
         format!(", from `{}`", by.key)
     };
-    if pool.override_capacity.is_none() {
-        return format!("config{from}");
+    match &pool.size {
+        PoolCapacity::Limited { live: None, .. } => format!("config{from}"),
+        PoolCapacity::Limited {
+            live: Some(LiveCapacity { until, .. }),
+            default,
+            ..
+        } => {
+            let until = until.map(|until| until.to_rfc3339());
+            set_live(until.as_deref(), &from, *default)
+        }
+        // Handled above.
+        PoolCapacity::Unlimited | PoolCapacity::External => "built in".to_string(),
+        PoolCapacity::NotConfigured => "nothing sizes it any more".to_string(),
+        // A kind this conductor doesn't know: name only what sizes it.
+        _ => format!("sized by `{}`", by.key),
     }
-    let until = pool.override_until.map(|until| until.to_rfc3339());
-    set_live(until.as_deref(), &from, pool.default_capacity)
 }
 
 /// A size set live in words: when it ends, the pattern it is `from` and the config's size.
@@ -857,7 +876,8 @@ pub fn reset_pool_at(conn: &Connection, key: &str, now: DateTime<Utc>) -> anyhow
         // The size may be that of the pattern over it.
         let by = reset.pools.first().and_then(|pool| {
             let by = pool.sized_by.as_ref()?;
-            (pool.override_capacity.is_some() && by.key != pool.key).then_some(&by.key)
+            let live = matches!(pool.size, PoolCapacity::Limited { live: Some(_), .. });
+            (live && by.key != pool.key).then_some(&by.key)
         });
         match by {
             Some(by) => format!(
@@ -884,7 +904,7 @@ fn after_a_change(
     }
     for pool in pools {
         let holders = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
-        if pool.capacity.is_some_and(|capacity| holders > capacity) {
+        if pools::limit_of(&pool.size).is_some_and(|limit| holders > limit) {
             text.push_str(&format!(
                 "\n`{}` has more holders ({holders}) than places: each keeps its place until it is done.",
                 pool.key
@@ -1287,6 +1307,122 @@ mod tests {
             assert!(text.contains(part), "{part:?} in {text}");
         }
         assert!(render_pools(&[]).contains("`conductor queue run`"));
+    }
+
+    /// A pool `key` of `size`, sized by `sized_by`, with no holders, as runkon's JSON gives it.
+    fn view_of(key: &str, size: serde_json::Value, sized_by: Option<&str>) -> PoolView {
+        // A key's id has its `/` encoded, as runkon writes it.
+        let id = |key: &str| key.replace('/', "~2F");
+        let sized_by = sized_by.map(|by| serde_json::json!({ "id": id(by), "key": by }));
+        serde_json::from_value(serde_json::json!({
+            "id": id(key),
+            "key": key,
+            "is_pattern": key.ends_with('*'),
+            "size": size,
+            "sized_by": sized_by,
+            "holders": [],
+            "waiters": [],
+        }))
+        .unwrap()
+    }
+
+    /// The first line of `queue pool list` for each kind of size. Each expected line is what the
+    /// version before `size` printed from the old fields (#4636).
+    #[test]
+    fn the_pool_list_text_of_each_kind_of_size_is_unchanged() {
+        let until = "2026-01-01T12:00:00Z";
+        let until_text = until.parse::<DateTime<Utc>>().unwrap().to_rfc3339();
+        let limited = |places: u32, default: Option<u32>, live| serde_json::json!({ "kind": "limited", "places": places, "default": default, "live": live });
+        let cases = [
+            (
+                "a limited pool with a live size and a default",
+                view_of(
+                    "agent",
+                    limited(
+                        1,
+                        Some(2),
+                        serde_json::json!({ "places": 1, "until": until }),
+                    ),
+                    Some("agent"),
+                ),
+                format!("agent: 1 place (set live until {until_text}; config: 2)"),
+            ),
+            (
+                "a limited pool with a live size for good and no default",
+                view_of(
+                    "check",
+                    limited(3, None, serde_json::json!({ "places": 3, "until": null })),
+                    Some("check"),
+                ),
+                "check: 3 places (set live)".to_string(),
+            ),
+            (
+                "a limited pool with a live size from its pattern",
+                view_of(
+                    "merge:alpha/main",
+                    limited(
+                        0,
+                        Some(1),
+                        serde_json::json!({ "places": 0, "until": null }),
+                    ),
+                    Some("merge:*"),
+                ),
+                "merge:alpha/main: 0 places (set live, from `merge:*`; config: 1)".to_string(),
+            ),
+            (
+                "a limited pool without a live size",
+                view_of(
+                    "check",
+                    limited(2, Some(2), serde_json::Value::Null),
+                    Some("check"),
+                ),
+                "check: 2 places (config)".to_string(),
+            ),
+            (
+                "a limited pool sized by its pattern",
+                view_of(
+                    "merge:alpha/main",
+                    limited(1, Some(1), serde_json::Value::Null),
+                    Some("merge:*"),
+                ),
+                "merge:alpha/main: 1 place (config, from `merge:*`)".to_string(),
+            ),
+            (
+                "a pattern",
+                view_of(
+                    "merge:*",
+                    limited(1, Some(1), serde_json::Value::Null),
+                    Some("merge:*"),
+                ),
+                "merge:*: 1 place each (config)".to_string(),
+            ),
+            (
+                "an unlimited pool",
+                view_of(
+                    "steps",
+                    serde_json::json!({ "kind": "unlimited" }),
+                    Some("steps"),
+                ),
+                "steps: no limit (built in)".to_string(),
+            ),
+            (
+                "an external pool",
+                view_of(
+                    "external",
+                    serde_json::json!({ "kind": "external" }),
+                    Some("external"),
+                ),
+                "external: no limit (built in)".to_string(),
+            ),
+            (
+                "a pool nothing sizes any more",
+                view_of("old", serde_json::json!({ "kind": "not_configured" }), None),
+                "old: 0 places (nothing sizes it any more)".to_string(),
+            ),
+        ];
+        for (case, view, line) in cases {
+            assert_eq!(render_pool(&view, &[]), line, "{case}");
+        }
     }
 
     #[test]

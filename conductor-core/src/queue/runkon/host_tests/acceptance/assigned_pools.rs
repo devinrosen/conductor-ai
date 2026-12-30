@@ -214,7 +214,7 @@ fn compute_full_with_an_outside_run_in_line() -> (World, [String; 3], String) {
     assert!(w.engines.enter_pool(&runs[1], "verify", Some(&compute)));
     assert!(!w.engines.enter_pool(&runs[2], "verify", Some(&compute)));
     w.settle();
-    assert_eq!(w.engines.pool(&compute).unwrap().capacity, Some(2));
+    assert_eq!(w.engines.pool(&compute).unwrap().size.limit(), Some(2));
 
     let outside = w.unassigned_outside_run("9");
     // Its agent steps take no place.

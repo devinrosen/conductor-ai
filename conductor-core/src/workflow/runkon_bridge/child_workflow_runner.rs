@@ -672,6 +672,7 @@ mod tests {
         let workflow = runkon_flow::test_helpers::make_def("test-child", vec![]);
         let params = ChildWorkflowInput {
             inputs: HashMap::new(),
+            unset_inputs: Vec::new(),
             iteration: 0,
             as_identity: None,
             depth: 1,

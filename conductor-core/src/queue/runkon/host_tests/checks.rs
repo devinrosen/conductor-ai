@@ -221,6 +221,46 @@ fn a_check_pool_of_three_checks_three_tickets_at_once_in_queue_order() {
     assert_eq!(f.runs(), 0);
 }
 
+/// A queue item's place in a pool of 0 places waits, and one in a pool with no limit, unlimited
+/// or external, never does (#4636): here the place of a ticket's ready check.
+#[test]
+fn a_check_waits_for_a_place_only_in_a_pool_with_places_to_fill() {
+    let f = Fixture::checked(&["1", "2", "3"]);
+    f.set_check_pool(0);
+    f.settle();
+    assert!(f.check_launches().is_empty());
+    for n in 1..=3 {
+        assert_eq!(f.check_state(n), Some(CheckState::Due), "item {n}");
+        assert_eq!(f.shown_wait(n), waits_for_check_place(), "item {n}");
+    }
+
+    use runkon_pool::PoolSpec;
+    for spec in [
+        PoolSpec::new(CHECK_POOL, 0).unlimited(),
+        PoolSpec::new(CHECK_POOL, 0).external(),
+    ] {
+        let f = Fixture::checked(&["1", "2", "3"]);
+        Stores::on(&f.conn)
+            .unwrap()
+            .record_sizes(vec![spec.clone()])
+            .unwrap();
+        f.settle();
+        assert_eq!(f.check_launches().len(), 3, "{spec:?}");
+        for n in 1..=3 {
+            assert_eq!(
+                f.check_state(n),
+                Some(CheckState::Checking),
+                "{spec:?}, item {n}"
+            );
+            assert_ne!(
+                f.shown_wait(n),
+                waits_for_check_place(),
+                "{spec:?}, item {n}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_live_check_pool_size_applies_at_the_next_poll() {
     let f = Fixture::checked(&["1", "2", "3"]);

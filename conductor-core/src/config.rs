@@ -2740,7 +2740,7 @@ mod tests {
             pool_specs(config)
                 .iter()
                 .filter(|spec| spec.key.as_str() == COMPUTE_POOL)
-                .map(|spec| spec.capacity)
+                .filter_map(|spec| spec.size.places())
                 .collect()
         };
         assert_eq!(compute(&QueueConfig::default()), [2]);

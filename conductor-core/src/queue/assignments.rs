@@ -14,14 +14,14 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{PoolKey, PoolSpec};
+use runkon_pool::{PoolCapacity, PoolKey, PoolSpec, SpecCapacity};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::check::CHECK_WORKFLOW;
 use super::pause::parse_length;
-use super::pools::{set_pool_size, HolderView, PoolOps};
+use super::pools::{limit_of, set_pool_size, HolderView, PoolOps};
 use super::runkon::item::{
     is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, EXTERNAL_POOL,
     MERGE_POOL,
@@ -876,23 +876,33 @@ pub(crate) fn created_size(conn: &Connection, pool: &PoolKey) -> Result<Option<u
         .optional()?)
 }
 
-/// How many places `pool` has at `now` (`None`: no limit), and who has them. One that nobody has
-/// used or sized yet has its own size ([`own_spec`]), or one place. The holders' labels don't name tickets.
+/// The size of `pool` at `now`, and who has its places. One that nobody has used or sized yet has
+/// its own size ([`own_spec`]), or one place. The holders' labels don't name tickets.
 pub(super) fn places_of(
     conn: &Connection,
     config: &QueueConfig,
     pool: &PoolKey,
     now: DateTime<Utc>,
-) -> Result<(Option<u32>, Vec<HolderView>)> {
+) -> Result<(PoolCapacity, Vec<HolderView>)> {
     let views = Stores::on(conn)?.pool_views(now)?;
     Ok(match views.into_iter().find(|view| view.key == *pool) {
-        Some(view) => (view.capacity, view.holders),
-        None => (
-            own_spec(conn, config, pool)?.map_or(Some(1), |spec| {
-                (!spec.is_unlimited()).then_some(spec.capacity)
-            }),
-            Vec::new(),
-        ),
+        Some(view) => (view.size, view.holders),
+        None => {
+            let limited = |places| PoolCapacity::Limited {
+                places,
+                default: Some(places),
+                live: None,
+            };
+            let size = match own_spec(conn, config, pool)?.map(|spec| spec.size) {
+                None => limited(1),
+                Some(SpecCapacity::Limited { places }) => limited(places),
+                Some(SpecCapacity::Unlimited) => PoolCapacity::Unlimited,
+                Some(SpecCapacity::External) => PoolCapacity::External,
+                // A kind this conductor doesn't know: runkon's own places for it.
+                Some(spec) => spec.places().map_or(PoolCapacity::Unlimited, limited),
+            };
+            (size, Vec::new())
+        }
     })
 }
 
@@ -917,7 +927,7 @@ fn merge_warnings(
         return Ok(Vec::new());
     };
     let key = PoolKey::new(pool);
-    let has = match places_of(conn, config, &key, now)?.0 {
+    let has = match limit_of(&places_of(conn, config, &key, now)?.0) {
         Some(0 | 1) => return Ok(Vec::new()),
         Some(n) => places(n),
         None => "no limit".to_string(),

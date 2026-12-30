@@ -77,7 +77,7 @@ impl Db {
 
     fn agent_places(&self) -> u32 {
         let agent = self.pools().get("agent", self.now).unwrap();
-        agent.capacity.expect("the agents' pool has a size")
+        agent.size.limit().expect("the agents' pool has a size")
     }
 
     /// The pool of `review-pr` runs started outside the queue.
