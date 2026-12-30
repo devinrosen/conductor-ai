@@ -131,8 +131,9 @@ impl Fixes {
             })
         };
         let attempts = match part("attempts")? {
-            toml::Value::Integer(n) if *n >= 1 => u32::try_from(*n)
-                .map_err(|_| format!("`fixes`: `attempts` is too large: {n}"))?,
+            toml::Value::Integer(n) if *n >= 1 => {
+                u32::try_from(*n).map_err(|_| format!("`fixes`: `attempts` is too large: {n}"))?
+            }
             toml::Value::Integer(n) => {
                 return Err(format!(
                     "`fixes`: `attempts` must be 1 or more, not {n}; `fixes = \"none\"` allows \
@@ -174,7 +175,11 @@ impl Fixes {
     /// "1 fix of 1h", "2 fixes of 30m".
     fn summary(&self) -> String {
         let fixes = if self.attempts == 1 { "fix" } else { "fixes" };
-        format!("{} {fixes} of {}", self.attempts, duration_text(self.longest))
+        format!(
+            "{} {fixes} of {}",
+            self.attempts,
+            duration_text(self.longest)
+        )
     }
 }
 
@@ -912,8 +917,7 @@ pub(crate) fn deserialize_watch_modes<'de, D: serde::Deserializer<'de>>(
                     .map_err(|e| format!("{at}: {e}"))?,
                 None => Vec::new(),
             };
-            let mut table: WatchModeTable =
-                value.try_into().map_err(|e| format!("{at}: {e}"))?;
+            let mut table: WatchModeTable = value.try_into().map_err(|e| format!("{at}: {e}"))?;
             table.old_keys = old_keys;
             Ok((name, table))
         })
@@ -1529,20 +1533,44 @@ mod tests {
         for (value, named) in [
             ("{ attempts = 1 }", "`longest` is missing"),
             ("{ longest = \"1h\" }", "`attempts` is missing"),
-            ("{ attempts = 0, longest = \"1h\" }", "`attempts` must be 1 or more"),
-            ("{ attempts = 1, longest = \"0m\" }", "`longest` must be a minute or more, not \"0m\""),
-            ("{ attempts = 1, longest = \"30s\" }", "`longest` must be a minute or more"),
-            ("{ attempts = 1, longest = 1 }", "`longest` must be a duration"),
-            ("{ attempts = 1, longest = \"1 hour\" }", "`longest` must be a duration"),
-            ("{ attempts = \"1\", longest = \"1h\" }", "`attempts` must be a whole number"),
-            ("{ attempts = 1, longest = \"1h\", hours = 1 }", "unknown part `hours`"),
+            (
+                "{ attempts = 0, longest = \"1h\" }",
+                "`attempts` must be 1 or more",
+            ),
+            (
+                "{ attempts = 1, longest = \"0m\" }",
+                "`longest` must be a minute or more, not \"0m\"",
+            ),
+            (
+                "{ attempts = 1, longest = \"30s\" }",
+                "`longest` must be a minute or more",
+            ),
+            (
+                "{ attempts = 1, longest = 1 }",
+                "`longest` must be a duration",
+            ),
+            (
+                "{ attempts = 1, longest = \"1 hour\" }",
+                "`longest` must be a duration",
+            ),
+            (
+                "{ attempts = \"1\", longest = \"1h\" }",
+                "`attempts` must be a whole number",
+            ),
+            (
+                "{ attempts = 1, longest = \"1h\", hours = 1 }",
+                "unknown part `hours`",
+            ),
             ("2", "`fixes` must be \"none\" or a table"),
             ("\"some\"", "`fixes` must be \"none\" or a table"),
         ] {
             let text = format!("[queue.watch_modes.weekend]\nfixes = {value}\n");
             let err = modes_of(&text).unwrap_err().to_string();
             assert!(err.contains(named), "{value}: {err}");
-            assert!(err.contains("[queue.watch_modes.weekend]"), "{value}: {err}");
+            assert!(
+                err.contains("[queue.watch_modes.weekend]"),
+                "{value}: {err}"
+            );
             // The typed parse alone words it the same way.
             let err = toml::from_str::<crate::config::Config>(&text)
                 .unwrap_err()
@@ -1573,7 +1601,10 @@ mod tests {
         );
         assert_eq!(modes.get("day").unwrap(), Limits::day(), "0 attempts: none");
         // Both, and a new mode's, over `off`.
-        assert_eq!(modes.get("weekend").unwrap().fixes, Some(fixes(2, 3 * 3600)));
+        assert_eq!(
+            modes.get("weekend").unwrap().fixes,
+            Some(fixes(2, 3 * 3600))
+        );
         assert_eq!(modes.get("evening").unwrap().fixes, None, "0 hours: none");
         assert_eq!(modes.get("late").unwrap().fixes, None, "a 0: none");
         // Each is the same as its new form.

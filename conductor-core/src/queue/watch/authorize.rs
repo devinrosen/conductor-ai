@@ -151,9 +151,9 @@ impl AgentAction {
                 format!("`answer_gates` to have {}", names.join(", "))
             }
             _ if key == "fixes" => match self {
-                AgentAction::Fixing { marks } if *marks > 0 => format!(
-                    "an attempt left in `fixes` (an agent marked it {marks} times already)"
-                ),
+                AgentAction::Fixing { marks } if *marks > 0 => {
+                    format!("an attempt left in `fixes` (an agent marked it {marks} times already)")
+                }
                 _ => "`fixes` to allow a fix".to_string(),
             },
             _ => format!("`{key}`"),

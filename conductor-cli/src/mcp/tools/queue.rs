@@ -2410,10 +2410,8 @@ mod tests {
     fn an_agents_fixing_mark_needs_an_attempt_left_and_lasts_at_most_the_longest_of_fixes() {
         let (f, c) = with_a_failed_item();
         // A policy whose marks last at most 30 minutes, under night's hour.
-        let policy = conductor_core::test_helpers::NIGHT_POLICY.replace(
-            "longest = \"1h\"",
-            "longest = \"30m\"",
-        );
+        let policy = conductor_core::test_helpers::NIGHT_POLICY
+            .replace("longest = \"1h\"", "longest = \"30m\"");
         assert_ne!(policy, conductor_core::test_helpers::NIGHT_POLICY);
         conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), &policy);
         let mark = || {

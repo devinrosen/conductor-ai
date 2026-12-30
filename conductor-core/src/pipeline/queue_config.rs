@@ -905,12 +905,18 @@ mod tests {
         for (value, named) in [
             ("{ attempts = 1 }", "`longest` is missing"),
             ("{ longest = \"1h\" }", "`attempts` is missing"),
-            ("{ attempts = 0, longest = \"1h\" }", "`attempts` must be 1 or more"),
+            (
+                "{ attempts = 0, longest = \"1h\" }",
+                "`attempts` must be 1 or more",
+            ),
             (
                 "{ attempts = 1, longest = \"0m\" }",
                 "`longest` must be a minute or more, not \"0m\"",
             ),
-            ("{ attempts = 1, longest = 1 }", "`longest` must be a duration"),
+            (
+                "{ attempts = 1, longest = 1 }",
+                "`longest` must be a duration",
+            ),
             ("\"never\"", "`fixes` must be \"none\" or a table"),
         ] {
             let err = policy_of(&format!("[queue.agent]\nfixes = {value}\n")).unwrap_err();
