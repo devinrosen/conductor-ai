@@ -1696,7 +1696,8 @@ mod tests {
 
     #[test]
     fn an_approval_that_cant_be_read_is_an_error() {
-        let cases: [(&str, fn(&Connection)); 6] = [
+        type Corrupt = fn(&Connection);
+        let cases: [(&str, Corrupt); 6] = [
             ("no commit", |conn| {
                 conn.execute(
                     "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 'p1-14'",
