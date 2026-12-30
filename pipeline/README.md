@@ -352,6 +352,7 @@ Some settings of `.conductor/pipeline.toml` and `.conductor/verify.toml` got cle
 | `verify.toml` | `[review] detect_diff = "full"` / `"scope"` | [`[review] pick_reviewers_from = "full-diff"` / `"review-scope"`](#repo-configuration-conductorverifytoml) |
 | `verify.toml` | `[flaky] budget_secs = 120` (seconds) | [`[flaky] budget = "120s"`](#repo-configuration-conductorverifytoml), a duration |
 | `pipeline.toml` | `[queue.agent] fix_attempts = 1` and `fix_hours = 1` (hours) | [`[queue.agent] fixes = { attempts = 1, longest = "1h" }`](#what-an-agent-may-do-queue-agent), with 0.51.0 |
+| `config.toml` | `[queue.watch_modes.<name>] fix_attempts` and `fix_hours` | [`fixes`](#what-an-agent-may-do-queue-agent), same rules |
 
 The top-level `base` of `pipeline.toml`, the pipeline base's version, keeps its name.
 
@@ -359,7 +360,7 @@ The top-level `base` of `pipeline.toml`, the pipeline base's version, keeps its 
 together: a part left out is the one of what the table is laid over (`off`'s 0 for a repo's
 policy), and a 0 in either means `fixes = "none"`. `[queue.watch_modes.<name>]` in `config.toml`
 reads them the same way, a part left out being the built-in mode's, and `conductor queue
-watch-mode` names the old ones it finds there. Upgrade to 0.51.0 before writing `fixes`.
+watch-mode` names the old ones it finds there. `config.toml` has no entry in the code's table of renames (`pipeline::setting_names`), which covers `pipeline.toml` and `verify.toml`; its two old names are `OLD_FIX_KEYS`, the same list the table's entries use. Upgrade to 0.51.0 before writing `fixes`.
 
 A duration is written one way (#4606): a string with a whole number and `s`, `m` or `h`, such as
 `"30m"`. `timeout` in `verify.toml` keeps its name and also takes a bare whole number, read as

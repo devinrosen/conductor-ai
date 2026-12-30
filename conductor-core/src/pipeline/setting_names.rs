@@ -30,6 +30,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::queue::watch::OLD_FIX_KEYS;
+
 /// The file a setting is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsFile {
@@ -117,7 +119,7 @@ pub const RENAMES: &[Rename] = &[
         table: &["queue", "agent"],
         rules: false,
         is_table: false,
-        old: "fix_attempts",
+        old: OLD_FIX_KEYS[0],
         new: "fixes",
         values: &[],
         part: true,
@@ -127,7 +129,7 @@ pub const RENAMES: &[Rename] = &[
         table: &["queue", "agent"],
         rules: false,
         is_table: false,
-        old: "fix_hours",
+        old: OLD_FIX_KEYS[1],
         new: "fixes",
         values: &[],
         part: true,
@@ -390,6 +392,16 @@ mod tests {
 
     fn raw(text: &str) -> toml::Value {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn the_old_names_of_fixes_are_the_ones_config_toml_reads() {
+        let old: Vec<&str> = RENAMES
+            .iter()
+            .filter(|r| r.new == "fixes")
+            .map(|r| r.old)
+            .collect();
+        assert_eq!(old, OLD_FIX_KEYS);
     }
 
     #[test]

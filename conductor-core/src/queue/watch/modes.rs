@@ -88,12 +88,19 @@ impl Fixes {
     /// Both parts, checked: `attempts` 1 or more, `longest` a minute or more. The error names
     /// the part.
     pub fn new(attempts: u32, longest: Duration) -> std::result::Result<Fixes, String> {
-        if attempts == 0 {
-            return Err(
-                "`fixes`: `attempts` must be 1 or more, not 0; `fixes = \"none\"` allows no fixes"
-                    .to_string(),
-            );
+        Fixes::checked(i64::from(attempts), longest)
+    }
+
+    /// The checks of [`Fixes::new`], on an `attempts` that a file may write as less than 0.
+    fn checked(attempts: i64, longest: Duration) -> std::result::Result<Fixes, String> {
+        if attempts < 1 {
+            return Err(format!(
+                "`fixes`: `attempts` must be 1 or more, not {attempts}; `fixes = \"none\"` \
+                 allows no fixes"
+            ));
         }
+        let attempts = u32::try_from(attempts)
+            .map_err(|_| format!("`fixes`: `attempts` is too large: {attempts}"))?;
         if longest < MIN_FIX_LONGEST {
             return Err(format!(
                 "`fixes`: `longest` must be a minute or more, not \"{}\"; `fixes = \"none\"` \
@@ -131,15 +138,7 @@ impl Fixes {
             })
         };
         let attempts = match part("attempts")? {
-            toml::Value::Integer(n) if *n >= 1 => {
-                u32::try_from(*n).map_err(|_| format!("`fixes`: `attempts` is too large: {n}"))?
-            }
-            toml::Value::Integer(n) => {
-                return Err(format!(
-                    "`fixes`: `attempts` must be 1 or more, not {n}; `fixes = \"none\"` allows \
-                     no fixes"
-                ))
-            }
+            toml::Value::Integer(n) => *n,
             other => {
                 return Err(format!(
                     "`fixes`: `attempts` must be a whole number of 1 or more, not {other}"
@@ -147,21 +146,12 @@ impl Fixes {
             }
         };
         let longest = match part("longest")? {
-            toml::Value::String(text) => match parse_duration(text) {
-                Some(d) if d >= MIN_FIX_LONGEST => d,
-                Some(_) => {
-                    return Err(format!(
-                        "`fixes`: `longest` must be a minute or more, not \"{text}\"; `fixes = \
-                         \"none\"` allows no fixes"
-                    ))
-                }
-                None => {
-                    return Err(format!(
-                        "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
-                         \"{text}\""
-                    ))
-                }
-            },
+            toml::Value::String(text) => parse_duration(text).ok_or_else(|| {
+                format!(
+                    "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
+                     \"{text}\""
+                )
+            })?,
             other => {
                 return Err(format!(
                     "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
@@ -169,7 +159,7 @@ impl Fixes {
                 ))
             }
         };
-        Fixes::new(attempts, longest)
+        Fixes::checked(attempts, longest)
     }
 
     /// "1 fix of 1h", "2 fixes of 30m".
@@ -1150,6 +1140,25 @@ mod tests {
 
     fn kinds(names: &[GateKind]) -> BTreeSet<GateKind> {
         names.iter().copied().collect()
+    }
+
+    /// A file's `fixes` and `Fixes::new` refuse a part with one text, which `new` owns.
+    #[test]
+    fn a_files_fixes_refuses_a_part_with_the_text_of_new() {
+        let table = |a: i64, l: &str| -> toml::Value {
+            toml::from_str(&format!("attempts = {a}\nlongest = \"{l}\"")).unwrap()
+        };
+        assert_eq!(
+            Fixes::from_value(&table(0, "1h")).unwrap_err(),
+            Fixes::new(0, Duration::from_secs(3600)).unwrap_err()
+        );
+        assert_eq!(
+            Fixes::from_value(&table(1, "0m")).unwrap_err(),
+            Fixes::new(1, Duration::ZERO).unwrap_err()
+        );
+        assert!(Fixes::from_value(&table(-1, "1h"))
+            .unwrap_err()
+            .contains("not -1"));
     }
 
     fn fixes(attempts: u32, secs: u64) -> Fixes {
