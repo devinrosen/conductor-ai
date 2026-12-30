@@ -14,11 +14,12 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
-use runkon_pool::{Holder, PoolCapacity, PoolKey};
+use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
 use super::actor::{record_action, ActionRecord, Caller, QueueActionKind};
 use super::pool_wait::item_slot_wait;
+use super::pools::limit_of;
 use super::readiness::shown_state;
 use super::run_ops::answer_run_gate;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
@@ -514,15 +515,7 @@ fn is_full(pool: &PoolView, item: Option<&QueueItem>, tree: &HashSet<String>) ->
         return false;
     }
     let held = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
-    match &pool.size {
-        PoolCapacity::Limited { places, .. } => held >= *places,
-        // Nothing sizes it any more, so it has no places.
-        PoolCapacity::NotConfigured => true,
-        // A pool with no limit is never full.
-        PoolCapacity::Unlimited | PoolCapacity::External => false,
-        // A kind this conductor doesn't know: runkon's own answer for it.
-        size => size.is_full(held),
-    }
+    limit_of(&pool.size).is_some_and(|limit| held >= limit)
 }
 
 /// The run `run_id` and every run above it.

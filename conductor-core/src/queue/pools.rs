@@ -297,6 +297,20 @@ pub fn waiter_ranks(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<WaiterR
     Ok(ranks)
 }
 
+/// The most places a pool of this size lets be taken: `None` when it has no limit. This is the one
+/// place that maps each kind of size to a limit; the rest of conductor asks it.
+pub fn limit_of(size: &PoolCapacity) -> Option<u32> {
+    match size {
+        PoolCapacity::Limited { places, .. } => Some(*places),
+        // Nothing sizes it any more, so it has no places.
+        PoolCapacity::NotConfigured => Some(0),
+        // A pool with no limit is never full.
+        PoolCapacity::Unlimited | PoolCapacity::External => None,
+        // A kind this conductor doesn't know: runkon's own limit for it.
+        size => size.limit(),
+    }
+}
+
 /// What to tell a person who starts a run of `workflow` outside the queue at `now` when its pool
 /// has no free place: that the run waits, for which pool, and who has the places. `None` when the
 /// run has no pool, or a place is free.
@@ -311,15 +325,8 @@ pub fn full_pool_note(
         return Ok(None);
     };
     let (size, holders) = places_of(conn, config, &pool, now)?;
-    let places = match size {
-        PoolCapacity::Limited { places, .. } => places,
-        PoolCapacity::NotConfigured => 0,
-        PoolCapacity::Unlimited | PoolCapacity::External => return Ok(None),
-        // A kind this conductor doesn't know: runkon's own limit for it.
-        size => match size.limit() {
-            Some(limit) => limit,
-            None => return Ok(None),
-        },
+    let Some(places) = limit_of(&size) else {
+        return Ok(None);
     };
     if u32::try_from(holders.len()).is_ok_and(|held| held < places) {
         return Ok(None);
@@ -694,6 +701,19 @@ mod tests {
     use crate::queue::{fill_pool, give_step_an_external_place, insert_item, item_id};
     use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
     use crate::tickets::TicketSyncer;
+
+    #[test]
+    fn limit_of_gives_each_kind_of_size_its_limit() {
+        let limited = PoolCapacity::Limited {
+            places: 3,
+            default: None,
+            live: None,
+        };
+        assert_eq!(limit_of(&limited), Some(3));
+        assert_eq!(limit_of(&PoolCapacity::NotConfigured), Some(0));
+        assert_eq!(limit_of(&PoolCapacity::Unlimited), None);
+        assert_eq!(limit_of(&PoolCapacity::External), None);
+    }
 
     /// A database file as a runner left it, with the sizes of the queue's own pools.
     struct Db {

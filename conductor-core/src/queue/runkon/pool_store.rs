@@ -480,12 +480,7 @@ mod tests {
     fn size(db: &Path, pool: &PoolKey) -> Option<u32> {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
         let mut status = store.status(t0()).unwrap().into_iter();
-        match status.find(|s| s.pool == *pool)?.size {
-            PoolCapacity::Limited { places, .. } => Some(places),
-            PoolCapacity::NotConfigured => Some(0),
-            PoolCapacity::Unlimited | PoolCapacity::External => None,
-            size => size.limit(),
-        }
+        crate::queue::pools::limit_of(&status.find(|s| s.pool == *pool)?.size)
     }
 
     /// The connection a pool store opens on is in WAL mode at `synchronous = NORMAL`, and the

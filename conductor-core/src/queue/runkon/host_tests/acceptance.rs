@@ -935,15 +935,9 @@ impl World {
     fn assert_pools_fit(&self) {
         let mut over = self.over.borrow_mut();
         for status in self.engines.pools.status(self.now.get()).unwrap() {
-            let capacity = match &status.size {
-                PoolCapacity::Limited { places, .. } => *places,
-                PoolCapacity::NotConfigured => 0,
-                // A pool with no limit fits any number.
-                PoolCapacity::Unlimited | PoolCapacity::External => continue,
-                size => match size.limit() {
-                    Some(limit) => limit,
-                    None => continue,
-                },
+            // A pool with no limit fits any number.
+            let Some(capacity) = pools::limit_of(&status.size) else {
+                continue;
             };
             let capacity = usize::try_from(capacity).unwrap();
             let taken = status.places.len();

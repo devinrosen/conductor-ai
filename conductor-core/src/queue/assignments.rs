@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::check::CHECK_WORKFLOW;
 use super::pause::parse_length;
-use super::pools::{set_pool_size, HolderView, PoolOps};
+use super::pools::{limit_of, set_pool_size, HolderView, PoolOps};
 use super::runkon::item::{
     is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, EXTERNAL_POOL,
     MERGE_POOL,
@@ -920,18 +920,10 @@ fn merge_warnings(
         return Ok(Vec::new());
     };
     let key = PoolKey::new(pool);
-    let has = match places_of(conn, config, &key, now)?.0 {
-        PoolCapacity::Limited { places: 0 | 1, .. } | PoolCapacity::NotConfigured => {
-            return Ok(Vec::new())
-        }
-        PoolCapacity::Limited { places: n, .. } => places(n),
-        PoolCapacity::Unlimited | PoolCapacity::External => "no limit".to_string(),
-        // A kind this conductor doesn't know: runkon's own limit for it.
-        size => match size.limit() {
-            Some(0 | 1) => return Ok(Vec::new()),
-            Some(n) => places(n),
-            None => "no limit".to_string(),
-        },
+    let has = match limit_of(&places_of(conn, config, &key, now)?.0) {
+        Some(0 | 1) => return Ok(Vec::new()),
+        Some(n) => places(n),
+        None => "no limit".to_string(),
     };
     Ok(vec![format!(
         "the pool {pool} has {has}, so two PRs can merge into the same base at the same \

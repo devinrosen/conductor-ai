@@ -890,14 +890,7 @@ fn after_a_change(
     }
     for pool in pools {
         let holders = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
-        let limit = match &pool.size {
-            PoolCapacity::Limited { places, .. } => Some(*places),
-            PoolCapacity::NotConfigured => Some(0),
-            PoolCapacity::Unlimited | PoolCapacity::External => None,
-            // A kind this conductor doesn't know: runkon's own limit for it.
-            size => size.limit(),
-        };
-        if limit.is_some_and(|limit| holders > limit) {
+        if pools::limit_of(&pool.size).is_some_and(|limit| holders > limit) {
             text.push_str(&format!(
                 "\n`{}` has more holders ({holders}) than places: each keeps its place until it is done.",
                 pool.key

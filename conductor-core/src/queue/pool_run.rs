@@ -20,13 +20,14 @@
 //! takes the time, so that tests don't wait for leases.
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Fenced, Holder, Place, PoolCapacity, PoolKey, PoolStore as _};
+use runkon_pool::{Fenced, Holder, Place, PoolKey, PoolStore as _};
 use rusqlite::Connection;
 
 use super::outside::{reap_unserved, OUTSIDE_PRIORITY};
 use super::pause::{parse_length, LengthError};
 use super::pools::{
-    describe_holder, open_pools_of, queue_items_of_runs, run_label, ticket_name, HolderView,
+    describe_holder, limit_of, open_pools_of, queue_items_of_runs, run_label, ticket_name,
+    HolderView,
 };
 use super::priority::{combine, stage_of, TableRanking};
 use super::runkon::item::step_pool_problem;
@@ -325,10 +326,7 @@ impl<'c> PoolLine<'c> {
         let view = open_pools_of(self.conn)?.get(self.pool.id().as_str(), now)?;
         let mut said = if !view.holders.is_empty() {
             format!("taken by {}", names(view.holders.iter()))
-        } else if matches!(
-            view.size,
-            PoolCapacity::Limited { places: 0, .. } | PoolCapacity::NotConfigured
-        ) {
+        } else if limit_of(&view.size) == Some(0) {
             "it is held, with no places".to_string()
         } else {
             "nobody has a place in it".to_string()

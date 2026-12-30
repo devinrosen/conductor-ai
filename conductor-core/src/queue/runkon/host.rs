@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
-use runkon_pool::{Holder, PoolCapacity};
+use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
     PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
@@ -57,6 +57,7 @@ use crate::queue::conflict_wait::{
     ahead_of, conflict_reason, never_ahead_by_state, pair_key, TrialMerge,
 };
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
+use crate::queue::pools::limit_of;
 use crate::queue::priority::{
     combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
     MAX_RANK,
@@ -2194,17 +2195,10 @@ impl ConductorQueueHost {
             return Ok(None);
         }
         // A pool that isn't there yet has one place, and one with no limit is never full.
-        let capacity = match this_pool.map(|p| &p.size) {
+        let capacity = match this_pool.map(|p| limit_of(&p.size)) {
             None => 1,
-            Some(PoolCapacity::Limited { places, .. }) => *places,
-            // Nothing sizes it any more, so it has no places.
-            Some(PoolCapacity::NotConfigured) => 0,
-            Some(PoolCapacity::Unlimited | PoolCapacity::External) => return Ok(None),
-            // A kind this conductor doesn't know: runkon's own limit for it.
-            Some(size) => match size.limit() {
-                Some(limit) => limit,
-                None => return Ok(None),
-            },
+            Some(Some(limit)) => limit,
+            Some(None) => return Ok(None),
         };
         let capacity = capacity as usize;
         let position = snapshot
