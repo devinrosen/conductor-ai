@@ -17,7 +17,12 @@
 #   1. The previous round failed at the same stage: no further fix unless the failure list
 #      changed and failure_count went down (verify-progress's rule, #3486). A round that
 #      failed at another stage goes on: reaching a later stage is progress, and an earlier
-#      one is a fix that broke something the loop checks first.
+#      one is a fix that broke something the loop checks first. It is also progress when no
+#      check that failed in the previous round fails now and each check that fails now was
+#      `skipped` in it: the fix worked and a check that couldn't run before ran (pending
+#      snapshots once the test targets compile, #4656). This reads both rounds' `checks`
+#      (`name`, `status`); without `checks` in either round, or with a failing check missing
+#      from the previous list, the count rule decides.
 #   2. A lint failure: lint_failed while fewer than 2 lint-fix-impl runs happened.
 #   3. Any other failure: check_failed while fewer than 3 fix-verify runs happened.
 #   4. Otherwise, or when the input can't be read: out_of_fixes (fail closed).
@@ -60,6 +65,8 @@ result=$(printf '%s' "${PRIOR_CONTEXTS}" | jq -c '
   def failed_stage: if (.stages | type) == "array"
     then ([.stages[]? | select(type == "object" and .status == "fail") | .stage] | first // "unknown")
     else "unknown" end;
+  def fails: [.checks[]? | select(type == "object" and .status == "fail") | .name];
+  def names: [unique[] | tojson] | join(", ");
   if type != "array" then error("not an array") else . end
   | [.[] | select(type == "object")] as $all
   | [$all[] | select(.step == "verify") | {ctx: (.context // ""), out: so}
@@ -74,6 +81,16 @@ result=$(printf '%s' "${PRIOR_CONTEXTS}" | jq -c '
      count: ($last.out.failure_count // null),
      prev_count: (if $prev == null then null else ($prev.out.failure_count // null) end),
      same_list: ($prev != null and $prev.out.failures == $last.out.failures),
+     unblocked: ($prev != null and ($prev.out.checks | type) == "array"
+       and ($last.out.checks | type) == "array"
+       and (($prev.out | fails) as $pf | ($last.out | fails) as $lf
+         | ($pf | length) > 0 and ($lf | length) > 0
+           and all($pf[]; . as $n | $lf | any(.[]; . == $n) | not)
+           and all($lf[]; . as $n
+             | [$prev.out.checks[] | select(type == "object" and .name == $n) | .status]
+             | length > 0 and all(.[]; . == "skipped")))),
+     moved_from: (if $prev == null then "" else ($prev.out | fails | names) end),
+     moved_to: ($last.out | fails | names),
      fix_checks: ($last.out.fix_checks // "" | if type == "string" then . else "" end),
      lint_fixes: ([$all[] | select(.step == "lint-fix-impl")] | length),
      fixes: ([$all[] | select(.step == "fix-verify")] | length),
@@ -93,6 +110,9 @@ prev_stage=$(field prev_stage)
 count=$(field count)
 prev_count=$(field prev_count)
 same_list=$(field same_list)
+unblocked=$(field unblocked)
+moved_from=$(field moved_from)
+moved_to=$(field moved_to)
 fix_checks=$(field fix_checks)
 lint_fixes=$(field lint_fixes)
 fixes=$(field fixes)
@@ -110,13 +130,15 @@ fi
 
 # Rule 1: the same stage failed again.
 if [ -n "${prev_stage}" ] && [ "${prev_stage}" = "${stage}" ]; then
-  if [ "${same_list}" = "true" ]; then
+  if [ "${unblocked}" = "true" ]; then
+    progress="the ${stage} stage's failure moved from ${moved_from} to ${moved_to}, which couldn't run before"
+  elif [ "${same_list}" = "true" ]; then
     stop "the ${stage} stage failed again with the same failures (${prev_count} → ${count})"
-  fi
-  if ! [[ "${count}" =~ ^[0-9]+$ && "${prev_count}" =~ ^[0-9]+$ ]] || [ "${count}" -ge "${prev_count}" ]; then
+  elif ! [[ "${count}" =~ ^[0-9]+$ && "${prev_count}" =~ ^[0-9]+$ ]] || [ "${count}" -ge "${prev_count}" ]; then
     stop "the ${stage} stage failed again and its failures didn't shrink (${prev_count:-?} → ${count:-?})"
+  else
+    progress="the ${stage} stage's failures shrank (${prev_count} → ${count})"
   fi
-  progress="the ${stage} stage's failures shrank (${prev_count} → ${count})"
 elif [ -n "${prev_stage}" ]; then
   progress="the failure moved from the ${prev_stage} stage to the ${stage} stage"
 else

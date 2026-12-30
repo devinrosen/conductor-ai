@@ -3615,7 +3615,8 @@ below. A child sees only the inputs it is passed and the host variables
   linters' findings. After a failed round `verify-next.sh` picks the fix: a lint failure goes to
   `lint-fix-impl` (the cheap agent, at most 2 times), any other to `fix-verify` (at most 3
   times), and there is no further fix when the same stage fails again without fewer failures
-  (a later or earlier stage counts as a change); then `fail-verify.sh` stops the run. `fmt-fix`
+  (a later or earlier stage counts as a change, and so do failing checks that were `skipped` in
+  the round before while none that failed then fails now); then `fail-verify.sh` stops the run. `fmt-fix`
   runs after each fix, and the next round starts again at build. The callers no longer run
   `precheck-tests` (the build stage compiles every test target and finds pending snapshots) or
   a `lint-fix` after `verify`; they keep `fmt-fix-pre-verify`. The step named `verify` has
