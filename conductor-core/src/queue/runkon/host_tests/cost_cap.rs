@@ -22,7 +22,7 @@ fn running_at_cost(cost: f64) -> Fixture {
 
 /// The pause the run of alpha#1 was asked for takes effect, as its engine does at the step
 /// boundary: the run waits, paused before `step`.
-fn pause_takes_effect(f: &Fixture, step: &str) {
+pub(super) fn pause_takes_effect(f: &Fixture, step: &str) {
     let run = f.run_of(1);
     let waiting = WaitingOn::Paused {
         run_id: run.clone(),

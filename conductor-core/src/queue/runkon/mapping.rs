@@ -133,7 +133,10 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         sign_off: item.sign_off,
         runs: PhaseRuns {
             check: run_of(CHECK_PHASE, &check_run),
-            run: run_of(RUN_PHASE, &item.workflow_run_id),
+            // The ticket run's copy is kept even while the phase holds or resumes it, as
+            // `create_run` stores it: a resumed run is never recorded again, so without the copy
+            // the item would forget it once it leaves the phase (#4664).
+            run: item.workflow_run_id.clone(),
             prepare: run_of(PREPARE_PHASE, &item.prepare_run_id),
             merge: run_of(MERGE_PHASE, &item.merge_run_id),
             // The view doesn't name it; a command keeps it ([`keep_handoff`]).
