@@ -44,38 +44,42 @@ use serde_json::Value;
 pub use runkon_ops::ItemFilter;
 
 use super::actor::{record_on_item_id, Caller as ActionCaller, QueueActionKind};
-use super::after::{check_action, check_mark, check_target, waiting_after};
+use super::after::{check_action, check_mark, check_target, waiting_after, waitings_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
 use super::conflict_wait::{is_ahead, never_ahead_by_state};
 use super::hold::check_hold;
 use super::item_wait::item_waits;
-use super::pool_wait::{held_merge, merge_at_gate};
+use super::pool_wait::{
+    can_yield_of, held_merge, held_merge_with, merge_at_gate, merge_at_gate_with,
+};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
-    delayed_steps, evaluate_stored, item_facts, items_facts, own_run_usage_limit, running_step,
-    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry,
-    WaitingForMerge, WaitingOn,
+    delayed_steps, evaluate_stored, item_facts, items_delayed_steps, items_facts,
+    items_running_steps, items_stuck_signs, own_run_usage_limit, own_running_steps, running_step,
+    start_held_by_merge, stuck_signs, Evaluated, GateLookup, ItemFacts, ItemRuns, Readiness,
+    StatusEntry, WaitingForMerge, WaitingOn,
 };
 use super::release_wait::{waiting_text, NeedsConductor};
 use super::retry::{
     apply_action, check_resumable, finished_run_offered, resume_step, retry_plan, unparked_labels,
     ResumePoint, RetryAction, RetryOutcome,
 };
-use super::runkon::host::phase_pool;
+use super::runkon::host::{PoolFacts, PoolLookup};
 use super::runkon::item::{
     phases, plan, run_kind, ticket_blockers, unassigned_pool, AfterRelease, CheckRecord,
     ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
 };
 use super::runkon::mapping::{
-    in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
+    in_handoff, is_merge_after, retry_action, runkon_option, set_merge_hold, stored_state,
+    RunkonItem,
 };
 use super::runner::{read_notes, runner_status_with, RunnerNotes, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{
     after, cost, find_repo, get_item, merged_reason, milestone_base_on_origin, pause,
     refuse_umbrellas, resolve_ticket, runner, GhMergeLookup, MergeLookup, QueueItem, QueueState,
-    QueueStatus, QueueStatusItem, DEFAULT_WORKFLOW,
+    QueueStatus, QueueStatusAfter, QueueStatusItem, DEFAULT_WORKFLOW,
 };
 use crate::config::Config;
 use crate::db;
@@ -83,7 +87,8 @@ use crate::error::{ConductorError, Result};
 use crate::tickets::{umbrella_parts, TicketSyncer};
 use crate::waits::{ResourceWait, Wait};
 use crate::workflow::engine_store::ConductorPersistence;
-use crate::workflow::step_delay::{StepDelays, StepLimits};
+use crate::workflow::step_delay::{RunningStep, StepDelay, StepDelays, StepLimits};
+use crate::workflow::stuck_signs::StuckSignSeen;
 
 // ---------------------------------------------------------------------------------------
 // The payload and the detail
@@ -196,10 +201,12 @@ fn blocker_status(blocker: &ItemRef, waiting_on: Option<&[WaitingOn]>) -> Blocke
 }
 
 /// The pool `item` would take its place in for `phase`, as the runner's host answers it
-/// ([`phase_pool`]). A failed lookup is logged and gives the pool of an item with no assignment.
+/// ([`super::runkon::host::phase_pool`]), with what that reads kept in `facts`. A failed lookup is
+/// logged and gives the pool of an item with no assignment.
 pub(super) fn shown_pool(
     conn: &Connection,
     config: &Config,
+    facts: &mut PoolFacts,
     item: &OpsItem,
     phase: &PhaseDef,
     now: DateTime<Utc>,
@@ -207,7 +214,8 @@ pub(super) fn shown_pool(
     let Some(item) = readable(item) else {
         return phase.pool.clone();
     };
-    phase_pool(conn, &config.queue, &item, phase, now)
+    PoolLookup::new(conn, &config.queue, now, facts)
+        .phase_pool(&item, phase)
         .or_else(|e| {
             tracing::warn!("queue: pool of item {} for {}: {e}", item.id, phase.name);
             unassigned_pool(conn, &item.payload, run_kind(&phase.name))
@@ -614,6 +622,11 @@ impl<'a> ConductorOpsHost<'a> {
     fn take_failure(&self) -> Option<ConductorError> {
         lock(&self.state).failed.take()
     }
+
+    /// What the entries had in common, once the list is read.
+    fn take_shared(&self) -> Option<Shared> {
+        lock(&self.state).shared.take()
+    }
 }
 
 impl OpsHost<StoredPayload> for ConductorOpsHost<'_> {
@@ -630,7 +643,7 @@ impl OpsHost<StoredPayload> for ConductorOpsHost<'_> {
     }
 
     fn pool(&self, item: &OpsItem, phase: &PhaseDef) -> PoolKey {
-        self.ask(|state, conn| Ok(Some(shown_pool(conn, state.config, item, phase, state.now))))
+        self.ask(|state, conn| state.pool(conn, item, phase))
             .unwrap_or_else(|| phase.pool.clone())
     }
 
@@ -655,6 +668,15 @@ struct Shared {
     /// The facts of each item as read with the list, by item id ([`status_facts`]). An item read
     /// again on its own has none here.
     facts: HashMap<String, ItemFacts>,
+    /// The own runs of the items, as read with the list ([`status_facts`]).
+    runs: ItemRuns,
+    /// The ids of the items whose facts in [`ListFacts`] and [`Self::runs`] are of the item as
+    /// listed: an item read again on its own isn't here.
+    listed: HashSet<String>,
+    /// What else the entries show, read for all items at once.
+    list_facts: ListFacts,
+    /// What the pools shown read, for all items at once.
+    pool_facts: PoolFacts,
     awake: Option<Duration>,
     /// What the runner last noted: the releases it watches and the conductor that pipeline
     /// bases need (#3819).
@@ -668,15 +690,130 @@ fn status_facts(
     conn: &Connection,
     items: &[QueueItem],
     now: DateTime<Utc>,
-) -> HashMap<String, ItemFacts> {
+) -> (HashMap<String, ItemFacts>, ItemRuns) {
     let items: Vec<&QueueItem> = items.iter().collect();
-    items_facts(conn, &items, GateLookup::Lenient, GateLookup::Lenient, now)
-        .map(|(facts, _)| facts)
-        .unwrap_or_else(|e| {
-            // Lenient lookups log their errors and don't return them; kept for safety.
-            tracing::warn!("queue items lookup failed: {e}");
-            HashMap::new()
-        })
+    items_facts(conn, &items, GateLookup::Lenient, GateLookup::Lenient, now).unwrap_or_else(|e| {
+        // Lenient lookups log their errors and don't return them; kept for safety.
+        tracing::warn!("queue items lookup failed: {e}");
+        Default::default()
+    })
+}
+
+/// What the entries of a status read show besides their [`ItemFacts`], read for all its items in
+/// a fixed number of queries however many there are (#4666), by item id: the delayed and the
+/// running steps of their runs, their stuck signs and cost, and what they wait for after another
+/// item. An entry takes its own out ([`State::entry`]). A failed lookup is logged and gives none,
+/// as it does for one item.
+#[derive(Default)]
+struct ListFacts {
+    delayed: HashMap<String, Vec<StepDelay>>,
+    running: HashMap<String, RunningStep>,
+    signs: HashMap<String, Vec<StuckSignSeen>>,
+    /// `None` when the costs couldn't be read: no item has one then.
+    costs: Option<HashMap<String, Option<f64>>>,
+    afters: HashMap<String, QueueStatusAfter>,
+}
+
+impl ListFacts {
+    /// The facts of `items`, whose stored rows are `stored`.
+    fn read(
+        conn: &Connection,
+        items: &[QueueItem],
+        stored: &[RunkonItem],
+        delays: &mut StepDelays<'_>,
+        now: DateTime<Utc>,
+        awake: Option<Duration>,
+    ) -> Self {
+        let items: Vec<&QueueItem> = items.iter().collect();
+        let steps = own_running_steps(conn, &items);
+        // The states of the items waited for that are listed, as they are stored.
+        let states: HashMap<String, QueueState> = stored
+            .iter()
+            .filter_map(|item| Some((item.id.to_string(), stored_state(item).ok()?)))
+            .collect();
+        ListFacts {
+            delayed: items_delayed_steps(conn, &items, &steps, delays, now, awake),
+            running: items_running_steps(&items, &steps),
+            signs: items_stuck_signs(conn, &items),
+            costs: cost::item_costs(conn, &items)
+                .map_err(|e| tracing::warn!("cost lookup failed for the queue's items: {e}"))
+                .ok(),
+            afters: waitings_after(conn, &items, &states),
+        }
+    }
+}
+
+/// What [`ListFacts`] holds of one item, as an entry shows it.
+struct ItemListFacts {
+    delayed_step: Option<StepDelay>,
+    stuck: Vec<StuckSignSeen>,
+    running: Option<RunningStep>,
+    after: Option<QueueStatusAfter>,
+    cost_usd: Option<f64>,
+}
+
+impl ListFacts {
+    /// The facts of `item`, taken out of those read with the list.
+    fn take(&mut self, id: &str) -> ItemListFacts {
+        ItemListFacts {
+            delayed_step: self
+                .delayed
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .next(),
+            stuck: self.signs.remove(id).unwrap_or_default(),
+            running: self.running.remove(id),
+            after: self.afters.remove(id),
+            cost_usd: self
+                .costs
+                .as_mut()
+                .and_then(|costs| costs.remove(id).flatten()),
+        }
+    }
+}
+
+impl ItemListFacts {
+    /// The facts of `item` read on their own, for one that isn't as it was listed.
+    fn read_own(
+        conn: &Connection,
+        item: &QueueItem,
+        delays: &mut StepDelays<'_>,
+        now: DateTime<Utc>,
+        awake: Option<Duration>,
+    ) -> Self {
+        ItemListFacts {
+            delayed_step: delayed_steps(conn, item, delays, now, awake)
+                .into_iter()
+                .next(),
+            stuck: stuck_signs(conn, item),
+            running: running_step(conn, item),
+            after: waiting_after(conn, item),
+            cost_usd: cost::item_cost(conn, item).unwrap_or_else(|e| {
+                tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
+                None
+            }),
+        }
+    }
+}
+
+/// [`merge_at_gate`] of `item`, from its `facts` and `runs` as read with the list (#4666); read
+/// on its own when they don't have its gate or its merge run.
+fn listed_merge_at_gate(
+    conn: &Connection,
+    item: &QueueItem,
+    facts: &HashMap<String, ItemFacts>,
+    runs: &ItemRuns,
+) -> Result<bool> {
+    let merge_run = item.merge_run_id.as_deref().and_then(|id| runs.row(id));
+    match (facts.get(&item.id), merge_run) {
+        (Some(facts), Some(row)) => merge_at_gate_with(
+            item,
+            || Ok(facts.waiting_gate.is_some()),
+            |_| Ok(can_yield_of(row.run.definition_snapshot.as_deref())),
+        ),
+        _ => merge_at_gate(conn, item),
+    }
 }
 
 impl Shared {
@@ -685,6 +822,7 @@ impl Shared {
         config: &Config,
         filter: ItemFilter,
         evaluated: Option<Evaluated>,
+        limits: &mut StepLimits,
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let stores = Stores::on(conn)?;
@@ -702,17 +840,26 @@ impl Shared {
             rows.into_iter().map(|row| (row.item, row.view)).unzip();
         let pools = stores.pool_views(now)?;
         let external = external_steps(conn, &items, &pools);
-        let facts = status_facts(conn, &items, now);
+        let (facts, runs) = status_facts(conn, &items, now);
         let at_gate = items
             .iter()
             .filter(|item| {
-                merge_at_gate(conn, item).unwrap_or_else(|e| {
+                listed_merge_at_gate(conn, item, &facts, &runs).unwrap_or_else(|e| {
                     tracing::warn!("{e}");
                     false
                 })
             })
             .map(|item| item.id.clone())
             .collect();
+        let awake = crate::process_utils::awake_for();
+        let mut delays = StepDelays::new(&config.queue, limits);
+        let list_facts = ListFacts::read(conn, &items, &stored, &mut delays, now, awake);
+        let pool_facts =
+            PoolFacts::read(conn, &stored.iter().collect::<Vec<_>>()).unwrap_or_else(|e| {
+                tracing::warn!("queue: the pools of the items: {e}");
+                PoolFacts::default()
+            });
+        let listed = items.iter().map(|item| item.id.clone()).collect();
         Ok(Shared {
             index: stored
                 .iter()
@@ -726,7 +873,11 @@ impl Shared {
             external,
             at_gate,
             facts,
-            awake: crate::process_utils::awake_for(),
+            listed,
+            runs,
+            list_facts,
+            pool_facts,
+            awake,
             notes: read_notes(conn).unwrap_or_else(|e| {
                 tracing::warn!("reading the queue runner's notes: {e}");
                 RunnerNotes::default()
@@ -770,6 +921,7 @@ impl Shared {
         let id = row.item.id;
         // The facts read with the list are of the item as it was then.
         self.facts.remove(&row.view.id);
+        self.listed.remove(&row.view.id);
         match self.index.get(&id) {
             Some(&at) => {
                 self.stored[at] = row.item;
@@ -788,15 +940,22 @@ impl Shared {
         }
     }
 
-    /// The merge that `item` waits for, if any.
+    /// The merge that `item` waits for, if any. `listed` says whether the item is as it was
+    /// listed, so that its run read with the list is its own.
     fn merge_ahead(
         &self,
         conn: &Connection,
         config: &Config,
         item: &QueueItem,
+        listed: bool,
     ) -> Option<WaitingForMerge> {
+        let held = || match listed {
+            true => held_merge_with(&mut self.runs.known(), &self.items, &self.pools, item)
+                .map_err(ConductorError::Workflow),
+            false => held_merge(conn, &self.items, &self.pools, item),
+        };
         match item.state {
-            QueueState::Merging => held_merge(conn, &self.items, &self.pools, item)
+            QueueState::Merging => held()
                 .unwrap_or_else(|e| {
                     tracing::warn!("merge wait lookup failed for {}: {e}", item.label());
                     None
@@ -849,7 +1008,14 @@ impl State<'_> {
     fn position(&mut self, conn: &Connection, item: &OpsItem) -> Result<Option<usize>> {
         if self.shared.is_none() {
             let evaluated = self.evaluated.take();
-            let read = Shared::read(conn, self.config, self.filter, evaluated, self.now)?;
+            let read = Shared::read(
+                conn,
+                self.config,
+                self.filter,
+                evaluated,
+                self.limits,
+                self.now,
+            )?;
             self.shared = Some(read);
         }
         let Some((shared, item)) = self.shared.as_mut().zip(readable(item)) else {
@@ -870,6 +1036,29 @@ impl State<'_> {
         // One row in, one out.
         let read = rows.into_iter().zip(readiness).next();
         Ok(read.map(|(row, readiness)| shared.put(row, readiness)))
+    }
+
+    /// [`shown_pool`] of `item`, with what it reads of all items kept in the [`Shared`] read.
+    fn pool(
+        &mut self,
+        conn: &Connection,
+        item: &OpsItem,
+        phase: &PhaseDef,
+    ) -> Result<Option<PoolKey>> {
+        // runkon asks the pool of an item before it asks the item.
+        self.position(conn, item)?;
+        let Some(shared) = self.shared.as_mut() else {
+            return Ok(None);
+        };
+        let facts = &mut shared.pool_facts;
+        Ok(Some(shown_pool(
+            conn,
+            self.config,
+            facts,
+            item,
+            phase,
+            self.now,
+        )))
     }
 
     fn waiting_on(&mut self, conn: &Connection, item: &OpsItem) -> Result<Option<Vec<WaitingOn>>> {
@@ -896,8 +1085,9 @@ impl State<'_> {
         if shown_pending {
             item.state = QueueState::Pending;
         }
-        // The facts read with the list are of the item as listed: one shown in another state
-        // reads its own.
+        // The facts read with the list are of the item as listed: one shown in another state, or
+        // read again on its own, reads its own.
+        let is_listed = shared.listed.contains(&item.id) && !shown_pending;
         let listed = shared.facts.remove(&item.id).filter(|_| !shown_pending);
         let ItemFacts {
             waiting_gate,
@@ -914,10 +1104,19 @@ impl State<'_> {
                 ItemFacts::default()
             }),
         };
-        let mut delays = StepDelays::new(&self.config.queue, self.limits);
-        let delayed_step = delayed_steps(conn, &item, &mut delays, now, shared.awake)
-            .into_iter()
-            .next();
+        let ItemListFacts {
+            delayed_step,
+            stuck,
+            running,
+            after,
+            cost_usd,
+        } = match is_listed {
+            true => shared.list_facts.take(&item.id),
+            false => {
+                let mut delays = StepDelays::new(&self.config.queue, self.limits);
+                ItemListFacts::read_own(conn, &item, &mut delays, now, shared.awake)
+            }
+        };
         // A run that died keeps its place until the lease ends: its item's own state counts.
         let under_way = matches!(
             item.state,
@@ -926,8 +1125,8 @@ impl State<'_> {
         Ok(Some(StatusEntry {
             waiting_on: shared.readiness[at].waiting_on.clone(),
             blocker_warnings: shared.readiness[at].warnings.clone(),
-            waiting_for_merge: shared.merge_ahead(conn, self.config, &item),
-            waiting_after: waiting_after(conn, &item),
+            waiting_for_merge: shared.merge_ahead(conn, self.config, &item, is_listed),
+            waiting_after: after,
             waiting_external: shared.external.get(&item.id).filter(|_| under_way).cloned(),
             waiting_gate,
             waiting_for_slot,
@@ -936,12 +1135,9 @@ impl State<'_> {
             wait: None,
             run_status,
             delayed_step,
-            stuck_signs: stuck_signs(conn, &item),
-            running_step: running_step(conn, &item),
-            cost_usd: cost::item_cost(conn, &item).unwrap_or_else(|e| {
-                tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
-                None
-            }),
+            stuck_signs: stuck,
+            running_step: running,
+            cost_usd,
             waiting_for_release,
             needs_conductor: shared.needs_conductor(&item),
             item,
@@ -1042,36 +1238,61 @@ fn read_with(
     if let Err(e) = &runner {
         tracing::warn!("queue runner lookup failed: {e}");
     }
+    // The usage limits of the items' runs, as read with the list (#4666); an item read again on
+    // its own reads its own.
+    let shared = host.take_shared();
     let run_limits: Vec<_> = entries
         .iter()
-        .map(|entry| own_run_usage_limit(conn, &entry.item))
+        .map(|entry| {
+            match shared
+                .as_ref()
+                .filter(|s| s.listed.contains(&entry.item.id))
+            {
+                Some(shared) => shared.runs.usage_limit(&entry.item),
+                None => own_run_usage_limit(conn, &entry.item),
+            }
+        })
         .collect();
     let known_runner = runner.as_ref().ok();
     let waits = item_waits(&entries, &runkon_waits, known_runner, &run_limits, now);
+    let paused = paused_runs(conn, &runkon_waits);
     for ((entry, wait), runkon) in entries.iter_mut().zip(waits).zip(&runkon_waits) {
         entry.wait = wait;
         // The item's run is paused (#3911): it waits for the resume, not for a person, and a
         // gate it waits at asks nobody until then.
         if let Some(RunkonWait::RunPaused(pause)) = runkon {
             entry.person_request = None;
-            entry.wait = Some(Wait::Resource(paused_item_wait(conn, pause)));
+            let run = paused.get(&pause.run_id);
+            entry.wait = Some(Wait::Resource(paused_item_wait(pause, run)));
         }
     }
     Ok(QueueRead { entries, runner })
 }
 
+/// The runs that paused the items whose runkon wait is [`RunkonWait::RunPaused`], by run id, in
+/// one query however many there are (#4666). A failed read is logged and gives none.
+fn paused_runs(
+    conn: &Connection,
+    waits: &[Option<RunkonWait>],
+) -> HashMap<String, crate::workflow::ConductorWorkflowRun> {
+    let ids = crate::db::unique_ids(waits.iter().filter_map(|wait| match wait {
+        Some(RunkonWait::RunPaused(pause)) => Some(pause.run_id.as_str()),
+        _ => None,
+    }));
+    crate::workflow::get_workflow_runs_unenriched(conn, &ids).unwrap_or_else(|e| {
+        tracing::warn!("reading the paused runs {}: {e}", ids.join(", "));
+        HashMap::new()
+    })
+}
+
 /// The wait of an item whose run is paused, from runkon's `pause`, with the step the run goes on
-/// with read from the run that paused (runkon's wait doesn't have it).
-fn paused_item_wait(conn: &Connection, pause: &runkon_queue::RunPause) -> ResourceWait {
-    let run = match crate::workflow::get_workflow_run(conn, &pause.run_id) {
-        Ok(run) => run,
-        Err(e) => {
-            tracing::warn!("reading the paused run {}: {e}", pause.run_id);
-            None
-        }
-    };
+/// with read from `run`, the run that paused (runkon's wait doesn't have it).
+fn paused_item_wait(
+    pause: &runkon_queue::RunPause,
+    run: Option<&crate::workflow::ConductorWorkflowRun>,
+) -> ResourceWait {
     let step = run
-        .and_then(|run| match crate::queue::paused_wait(&run) {
+        .and_then(|run| match crate::queue::paused_wait(run) {
             Some(ResourceWait::Paused { step, .. }) => Some(step),
             _ => None,
         })
@@ -1309,7 +1530,8 @@ impl OpsHost<StoredPayload> for SettledQueue {
 
     fn pool(&self, item: &OpsItem, phase: &PhaseDef) -> PoolKey {
         let conn = lock(&self.conn);
-        shown_pool(&conn, &self.config, item, phase, self.clock())
+        let facts = &mut PoolFacts::default();
+        shown_pool(&conn, &self.config, facts, item, phase, self.clock())
     }
 
     fn new_item(
@@ -2314,7 +2536,7 @@ mod tests {
         assert_eq!(items.len(), count);
         let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (facts, log) = crate::db::with_statement_log(|| {
-            crate::db::with_statement_sink(&sink, || status_facts(&conn, &items, t0()))
+            crate::db::with_statement_sink(&sink, || status_facts(&conn, &items, t0()).0)
         });
         let statements = sink.load(std::sync::atomic::Ordering::Relaxed);
         (facts, statements, crate::db::statement_report(&log))
@@ -2349,6 +2571,144 @@ mod tests {
         assert_eq!(
             few_count, many_count,
             "with 5 unfinished items:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
+    /// The whole read behind `queue status` of a queue with `count` unfinished items, a third each
+    /// at a person gate, failed and running with a running step far past its limit, a stuck sign,
+    /// a usage limit and a merge hold ([`insert_status_items`]): its entries, how many statements
+    /// it ran, and those statements grouped.
+    ///
+    /// [`insert_status_items`]: crate::queue::test_setters::insert_status_items
+    fn counted_status_read(count: usize) -> (Vec<StatusEntry>, u64, String) {
+        let conn = create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/nonexistent/status");
+        crate::queue::test_setters::insert_status_items(&conn, "r1", count, t0());
+        let config = Config::default();
+        let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (entries, log) = crate::db::with_statement_log(|| {
+            crate::db::with_statement_sink(&sink, || snapshot_at(&conn, &config, t0()).unwrap())
+        });
+        assert_eq!(entries.len(), count);
+        let statements = sink.load(std::sync::atomic::Ordering::Relaxed);
+        (entries, statements, crate::db::statement_report(&log))
+    }
+
+    /// `queue status` reads what it shows of all its unfinished items at once (#4666): the gates,
+    /// the running and the delayed steps, the stuck signs, the costs, what an item waits for after
+    /// another, the usage limits and the pools. As many statements with 50 items as with 5.
+    #[test]
+    fn the_whole_status_read_runs_the_same_statements_for_any_number_of_items() {
+        let (few, few_count, few_report) = counted_status_read(5);
+        let (many, many_count, many_report) = counted_status_read(50);
+        // The facts are there, so the counts aren't equal because nothing was read.
+        fn shown(entries: &[StatusEntry]) -> [usize; 6] {
+            let count = |f: fn(&StatusEntry) -> bool| entries.iter().filter(|e| f(e)).count();
+            [
+                count(|e| e.waiting_gate.is_some()),
+                count(|e| e.running_step.is_some()),
+                count(|e| e.delayed_step.is_some()),
+                count(|e| !e.stuck_signs.is_empty()),
+                count(|e| e.waiting_after.is_some()),
+                count(|e| e.cost_usd.is_some()),
+            ]
+        }
+        // Gated, running (with a step, a delay, a sign and a hold), and both with a cost.
+        assert_eq!(shown(&few), [2, 1, 1, 1, 1, 3], "{few_report}");
+        assert_eq!(shown(&many), [17, 16, 16, 16, 16, 33], "{many_report}");
+        assert_eq!(
+            few_count, many_count,
+            "with 5 unfinished items:\n{few_report}\nwith 50:\n{many_report}"
+        );
+    }
+
+    /// Each entry of `queue status` that is read for all items at once (#4666) is what reading
+    /// its item on its own gives, for a queue with an item in every state, a stuck sign and a
+    /// usage limit: the delayed and the running step, the stuck signs, the cost, what it waits
+    /// for after another item and the merge it lets go first.
+    #[test]
+    fn the_status_read_gives_the_entries_of_the_one_by_one_reading() {
+        use crate::test_helpers::queue_fixture::{self, RUNNING};
+        fn debug(value: &dyn std::fmt::Debug) -> String {
+            format!("{value:?}")
+        }
+        // A delay without the age of its last change, which is clamped to the machine's time
+        // awake when it is read.
+        fn delay(delay: &Option<crate::workflow::step_delay::StepDelay>) -> String {
+            debug(&delay.as_ref().map(|d| {
+                let change = d.last_change.as_ref().map(|c| (c.kind, c.at));
+                (d.level, &d.step_id, d.elapsed_ms, d.limit.limit_ms, change)
+            }))
+        }
+        let conn = create_test_conn();
+        let fixture = queue_fixture::seed(&conn);
+        let running = get_item(&conn, fixture.item(RUNNING)).unwrap();
+        let run = running.workflow_run_id.clone().unwrap();
+        conn.execute(
+            "INSERT INTO agent_stuck_signs (workflow_run_id, step_name, iteration, sign, step_id, \
+             agent_run_id, detail, turn, seen_at) \
+             VALUES (?1, 'implement', 0, 'no_change', 'step-sign', NULL, 'no change', 30, ?2)",
+            rusqlite::params![run, t0().to_rfc3339()],
+        )
+        .unwrap();
+        let resets = (t0() + chrono::Duration::hours(1)).to_rfc3339();
+        crate::workflow::manager::usage_resume::record_usage_limit(&conn, &run, &resets).unwrap();
+
+        let config = Config::default();
+        let read = read(&conn, ItemFilter::All).unwrap();
+        assert!(read.entries.len() >= 20, "{}", read.entries.len());
+        let items: Vec<QueueItem> = read.entries.iter().map(|e| e.item.clone()).collect();
+        let pools = Stores::on(&conn).unwrap().pool_views(t0()).unwrap();
+        let awake = crate::process_utils::awake_for();
+        let listed = ItemRuns::read(&conn, &items.iter().collect::<Vec<_>>()).unwrap();
+        let (facts, runs) = status_facts(&conn, &items, t0());
+        for entry in &read.entries {
+            let item = &entry.item;
+            let label = item.label();
+            let limits = &mut StepLimits::default();
+            let delays = &mut StepDelays::new(&config.queue, limits);
+            let one = delayed_steps(&conn, item, delays, t0(), awake)
+                .into_iter()
+                .next();
+            assert_eq!(delay(&entry.delayed_step), delay(&one), "{label}");
+            assert_eq!(entry.running_step, running_step(&conn, item), "{label}");
+            assert_eq!(entry.stuck_signs, stuck_signs(&conn, item), "{label}");
+            let cost = cost::item_cost(&conn, item).unwrap();
+            assert_eq!(entry.cost_usd, cost, "{label}");
+            let after = waiting_after(&conn, item);
+            assert_eq!(debug(&entry.waiting_after), debug(&after), "{label}");
+            if item.state == QueueState::Merging {
+                let held = held_merge(&conn, &items, &pools, item).unwrap();
+                let held = held.map(|(step, ahead)| (step, ahead.id.clone()));
+                let shown = entry.waiting_for_merge.as_ref();
+                let shown = shown.map(|w| (w.answered_step.clone().unwrap(), w.item_id.clone()));
+                assert_eq!(shown, held, "{label}");
+            }
+            // The usage limit of its run, as read with the list and on its own.
+            assert_eq!(
+                debug(&listed.usage_limit(item)),
+                debug(&own_run_usage_limit(&conn, item)),
+                "{label}"
+            );
+            // A merge at a gate, as read with the list and on its own.
+            assert_eq!(
+                listed_merge_at_gate(&conn, item, &facts, &runs).unwrap(),
+                merge_at_gate(&conn, item).unwrap(),
+                "{label}"
+            );
+        }
+        // The comparison covers each fact.
+        let entries = &read.entries;
+        assert!(entries.iter().any(|e| e.delayed_step.is_some()), "a delay");
+        assert!(entries.iter().any(|e| e.running_step.is_some()), "a step");
+        assert!(entries.iter().any(|e| !e.stuck_signs.is_empty()), "a sign");
+        assert!(entries.iter().any(|e| e.cost_usd.is_some()), "a cost");
+        assert!(entries.iter().any(|e| e.waiting_after.is_some()), "a wait");
+        assert!(
+            items
+                .iter()
+                .any(|i| own_run_usage_limit(&conn, i).is_some()),
+            "a usage limit"
         );
     }
 

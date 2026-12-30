@@ -34,7 +34,9 @@ use serde::Serialize;
 
 use super::manager::parse_step_progress;
 use super::working_time::working_ms;
-use super::{StepProgress, WorkflowRun, ANCESTORS_CTE, RUN_TREE_CTE};
+use super::{
+    StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
+};
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
 use crate::db::query_collect;
@@ -242,7 +244,8 @@ impl<'a> StepDelays<'a> {
     /// The steps past their limit in `run_id` and the runs below it, the worst first: a stalled
     /// one before a slow one, then the one longest past its limit. `awake` is how long the
     /// machine has been awake ([`crate::process_utils::awake_for`]): a step can't have made
-    /// progress while it slept.
+    /// progress while it slept. [`Self::of_runs`] of the one run; the queue asks about many.
+    #[cfg(test)]
     pub(crate) fn of_run(
         &mut self,
         conn: &Connection,
@@ -250,32 +253,77 @@ impl<'a> StepDelays<'a> {
         now: DateTime<Utc>,
         awake: Option<StdDuration>,
     ) -> Result<Vec<StepDelay>> {
+        let steps = running_steps_in_trees(conn, &[run_id])?;
+        Ok(self
+            .of_runs(conn, &steps, now, awake)?
+            .remove(run_id)
+            .unwrap_or_default())
+    }
+
+    /// [`Self::of_run`] of each root of `steps_by_root`, given its running steps as
+    /// [`running_steps_in_trees`] reads them: root → its delayed steps, the worst first. The
+    /// working times and the last changes of all the steps are read in a fixed number of queries
+    /// (#4666). The limits are not: each is kept in [`StepLimits`] by repo, workflow and step
+    /// name, and read only for a step past the floor, so they grow with the step names, not with
+    /// the runs. A root without running steps isn't in the map.
+    pub(crate) fn of_runs(
+        &mut self,
+        conn: &Connection,
+        steps_by_root: &HashMap<String, Vec<RunningStep>>,
+        now: DateTime<Utc>,
+        awake: Option<StdDuration>,
+    ) -> Result<HashMap<String, Vec<StepDelay>>> {
         let floor_ms = minutes_ms(self.config.stall_floor_minutes);
-        let mut delays = Vec::new();
-        for step in running_steps(conn, run_id)? {
-            let time = match WorkflowRun::parse_stored_time(&step.started_at) {
-                Some(start) => working_time(conn, &step.run_id, step.agent_run_id(), start, now)?
-                    .map(|time| (start, time)),
-                None => None,
-            };
-            let Some((start, time)) = time else {
-                tracing::warn!(
-                    step_id = step.id.as_str(),
-                    "unreadable time: not checked for a delay"
-                );
-                continue;
-            };
-            // No limit is below the floor, so the history of a younger step isn't read.
-            if time.working_ms <= floor_ms {
-                continue;
+        let all: Vec<&RunningStep> = steps_by_root.values().flatten().collect();
+        let waits = WaitRows::read(
+            conn,
+            &crate::db::unique_ids(all.iter().map(|step| step.run_id.as_str())),
+            &crate::db::unique_ids(all.iter().filter_map(|step| step.agent_run_id())),
+        )?;
+        // The steps past their limit, by root, each with when it last could have changed.
+        let mut past: Vec<(&str, &RunningStep, i64, StepLimit, DateTime<Utc>)> = Vec::new();
+        // Roots in a fixed order, so that the limits are read in the same order every time.
+        let mut roots: Vec<&String> = steps_by_root.keys().collect();
+        roots.sort_unstable();
+        for root in roots {
+            for step in &steps_by_root[root] {
+                let time = WorkflowRun::parse_stored_time(&step.started_at).and_then(|start| {
+                    waits
+                        .working_time(&step.run_id, step.agent_run_id(), start, now)
+                        .map(|time| (start, time))
+                });
+                let Some((start, time)) = time else {
+                    tracing::warn!(
+                        step_id = step.id.as_str(),
+                        "unreadable time: not checked for a delay"
+                    );
+                    continue;
+                };
+                // No limit is below the floor, so the history of a younger step isn't read.
+                if time.working_ms <= floor_ms {
+                    continue;
+                }
+                let limit = self.limit(conn, step, now)?;
+                if time.working_ms <= limit.limit_ms {
+                    continue;
+                }
+                let since = time.last_wait_end.map_or(start, |end| end.max(start));
+                past.push((root.as_str(), step, time.working_ms, limit, since));
             }
-            let limit = self.limit(conn, &step, now)?;
-            if time.working_ms <= limit.limit_ms {
-                continue;
-            }
-            let since = time.last_wait_end.map_or(start, |end| end.max(start));
+        }
+        let agent_runs = crate::db::unique_ids(
+            past.iter()
+                .filter(|(_, step, ..)| !step.is_script())
+                .filter_map(|(_, step, ..)| step.agent_run_id()),
+        );
+        let changes = agent_changes(conn, &agent_runs)?;
+        let mut out: HashMap<String, Vec<StepDelay>> = HashMap::new();
+        for (root, step, working_ms, limit, since) in past {
             let changed = if !step.is_script() {
-                let at = last_change(conn, step.agent_run_id(), since)?;
+                let at = step
+                    .agent_run_id()
+                    .and_then(|run| changes.get(run).copied().flatten())
+                    .map_or(since, |at| at.max(since));
                 Some((ChangeKind::Agent, at))
             } else if step.progress.is_some() {
                 Some((ChangeKind::Output, step.last_output(since)))
@@ -293,20 +341,22 @@ impl<'a> StepDelays<'a> {
                 Some(change) if change.age_ms >= floor_ms => DelayLevel::Stalled,
                 _ => DelayLevel::Slow,
             };
-            delays.push(StepDelay {
+            out.entry(root.to_string()).or_default().push(StepDelay {
                 level,
-                run_id: step.run_id,
-                workflow: step.workflow,
-                step_id: step.id,
-                step_name: step.name,
-                started_at: step.started_at,
-                elapsed_ms: time.working_ms,
+                run_id: step.run_id.clone(),
+                workflow: step.workflow.clone(),
+                step_id: step.id.clone(),
+                step_name: step.name.clone(),
+                started_at: step.started_at.clone(),
+                elapsed_ms: working_ms,
                 limit,
                 last_change,
             });
         }
-        delays.sort_by_key(|d| (d.level != DelayLevel::Stalled, -d.over_ms()));
-        Ok(delays)
+        for delays in out.values_mut() {
+            delays.sort_by_key(|d| (d.level != DelayLevel::Stalled, -d.over_ms()));
+        }
+        Ok(out)
     }
 
     /// The limit of `step`: the kept one, unless it is `LIMIT_TTL_MINUTES` old.
@@ -373,24 +423,43 @@ fn agent_run_of<'a>(role: &str, child_run_id: Option<&'a str>) -> Option<&'a str
     child_run_id.filter(|_| role != ROLE_SCRIPT)
 }
 
-/// The steps at work in `root` and the runs below it. One whose agent waits for a person is left
-/// out. A step that needs a pool place gets its row only once it has one.
-pub(crate) fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
-    // `+s.status`: look the steps up by run, not by status (#4339).
-    select_running_steps(
+/// The steps at work in each of `roots` and the runs below it, in one query however many there
+/// are (#4666): root → its steps, by step ID. One whose agent waits for a person is left out. A
+/// step that needs a pool place gets its row only once it has one. A step in the trees of two
+/// roots is in each. A root without running steps isn't in the map; no roots read nothing.
+pub(crate) fn running_steps_in_trees(
+    conn: &Connection,
+    roots: &[&str],
+) -> Result<HashMap<String, Vec<RunningStep>>> {
+    let roots = crate::db::unique_ids(roots.iter().copied());
+    let mut out: HashMap<String, Vec<RunningStep>> = HashMap::new();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    // The steps are looked up by run, the trees' runs first (`CROSS JOIN` keeps that order), and
+    // not by status (`+s.status`, #4339).
+    let rows: Vec<(String, RunningStep)> = query_collect(
         conn,
         &format!(
-            "{RUN_TREE_CTE}
-             {RUNNING_STEP_SELECT}
-             WHERE r.id IN (SELECT id FROM tree) AND r.status = 'running' \
+            "{ROOTS_TREE_CTE}, {ROOTS_RUNS_CTE}
+             SELECT {RUNNING_STEP_COLUMNS}, t.root \
+             FROM runs t \
+             CROSS JOIN workflow_run_steps s \
+             {RUNNING_STEP_JOINS} \
+             WHERE s.workflow_run_id = t.id AND r.status = 'running' \
                AND +s.status = 'running' AND s.role IN ({WORKING_ROLES_SQL}) \
                AND s.started_at IS NOT NULL \
                AND NOT EXISTS (SELECT 1 FROM agent_runs a WHERE a.id = s.child_run_id \
                                AND a.status = 'waiting_for_feedback') \
              ORDER BY s.id"
         ),
-        named_params! { ":root": root },
-    )
+        named_params! { ":roots": crate::db::json_ids(&roots)? },
+        |r| Ok((r.get(11)?, running_step_of(r)?)),
+    )?;
+    for (root, step) in rows {
+        out.entry(root).or_default().push(step);
+    }
+    Ok(out)
 }
 
 /// Every running script step, of any run (#4123).
@@ -398,17 +467,20 @@ pub fn running_scripts(conn: &Connection) -> Result<Vec<RunningStep>> {
     select_running_steps(
         conn,
         &format!(
-            "{RUNNING_STEP_SELECT}
+            "SELECT {RUNNING_STEP_COLUMNS} FROM workflow_run_steps s {RUNNING_STEP_JOINS} \
              WHERE s.status = 'running' AND s.role = '{ROLE_SCRIPT}' ORDER BY s.id"
         ),
         [],
     )
 }
 
-const RUNNING_STEP_SELECT: &str = "SELECT s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, \
-            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at \
-     FROM workflow_run_steps s \
-     JOIN workflow_runs r ON r.id = s.workflow_run_id \
+/// The columns of a [`RunningStep`], of the step `s`, its run `r` and that run's repo `p`
+/// ([`RUNNING_STEP_JOINS`]), in the order [`running_step_of`] reads them.
+const RUNNING_STEP_COLUMNS: &str = "s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, \
+            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at";
+
+/// The run `r` and the repo `p` of the step `s`, for [`RUNNING_STEP_COLUMNS`].
+const RUNNING_STEP_JOINS: &str = "JOIN workflow_runs r ON r.id = s.workflow_run_id \
      LEFT JOIN repos p ON p.id = r.repo_id";
 
 fn select_running_steps(
@@ -416,23 +488,26 @@ fn select_running_steps(
     sql: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<RunningStep>> {
-    query_collect(conn, sql, params, |r| {
-        let repo_id: Option<String> = r.get(3)?;
-        let slug: Option<String> = r.get(4)?;
-        let id: String = r.get(0)?;
-        let progress: Option<String> = r.get(9)?;
-        Ok(RunningStep {
-            progress: parse_step_progress(progress.as_deref(), &id),
-            last_output_at: r.get(10)?,
-            id,
-            run_id: r.get(1)?,
-            workflow: r.get(2)?,
-            repo: repo_id.zip(slug),
-            name: r.get(5)?,
-            role: r.get(6)?,
-            started_at: r.get(7)?,
-            child_run_id: r.get(8)?,
-        })
+    query_collect(conn, sql, params, running_step_of)
+}
+
+/// The [`RunningStep`] of a row that starts with [`RUNNING_STEP_COLUMNS`].
+fn running_step_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunningStep> {
+    let repo_id: Option<String> = r.get(3)?;
+    let slug: Option<String> = r.get(4)?;
+    let id: String = r.get(0)?;
+    let progress: Option<String> = r.get(9)?;
+    Ok(RunningStep {
+        progress: parse_step_progress(progress.as_deref(), &id),
+        last_output_at: r.get(10)?,
+        id,
+        run_id: r.get(1)?,
+        workflow: r.get(2)?,
+        repo: repo_id.zip(slug),
+        name: r.get(5)?,
+        role: r.get(6)?,
+        started_at: r.get(7)?,
+        child_run_id: r.get(8)?,
     })
 }
 
@@ -444,7 +519,7 @@ struct WorkingTime {
 
 /// The time from `start` to `end` of a step of `run_id`, less its waits: those of its run, the
 /// usage limits of the runs above it, and the questions its agent asked a person. A wait with no
-/// end lasts until `end`. `None` when a time can't be read.
+/// end lasts until `end`. `None` when a time can't be read. [`WaitRows`] of the one step.
 fn working_time(
     conn: &Connection,
     run_id: &str,
@@ -452,75 +527,151 @@ fn working_time(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Option<WorkingTime>> {
-    let stored: Vec<(String, Option<String>)> = query_collect(
-        conn,
-        &format!(
-            "{ANCESTORS_CTE}
-             SELECT w.started_at, w.ended_at FROM workflow_run_waits w WHERE w.run_id = :id \
-             UNION ALL \
-             SELECT u.started_at, u.ended_at \
-             FROM conductor_usage_waits u JOIN up ON up.id = u.run_id \
-             UNION ALL \
-             SELECT f.created_at, f.responded_at FROM feedback_requests f \
-             WHERE f.run_id = :agent_run"
+    let agent_runs: Vec<&str> = agent_run_id.into_iter().collect();
+    Ok(
+        WaitRows::read(conn, &[run_id], &agent_runs)?.working_time(
+            run_id,
+            agent_run_id,
+            start,
+            end,
         ),
-        named_params! { ":id": run_id, ":agent_run": agent_run_id },
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut waits = Vec::with_capacity(stored.len());
-    let mut last_wait_end: Option<DateTime<Utc>> = None;
-    for (from, to) in &stored {
-        let Some(from) = WorkflowRun::parse_stored_time(from) else {
-            return Ok(None);
-        };
-        let to = match to {
-            Some(to) => {
-                let Some(to) = WorkflowRun::parse_stored_time(to) else {
-                    return Ok(None);
-                };
-                last_wait_end = last_wait_end.max(Some(to));
-                to
-            }
-            None => end,
-        };
-        waits.push(Interval::new(from, to));
-    }
-    Ok(Some(WorkingTime {
-        working_ms: working_ms(Interval::new(start, end), &waits),
-        last_wait_end,
-    }))
+    )
 }
 
-/// The latest sign of progress of an agent step: `since` (its start, or the end of its last
-/// wait), an event of its agent, or the last write to the agent's log.
-fn last_change(
+/// A wait as stored: when it started, and when it ended, if it did.
+type StoredWait = (String, Option<String>);
+
+/// The waits that [`working_time`] takes out of a step's time, for the steps of many runs, read
+/// in one query however many there are (#4666).
+#[derive(Default)]
+struct WaitRows {
+    /// The waits of each run, by run ID.
+    runs: HashMap<String, Vec<StoredWait>>,
+    /// The usage limits of each run and the runs above it, by the run ID.
+    usage: HashMap<String, Vec<StoredWait>>,
+    /// The questions each agent run asked a person, by agent run ID.
+    questions: HashMap<String, Vec<StoredWait>>,
+}
+
+impl WaitRows {
+    /// The waits of the steps of `run_ids`, and of the agents `agent_run_ids`.
+    fn read(conn: &Connection, run_ids: &[&str], agent_run_ids: &[&str]) -> Result<Self> {
+        let mut out = Self::default();
+        if run_ids.is_empty() && agent_run_ids.is_empty() {
+            return Ok(out);
+        }
+        let rows: Vec<(String, String, String, Option<String>)> = query_collect(
+            conn,
+            &format!(
+                "{ANCESTORS_SEEDED_CTE}
+             SELECT 'run', w.run_id, w.started_at, w.ended_at FROM workflow_run_waits w \
+             WHERE w.run_id IN (SELECT value FROM json_each(:runs)) \
+             UNION ALL \
+             SELECT 'usage', up.seed, u.started_at, u.ended_at \
+             FROM up JOIN conductor_usage_waits u ON u.run_id = up.id \
+             UNION ALL \
+             SELECT 'question', f.run_id, f.created_at, f.responded_at FROM feedback_requests f \
+             WHERE f.run_id IN (SELECT value FROM json_each(:agents))"
+            ),
+            named_params! {
+                ":runs": crate::db::json_ids(run_ids)?,
+                ":agents": crate::db::json_ids(agent_run_ids)?,
+            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        for (kind, id, from, to) in rows {
+            let of = match kind.as_str() {
+                "run" => &mut out.runs,
+                "usage" => &mut out.usage,
+                _ => &mut out.questions,
+            };
+            of.entry(id).or_default().push((from, to));
+        }
+        Ok(out)
+    }
+
+    /// [`working_time`] of a step of `run_id` whose agent is `agent_run_id`, from the waits read.
+    fn working_time(
+        &self,
+        run_id: &str,
+        agent_run_id: Option<&str>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Option<WorkingTime> {
+        fn of<'m>(map: &'m HashMap<String, Vec<StoredWait>>, id: Option<&str>) -> &'m [StoredWait] {
+            id.and_then(|id| map.get(id)).map_or(&[], Vec::as_slice)
+        }
+        let stored = of(&self.runs, Some(run_id))
+            .iter()
+            .chain(of(&self.usage, Some(run_id)))
+            .chain(of(&self.questions, agent_run_id));
+        let mut waits = Vec::new();
+        let mut last_wait_end: Option<DateTime<Utc>> = None;
+        for (from, to) in stored {
+            let from = WorkflowRun::parse_stored_time(from)?;
+            let to = match to {
+                Some(to) => {
+                    let to = WorkflowRun::parse_stored_time(to)?;
+                    last_wait_end = last_wait_end.max(Some(to));
+                    to
+                }
+                None => end,
+            };
+            waits.push(Interval::new(from, to));
+        }
+        Some(WorkingTime {
+            working_ms: working_ms(Interval::new(start, end), &waits),
+            last_wait_end,
+        })
+    }
+}
+
+/// The latest sign of progress of each of the agent runs `agent_run_ids`, by run: the newest of
+/// its events and the last write to its log; `None` for a run with neither. One query for the
+/// events and one for the runs, however many there are (#4666); a step's last change is the
+/// later of this and when it started or its last wait ended.
+fn agent_changes(
     conn: &Connection,
-    agent_run_id: Option<&str>,
-    since: DateTime<Utc>,
-) -> Result<DateTime<Utc>> {
-    let Some(agent_run_id) = agent_run_id else {
-        return Ok(since);
-    };
+    agent_run_ids: &[&str],
+) -> Result<HashMap<String, Option<DateTime<Utc>>>> {
+    if agent_run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     // `strftime` gives every stored format the same one, so that MAX compares times.
-    let (started, ended): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT MAX(strftime('%Y-%m-%dT%H:%M:%fZ', started_at)), \
+    let events: Vec<(String, Option<String>, Option<String>)> = query_collect(
+        conn,
+        "SELECT run_id, MAX(strftime('%Y-%m-%dT%H:%M:%fZ', started_at)), \
                 MAX(strftime('%Y-%m-%dT%H:%M:%fZ', ended_at)) \
-         FROM agent_run_events WHERE run_id = :run",
-        named_params! { ":run": agent_run_id },
-        |r| Ok((r.get(0)?, r.get(1)?)),
+         FROM agent_run_events WHERE run_id IN (SELECT value FROM json_each(:runs)) \
+         GROUP BY run_id",
+        named_params! { ":runs": crate::db::json_ids(agent_run_ids)? },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    // A run without a log, or with one that can't be read, has only its events.
-    let written = AgentManager::new(conn)
-        .get_run(agent_run_id)?
-        .and_then(|run| run.log_path().ok())
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|meta| meta.modified().ok())
-        .map(DateTime::<Utc>::from);
-    let events = [started, ended]
+    let mut events: HashMap<String, (Option<String>, Option<String>)> = events
         .into_iter()
-        .flatten()
-        .filter_map(|t| WorkflowRun::parse_stored_time(&t));
-    Ok(events.chain(written).fold(since, Ord::max))
+        .map(|(run, started, ended)| (run, (started, ended)))
+        .collect();
+    let runs = AgentManager::new(conn).get_runs_by_ids(agent_run_ids)?;
+    Ok(agent_run_ids
+        .iter()
+        .map(|&id| {
+            let (started, ended) = events.remove(id).unwrap_or_default();
+            // A run without a log, or with one that can't be read, has only its events.
+            let written = runs
+                .get(id)
+                .and_then(|run| run.log_path().ok())
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|meta| meta.modified().ok())
+                .map(DateTime::<Utc>::from);
+            let latest = [started, ended]
+                .into_iter()
+                .flatten()
+                .filter_map(|t| WorkflowRun::parse_stored_time(&t))
+                .chain(written)
+                .max();
+            (id.to_string(), latest)
+        })
+        .collect())
 }
 
 /// The limit of `step`, from its runs in its repo, else in all repos, else the default.
@@ -1503,5 +1654,60 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM step_delay_reports", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    /// The running steps and the delays of many runs, read at once for the queue (#4666), are
+    /// those of each run on its own: a run in two trees, as a child of one root and a root
+    /// itself, is in both, and no roots read nothing.
+    #[test]
+    fn the_steps_and_delays_of_many_runs_are_those_of_each_run() {
+        let f = Fixture::new();
+        f.run("child", "implement-wf", Some("r1"), "running", 0.0);
+        f.exec(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'live' WHERE id = 'child'",
+            [],
+        );
+        f.run("other", "ticket-to-pr", Some("r2"), "running", 0.0);
+        f.step("s1", "live", "implement", "actor", "running", 60.0, None);
+        f.step("s2", "child", "review", "reviewer", "running", 120.0, None);
+        f.step("s3", "other", "build", "script", "running", 5.0, None);
+        f.wait("child", "pool", 100.0, Some(90.0));
+        f.wait("live", "usage_limit", 110.0, Some(105.0));
+
+        let roots = ["live", "child", "other", "none"];
+        let trees = running_steps_in_trees(&f.conn, &roots).unwrap();
+        let ids = |root: &str| -> Vec<String> {
+            trees[root].iter().map(|step| step.id.clone()).collect()
+        };
+        assert_eq!(ids("live"), ["s1", "s2"]);
+        assert_eq!(ids("child"), ["s2"]);
+        assert_eq!(ids("other"), ["s3"]);
+        assert!(!trees.contains_key("none"));
+
+        let limits = &mut StepLimits::default();
+        let many = StepDelays::new(&f.config, limits)
+            .of_runs(&f.conn, &trees, f.now, None)
+            .unwrap();
+        for root in roots {
+            let one = StepDelays::new(&f.config, &mut StepLimits::default())
+                .of_run(&f.conn, root, f.now, None)
+                .unwrap();
+            assert_eq!(many.get(root).cloned().unwrap_or_default(), one, "{root}");
+        }
+        // Past the default limit, in both trees: the shared child's step less its pool wait and
+        // the usage limit of the run above it.
+        assert_eq!(many["live"].len(), 2);
+        assert_eq!(many["child"][0].elapsed_ms, min(105.0));
+        assert!(!many.contains_key("other"));
+
+        let sink = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let none = crate::db::with_statement_sink(&sink, || {
+            let steps = running_steps_in_trees(&f.conn, &[]).unwrap();
+            let limits = &mut StepLimits::default();
+            let delays = StepDelays::new(&f.config, limits).of_runs(&f.conn, &steps, f.now, None);
+            (steps, delays.unwrap())
+        });
+        assert!(none.0.is_empty() && none.1.is_empty());
+        assert_eq!(sink.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
