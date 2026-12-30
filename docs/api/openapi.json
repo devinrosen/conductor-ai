@@ -2845,7 +2845,7 @@
         "description": "A workflow run as `GET /api/workflows/runs` lists it, with its conductor metadata. It leaves\nout `definition_snapshot` and the inputs longer than 1,000 characters, which it names in\n`inputs_left_out`. `GET /api/workflows/runs/{id}` has both in full."
       },
       "ListedWorkflowRun": {
-        "description": "A workflow run as a run list shows it: without `definition_snapshot`, and without the inputs\nlonger than 1,000 characters, which `inputs_left_out` names. `GET /api/workflows/runs/{id}`\nhas both in full.",
+        "description": "A workflow run as a run list shows it: without `definition_snapshot`, and without the\ninputs longer than 1,000 characters, which `inputs_left_out` names.\n`GET /api/workflows/runs/{id}` has both in full.",
         "properties": {
           "blocked_on": {
             "oneOf": [
@@ -2870,7 +2870,7 @@
             ]
           },
           "error": {
-            "description": "Why the run failed, or, for a `stopped` run, the reason it stopped.",
+            "description": "Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it\nstopped.\n\n[`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped",
             "type": [
               "string",
               "null"
@@ -2883,7 +2883,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Every input of at most 1,000 characters; the longer ones are named in `inputs_left_out`.",
+            "description": "Every input of at most 1,000 characters; the longer ones are named in\n`inputs_left_out`.",
             "propertyNames": {
               "type": "string"
             },
