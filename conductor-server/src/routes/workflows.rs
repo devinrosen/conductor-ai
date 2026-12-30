@@ -28,6 +28,7 @@ use conductor_core::workflow::{
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
 use crate::notify::{fire_workflow_notification, NotificationCtx, WorkflowNotificationArgs};
+use crate::routes::paging::Page;
 use crate::state::AppState;
 
 /// The status a finished run is announced with: `completed`, `stopped` for a run that
@@ -202,7 +203,13 @@ fn answer_keys<'a>(
 /// Preserves the exact JSON shape clients expect (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct WorkflowRunResponse {
-    #[serde(flatten)]
+    // The run keeps its full type, so `total_steps` and `max_iterations` can be computed from
+    // its definition; only its serialization leaves out what a list doesn't show (#4496).
+    #[serde(
+        flatten,
+        serialize_with = "conductor_core::workflow::serialize_listed_conductor_run"
+    )]
+    #[schema(value_type = conductor_core::workflow::ListedConductorWorkflowRun)]
     run: ConductorWorkflowRun,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active_steps: Vec<ActiveStep>,
@@ -210,7 +217,8 @@ pub struct WorkflowRunResponse {
     repo_slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree_slug: Option<String>,
-    /// Total number of steps in the workflow definition (from definition_snapshot).
+    /// Total number of steps in the workflow definition, which the server reads from the run's
+    /// definition. The list doesn't send the definition itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     total_steps: Option<usize>,
     /// Position of the current (or last completed/failed) step (1-indexed).
@@ -471,13 +479,6 @@ fn applied_filters_header(
     )])
 }
 
-const DEFAULT_RUNS_LIMIT: usize = 50;
-const MAX_RUNS_LIMIT: usize = 500;
-
-fn effective_runs_limit(limit: Option<usize>) -> usize {
-    limit.unwrap_or(DEFAULT_RUNS_LIMIT).clamp(1, MAX_RUNS_LIMIT)
-}
-
 /// Resolve `include_inactive`: an explicit value wins; naming a worktree or asking
 /// only for terminal statuses (run history) includes runs on inactive worktrees.
 fn default_include_inactive(
@@ -513,6 +514,9 @@ fn default_include_inactive(
 ///
 /// Without a `status`, only runs that are running, waiting or pending are listed, or with
 /// `min_percentile` only those that completed, failed or stopped.
+///
+/// Each run leaves out `definition_snapshot`, and the inputs longer than 1,000 characters,
+/// which it names in `inputs_left_out`. `GET /api/workflows/runs/{id}` has both in full.
 pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
@@ -596,6 +600,7 @@ fn list_runs_page(
     let top_level_only = params.top_level_only.unwrap_or(false);
     let exclude_dismissed = params.exclude_dismissed.unwrap_or(false);
     let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
+    let page = Page::from_query(params.limit, params.offset);
     let runs = conductor_core::workflow::list_workflow_runs_page(
         db,
         &conductor_core::workflow::WorkflowRunListFilter {
@@ -607,8 +612,8 @@ fn list_runs_page(
             include_inactive,
             include_dry_run: params.include_dry_run.unwrap_or(false),
             top_level_only,
-            limit: effective_runs_limit(params.limit),
-            offset: params.offset.unwrap_or(0),
+            limit: page.limit,
+            offset: page.offset,
             exclude_dismissed,
         },
     )?;
@@ -1600,14 +1605,6 @@ mod tests {
             .iter()
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect()
-    }
-
-    #[test]
-    fn runs_limit_default_and_clamp() {
-        assert_eq!(effective_runs_limit(None), 50);
-        assert_eq!(effective_runs_limit(Some(10_000)), 500);
-        assert_eq!(effective_runs_limit(Some(0)), 1);
-        assert_eq!(effective_runs_limit(Some(20)), 20);
     }
 
     #[test]

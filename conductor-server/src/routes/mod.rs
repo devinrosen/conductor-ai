@@ -5,6 +5,7 @@ pub mod health;
 pub mod idle;
 pub mod milestones;
 pub mod needs_you;
+pub(crate) mod paging;
 pub mod push;
 pub mod queue;
 pub mod repos;

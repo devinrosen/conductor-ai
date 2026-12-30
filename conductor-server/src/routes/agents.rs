@@ -14,6 +14,7 @@ use conductor_core::queue::{ActionRecord, QueueActionKind};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
+use crate::routes::paging::Page;
 use crate::state::AppState;
 
 // ── Agent runs ────────────────────────────────────────────────────────
@@ -23,9 +24,15 @@ pub struct ListAllAgentRunsQuery {
     /// Only runs with this status: `running`, `waiting_for_feedback`, `idle`, `completed`,
     /// `failed` or `cancelled`. Left out or empty, runs with any status are returned.
     pub status: Option<String>,
+    /// Maximum number of runs to return, newest first. Defaults to 50; values above 500 are clamped to 500.
+    pub limit: Option<usize>,
+    /// Number of runs to skip (for paging). Defaults to 0.
+    pub offset: Option<usize>,
 }
 
-/// List the newest agent runs of all repos, up to 500.
+/// List the agent runs of all repos, newest first: 50 by default and at most 500.
+///
+/// A client asks for the next page with `offset` until a page is shorter than its `limit`.
 #[utoipa::path(
     get,
     path = "/api/agent/runs",
@@ -51,9 +58,10 @@ pub async fn list_all_agent_runs(
         })
         .transpose()?;
 
+    let page = Page::from_query(params.limit, params.offset);
     let db = state.db.lock().await;
     let mgr = AgentManager::new(&db);
-    let runs = mgr.list_agent_runs(None, None, status.as_ref(), 500, 0, false)?;
+    let runs = mgr.list_agent_runs(None, None, status.as_ref(), page.limit, page.offset, false)?;
     Ok(Json(runs))
 }
 
@@ -443,6 +451,97 @@ mod tests {
             assert_eq!(run["id"], "ar1");
             assert!(run.get("plan").is_none(), "{run}");
         }
+    }
+
+    // ── GET /api/agent/runs paging (#4496) ──
+
+    const STATUSES: [&str; 3] = ["completed", "failed", "running"];
+
+    /// State with `n` agent runs on `w1`: `pg-000` and up, in turn completed, failed and
+    /// running. Two runs in a row start at the same time, so the order also rests on its tie
+    /// break. Returns their IDs newest first, as the list orders them.
+    async fn state_with_runs(n: usize) -> (TestDb, AppState, Vec<(String, &'static str)>) {
+        let (tmp, state) = seeded_state();
+        let mut runs = Vec::new();
+        {
+            let mut db = state.db.lock().await;
+            let tx = db.transaction().unwrap();
+            for i in 0..n {
+                let id = format!("pg-{i:03}");
+                let status = STATUSES[i % STATUSES.len()];
+                let started = format!("2025-01-01T{:02}:{:02}:00Z", (i / 2) / 60, (i / 2) % 60);
+                tx.execute(
+                    "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at) \
+                     VALUES (?1, 'w1', 'p', ?2, ?3)",
+                    rusqlite::params![id, status, started],
+                )
+                .unwrap();
+                runs.push((id, status, started));
+            }
+            tx.commit().unwrap();
+        }
+        // Newest first; of two runs that start together, the one inserted first.
+        runs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        let runs = runs
+            .into_iter()
+            .map(|(id, status, _)| (id, status))
+            .collect();
+        (tmp, state, runs)
+    }
+
+    fn ids(list: &Value) -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Every run of the list, read page by page with `limit` and `offset`.
+    async fn all_pages(state: &AppState, query: &str, limit: usize) -> Vec<String> {
+        let mut all = Vec::new();
+        loop {
+            let uri = format!("/api/agent/runs?{query}limit={limit}&offset={}", all.len());
+            let page = ids(&get_json(&uri, state.clone()).await);
+            let last = page.len() < limit;
+            all.extend(page);
+            if last {
+                return all;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_runs_without_limit_are_the_newest_50() {
+        let (_tmp, state, runs) = state_with_runs(60).await;
+        let list = get_json("/api/agent/runs", state).await;
+        let expected: Vec<String> = runs.iter().take(50).map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids(&list), expected);
+    }
+
+    #[tokio::test]
+    async fn agent_runs_page_through_all_runs_without_a_gap_or_a_repeat() {
+        let (_tmp, state, runs) = state_with_runs(60).await;
+        let all: Vec<String> = runs.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(all_pages(&state, "", 7).await, all);
+        assert_eq!(all_pages(&state, "", 10).await, all);
+
+        let completed: Vec<String> = runs
+            .iter()
+            .filter(|(_, status)| *status == "completed")
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(completed.len(), 20);
+        let paged = all_pages(&state, "status=completed&", 7).await;
+        assert_eq!(paged, completed);
+    }
+
+    #[tokio::test]
+    async fn agent_runs_limit_above_500_answers_500() {
+        let (_tmp, state, runs) = state_with_runs(501).await;
+        let list = get_json("/api/agent/runs?limit=1000", state).await;
+        let expected: Vec<String> = runs.iter().take(500).map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids(&list), expected);
     }
 
     /// State with the run `id` (a ULID, as a log path needs), running since 2024. Each test

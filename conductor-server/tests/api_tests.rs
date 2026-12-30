@@ -576,6 +576,17 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "waiting_since",
 ];
 
+/// The keys of a run in `GET /api/workflows/runs`: those of [`WORKFLOW_RUN_KEYS`] without
+/// `definition_snapshot`, plus `inputs_left_out` (#4496).
+fn workflow_run_list_keys() -> Vec<&'static str> {
+    WORKFLOW_RUN_KEYS
+        .iter()
+        .copied()
+        .filter(|key| *key != "definition_snapshot")
+        .chain(["inputs_left_out"])
+        .collect()
+}
+
 const STEP_KEYS: &[&str] = &[
     "id",
     "workflow_run_id",
@@ -976,7 +987,7 @@ async fn contract_workflow_run_list() {
     assert_keys(
         run,
         &[
-            WORKFLOW_RUN_KEYS,
+            workflow_run_list_keys().as_slice(),
             &[
                 "active_steps",
                 "repo_slug",
@@ -1009,6 +1020,117 @@ async fn contract_workflow_run_list() {
 
     let (status, completed) = get_json(format!("{url}?status=completed")).await;
     assert_eq!((status, completed), (200, json!([])));
+}
+
+// ── What a run list leaves out (#4496) ─────────────────────────────────
+
+/// Give run `run_id` the inputs `inputs`.
+fn set_inputs(conn: &Connection, run_id: &str, inputs: &Value) {
+    conn.execute(
+        "UPDATE workflow_runs SET inputs = ?1 WHERE id = ?2",
+        [inputs.to_string().as_str(), run_id],
+    )
+    .unwrap();
+}
+
+/// A run in the list has no `definition_snapshot`, and the detail has it.
+#[tokio::test]
+async fn a_listed_run_has_no_definition_and_its_detail_has_it() {
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "running");
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (status, list) = get_json(runs.clone()).await;
+    assert_eq!(status, 200);
+    let listed = &list[0];
+    assert!(listed.get("definition_snapshot").is_none(), "{listed}");
+
+    let (status, run) = get_json(format!("{runs}/{}", listed["id"].as_str().unwrap())).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        run["definition_snapshot"].as_str(),
+        Some(check_workflow_snapshot().as_str()),
+        "{run}"
+    );
+}
+
+/// A value of 1,000 characters stays in `inputs`, one of 1,001 is left out and named in
+/// `inputs_left_out`, counting characters, not bytes. The detail has every input.
+#[tokio::test]
+async fn a_listed_run_leaves_out_the_inputs_over_1000_characters() {
+    let inputs = json!({
+        "a": "x".repeat(1000),
+        "b": "x".repeat(1001),
+        // 1,001 characters, 2,002 bytes.
+        "c": "é".repeat(1001),
+        // 1,000 characters, 2,000 bytes: more than 1,000 bytes, and it stays.
+        "d": "é".repeat(1000),
+        "short": "41",
+    });
+    let seeded = inputs.clone();
+    let server = TestServer::spawn(move |conn| {
+        let run_id = seed_check_run(conn, "running");
+        set_inputs(conn, &run_id, &seeded);
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(runs.clone()).await;
+    let listed = &list[0];
+    assert_eq!(
+        listed["inputs"],
+        json!({"a": "x".repeat(1000), "d": "é".repeat(1000), "short": "41"}),
+        "{listed}"
+    );
+    assert_eq!(listed["inputs_left_out"], json!(["b", "c"]), "{listed}");
+
+    let (_, run) = get_json(format!("{runs}/{}", listed["id"].as_str().unwrap())).await;
+    assert_eq!(run["inputs"], inputs);
+    assert!(run.get("inputs_left_out").is_none(), "{run}");
+}
+
+/// Without a long value, `inputs_left_out` is there and empty.
+#[tokio::test]
+async fn a_listed_run_without_a_long_input_leaves_out_nothing() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_check_run(conn, "running");
+        set_inputs(conn, &run_id, &json!({"ticket_title": "Fix the login"}));
+    })
+    .await;
+    let (_, list) = get_json(format!("{}/api/workflows/runs", server.base)).await;
+    assert_eq!(list[0]["inputs"], json!({"ticket_title": "Fix the login"}));
+    assert_eq!(list[0]["inputs_left_out"], json!([]));
+}
+
+/// The list still computes `total_steps`, `current_step`, `current_step_name` and
+/// `max_iterations` from the run's definition, which it no longer sends.
+#[tokio::test]
+async fn a_listed_run_keeps_the_figures_of_its_definition() {
+    let def = conductor_core::workflow::parse_workflow_str(
+        "workflow check-wf {\n  meta { trigger = \"manual\" targets = [\"worktree\"] }\n  \
+         do {\n    max_iterations = 4\n    script check { run = \"check.sh\" }\n  \
+         } while check.has_errors\n}\n",
+        "<test>",
+    )
+    .unwrap();
+    let snapshot = serde_json::to_string(&def).unwrap();
+    let server = TestServer::spawn(move |conn| {
+        let run_id = seed_check_run(conn, "running");
+        conn.execute(
+            "UPDATE workflow_runs SET definition_snapshot = ?1 WHERE id = ?2",
+            [snapshot.as_str(), run_id.as_str()],
+        )
+        .unwrap();
+        seed_check_step(conn, &run_id, "running");
+    })
+    .await;
+    let (_, list) = get_json(format!("{}/api/workflows/runs", server.base)).await;
+    let run = &list[0];
+    assert!(run.get("definition_snapshot").is_none(), "{run}");
+    assert_eq!(run["total_steps"], def.total_nodes(), "{run}");
+    assert_eq!(run["current_step"], 1, "{run}");
+    assert_eq!(run["current_step_name"], "check", "{run}");
+    assert_eq!(run["max_iterations"], 4, "{run}");
 }
 
 #[tokio::test]
