@@ -93,7 +93,7 @@ use super::cost::{item_cost, over_cost_state};
 use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, park_kind_at, ParkKind};
 use super::person::NeedsPerson;
-use super::readiness::{delayed_steps, item_run_lag, items_facts, GateLookup, ItemFacts, ItemRuns};
+use super::readiness::{delayed_steps, item_run_lag, items_facts, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
 use super::runner::{runner_status_with, DiskHold, SILENT_RUNNER_GRACE};
 use super::{
@@ -414,7 +414,9 @@ impl QueueWaitCause {
     }
 }
 
-/// Whether the run `item` is on is paused (#3911): `waiting` on a pause of its tree.
+/// Whether the run `item` is on is paused (#3911): `waiting` on a pause of its tree. Kept so
+/// that tests can show [`super::readiness::ItemRuns::is_paused`] gives the same answers.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn item_run_is_paused(conn: &Connection, item: &QueueItem) -> Result<bool> {
     let Some(run_id) = item.own_run_id() else {
         return Ok(false);
@@ -638,8 +640,7 @@ fn evaluate(
     // many items there are (#4562).
     let (mut facts, paused) = {
         let all: Vec<&QueueItem> = items.iter().collect();
-        let runs = ItemRuns::read(conn, &all)?;
-        let facts = items_facts(conn, &all, GateLookup::Strict, now, &runs)?;
+        let (facts, runs) = items_facts(conn, &all, GateLookup::Strict, GateLookup::Strict, now)?;
         let paused: HashSet<String> = all
             .iter()
             .filter(|item| runs.is_paused(item))

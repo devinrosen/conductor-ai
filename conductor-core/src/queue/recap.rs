@@ -21,7 +21,7 @@ use super::actor::{
     StoredAction,
 };
 use super::cost::run_costs;
-use super::readiness::{items_facts, GateLookup, ItemFacts, ItemRuns};
+use super::readiness::{items_facts, GateLookup, ItemFacts};
 use super::report::history;
 use super::runkon::item::AGENT_POOL;
 use super::store::{Row, Stores};
@@ -488,8 +488,8 @@ fn waiting_items(conn: &Connection, rows: &[Row], now: DateTime<Utc>) -> Result<
         .map(|row| &row.view)
         .filter(|item| !item.state.is_finished())
         .collect();
-    let runs = ItemRuns::read(conn, &items)?;
-    let mut facts = items_facts(conn, &items, GateLookup::Lenient, now, &runs)?;
+    let (mut facts, runs) =
+        items_facts(conn, &items, GateLookup::Lenient, GateLookup::Strict, now)?;
     let mut waiting: Vec<RecapWaiting> = items
         .into_iter()
         .filter(|item| !runs.is_paused(item))

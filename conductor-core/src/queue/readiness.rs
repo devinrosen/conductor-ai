@@ -1223,14 +1223,15 @@ pub(super) fn item_facts(
     policy: GateLookup,
     now: DateTime<Utc>,
 ) -> Result<ItemFacts> {
-    let runs = ItemRuns::read_or_none(conn, &[item]);
-    Ok(items_facts(conn, &[item], policy, now, &runs)?
+    Ok(items_facts(conn, &[item], policy, GateLookup::Lenient, now)?
+        .0
         .remove(&item.id)
         .unwrap_or_default())
 }
 
 /// [`item_facts`] as it was read before #4562, one query for each fact of the item. Kept so that
 /// tests can show the batched reading gives the same answers.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(super) fn item_facts_one_by_one(
     conn: &Connection,
     item: &QueueItem,
@@ -1304,16 +1305,21 @@ impl ItemRuns {
 }
 
 /// The [`ItemFacts`] of each of `items` at `now`, as [`item_facts`] gives them, but in a fixed
-/// number of queries however many items there are (#4562): item ID → facts. `runs` are the
-/// items' own runs ([`ItemRuns`]). With [`GateLookup::Strict`] a failed gate lookup fails them
-/// all; any other failed lookup is logged and leaves that fact out of every item.
+/// number of queries however many items there are (#4562): item ID → facts, with the items' own
+/// runs ([`ItemRuns`]) they were worked out from. With [`GateLookup::Strict`] as `policy` a
+/// failed gate lookup fails them all; with it as `run_policy` a failed read of the runs does.
+/// Otherwise a failed lookup is logged and leaves that fact out of every item.
 pub(super) fn items_facts(
     conn: &Connection,
     items: &[&QueueItem],
     policy: GateLookup,
+    run_policy: GateLookup,
     now: DateTime<Utc>,
-    runs: &ItemRuns,
-) -> Result<HashMap<String, ItemFacts>> {
+) -> Result<(HashMap<String, ItemFacts>, ItemRuns)> {
+    let runs = match run_policy {
+        GateLookup::Strict => ItemRuns::read(conn, items)?,
+        GateLookup::Lenient => ItemRuns::read_or_none(conn, items),
+    };
     let mut facts = request_facts_with(conn, items, policy, now, None)?;
     let waits: Vec<super::pool_wait::PoolWait> = runs
         .rows
@@ -1336,7 +1342,7 @@ pub(super) fn items_facts(
         entry.waiting_for_slot = waiting_for_slot;
         entry.run_status = runs.status(item);
     }
-    Ok(facts)
+    Ok((facts, runs))
 }
 
 /// The open gate, the retry plan and the person request of each of `items` at `now`, as
