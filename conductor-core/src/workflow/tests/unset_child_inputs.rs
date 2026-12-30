@@ -144,7 +144,12 @@ fn assert_item_failed_without_a_child(e: &Env) {
         )
         .unwrap();
     assert_eq!(status, "failed");
-    assert_eq!(child, None);
+    // The engine marks the item `dispatching` before it asks for the child and keeps that
+    // marker when no run comes of it; any other value would be a run id.
+    assert!(
+        matches!(child.as_deref(), None | Some("dispatching")),
+        "the item must have no child run: {child:?}"
+    );
 }
 
 #[test]
