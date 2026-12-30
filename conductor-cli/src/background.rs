@@ -236,8 +236,10 @@ pub fn spawn_detached(
     }
 
     let mut cmd = Command::new(exe);
-    // The engine isn't an agent, also when an agent's shell started it (#3999).
-    cmd.env_remove(conductor_core::queue::actor::AGENT_ENV);
+    // The engine isn't an agent, also when an agent's shell started it (#3999), and it builds in
+    // its own worktree's `target/` (#4673): a detached run is started without them, whoever
+    // starts it.
+    crate::run_env::remove_from(&mut cmd);
     cmd.args(make_args(write_fd))
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
