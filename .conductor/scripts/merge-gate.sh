@@ -41,13 +41,12 @@
 #                   the head, and the base branch. With both valid the prompt leaves the withheld
 #                   review out and asked_sign_off is "false": the gate opens only when something else
 #                   needs a person, and otherwise the context says when it was signed off. Unset,
-#                   empty, an unfilled `{{...}}`, a SHA that isn't 40 hex characters or a run ID that
+#                   empty, a SHA that isn't 40 hex characters or a run ID that
 #                   isn't one counts as none, and the gate asks as before.
 #   DEVICE_ON_BASE_NOTE  device-on-base.sh's device_on_base_note (#4492): when the device suites
 #                   were left to the base branch, a prompt that asks gets a line with it, naming
 #                   the commit they last passed on for the PR and how often the base runs them.
-#                   It doesn't change whether the gate asks. Empty or an unfilled `{{...}}` adds
-#                   nothing.
+#                   It doesn't change whether the gate asks. Empty adds nothing.
 #
 # Emits merge_gate_prompt (Markdown, "" when not asking), asked_person ("true" or "false", for
 # sync-base.sh), shown_criteria (the criteria the prompt lists, as a JSON array in a string, for
@@ -105,7 +104,7 @@ EARLIER=""
 if [ "${REVIEW_WITHHELD}" = "true" ] && [[ "${EARLIER_SIGNED_OFF_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
   && [[ "${EARLIER_SIGNED_OFF_RUN:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then
   BASE="${BASE_BRANCH:-}"
-  case "${BASE}" in "" | *"{{"*) BASE="the base branch" ;; esac
+  case "${BASE}" in "") BASE="the base branch" ;; esac
   EARLIER="the changes to the review pipeline were signed off at ${EARLIER_SIGNED_OFF_SHA:0:7} in run ${EARLIER_SIGNED_OFF_RUN}"
   [ "${EARLIER_SIGNED_OFF_SHA}" = "${HEAD_SHA}" ] || EARLIER="${EARLIER}, and only merges of ${BASE} came after"
   REVIEW_WITHHELD=false
@@ -113,7 +112,6 @@ fi
 
 HEAD_SHA="${HEAD_SHA:-}"
 DEVICE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
-case "${DEVICE_NOTE}" in *"{{"*) DEVICE_NOTE="" ;; esac
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413).
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"

@@ -115,16 +115,12 @@ disk_full() {
   fail "the disk is full (No space left on device) while the checks ran; nothing was recorded and no fix was tried: free disk space, then resume the run, which runs the checks again"
 }
 
-unfilled() { case "${1:-}" in "" | *"{{"*) return 0 ;; esac; return 1; }
-
 PART="${PART:-}"
 case "${PART}" in checks | device) ;; *) fail "PART must be checks or device, got '${PART}'" ;; esac
 SPLIT="${SPLIT:-}"
-unfilled "${SPLIT}" && SPLIT=""
 case "${SPLIT}" in "" | wait | run) ;; *) fail "SPLIT must be empty, wait or run, got '${SPLIT}'" ;; esac
 [ -z "${SPLIT}" ] || [ "${PART}" = "checks" ] || fail "SPLIT is for PART checks only"
 FROM="${MERGED_FROM:-}"
-unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
 CI_WAIT="${ACCEPTANCE_CI_WAIT:-1800}"
 CI_GRACE="${ACCEPTANCE_CI_GRACE:-300}"
@@ -155,7 +151,7 @@ emit() {
 [ -f "${VERIFY_CONFIG:-.conductor/verify.toml}" ] \
   || emit '[]' "No .conductor/verify.toml, so no check runs before the acceptance verification." "" "" ""
 
-unfilled "${BASE}" && fail "no base branch"
+[ -n "${BASE}" ] || fail "no base branch"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 [ -z "$(git status --porcelain)" ] \
   || refuse "the worktree has uncommitted changes, so the checks can't run on ${HEAD_SHA:0:7}: $(dirty_files)"
@@ -423,7 +419,7 @@ handover() {
 # usable_ci_evidence — CI_EVIDENCE is the wait step's evidence for this commit, and the files of
 # CI's test lists it names are still there.
 usable_ci_evidence() {
-  unfilled "${CI_EVIDENCE:-}" && return 1
+  [ -n "${CI_EVIDENCE:-}" ] || return 1
   jq -e --arg head "${HEAD}" 'type == "object" and .head == $head' <<< "${CI_EVIDENCE}" > /dev/null 2>&1 || return 1
   local f
   while IFS= read -r f; do
@@ -475,7 +471,7 @@ elif [ "${SPLIT}" = "run" ]; then
   fi
 elif [ "${PART}" = "device" ]; then
   # The evidence of part checks; without it (an older workflow, a hand run) every check runs.
-  if unfilled "${EVIDENCE:-}" || ! jq -e 'type == "object"' <<< "${EVIDENCE:-}" > /dev/null 2>&1; then
+  if [ -z "${EVIDENCE:-}" ] || ! jq -e 'type == "object"' <<< "${EVIDENCE:-}" > /dev/null 2>&1; then
     evidence null "nothing says what already ran on this commit" null "nothing says what already ran on this commit"
   else
     printf '%s\n' "${EVIDENCE}" > "${work}/evidence.json" || fail "could not write the evidence"

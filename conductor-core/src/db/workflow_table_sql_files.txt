@@ -195,6 +195,7 @@ conductor-core/src/workflow/tests/staged_verify.rs
 conductor-core/src/workflow/tests/step_env.rs
 conductor-core/src/workflow/tests/stop.rs
 conductor-core/src/workflow/tests/turn_limit.rs
+conductor-core/src/workflow/tests/unset_child_inputs.rs
 conductor-core/src/workflow/turn_limit.rs
 conductor-core/src/workflow/turn_limit/tests.rs
 conductor-core/src/worktree/git_helpers.rs

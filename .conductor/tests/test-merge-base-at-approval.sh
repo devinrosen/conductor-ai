@@ -227,7 +227,7 @@ assert_eq "$APPROVED" "$(field approval_head)" "approval_head"
 case_begin "no approved commit given: the local HEAD is the approved commit"
 new_case
 push_base base/new.txt base-only
-run_merge HEAD_SHA='{{hook_head_sha}}'
+run_merge HEAD_SHA=
 assert_exit 0
 assert_marker base_merged
 assert_eq "$APPROVED" "$(field approval_merged_from)" "approval_merged_from"
@@ -236,7 +236,7 @@ assert_eq "$(git rev-parse HEAD)" "$(origin_feature)" "origin's feature"
 case_begin "no base branch merges and pushes nothing"
 new_case
 snapshot
-run_merge FEATURE_BASE_BRANCH='{{feature_base_branch}}'
+run_merge FEATURE_BASE_BRANCH=
 assert_went_on base_merge_skipped "no base branch given"
 
 finish

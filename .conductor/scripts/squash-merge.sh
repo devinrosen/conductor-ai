@@ -71,9 +71,6 @@ esac
 if [ "${REVIEW_WITHHELD}" = "true" ] && ! [[ "${SIGNED_OFF_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
   refuse "the review was withheld because the PR changes the review pipeline, and no sign-off at the gate is recorded; run verify-and-merge again to be asked"
 fi
-for v in BASE_BRANCH LINKED_ISSUES DRY_RUN ON_REFUSED; do
-  case "${!v:-}" in *"{{"*) eval "${v}=''" ;; esac
-done
 ON_REFUSED="${ON_REFUSED:-refuse}"
 case "${ON_REFUSED}" in
   refuse|report) ;;

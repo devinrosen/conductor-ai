@@ -8,8 +8,8 @@
 # neither PR wrong on its own. iterate-pr's review of the merged head finds nothing to fix, so
 # verify never runs, and the failure used to surface deep inside verify-acceptance.
 #
-# Does nothing (empty outputs, no marker) when MERGED_FROM is empty or an unfilled `{{...}}`
-# placeholder (no base merge on the branch), in a dry run, or when the repo has no verify.toml.
+# Does nothing (empty outputs, no marker) when MERGED_FROM is empty (no base merge on the
+# branch), in a dry run, or when the repo has no verify.toml.
 # Otherwise:
 #   - refuses a working tree with changes, and fails when HEAD is not HEAD_SHA;
 #   - lists the changed paths: the PR's own diff (from its merge base with origin/BASE_BRANCH
@@ -56,8 +56,8 @@
 # DEVICE_ON_BASE "true" (merge-prepared, device-on-base.sh's output, #4492): the entries with
 # stage = "device" don't run, whether or not they match. The queue runs the device suites on the
 # base branch. They are listed as left to the base branch in the context, and are never in
-# suites_passed_record, so verify doesn't count them as passed either. Empty, an unfilled
-# `{{...}}` or anything else runs them as before.
+# suites_passed_record, so verify doesn't count them as passed either. Empty or anything else
+# runs them as before.
 #
 # Env: MERGED_FROM (the head before the merge: check-pr-ready's merged_from, sync-base's
 # synced_from, or the reverify workflows' suites_from), HEAD_SHA, BASE_BRANCH, ON_FAIL
@@ -78,12 +78,9 @@ source "$(lib_path lib-dirty-tree.sh)" || exit 1
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-unfilled() { case "${1:-}" in "" | *"{{"*) return 0 ;; esac; return 1; }
-
 ON_FAIL="${ON_FAIL:-}"
 case "${ON_FAIL}" in report | stop) ;; *) fail "ON_FAIL must be report or stop, got '${ON_FAIL}'" ;; esac
 FROM="${MERGED_FROM:-}"
-unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
 DEVICE_LEFT=0
 [ "${DEVICE_ON_BASE:-}" != "true" ] || DEVICE_LEFT=1
@@ -112,7 +109,7 @@ emit() {
 [ -f "${VERIFY_CONFIG:-.conductor/verify.toml}" ] \
   || emit '[]' "No .conductor/verify.toml, so there are no [[test_when]] suites to run." "" "" ""
 
-unfilled "${BASE}" && fail "no base branch"
+[ -n "${BASE}" ] || fail "no base branch"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 [ -z "$(git status --porcelain)" ] \
   || refuse "the worktree has uncommitted changes, so the path-triggered suites can't run on ${HEAD_SHA:0:7}: $(dirty_files)"

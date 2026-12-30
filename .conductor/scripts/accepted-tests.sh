@@ -61,7 +61,6 @@ none() { # WHY
 }
 
 BASE="${BASE_BRANCH:-}"
-[[ "${BASE}" == *"{{"* ]] && BASE=""
 [ -n "${BASE}" ] || none "BASE_BRANCH is not set (the workflow must run resolve-pr-base first)"
 [ -n "${PR}" ] || none "there is no PR number"
 [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || none "there is no workflow run ID"

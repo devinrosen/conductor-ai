@@ -51,11 +51,10 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
-case "${BASE_BRANCH:-}" in "" | *"{{"*) fail "no base branch" ;; esac
+case "${BASE_BRANCH:-}" in "") fail "no base branch" ;; esac
 RESTORE_ON_REFUSE="${RESTORE_ON_REFUSE:-false}"
 case "${RESTORE_ON_REFUSE}" in true | false) ;; *) fail "RESTORE_ON_REFUSE must be true or false, got '${RESTORE_ON_REFUSE}'" ;; esac
 CONFLICT_FILES="${CONFLICT_FILES:-}"
-[[ "${CONFLICT_FILES}" == *"{{"* ]] && CONFLICT_FILES=""
 IN_FILES=""
 [ -z "${CONFLICT_FILES}" ] || IN_FILES=" (conflicts in: ${CONFLICT_FILES})"
 

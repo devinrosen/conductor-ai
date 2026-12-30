@@ -13,10 +13,9 @@
 # there is no new version to test).
 set -uo pipefail
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-RELEASE=$(clean RELEASE_BRANCH)
-DRY_RUN=$(clean DRY_RUN)
+VERSION=${VERSION:-}
+RELEASE=${RELEASE_BRANCH:-}
+DRY_RUN=${DRY_RUN:-}
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release: no valid version (got '${VERSION}')" >&2; exit 1; }
 RELEASE="${RELEASE:-release/${VERSION}}"
 

@@ -84,18 +84,17 @@ refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' 
 # An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 # pr_number is injected only when the branch has a PR and required_checks is a step
 # output; neither is a declared input, so either can be missing (#3454).
-PR_NUMBER=$(clean PR_NUMBER)
-REQUIRED_CHECKS=$(clean REQUIRED_CHECKS)
+PR_NUMBER=${PR_NUMBER:-}
+REQUIRED_CHECKS=${REQUIRED_CHECKS:-}
 # dry_run is an engine built-in, always set.
 DRY_RUN="${DRY_RUN:-}"
-# A numeric knob: an unset, empty or unresolved-placeholder value takes the default; any
+# A numeric knob: an unset or empty value takes the default; any
 # other non-integer is refused, since a non-numeric value would make the `[ -ge ]` timeout
 # test error inside a `&&` list (ignored by errexit) and the loop would never end.
 number_or_default() { # NAME DEFAULT
-  local v; v=$(clean "$1")
+  local v; v=${!1:-}
   [ -n "${v}" ] || v="$2"
   [[ "${v}" =~ ^[0-9]+$ ]] || fail "$1 must be a number of seconds, got '${v}'"
   printf '%s' "${v}"
@@ -103,17 +102,17 @@ number_or_default() { # NAME DEFAULT
 WAIT_TIMEOUT=$(number_or_default WAIT_TIMEOUT 2700)
 POLL_INTERVAL=$(number_or_default POLL_INTERVAL 30)
 EMPTY_GRACE=$(number_or_default EMPTY_GRACE 300)
-WAIT_ALL_CHECKS=$(clean WAIT_ALL_CHECKS)
+WAIT_ALL_CHECKS=${WAIT_ALL_CHECKS:-}
 case "${WAIT_ALL_CHECKS:=false}" in
   true|false) ;;
   *) fail "WAIT_ALL_CHECKS must be true or false, got '${WAIT_ALL_CHECKS}'" ;;
 esac
-ON_FAIL=$(clean ON_FAIL)
+ON_FAIL=${ON_FAIL:-}
 case "${ON_FAIL:=refuse}" in
   refuse|report) ;;
   *) fail "ON_FAIL must be refuse or report, got '${ON_FAIL}'" ;;
 esac
-ON_CONFLICT=$(clean ON_CONFLICT)
+ON_CONFLICT=${ON_CONFLICT:-}
 case "${ON_CONFLICT:=refuse}" in
   refuse|report) ;;
   *) fail "ON_CONFLICT must be refuse or report, got '${ON_CONFLICT}'" ;;

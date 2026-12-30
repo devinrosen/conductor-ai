@@ -476,7 +476,7 @@ assert_eq 2 "$(calls '^conductor workflow run ')" "runs started"
 assert_eq 1 "$(calls '^conductor worktree create')" "worktrees made"
 
 case_begin "host-release: local_suite reaches the started release only when set, as an input (#4368)"
-for value in "" false '{{local_suite}}'; do
+for value in "" false; do
   setup
   host_release LOCAL_SUITE="$value"
   assert_exit 0

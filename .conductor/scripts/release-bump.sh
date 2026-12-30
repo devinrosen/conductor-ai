@@ -11,9 +11,8 @@
 # Env: VERSION, DRY_RUN.
 set -uo pipefail
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-VERSION=$(clean VERSION)
-DRY_RUN=$(clean DRY_RUN)
+VERSION=${VERSION:-}
+DRY_RUN=${DRY_RUN:-}
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release: no valid version (got '${VERSION}')" >&2; exit 1; }
 
 emit() { # CONTEXT

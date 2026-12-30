@@ -8,7 +8,7 @@
 #
 # Env:
 #   ONLY_REVIEWERS       review-pr's only_reviewers input (or the hook's): reviewer step names,
-#                        comma- or space-separated. Empty, or an unfilled {{…}}: full mode.
+#                        comma- or space-separated. Empty: full mode.
 #   REVIEWERS            the reviewer steps the calling workflow owns, space-separated, each
 #                        `step` (always runs) or `step:detect-step.marker` (runs when the latest
 #                        detect-step entry in PRIOR_CONTEXTS has that marker).
@@ -107,7 +107,7 @@ emit_subset() {
 }
 
 ONLY="${ONLY_REVIEWERS:-}"
-if [ -z "${ONLY//[[:space:],]/}" ] || [[ "${ONLY}" == *"{{"* ]]; then
+if [ -z "${ONLY//[[:space:],]/}" ]; then
   emit_full "No reviewer subset requested; running every reviewer."
 fi
 
@@ -127,7 +127,7 @@ fi
 
 # --- the carry check ---------------------------------------------------------
 # pr_number is injected only when the branch has a PR; not a declared input (#3454).
-if [ -z "${PR_NUMBER:-}" ] || [[ "${PR_NUMBER}" == *"{{"* ]]; then
+if [ -z "${PR_NUMBER:-}" ]; then
   PR_NUMBER=$(gh pr view --json number -q .number 2>/dev/null || true)
 fi
 if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then

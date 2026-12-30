@@ -19,7 +19,7 @@
 # Env: DRY_RUN ("true" runs nothing), TICKET_ID (the worktree's linked ticket, may be empty),
 # REPO_ID (the repo's ULID), REPO_NAME (its slug: the fallback when REPO_ID didn't render, and the
 # name in the skip reason), RELEASE_SMOKE_SCRIPT (tests: the smoke script to run instead of
-# smoke-workflows.sh). A value still holding an unrendered "{{…}}" counts as empty.
+# smoke-workflows.sh).
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -38,14 +38,11 @@ fi
 # shellcheck source=lib-branch-home.sh
 source "$(lib_path lib-branch-home.sh)" || exit 1
 
-clean() { # VALUE — empty when it still holds an unrendered {{…}}
-  case "$1" in *"{{"*) printf '' ;; *) printf '%s' "$1" ;; esac
-}
 is_ulid() { [[ "$1" =~ ^[0-9A-HJKMNP-TV-Z]{26}$ ]]; }
 
-TICKET_ID=$(clean "${TICKET_ID:-}")
-REPO_ID=$(clean "${REPO_ID:-}")
-REPO_NAME=$(clean "${REPO_NAME:-}")
+TICKET_ID=${TICKET_ID:-}
+REPO_ID=${REPO_ID:-}
+REPO_NAME=${REPO_NAME:-}
 REPO_LABEL="${REPO_NAME:-the repo}"
 
 CHOSEN_ID=""

@@ -345,7 +345,7 @@ assert_eq "" "$(cat "$STUB_DIR/local")" "local commands"
 
 case_begin "a dry run calls nothing"
 setup
-checks DRY_RUN=true HEAD_SHA='{{head_sha}}' PR_NUMBER='{{pr_number}}'
+checks DRY_RUN=true HEAD_SHA= PR_NUMBER=
 assert_exit 0
 assert_context_contains "[dry run]"
 assert_eq "" "$(cat "$STUB_DIR/local")" "local commands"

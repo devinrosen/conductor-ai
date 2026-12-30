@@ -4,7 +4,7 @@
 # It defines functions and runs nothing. Bash 3.2 compatible. Not in the pipeline base: the
 # workflows pair a library (runkon) with conductor-ai, and edit its Cargo.toml.
 #
-#   paired_clean VAR             VAR's value, "" when unset or still holding an unrendered {{…}}
+#   paired_clean VAR             VAR's value, "" when unset
 #   paired_dry_run               succeeds in a dry run: DRY_RUN (the engine's --dry-run, which
 #                                {{dry_run}} always is) or CONDUCTOR_DRY_RUN (the workflow's own
 #                                dry_run input) is "true"
@@ -57,11 +57,7 @@
 # The database is read with `sqlite3 -readonly`, at lib-branch-home.sh's real_db_path, which the
 # caller sources too.
 
-paired_clean() {
-  local v="${!1:-}"
-  [[ "${v}" == *"{{"* ]] && v=""
-  printf '%s' "${v}"
-}
+paired_clean() { printf '%s' "${!1:-}"; }
 
 paired_dry_run() {
   [ "$(paired_clean DRY_RUN)" = "true" ] || [ "$(paired_clean CONDUCTOR_DRY_RUN)" = "true" ]

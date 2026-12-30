@@ -17,8 +17,8 @@
 # Env vars: PR_NUMBER, HEAD_SHA (the head squash-merge merges), PREPARED_HEAD, BASE_BRANCH,
 # BASE_MOVED (prepared-outcome's base_moved, true or false), CI_AFTER_BASE (after-base-mode's
 # ci_after_base: CI ran the tests on the merged head), DEVICE_ON_BASE_NOTE (device-on-base.sh's
-# device_on_base_note), WORKFLOW_RUN_ID, DRY_RUN (print the comment instead of posting it). An
-# unfilled `{{...}}` reads as empty.
+# device_on_base_note), WORKFLOW_RUN_ID, DRY_RUN (print the comment instead of posting it). Empty
+# means not set.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -33,7 +33,7 @@ refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 for v in PREPARED_HEAD BASE_BRANCH BASE_MOVED CI_AFTER_BASE DEVICE_ON_BASE_NOTE WORKFLOW_RUN_ID DRY_RUN; do
-  case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac
+  printf -v "${v}" '%s' "${!v:-}"
 done
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"

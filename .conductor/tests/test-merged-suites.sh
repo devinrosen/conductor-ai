@@ -135,12 +135,6 @@ assert_stderr_contains "verified-sha.py"
 assert_stderr_contains "verified-sha.sh"
 assert_jq '.verified_sha_script == ""'
 
-case_begin "an unfilled {{merged_from}} counts as no base merge"
-new_repo
-base_moves ui/NewTests.swift
-run_suites report 'MERGED_FROM={{merged_from}}'
-assert_noop
-
 case_begin "a dry run does nothing"
 new_repo
 base_moves ui/NewTests.swift
@@ -194,8 +188,8 @@ assert_context_contains "Left to the base branch, where the queue runs the devic
 assert_jq '.suites_passed_record | fromjson | .suites == ["test_when: tw-suite"]'
 assert_jq '.suites_passed | contains("tw-device") | not'
 
-case_begin "DEVICE_ON_BASE false, empty or unfilled: the device-stage suites run as before (#4492)"
-for v in false "" "{{device_on_base}}"; do
+case_begin "DEVICE_ON_BASE false or empty: the device-stage suites run as before (#4492)"
+for v in false ""; do
   new_repo "$DEVICE_CONFIG"
   rm -f "$STUB_DIR/device"
   base_moves ui/NewTests.swift
@@ -478,12 +472,12 @@ for own in run-2 ""; do
   assert_suite_check pass "ok"
 done
 
-case_begin "an unfilled {{suites_passed_record}} skips nothing"
+case_begin "an empty suites_passed_record skips nothing"
 new_repo
 commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
 FROM=$(git rev-parse HEAD)
 base_moves docs/notes.md
-verify_in_run '{{suites_passed_record}}'
+verify_in_run ""
 assert_exit 0
 assert_eq "main" "$(calls)" "suite runs"
 assert_suite_check pass "ok"

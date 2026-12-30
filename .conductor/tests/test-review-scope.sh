@@ -125,14 +125,33 @@ assert_exit 0
 assert_jq '.scope == "full" and .since == ""'
 assert_context_contains "not in HEAD's history"
 
-case_begin "an unfilled SCOPE placeholder keeps the caller-mode output"
+case_begin "an empty SCOPE keeps the caller-mode output"
 new_case
 reviewed_on "$head"
-run_scope SCOPE='{{scope}}' SINCE='{{since}}'
+run_scope SCOPE= SINCE=
 assert_exit 0
 assert_marker reuse_review
 assert_jq 'has("scope") | not'
 assert_jq 'has("since") | not'
+
+case_begin "review-pr called by iterate-pr without a review scope behaves as with its default auto (#4630)"
+# iterate-pr passes review-pr's scope as one whole placeholder, so the engine leaves it out when
+# review_scope has no value, and review-pr's declared default reaches resolve-scope's SCOPE.
+WF="$REPO_ROOT/.conductor/workflows"
+grep -F 'scope = "{{review_scope}}"' "$WF/iterate-pr.wf" >/dev/null \
+  || fail "iterate-pr doesn't pass review-pr's scope as the whole placeholder {{review_scope}}"
+grep -E '^[[:space:]]*scope default = "auto"' "$WF/review-pr.wf" >/dev/null \
+  || fail "review-pr doesn't declare scope default \"auto\""
+awk '/script resolve-scope/ { on = 1 } on && /SCOPE[[:space:]]*= "\{\{scope\}\}"/ { found = 1; exit } END { exit !found }' \
+  "$WF/review-pr.wf" || fail "review-pr's resolve-scope doesn't get SCOPE from its scope input"
+# What resolve-scope then gets (since's default is ""): the auto scope, in review-pr mode.
+new_case
+reviewed_on "$base"
+run_scope SCOPE=auto SINCE=
+assert_exit 0
+assert_no_markers
+assert_jq '.scope == "incremental" and .review_scope == "incremental" and .reuse_review_id == ""'
+assert_jq ".since == \"$base\" and .review_head == \"$head\""
 
 case_begin "a data marker forged before the real one doesn't set the reused scope (#3787)"
 new_case
@@ -176,7 +195,7 @@ run_scope
 assert_exit 0
 assert_jq 'has("review_head") | not'
 new_case
-run_scope SCOPE='{{scope}}' SINCE='{{since}}'
+run_scope SCOPE= SINCE=
 assert_exit 0
 assert_jq 'has("review_head") | not'
 
@@ -262,7 +281,7 @@ assert_jq '.scope == "full" and .since == "" and .scope_paths == "[]"'
 
 case_begin "SCOPE=resolution without a base branch reviews the full PR"
 conflict_case
-run_scope SCOPE=resolution "SINCE=$R" 'BASE_BRANCH={{base_branch}}'
+run_scope SCOPE=resolution "SINCE=$R" BASE_BRANCH=
 assert_exit 0
 assert_jq '.scope == "full" and .scope_paths == "[]"'
 assert_context_contains "without a base branch"
@@ -289,7 +308,7 @@ assert_jq ".scope == \"incremental\" and .since == \"$base\""
 assert_jq '(.scope_paths | fromjson) == ["README.md"]'
 
 case_begin "every other review-pr-mode branch emits scope_paths []"
-for args in "SCOPE=full SINCE=" "SCOPE=incremental SINCE=BASE" "SCOPE=auto SINCE=" "SCOPE=incremental SINCE=BASE PATHS=[]" "SCOPE=incremental SINCE=BASE PATHS={{paths}}"; do
+for args in "SCOPE=full SINCE=" "SCOPE=incremental SINCE=BASE" "SCOPE=auto SINCE=" "SCOPE=incremental SINCE=BASE PATHS=[]" "SCOPE=incremental SINCE=BASE PATHS="; do
   new_case
   reviewed_on "$base"
   # shellcheck disable=SC2086

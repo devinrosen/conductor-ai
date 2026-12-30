@@ -35,7 +35,7 @@
 # `sign-off: yes (given at <sha>, run <run>)`), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
 # sign-off findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
 # DRY_RUN (print the section instead of posting it). PRIOR_CONTEXTS may arrive as PRIOR_CONTEXTS_FILE
-# instead, a file holding it, when it is too large for the environment (#4413). An unfilled `{{...}}` reads as empty.
+# instead, a file holding it, when it is too large for the environment (#4413). Empty means not set.
 #
 # Emits prepared_head and prepared_base, with the marker prepared.
 #
@@ -62,12 +62,12 @@ refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 # Too large for the environment, the history arrives as PRIOR_CONTEXTS_FILE (#4413). Read before
-# the loop below, which reads each variable by its name.
+# the loop below, which sets each variable by its name.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the verification report can't be recorded"
 for v in BASE_BRANCH LINKED_ISSUES REQUIRED_CHECKS REVIEW_WITHHELD SIGNED_OFF_SHA ACCEPTED_FINDINGS_SHA ACCEPTED_UNVERIFIED \
   ASKED_PERSON PRIOR_CONTEXTS WORKFLOW_RUN_ID DRY_RUN EARLIER_SIGNED_OFF_SHA EARLIER_SIGNED_OFF_RUN; do
-  case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac
+  printf -v "${v}" '%s' "${!v:-}"
 done
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"

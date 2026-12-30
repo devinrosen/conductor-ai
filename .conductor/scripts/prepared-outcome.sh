@@ -50,7 +50,6 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so whether the prepared PR merges can't be decided; nothing was merged"
 CTX="${PRIOR_CONTEXTS}"
-case "${CTX}" in *"{{"*) CTX="" ;; esac
 jq -e 'type == "array"' <<< "${CTX}" >/dev/null 2>&1 \
   || fail "could not read prior_contexts to decide whether the prepared PR merges; nothing was merged"
 

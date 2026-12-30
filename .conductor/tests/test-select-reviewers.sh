@@ -82,11 +82,6 @@ run_select ONLY_REVIEWERS=""
 assert_full_mode
 assert_jq '.markers == ["run_review_architecture","run_review_dry_abstraction","run_review_performance","run_review_error_handling","run_review_test_coverage"]'
 
-case_begin "an unfilled {{only_reviewers}}: full mode"
-new_case
-run_select ONLY_REVIEWERS="{{only_reviewers}}"
-assert_full_mode
-
 case_begin "subset on HEAD: only the disputed reviewer runs, the rest are carried"
 new_case
 run_select ONLY_REVIEWERS="review-performance"

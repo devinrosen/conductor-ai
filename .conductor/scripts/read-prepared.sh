@@ -43,7 +43,6 @@ refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 DRY_RUN="${DRY_RUN:-}"
-case "${DRY_RUN}" in *"{{"*) DRY_RUN="" ;; esac
 
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 { [ -n "${BRANCH}" ] && [ "${BRANCH}" != "HEAD" ]; } || fail "not on a named branch"

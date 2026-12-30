@@ -9,11 +9,10 @@
 # preparation resolves it in resolve-base-conflict.
 #
 # Env vars: PRIOR_OUTPUT (the wait's FLOW_OUTPUT JSON; its context is passed on). Pure: no gh or
-# git. An unreadable or unfilled one still emits the marker, with a context of its own.
+# git. An unreadable or empty one still emits the marker, with a context of its own.
 set -uo pipefail
 
 PRIOR="${PRIOR_OUTPUT:-}"
-case "${PRIOR}" in *"{{"*) PRIOR="" ;; esac
 WHY=$(jq -r '.context // "" | strings' <<< "${PRIOR}" 2>/dev/null) || WHY=""
 [ -n "${WHY}" ] || WHY="the PR conflicts with its base, and GitHub starts no checks until that is resolved"
 

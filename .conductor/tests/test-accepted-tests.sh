@@ -394,8 +394,8 @@ done <<CASES
 VERIFY_CONFIG_CONDUCTOR=$GH_DIR/old-conductor|conductor older than 0.44.0
 VERIFY_CONFIG_CONDUCTOR=$GH_DIR/bad-conductor|database is locked
 BASE_BRANCH=|BASE_BRANCH is not set
-PR_NUMBER={{pr_number}}|no PR number
-WORKFLOW_RUN_ID={{workflow_run_id}}|no workflow run ID
+PR_NUMBER=|no PR number
+WORKFLOW_RUN_ID=|no workflow run ID
 CASES
 
 # #4413: a history too large for the environment arrives as PRIOR_CONTEXTS_FILE, which

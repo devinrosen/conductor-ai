@@ -39,9 +39,6 @@ emit() { # MARKERS(JSON) CONTEXT
 # can't be read counts as contexts that can't be read.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS="not readable"
 contexts="${PRIOR_CONTEXTS:-[]}"
-case "${contexts}" in
-  '{{'*'}}' | '') contexts="[]" ;;
-esac
 
 if ! verdict=$(jq -r --arg ask "${ASK_SIGN_OFF:-false}" "${FINDINGS_JQ_DEFS}"'
     (run_entries | latest_review) as $review

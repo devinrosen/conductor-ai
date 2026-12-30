@@ -21,8 +21,8 @@
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array (or PRIOR_CONTEXTS_FILE, a file
 #                   holding it, when it is too large for the environment).
-#   GATE_FEEDBACK   the human_approval gate's feedback ({{human_approval.feedback}}); a
-#                   placeholder the engine left literal counts as empty.
+#   GATE_FEEDBACK   the human_approval gate's feedback ({{human_approval.feedback}}); empty
+#                   when the gate gave none.
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -44,9 +44,6 @@ if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
 fi
 
 GATE_FEEDBACK="${GATE_FEEDBACK:-}"
-case "${GATE_FEEDBACK}" in
-  '{{'*'}}') GATE_FEEDBACK="" ;;
-esac
 
 jq -c --arg feedback "${GATE_FEEDBACK}" "${FINDINGS_JQ_DEFS}"'
   def has_marker($m): ((.markers // []) | index($m) != null);

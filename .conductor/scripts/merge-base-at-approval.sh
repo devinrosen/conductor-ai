@@ -73,7 +73,7 @@ skip() {
 [ "${DRY_RUN:-}" != "true" ] || skip base_merge_skipped "dry run"
 
 BASE="${FEATURE_BASE_BRANCH:-}"
-case "${BASE}" in "" | *"{{"*) skip base_merge_skipped "no base branch given" ;; esac
+case "${BASE}" in "") skip base_merge_skipped "no base branch given" ;; esac
 
 LOCAL=$(git rev-parse HEAD 2>/dev/null || true)
 [ -n "${APPROVED}" ] || skip base_merge_skipped "could not read the local HEAD"
