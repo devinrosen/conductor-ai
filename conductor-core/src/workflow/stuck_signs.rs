@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AgentsConfig, Config};
 use crate::db::query_collect;
 use crate::error::Result;
-use crate::workflow::ROOTS_TREE_CTE;
+use crate::workflow::{ROOTS_RUNS_CTE, ROOTS_TREE_CTE};
 
 /// How many turns apart the worktree's state is read while nothing else asks for it.
 pub const SAMPLE_TURNS: u32 = 5;
@@ -610,8 +610,7 @@ fn select_in_trees(
     let rows = query_collect(
         conn,
         &format!(
-            "{ROOTS_TREE_CTE},
-             runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+            "{ROOTS_TREE_CTE}, {ROOTS_RUNS_CTE}
              SELECT {COLUMNS}, t.root FROM runs t \
              JOIN agent_stuck_signs ON workflow_run_id = t.id {filter} \
              ORDER BY seen_at, step_name"

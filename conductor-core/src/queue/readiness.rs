@@ -1331,10 +1331,7 @@ impl ItemRuns {
 
     /// [`own_run_usage_limit`] of `item`, from its run read here. `None` too when its run wasn't.
     pub(super) fn usage_limit(&self, item: &QueueItem) -> Option<ResourceWait> {
-        if !matches!(
-            item.state,
-            QueueState::Running | QueueState::Preparing | QueueState::Merging
-        ) {
+        if !shows_usage_limit(item) {
             return None;
         }
         let run_id = own_run_id(item)?;
@@ -1775,10 +1772,7 @@ pub(super) fn item_run_lag(
 /// The usage limit of the run a `running`, `preparing` or `merging` item is on, as a `Usage`
 /// wait. A failed lookup is logged and gives `None`. [`ItemRuns::usage_limit`] of the one item.
 pub(super) fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
-    if !matches!(
-        item.state,
-        QueueState::Running | QueueState::Preparing | QueueState::Merging
-    ) {
+    if !shows_usage_limit(item) {
         return None;
     }
     let run_id = own_run_id(item)?;
@@ -1789,6 +1783,16 @@ pub(super) fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option
             None
         }
     }
+}
+
+/// Whether the usage limit of `item`'s own run is shown: while a run works on it. The one
+/// guard of [`own_run_usage_limit`] and [`ItemRuns::usage_limit`], so a read is skipped for an
+/// item that shows none.
+fn shows_usage_limit(item: &QueueItem) -> bool {
+    matches!(
+        item.state,
+        QueueState::Running | QueueState::Preparing | QueueState::Merging
+    )
 }
 
 /// Whether `item` is parked because its ready check held it as not ready, with no `after`: it

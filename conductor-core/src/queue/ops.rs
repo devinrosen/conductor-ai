@@ -743,6 +743,60 @@ impl ListFacts {
     }
 }
 
+/// What [`ListFacts`] holds of one item, as an entry shows it.
+struct ItemListFacts {
+    delayed_step: Option<StepDelay>,
+    stuck: Vec<StuckSignSeen>,
+    running: Option<RunningStep>,
+    after: Option<QueueStatusAfter>,
+    cost_usd: Option<f64>,
+}
+
+impl ListFacts {
+    /// The facts of `item`, taken out of those read with the list.
+    fn take(&mut self, id: &str) -> ItemListFacts {
+        ItemListFacts {
+            delayed_step: self
+                .delayed
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .next(),
+            stuck: self.signs.remove(id).unwrap_or_default(),
+            running: self.running.remove(id),
+            after: self.afters.remove(id),
+            cost_usd: self
+                .costs
+                .as_mut()
+                .and_then(|costs| costs.remove(id).flatten()),
+        }
+    }
+}
+
+impl ItemListFacts {
+    /// The facts of `item` read on their own, for one that isn't as it was listed.
+    fn read_own(
+        conn: &Connection,
+        item: &QueueItem,
+        delays: &mut StepDelays<'_>,
+        now: DateTime<Utc>,
+        awake: Option<Duration>,
+    ) -> Self {
+        ItemListFacts {
+            delayed_step: delayed_steps(conn, item, delays, now, awake)
+                .into_iter()
+                .next(),
+            stuck: stuck_signs(conn, item),
+            running: running_step(conn, item),
+            after: waiting_after(conn, item),
+            cost_usd: cost::item_cost(conn, item).unwrap_or_else(|e| {
+                tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
+                None
+            }),
+        }
+    }
+}
+
 /// [`merge_at_gate`] of `item`, from its `facts` and `runs` as read with the list (#4666); read
 /// on its own when they don't have its gate or its merge run.
 fn listed_merge_at_gate(
@@ -1050,35 +1104,18 @@ impl State<'_> {
                 ItemFacts::default()
             }),
         };
-        let list_facts = &mut shared.list_facts;
-        let delayed_step = match is_listed {
-            true => list_facts.delayed.remove(&item.id).unwrap_or_default(),
+        let ItemListFacts {
+            delayed_step,
+            stuck,
+            running,
+            after,
+            cost_usd,
+        } = match is_listed {
+            true => shared.list_facts.take(&item.id),
             false => {
                 let mut delays = StepDelays::new(&self.config.queue, self.limits);
-                delayed_steps(conn, &item, &mut delays, now, shared.awake)
+                ItemListFacts::read_own(conn, &item, &mut delays, now, shared.awake)
             }
-        }
-        .into_iter()
-        .next();
-        let stuck = match is_listed {
-            true => list_facts.signs.remove(&item.id).unwrap_or_default(),
-            false => stuck_signs(conn, &item),
-        };
-        let running = match is_listed {
-            true => list_facts.running.remove(&item.id),
-            false => running_step(conn, &item),
-        };
-        let after = match is_listed {
-            true => list_facts.afters.remove(&item.id),
-            false => waiting_after(conn, &item),
-        };
-        let cost_usd = match (is_listed, list_facts.costs.as_mut()) {
-            (true, Some(costs)) => costs.remove(&item.id).flatten(),
-            (true, None) => None,
-            (false, _) => cost::item_cost(conn, &item).unwrap_or_else(|e| {
-                tracing::warn!("queue item {} cost lookup failed: {e}", item.label());
-                None
-            }),
         };
         // A run that died keeps its place until the lease ends: its item's own state counts.
         let under_way = matches!(
@@ -1206,11 +1243,14 @@ fn read_with(
     let shared = host.take_shared();
     let run_limits: Vec<_> = entries
         .iter()
-        .map(|entry| match &shared {
-            Some(shared) if shared.listed.contains(&entry.item.id) => {
-                shared.runs.usage_limit(&entry.item)
+        .map(|entry| {
+            match shared
+                .as_ref()
+                .filter(|s| s.listed.contains(&entry.item.id))
+            {
+                Some(shared) => shared.runs.usage_limit(&entry.item),
+                None => own_run_usage_limit(conn, &entry.item),
             }
-            _ => own_run_usage_limit(conn, &entry.item),
         })
         .collect();
     let known_runner = runner.as_ref().ok();

@@ -34,7 +34,9 @@ use serde::Serialize;
 
 use super::manager::parse_step_progress;
 use super::working_time::working_ms;
-use super::{StepProgress, WorkflowRun, ROOTS_TREE_CTE, RUN_TREE_CTE};
+use super::{
+    StepProgress, WorkflowRun, ANCESTORS_SEEDED_CTE, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
+};
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
 use crate::db::query_collect;
@@ -439,8 +441,7 @@ pub(crate) fn running_steps_in_trees(
     let rows: Vec<(String, RunningStep)> = query_collect(
         conn,
         &format!(
-            "{ROOTS_TREE_CTE},
-             runs(root, id) AS (SELECT DISTINCT root, id FROM tree)
+            "{ROOTS_TREE_CTE}, {ROOTS_RUNS_CTE}
              SELECT {RUNNING_STEP_COLUMNS}, t.root \
              FROM runs t \
              CROSS JOIN workflow_run_steps s \
@@ -561,14 +562,8 @@ impl WaitRows {
         }
         let rows: Vec<(String, String, String, Option<String>)> = query_collect(
             conn,
-            "WITH RECURSIVE up(seed, id, parent, depth) AS (
-               SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs
-               WHERE id IN (SELECT value FROM json_each(:runs))
-               UNION ALL
-               SELECT u.seed, r.id, r.parent_workflow_run_id, u.depth + 1
-               FROM workflow_runs r JOIN up u ON r.id = u.parent
-               WHERE u.depth < 64
-             )
+            &format!(
+                "{ANCESTORS_SEEDED_CTE}
              SELECT 'run', w.run_id, w.started_at, w.ended_at FROM workflow_run_waits w \
              WHERE w.run_id IN (SELECT value FROM json_each(:runs)) \
              UNION ALL \
@@ -576,7 +571,8 @@ impl WaitRows {
              FROM up JOIN conductor_usage_waits u ON u.run_id = up.id \
              UNION ALL \
              SELECT 'question', f.run_id, f.created_at, f.responded_at FROM feedback_requests f \
-             WHERE f.run_id IN (SELECT value FROM json_each(:agents))",
+             WHERE f.run_id IN (SELECT value FROM json_each(:agents))"
+            ),
             named_params! {
                 ":runs": crate::db::json_ids(run_ids)?,
                 ":agents": crate::db::json_ids(agent_run_ids)?,

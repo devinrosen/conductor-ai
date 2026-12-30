@@ -291,9 +291,23 @@ pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id, depth) AS (
          )";
 
 /// The ancestors walk, from the runs `$seed` (a `WHERE` clause on `workflow_runs`) selects:
-/// the one definition of [`ANCESTORS_CTE`] and [`ANCESTORS_OF_CTE`]. Depth-guarded against a
-/// cyclic parent chain.
+/// the one definition of [`ANCESTORS_CTE`], [`ANCESTORS_OF_CTE`] and [`ANCESTORS_SEEDED_CTE`].
+/// Depth-guarded against a cyclic parent chain. The `seeded` form also gives each row the
+/// `seed` run it was reached from.
 macro_rules! ancestors_cte {
+    (seeded $seed:literal) => {
+        concat!(
+            "WITH RECURSIVE up(seed, id, parent, depth) AS (
+           SELECT id, id, parent_workflow_run_id, 0 FROM workflow_runs WHERE ",
+            $seed,
+            "
+           UNION ALL
+           SELECT u.seed, r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
+         )"
+        )
+    };
     ($seed:literal) => {
         concat!(
             "WITH RECURSIVE up(id, parent, depth) AS (
@@ -330,6 +344,16 @@ pub(crate) const ROOTS_TREE_CTE: &str = "WITH RECURSIVE tree(root, id, depth) AS
 /// shared by two walks comes up twice; the callers read it with `IN`, so that doesn't show.
 pub(crate) const ANCESTORS_OF_CTE: &str =
     ancestors_cte!("id IN (SELECT value FROM json_each(:ids))");
+
+/// Recursive CTE yielding `up(seed, id, parent, depth)` for each run of the JSON array `:runs`
+/// and each of its ancestor runs, each row with the run (`seed`) it was reached from: unlike
+/// [`ANCESTORS_OF_CTE`], a run shared by two walks stays apart.
+pub(crate) const ANCESTORS_SEEDED_CTE: &str =
+    ancestors_cte!(seeded "id IN (SELECT value FROM json_each(:runs))");
+
+/// The distinct runs `runs(root, id)` of the trees [`ROOTS_TREE_CTE`] walks, to follow it as a
+/// further CTE: a run in the trees of two roots is in each, once.
+pub(crate) const ROOTS_RUNS_CTE: &str = "runs(root, id) AS (SELECT DISTINCT root, id FROM tree)";
 
 /// Signs of life in a run tree, from one query so every age shares one `now`.
 #[derive(Debug, Clone, Default)]

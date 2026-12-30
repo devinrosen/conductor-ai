@@ -564,8 +564,7 @@ pub fn merge_pool(repo_slug: &str, base_branch: &str) -> PoolKey {
 
 /// [`merge_pool`] for `item`: where it merges unless another pool is assigned.
 pub fn item_merge_pool(conn: &Connection, item: &ConductorItem) -> Result<PoolKey> {
-    let slug = slug_by_id(conn, &item.repo_id)?;
-    Ok(merge_pool(&slug, &item.base_branch))
+    unassigned_pool(conn, item, RunKind::Merge)
 }
 
 /// What an item depends on: the tickets that block `ticket_id`, as one reference the host
