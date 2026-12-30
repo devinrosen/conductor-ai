@@ -864,8 +864,8 @@ pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
 /// Mark the failed item `spec` names as being fixed, with `note`, for `hours` from `now` (`queue
 /// fixing`, `conductor_queue_fixing`). Marking a marked item again replaces the note and restarts
 /// the clock. What it refuses is in [`super::after`]. A mark is recorded as the caller's action
-/// (#4004), with the note. An agent's mark needs a `fix_attempts` left for the item, and lasts at
-/// most `fix_hours` (#3999).
+/// (#4004), with the note. An agent's mark needs an attempt of `fixes` left for the item, and
+/// lasts at most its `longest` (#3999, #4629).
 pub fn mark_fixing(
     conn: &Connection,
     spec: &str,
@@ -875,16 +875,16 @@ pub fn mark_fixing(
     caller: impl Into<Caller>,
 ) -> Result<QueueItem> {
     let caller = caller.into();
-    let hours = if caller.is_limited() {
+    let cap = if caller.is_limited() {
         let item = resolve_item(conn, spec)?;
         let marks = agent_fix_marks(conn, &item)?;
         let action = AgentAction::Fixing { marks };
         let limits = authorize(conn, &caller, Some(&item.repo_id), &action, now)?;
-        clamp_fix_hours(hours, limits.as_ref())
+        fix_cap(hours, limits.as_ref())
     } else {
-        hours
+        None
     };
-    let (item, mark) = mark_for(conn, spec, note, hours, now)?;
+    let (item, mark) = mark_for(conn, spec, note, hours, cap, now)?;
     let marked =
         command_at(conn, Some(&item), None, now)?.mark_being_fixed(&item.id, &mark, None, now);
     marked.map_err(|e| {
@@ -897,7 +897,8 @@ pub fn mark_fixing(
             in_words(e)
         }
     })?;
-    // A limited caller's mark counts against `fix_attempts`, also one recorded as a person's.
+    // A limited caller's mark counts against the attempts of `fixes`, also one recorded as a
+    // person's.
     let detail = caller
         .is_limited()
         .then(|| super::watch::authorize::LIMITED_DETAIL.to_string());
@@ -913,25 +914,27 @@ pub fn mark_fixing(
     get_item(conn, &item.id)
 }
 
-/// The hours of an agent's mark: what it asked for (the default when it didn't), at most the
-/// `fix_hours` in force.
-fn clamp_fix_hours(hours: Option<u32>, limits: Option<&super::watch::Limits>) -> Option<u32> {
-    let Some(limits) = limits else {
-        return hours;
-    };
+/// The longest an agent's mark may last: the `longest` of the `fixes` in force (#4629). Logs
+/// when it cuts what the agent asked for (the default when it didn't). `None` for a caller
+/// whose limits weren't checked.
+fn fix_cap(
+    hours: Option<u32>,
+    limits: Option<&super::watch::Limits>,
+) -> Option<std::time::Duration> {
+    // An agent's action was allowed only with `fixes`, so a limited caller always has one.
+    let cap = limits?.fixes?.longest();
     let asked = hours.unwrap_or(super::FIXING_DEFAULT_HOURS);
     // A length the mark refuses anyway is left for that refusal.
-    if asked == 0 || asked > super::FIXING_MAX_HOURS {
-        return hours;
-    }
-    if asked > limits.fix_hours {
+    if (1..=super::FIXING_MAX_HOURS).contains(&asked)
+        && std::time::Duration::from_secs(u64::from(asked) * 3600) > cap
+    {
         tracing::info!(
-            asked,
-            allowed = limits.fix_hours,
-            "queue: an agent's being-fixed mark is cut to the watch mode's fix_hours"
+            asked_hours = asked,
+            allowed = super::watch::modes::duration_text(cap),
+            "queue: an agent's being-fixed mark is cut to the longest of its fixes"
         );
     }
-    Some(asked.min(limits.fix_hours))
+    Some(cap)
 }
 
 /// Remove the being-fixed mark of the item `spec` names (`queue fixing --clear`). The item is

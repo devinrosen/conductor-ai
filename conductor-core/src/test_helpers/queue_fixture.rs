@@ -119,6 +119,8 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     "watch_mode.until",
     "watch_mode.limits.answer_gates",
     "watch_mode.limits.cost_cap_usd",
+    // `off` lets an agent mark no item as being fixed: `fixes` is null (#4629).
+    "watch_mode.limits.fixes",
 ];
 
 /// [`UNSET_IN_STATUS`] for `GET /api/queue`, whose items have those fields in their `detail`
@@ -156,6 +158,8 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "watch_mode.until",
     "watch_mode.limits.answer_gates",
     "watch_mode.limits.cost_cap_usd",
+    // `off` lets an agent mark no item as being fixed: `fixes` is null (#4629).
+    "watch_mode.limits.fixes",
 ];
 
 /// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows

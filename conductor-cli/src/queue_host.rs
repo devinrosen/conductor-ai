@@ -91,13 +91,27 @@ pub fn watch_mode(
         return Ok(serde_json::to_string_pretty(&status)?);
     }
     let verb = if mode.is_some() { "Set" } else { "Now" };
-    Ok(format!(
+    let mut text = format!(
         "{verb}: watch mode {}\nAn agent may: {}.\nA repo's [queue.agent] can allow less, and a \
          repo without one allows agents nothing.\nThe modes: {}.",
         status.line(),
         status.limits.summary(),
         modes.names().join(", ")
-    ))
+    );
+    text.push_str(&old_fix_names_note(modes.old_names()));
+    Ok(text)
+}
+
+/// The line that names the old names of `fixes` config.toml uses (#4629), or nothing.
+fn old_fix_names_note(old: &[String]) -> String {
+    if old.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nconfig.toml uses an old name, read as `fixes`: {}. Write `fixes = {{ attempts = N, \
+         longest = \"1h\" }}` or `fixes = \"none\"` instead.",
+        old.join(", ")
+    )
 }
 
 /// `queue recheck`: check a ticket that hasn't started again (the checks live in
@@ -1517,5 +1531,32 @@ mod tests {
             got = std::fs::read_to_string(&log).unwrap();
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn watch_mode_names_an_old_name_of_fixes_in_config_toml_and_its_json_doesnt() {
+        use conductor_core::test_helpers::create_test_conn;
+
+        let conn = create_test_conn();
+        let config: Config =
+            toml::from_str("[queue.watch_modes.night]\nfix_attempts = 2\n").unwrap();
+        let text = watch_mode(&conn, &config, None, None, false, &queue::Caller::person()).unwrap();
+        assert!(
+            text.contains(
+                "config.toml uses an old name, read as `fixes`: \
+                 `[queue.watch_modes.night] fix_attempts`."
+            ),
+            "{text}"
+        );
+        let json = watch_mode(&conn, &config, None, None, true, &queue::Caller::person()).unwrap();
+        assert!(!json.contains("fix_attempts"), "{json}");
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["limits"]["fixes"], serde_json::Value::Null);
+
+        // The new name: no note.
+        let config: Config =
+            toml::from_str("[queue.watch_modes.night]\nfixes = \"none\"\n").unwrap();
+        let text = watch_mode(&conn, &config, None, None, false, &queue::Caller::person()).unwrap();
+        assert!(!text.contains("old name"), "{text}");
     }
 }
