@@ -579,7 +579,10 @@ fn a_step_in_the_external_pool_is_one_external_wait() {
     let status = store.status(t0()).unwrap();
     let pool = status.iter().find(|s| s.pool.as_str() == "external");
     let pool = pool.expect("the run recorded the pool");
-    assert!(pool.size.is_external() && pool.places.is_empty(), "{pool:?}");
+    assert!(
+        pool.size.is_external() && pool.places.is_empty(),
+        "{pool:?}"
+    );
 }
 
 /// The snapshot of a run has the pool, and is the definition as it is without `[step_pools]`.

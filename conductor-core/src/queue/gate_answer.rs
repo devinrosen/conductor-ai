@@ -659,9 +659,7 @@ mod tests {
     /// hold a place (#4636).
     #[test]
     fn an_answered_gate_finds_a_pool_full_by_the_kind_of_its_size() {
-        let limited = |places: u32| {
-            serde_json::json!({ "kind": "limited", "places": places, "default": places, "live": null })
-        };
+        let limited = |places: u32| serde_json::json!({ "kind": "limited", "places": places, "default": places, "live": null });
         let live_zero = serde_json::json!({
             "kind": "limited", "places": 0, "default": 2, "live": { "places": 0, "until": null }
         });
@@ -670,15 +668,44 @@ mod tests {
             ("0 places set live", live_zero, 0, true),
             ("1 place, taken", limited(1), 1, true),
             ("2 places, 1 taken", limited(2), 1, false),
-            ("not configured", serde_json::json!({ "kind": "not_configured" }), 0, true),
-            ("unlimited", serde_json::json!({ "kind": "unlimited" }), 0, false),
-            ("unlimited, held", serde_json::json!({ "kind": "unlimited" }), 5, false),
-            ("external", serde_json::json!({ "kind": "external" }), 0, false),
-            ("external, held", serde_json::json!({ "kind": "external" }), 5, false),
+            (
+                "not configured",
+                serde_json::json!({ "kind": "not_configured" }),
+                0,
+                true,
+            ),
+            (
+                "unlimited",
+                serde_json::json!({ "kind": "unlimited" }),
+                0,
+                false,
+            ),
+            (
+                "unlimited, held",
+                serde_json::json!({ "kind": "unlimited" }),
+                5,
+                false,
+            ),
+            (
+                "external",
+                serde_json::json!({ "kind": "external" }),
+                0,
+                false,
+            ),
+            (
+                "external, held",
+                serde_json::json!({ "kind": "external" }),
+                5,
+                false,
+            ),
         ];
         let tree = HashSet::from(["answered-run".to_string()]);
         for (case, size, holders, full) in cases {
-            assert_eq!(is_full(&pool_view(size, holders), None, &tree), full, "{case}");
+            assert_eq!(
+                is_full(&pool_view(size, holders), None, &tree),
+                full,
+                "{case}"
+            );
         }
     }
 

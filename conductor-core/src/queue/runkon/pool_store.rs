@@ -442,8 +442,8 @@ impl PoolStore for RunPoolStore {
 mod tests {
     use super::super::item::{merge_pool, pool_specs, EXTERNAL_POOL};
     use super::*;
-    use runkon_pool::PoolCapacity;
     use crate::test_helpers::t0;
+    use runkon_pool::PoolCapacity;
 
     fn config(pools: &[(&str, u32)]) -> QueueConfig {
         QueueConfig {

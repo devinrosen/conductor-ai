@@ -247,8 +247,16 @@ fn a_check_waits_for_a_place_only_in_a_pool_with_places_to_fill() {
         f.settle();
         assert_eq!(f.check_launches().len(), 3, "{spec:?}");
         for n in 1..=3 {
-            assert_eq!(f.check_state(n), Some(CheckState::Checking), "{spec:?}, item {n}");
-            assert_ne!(f.shown_wait(n), waits_for_check_place(), "{spec:?}, item {n}");
+            assert_eq!(
+                f.check_state(n),
+                Some(CheckState::Checking),
+                "{spec:?}, item {n}"
+            );
+            assert_ne!(
+                f.shown_wait(n),
+                waits_for_check_place(),
+                "{spec:?}, item {n}"
+            );
         }
     }
 }

@@ -1325,15 +1325,17 @@ mod tests {
     fn the_pool_list_text_of_each_kind_of_size_is_unchanged() {
         let until = "2026-01-01T12:00:00Z";
         let until_text = until.parse::<DateTime<Utc>>().unwrap().to_rfc3339();
-        let limited = |places: u32, default: Option<u32>, live| {
-            serde_json::json!({ "kind": "limited", "places": places, "default": default, "live": live })
-        };
+        let limited = |places: u32, default: Option<u32>, live| serde_json::json!({ "kind": "limited", "places": places, "default": default, "live": live });
         let cases = [
             (
                 "a limited pool with a live size and a default",
                 view_of(
                     "agent",
-                    limited(1, Some(2), serde_json::json!({ "places": 1, "until": until })),
+                    limited(
+                        1,
+                        Some(2),
+                        serde_json::json!({ "places": 1, "until": until }),
+                    ),
                     Some("agent"),
                 ),
                 format!("agent: 1 place (set live until {until_text}; config: 2)"),
@@ -1351,14 +1353,22 @@ mod tests {
                 "a limited pool with a live size from its pattern",
                 view_of(
                     "merge:alpha/main",
-                    limited(0, Some(1), serde_json::json!({ "places": 0, "until": null })),
+                    limited(
+                        0,
+                        Some(1),
+                        serde_json::json!({ "places": 0, "until": null }),
+                    ),
                     Some("merge:*"),
                 ),
                 "merge:alpha/main: 0 places (set live, from `merge:*`; config: 1)".to_string(),
             ),
             (
                 "a limited pool without a live size",
-                view_of("check", limited(2, Some(2), serde_json::Value::Null), Some("check")),
+                view_of(
+                    "check",
+                    limited(2, Some(2), serde_json::Value::Null),
+                    Some("check"),
+                ),
                 "check: 2 places (config)".to_string(),
             ),
             (
@@ -1372,17 +1382,29 @@ mod tests {
             ),
             (
                 "a pattern",
-                view_of("merge:*", limited(1, Some(1), serde_json::Value::Null), Some("merge:*")),
+                view_of(
+                    "merge:*",
+                    limited(1, Some(1), serde_json::Value::Null),
+                    Some("merge:*"),
+                ),
                 "merge:*: 1 place each (config)".to_string(),
             ),
             (
                 "an unlimited pool",
-                view_of("steps", serde_json::json!({ "kind": "unlimited" }), Some("steps")),
+                view_of(
+                    "steps",
+                    serde_json::json!({ "kind": "unlimited" }),
+                    Some("steps"),
+                ),
                 "steps: no limit (built in)".to_string(),
             ),
             (
                 "an external pool",
-                view_of("external", serde_json::json!({ "kind": "external" }), Some("external")),
+                view_of(
+                    "external",
+                    serde_json::json!({ "kind": "external" }),
+                    Some("external"),
+                ),
                 "external: no limit (built in)".to_string(),
             ),
             (
