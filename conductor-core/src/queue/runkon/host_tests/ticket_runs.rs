@@ -919,7 +919,11 @@ fn the_readers_and_the_host_name_the_same_pool() {
             let shown = shown_pool(&f.conn, &f.config, alone, &read, phase, f.now.get());
             assert_eq!(shown, pool, "{name} of item {}", item.id);
             let shown = shown_pool(&f.conn, &f.config, listed, &read, phase, f.now.get());
-            assert_eq!(shown, pool, "{name} of item {} with the list's facts", item.id);
+            assert_eq!(
+                shown, pool,
+                "{name} of item {} with the list's facts",
+                item.id
+            );
             if name.as_str() == RUN_PHASE {
                 of_the_ticket_run.push(pool);
             }

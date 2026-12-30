@@ -997,7 +997,14 @@ impl State<'_> {
             return Ok(None);
         };
         let facts = &mut shared.pool_facts;
-        Ok(Some(shown_pool(conn, self.config, facts, item, phase, self.now)))
+        Ok(Some(shown_pool(
+            conn,
+            self.config,
+            facts,
+            item,
+            phase,
+            self.now,
+        )))
     }
 
     fn waiting_on(&mut self, conn: &Connection, item: &OpsItem) -> Result<Option<Vec<WaitingOn>>> {
@@ -2620,7 +2627,9 @@ mod tests {
             let label = item.label();
             let limits = &mut StepLimits::default();
             let delays = &mut StepDelays::new(&config.queue, limits);
-            let one = delayed_steps(&conn, item, delays, t0(), awake).into_iter().next();
+            let one = delayed_steps(&conn, item, delays, t0(), awake)
+                .into_iter()
+                .next();
             assert_eq!(delay(&entry.delayed_step), delay(&one), "{label}");
             assert_eq!(entry.running_step, running_step(&conn, item), "{label}");
             assert_eq!(entry.stuck_signs, stuck_signs(&conn, item), "{label}");
@@ -2656,7 +2665,9 @@ mod tests {
         assert!(entries.iter().any(|e| e.cost_usd.is_some()), "a cost");
         assert!(entries.iter().any(|e| e.waiting_after.is_some()), "a wait");
         assert!(
-            items.iter().any(|i| own_run_usage_limit(&conn, i).is_some()),
+            items
+                .iter()
+                .any(|i| own_run_usage_limit(&conn, i).is_some()),
             "a usage limit"
         );
     }

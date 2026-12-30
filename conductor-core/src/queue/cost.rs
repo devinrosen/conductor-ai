@@ -399,7 +399,12 @@ pub(crate) mod tests {
         ];
         let costs = item_costs(&conn, &items.iter().collect::<Vec<_>>()).unwrap();
         for item in &items {
-            assert_eq!(costs[&item.id], item_cost(&conn, item).unwrap(), "{}", item.id);
+            assert_eq!(
+                costs[&item.id],
+                item_cost(&conn, item).unwrap(),
+                "{}",
+                item.id
+            );
         }
         assert_eq!(costs["a"], Some(5.5));
         assert_eq!(costs["b"], Some(2.5));

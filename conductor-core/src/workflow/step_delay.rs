@@ -527,7 +527,14 @@ fn working_time(
     end: DateTime<Utc>,
 ) -> Result<Option<WorkingTime>> {
     let agent_runs: Vec<&str> = agent_run_id.into_iter().collect();
-    Ok(WaitRows::read(conn, &[run_id], &agent_runs)?.working_time(run_id, agent_run_id, start, end))
+    Ok(
+        WaitRows::read(conn, &[run_id], &agent_runs)?.working_time(
+            run_id,
+            agent_run_id,
+            start,
+            end,
+        ),
+    )
 }
 
 /// A wait as stored: when it started, and when it ended, if it did.

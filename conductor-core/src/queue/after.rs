@@ -152,7 +152,10 @@ pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusA
 type AfterTarget<'a> = (&'a String, &'a String, RetryAction, bool);
 
 /// The ticket names and the stored states [`waitings_after`] reads: by ticket ID and by item ID.
-type AfterFacts = (HashMap<String, (String, String)>, HashMap<String, QueueState>);
+type AfterFacts = (
+    HashMap<String, (String, String)>,
+    HashMap<String, QueueState>,
+);
 
 /// What `item` waits for by [`waiting_after`]'s rule; `None` when it waits for nothing.
 fn after_target(item: &QueueItem) -> Option<AfterTarget<'_>> {

@@ -1653,10 +1653,11 @@ pub(super) fn items_stuck_signs(
     if roots.is_empty() {
         return HashMap::new();
     }
-    let trees = crate::workflow::stuck_signs::signs_of_run_trees(conn, &roots).unwrap_or_else(|e| {
-        tracing::warn!("reading the stuck signs failed for the queue's items: {e}");
-        HashMap::new()
-    });
+    let trees =
+        crate::workflow::stuck_signs::signs_of_run_trees(conn, &roots).unwrap_or_else(|e| {
+            tracing::warn!("reading the stuck signs failed for the queue's items: {e}");
+            HashMap::new()
+        });
     runs.into_iter()
         .filter_map(|(item, ids)| {
             let mut signs: Vec<StuckSignSeen> = ids

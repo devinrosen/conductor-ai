@@ -172,6 +172,8 @@ pub use manager::steps::{
 };
 #[cfg(test)]
 pub(crate) use manager::wait::person_gates_in_tree;
+#[cfg(test)]
+pub(crate) use manager::wait::ANCESTORS_CTE;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
     list_person_waiting_gates, open_gates, review_line, running_step_chain, wait_for_workflow_run,
@@ -183,8 +185,6 @@ pub(crate) use manager::wait::{
     AncestorRow, RunAncestry, TreeGate, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL,
     ROOTS_TREE_CTE, RUN_TREE_CTE,
 };
-#[cfg(test)]
-pub(crate) use manager::wait::ANCESTORS_CTE;
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{
     flow_output_excerpt, is_output_parse_error, script_stderr_block, script_stderr_excerpt,

@@ -670,7 +670,12 @@ impl PoolFacts {
         let mut places = crate::workflow::manager::place::get_run_places(conn, &runs)?;
         let run_pools: HashMap<String, Option<PoolKey>> = runs
             .iter()
-            .map(|id| (id.to_string(), places.remove(*id).and_then(|place| place.pool)))
+            .map(|id| {
+                (
+                    id.to_string(),
+                    places.remove(*id).and_then(|place| place.pool),
+                )
+            })
             .collect();
         let repos = db::unique_ids(items.iter().map(|item| item.payload.repo_id.as_str()));
         let slugs: Vec<(String, String)> = db::query_by_ids(

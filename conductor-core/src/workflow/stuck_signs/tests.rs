@@ -402,7 +402,11 @@ fn the_signs_of_many_trees_are_those_of_each_tree() {
 
     let trees = signs_of_run_trees(&conn, &["first", "second", "shared", "bare"]).unwrap();
     for root in ["first", "second", "shared"] {
-        assert_eq!(trees[root], signs_of_run_tree(&conn, root).unwrap(), "{root}");
+        assert_eq!(
+            trees[root],
+            signs_of_run_tree(&conn, root).unwrap(),
+            "{root}"
+        );
     }
     assert_eq!(trees["shared"], [of_shared.clone()]);
     assert_eq!(trees["first"].len(), 2);
