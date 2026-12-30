@@ -137,8 +137,17 @@ pub(crate) fn unassigned_pool(
     item: &ConductorItem,
     kind: RunKind,
 ) -> Result<PoolKey> {
+    unassigned_pool_with(item, kind, |repo_id| slug_by_id(conn, repo_id))
+}
+
+/// [`unassigned_pool`], with the slug of the item's repo from `slug` (asked only for a merge).
+pub(crate) fn unassigned_pool_with(
+    item: &ConductorItem,
+    kind: RunKind,
+    slug: impl FnOnce(&str) -> Result<String>,
+) -> Result<PoolKey> {
     match kind {
-        RunKind::Merge => item_merge_pool(conn, item),
+        RunKind::Merge => Ok(merge_pool(&slug(&item.repo_id)?, &item.base_branch)),
         _ => Ok(PoolKey::new(pool_of(kind).name)),
     }
 }
@@ -555,8 +564,7 @@ pub fn merge_pool(repo_slug: &str, base_branch: &str) -> PoolKey {
 
 /// [`merge_pool`] for `item`: where it merges unless another pool is assigned.
 pub fn item_merge_pool(conn: &Connection, item: &ConductorItem) -> Result<PoolKey> {
-    let slug = slug_by_id(conn, &item.repo_id)?;
-    Ok(merge_pool(&slug, &item.base_branch))
+    unassigned_pool(conn, item, RunKind::Merge)
 }
 
 /// What an item depends on: the tickets that block `ticket_id`, as one reference the host

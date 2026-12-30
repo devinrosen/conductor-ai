@@ -24,7 +24,8 @@ use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE};
 use super::runkon::mapping::{
     drop_prepare, from_remembered, has_prepare, keep_edited_during_check, keep_handoff,
-    retried_into_prepare, to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
+    retried_into_prepare, stored_state, to_runkon, to_view, uses_answer, RowFacts, RunkonItem,
+    TicketNames,
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
@@ -667,11 +668,38 @@ pub(crate) fn find_item(conn: &Connection, item_id: &str) -> Result<Option<Queue
     Ok(Stores::on(conn)?.row(conn, item_id)?.map(|row| row.view))
 }
 
-/// The state of the item `item_id`, `None` when it isn't queued. A listing asks it about other
-/// items, so it doesn't read the remembered answer.
-pub(super) fn find_state(conn: &Connection, item_id: &str) -> Result<Option<QueueState>> {
-    let row = Stores::on(conn)?.row_with(conn, item_id, AnswerFrom::Unused)?;
-    Ok(row.map(|row| row.view.state))
+/// The state of each of the items `item_ids` as stored, by the ID as given; an item that isn't
+/// queued isn't in the map. A listing asks it about other items, so it reads neither the
+/// remembered answer nor the ticket. One item is read by its ID, more from one list of the queue,
+/// so that asking about many reads the store once (#4666). An item whose stored data can't be read
+/// is an error.
+pub(super) fn find_states(
+    conn: &Connection,
+    item_ids: &[&str],
+) -> Result<HashMap<String, QueueState>> {
+    let wanted: Vec<(&str, ItemId)> = item_ids
+        .iter()
+        .filter_map(|id| Some((*id, id.parse::<ItemId>().ok()?)))
+        .collect();
+    let stores = match wanted.as_slice() {
+        [] => return Ok(HashMap::new()),
+        _ => Stores::on(conn)?,
+    };
+    let stored: Vec<StoredItem> = match wanted.as_slice() {
+        [(_, id)] => stores.queue.get(id)?.into_iter().collect(),
+        _ => stores.queue.list()?,
+    };
+    let mut states: HashMap<ItemId, QueueState> = HashMap::new();
+    for item in &stored {
+        if wanted.iter().any(|(_, id)| *id == item.id) {
+            let item = decode(item)?;
+            states.insert(item.id, stored_state(&item)?);
+        }
+    }
+    Ok(wanted
+        .into_iter()
+        .filter_map(|(given, id)| Some((given.to_string(), *states.get(&id)?)))
+        .collect())
 }
 
 /// The ticket's live queue item.

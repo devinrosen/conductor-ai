@@ -51,6 +51,8 @@ conductor-core's `tool_versions` tests fail when `ci.yml` installs another nexte
 
 Each worktree has its own `target/` (Cargo's default), so parallel worktrees don't fight over a build lock. The cost is that each one recompiles the same crates, which sccache avoids. A worktree's `target/` is deleted with the worktree.
 
+The queue runner, the runs it starts and every detached run (`workflow run --background`, the MCP server's launches) never inherit `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`, so a shell that exports one can't make parallel runs build in one folder; `conductor queue run` says so on stderr when one was set. A script step or `.conductor/verify.toml` that sets one for its own command still can, and so can `target-dir` in a cargo config file. A workflow run in the calling process keeps them.
+
 ### Sharing compiled crates with sccache (recommended)
 
 Set up `sccache` once per machine to share compiled artifacts across worktrees, while each keeps its own `target/` for linking:

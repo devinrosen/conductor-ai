@@ -172,6 +172,8 @@ pub use manager::steps::{
 };
 #[cfg(test)]
 pub(crate) use manager::wait::person_gates_in_tree;
+#[cfg(test)]
+pub(crate) use manager::wait::ANCESTORS_CTE;
 pub use manager::wait::{
     classify_run, classify_run_at, format_wait_progress, format_wait_summary, gates_to_report,
     list_person_waiting_gates, open_gates, review_line, running_step_chain, wait_for_workflow_run,
@@ -180,8 +182,8 @@ pub use manager::wait::{
 };
 pub(crate) use manager::wait::{
     person_gates_in_trees, person_gates_outside, waiting_gates_in_tree, waiting_gates_in_trees,
-    AncestorRow, RunAncestry, TreeGate, ANCESTORS_CTE, DEFAULT_POLL_INTERVAL,
-    DEFAULT_PROGRESS_INTERVAL, ROOTS_TREE_CTE, RUN_TREE_CTE,
+    AncestorRow, RunAncestry, TreeGate, ANCESTORS_SEEDED_CTE, DEFAULT_POLL_INTERVAL,
+    DEFAULT_PROGRESS_INTERVAL, ROOTS_RUNS_CTE, ROOTS_TREE_CTE, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{
@@ -219,10 +221,12 @@ pub use step_progress::{progress_text, script_progress, script_progress_line, Sc
 pub use types::FailedOrStopped;
 pub use types::UsageAdmission;
 pub use types::{
-    resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
-    ConductorWorkflowRun, PendingRunStart, RunFigures, RunIdSlot, RunRefusal, RunWaitsSoFar,
+    resolve_conductor_bin_dir, serialize_listed_conductor_run, ActiveWorkflowCounts,
+    AgentRunMetrics, ApiListedWorkflowRun, ApiWorkflowRun, BlockedOn, ConductorWorkflowRun,
+    ListedConductorWorkflowRun, PendingRunStart, RunFigures, RunIdSlot, RunRefusal, RunWaitsSoFar,
     SpikeBaseline, UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowResumeInput,
     WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
+    LISTED_INPUT_MAX_CHARS,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-server,
