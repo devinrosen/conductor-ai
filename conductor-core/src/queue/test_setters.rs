@@ -764,16 +764,7 @@ pub fn insert_unfinished_items(
                 0 => {
                     insert_test_wf_run(conn, &run, DEFAULT_WORKFLOW, "waiting", None);
                     insert_test_wf_step(
-                        conn,
-                        &step,
-                        &run,
-                        "review",
-                        "gate",
-                        "waiting",
-                        2,
-                        &started,
-                        None,
-                        None,
+                        conn, &step, &run, "review", "gate", "waiting", 2, &started, None, None,
                     );
                     conn.execute(
                         "UPDATE workflow_run_steps SET gate_type = 'human_approval' WHERE id = ?1",
@@ -792,8 +783,16 @@ pub fn insert_unfinished_items(
                         item.workflow_run_id = Some(run.clone());
                     })
                     .unwrap();
-                    park_item(conn, &item, "tests failed", ParkedFrom::Run, None, None, None)
-                        .unwrap();
+                    park_item(
+                        conn,
+                        &item,
+                        "tests failed",
+                        ParkedFrom::Run,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 }
                 _ => {
                     insert_test_wf_run(conn, &run, DEFAULT_WORKFLOW, "running", None);

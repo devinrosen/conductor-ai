@@ -2336,7 +2336,10 @@ mod tests {
                 .count()
         };
         let requests = |facts: &HashMap<String, ItemFacts>| {
-            facts.values().filter(|f| f.person_request.is_some()).count()
+            facts
+                .values()
+                .filter(|f| f.person_request.is_some())
+                .count()
         };
         assert_eq!((gates(&few), running(&few)), (2, 1), "{few_report}");
         assert_eq!((gates(&many), running(&many)), (17, 16), "{many_report}");
@@ -2362,8 +2365,7 @@ mod tests {
         assert!(read.entries.len() >= 20, "{}", read.entries.len());
         for entry in &read.entries {
             let label = entry.item.label();
-            let one =
-                item_facts_one_by_one(&conn, &entry.item, GateLookup::Lenient, t0()).unwrap();
+            let one = item_facts_one_by_one(&conn, &entry.item, GateLookup::Lenient, t0()).unwrap();
             assert_eq!(
                 debug(&entry.waiting_gate),
                 debug(&one.waiting_gate),
@@ -2377,7 +2379,10 @@ mod tests {
             assert_eq!(debug(&entry.retry), debug(&one.retry), "{label}");
             assert_eq!(entry.run_status, one.run_status, "{label}");
             // The read drops the request of an item whose run is paused.
-            let paused = matches!(entry.wait, Some(Wait::Resource(ResourceWait::Paused { .. })));
+            let paused = matches!(
+                entry.wait,
+                Some(Wait::Resource(ResourceWait::Paused { .. }))
+            );
             if !paused {
                 assert_eq!(
                     debug(&entry.person_request),
@@ -2389,9 +2394,15 @@ mod tests {
         // The comparison covers each fact.
         let entries = &read.entries;
         assert!(entries.iter().any(|e| e.waiting_gate.is_some()), "a gate");
-        assert!(entries.iter().any(|e| e.waiting_for_slot.is_some()), "a slot");
+        assert!(
+            entries.iter().any(|e| e.waiting_for_slot.is_some()),
+            "a slot"
+        );
         assert!(entries.iter().any(|e| e.retry.is_some()), "a retry");
-        assert!(entries.iter().any(|e| e.person_request.is_some()), "a request");
+        assert!(
+            entries.iter().any(|e| e.person_request.is_some()),
+            "a request"
+        );
         assert!(entries.iter().any(|e| e.run_status.is_some()), "a status");
     }
 }

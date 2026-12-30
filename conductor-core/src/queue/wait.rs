@@ -93,9 +93,7 @@ use super::cost::{item_cost, over_cost_state};
 use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, park_kind_at, ParkKind};
 use super::person::NeedsPerson;
-use super::readiness::{
-    delayed_steps, item_run_lag, items_facts, GateLookup, ItemFacts, ItemRuns,
-};
+use super::readiness::{delayed_steps, item_run_lag, items_facts, GateLookup, ItemFacts, ItemRuns};
 use super::retry::RetryPlan;
 use super::runner::{runner_status_with, DiskHold, SILENT_RUNNER_GRACE};
 use super::{
