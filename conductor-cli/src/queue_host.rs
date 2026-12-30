@@ -1003,12 +1003,14 @@ fn dead_runner(status: &RunnerStatus, config: &Config, now: DateTime<Utc>) -> Op
     Some((status.pid?, left)).filter(|(_, left)| *left > 0)
 }
 
-/// `exe queue run --foreground` on the database `db_path`, without `CLAUDECODE`: the runner isn't
-/// an agent, also when the MCP server or an agent's shell starts it (#3999).
+/// `exe queue run --foreground` on the database `db_path`, without
+/// [`run_env::DROPPED_FOR_RUNS`](crate::run_env::DROPPED_FOR_RUNS): the runner isn't an agent,
+/// also when the MCP server or an agent's shell starts it (#3999), and its runs build in their own
+/// worktree's `target/` (#4673).
 fn runner_command(exe: &Path, db_path: Option<&Path>) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.args(["queue", "run", "--foreground"])
-        .env_remove(queue::actor::AGENT_ENV);
+    cmd.args(["queue", "run", "--foreground"]);
+    crate::run_env::remove_from(&mut cmd);
     if let Some(db) = db_path {
         cmd.env("CONDUCTOR_DB_PATH", db);
     }
@@ -1058,13 +1060,19 @@ mod tests {
     use conductor_core::test_helpers::t0;
 
     #[test]
-    fn the_runner_is_started_without_claudecode() {
+    fn the_runner_is_started_without_claudecode_or_a_target_dir() {
         let cmd = runner_command(Path::new("/bin/conductor"), Some(Path::new("/tmp/c.db")));
         let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(
-            envs.contains(&(std::ffi::OsStr::new(queue::actor::AGENT_ENV), None)),
-            "{envs:?}"
-        );
+        for name in [
+            queue::actor::AGENT_ENV,
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+        ] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {envs:?}"
+            );
+        }
         assert!(envs.contains(&(
             std::ffi::OsStr::new("CONDUCTOR_DB_PATH"),
             Some(std::ffi::OsStr::new("/tmp/c.db"))

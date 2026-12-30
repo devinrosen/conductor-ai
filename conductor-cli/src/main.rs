@@ -15,6 +15,7 @@ mod mcp;
 mod pool_run;
 mod queue_host;
 mod queue_launcher;
+mod run_env;
 mod setup;
 #[cfg(test)]
 mod test_support;
@@ -26,9 +27,10 @@ use commands::{
 
 /// Whether `command` is the queue runner (`queue run --foreground`) or a run's detached engine
 /// (the child of `workflow run --background`, or `workflow launch-detached`), which drop
-/// `CLAUDECODE` so that a runner started from an agent's shell works as one started from any other
-/// (#3999).
-fn drops_agent_env(command: &Commands) -> bool {
+/// [`run_env::DROPPED_FOR_RUNS`]: `CLAUDECODE`, so that a runner started from an agent's shell
+/// works as one started from any other (#3999), and cargo's target folder variables, so that each
+/// run builds in its own worktree's `target/` (#4673).
+fn drops_inherited_env(command: &Commands) -> bool {
     #[cfg(unix)]
     let detached_engine = background::notify_fd(command).is_some();
     #[cfg(not(unix))]
@@ -50,9 +52,24 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Still the only thread. The queue runner and a run's detached engine aren't an agent, also
-    // when an agent's shell started them (#3999): what they run must not be limited as one.
-    if drops_agent_env(&cli.command) {
-        std::env::remove_var(conductor_core::queue::actor::AGENT_ENV);
+    // when an agent's shell started them (#3999): what they run must not be limited as one. Nor
+    // do their runs share a target folder (#4673).
+    let set_target_dirs = run_env::set_target_dirs(std::env::var_os);
+    if drops_inherited_env(&cli.command) {
+        for name in run_env::DROPPED_FOR_RUNS {
+            std::env::remove_var(name);
+        }
+    }
+    // Both forms of `queue run` say so once, on stderr: the foreground form dropped them above,
+    // and the other form starts the runner without them (`runner_command`).
+    let queue_run = matches!(
+        cli.command,
+        Commands::Queue {
+            command: QueueCommands::Run { .. }
+        }
+    );
+    if let Some(note) = run_env::dropped_note(&set_target_dirs).filter(|_| queue_run) {
+        eprintln!("{note}");
     }
 
     // `workflow validate --base-dir` exports CONDUCTOR_PIPELINE_BASE_DIR before any thread
@@ -387,7 +404,7 @@ mod agent_env_tests {
     use super::*;
 
     fn drops(args: &[&str]) -> bool {
-        drops_agent_env(&Cli::try_parse_from(args).unwrap().command)
+        drops_inherited_env(&Cli::try_parse_from(args).unwrap().command)
     }
 
     #[test]
@@ -409,7 +426,7 @@ mod agent_env_tests {
     }
 
     #[test]
-    fn the_runner_and_the_detached_engines_drop_claudecode_and_nothing_else_does() {
+    fn the_runner_and_the_detached_engines_drop_the_inherited_env_and_nothing_else_does() {
         assert!(drops(&["conductor", "queue", "run", "--foreground"]));
         assert!(drops(&[
             "conductor",

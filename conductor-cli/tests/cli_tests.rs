@@ -1427,9 +1427,15 @@ fn workflow_run_ephemeral_pr_refuses_background_and_wait() {
 /// are missing, as on CI: a prerequisite warning must never reach the notify pipe.
 #[cfg(unix)]
 fn launch_detached(home: &std::path::Path, spec: &str) -> std::process::Output {
+    launch_detached_with(conductor_cmd(home), spec)
+}
+
+/// [`launch_detached`] with a `conductor` command the caller prepared.
+#[cfg(unix)]
+fn launch_detached_with(mut cmd: Command, spec: &str) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = conductor_cmd(home)
+    let mut child = cmd
         .args(["workflow", "launch-detached", "--notify-fd", "2"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1553,6 +1559,230 @@ fn workflow_launch_detached_applies_input_defaults() {
         inputs.get("auto_rereview").map(String::as_str),
         Some("true")
     );
+}
+
+/// The values of cargo's target folder variables a parent sets in the target folder tests
+/// (#4673).
+#[cfg(unix)]
+const SHARED_TARGET_ENV: [(&str, &str); 2] = [
+    ("CARGO_TARGET_DIR", "/tmp/shared-target"),
+    ("CARGO_BUILD_TARGET_DIR", "/tmp/shared-build-target"),
+];
+
+/// Add workflow `target-env` to the fixture `dir`: its script step writes what it sees of
+/// `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` to `seen.txt`, and what a command it starts
+/// with `CARGO_TARGET_DIR=own` sees to `own.txt`. Returns the paths of both files.
+#[cfg(unix)]
+fn add_target_env_workflow(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let seen = dir.join("seen.txt");
+    let own = dir.join("own.txt");
+    add_fixture_workflow(
+        dir,
+        "target-env",
+        &format!(
+            "#!/bin/sh\nprintf '%s %s' \"${{CARGO_TARGET_DIR-unset}}\" \"${{CARGO_BUILD_TARGET_DIR-unset}}\" > '{}'\nCARGO_TARGET_DIR=own sh -c 'printf %s \"$CARGO_TARGET_DIR\"' > '{}'\n",
+            seen.display(),
+            own.display()
+        ),
+        "",
+    );
+    (seen, own)
+}
+
+/// #4673: a detached run started with both target folder variables set in the parent doesn't
+/// pass them on to its script steps, and a step that sets one for its own command still does.
+#[cfg(unix)]
+#[test]
+fn a_background_run_drops_the_target_dir_variables_and_a_step_may_set_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    let (seen, own) = add_target_env_workflow(wt.path());
+    register_worktree_fixture(home.path(), wt.path());
+
+    let mut cmd = conductor_cmd(home.path());
+    cmd.envs(SHARED_TARGET_ENV)
+        .args(["workflow", "run", "target-env", "r", "wt", "--background"]);
+    output_and_wait_for_all(cmd, BACKGROUND_TIMEOUT)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset unset");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "own");
+}
+
+/// #4673: a detached engine started directly (the MCP server's `workflow launch-detached`, which
+/// skips the parent's `spawn_detached`) drops both target folder variables at its start.
+#[cfg(unix)]
+#[test]
+fn a_detached_engine_drops_the_target_dir_variables_at_its_start() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    let (seen, _own) = add_target_env_workflow(wt.path());
+    let dir = wt.path().to_str().unwrap();
+    let spec = serde_json::json!({
+        "kind": "run",
+        "workflow_name": "target-env",
+        "working_dir": dir,
+        "repo_path": dir,
+    });
+    let mut cmd = conductor_cmd(home.path());
+    cmd.envs(SHARED_TARGET_ENV);
+    let out = launch_detached_with(cmd, &spec.to_string());
+    let reply = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "stderr: {reply}");
+    let run_id = launched_run_id(&reply);
+
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM workflow_runs WHERE id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("no row for {run_id}: {e}; launch output: {reply:?}"));
+    assert_eq!(status, "completed");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset unset");
+}
+
+/// #4673: a run in the calling process keeps the target folder variables of the shell that
+/// started it.
+#[cfg(unix)]
+#[test]
+fn an_in_process_run_keeps_the_target_dir_variables() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    let (seen, own) = add_target_env_workflow(wt.path());
+    register_worktree_fixture(home.path(), wt.path());
+
+    let out = conductor_cmd(home.path())
+        .envs(SHARED_TARGET_ENV)
+        .args(["workflow", "run", "target-env", "r", "wt"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "/tmp/shared-target /tmp/shared-build-target"
+    );
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "own");
+}
+
+/// Start `conductor queue run --foreground` in `home` with `envs` set, stop it once it has
+/// started, and return its stdout, with its pid masked, and its stderr. Panics when it hasn't
+/// exited after a minute, after killing it, so the home is never removed under it (#4431).
+#[cfg(unix)]
+fn queue_run_foreground_until_stopped(
+    home: &std::path::Path,
+    envs: &[(&str, &str)],
+) -> (String, String) {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = conductor_cmd(home)
+        .envs(envs.iter().copied())
+        .args(["queue", "run", "--foreground"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let stdout_reader = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in stdout.lines() {
+            let Ok(line) = line else { break };
+            if line.starts_with("Queue runner starting") {
+                let _ = started_tx.send(());
+            }
+            lines.push(line);
+        }
+        lines
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let started = started_rx.recv_timeout(Duration::from_secs(60)).is_ok();
+    // A stop asked for before the runner holds its claim can be cleared by its start: ask again
+    // until it has exited.
+    let mut exited = false;
+    while started && Instant::now() < deadline {
+        let _ = conductor_cmd(home).args(["queue", "stop"]).output();
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if exited {
+            break;
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "queue run --foreground did not stop; stdout: {:?}\nstderr: {}",
+            stdout_reader.join().unwrap(),
+            stderr_reader.join().unwrap()
+        );
+    }
+    // `try_wait` already reaped it; waiting again returns the same status and keeps the child
+    // waited on along every path.
+    let _ = child.wait();
+    let pid = format!("(pid {},", child.id());
+    let stdout = stdout_reader
+        .join()
+        .unwrap()
+        .iter()
+        .map(|line| format!("{}\n", line.replace(&pid, "(pid _,")))
+        .collect();
+    (stdout, stderr_reader.join().unwrap())
+}
+
+/// #4673: `queue run --foreground` started with a target folder variable set says on stderr, in
+/// one line, that it drops it, and says nothing without one. Its stdout is the same either way.
+#[cfg(unix)]
+#[test]
+fn queue_run_says_on_stderr_when_it_drops_a_target_dir_variable() {
+    let with_home = tempfile::tempdir().unwrap();
+    let (with_out, with_err) =
+        queue_run_foreground_until_stopped(with_home.path(), &SHARED_TARGET_ENV);
+    let without_home = tempfile::tempdir().unwrap();
+    let (without_out, without_err) = queue_run_foreground_until_stopped(without_home.path(), &[]);
+
+    let notes: Vec<&str> = with_err
+        .lines()
+        .filter(|line| line.contains("CARGO_TARGET_DIR"))
+        .collect();
+    assert_eq!(notes.len(), 1, "stderr: {with_err}");
+    assert!(
+        notes[0].contains("CARGO_BUILD_TARGET_DIR") && notes[0].contains("its own target/"),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        !without_err.contains("CARGO_") && !without_err.contains("not passing"),
+        "stderr: {without_err}"
+    );
+    assert!(
+        with_out.starts_with("Queue runner starting (pid _,"),
+        "{with_out}"
+    );
+    assert!(!with_out.contains("CARGO_"), "{with_out}");
+    assert_eq!(with_out, without_out);
 }
 
 /// A workflow that does not exist is reported as an `ERROR:` line, not a silent exit.
