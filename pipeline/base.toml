@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.50.1"
+version = "0.51.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -45,8 +45,8 @@ version = "0.50.1"
 # Set to "0.47.0" since the 0.47.0 release: device-on-base.sh calls conductor pipeline device-on-base and verify.sh passes --device-on-base (#4492; with an older conductor the device suites run at the merge as before).
 # Set to "0.49.0" since the 0.49.0 release: lib-pr-checks.sh reads [ci] runs_on_prs through lib-setting-names.sh, and a repo on this base may write the new setting names (#4605), which an older conductor's pipeline.toml and verify.toml parsers refuse.
 # Set to "0.49.0" since the 0.49.0 release: a repo on this base may write [flaky] budget and a duration string for timeout in verify.toml (#4606), which an older conductor's verify.toml parser refuses.
-# Raise it to "0.51.0" with the 0.51.0 release: base scripts no longer treat a {{name}} value as unset, so they need a conductor whose engine leaves an unset child-workflow input out instead of passing the text {{name}} (runkon#508, #4630; with an older conductor a child's script reads that text as a value).
-min_conductor = "0.49.0"
+# Set to "0.51.0" since the 0.51.0 release: base scripts no longer treat a {{name}} value as unset, so they need a conductor whose engine leaves an unset child-workflow input out instead of passing the text {{name}} (runkon#508, #4630; with an older conductor a child's script reads that text as a value).
+min_conductor = "0.51.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
