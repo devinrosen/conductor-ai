@@ -30,7 +30,7 @@ pub fn remove_from(cmd: &mut Command) -> &mut Command {
 pub fn set_target_dirs(get: impl Fn(&'static str) -> Option<OsString>) -> Vec<&'static str> {
     TARGET_DIR_ENV
         .into_iter()
-        .filter(|name| get(*name).is_some())
+        .filter(|name| get(name).is_some())
         .collect()
 }
 

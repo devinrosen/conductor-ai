@@ -1739,6 +1739,9 @@ fn queue_run_foreground_until_stopped(
             stderr_reader.join().unwrap()
         );
     }
+    // `try_wait` already reaped it; waiting again returns the same status and keeps the child
+    // waited on along every path.
+    let _ = child.wait();
     let pid = format!("(pid {},", child.id());
     let stdout = stdout_reader
         .join()
