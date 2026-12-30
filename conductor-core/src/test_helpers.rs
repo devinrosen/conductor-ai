@@ -919,6 +919,57 @@ pub fn insert_test_merge_record(
     insert_test_record(conn, "record-approval", id, run_id, position, started);
 }
 
+/// The output of a `merge-gate` that asked a person to sign off the withheld review of PR `pr`
+/// at `head` (#4649); `asked` false is a gate that asked only about something else.
+pub fn test_withheld_gate_output(pr: u64, head: &str, asked: bool) -> String {
+    let (pr, head) = if asked {
+        (pr.to_string(), head.to_string())
+    } else {
+        (String::new(), String::new())
+    };
+    serde_json::json!({
+        "markers": ["ask_person"],
+        "context": "c",
+        "asked_sign_off": asked.to_string(),
+        "sign_off_pr": pr,
+        "sign_off_head": head,
+        "review_stop_pr": "", "review_stop_head": "", "review_stop_review_id": "",
+        "review_stop_incomplete": "", "review_stop_findings": [], "review_stop_sign_offs": [],
+    })
+    .to_string()
+}
+
+/// The `record-approval` script step after an approved merge gate, as `record-gate-answer.sh`
+/// records an answer it posted, with the head it signed off (empty when it asked for none).
+pub fn insert_test_merge_answer(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    signed_off_sha: &str,
+) {
+    let output = serde_json::json!({
+        "markers": ["answer_recorded"],
+        "signed_off_sha": signed_off_sha,
+        "accepted_findings_sha": "",
+        "accepted_tests": [],
+        "context": "c",
+    })
+    .to_string();
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "record-approval",
+        "script",
+        position,
+        started,
+        r#"["answer_recorded"]"#,
+        &output,
+    );
+}
+
 /// One record of a removed test a person accepted, as `record-review-acceptance` (`via`
 /// `review_stop`), `record-pushback-acceptance` (`pushback`), `record-approval` (`merge_gate`,
 /// #4381) and `accepted-tests` (`reply`) write it (#4312).

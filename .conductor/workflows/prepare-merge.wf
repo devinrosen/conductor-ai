@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.15.0
+// Generated from template: prepare-merge v1.16.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -522,10 +522,11 @@ workflow prepare-merge {
     // conditions have no `or`, and writes the prompt: the changed pipeline files, the tests, and
     // each criterion with what to check. It reads the tests from the last check-pr-ready result in
     // PRIOR_CONTEXTS. DEVICE_ON_BASE_NOTE adds a line when the device suites were left to the base
-    // branch (#4492).
+    // branch (#4492). EARLIER_SIGNED_OFF_SHA and EARLIER_SIGNED_OFF_RUN name an earlier run's
+    // sign-off of the withheld review that still covers the head, which isn't asked for again (#4649).
     script merge-gate {
       run = ".conductor/scripts/merge-gate"
-      env = { PRIOR_CONTEXTS = "{{prior_contexts}}" CONFIRM = "{{confirm}}" PR_NUMBER = "{{pr_number}}" PR_URL = "{{pr_url}}" HEAD_SHA = "{{head_sha}}" REVIEW_WITHHELD = "{{review_withheld}}" WITHHELD_FILES = "{{withheld_files}}" DEVICE_ON_BASE_NOTE = "{{device_on_base_note}}" }
+      env = { PRIOR_CONTEXTS = "{{prior_contexts}}" CONFIRM = "{{confirm}}" PR_NUMBER = "{{pr_number}}" PR_URL = "{{pr_url}}" HEAD_SHA = "{{head_sha}}" REVIEW_WITHHELD = "{{review_withheld}}" WITHHELD_FILES = "{{withheld_files}}" EARLIER_SIGNED_OFF_SHA = "{{earlier_signed_off_sha}}" EARLIER_SIGNED_OFF_RUN = "{{earlier_signed_off_run}}" BASE_BRANCH = "{{base_branch}}" DEVICE_ON_BASE_NOTE = "{{device_on_base_note}}" }
     }
 
     if merge-gate.ask_person {
@@ -563,7 +564,7 @@ workflow prepare-merge {
     script record-prepared {
       run = ".conductor/scripts/record-prepared"
       as  = "reviewer"
-      env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" LINKED_ISSUES = "{{linked_issues}}" REQUIRED_CHECKS = "{{required_checks}}" REVIEW_WITHHELD = "{{review_withheld}}" SIGNED_OFF_SHA = "{{signed_off_sha}}" ACCEPTED_FINDINGS_SHA = "{{accepted_findings_sha}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_PERSON = "{{asked_person}}" PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+      env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" LINKED_ISSUES = "{{linked_issues}}" REQUIRED_CHECKS = "{{required_checks}}" REVIEW_WITHHELD = "{{review_withheld}}" SIGNED_OFF_SHA = "{{signed_off_sha}}" EARLIER_SIGNED_OFF_SHA = "{{earlier_signed_off_sha}}" EARLIER_SIGNED_OFF_RUN = "{{earlier_signed_off_run}}" ACCEPTED_FINDINGS_SHA = "{{accepted_findings_sha}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_PERSON = "{{asked_person}}" PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
     }
   }
 }

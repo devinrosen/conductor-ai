@@ -28,7 +28,11 @@
 #
 # Env vars: PR_NUMBER, HEAD_SHA, BASE_BRANCH, LINKED_ISSUES, REQUIRED_CHECKS (check-pr-ready's),
 # REVIEW_WITHHELD (check-pr-ready's), SIGNED_OFF_SHA (record-gate-answer's, empty without a
-# sign-off), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
+# sign-off), EARLIER_SIGNED_OFF_SHA and EARLIER_SIGNED_OFF_RUN (check-pr-ready's earlier_signed_off_sha
+# and earlier_signed_off_run, #4649: an earlier prepare-merge run's sign-off of the withheld review
+# that covers the head; without SIGNED_OFF_SHA and with REVIEW_WITHHELD=true, a valid one is recorded
+# as signed_off_sha, so merge-prepared and squash-merge check it as any sign-off, and the line says
+# `sign-off: yes (given at <sha>, run <run>)`), ACCEPTED_FINDINGS_SHA (record-gate-answer's, empty when the gate didn't ask about
 # sign-off findings), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
 # DRY_RUN (print the section instead of posting it). PRIOR_CONTEXTS may arrive as PRIOR_CONTEXTS_FILE
 # instead, a file holding it, when it is too large for the environment (#4413). An unfilled `{{...}}` reads as empty.
@@ -62,7 +66,7 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read, so the verification report can't be recorded"
 for v in BASE_BRANCH LINKED_ISSUES REQUIRED_CHECKS REVIEW_WITHHELD SIGNED_OFF_SHA ACCEPTED_FINDINGS_SHA ACCEPTED_UNVERIFIED \
-  ASKED_PERSON PRIOR_CONTEXTS WORKFLOW_RUN_ID DRY_RUN; do
+  ASKED_PERSON PRIOR_CONTEXTS WORKFLOW_RUN_ID DRY_RUN EARLIER_SIGNED_OFF_SHA EARLIER_SIGNED_OFF_RUN; do
   case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac
 done
 
@@ -74,6 +78,13 @@ case "${ASKED_PERSON:=false}" in true | false) ;; *) fail "ASKED_PERSON must be 
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit SHA: '${SIGNED_OFF_SHA}'"
 [[ "${ACCEPTED_FINDINGS_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "ACCEPTED_FINDINGS_SHA is not a commit SHA: '${ACCEPTED_FINDINGS_SHA}'"
 [ -n "${ACCEPTED_UNVERIFIED}" ] || ACCEPTED_UNVERIFIED="[]"
+# An earlier run's sign-off (header); one that isn't a commit and a run counts as none.
+SIGNED_HOW=""
+if [ -z "${SIGNED_OFF_SHA}" ] && [ "${REVIEW_WITHHELD}" = "true" ] && [[ "${EARLIER_SIGNED_OFF_SHA}" =~ ^[0-9a-f]{40}$ ]] \
+  && [[ "${EARLIER_SIGNED_OFF_RUN}" =~ ^[0-9A-Za-z_-]+$ ]]; then
+  SIGNED_OFF_SHA="${EARLIER_SIGNED_OFF_SHA}"
+  SIGNED_HOW=" (given at ${SIGNED_OFF_SHA:0:7}, run ${EARLIER_SIGNED_OFF_RUN})"
+fi
 jq -e 'type == "array"' <<< "${ACCEPTED_UNVERIFIED}" >/dev/null 2>&1 \
   || fail "ACCEPTED_UNVERIFIED is not a JSON array, so what was accepted unverified can't be recorded: ${ACCEPTED_UNVERIFIED:0:200}"
 
@@ -133,7 +144,7 @@ PASSED=$(jq -r '[.criteria[] | select(.status == "pass")] | length' <<< "${EVIDE
 PERSON=$(jq -r '[.criteria[] | select(.status == "needs_person")] | length' <<< "${EVIDENCE}")
 ACCEPTED=$(jq -r '.accepted_unverified | length' <<< "${EVIDENCE}")
 SIGNED="no"
-[ -z "${SIGNED_OFF_SHA}" ] || SIGNED="yes"
+[ -z "${SIGNED_OFF_SHA}" ] || SIGNED="yes${SIGNED_HOW}"
 LINE="Verified at \`${HEAD_SHA:0:7}\` against \`${BASE_BRANCH}\` \`${PREPARED_BASE:0:7}\`${WORKFLOW_RUN_ID:+ by run \`${WORKFLOW_RUN_ID}\`}: ${PASSED} criteria pass, ${PERSON} need a person"
 [ "${ASKED_PERSON}" = "true" ] && LINE="${LINE} (accepted at the gate)"
 [ "${ACCEPTED}" -eq 0 ] || LINE="${LINE}, ${ACCEPTED} accepted unverified"
