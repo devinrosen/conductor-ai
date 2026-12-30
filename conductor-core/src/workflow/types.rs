@@ -233,6 +233,134 @@ fn serialize_api_run<S: serde::Serializer>(
     ApiWorkflowRun::from(run).serialize(serializer)
 }
 
+/// The longest input value, in characters (not bytes), that a run list sends in `inputs` (#4496).
+pub const LISTED_INPUT_MAX_CHARS: usize = 1000;
+
+/// A workflow run as a run list shows it: without `definition_snapshot`, and without the inputs
+/// longer than 1,000 characters, which `inputs_left_out` names. `GET /api/workflows/runs/{id}`
+/// has both in full.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = ListedWorkflowRun))]
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiListedWorkflowRun {
+    pub id: String,
+    pub workflow_name: String,
+    pub parent_run_id: String,
+    pub status: WorkflowRunStatus,
+    pub dry_run: bool,
+    pub trigger: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub result_summary: Option<String>,
+    /// Why the run failed, or, for a `stopped` run, the reason it stopped.
+    pub error: Option<String>,
+    /// Every input of at most 1,000 characters; the longer ones are named in `inputs_left_out`.
+    pub inputs: HashMap<String, String>,
+    /// The names of the inputs left out of `inputs` because they are longer than 1,000
+    /// characters, sorted. Empty when none was. `GET /api/workflows/runs/{id}` has them.
+    pub inputs_left_out: Vec<String>,
+    pub parent_workflow_run_id: Option<String>,
+    pub iteration: i64,
+    pub blocked_on: Option<BlockedOn>,
+    pub workflow_title: Option<String>,
+    pub total_duration_ms: Option<i64>,
+    pub dismissed: bool,
+}
+
+impl From<&WorkflowRun> for ApiListedWorkflowRun {
+    fn from(run: &WorkflowRun) -> Self {
+        let (long, short): (Vec<_>, Vec<_>) = run
+            .inputs
+            .iter()
+            .partition(|(_, value)| value.chars().count() > LISTED_INPUT_MAX_CHARS);
+        let inputs = short
+            .into_iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let mut inputs_left_out: Vec<String> =
+            long.into_iter().map(|(name, _)| name.clone()).collect();
+        inputs_left_out.sort();
+        Self {
+            id: run.id.clone(),
+            workflow_name: run.workflow_name.clone(),
+            parent_run_id: run.parent_run_id.clone(),
+            status: run.status.clone(),
+            dry_run: run.dry_run,
+            trigger: run.trigger.clone(),
+            started_at: run.started_at.clone(),
+            ended_at: run.ended_at.clone(),
+            result_summary: run.result_summary.clone(),
+            error: run.error.clone(),
+            inputs,
+            inputs_left_out,
+            parent_workflow_run_id: run.parent_workflow_run_id.clone(),
+            iteration: run.iteration,
+            blocked_on: run.waiting_on.as_ref().and_then(BlockedOn::from_waiting_on),
+            workflow_title: run.workflow_title.clone(),
+            total_duration_ms: run.total_duration_ms,
+            dismissed: run.dismissed,
+        }
+    }
+}
+
+// The conductor fields and skip rules repeat `ConductorWorkflowRun`'s; the test
+// `listed_run_has_the_keys_of_a_run_less_the_left_out_ones` fails when they drift apart.
+/// A workflow run as `GET /api/workflows/runs` lists it, with its conductor metadata. It leaves
+/// out `definition_snapshot` and the inputs longer than 1,000 characters, which it names in
+/// `inputs_left_out`. `GET /api/workflows/runs/{id}` has both in full.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct ListedConductorWorkflowRun {
+    #[serde(flatten)]
+    pub run: ApiListedWorkflowRun,
+    pub worktree_id: Option<String>,
+    pub ticket_id: Option<String>,
+    pub repo_id: Option<String>,
+    pub target_label: Option<String>,
+    pub default_bot_name: Option<String>,
+    /// Set on a run that failed on a Claude usage limit and can resume later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitState>,
+    /// Set on a run that ended on purpose, as on `GET /api/workflows/runs/{id}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// Set on a `stopped` run that a recipe or script refused on purpose, as on
+    /// `GET /api/workflows/runs/{id}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<RunRefusal>,
+    #[serde(flatten)]
+    pub figures: RunFigures,
+    #[serde(flatten)]
+    pub waits_so_far: RunWaitsSoFar,
+}
+
+impl From<&ConductorWorkflowRun> for ListedConductorWorkflowRun {
+    fn from(run: &ConductorWorkflowRun) -> Self {
+        Self {
+            run: ApiListedWorkflowRun::from(&run.run),
+            worktree_id: run.worktree_id.clone(),
+            ticket_id: run.ticket_id.clone(),
+            repo_id: run.repo_id.clone(),
+            target_label: run.target_label.clone(),
+            default_bot_name: run.default_bot_name.clone(),
+            usage_limit: run.usage_limit.clone(),
+            stop_reason: run.stop_reason.clone(),
+            refused: run.refused.clone(),
+            figures: run.figures.clone(),
+            waits_so_far: run.waits_so_far.clone(),
+        }
+    }
+}
+
+/// Serializes a [`ConductorWorkflowRun`] as a run list shows it: as a
+/// [`ListedConductorWorkflowRun`]. For `#[serde(serialize_with)]` on a list's run field.
+pub fn serialize_listed_conductor_run<S: serde::Serializer>(
+    run: &ConductorWorkflowRun,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    ListedConductorWorkflowRun::from(run).serialize(serializer)
+}
+
 /// The one definition of "ended badly or on purpose" for a run or step status: `failed` or
 /// `stopped`. Surfaces that show a cause (failure chains, stop reasons, the TUI) ask this
 /// instead of spelling the pair out, so a new status is added in one place (#3747).
@@ -674,5 +802,122 @@ mod tests {
             since: "2026-01-01T00:00:00Z".into(),
         };
         assert_eq!(BlockedOn::from_waiting_on(&resource), None);
+    }
+
+    fn run_with_inputs(inputs: &[(&str, String)]) -> WorkflowRun {
+        WorkflowRun {
+            id: "run-1".into(),
+            workflow_name: "wf".into(),
+            parent_run_id: "parent".into(),
+            status: WorkflowRunStatus::Completed,
+            dry_run: false,
+            trigger: "manual".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ended_at: Some("2026-01-01T00:01:00Z".into()),
+            result_summary: Some("done".into()),
+            error: Some("none".into()),
+            definition_snapshot: Some("{}".into()),
+            inputs: inputs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
+            parent_workflow_run_id: Some("parent-run".into()),
+            iteration: 0,
+            waiting_on: None,
+            workflow_title: Some("Title".into()),
+            total_duration_ms: Some(60_000),
+            dismissed: false,
+            pause: None,
+            extensions: Default::default(),
+            owner_token: None,
+            lease_until: None,
+            generation: 0,
+        }
+    }
+
+    fn listed(inputs: &[(&str, String)]) -> Value {
+        serde_json::to_value(ApiListedWorkflowRun::from(&run_with_inputs(inputs))).unwrap()
+    }
+
+    #[test]
+    fn listed_run_keeps_1000_characters_and_leaves_out_1001() {
+        let v = listed(&[
+            ("a", "x".repeat(1000)),
+            ("b", "x".repeat(1001)),
+            ("short", "hi".into()),
+        ]);
+        assert_eq!(v["inputs"], json!({"a": "x".repeat(1000), "short": "hi"}));
+        assert_eq!(v["inputs_left_out"], json!(["b"]));
+        assert!(v.get("definition_snapshot").is_none(), "{v}");
+    }
+
+    #[test]
+    fn listed_run_counts_characters_not_bytes() {
+        // 1,000 `é` are 2,000 bytes and stay; 1,001 are left out.
+        let v = listed(&[("e", "é".repeat(1000)), ("f", "é".repeat(1001))]);
+        assert_eq!(v["inputs"], json!({"e": "é".repeat(1000)}));
+        assert_eq!(v["inputs_left_out"], json!(["f"]));
+    }
+
+    #[test]
+    fn listed_run_names_the_left_out_inputs_sorted() {
+        let long = "x".repeat(LISTED_INPUT_MAX_CHARS + 1);
+        let v = listed(&[
+            ("ticket_raw_json", long.clone()),
+            ("a_body", long.clone()),
+            ("ticket_body", long),
+        ]);
+        assert_eq!(
+            v["inputs_left_out"],
+            json!(["a_body", "ticket_body", "ticket_raw_json"])
+        );
+        assert_eq!(v["inputs"], json!({}));
+    }
+
+    #[test]
+    fn listed_run_without_a_long_value_leaves_out_nothing() {
+        assert_eq!(listed(&[("a", "1".into())])["inputs_left_out"], json!([]));
+        assert_eq!(listed(&[])["inputs_left_out"], json!([]));
+    }
+
+    fn keys(v: &Value) -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// The listed run repeats `ConductorWorkflowRun`'s fields: a field added there and not to
+    /// the list fails here.
+    #[test]
+    fn listed_run_has_the_keys_of_a_run_less_the_left_out_ones() {
+        let run = ConductorWorkflowRun {
+            run: run_with_inputs(&[("a", "1".into())]),
+            worktree_id: Some("wt".into()),
+            ticket_id: Some("t".into()),
+            repo_id: Some("r".into()),
+            target_label: Some("label".into()),
+            default_bot_name: Some("bot".into()),
+            usage_limit: Some(UsageLimitState {
+                resume_after: "2026-01-01T00:00:00Z".into(),
+                waiter_pid: Some(1),
+                auto_resumes: 0,
+            }),
+            stop_reason: Some("stop".into()),
+            refused: Some(RunRefusal {
+                reason: "no".into(),
+            }),
+            figures: RunFigures::default(),
+            waits_so_far: RunWaitsSoFar::default(),
+        };
+        let full = serde_json::to_value(&run).unwrap();
+        let mut listed = serde_json::Serializer::new(Vec::new());
+        serialize_listed_conductor_run(&run, &mut listed).unwrap();
+        let listed: Value = serde_json::from_slice(&listed.into_inner()).unwrap();
+
+        let mut expected = keys(&full);
+        assert!(expected.remove("definition_snapshot"));
+        expected.insert("inputs_left_out".into());
+        assert_eq!(keys(&listed), expected);
+        for key in ["usage_limit", "stop_reason", "refused", "worktree_id"] {
+            assert_eq!(listed[key], full[key], "{key}");
+        }
     }
 }

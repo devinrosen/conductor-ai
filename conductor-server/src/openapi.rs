@@ -17,8 +17,9 @@ use conductor_core::queue::watch::WatchModeStatus;
 use conductor_core::queue::QueueStatusItem;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, RunRefusal, RunWaitsSoFar,
-    UsageLimitState, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
+    ApiListedWorkflowRun, ApiWorkflowRun, BlockedOn, ConductorWorkflowRun,
+    ListedConductorWorkflowRun, RunFigures, RunRefusal, RunWaitsSoFar, UsageLimitState,
+    WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
@@ -145,6 +146,9 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
         ConductorWorkflowRun,
         // Named `WorkflowRun`: runkon 0.15's shape, with `blocked_on` (#3982).
         ApiWorkflowRun,
+        // A run as the run list shows it (#4496). Named `ListedWorkflowRun`.
+        ListedConductorWorkflowRun,
+        ApiListedWorkflowRun,
         WorkflowRunStatus,
         BlockedOn,
         UsageLimitState,
@@ -1765,6 +1769,36 @@ mod tests {
             let text = schemas[schema].to_string();
             assert!(text.contains("\"wait\""), "{schema} has no wait: {text}");
         }
+    }
+
+    /// The run list's runs have no definition and name the inputs left out; the detail's run
+    /// keeps its definition (#4496).
+    #[test]
+    fn listed_run_schema_leaves_out_the_definition() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let response = schemas["WorkflowRunResponse"].to_string();
+        assert!(
+            response.contains("#/components/schemas/ListedConductorWorkflowRun"),
+            "{response}"
+        );
+        assert!(
+            !response.contains("#/components/schemas/ConductorWorkflowRun\""),
+            "{response}"
+        );
+        let listed = schemas["ListedConductorWorkflowRun"].to_string();
+        assert!(
+            listed.contains("#/components/schemas/ListedWorkflowRun"),
+            "{listed}"
+        );
+        assert!(!listed.contains("#/components/schemas/WorkflowRun\""), "{listed}");
+        let properties = &schemas["ListedWorkflowRun"]["properties"];
+        assert!(properties.get("inputs_left_out").is_some(), "{properties}");
+        assert!(properties.get("inputs").is_some(), "{properties}");
+        assert!(properties.get("definition_snapshot").is_none(), "{properties}");
+        let full = &schemas["WorkflowRun"]["properties"];
+        assert!(full.get("definition_snapshot").is_some(), "{full}");
+        assert!(full.get("inputs_left_out").is_none(), "{full}");
     }
 
     #[test]

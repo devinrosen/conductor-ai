@@ -202,7 +202,13 @@ fn answer_keys<'a>(
 /// Preserves the exact JSON shape clients expect (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct WorkflowRunResponse {
-    #[serde(flatten)]
+    // The run keeps its full type, so `total_steps` and `max_iterations` can be computed from
+    // its definition; only its serialization leaves out what a list doesn't show (#4496).
+    #[serde(
+        flatten,
+        serialize_with = "conductor_core::workflow::serialize_listed_conductor_run"
+    )]
+    #[schema(value_type = conductor_core::workflow::ListedConductorWorkflowRun)]
     run: ConductorWorkflowRun,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active_steps: Vec<ActiveStep>,
@@ -210,7 +216,8 @@ pub struct WorkflowRunResponse {
     repo_slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worktree_slug: Option<String>,
-    /// Total number of steps in the workflow definition (from definition_snapshot).
+    /// Total number of steps in the workflow definition, which the server reads from the run's
+    /// definition. The list doesn't send the definition itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     total_steps: Option<usize>,
     /// Position of the current (or last completed/failed) step (1-indexed).
@@ -471,10 +478,14 @@ fn applied_filters_header(
     )])
 }
 
-const DEFAULT_RUNS_LIMIT: usize = 50;
-const MAX_RUNS_LIMIT: usize = 500;
+/// The number of runs a run list answers when it isn't given a `limit`.
+pub(crate) const DEFAULT_RUNS_LIMIT: usize = 50;
+/// The most runs a run list answers, whatever its `limit`.
+pub(crate) const MAX_RUNS_LIMIT: usize = 500;
 
-fn effective_runs_limit(limit: Option<usize>) -> usize {
+/// A run list's `limit`: [`DEFAULT_RUNS_LIMIT`] when none is given, otherwise clamped to
+/// 1..=[`MAX_RUNS_LIMIT`].
+pub(crate) fn effective_runs_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_RUNS_LIMIT).clamp(1, MAX_RUNS_LIMIT)
 }
 
@@ -513,6 +524,9 @@ fn default_include_inactive(
 ///
 /// Without a `status`, only runs that are running, waiting or pending are listed, or with
 /// `min_percentile` only those that completed, failed or stopped.
+///
+/// Each run leaves out `definition_snapshot`, and the inputs longer than 1,000 characters,
+/// which it names in `inputs_left_out`. `GET /api/workflows/runs/{id}` has both in full.
 pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
