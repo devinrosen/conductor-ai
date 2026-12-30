@@ -22,7 +22,11 @@ impl Central {
         let year = utc.date().year();
         let starts = nth_sunday(year, 3, 2).and_hms_opt(8, 0, 0).unwrap();
         let ends = nth_sunday(year, 11, 1).and_hms_opt(7, 0, 0).unwrap();
-        let secs = if starts <= *utc && *utc < ends { CDT } else { CST };
+        let secs = if starts <= *utc && *utc < ends {
+            CDT
+        } else {
+            CST
+        };
         FixedOffset::east_opt(secs).unwrap()
     }
 }
@@ -138,7 +142,15 @@ fn insert(conn: &Connection, row: Row<'_>) {
 }
 
 fn flow_at(conn: &Connection, weeks: usize, now: DateTime<Utc>) -> RepoFlow {
-    let flow = ticket_flow(conn, &Config::default(), Some("alpha"), weeks, now, &Central).unwrap();
+    let flow = ticket_flow(
+        conn,
+        &Config::default(),
+        Some("alpha"),
+        weeks,
+        now,
+        &Central,
+    )
+    .unwrap();
     assert_eq!(flow.repos.len(), 1);
     flow.repos.into_iter().next().unwrap()
 }
@@ -226,9 +238,19 @@ fn tickets_over_a_weeks_end_and_a_change_of_clocks_count_in_their_week() {
 
     let flow = flow_at(&conn, 52, now());
 
-    assert_eq!(flow.weeks.len(), 53, "the week still going and 52 finished weeks");
-    assert_eq!(week(&flow, "2026-12-21T00:00:00-06:00").filed, counts(1, 0, 0, 0));
-    assert_eq!(week(&flow, "2026-12-28T00:00:00-06:00").filed, counts(1, 0, 0, 0));
+    assert_eq!(
+        flow.weeks.len(),
+        53,
+        "the week still going and 52 finished weeks"
+    );
+    assert_eq!(
+        week(&flow, "2026-12-21T00:00:00-06:00").filed,
+        counts(1, 0, 0, 0)
+    );
+    assert_eq!(
+        week(&flow, "2026-12-28T00:00:00-06:00").filed,
+        counts(1, 0, 0, 0)
+    );
     let before_nov = week(&flow, "2026-10-26T00:00:00-05:00");
     assert_eq!(before_nov.ends_at, "2026-11-02T00:00:00-06:00");
     assert_eq!(before_nov.filed, counts(1, 0, 0, 0));
@@ -241,7 +263,10 @@ fn tickets_over_a_weeks_end_and_a_change_of_clocks_count_in_their_week() {
     let before_mar = week(&flow, "2026-03-02T00:00:00-06:00");
     assert_eq!(before_mar.ends_at, "2026-03-09T00:00:00-05:00");
     assert_eq!(before_mar.filed, counts(1, 0, 0, 0));
-    assert_eq!(week(&flow, "2026-03-09T00:00:00-05:00").filed, counts(1, 0, 0, 0));
+    assert_eq!(
+        week(&flow, "2026-03-09T00:00:00-05:00").filed,
+        counts(1, 0, 0, 0)
+    );
     let filed: usize = flow.weeks.iter().map(|w| w.filed.total()).sum();
     assert_eq!(filed, 6, "each ticket in one week");
 }
@@ -297,7 +322,11 @@ fn a_week_that_begins_before_counting_starts_is_left_out() {
     let starts: Vec<&str> = flow.weeks.iter().map(|w| w.starts_at.as_str()).collect();
     assert_eq!(
         starts,
-        vec!["2026-12-28T00:00:00-06:00", "2026-12-21T00:00:00-06:00", "2026-12-14T00:00:00-06:00"],
+        vec![
+            "2026-12-28T00:00:00-06:00",
+            "2026-12-21T00:00:00-06:00",
+            "2026-12-14T00:00:00-06:00"
+        ],
         "fewer weeks than asked for, and none shown as 0 before counting starts"
     );
     let filed: usize = flow.weeks.iter().map(|w| w.filed.total()).sum();
@@ -366,7 +395,11 @@ fn pace_leaves_out_what_was_filed_or_closed_today() {
     // 7 filed in the 14 days, 2 closed: 0.5 and 0.142… a day. 10 open / 0.142… = 70 days.
     assert_eq!(pace.filed_per_day, 0.5);
     assert_eq!(pace.closed_per_day, 0.1);
-    assert_eq!(pace.days_left, Some(70.0), "from closed_per_day before it is rounded");
+    assert_eq!(
+        pace.days_left,
+        Some(70.0),
+        "from closed_per_day before it is rounded"
+    );
 }
 
 #[test]

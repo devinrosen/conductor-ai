@@ -89,7 +89,10 @@ mod tests {
     #[test]
     fn a_ticket_with_both_bug_and_enhancement_is_a_bug() {
         assert_eq!(github(&["enhancement", "bug"]), Some(TicketKind::Bug));
-        assert_eq!(github(&["documentation", "enhancement"]), Some(TicketKind::Feature));
+        assert_eq!(
+            github(&["documentation", "enhancement"]),
+            Some(TicketKind::Feature)
+        );
     }
 
     #[test]

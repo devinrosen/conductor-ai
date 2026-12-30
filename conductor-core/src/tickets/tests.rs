@@ -3953,20 +3953,33 @@ mod closed_reads {
     }
 
     fn flow(conn: &Connection) -> RepoFlow {
-        let mut flow =
-            ticket_flow(conn, &Config::default(), Some("test-repo"), 8, Utc::now(), &Utc).unwrap();
+        let mut flow = ticket_flow(
+            conn,
+            &Config::default(),
+            Some("test-repo"),
+            8,
+            Utc::now(),
+            &Utc,
+        )
+        .unwrap();
         flow.repos.remove(0)
     }
 
     fn done(flow: &RepoFlow) -> usize {
-        flow.weeks.iter().map(|w| w.done.bug + w.done.feature + w.done.upkeep + w.done.none).sum()
+        flow.weeks
+            .iter()
+            .map(|w| w.done.bug + w.done.feature + w.done.upkeep + w.done.none)
+            .sum()
     }
 
     fn not_planned(flow: &RepoFlow) -> usize {
         flow.weeks
             .iter()
             .map(|w| {
-                w.not_planned.bug + w.not_planned.feature + w.not_planned.upkeep + w.not_planned.none
+                w.not_planned.bug
+                    + w.not_planned.feature
+                    + w.not_planned.upkeep
+                    + w.not_planned.none
             })
             .sum()
     }
@@ -3999,7 +4012,13 @@ mod closed_reads {
             .with_tickets(GH, &["1"])
             .with_closed_page(
                 GH,
-                vec![closed_issue_node(2, &ago(5), &closed_at, Some("COMPLETED"), &["bug"])],
+                vec![closed_issue_node(
+                    2,
+                    &ago(5),
+                    &closed_at,
+                    Some("COMPLETED"),
+                    &["bug"],
+                )],
             );
         sync(&conn, &fetch);
 
@@ -4010,13 +4029,21 @@ mod closed_reads {
         );
         assert_eq!(
             stored(&conn, "2"),
-            Some(("closed".to_string(), Some(closed_at.clone()), Some("done".to_string())))
+            Some((
+                "closed".to_string(),
+                Some(closed_at.clone()),
+                Some("done".to_string())
+            ))
         );
         let flow = flow(&conn);
         assert_eq!(done(&flow), 1);
         assert_eq!(done_in_week_of(&flow, &closed_at), 1);
         assert_eq!(flow.weeks.iter().map(|w| w.filed.bug).sum::<usize>(), 1);
-        assert_eq!(reads(&conn).unwrap().0, counting_from, "counting start never moves");
+        assert_eq!(
+            reads(&conn).unwrap().0,
+            counting_from,
+            "counting start never moves"
+        );
     }
 
     #[test]
@@ -4045,7 +4072,13 @@ mod closed_reads {
             &conn,
             &StubTicketFetch::default().with_closed_page(
                 GH,
-                vec![closed_issue_node(3, &ago(30), &first_close, Some("COMPLETED"), &[])],
+                vec![closed_issue_node(
+                    3,
+                    &ago(30),
+                    &first_close,
+                    Some("COMPLETED"),
+                    &[],
+                )],
             ),
         );
         // Reopened and closed again before the next sync: the read gives it once, with its
@@ -4055,7 +4088,13 @@ mod closed_reads {
             &conn,
             &StubTicketFetch::default().with_closed_page(
                 GH,
-                vec![closed_issue_node(3, &ago(30), &last_close, Some("COMPLETED"), &[])],
+                vec![closed_issue_node(
+                    3,
+                    &ago(30),
+                    &last_close,
+                    Some("COMPLETED"),
+                    &[],
+                )],
             ),
         );
 
@@ -4081,7 +4120,13 @@ mod closed_reads {
             &conn,
             &StubTicketFetch::default().with_closed_page(
                 GH,
-                vec![closed_issue_node(4, &ago(10), &ago(3), Some("NOT_PLANNED"), &["bug"])],
+                vec![closed_issue_node(
+                    4,
+                    &ago(10),
+                    &ago(3),
+                    Some("NOT_PLANNED"),
+                    &["bug"],
+                )],
             ),
         );
         assert_eq!(not_planned(&flow(&conn)), 1);
@@ -4133,7 +4178,13 @@ mod closed_reads {
             )
             .with_closed_page(
                 GH,
-                vec![closed_issue_node(12, &ago(10), &ago(3), Some("COMPLETED"), &[])],
+                vec![closed_issue_node(
+                    12,
+                    &ago(10),
+                    &ago(3),
+                    Some("COMPLETED"),
+                    &[],
+                )],
             );
         sync(&conn, &fetch);
         assert_eq!(fetch.closed_pages_read(), 2);
@@ -4153,19 +4204,31 @@ mod closed_reads {
             .with_tickets(GH, &["1"])
             .with_closed_page(
                 GH,
-                vec![closed_issue_node(20, &ago(10), &ago(4), Some("COMPLETED"), &[])],
+                vec![closed_issue_node(
+                    20,
+                    &ago(10),
+                    &ago(4),
+                    Some("COMPLETED"),
+                    &[],
+                )],
             )
             .failing_closed_page(GH, "page 2 broke");
         let synced = sync(&conn, &fetch);
         assert_eq!(fetch.closed_pages_read(), 2);
         let warnings = &synced[0].result.as_ref().unwrap().warnings;
         assert!(
-            warnings.iter().any(|w| w.contains("reading the closed issues failed")
-                && w.contains("page 2 broke")),
+            warnings
+                .iter()
+                .any(|w| w.contains("reading the closed issues failed")
+                    && w.contains("page 2 broke")),
             "{warnings:?}"
         );
         assert_eq!(stored(&conn, "20"), None);
-        assert_eq!(stored(&conn, "1").unwrap().0, "open", "the open sync stands");
+        assert_eq!(
+            stored(&conn, "1").unwrap().0,
+            "open",
+            "the open sync stands"
+        );
         assert_eq!(reads(&conn), None);
         assert_eq!(flow(&conn).synced_at, None);
 

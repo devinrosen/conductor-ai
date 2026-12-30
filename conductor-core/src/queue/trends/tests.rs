@@ -911,7 +911,10 @@ fn each_ticket_has_the_kind_of_its_labels_as_they_are_now() {
     let computed_before = computed();
     let again = alpha(&conn);
     assert_eq!(computed(), computed_before, "from the cache");
-    assert_eq!(again.milestones[0].tickets[1].kind, Some(TicketKind::Feature));
+    assert_eq!(
+        again.milestones[0].tickets[1].kind,
+        Some(TicketKind::Feature)
+    );
 }
 
 #[test]

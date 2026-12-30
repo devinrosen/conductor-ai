@@ -7,6 +7,8 @@ mod syncer;
 mod umbrella;
 mod unresolved;
 
+pub use flow::{ticket_flow, FlowWeek, KindCounts, Pace, RepoFlow, TicketFlow};
+pub use kind::{kind_of, TicketKind};
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub use sync_all::{
     sync_all_repos, sync_all_repos_with, sync_repo, sync_repo_sources, sync_repos,
@@ -16,8 +18,6 @@ pub use sync_all::{
 pub(crate) use syncer::{
     build_part_index, find_other_repo_by_remote, find_repo_by_remote, spec_in_repo, PartIndex,
 };
-pub use flow::{ticket_flow, FlowWeek, KindCounts, Pace, RepoFlow, TicketFlow};
-pub use kind::{kind_of, TicketKind};
 pub use syncer::{no_ticket_in_repo_error, split_ticket_spec, TicketSyncer};
 pub(crate) use umbrella::umbrella_numbers;
 pub use umbrella::umbrella_parts;

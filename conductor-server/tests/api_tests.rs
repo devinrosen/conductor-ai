@@ -1918,7 +1918,8 @@ fn days_ago(days: i64) -> String {
 /// an hour ago.
 fn seed_closed_read(conn: &Connection, repo_id: &str) {
     let now = chrono::Utc::now();
-    let at = |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let at =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     conn.execute(
         "INSERT INTO ticket_closed_reads (repo_id, counting_from, read_at) VALUES (?1, ?2, ?3)",
         rusqlite::params![
@@ -1979,12 +1980,33 @@ async fn route_ticket_flow_gives_each_repos_open_pace_and_weeks() {
         seed_closed_read(conn, "r1");
         let filed = days_ago(4);
         seed_flow_ticket(conn, "r1", "1", r#"["bug"]"#, Some(filed.as_str()), None);
-        seed_flow_ticket(conn, "r1", "2", r#"["enhancement"]"#, Some(filed.as_str()), None);
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "2",
+            r#"["enhancement"]"#,
+            Some(filed.as_str()),
+            None,
+        );
         seed_flow_ticket(conn, "r1", "3", "[]", None, None);
         let done = days_ago(3);
-        seed_flow_ticket(conn, "r1", "4", r#"["enhancement"]"#, None, Some((done.as_str(), "done")));
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "4",
+            r#"["enhancement"]"#,
+            None,
+            Some((done.as_str(), "done")),
+        );
         let dropped = days_ago(5);
-        seed_flow_ticket(conn, "r1", "5", r#"["bug"]"#, None, Some((dropped.as_str(), "not_planned")));
+        seed_flow_ticket(
+            conn,
+            "r1",
+            "5",
+            r#"["bug"]"#,
+            None,
+            Some((dropped.as_str(), "not_planned")),
+        );
     })
     .await;
     let url = |query: &str| format!("{}/api/tickets/flow?{query}", server.base);
@@ -1995,7 +2017,10 @@ async fn route_ticket_flow_gives_each_repos_open_pace_and_weeks() {
     assert_eq!(body["repos"].as_array().unwrap().len(), 1);
     assert_eq!(repo["repo"], "alpha");
     let synced_at = repo["synced_at"].as_str().expect("synced_at is a time");
-    assert!(chrono::DateTime::parse_from_rfc3339(synced_at).is_ok(), "{synced_at}");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(synced_at).is_ok(),
+        "{synced_at}"
+    );
     assert_eq!(
         repo["open"],
         json!({ "bug": 1, "feature": 1, "upkeep": 0, "none": 1 })
@@ -2006,7 +2031,11 @@ async fn route_ticket_flow_gives_each_repos_open_pace_and_weeks() {
         json!({ "days": 14, "filed_per_day": 0.1, "closed_per_day": 0.1, "days_left": 21.0 })
     );
     let weeks = &repo["weeks"];
-    assert_eq!(weeks.as_array().unwrap().len(), 9, "the week still going and 8 more");
+    assert_eq!(
+        weeks.as_array().unwrap().len(),
+        9,
+        "the week still going and 8 more"
+    );
     for w in weeks.as_array().unwrap() {
         for field in ["starts_at", "ends_at"] {
             let at = w[field].as_str().unwrap();
@@ -2118,10 +2147,11 @@ async fn route_queue_trends_gives_each_ticket_its_kind() {
         .unwrap();
     })
     .await;
-    let (status, body) =
-        get_json(format!("{}/api/queue/trends?repo=alpha", server.base)).await;
+    let (status, body) = get_json(format!("{}/api/queue/trends?repo=alpha", server.base)).await;
     assert_eq!(status, 200, "{body}");
-    let tickets = body["repos"][0]["milestones"][0]["tickets"].as_array().unwrap();
+    let tickets = body["repos"][0]["milestones"][0]["tickets"]
+        .as_array()
+        .unwrap();
     let kinds: Vec<(&str, &Value)> = tickets
         .iter()
         .map(|t| (t["ticket"].as_str().unwrap(), &t["kind"]))

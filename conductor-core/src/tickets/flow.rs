@@ -318,7 +318,11 @@ fn counted_tickets(conn: &Connection, repo_id: &str) -> Result<Vec<Counted>> {
             Some("not_planned") => Some(Closed::NotPlanned),
             _ => None,
         };
-        let closed = match (is_closed, closed_at.as_deref().and_then(parse_time), closed_as) {
+        let closed = match (
+            is_closed,
+            closed_at.as_deref().and_then(parse_time),
+            closed_as,
+        ) {
             (true, Some(at), Some(how)) => Some((at, how)),
             _ => None,
         };
