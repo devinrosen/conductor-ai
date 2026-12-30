@@ -8414,8 +8414,8 @@ resolved_case .conductor/agents/review-bar.md both
 ws_conductor
 ws_approve "$signed"
 run_ws
-ws_asks "the merge of release/0.22.2 ("
 assert_stderr_contains "changed review-pipeline files by hand (.conductor/agents/review-bar.md)"
+ws_asks "the merge of release/0.22.2 ("
 ws_case
 git commit -q --amend -m "feature: reviewer, reworded"
 git push -q -f origin feature
@@ -8490,6 +8490,7 @@ assert_prompt_has "1. **Criterion:** first"
 assert_prompt_lacks "review pipeline"
 assert_prompt_lacks "Changed review-pipeline files"
 # confirm opens the plain gate.
+run_ws
 ws_gate CONFIRM=true
 assert_marker ask_person
 assert_jq '.asked_sign_off == "false"'
