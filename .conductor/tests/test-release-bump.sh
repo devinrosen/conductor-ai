@@ -166,6 +166,7 @@ assert_eq "$RAISED_LINE" "$(grep 'since the 0.2.0 release' "$BASE")" "reworded l
 
 # waiting VERSION — verify.toml with a setting that waits for VERSION, committed.
 VERIFY=.conductor/verify.toml
+PIPELINE=.conductor/pipeline.toml
 waiting() {
   mkdir -p .conductor
   printf 'crates = ["a"]\n# Needs a newer conductor.\n# Turn it on with the %s release: after_review = "quick"\n\n[features]\n' "$1" > "$VERIFY"
@@ -245,7 +246,7 @@ for v in 0.3.0 0.2.0-rc.1; do
 done
 
 case_begin "a rename marker with no setting under it: exit 1, nothing edited (#4605)"
-for after in '' '\n' '\n\nafter_review = "quick"' '\n# a comment\nafter_review = "quick"'; do
+for after in '' '\n' '\n\nafter_review = "quick"' '\n# a comment\nafter_review = "quick"' '\n[features]\nafter_review = "quick"'; do
   new_workspace
   mkdir -p .conductor
   printf "crates = [\"a\"]\n# Rename it with the 0.2.0 release: checks_after_review = \"quick\"${after}" > "$VERIFY"
@@ -257,6 +258,44 @@ for after in '' '\n' '\n\nafter_review = "quick"' '\n# a comment\nafter_review =
   assert_eq "" "$(git status --porcelain)" "tree status ($after)"
   assert_eq "$head_before" "$(git rev-parse HEAD)" "HEAD ($after)"
 done
+
+case_begin "pipeline.toml has a rename of two lines for this version: both become the setting (#4629)"
+new_workspace
+mkdir -p .conductor
+printf '[queue.agent]\nretry = true\n# Rename it with the 0.2.0 release: fixes = { attempts = 1, longest = "1h" }\nfix_attempts = 1\nfix_hours = 1\n\n[ci]\nruns_on_prs = false\n' > "$PIPELINE"
+git add -A && git commit -q -m "a setting to rename"
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$(printf '%s\n' "$EXPECTED_FILES" "$PIPELINE" | LC_ALL=C sort)" \
+  "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+assert_eq "$(printf '[queue.agent]\nretry = true\nfixes = { attempts = 1, longest = "1h" }\n\n[ci]\nruns_on_prs = false')" "$(cat "$PIPELINE")" "pipeline.toml"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_stdout_contains 'renamed in .conductor/pipeline.toml: fixes = { attempts = 1, longest = "1h" }'
+
+case_begin "a rename marker over lines that end at a table header or the end of the file: only those go (#4629)"
+new_workspace
+mkdir -p .conductor
+printf '[a]\n# Rename it with the 0.2.0 release: x = 1\ny = 1\nz = 1\n[b]\nw = 1\n# Rename it with the 0.2.0 release: v = 2\nu = 2\n' > "$PIPELINE"
+printf '# Rename it with the 0.2.0 release: checks_after_review = "quick"\nafter_review = "quick"\n' > "$VERIFY"
+git add -A && git commit -q -m "settings to rename"
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$(printf '[a]\nx = 1\n[b]\nw = 1\nv = 2')" "$(cat "$PIPELINE")" "pipeline.toml"
+assert_eq 'checks_after_review = "quick"' "$(cat "$VERIFY")" "verify.toml"
+assert_eq "$(printf '%s\n' "$EXPECTED_FILES" "$PIPELINE" "$VERIFY" | LC_ALL=C sort)" \
+  "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+
+case_begin "a pipeline.toml rename marker with no setting under it: exit 1, nothing edited (#4629)"
+new_workspace
+mkdir -p .conductor
+printf '[queue.agent]\n# Rename it with the 0.2.0 release: fixes = "none"\n\nretry = true\n' > "$PIPELINE"
+git add -A && git commit -q -m "a marker"
+head_before=$(git rev-parse HEAD)
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "in .conductor/pipeline.toml must be directly above the setting it renames; nothing edited"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_eq "$head_before" "$(git rev-parse HEAD)" "HEAD"
 
 case_begin "min_conductor already at the new version with the line: exit 0, the line is reworded"
 new_workspace

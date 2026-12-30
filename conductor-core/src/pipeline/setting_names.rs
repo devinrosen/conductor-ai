@@ -16,6 +16,11 @@
 //! The base's scripts have their own copy of the keys they read, in
 //! `.conductor/scripts/lib-setting-names.sh`.
 //!
+//! `[queue.agent] fix_attempts` and `fix_hours` (#4629) are two parts of one new setting,
+//! `fixes = { attempts, longest }`: both entries have the new name `fixes`, and
+//! [`crate::queue::watch::modes::read_old_fix_keys`] turns them into it together, a 0 in either
+//! being `"none"`. config.toml's `[queue.watch_modes.<name>]` reads them the same way.
+//!
 //! Part 2 of #4499 (#4606, one way to write a duration) renames `[flaky] budget_secs`, a number
 //! of seconds, to `[flaky] budget`, a duration string; `values` stays empty, because the type of
 //! the value changes and the parser reads each name in its own form. A bare number in `timeout`
@@ -59,6 +64,10 @@ pub struct Rename {
     /// The values that changed with the key, `(old value, new value)`. Empty when the values
     /// stay the same. The old key takes only the old values and the new key only the new ones.
     pub values: &'static [(&'static str, &'static str)],
+    /// The old name is one part of the new setting, which holds more: a whole number of 0 or
+    /// more, where 0 means `"none"`. Several old names share the new one (#4629: `fix_attempts`
+    /// and `fix_hours` are `fixes`), and the parser turns them into it together.
+    pub part: bool,
 }
 
 /// Every renamed setting.
@@ -71,6 +80,7 @@ pub const RENAMES: &[Rename] = &[
         old: "pr_checks",
         new: "runs_on_prs",
         values: &[],
+        part: false,
     },
     Rename {
         file: SettingsFile::Pipeline,
@@ -80,6 +90,7 @@ pub const RENAMES: &[Rename] = &[
         old: "resources",
         new: "step_pools",
         values: &[],
+        part: false,
     },
     Rename {
         file: SettingsFile::Pipeline,
@@ -89,6 +100,7 @@ pub const RENAMES: &[Rename] = &[
         old: "base",
         new: "base_branch",
         values: &[],
+        part: false,
     },
     Rename {
         file: SettingsFile::Pipeline,
@@ -98,6 +110,27 @@ pub const RENAMES: &[Rename] = &[
         old: "base",
         new: "base_branch",
         values: &[],
+        part: false,
+    },
+    Rename {
+        file: SettingsFile::Pipeline,
+        table: &["queue", "agent"],
+        rules: false,
+        is_table: false,
+        old: "fix_attempts",
+        new: "fixes",
+        values: &[],
+        part: true,
+    },
+    Rename {
+        file: SettingsFile::Pipeline,
+        table: &["queue", "agent"],
+        rules: false,
+        is_table: false,
+        old: "fix_hours",
+        new: "fixes",
+        values: &[],
+        part: true,
     },
     Rename {
         file: SettingsFile::Verify,
@@ -107,6 +140,7 @@ pub const RENAMES: &[Rename] = &[
         old: "after_review",
         new: "checks_after_review",
         values: &[],
+        part: false,
     },
     Rename {
         file: SettingsFile::Verify,
@@ -116,6 +150,7 @@ pub const RENAMES: &[Rename] = &[
         old: "code",
         new: "files_are_code",
         values: &[("listed", "if-listed"), ("all-except", "unless-listed")],
+        part: false,
     },
     Rename {
         file: SettingsFile::Verify,
@@ -125,6 +160,7 @@ pub const RENAMES: &[Rename] = &[
         old: "detect_diff",
         new: "pick_reviewers_from",
         values: &[("full", "full-diff"), ("scope", "review-scope")],
+        part: false,
     },
     Rename {
         file: SettingsFile::Verify,
@@ -134,6 +170,7 @@ pub const RENAMES: &[Rename] = &[
         old: "budget_secs",
         new: "budget",
         values: &[],
+        part: false,
     },
 ];
 
@@ -254,7 +291,8 @@ impl Rename {
 }
 
 /// The renamed setting of `file` that `key` names, in the table `table`, under its old or its
-/// new name, and whether `key` is the old name.
+/// new name, and whether `key` is the old name. A new name that several old ones share (a
+/// [`Rename::part`]) gives the first of them.
 pub fn find(file: SettingsFile, table: &[&str], key: &str) -> Option<(&'static Rename, bool)> {
     RENAMES
         .iter()
@@ -359,7 +397,14 @@ mod tests {
         for r in RENAMES {
             assert_ne!(r.old, r.new);
             assert_eq!(find(r.file, r.table, r.old), Some((r, true)));
-            assert_eq!(find(r.file, r.table, r.new), Some((r, false)));
+            let (by_new, old) = find(r.file, r.table, r.new).unwrap();
+            assert!(!old);
+            if r.part {
+                // Several old names are parts of one new setting: the new name finds one of them.
+                assert!(by_new.part && by_new.new == r.new && by_new.table == r.table);
+            } else {
+                assert_eq!(by_new, r, "only a part shares its new name");
+            }
             assert_eq!(current(r.file, r.table, r.old), r.new);
             assert_eq!(current(r.file, r.table, r.new), r.new);
             for (old, new) in r.values {
@@ -499,6 +544,43 @@ mod tests {
             for name in names {
                 assert!(err.contains(name), "{text}: {err}");
             }
+        }
+    }
+
+    #[test]
+    fn check_lists_the_old_names_of_fixes_and_refuses_one_with_fixes() {
+        let found = check(
+            SettingsFile::Pipeline,
+            &raw("[queue.agent]\nretry = true\nfix_attempts = 1\nfix_hours = 1\n"),
+        )
+        .unwrap();
+        let pairs: Vec<(&str, &str)> = found
+            .iter()
+            .map(|o| (o.old.as_str(), o.new.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("`[queue.agent] fix_attempts`", "`[queue.agent] fixes`"),
+                ("`[queue.agent] fix_hours`", "`[queue.agent] fixes`"),
+            ]
+        );
+        assert_eq!(
+            check(
+                SettingsFile::Pipeline,
+                &raw("[queue.agent]\nfixes = { attempts = 1, longest = \"1h\" }\n")
+            ),
+            Ok(vec![])
+        );
+        for old in ["fix_attempts = 1", "fix_hours = 1"] {
+            let err = check(
+                SettingsFile::Pipeline,
+                &raw(&format!("[queue.agent]\n{old}\nfixes = \"none\"\n")),
+            )
+            .unwrap_err();
+            let key = old.split(' ').next().unwrap();
+            assert!(err.contains(&format!("`[queue.agent] {key}`")), "{err}");
+            assert!(err.contains("keep only `[queue.agent] fixes`"), "{err}");
         }
     }
 

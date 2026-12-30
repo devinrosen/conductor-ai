@@ -377,7 +377,7 @@ pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &st
 /// `[queue.agent]` with the values of the built-in `night` watch mode (#3999).
 pub const NIGHT_POLICY: &str = "[queue.agent]\nanswer_holds = true\n\
     answer_gates = [\"plan\", \"review_stop\", \"pipeline\", \"removed_tests\"]\nretry = true\n\
-    fix_attempts = 1\nfix_hours = 1\ncost_cap_usd = 20\n";
+    fixes = { attempts = 1, longest = \"1h\" }\ncost_cap_usd = 20\n";
 
 /// The `blocked_on` JSON of a run paused by `by` in the run `run_id`, before `step` (#4501).
 pub fn paused_by(run_id: &str, by: &str, step: &str, since: &str) -> String {

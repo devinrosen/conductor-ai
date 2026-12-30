@@ -459,14 +459,16 @@ pub(crate) fn push_head(dir: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------------------
 
 /// The failed item `spec` names, and its being-fixed mark with `note` for `hours` (default
-/// [`FIXING_DEFAULT_HOURS`], 1 to [`FIXING_MAX_HOURS`]) from `now`. Refused for anything but a
-/// failed item: a sign-off, an already-fixed item, one that waits and one that didn't fail each
-/// have their own next step.
+/// [`FIXING_DEFAULT_HOURS`], 1 to [`FIXING_MAX_HOURS`]) from `now`, cut to `cap` when one is
+/// given (an agent's `fixes` longest, #4629). Refused for anything but a failed item: a
+/// sign-off, an already-fixed item, one that waits and one that didn't fail each have their own
+/// next step.
 pub(super) fn mark_for(
     conn: &Connection,
     spec: &str,
     note: &str,
     hours: Option<u32>,
+    cap: Option<std::time::Duration>,
     now: DateTime<Utc>,
 ) -> Result<(QueueItem, MarkBeingFixed)> {
     let note = check_note(note)?;
@@ -478,9 +480,13 @@ pub(super) fn mark_for(
     }
     let item = resolve_item(conn, spec)?;
     check_markable(conn, &item, now)?;
+    let mut length = chrono::Duration::hours(i64::from(hours));
+    if let Some(cap) = cap.and_then(|c| chrono::Duration::from_std(c).ok()) {
+        length = length.min(cap);
+    }
     let mark = MarkBeingFixed {
         note: note.to_string(),
-        until: now + chrono::Duration::hours(i64::from(hours)),
+        until: now + length,
     };
     Ok((item, mark))
 }

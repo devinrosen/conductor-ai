@@ -3031,7 +3031,10 @@ async fn contract_queue_watch_mode_is_set_and_shown() {
     assert_eq!(status, 200, "{set}");
     assert_eq!(set["mode"], "night");
     assert!(set["until"].is_string(), "{set}");
-    assert_eq!(set["limits"]["fix_attempts"], 1);
+    assert_eq!(
+        set["limits"]["fixes"],
+        serde_json::json!({ "attempts": 1, "longest": "1h" })
+    );
     assert_eq!(set["limits"]["answer_gates"].as_array().unwrap().len(), 4);
     let (_, body) = get_json(queue_url.clone()).await;
     assert_eq!(body["watch_mode"], set);

@@ -2407,8 +2407,15 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_fixing_mark_needs_an_attempt_left_and_lasts_at_most_fix_hours() {
-        let (_f, c) = with_a_failed_item();
+    fn an_agents_fixing_mark_needs_an_attempt_left_and_lasts_at_most_the_longest_of_fixes() {
+        let (f, c) = with_a_failed_item();
+        // A policy whose marks last at most 30 minutes, under night's hour.
+        let policy = conductor_core::test_helpers::NIGHT_POLICY.replace(
+            "longest = \"1h\"",
+            "longest = \"30m\"",
+        );
+        assert_ne!(policy, conductor_core::test_helpers::NIGHT_POLICY);
+        conductor_core::test_helpers::write_pipeline_toml(&checkout(&f), &policy);
         let mark = || {
             tool_queue_fixing(
                 &c,
@@ -2421,15 +2428,15 @@ mod tests {
             .being_fixed
             .unwrap();
         let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
-        let hours = (at(&fixed.until) - at(&fixed.since)).num_minutes();
+        let minutes = (at(&fixed.until) - at(&fixed.since)).num_minutes();
         assert_eq!(
-            hours, 60,
-            "night's fix_hours cuts the 4 hours asked for to 1"
+            minutes, 30,
+            "the policy's longest cuts the 4 hours asked for to 30 minutes"
         );
 
         // Night allows one: the next mark is refused, and the first stays.
         let refused = agent_refusal(&mark());
-        assert!(refused.contains("`fix_attempts`"), "{refused}");
+        assert!(refused.contains("an attempt left in `fixes`"), "{refused}");
         assert!(refused.contains("watch mode `night`"), "{refused}");
         let still = queue::resolve_item(&c.conn, "alpha#1")
             .unwrap()
@@ -2443,7 +2450,7 @@ mod tests {
             &args(json!({"ticket": "alpha#1", "clear": true})),
         ));
         let refused = agent_refusal(&mark());
-        assert!(refused.contains("`fix_attempts`"), "{refused}");
+        assert!(refused.contains("`fixes`"), "{refused}");
     }
 
     #[test]
@@ -2520,7 +2527,10 @@ mod tests {
         let mode = &status_json(&c, false)["watch_mode"];
         assert_eq!(mode["mode"], "night");
         assert_eq!(mode["until"], Value::Null);
-        assert_eq!(mode["limits"]["fix_attempts"], 1);
+        assert_eq!(
+            mode["limits"]["fixes"],
+            json!({ "attempts": 1, "longest": "1h" })
+        );
         let names: Vec<String> = super::super::conductor_tools()
             .into_iter()
             .map(|tool| tool.name.to_string())

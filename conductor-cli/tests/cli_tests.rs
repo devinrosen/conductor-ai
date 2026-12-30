@@ -6881,25 +6881,24 @@ fn home_with_a_failed_item() -> (tempfile::TempDir, tempfile::TempDir, rusqlite:
     (home, checkout, conn)
 }
 
-/// Let an agent do in `r` what `night` allows, with `fix_attempts` marks (#3999): config.toml
+/// Let an agent do in `r` what `night` allows, with `attempts` marks (#3999, #4629): config.toml
 /// changes `night`, the registered checkout `checkout` gets the same `[queue.agent]`, and `night`
 /// is the mode in force.
 fn let_agents_mark(
     home: &std::path::Path,
     checkout: &std::path::Path,
     conn: &rusqlite::Connection,
-    fix_attempts: u32,
+    attempts: u32,
 ) {
     use conductor_core::test_helpers as th;
-    let night = format!("fix_attempts = {fix_attempts}\nfix_hours = 4\n");
+    let night = format!("fixes = {{ attempts = {attempts}, longest = \"4h\" }}\n");
     std::fs::write(
         home.join("config.toml"),
         format!("[queue.watch_modes.night]\n{night}"),
     )
     .unwrap();
-    let policy = th::NIGHT_POLICY
-        .replace("fix_attempts = 1\n", "")
-        .replace("fix_hours = 1\n", &night);
+    let policy = th::NIGHT_POLICY.replace("fixes = { attempts = 1, longest = \"1h\" }\n", &night);
+    assert_ne!(policy, th::NIGHT_POLICY);
     th::write_pipeline_toml(checkout, &policy);
     th::set_watch_mode(conn, "night");
 }
@@ -7140,7 +7139,8 @@ fn queue_watch_mode_shows_and_sets_the_mode_and_only_a_person_sets_it() {
     let night = shown(false, &[]);
     assert_eq!(night["mode"], "night");
     assert!(night["until"].is_null(), "{night}");
-    assert_eq!(night["limits"]["fix_attempts"], 1);
+    assert_eq!(night["limits"]["fixes"]["attempts"], 1);
+    assert_eq!(night["limits"]["fixes"]["longest"], "1h");
     assert_eq!(night["limits"]["cost_cap_usd"], 20.0);
 
     // `--for` ends it.
@@ -7224,7 +7224,7 @@ fn an_agents_queue_commands_need_the_mode_and_the_policy() {
         agent(&["queue", "recheck", "r#9"]),
         &[no_policy, "`answer_holds`"],
     );
-    assert_agent_refused(agent(&mark), &[no_policy, "fix_attempts"]);
+    assert_agent_refused(agent(&mark), &[no_policy, "`fixes`"]);
     assert!(parked());
 
     // The mode refuses: `off` allows nothing, also with `--actor person`.
@@ -7243,7 +7243,7 @@ fn an_agents_queue_commands_need_the_mode_and_the_policy() {
     );
     // `day` sets no marks.
     th::set_watch_mode(&conn, "day");
-    assert_agent_refused(agent(&mark), &["watch mode `day`", "fix_attempts", by_mode]);
+    assert_agent_refused(agent(&mark), &["watch mode `day`", "`fixes`", by_mode]);
     assert!(parked());
     assert!(queue::resolve_item(&conn, "r#8")
         .unwrap()
@@ -7253,7 +7253,10 @@ fn an_agents_queue_commands_need_the_mode_and_the_policy() {
     assert_eq!(check(), Some(CheckState::Passed));
 
     // The policy refuses what the mode allows.
-    th::write_pipeline_toml(checkout.path(), "[queue.agent]\nfix_attempts = 1\n");
+    th::write_pipeline_toml(
+        checkout.path(),
+        "[queue.agent]\nfixes = { attempts = 1, longest = \"1h\" }\n",
+    );
     let by_policy = "the repo's policy refuses it";
     assert_agent_refused(
         agent(&["queue", "retry", "r#8"]),
@@ -7279,13 +7282,13 @@ fn an_agents_queue_commands_need_the_mode_and_the_policy() {
     assert_eq!(
         (at(&fixed.until) - at(&fixed.since)).num_minutes(),
         60,
-        "cut to fix_hours"
+        "cut to the longest of fixes"
     );
     agent(&["queue", "fixing", "r#8", "--clear"]).success();
     let again = [
         "queue", "fixing", "r#8", "--note", "again", "--actor", "person",
     ];
-    assert_agent_refused(agent(&again), &["fix_attempts", "watch mode `night`"]);
+    assert_agent_refused(agent(&again), &["`fixes`", "watch mode `night`"]);
     assert!(queue::resolve_item(&conn, "r#8")
         .unwrap()
         .being_fixed

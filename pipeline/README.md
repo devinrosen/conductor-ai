@@ -351,8 +351,15 @@ Some settings of `.conductor/pipeline.toml` and `.conductor/verify.toml` got cle
 | `verify.toml` | `[review] code = "all-except"` / `"listed"` | [`[review] files_are_code = "unless-listed"` / `"if-listed"`](#repo-configuration-conductorverifytoml) |
 | `verify.toml` | `[review] detect_diff = "full"` / `"scope"` | [`[review] pick_reviewers_from = "full-diff"` / `"review-scope"`](#repo-configuration-conductorverifytoml) |
 | `verify.toml` | `[flaky] budget_secs = 120` (seconds) | [`[flaky] budget = "120s"`](#repo-configuration-conductorverifytoml), a duration |
+| `pipeline.toml` | `[queue.agent] fix_attempts = 1` and `fix_hours = 1` (hours) | [`[queue.agent] fixes = { attempts = 1, longest = "1h" }`](#what-an-agent-may-do-queue-agent), with 0.51.0 |
 
 The top-level `base` of `pipeline.toml`, the pipeline base's version, keeps its name.
+
+`fix_attempts` and `fix_hours` (#4629) are the two parts of `fixes`, which they are read as
+together: a part left out is the one of what the table is laid over (`off`'s 0 for a repo's
+policy), and a 0 in either means `fixes = "none"`. `[queue.watch_modes.<name>]` in `config.toml`
+reads them the same way, a part left out being the built-in mode's, and `conductor queue
+watch-mode` names the old ones it finds there. Upgrade to 0.51.0 before writing `fixes`.
 
 A duration is written one way (#4606): a string with a whole number and `s`, `m` or `h`, such as
 `"30m"`. `timeout` in `verify.toml` keeps its name and also takes a bare whole number, read as
@@ -849,20 +856,24 @@ How the queue counts, runs and holds is in
 answer_holds = true          # queue recheck
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]  # the gates it may answer
 retry = true                 # queue retry
-fix_attempts = 1             # queue fixing marks per item
-fix_hours = 1                # the longest mark
+fixes = { attempts = 1, longest = "1h" }  # queue fixing marks per item, and the longest one
 cost_cap_usd = 20            # the most an item's runs may cost while a mode lasts
 ```
 
 - **The watch mode** is picked on each machine with `conductor queue watch-mode`, from the built-in
   `off`, `day` and `night` or the machine's own (`[queue.watch_modes]` in `config.toml`). For each
-  key the stricter of mode and policy applies: false over true, the gate kinds both list, the lower
-  number. A key left out has `off`'s value, except that a policy without `cost_cap_usd` leaves the
+  key the stricter of mode and policy applies: false over true, the gate kinds both list, no fixes
+  when either has `fixes = "none"`, else the fewer attempts and the shorter `longest`. A key left
+  out has `off`'s value, except that a policy without `cost_cap_usd` leaves the
   mode's cap.
 - **A repo without `[queue.agent]` allows agents nothing**, in every mode, and so does one whose
   `pipeline.toml` can't be read. A person is never limited.
 - **It is read from the repo's registered checkout** each time it is needed, never from an item's
   worktree, as `hold_merge` is, so a PR can't widen its own item's policy.
+- **`fixes`** needs both parts: `attempts` of 1 or more, and `longest`, a duration of a minute or
+  more. `"none"` lets an agent set no `queue fixing` mark. A missing part, 0 attempts, a `longest`
+  under a minute or a bare number is an error that names the part. It needs conductor 0.51.0 or
+  later; the older `fix_attempts` and `fix_hours` are in [Old setting names](#old-setting-names).
 - An unknown key or gate kind, and a cap that isn't above 0, is an error that names it.
 
 [Watch modes and the agent policy](../docs/queue.md#watch-modes-and-the-agent-policy) has the modes'

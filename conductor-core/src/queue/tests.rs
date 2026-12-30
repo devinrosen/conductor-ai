@@ -2875,8 +2875,7 @@ fn status_json_has_exactly_these_keys() {
                 "answer_holds": false,
                 "answer_gates": [],
                 "retry": false,
-                "fix_attempts": 0,
-                "fix_hours": 0,
+                "fixes": null,
                 "cost_cap_usd": null,
             },
         })

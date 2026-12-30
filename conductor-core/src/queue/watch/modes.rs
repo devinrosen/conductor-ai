@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result};
+use crate::pipeline::queue_config::{parse_duration, DURATION_PATTERN};
 
 /// The kinds of gate a mode may let an agent answer.
 #[derive(
@@ -56,6 +57,255 @@ impl fmt::Display for GateKind {
     }
 }
 
+/// How far an agent may go with fixes (#4629): how many `queue fixing` marks it may set on an
+/// item since it was queued, and the longest one lasts. Both parts, always: no fixes at all is no
+/// `Fixes`. The parts are checked when they are made, so `attempts` is 1 or more and `longest` a
+/// minute or more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Fixes {
+    /// How many `queue fixing` marks an agent may set on an item since it was queued: 1 or more.
+    #[cfg_attr(feature = "openapi", schema(minimum = 1))]
+    attempts: u32,
+    /// The longest a mark an agent sets lasts: a duration of a minute or more, `"1h"` or `"30m"`.
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "1h"))]
+    longest: Duration,
+}
+
+/// The shortest `longest` of [`Fixes`].
+pub const MIN_FIX_LONGEST: Duration = Duration::from_secs(60);
+
+/// The names of the parts of `fixes`.
+const FIX_PARTS: [&str; 2] = ["attempts", "longest"];
+
+impl Fixes {
+    /// One fix of an hour: `night`'s.
+    const ONE_OF_AN_HOUR: Fixes = Fixes {
+        attempts: 1,
+        longest: Duration::from_secs(3600),
+    };
+
+    /// Both parts, checked: `attempts` 1 or more, `longest` a minute or more. The error names
+    /// the part.
+    pub fn new(attempts: u32, longest: Duration) -> std::result::Result<Fixes, String> {
+        if attempts == 0 {
+            return Err(
+                "`fixes`: `attempts` must be 1 or more, not 0; `fixes = \"none\"` allows no fixes"
+                    .to_string(),
+            );
+        }
+        if longest < MIN_FIX_LONGEST {
+            return Err(format!(
+                "`fixes`: `longest` must be a minute or more, not \"{}\"; `fixes = \"none\"` \
+                 allows no fixes",
+                duration_text(longest)
+            ));
+        }
+        Ok(Fixes { attempts, longest })
+    }
+
+    /// How many marks an agent may set on an item since it was queued.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// The longest a mark an agent sets lasts.
+    pub fn longest(&self) -> Duration {
+        self.longest
+    }
+
+    /// The value of `fixes` as a file writes it, a table of both parts. The error names the
+    /// part that is missing, unknown or wrong.
+    pub(crate) fn from_value(value: &toml::Value) -> std::result::Result<Fixes, String> {
+        let Some(table) = value.as_table() else {
+            return Err(not_a_fixes_value(value));
+        };
+        if let Some(key) = table.keys().find(|k| !FIX_PARTS.contains(&k.as_str())) {
+            return Err(format!(
+                "`fixes`: unknown part `{key}`; the parts are `attempts` and `longest`"
+            ));
+        }
+        let part = |name: &str| {
+            table.get(name).ok_or_else(|| {
+                format!("`fixes` needs `attempts` and `longest`; `{name}` is missing")
+            })
+        };
+        let attempts = match part("attempts")? {
+            toml::Value::Integer(n) if *n >= 1 => u32::try_from(*n)
+                .map_err(|_| format!("`fixes`: `attempts` is too large: {n}"))?,
+            toml::Value::Integer(n) => {
+                return Err(format!(
+                    "`fixes`: `attempts` must be 1 or more, not {n}; `fixes = \"none\"` allows \
+                     no fixes"
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "`fixes`: `attempts` must be a whole number of 1 or more, not {other}"
+                ))
+            }
+        };
+        let longest = match part("longest")? {
+            toml::Value::String(text) => match parse_duration(text) {
+                Some(d) if d >= MIN_FIX_LONGEST => d,
+                Some(_) => {
+                    return Err(format!(
+                        "`fixes`: `longest` must be a minute or more, not \"{text}\"; `fixes = \
+                         \"none\"` allows no fixes"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
+                         \"{text}\""
+                    ))
+                }
+            },
+            other => {
+                return Err(format!(
+                    "`fixes`: `longest` must be a duration such as \"1h\" or \"30m\", not \
+                     {other}"
+                ))
+            }
+        };
+        Fixes::new(attempts, longest)
+    }
+
+    /// "1 fix of 1h", "2 fixes of 30m".
+    fn summary(&self) -> String {
+        let fixes = if self.attempts == 1 { "fix" } else { "fixes" };
+        format!("{} {fixes} of {}", self.attempts, duration_text(self.longest))
+    }
+}
+
+/// The refusal of a value of `fixes` that is neither `"none"` nor a table.
+fn not_a_fixes_value(value: &toml::Value) -> String {
+    format!(
+        "`fixes` must be \"none\" or a table such as {{ attempts = 1, longest = \"1h\" }}, not \
+         {value}"
+    )
+}
+
+/// `fixes` in a file (#4629): `"none"`, `None`, or a table of both parts.
+pub(crate) fn fixes_setting_from_value(
+    value: &toml::Value,
+) -> std::result::Result<Option<Fixes>, String> {
+    match value {
+        toml::Value::String(text) if text == "none" => Ok(None),
+        toml::Value::Table(_) => Fixes::from_value(value).map(Some),
+        other => Err(not_a_fixes_value(other)),
+    }
+}
+
+/// A duration as `longest` writes it: in the largest whole unit, `"1h"`, `"90m"`, `"45s"`.
+pub fn duration_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs > 0 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+impl Serialize for Fixes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = s.serialize_struct("Fixes", 2)?;
+        out.serialize_field("attempts", &self.attempts)?;
+        out.serialize_field("longest", &duration_text(self.longest))?;
+        out.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Fixes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        Fixes::from_value(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for Fixes {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Fixes".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "How far an agent may go with fixes: both parts are needed.",
+            "type": "object",
+            "properties": {
+                "attempts": {
+                    "description": "How many `queue fixing` marks an agent may set on an item \
+                                    since it was queued: 1 or more.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": u32::MAX,
+                },
+                "longest": {
+                    "description": "The longest a mark an agent sets lasts: a duration of a \
+                                    minute or more, such as \"1h\" or \"30m\".",
+                    "type": "string",
+                    "pattern": DURATION_PATTERN,
+                },
+            },
+            "required": ["attempts", "longest"],
+            "additionalProperties": false,
+        })
+    }
+}
+
+/// The schema of `fixes` in a file: `"none"`, or a table of both parts.
+pub struct FixesSetting;
+
+impl JsonSchema for FixesSetting {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "FixesSetting".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let fixes = generator.subschema_for::<Fixes>();
+        schemars::json_schema!({
+            "anyOf": [
+                {
+                    "description": "No fixes: an agent may not mark an item as being fixed.",
+                    "type": "string",
+                    "enum": ["none"],
+                },
+                fixes,
+            ],
+        })
+    }
+}
+
+/// `fixes` of a table, as serde reads and writes it: left out (`None`), `"none"` (`Some(None)`),
+/// or both parts.
+pub(crate) mod fixes_setting {
+    use super::{fixes_setting_from_value, Fixes};
+    use serde::{Deserialize, Serialize};
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<Option<Fixes>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            None => s.serialize_none(),
+            Some(None) => s.serialize_str("none"),
+            Some(Some(fixes)) => fixes.serialize(s),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Option<Fixes>>, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        fixes_setting_from_value(&value)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// What a mode, or a repo's policy, lets an agent do.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -67,10 +317,9 @@ pub struct Limits {
     pub answer_gates: BTreeSet<GateKind>,
     /// `queue retry`.
     pub retry: bool,
-    /// How many `queue fixing` marks an agent may set on an item since it was queued.
-    pub fix_attempts: u32,
-    /// The longest a mark an agent sets lasts, in hours.
-    pub fix_hours: u32,
+    /// How many `queue fixing` marks an agent may set on an item since it was queued, and the
+    /// longest one lasts. `null` when an agent may not mark an item as being fixed.
+    pub fixes: Option<Fixes>,
     /// The most an item's runs may cost while the mode lasts; none when unset.
     pub cost_cap_usd: Option<f64>,
 }
@@ -87,8 +336,7 @@ impl Limits {
             answer_holds: true,
             answer_gates: BTreeSet::new(),
             retry: true,
-            fix_attempts: 0,
-            fix_hours: 0,
+            fixes: None,
             cost_cap_usd: Some(20.0),
         }
     }
@@ -97,8 +345,7 @@ impl Limits {
     pub fn night() -> Limits {
         Limits {
             answer_gates: GateKind::ALL.into_iter().collect(),
-            fix_attempts: 1,
-            fix_hours: 1,
+            fixes: Some(Fixes::ONE_OF_AN_HOUR),
             ..Limits::day()
         }
     }
@@ -111,8 +358,7 @@ impl Limits {
             answer_holds,
             answer_gates,
             retry,
-            fix_attempts,
-            fix_hours,
+            fixes,
             cost_cap_usd,
         } = over;
         if let Some(v) = answer_holds {
@@ -124,11 +370,8 @@ impl Limits {
         if let Some(v) = retry {
             self.retry = *v;
         }
-        if let Some(v) = fix_attempts {
-            self.fix_attempts = *v;
-        }
-        if let Some(v) = fix_hours {
-            self.fix_hours = *v;
+        if let Some(v) = fixes {
+            self.fixes = *v;
         }
         if let Some(v) = cost_cap_usd {
             self.cost_cap_usd = Some(*v);
@@ -136,8 +379,9 @@ impl Limits {
         self
     }
 
-    /// The stricter of these and `other`, key by key: false over true, the kinds both allow, the
-    /// lower number. A cap that only one of them has is kept.
+    /// The stricter of these and `other`, key by key: false over true, the kinds both allow, no
+    /// fixes when either has none, else the lower of each part. A cap that only one of them has
+    /// is kept.
     pub fn stricter(&self, other: &Limits) -> Limits {
         Limits {
             answer_holds: self.answer_holds && other.answer_holds,
@@ -147,8 +391,13 @@ impl Limits {
                 .copied()
                 .collect(),
             retry: self.retry && other.retry,
-            fix_attempts: self.fix_attempts.min(other.fix_attempts),
-            fix_hours: self.fix_hours.min(other.fix_hours),
+            fixes: match (self.fixes, other.fixes) {
+                (Some(a), Some(b)) => Some(Fixes {
+                    attempts: a.attempts.min(b.attempts),
+                    longest: a.longest.min(b.longest),
+                }),
+                _ => None,
+            },
             cost_cap_usd: match (self.cost_cap_usd, other.cost_cap_usd) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -170,16 +419,8 @@ impl Limits {
         if self.retry {
             parts.push("retry".to_string());
         }
-        if self.fix_attempts > 0 && self.fix_hours > 0 {
-            let fixes = if self.fix_attempts == 1 {
-                "fix"
-            } else {
-                "fixes"
-            };
-            parts.push(format!(
-                "{} {fixes} of {}h",
-                self.fix_attempts, self.fix_hours
-            ));
+        if let Some(fixes) = &self.fixes {
+            parts.push(fixes.summary());
         }
         let allowed = if parts.is_empty() {
             "nothing".to_string()
@@ -207,12 +448,16 @@ pub struct ModeOverride {
     /// Whether an agent may start a failed item again (`queue retry`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<bool>,
-    /// How many `queue fixing` marks an agent may set on an item since it was queued.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix_attempts: Option<u32>,
-    /// The longest a mark an agent sets lasts, in hours.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix_hours: Option<u32>,
+    /// How far an agent may go with fixes: `"none"`, or `{ attempts = 1, longest = "1h" }`, how
+    /// many `queue fixing` marks it may set on an item since it was queued and the longest one
+    /// lasts. Both parts are needed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "fixes_setting"
+    )]
+    #[schemars(with = "FixesSetting")]
+    pub fixes: Option<Option<Fixes>>,
     /// The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap
     /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,12 +522,16 @@ pub struct WatchModeTable {
     /// Whether an agent may start a failed item again (`queue retry`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<bool>,
-    /// How many `queue fixing` marks an agent may set on an item since it was queued.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix_attempts: Option<u32>,
-    /// The longest a mark an agent sets lasts, in hours.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix_hours: Option<u32>,
+    /// How far an agent may go with fixes: `"none"`, or `{ attempts = 1, longest = "1h" }`, how
+    /// many `queue fixing` marks it may set on an item since it was queued and the longest one
+    /// lasts. Both parts are needed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "fixes_setting"
+    )]
+    #[schemars(with = "FixesSetting")]
+    pub fixes: Option<Option<Fixes>>,
     /// The most an item's runs may cost while the mode lasts, in US dollars, above 0; no cap
     /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +540,10 @@ pub struct WatchModeTable {
     /// What a person is told of while the mode is in force; `unhandled` when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<NotifyMode>,
+    /// The old names of `fixes` the table had (#4629), read as `fixes`, for `queue watch-mode`
+    /// to name. Not a key.
+    #[serde(skip)]
+    pub old_keys: Vec<&'static str>,
 }
 
 /// A cap is checked to be a finite number when it is read, so it is never NaN.
@@ -304,18 +557,17 @@ impl WatchModeTable {
             answer_holds,
             answer_gates,
             retry,
-            fix_attempts,
-            fix_hours,
+            fixes,
             cost_cap_usd,
             notify,
+            old_keys: _,
         } = self.clone();
         (
             ModeOverride {
                 answer_holds,
                 answer_gates,
                 retry,
-                fix_attempts,
-                fix_hours,
+                fixes,
                 cost_cap_usd,
             },
             notify,
@@ -329,18 +581,17 @@ impl From<ModeOverride> for WatchModeTable {
             answer_holds,
             answer_gates,
             retry,
-            fix_attempts,
-            fix_hours,
+            fixes,
             cost_cap_usd,
         } = over;
         WatchModeTable {
             answer_holds,
             answer_gates,
             retry,
-            fix_attempts,
-            fix_hours,
+            fixes,
             cost_cap_usd,
             notify: None,
+            old_keys: Vec::new(),
         }
     }
 }
@@ -386,6 +637,8 @@ pub struct WatchModes {
     overrides: BTreeMap<String, ModeOverride>,
     /// The `notify` of each table that sets one.
     notify: BTreeMap<String, NotifyMode>,
+    /// The old names of `fixes` the tables have, each with its table (#4629).
+    old_names: Vec<String>,
 }
 
 impl WatchModes {
@@ -394,14 +647,28 @@ impl WatchModes {
     pub fn new(tables: BTreeMap<String, WatchModeTable>) -> Self {
         let mut overrides = BTreeMap::new();
         let mut notify = BTreeMap::new();
+        let mut old_names = Vec::new();
         for (name, table) in tables {
+            for key in &table.old_keys {
+                old_names.push(format!("`[queue.watch_modes.{name}] {key}`"));
+            }
             let (over, said) = table.split();
             if let Some(said) = said {
                 notify.insert(name.clone(), said);
             }
             overrides.insert(name, over);
         }
-        WatchModes { overrides, notify }
+        WatchModes {
+            overrides,
+            notify,
+            old_names,
+        }
+    }
+
+    /// The old names of `fixes` (#4629) the tables of config.toml use, each with its table:
+    /// `` `[queue.watch_modes.night] fix_attempts` ``. They are read as `fixes`.
+    pub fn old_names(&self) -> &[String] {
+        &self.old_names
     }
 
     /// What a person is told of while the mode `name` is in force (#4473): its table's `notify`,
@@ -464,6 +731,12 @@ pub(crate) fn validate_watch_modes(raw: &toml::Value) -> Result<()> {
                 "`{table}`: a mode's name is letters, digits, `-` and `_`"
             )));
         }
+        let mut value = value.clone();
+        if let Some(keys) = value.as_table_mut() {
+            read_old_fix_keys(keys, built_fixes(name).as_ref())
+                .map_err(|e| ConductorError::Config(format!("`{table}`: {e}")))?;
+        }
+        let value = &value;
         if let Some(keys) = value.as_table() {
             if let Some(key) = keys.keys().find(|k| !MODE_KEYS.contains(&k.as_str())) {
                 return Err(ConductorError::Config(format!(
@@ -531,25 +804,127 @@ pub(crate) fn parse_override(
 }
 
 /// The keys of a mode and of a policy.
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 5] = [
     "answer_holds",
     "answer_gates",
     "retry",
-    "fix_attempts",
-    "fix_hours",
+    "fixes",
     "cost_cap_usd",
 ];
 
 /// The keys of a machine's mode: those of a policy, and `notify` (#4473).
-pub const MODE_KEYS: [&str; 7] = [
+pub const MODE_KEYS: [&str; 6] = [
     "answer_holds",
     "answer_gates",
     "retry",
-    "fix_attempts",
-    "fix_hours",
+    "fixes",
     "cost_cap_usd",
     "notify",
 ];
+
+/// The old names of `fixes` (#4629), which a table may still use: a number of attempts and a
+/// number of hours.
+pub const OLD_FIX_KEYS: [&str; 2] = ["fix_attempts", "fix_hours"];
+
+/// Turn the old names of `fixes` in `table`, `fix_attempts` and `fix_hours`, into `fixes`: the
+/// one place that reads them (#4629). A number the table leaves out takes its value from
+/// `under`, the limits the table is laid over (none: 0), and a 0 in either is `"none"`, so the
+/// limits are the ones the two numbers gave before. Returns the old names found. Refuses an old
+/// name beside `fixes`, naming both, and a value that isn't a whole number of 0 or more. The
+/// caller adds the table to the error.
+pub(crate) fn read_old_fix_keys(
+    table: &mut toml::Table,
+    under: Option<&Fixes>,
+) -> std::result::Result<Vec<&'static str>, String> {
+    let found: Vec<&'static str> = OLD_FIX_KEYS
+        .into_iter()
+        .filter(|k| table.contains_key(*k))
+        .collect();
+    let Some(first) = found.first() else {
+        return Ok(found);
+    };
+    if table.contains_key("fixes") {
+        return Err(format!(
+            "`{first}` and `fixes` are the same setting, under its old and its new name; keep \
+             only `fixes`"
+        ));
+    }
+    let number = |key: &str| -> std::result::Result<Option<u64>, String> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::Integer(n)) => u32::try_from(*n)
+                .map(|n| Some(u64::from(n)))
+                .map_err(|_| format!("`{key}` must be a whole number of 0 or more, not {n}")),
+            Some(other) => Err(format!(
+                "`{key}` must be a whole number of 0 or more, not {other}"
+            )),
+        }
+    };
+    let attempts = number("fix_attempts")?.unwrap_or(under.map_or(0, |f| u64::from(f.attempts)));
+    let longest_secs = number("fix_hours")?
+        .map(|hours| hours * 3600)
+        .unwrap_or(under.map_or(0, |f| f.longest.as_secs()));
+    for key in OLD_FIX_KEYS {
+        table.remove(key);
+    }
+    let fixes = if attempts == 0 || longest_secs == 0 {
+        toml::Value::String("none".to_string())
+    } else {
+        let mut parts = toml::Table::new();
+        // `attempts` came from a u32, so it fits an i64.
+        parts.insert(
+            "attempts".to_string(),
+            toml::Value::Integer(attempts as i64),
+        );
+        parts.insert(
+            "longest".to_string(),
+            toml::Value::String(duration_text(Duration::from_secs(longest_secs))),
+        );
+        toml::Value::Table(parts)
+    };
+    table.insert("fixes".to_string(), fixes);
+    Ok(found)
+}
+
+/// `[queue.agent]` of a repo's pipeline.toml, with the old names of `fixes` read as `fixes`
+/// over `off` (#4629).
+pub(crate) fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<ModeOverride>, D::Error> {
+    let mut value = toml::Value::deserialize(d)?;
+    if let Some(table) = value.as_table_mut() {
+        read_old_fix_keys(table, None).map_err(serde::de::Error::custom)?;
+    }
+    value.try_into().map(Some).map_err(serde::de::Error::custom)
+}
+
+/// `[queue.watch_modes]` of config.toml, with the old names of `fixes` in each table read as
+/// `fixes` over the mode's built-in values, or `off`'s for a new mode (#4629).
+pub(crate) fn deserialize_watch_modes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, WatchModeTable>, D::Error> {
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    raw.into_iter()
+        .map(|(name, mut value)| {
+            let at = format!("`[queue.watch_modes.{name}]`");
+            let old_keys = match value.as_table_mut() {
+                Some(table) => read_old_fix_keys(table, built_fixes(&name).as_ref())
+                    .map_err(|e| format!("{at}: {e}"))?,
+                None => Vec::new(),
+            };
+            let mut table: WatchModeTable =
+                value.try_into().map_err(|e| format!("{at}: {e}"))?;
+            table.old_keys = old_keys;
+            Ok((name, table))
+        })
+        .collect::<std::result::Result<_, String>>()
+        .map_err(serde::de::Error::custom)
+}
+
+/// The `fixes` of the built-in mode `name`: what its table is laid over. None for a new mode.
+fn built_fixes(name: &str) -> Option<Fixes> {
+    built_in(name).and_then(|limits| limits.fixes)
+}
 
 /// The refusal of a `notify` in a repo's `[queue.agent]` (#4473).
 pub const NOTIFY_IN_POLICY: &str = "`[queue.agent]`: `notify` is a key of the machine's \
@@ -773,6 +1148,10 @@ mod tests {
         names.iter().copied().collect()
     }
 
+    fn fixes(attempts: u32, secs: u64) -> Fixes {
+        Fixes::new(attempts, Duration::from_secs(secs)).unwrap()
+    }
+
     /// `WatchModeTable` repeats the keys of `ModeOverride` (serde's `flatten` can't be used with
     /// `deny_unknown_fields`), so every key of `ModeOverride` must have the same schema,
     /// description included, in both (#4425).
@@ -801,8 +1180,7 @@ mod tests {
             answer_holds: Some(true),
             answer_gates: Some(vec![GateKind::Plan]),
             retry: Some(true),
-            fix_attempts: Some(3),
-            fix_hours: Some(4),
+            fixes: Some(Some(fixes(3, 4 * 3600))),
             cost_cap_usd: Some(5.0),
         };
         let json = serde_json::to_value(&all).unwrap();
@@ -819,7 +1197,7 @@ mod tests {
         let applied = Limits::off().with(&all);
         assert!(applied.answer_holds && applied.retry);
         assert_eq!(applied.answer_gates, kinds(&[GateKind::Plan]));
-        assert_eq!((applied.fix_attempts, applied.fix_hours), (3, 4));
+        assert_eq!(applied.fixes, Some(fixes(3, 4 * 3600)));
         assert_eq!(applied.cost_cap_usd, Some(5.0));
     }
 
@@ -829,18 +1207,12 @@ mod tests {
         let off = modes.get("off").unwrap();
         assert!(!off.answer_holds && !off.retry);
         assert!(off.answer_gates.is_empty());
-        assert_eq!(
-            (off.fix_attempts, off.fix_hours, off.cost_cap_usd),
-            (0, 0, None)
-        );
+        assert_eq!((off.fixes, off.cost_cap_usd), (None, None));
 
         let day = modes.get("day").unwrap();
         assert!(day.answer_holds && day.retry);
         assert!(day.answer_gates.is_empty());
-        assert_eq!(
-            (day.fix_attempts, day.fix_hours, day.cost_cap_usd),
-            (0, 0, Some(20.0))
-        );
+        assert_eq!((day.fixes, day.cost_cap_usd), (None, Some(20.0)));
 
         let night = modes.get("night").unwrap();
         assert!(night.answer_holds && night.retry);
@@ -854,8 +1226,16 @@ mod tests {
             ])
         );
         assert_eq!(
-            (night.fix_attempts, night.fix_hours, night.cost_cap_usd),
-            (1, 1, Some(20.0))
+            (night.fixes, night.cost_cap_usd),
+            (Some(fixes(1, 3600)), Some(20.0))
+        );
+        // What each allows, in words, is what it was with the two numbers.
+        assert_eq!(off.summary(), "nothing");
+        assert_eq!(day.summary(), "holds; retry; cap $20.00");
+        assert_eq!(
+            night.summary(),
+            "holds; gates plan, review_stop, pipeline, removed_tests; retry; 1 fix of 1h; cap \
+             $20.00"
         );
         assert_eq!(modes.get("weekend"), None);
         assert_eq!(modes.names(), vec!["off", "day", "night"]);
@@ -876,11 +1256,10 @@ mod tests {
         )
         .unwrap();
         let night = modes.get("night").unwrap();
-        assert_eq!(night.fix_attempts, 2);
         assert_eq!(
             night,
             Limits {
-                fix_attempts: 2,
+                fixes: Some(fixes(2, 3600)),
                 ..Limits::night()
             }
         );
@@ -929,10 +1308,10 @@ mod tests {
             answer_holds: Some(true),
             answer_gates: Some(vec![GateKind::Plan]),
             retry: Some(true),
-            fix_attempts: Some(3),
-            fix_hours: Some(4),
+            fixes: Some(Some(fixes(3, 4 * 3600))),
             cost_cap_usd: Some(5.0),
             notify: Some(NotifyMode::All),
+            old_keys: Vec::new(),
         };
         let json = serde_json::to_value(&all).unwrap();
         let mut names: Vec<&str> = json
@@ -947,7 +1326,7 @@ mod tests {
         assert_eq!(names, keys);
         let (over, notify) = all.split();
         assert_eq!(notify, Some(NotifyMode::All));
-        assert_eq!(Limits::off().with(&over).fix_attempts, 3);
+        assert_eq!(Limits::off().with(&over).fixes, Some(fixes(3, 4 * 3600)));
     }
 
     #[test]
@@ -1025,8 +1404,7 @@ mod tests {
             answer_holds: false,
             answer_gates: kinds(&[GateKind::Plan, GateKind::Pipeline]),
             retry: true,
-            fix_attempts: 3,
-            fix_hours: 0,
+            fixes: None,
             cost_cap_usd: Some(5.0),
         };
         let both = mode.stricter(&policy);
@@ -1036,8 +1414,7 @@ mod tests {
             both.answer_gates,
             kinds(&[GateKind::Plan, GateKind::Pipeline])
         );
-        assert_eq!(both.fix_attempts, 1, "the lower number");
-        assert_eq!(both.fix_hours, 0);
+        assert_eq!(both.fixes, None, "no fixes over one");
         assert_eq!(both.cost_cap_usd, Some(5.0));
         // A policy without a cap leaves the mode's.
         let no_cap = Limits {
@@ -1115,6 +1492,186 @@ mod tests {
             current_mode(&conn, &WatchModes::default(), Utc::now()).unwrap(),
             WatchModeStatus::off()
         );
+    }
+
+    #[test]
+    fn fixes_is_read_as_a_value_and_as_none_in_config_toml() {
+        let modes = modes_of(
+            "[queue.watch_modes.night]\nfixes = \"none\"\n\n\
+             [queue.watch_modes.day]\nfixes = { attempts = 2, longest = \"30m\" }\n\n\
+             [queue.watch_modes.weekend]\nretry = true\n\n\
+             [queue.watch_modes.evening]\n\
+             fixes = { attempts = 3, longest = \"90m\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            modes.get("night").unwrap(),
+            Limits {
+                fixes: None,
+                ..Limits::night()
+            }
+        );
+        assert_eq!(
+            modes.get("day").unwrap(),
+            Limits {
+                fixes: Some(fixes(2, 1800)),
+                ..Limits::day()
+            }
+        );
+        // Left out, it keeps the value it is laid over: `off`'s for a new mode.
+        assert_eq!(modes.get("weekend").unwrap().fixes, None);
+        assert_eq!(modes.get("evening").unwrap().fixes, Some(fixes(3, 5400)));
+        assert!(modes.old_names().is_empty());
+    }
+
+    #[test]
+    fn a_bad_fixes_is_refused_in_config_toml_naming_the_part() {
+        for (value, named) in [
+            ("{ attempts = 1 }", "`longest` is missing"),
+            ("{ longest = \"1h\" }", "`attempts` is missing"),
+            ("{ attempts = 0, longest = \"1h\" }", "`attempts` must be 1 or more"),
+            ("{ attempts = 1, longest = \"0m\" }", "`longest` must be a minute or more, not \"0m\""),
+            ("{ attempts = 1, longest = \"30s\" }", "`longest` must be a minute or more"),
+            ("{ attempts = 1, longest = 1 }", "`longest` must be a duration"),
+            ("{ attempts = 1, longest = \"1 hour\" }", "`longest` must be a duration"),
+            ("{ attempts = \"1\", longest = \"1h\" }", "`attempts` must be a whole number"),
+            ("{ attempts = 1, longest = \"1h\", hours = 1 }", "unknown part `hours`"),
+            ("2", "`fixes` must be \"none\" or a table"),
+            ("\"some\"", "`fixes` must be \"none\" or a table"),
+        ] {
+            let text = format!("[queue.watch_modes.weekend]\nfixes = {value}\n");
+            let err = modes_of(&text).unwrap_err().to_string();
+            assert!(err.contains(named), "{value}: {err}");
+            assert!(err.contains("[queue.watch_modes.weekend]"), "{value}: {err}");
+            // The typed parse alone words it the same way.
+            let err = toml::from_str::<crate::config::Config>(&text)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(named), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_old_names_give_the_limits_they_gave_before_in_config_toml() {
+        // Before #4629 a table's `fix_attempts` and `fix_hours` were laid over the mode's own
+        // numbers one by one, and an agent could fix only when both were above 0.
+        let modes = modes_of(
+            "[queue.watch_modes.night]\nfix_attempts = 2\n\n\
+             [queue.watch_modes.day]\nfix_hours = 3\n\n\
+             [queue.watch_modes.weekend]\nfix_attempts = 2\nfix_hours = 3\n\n\
+             [queue.watch_modes.evening]\nfix_attempts = 2\n\n\
+             [queue.watch_modes.late]\nfix_attempts = 0\nfix_hours = 4\n",
+        )
+        .unwrap();
+        // Only one over a built-in mode: the other is the mode's.
+        assert_eq!(
+            modes.get("night").unwrap(),
+            Limits {
+                fixes: Some(fixes(2, 3600)),
+                ..Limits::night()
+            }
+        );
+        assert_eq!(modes.get("day").unwrap(), Limits::day(), "0 attempts: none");
+        // Both, and a new mode's, over `off`.
+        assert_eq!(modes.get("weekend").unwrap().fixes, Some(fixes(2, 3 * 3600)));
+        assert_eq!(modes.get("evening").unwrap().fixes, None, "0 hours: none");
+        assert_eq!(modes.get("late").unwrap().fixes, None, "a 0: none");
+        // Each is the same as its new form.
+        let new = modes_of(
+            "[queue.watch_modes.night]\nfixes = { attempts = 2, longest = \"1h\" }\n\n\
+             [queue.watch_modes.day]\nfixes = \"none\"\n\n\
+             [queue.watch_modes.weekend]\nfixes = { attempts = 2, longest = \"3h\" }\n\n\
+             [queue.watch_modes.evening]\nfixes = \"none\"\n\n\
+             [queue.watch_modes.late]\nfixes = \"none\"\n",
+        )
+        .unwrap();
+        for name in modes.names() {
+            assert_eq!(modes.get(&name), new.get(&name), "{name}");
+        }
+        // `queue watch-mode` names them.
+        assert_eq!(
+            modes.old_names(),
+            [
+                "`[queue.watch_modes.day] fix_hours`",
+                "`[queue.watch_modes.evening] fix_attempts`",
+                "`[queue.watch_modes.late] fix_attempts`",
+                "`[queue.watch_modes.late] fix_hours`",
+                "`[queue.watch_modes.night] fix_attempts`",
+                "`[queue.watch_modes.weekend] fix_attempts`",
+                "`[queue.watch_modes.weekend] fix_hours`",
+            ]
+        );
+        // Written back, a table holds the new name.
+        let config: crate::config::Config =
+            toml::from_str("[queue.watch_modes.weekend]\nfix_attempts = 2\nfix_hours = 3\n")
+                .unwrap();
+        let text = toml::to_string(&config.queue.watch_modes["weekend"]).unwrap();
+        assert!(text.contains("attempts = 2"), "{text}");
+        assert!(text.contains("longest = \"3h\""), "{text}");
+        assert!(!text.contains("fix_"), "{text}");
+    }
+
+    #[test]
+    fn an_old_and_the_new_name_together_are_refused_in_config_toml() {
+        for old in ["fix_attempts = 1", "fix_hours = 1"] {
+            let text = format!("[queue.watch_modes.night]\n{old}\nfixes = \"none\"\n");
+            let err = modes_of(&text).unwrap_err().to_string();
+            let key = old.split(' ').next().unwrap();
+            assert!(err.contains(&format!("`{key}`")), "{err}");
+            assert!(err.contains("`fixes`"), "{err}");
+            assert!(err.contains("keep only `fixes`"), "{err}");
+            assert!(err.contains("[queue.watch_modes.night]"), "{err}");
+            let err = toml::from_str::<crate::config::Config>(&text)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("keep only `fixes`"), "{err}");
+        }
+        let err = modes_of("[queue.watch_modes.night]\nfix_hours = \"1h\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`fix_hours` must be a whole number"), "{err}");
+    }
+
+    #[test]
+    fn the_stricter_of_two_fixes_is_none_if_either_has_none_else_the_lower_of_each_part() {
+        let with = |fixes: Option<Fixes>| Limits {
+            fixes,
+            ..Limits::night()
+        };
+        let stricter = |a: Option<Fixes>, b: Option<Fixes>| with(a).stricter(&with(b)).fixes;
+        let short_many = Some(fixes(3, 1800));
+        let long_few = Some(fixes(1, 2 * 3600));
+        assert_eq!(stricter(None, None), None);
+        assert_eq!(stricter(None, long_few), None);
+        assert_eq!(stricter(short_many, None), None);
+        // Each part on its own: the fewer attempts of one, the shorter mark of the other.
+        assert_eq!(stricter(short_many, long_few), Some(fixes(1, 1800)));
+        assert_eq!(stricter(long_few, short_many), Some(fixes(1, 1800)));
+        assert_eq!(stricter(long_few, long_few), long_few);
+    }
+
+    #[test]
+    fn limits_as_json_has_fixes_as_null_or_both_parts() {
+        let with = Limits {
+            answer_gates: kinds(&[GateKind::Plan]),
+            fixes: Some(fixes(1, 3600)),
+            ..Limits::day()
+        };
+        assert_eq!(
+            serde_json::to_string(&with).unwrap(),
+            "{\"answer_holds\":true,\"answer_gates\":[\"plan\"],\"retry\":true,\
+             \"fixes\":{\"attempts\":1,\"longest\":\"1h\"},\"cost_cap_usd\":20.0}"
+        );
+        assert_eq!(
+            serde_json::to_string(&Limits::day()).unwrap(),
+            "{\"answer_holds\":true,\"answer_gates\":[],\"retry\":true,\"fixes\":null,\
+             \"cost_cap_usd\":20.0}"
+        );
+        // `longest` is written in its largest whole unit.
+        for (secs, text) in [(5400, "90m"), (7200, "2h"), (90, "90s")] {
+            let json = serde_json::to_value(fixes(2, secs)).unwrap();
+            assert_eq!(json, serde_json::json!({ "attempts": 2, "longest": text }));
+        }
     }
 
     #[test]
