@@ -21,6 +21,7 @@ Commands:
   mcp            Model Context Protocol server (stdio transport for Claude Code integration)
   usage          Show the latest Claude usage-window reading recorded from agent runs, with an estimate
   needs-you      What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first
+  plan           The open milestones of each GitHub repo in the owner's order, and what each waits for
   statusline     One short line for Claude Code's status line: what needs you, what runs and the queue
   dev            Development utilities
   notifications  Manage notification hooks (alias: notify) [aliases: notify]
@@ -50,6 +51,7 @@ Options:
 | [`conductor mcp`](mcp.md) |  | Model Context Protocol server (stdio transport for Claude Code integration) |
 | [`conductor usage`](usage.md) |  | Show the latest Claude usage-window reading recorded from agent runs, with an estimate |
 | [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first |
+| [`conductor plan`](plan.md) |  | The open milestones of each GitHub repo in the owner's order, and what each waits for |
 | [`conductor statusline`](statusline.md) |  | One short line for Claude Code's status line: what needs you, what runs and the queue |
 | [`conductor dev`](dev.md) |  | Development utilities |
 | [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |

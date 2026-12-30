@@ -8724,3 +8724,249 @@ fn a_debug_build_refuses_to_migrate_the_default_database_of_the_home() {
         "the override must let the migration run"
     );
 }
+
+/// `conductor plan` (#4581): the text, the warnings on stderr and `--json` of a home with a repo
+/// whose data is old, one never synced, one whose last sync failed and one with a circle. It
+/// never starts `gh`, and an unknown `--repo` is refused as `queue status --repo` refuses it.
+#[test]
+fn plan_shows_the_milestones_in_order_and_never_runs_gh() {
+    use chrono::{TimeDelta, Utc};
+    use conductor_core::milestones::test_support::{
+        set_github, store_failed, store_synced, SeedBlocker, SeedMilestone, SeedTicket,
+    };
+    use conductor_core::milestones::MilestoneIssueState as S;
+    use conductor_core::queue::test_setters;
+    use conductor_core::test_helpers::{insert_test_repo, open_test_db_file};
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    for (id, slug) in [
+        ("r-app", "my-app"),
+        ("r-docs", "my-docs"),
+        ("r-lib", "my-lib"),
+        ("r-tools", "my-tools"),
+    ] {
+        insert_test_repo(&conn, id, slug, &format!("/nonexistent/{slug}"));
+        set_github(&conn, id, &format!("me/{slug}"));
+    }
+    // The binary reads the real clock, so the times are seeded at it, with a margin.
+    let now = Utc::now();
+    let app_at = now - TimeDelta::seconds(12 * 60 + 20);
+    let lib_at = now - TimeDelta::seconds(2 * 60 + 20);
+    let tools_at = now - TimeDelta::seconds(3 * 60 + 20);
+    let after = |repo: &str, n: u64| format!("After: https://github.com/me/{repo}/milestone/{n}");
+    let app = |n: u64, title: &str, description: Option<String>| {
+        SeedMilestone::new("me/my-app", n, title, description.as_deref())
+    };
+    let open = |numbers: std::ops::RangeInclusive<u64>, milestone: u64| {
+        numbers.map(move |n| SeedTicket::new(n, milestone, S::Open))
+    };
+    let mut tickets: Vec<SeedTicket> = open(40..=44, 11).collect();
+    tickets.push(SeedTicket::new(45, 11, S::Done));
+    tickets.push(SeedTicket::new(46, 11, S::NotPlanned));
+    tickets.push(SeedTicket::new(47, 11, S::Open).umbrella());
+    tickets.extend(open(60..=68, 12));
+    tickets.push(
+        SeedTicket::new(52, 14, S::Open).blocked_by(SeedBlocker::new("me/my-lib", 18, S::Open)),
+    );
+    tickets.extend(open(53..=55, 14));
+    tickets.extend(open(90..=92, 9));
+    store_synced(
+        &conn,
+        "r-app",
+        "me/my-app",
+        &[
+            app(9, "Old ideas", Some("Ideas for later.\nAfter: 1.5.0".to_string())),
+            app(11, "1.4.1", None),
+            app(12, "Keys and roles", Some(after("my-app", 11))),
+            app(
+                14,
+                "Faster lists",
+                Some(format!(
+                    "{}\nAfter: https://github.com/them/other/milestone/3",
+                    after("my-app", 12)
+                )),
+            ),
+        ],
+        &tickets,
+        app_at,
+    );
+    test_setters::insert_item(&conn, "r-app", "40");
+    store_synced(
+        &conn,
+        "r-lib",
+        "me/my-lib",
+        &[SeedMilestone::new("me/my-lib", 4, "Pool types", None)],
+        &[
+            SeedTicket::new(1, 4, S::Open),
+            SeedTicket::new(2, 4, S::Open),
+        ],
+        lib_at,
+    );
+    store_failed(&conn, "r-lib", "HTTP 502", now - TimeDelta::seconds(60));
+    store_synced(
+        &conn,
+        "r-tools",
+        "me/my-tools",
+        &[
+            SeedMilestone::new("me/my-tools", 1, "A", Some(&after("my-tools", 2))),
+            SeedMilestone::new("me/my-tools", 2, "B", Some(&after("my-tools", 1))),
+        ],
+        &[],
+        tools_at,
+    );
+
+    // A `gh` that leaves a mark when it runs.
+    let bin = tempfile::tempdir().unwrap();
+    let marker = bin.path().join("gh-ran");
+    let gh = bin.path().join("gh");
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let plan = |args: &[&str]| {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home.path(), &[bin.path()]);
+        cmd.arg("plan").args(args).assert()
+    };
+
+    let out = plan(&[]).success().get_output().clone();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "my-app (synced 12 minutes ago, new sync requested)\n\
+         \x20 #11  1.4.1             2 of 7 closed   running\n\
+         \x20 #12  Keys and roles    0 of 9 closed   waits for 1.4.1\n\
+         \x20 #14  Faster lists      0 of 4 closed   waits for Keys and roles; #52 for my-lib#18\n\
+         \x20 no order given:\n\
+         \x20 #9   Old ideas         0 of 3 closed   ready\n\
+         \n\
+         my-docs (never synced, new sync requested)\n\
+         \n\
+         my-lib (synced 2 minutes ago, last sync failed: HTTP 502)\n\
+         \x20 #4   Pool types        0 of 2 closed   ready\n\
+         \n\
+         my-tools (synced 3 minutes ago)\n\
+         \x20 #1   A                 0 of 0 closed   ready\n\
+         \x20 #2   B                 0 of 0 closed   ready\n"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "Warnings:\n\
+             \x20 my-app \"Old ideas\": \"After: 1.5.0\" is not a milestone's address. Write \
+             \"After: https://github.com/<owner>/<repo>/milestone/<number>\".\n\
+             \x20 my-app \"Faster lists\": \"After: https://github.com/them/other/milestone/3\" \
+             can't be read: them/other isn't registered here.\n\
+             \x20 \"A\" (my-tools #1) and \"B\" (my-tools #2) come after each other in a circle; \
+             they are listed by number.\n"
+        ),
+        "{stderr}"
+    );
+
+    let out = plan(&["--json"]).success().get_output().clone();
+    // The warnings are in the JSON only.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("Warnings:"), "{stderr}");
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let url = |repo: &str, n: u64| format!("https://github.com/me/{repo}/milestone/{n}");
+    let mref = |repo: &str, n: u64, title: &str| json!({"repo": repo, "number": n, "title": title});
+    let ready = json!({"kind": "ready"});
+    assert_eq!(
+        shown,
+        json!({
+            "repos": [
+                {
+                    "repo": "my-app",
+                    "synced_at": app_at.to_rfc3339(),
+                    "error": null,
+                    "sync_requested": true,
+                    "milestones": [
+                        {"number": 11, "title": "1.4.1", "url": url("my-app", 11),
+                         "order_given": true, "after": [],
+                         "tickets": {"closed": 2, "total": 7},
+                         "state": {"kind": "running"}},
+                        {"number": 12, "title": "Keys and roles", "url": url("my-app", 12),
+                         "order_given": true, "after": [mref("my-app", 11, "1.4.1")],
+                         "tickets": {"closed": 0, "total": 9},
+                         "state": {"kind": "waits", "waits_for": [
+                             {"kind": "milestone", "repo": "my-app", "number": 11,
+                              "title": "1.4.1"}]}},
+                        {"number": 14, "title": "Faster lists", "url": url("my-app", 14),
+                         "order_given": true, "after": [mref("my-app", 12, "Keys and roles")],
+                         "tickets": {"closed": 0, "total": 4},
+                         "state": {"kind": "waits", "waits_for": [
+                             {"kind": "milestone", "repo": "my-app", "number": 12,
+                              "title": "Keys and roles"},
+                             {"kind": "ticket", "ticket": 52, "blocker": "me/my-lib#18"}]}},
+                        {"number": 9, "title": "Old ideas", "url": url("my-app", 9),
+                         "order_given": false, "after": [],
+                         "tickets": {"closed": 0, "total": 3}, "state": ready},
+                    ],
+                },
+                {"repo": "my-docs", "synced_at": null, "error": null, "sync_requested": true,
+                 "milestones": null},
+                {
+                    "repo": "my-lib",
+                    "synced_at": lib_at.to_rfc3339(),
+                    "error": "HTTP 502",
+                    "sync_requested": false,
+                    "milestones": [
+                        {"number": 4, "title": "Pool types", "url": url("my-lib", 4),
+                         "order_given": false, "after": [],
+                         "tickets": {"closed": 0, "total": 2}, "state": ready},
+                    ],
+                },
+                {
+                    "repo": "my-tools",
+                    "synced_at": tools_at.to_rfc3339(),
+                    "error": null,
+                    "sync_requested": false,
+                    "milestones": [
+                        {"number": 1, "title": "A", "url": url("my-tools", 1),
+                         "order_given": true, "after": [],
+                         "tickets": {"closed": 0, "total": 0}, "state": ready},
+                        {"number": 2, "title": "B", "url": url("my-tools", 2),
+                         "order_given": true, "after": [],
+                         "tickets": {"closed": 0, "total": 0}, "state": ready},
+                    ],
+                },
+            ],
+            "warnings": [
+                {"kind": "not_an_address", "repo": "my-app", "number": 9, "text": "1.5.0"},
+                {"kind": "not_registered", "repo": "my-app", "number": 14,
+                 "url": "https://github.com/them/other/milestone/3"},
+                {"kind": "circle", "milestones": [mref("my-tools", 1, "A"),
+                                                  mref("my-tools", 2, "B")]},
+            ],
+        })
+    );
+
+    // The stale repo and the one never synced were asked for a sync, the fresh ones weren't.
+    let requested = conductor_core::milestones::repos_to_sync(
+        &conn,
+        conductor_core::milestones::SyncReason::Requested,
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(requested, ["r-app", "r-docs"]);
+    assert!(!marker.exists(), "gh ran: {:?}", std::fs::read_to_string(&marker));
+
+    // An unknown repo is refused as `queue status --repo` refuses it.
+    let refused = plan(&["--repo", "nope"]).code(1).get_output().clone();
+    let queue = conductor_cmd(home.path())
+        .args(["queue", "status", "--repo", "nope"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("repo not found: nope"), "{message}");
+    assert_eq!(message, String::from_utf8_lossy(&queue.stderr));
+}

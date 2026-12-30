@@ -7,11 +7,17 @@
 //! an item, and a person's or agent's full ticket sync (`conductor tickets sync` and the MCP tool
 //! `conductor_sync_tickets`) asks with [`request_sync_if_github`].
 //!
+//! [`plan()`] orders the stored open milestones by the `After:` lines of their descriptions and
+//! says what each waits for (#4581), for `conductor plan` and the MCP tool `conductor_plan`.
+//!
 //! This is only for display. What the queue holds and starts comes from `ticket_dependencies` and
 //! the unresolved blockers, which the ticket sync writes ([`crate::tickets`]).
 
 mod fetch;
+mod plan;
 mod store;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +38,10 @@ use crate::github_app::{resolve_named_app_token, TokenResolution};
 use crate::github_deps::RepoRef;
 use crate::issue_source::{IssueSource, IssueSourceManager};
 use crate::ticket_source::TicketSource;
+pub use plan::{
+    parse_after_lines, parse_milestone_address, plan, AfterLine, MilestoneRef, Plan,
+    PlanState, PlanWarning, PlannedMilestone, RepoPlan, TicketCount, WaitsFor,
+};
 use store::{Contents, RepoRow, StoredBlocker, StoredTicket, SyncRow};
 
 /// A repo's data is synced again when a request finds it older than this.
@@ -201,20 +211,30 @@ pub fn list_milestones(conn: &Connection) -> Result<MilestoneList> {
     // One read transaction, so that the answer doesn't mix the data of two syncs.
     let tx = conn.unchecked_transaction()?;
     let known = KnownRepos::read(&tx)?;
+    let repos = read_milestones(&tx, &known)?;
+    let repos = repos.into_iter().map(|(_, milestones)| milestones).collect();
+    Ok(MilestoneList { repos })
+}
+
+/// The stored open milestones of each repo of `known` whose tickets come from GitHub, by slug,
+/// with the repo. `conn` is the read transaction that `known` was read in.
+fn read_milestones<'k>(
+    conn: &Connection,
+    known: &'k KnownRepos,
+) -> Result<Vec<(&'k KnownRepo, RepoMilestones)>> {
     // One query for each kind of row, for every repo (#4497).
-    let mut contents = store::all_contents(&tx)?;
-    let mut ids = store::all_ticket_ids(&tx)?;
-    let repos = known
+    let mut contents = store::all_contents(conn)?;
+    let mut ids = store::all_ticket_ids(conn)?;
+    Ok(known
         .repos
         .iter()
         .filter(|repo| repo.source.is_some())
         .map(|repo| {
             let contents = contents.remove(&repo.row.id).unwrap_or_default();
             let ids = ids.remove(&repo.row.id).unwrap_or_default();
-            known.milestones_of(repo, contents, &ids)
+            (repo, known.milestones_of(repo, contents, &ids))
         })
-        .collect();
-    Ok(MilestoneList { repos })
+        .collect())
 }
 
 /// The stored ticket `number` of the repo with the slug `repo`. An error when no repo has the slug,
