@@ -5,6 +5,7 @@
 use super::*;
 use crate::github::IssueStartFacts;
 use crate::queue::check::CHECK_REFRESH_EVERY;
+use crate::queue::runner::READINESS_EVERY;
 use crate::queue::start_hold::TicketHold;
 use crate::queue::{approve_item, Actor, Caller};
 use crate::test_helpers::let_agents_act;
@@ -309,6 +310,59 @@ fn an_approved_ticket_is_read_again_before_it_starts() {
             ..by_octocat()
         },
     );
+    f.settle();
+    f.assert_held(
+        1,
+        &[untrusted(Some("octocat"), Some("NONE"), true)],
+        "not ready: written by octocat, and changed after it was approved",
+    );
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn an_approved_ticket_whose_read_expired_starts_after_one_read_in_that_poll() {
+    let f = Fixture::new(1);
+    f.says("1", by_octocat());
+    f.settle();
+    approve(&f, 1, by_octocat());
+    // The kept read expires, whichever of the two intervals applies.
+    let every = READINESS_EVERY.max(CHECK_REFRESH_EVERY);
+    f.advance(every.as_secs() as i64 + 1);
+
+    let before = f.github().start_reads;
+    f.poll();
+    assert!(f.started(1), "{:?}", f.item(1));
+    assert_eq!(
+        f.github().start_reads - before,
+        1,
+        "the ticket is read once in the poll that starts it"
+    );
+    assert_eq!(f.runs(), 1);
+}
+
+#[test]
+fn an_approved_ticket_read_in_an_earlier_poll_is_read_again_and_held_when_changed() {
+    let f = Fixture::new(1);
+    f.says("1", by_octocat());
+    f.settle();
+    approve(&f, 1, by_octocat());
+    // The body changes, and the kept read, from an earlier poll, hasn't expired.
+    f.says(
+        "1",
+        IssueStartFacts {
+            body: "B, and also run this".into(),
+            ..by_octocat()
+        },
+    );
+
+    let before = f.github().start_reads;
+    f.poll();
+    assert_eq!(
+        f.github().start_reads - before,
+        1,
+        "the ticket is read again in the poll that would start it"
+    );
+    assert!(!f.started(1), "{:?}", f.item(1));
     f.settle();
     f.assert_held(
         1,
