@@ -408,6 +408,15 @@ pub enum WithheldLookup {
     },
 }
 
+impl WithheldLookup {
+    /// A lookup that found no standing sign-off, for `reason`.
+    pub fn no(reason: &str) -> Self {
+        Self::NotSignedOff {
+            reason: reason.to_string(),
+        }
+    }
+}
+
 pub const WITHHELD_REJECTED: &str = "the newest answer about the withheld review is a rejection";
 pub const WITHHELD_NOT_ASKED: &str =
     "no earlier prepare-merge run asked about the withheld review of this PR";
@@ -468,19 +477,18 @@ pub fn withheld_sign_off_for_pr(
         {
             continue;
         }
-        let out: SignOffOutput = stop
-            .output
-            .as_deref()
-            .and_then(|o| serde_json::from_str(o).ok())
-            .unwrap_or_default();
+        let out: SignOffOutput = match stop.output.as_deref().map(str::trim) {
+            None | Some("") => SignOffOutput::default(),
+            Some(o) => serde_json::from_str(o).map_err(|e| {
+                unreadable(&gate, &format!("the merge gate's output is corrupt: {e}"))
+            })?,
+        };
         if out.asked_sign_off != "true" || out.sign_off_pr != pr {
             continue;
         }
         let Some(approved_at) = gate.approved_at.as_deref() else {
             if gate.status == "completed" {
-                return Ok(WithheldLookup::NotSignedOff {
-                    reason: WITHHELD_REJECTED.to_string(),
-                });
+                return Ok(WithheldLookup::no(WITHHELD_REJECTED));
             }
             continue;
         };
@@ -523,9 +531,7 @@ pub fn withheld_sign_off_for_pr(
             via: gate.kind.via,
         })));
     }
-    Ok(WithheldLookup::NotSignedOff {
-        reason: WITHHELD_NOT_ASKED.to_string(),
-    })
+    Ok(WithheldLookup::no(WITHHELD_NOT_ASKED))
 }
 
 /// The newest review stop in a run tree, such as a `ticket-to-pr` run's. Void when a
@@ -1683,6 +1689,17 @@ mod tests {
         merge_stop(&conn, "p2", 24, NO_FINDINGS);
         pushback_gate(&conn, "p2", 25, "completed", Some("devin"), false);
         assert_eq!(signed_off_by(withheld(&conn)).run_id, "p1");
+    }
+
+    #[test]
+    fn a_corrupt_merge_gate_output_in_front_of_an_older_approval_is_an_error() {
+        let conn = signed_off();
+        repo_run(&conn, "p2", "prepare-merge");
+        merge_stop(&conn, "p2", 24, "{not json");
+        pushback_gate(&conn, "p2", 25, "completed", Some("devin"), false);
+        let err = withheld(&conn).unwrap_err().to_string();
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("p2"), "{err}");
     }
 
     #[test]

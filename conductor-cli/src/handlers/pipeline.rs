@@ -749,29 +749,31 @@ fn handle_withheld_review(for_run: &str, pr: u64) -> Result<i32> {
             Some(repo_id) => {
                 review_acceptance::withheld_sign_off_for_pr(&conn, &repo_id, for_run, pr)?
             }
-            None => not_signed_off("the run that asks is not in the database or has no repo"),
+            None => WithheldLookup::no("the run that asks is not in the database or has no repo"),
         },
-        None => not_signed_off("there is no conductor database"),
+        None => WithheldLookup::no("there is no conductor database"),
     };
-    let value = match lookup {
-        WithheldLookup::SignedOff(sign_off) => {
-            let mut value = serde_json::to_value(&sign_off)?;
+    let json = match &lookup {
+        WithheldLookup::SignedOff(sign_off) => answer_json(Some(sign_off.as_ref()), "")?,
+        WithheldLookup::NotSignedOff { reason } => answer_json(None::<&()>, reason)?,
+    };
+    println!("{json}");
+    Ok(0)
+}
+
+/// One line of JSON shared by both lookups: `accepted`, `reason` and, for an answer that stands,
+/// its fields.
+fn answer_json<T: serde::Serialize>(accepted: Option<&T>, reason: &str) -> Result<String> {
+    let value = match accepted {
+        Some(answer) => {
+            let mut value = serde_json::to_value(answer)?;
             value["accepted"] = true.into();
             value["reason"] = "".into();
             value
         }
-        WithheldLookup::NotSignedOff { reason } => {
-            serde_json::json!({ "accepted": false, "reason": reason })
-        }
+        None => serde_json::json!({ "accepted": false, "reason": reason }),
     };
-    println!("{value}");
-    Ok(0)
-}
-
-fn not_signed_off(reason: &str) -> WithheldLookup {
-    WithheldLookup::NotSignedOff {
-        reason: reason.to_string(),
-    }
+    Ok(value.to_string())
 }
 
 /// Open the conductor database read-only; `None` when there is none.
@@ -898,18 +900,10 @@ fn find_acceptance(
 
 /// One line of JSON: `accepted`, `reason` and, for an acceptance, its fields.
 fn acceptance_json(lookup: &AcceptanceLookup) -> Result<String> {
-    let value = match lookup {
-        AcceptanceLookup::Accepted(acceptance) => {
-            let mut value = serde_json::to_value(acceptance)?;
-            value["accepted"] = true.into();
-            value["reason"] = "".into();
-            value
-        }
-        AcceptanceLookup::NotAccepted { reason, .. } => {
-            serde_json::json!({ "accepted": false, "reason": reason })
-        }
-    };
-    Ok(value.to_string())
+    match lookup {
+        AcceptanceLookup::Accepted(acceptance) => answer_json(Some(acceptance), ""),
+        AcceptanceLookup::NotAccepted { reason, .. } => answer_json(None::<&()>, reason),
+    }
 }
 
 pub fn handle_drift(
