@@ -752,6 +752,48 @@ fn every_state() -> Connection {
     conn
 }
 
+/// The items that wait for a person are read for all of them at once (#4562), with the answer of
+/// each read on its own: a gate and a failed item are listed, and the item of a paused run isn't.
+#[test]
+fn the_batched_reading_gives_the_waiting_items_of_the_one_by_one_reading() {
+    use crate::test_helpers::queue_fixture as fx;
+    let conn = create_test_conn();
+    let fixture = fx::seed_at(&conn, at(NOW));
+    let config = Config::default();
+    let (since, now) = (at(SINCE), at(NOW));
+    let recap = |conn: &Connection| {
+        let recap = queue_recap(conn, &config, since, None, now).unwrap();
+        let before = queue_recap_before(conn, &config, since, None, now).unwrap();
+        assert_eq!(recap, before);
+        recap
+    };
+    let kind_of = |recap: &QueueRecap, label: &str| {
+        let id = fixture.item(label);
+        recap
+            .waiting
+            .iter()
+            .find(|w| w.item_id == id)
+            .map(|w| w.kind)
+    };
+
+    let unpaused = recap(&conn);
+    assert_eq!(kind_of(&unpaused, fx::GATED), Some(WaitingKind::Gate));
+    assert_eq!(kind_of(&unpaused, fx::FAILED), Some(WaitingKind::Failed));
+    assert_eq!(kind_of(&unpaused, fx::RUNNING), None, "nobody is asked");
+
+    let gated = get_item(&conn, fixture.item(fx::GATED)).unwrap();
+    let run = gated.own_run_id().unwrap().to_string();
+    let pause = crate::test_helpers::paused_by(&run, "devin", "review", "2026-12-16T09:00:00Z");
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+        [run.as_str(), pause.as_str()],
+    )
+    .unwrap();
+    let paused = recap(&conn);
+    assert_eq!(kind_of(&paused, fx::GATED), None, "its run is paused");
+    assert_eq!(kind_of(&paused, fx::FAILED), Some(WaitingKind::Failed));
+}
+
 #[test]
 fn the_batched_reading_gives_the_recap_of_the_one_by_one_reading() {
     let conn = every_state();
