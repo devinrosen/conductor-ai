@@ -1875,6 +1875,27 @@
         ],
         "type": "string"
       },
+      "Fixes": {
+        "description": "How far an agent may go with fixes (#4629): how many `queue fixing` marks it may set on an\nitem since it was queued, and the longest one lasts. Both parts, always: no fixes at all is no\n`Fixes`. The parts are checked when they are made, so `attempts` is 1 or more and `longest` a\nminute or more.",
+        "properties": {
+          "attempts": {
+            "description": "How many `queue fixing` marks an agent may set on an item since it was queued: 1 or more.",
+            "format": "int32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "longest": {
+            "description": "The longest a mark an agent sets lasts: a duration of a minute or more, `\"1h\"` or `\"30m\"`.",
+            "example": "1h",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempts",
+          "longest"
+        ],
+        "type": "object"
+      },
       "GateActionRequest": {
         "properties": {
           "feedback": {
@@ -2740,17 +2761,16 @@
               "null"
             ]
           },
-          "fix_attempts": {
-            "description": "How many `queue fixing` marks an agent may set on an item since it was queued.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "fix_hours": {
-            "description": "The longest a mark an agent sets lasts, in hours.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
+          "fixes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Fixes",
+                "description": "How many `queue fixing` marks an agent may set on an item since it was queued, and the\nlongest one lasts. `null` when an agent may not mark an item as being fixed."
+              }
+            ]
           },
           "retry": {
             "description": "`queue retry`.",
@@ -2760,9 +2780,7 @@
         "required": [
           "answer_holds",
           "answer_gates",
-          "retry",
-          "fix_attempts",
-          "fix_hours"
+          "retry"
         ],
         "type": "object"
       },

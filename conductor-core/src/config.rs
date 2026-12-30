@@ -950,7 +950,14 @@ pub struct QueueConfig {
     ///
     /// A table may also set `notify` (#4473): what a person is told of while the mode is in force
     /// (`unhandled`, the default, `all` or `none`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ///
+    /// The old names of `fixes`, `fix_attempts` and `fix_hours`, are read as `fixes` (#4629).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::queue::watch::modes::deserialize_watch_modes"
+    )]
+    #[schemars(with = "BTreeMap<String, crate::queue::watch::WatchModeTable>")]
     pub watch_modes: BTreeMap<String, crate::queue::watch::WatchModeTable>,
     /// How long a request may wait in an agent's hands (#4473): the minutes from when it began to
     /// wait, unless a `queue fixing` mark lasts longer, and the minutes after an agent's `queue

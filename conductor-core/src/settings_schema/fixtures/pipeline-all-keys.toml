@@ -56,8 +56,7 @@ workflow = "hand-off"
 answer_holds = true
 answer_gates = ["plan", "review_stop"]
 retry = true
-fix_attempts = 1
-fix_hours = 1
+fixes = { attempts = 1, longest = "1h" }
 cost_cap_usd = 20
 
 [queue.branch_suites]
