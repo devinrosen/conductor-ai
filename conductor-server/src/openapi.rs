@@ -637,7 +637,10 @@ fn each_reference(schema: &mut RefOr<Schema>, visit: &mut dyn FnMut(&mut String)
         RefOr::T(Schema::OneOf(one)) => {
             one.items.iter_mut().for_each(|s| each_reference(s, visit));
             // The mapping names the variants too, which a rename must reach.
-            let mapping = one.discriminator.iter_mut().flat_map(|d| d.mapping.values_mut());
+            let mapping = one
+                .discriminator
+                .iter_mut()
+                .flat_map(|d| d.mapping.values_mut());
             for target in mapping {
                 if let Some(name) = target.strip_prefix(SCHEMAS) {
                     let mut name = name.to_string();

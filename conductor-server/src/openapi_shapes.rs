@@ -52,9 +52,9 @@ pub(crate) fn shape_components(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     for (name, mut variant) in variants {
         shape(&mut variant);
         match schemas.get(&name) {
-            Some(existing) if *existing != variant => panic!(
-                "the variant schema {name} would replace a different schema of that name"
-            ),
+            Some(existing) if *existing != variant => {
+                panic!("the variant schema {name} would replace a different schema of that name")
+            }
             Some(_) => {}
             None => {
                 schemas.insert(name, variant);
@@ -399,7 +399,10 @@ mod tests {
 
     #[test]
     fn lint_fails_on_a_one_of_with_a_null_branch_and_names_the_field() {
-        assert_found(&null_branch(), &["Outer.inner", "a oneOf with a null branch"]);
+        assert_found(
+            &null_branch(),
+            &["Outer.inner", "a oneOf with a null branch"],
+        );
     }
 
     #[test]
@@ -465,7 +468,9 @@ mod tests {
     #[allow(dead_code)]
     enum Shape {
         /// A circle.
-        Circle { radius: u32 },
+        Circle {
+            radius: u32,
+        },
         /// A shape that wraps another type.
         Wraps(Inner),
         Dot,
@@ -555,7 +560,9 @@ mod tests {
             "A shape.\n\nA client must accept a `kind` it doesn't know."
         );
         assert_eq!(schemas["ShapeCircle"]["description"], "A circle.");
-        let required = schemas["ShapeCircle"]["required"].as_array().expect("required");
+        let required = schemas["ShapeCircle"]["required"]
+            .as_array()
+            .expect("required");
         assert!(required.contains(&json!("kind")) && required.contains(&json!("radius")));
         assert_eq!(
             schemas["ShapeWraps"]["allOf"][0]["$ref"],
@@ -566,7 +573,10 @@ mod tests {
 
     #[test]
     fn an_external_enum_names_its_object_variants_and_keeps_text_inline() {
-        let after = shaped(vec![("Inner", Inner::schema()), ("External", External::schema())]);
+        let after = shaped(vec![
+            ("Inner", Inner::schema()),
+            ("External", External::schema()),
+        ]);
         assert_lint_clean(&after);
         let schemas = &after["components"]["schemas"];
         assert_eq!(schemas["External"]["discriminator"], Value::Null);
@@ -705,17 +715,24 @@ mod description {
             ])
         );
         assert_eq!(schema(&api, "WaitPerson")["required"], json!(["person"]));
-        assert_eq!(schema(&api, "WaitResource")["required"], json!(["resource"]));
+        assert_eq!(
+            schema(&api, "WaitResource")["required"],
+            json!(["resource"])
+        );
     }
 
     #[test]
     fn the_introduction_and_each_enum_say_unknown_values_must_be_accepted() {
         let api = committed();
-        let intro = api["info"]["description"].as_str().expect("an introduction");
+        let intro = api["info"]["description"]
+            .as_str()
+            .expect("an introduction");
         assert!(intro.contains("**Values that may grow.**"), "{intro}");
         assert!(
-            intro.contains("a client must accept a value, a `type` or `kind`, or a variant it \
-                            doesn't know"),
+            intro.contains(
+                "a client must accept a value, a `type` or `kind`, or a variant it \
+                            doesn't know"
+            ),
             "{intro}"
         );
         for name in [
@@ -762,7 +779,10 @@ mod description {
                     },
                     json!({ "action": "retry", "options": ["resume"] }),
                 ),
-                (ActionKind::CloseAsFixed, json!({ "action": "close_as_fixed" })),
+                (
+                    ActionKind::CloseAsFixed,
+                    json!({ "action": "close_as_fixed" }),
+                ),
                 (ActionKind::StartAnyway, json!({ "action": "start_anyway" })),
                 (
                     ActionKind::AnswerOnTicket {
@@ -957,7 +977,10 @@ mod description {
                     json!({ "kind": "blocker", "tickets": ["repo#2"] }),
                 ),
                 (PrChecks, json!({ "kind": "pr_checks" })),
-                (InLine { position: 3 }, json!({ "kind": "in_line", "position": 3 })),
+                (
+                    InLine { position: 3 },
+                    json!({ "kind": "in_line", "position": 3 }),
+                ),
                 (RunnerStopped, json!({ "kind": "runner_stopped" })),
                 (
                     QueuePaused {
