@@ -475,11 +475,7 @@ mod tests {
             for i in 0..n {
                 let id = format!("pg-{i:03}");
                 let status = STATUSES[i % STATUSES.len()];
-                let started = format!(
-                    "2025-01-01T{:02}:{:02}:00Z",
-                    (i / 2) / 60,
-                    (i / 2) % 60
-                );
+                let started = format!("2025-01-01T{:02}:{:02}:00Z", (i / 2) / 60, (i / 2) % 60);
                 tx.execute(
                     "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at) \
                      VALUES (?1, 'w1', 'p', ?2, ?3)",
@@ -492,7 +488,10 @@ mod tests {
         }
         // Newest first; of two runs that start together, the one inserted first.
         runs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-        let runs = runs.into_iter().map(|(id, status, _)| (id, status)).collect();
+        let runs = runs
+            .into_iter()
+            .map(|(id, status, _)| (id, status))
+            .collect();
         (tmp, state, runs)
     }
 

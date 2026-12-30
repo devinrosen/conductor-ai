@@ -1791,11 +1791,17 @@ mod tests {
             listed.contains("#/components/schemas/ListedWorkflowRun"),
             "{listed}"
         );
-        assert!(!listed.contains("#/components/schemas/WorkflowRun\""), "{listed}");
+        assert!(
+            !listed.contains("#/components/schemas/WorkflowRun\""),
+            "{listed}"
+        );
         let properties = &schemas["ListedWorkflowRun"]["properties"];
         assert!(properties.get("inputs_left_out").is_some(), "{properties}");
         assert!(properties.get("inputs").is_some(), "{properties}");
-        assert!(properties.get("definition_snapshot").is_none(), "{properties}");
+        assert!(
+            properties.get("definition_snapshot").is_none(),
+            "{properties}"
+        );
         let full = &schemas["WorkflowRun"]["properties"];
         assert!(full.get("definition_snapshot").is_some(), "{full}");
         assert!(full.get("inputs_left_out").is_none(), "{full}");
