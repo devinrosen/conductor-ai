@@ -158,6 +158,7 @@ pub struct RecapAction {
     /// The server key the action was taken with (#4536), as it was named then. Left out for an
     /// action without one, so such a row reads as before.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub key: Option<RecordedKey>,
 }
 

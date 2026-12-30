@@ -12,6 +12,7 @@ pub mod fallback;
 pub mod milestone_sync;
 pub mod notify;
 pub mod openapi;
+pub(crate) mod openapi_shapes;
 pub mod origin;
 pub mod own_conn;
 pub mod pool_assignments;

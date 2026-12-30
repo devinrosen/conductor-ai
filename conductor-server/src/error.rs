@@ -38,6 +38,7 @@ pub struct ErrorResponse {
     error: String,
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     admission: Option<AdmissionDecision>,
     /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate
     /// answer.

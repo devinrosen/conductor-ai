@@ -27,6 +27,7 @@ pub struct ConductorWorkflowRun {
     pub default_bot_name: Option<String>,
     /// Set on a run that failed on a Claude usage limit and can resume later (#3492).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub usage_limit: Option<UsageLimitState>,
     /// Set on a run that ended on purpose, so every surface can show it as stopped: a
     /// `stopped` run (#3747, a `FLOW_STOP:` script or a `stop` statement; the reason comes
@@ -38,6 +39,7 @@ pub struct ConductorWorkflowRun {
     /// reason begins with the reserved `refused: `. Such a run is not a failure and can't be
     /// resumed, since it would refuse again. No other run has the field.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub refused: Option<RunRefusal>,
     #[serde(flatten)]
     pub figures: RunFigures,
@@ -303,6 +305,7 @@ pub struct ListedConductorWorkflowRun {
     pub default_bot_name: Option<String>,
     /// Set on a run that failed on a Claude usage limit and can resume later.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub usage_limit: Option<UsageLimitState>,
     /// Set on a run that ended on purpose, as on `GET /api/workflows/runs/{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,6 +313,7 @@ pub struct ListedConductorWorkflowRun {
     /// Set on a `stopped` run that a recipe or script refused on purpose, as on
     /// `GET /api/workflows/runs/{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub refused: Option<RunRefusal>,
     #[serde(flatten)]
     pub figures: RunFigures,
