@@ -52,7 +52,7 @@ fn run_acli_search(jql: &str, limit: &str) -> Result<String> {
             "--limit",
             limit,
             "--fields",
-            "key,summary,status,priority,assignee,labels,description",
+            "key,summary,status,priority,assignee,labels,description,issuetype",
         ])
         .output()
         .map_err(|e| {
@@ -179,6 +179,7 @@ fn parse_jira_issues(json_str: &str, base_url: &str) -> Result<Vec<TicketInput>>
                 children: vec![],
                 parent: None,
                 github_deps: None,
+                issue_dates: None,
             }
         })
         .collect();

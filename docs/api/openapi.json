@@ -1966,6 +1966,39 @@
         ],
         "type": "object"
       },
+      "FlowWeek": {
+        "description": "One week, from Monday at midnight to the next Monday at midnight, in the server's zone.",
+        "properties": {
+          "done": {
+            "$ref": "#/components/schemas/KindCounts",
+            "description": "The tickets closed as done in the week."
+          },
+          "ends_at": {
+            "description": "RFC 3339: the next Monday, also for the week still going.",
+            "type": "string"
+          },
+          "filed": {
+            "$ref": "#/components/schemas/KindCounts",
+            "description": "The tickets filed in the week."
+          },
+          "not_planned": {
+            "$ref": "#/components/schemas/KindCounts",
+            "description": "The tickets closed as not planned in the week."
+          },
+          "starts_at": {
+            "description": "RFC 3339.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "starts_at",
+          "ends_at",
+          "filed",
+          "done",
+          "not_planned"
+        ],
+        "type": "object"
+      },
       "GateActionRequest": {
         "properties": {
           "feedback": {
@@ -2816,6 +2849,38 @@
         ],
         "type": "string"
       },
+      "KindCounts": {
+        "description": "Tickets by kind. `none` counts those without a kind.",
+        "properties": {
+          "bug": {
+            "description": "Bugs.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "feature": {
+            "description": "Features.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "none": {
+            "description": "Tickets without a kind.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upkeep": {
+            "description": "Upkeep.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bug",
+          "feature",
+          "upkeep",
+          "none"
+        ],
+        "type": "object"
+      },
       "LimitSource": {
         "description": "Where a step's limit comes from.\n\nA client must accept a value it doesn't know.",
         "enum": [
@@ -3613,6 +3678,41 @@
           "build",
           "started_at",
           "heartbeat_at"
+        ],
+        "type": "object"
+      },
+      "Pace": {
+        "description": "How fast tickets were filed and closed over the last whole days, each rounded to one decimal.",
+        "properties": {
+          "closed_per_day": {
+            "description": "The tickets closed in those days, done and not planned together, divided by `days`.",
+            "format": "double",
+            "type": "number"
+          },
+          "days": {
+            "description": "The whole days counted: always 14, today left out.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "days_left": {
+            "description": "The open tickets divided by `closed_per_day` before it is rounded; `null` when nothing was\nclosed.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "filed_per_day": {
+            "description": "The tickets filed in those days, divided by `days`.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "days",
+          "filed_per_day",
+          "closed_per_day"
         ],
         "type": "object"
       },
@@ -6857,6 +6957,56 @@
         ],
         "type": "object"
       },
+      "RepoFlow": {
+        "description": "One repo's GitHub tickets.",
+        "properties": {
+          "open": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KindCounts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tickets open now, by kind."
+          },
+          "pace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Pace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The pace over the last 14 whole days."
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": "string"
+          },
+          "synced_at": {
+            "description": "When the last read of its closed issues that succeeded started (RFC 3339, in the server's\nzone); `null` when they were never read, and then `open` and `pace` are `null` too and\n`weeks` is empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "weeks": {
+            "description": "The week still going, then the finished weeks, newest first. None begins before counting\nstarts, so there can be fewer than asked for.",
+            "items": {
+              "$ref": "#/components/schemas/FlowWeek"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repo",
+          "weeks"
+        ],
+        "type": "object"
+      },
       "RepoMilestones": {
         "description": "The open milestones of one repo, as of its last sync.",
         "properties": {
@@ -8898,6 +9048,22 @@
         ],
         "type": "object"
       },
+      "TicketFlow": {
+        "description": "The tickets filed and closed, as `GET /api/tickets/flow` returns them. An absent value is\n`null`, never a missing key.",
+        "properties": {
+          "repos": {
+            "description": "The repo asked for; without one, every registered repo, by slug.",
+            "items": {
+              "$ref": "#/components/schemas/RepoFlow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repos"
+        ],
+        "type": "object"
+      },
       "TicketHold": {
         "description": "One reason the queue doesn't start a ticket yet (#4600), as every surface shows it.\n\nA client must accept a `kind` it doesn't know.",
         "discriminator": {
@@ -8965,6 +9131,15 @@
         ],
         "type": "object"
       },
+      "TicketKind": {
+        "description": "What a ticket is for, by its GitHub labels or its Jira issue type.\n\nA client must accept a value it doesn't know.",
+        "enum": [
+          "bug",
+          "feature",
+          "upkeep"
+        ],
+        "type": "string"
+      },
       "TicketSyncResponse": {
         "description": "What the sync did, repo by repo.",
         "properties": {
@@ -9028,6 +9203,17 @@
             "description": "What its runs cost, their child runs included.",
             "format": "double",
             "type": "number"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its kind by its labels or Jira issue type, as they are now (docs/queue.md, \"The kind of a\nticket\"); `null` when it has none or the ticket is no longer known."
           },
           "parts_ms": {
             "$ref": "#/components/schemas/TimeParts",
@@ -15118,6 +15304,81 @@
         "summary": "List a repo's worktrees, without the merged and abandoned ones unless asked for.",
         "tags": [
           "worktrees"
+        ],
+        "x-role": "machine"
+      }
+    },
+    "/api/tickets/flow": {
+      "get": {
+        "description": "Weeks start on Monday at midnight in the server's time zone. The week still going comes first,\nwith the next Monday as its `ends_at`, then the finished weeks, newest first. Counting starts 26\nweeks before a repo's first read of closed issues, and a week that begins before that is left\nout, so there can be fewer weeks than asked for. `pace` covers the 14 whole days that end at\nthe last midnight, so today doesn't count; `days_left` is the open tickets divided by\n`closed_per_day` before it is rounded, `null` when nothing was closed.\n\nOnly GitHub issues count, and no umbrella: one with the label `umbrella`, or that a stored\nticket names in its `Part k/M of #U` header. A repo whose closed issues were never read, a\nJira-only one included, has `synced_at`, `open` and `pace` `null` and no weeks. `none` counts\nthe tickets without a kind. Read from the database, which each ticket sync updates.",
+        "operationId": "get_ticket_flow",
+        "parameters": [
+          {
+            "description": "The repo's slug. Without it, every registered repo, by slug.",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "How many finished weeks, newest first: from 1 to 52, 8 when left out. The week still going\ncomes before them as one entry more.",
+            "in": "query",
+            "name": "weeks",
+            "required": false,
+            "schema": {
+              "maximum": 52,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketFlow"
+                }
+              }
+            },
+            "description": "Each repo's GitHub tickets open now by kind, the pace over the last 14 whole days, and the tickets filed, done and not planned in each week, the week still going first"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "`weeks` isn't from 1 to 52, or there is an unknown parameter"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "How fast GitHub tickets are filed and closed, and how many days of work are open.",
+        "tags": [
+          "tickets"
         ],
         "x-role": "machine"
       }

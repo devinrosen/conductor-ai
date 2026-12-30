@@ -202,6 +202,7 @@ pub(super) fn tool_upsert_ticket(
         children,
         parent,
         github_deps: None,
+        issue_dates: None,
     };
 
     let syncer = TicketSyncer::new(conn);
@@ -517,6 +518,7 @@ mod tests {
             children: vec![],
             parent: None,
             github_deps: None,
+            issue_dates: None,
         };
         let syncer = TicketSyncer::new(&conn);
         syncer.sync_and_close_tickets(&repo.id, "github", &[ticket]);

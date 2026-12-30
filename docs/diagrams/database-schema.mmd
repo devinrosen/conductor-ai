@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (123 migrations)
+%% Entity-relationship diagram for conductor.db (124 migrations)
 erDiagram
 
     _conductor_meta {
@@ -329,6 +329,12 @@ erDiagram
         text set_at
     }
 
+    ticket_closed_reads {
+        text repo_id FK
+        text counting_from
+        text read_at
+    }
+
     ticket_dependencies {
         text from_ticket_id FK
         text to_ticket_id FK
@@ -554,6 +560,7 @@ erDiagram
     repos ||--o{ worktrees : "has"
     repos ||--o{ tickets : "has"
     repos ||--o| milestone_syncs : "synced"
+    repos ||--o| ticket_closed_reads : "closed issues read"
     repos ||--o{ milestones : "has"
     repos ||--o{ features : "has"
     repos ||--o{ agent_created_issues : "has"

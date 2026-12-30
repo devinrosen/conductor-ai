@@ -136,6 +136,7 @@ empty is an `anyOf` with `null`; one that is left out when empty is not in `requ
         crate::routes::push::remove_device,
         // A ticket sync now
         crate::routes::tickets::sync_tickets,
+        crate::routes::tickets::get_ticket_flow,
         // Workflows
         crate::routes::workflows::list_all_workflow_runs_handler,
         crate::routes::workflows::get_workflow_run,
@@ -1598,6 +1599,45 @@ mod tests {
                 assert!(properties.get(field).is_some(), "{schema}.{field}");
             }
         }
+    }
+
+    #[test]
+    fn ticket_flow_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let get = &doc["paths"]["/api/tickets/flow"]["get"];
+        let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/TicketFlow");
+        let params = get["parameters"].as_array().unwrap();
+        for param in ["repo", "weeks"] {
+            let documented = params.iter().find(|p| p["name"] == param);
+            let documented = documented.unwrap_or_else(|| panic!("{param}: {get}"));
+            assert_ne!(documented["required"], true, "{param} is optional");
+        }
+        for status in ["400", "404"] {
+            assert!(get["responses"].get(status).is_some(), "{status}: {get}");
+        }
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 5] = [
+            ("TicketFlow", &["repos"]),
+            ("RepoFlow", &["repo", "synced_at", "open", "pace", "weeks"]),
+            ("KindCounts", &["bug", "feature", "upkeep", "none"]),
+            (
+                "Pace",
+                &["days", "filed_per_day", "closed_per_day", "days_left"],
+            ),
+            (
+                "FlowWeek",
+                &["starts_at", "ends_at", "filed", "done", "not_planned"],
+            ),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
+        let kind = &schemas["TicketTrends"]["properties"]["kind"];
+        assert!(!kind.is_null(), "{}", schemas["TicketTrends"]);
     }
 
     #[test]

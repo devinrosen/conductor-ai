@@ -1,6 +1,9 @@
 //! `POST /api/tickets/sync` (#4404): sync the tickets of every repo, or of one, now, instead of
 //! waiting for the server's timer. It goes through [`crate::ticket_sync::TicketSyncs`], so a repo
 //! that is syncing already isn't synced twice: the request gets that sync's result.
+//!
+//! `GET /api/tickets/flow` (#4632): the GitHub tickets filed and closed per week, the pace and the
+//! work left. A read, registered in [`crate::routes::api_router`].
 
 use crate::recorded::RequestCaller;
 use std::sync::Arc;
@@ -11,7 +14,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use conductor_core::queue::{ActionRecord, QueueActionKind};
 use conductor_core::repo::RepoManager;
-use conductor_core::tickets::RepoSyncSummary;
+use conductor_core::tickets::flow::DEFAULT_WEEKS;
+use conductor_core::tickets::{ticket_flow, RepoSyncSummary, TicketFlow};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::KeyCheck;
@@ -34,6 +38,67 @@ pub fn router(keys: Arc<KeyCheck>) -> Router<AppState> {
 
 fn sync_route() -> Router<AppState> {
     Router::new().route("/api/tickets/sync", post(sync_tickets))
+}
+
+/// Which repo's tickets, and how many finished weeks.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct TicketFlowQuery {
+    /// The repo's slug. Without it, every registered repo, by slug.
+    pub repo: Option<String>,
+    /// How many finished weeks, newest first: from 1 to 52, 8 when left out. The week still going
+    /// comes before them as one entry more.
+    #[param(minimum = 1, maximum = 52)]
+    pub weeks: Option<usize>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/tickets/flow",
+    params(TicketFlowQuery),
+    responses(
+        (status = 200, description = "Each repo's GitHub tickets open now by kind, the pace over the last 14 whole days, and the tickets filed, done and not planned in each week, the week still going first", body = TicketFlow),
+        (status = 400, description = "`weeks` isn't from 1 to 52, or there is an unknown parameter", body = ErrorResponse),
+        (status = 404, description = "No repo has this slug", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "tickets",
+)]
+/// How fast GitHub tickets are filed and closed, and how many days of work are open.
+///
+/// Weeks start on Monday at midnight in the server's time zone. The week still going comes first,
+/// with the next Monday as its `ends_at`, then the finished weeks, newest first. Counting starts 26
+/// weeks before a repo's first read of closed issues, and a week that begins before that is left
+/// out, so there can be fewer weeks than asked for. `pace` covers the 14 whole days that end at
+/// the last midnight, so today doesn't count; `days_left` is the open tickets divided by
+/// `closed_per_day` before it is rounded, `null` when nothing was closed.
+///
+/// Only GitHub issues count, and no umbrella: one with the label `umbrella`, or that a stored
+/// ticket names in its `Part k/M of #U` header. A repo whose closed issues were never read, a
+/// Jira-only one included, has `synced_at`, `open` and `pace` `null` and no weeks. `none` counts
+/// the tickets without a kind. Read from the database, which each ticket sync updates.
+pub async fn get_ticket_flow(
+    State(state): State<AppState>,
+    Query(query): Query<TicketFlowQuery>,
+) -> Result<Json<TicketFlow>, ApiError> {
+    let config = state.config.read().await.clone();
+    // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    let db_path = state.db_path.clone();
+    let flow = crate::timings::spawn_blocking(move || -> Result<TicketFlow, ApiError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let weeks = query.weeks.unwrap_or(DEFAULT_WEEKS);
+        Ok(ticket_flow(
+            &conn,
+            &config,
+            query.repo.as_deref(),
+            weeks,
+            chrono::Utc::now(),
+            &chrono::Local,
+        )?)
+    })
+    .await??;
+    Ok(Json(flow))
 }
 
 /// Which repo to sync.
