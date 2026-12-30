@@ -796,8 +796,9 @@ mod tests {
         assert!(err.contains("the foreach item has no such key"), "{err}");
         assert!(err.contains("has_ticket = true"), "{err}");
 
-        let err = validate_child_ticket_input("ticket-to-pr", &[unset("ticket_id", "child_ticket")])
-            .unwrap_err();
+        let err =
+            validate_child_ticket_input("ticket-to-pr", &[unset("ticket_id", "child_ticket")])
+                .unwrap_err();
         assert!(err.contains("{{child_ticket}}"), "{err}");
         assert!(err.contains("the parent run has no such variable"), "{err}");
 
