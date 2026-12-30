@@ -188,6 +188,49 @@ impl RunWaitFacts for DbFacts<'_> {
     }
 }
 
+/// [`RunWaitFacts`] of runs read already, with the last answers of their waits read in one
+/// query ([`last_answers`]), for the facts of many queue items at once (#4562). `answers` is
+/// `None` when that query failed: a wait that needs its answer then fails, as it does when the
+/// answer is read from the database.
+pub(crate) struct KnownFacts<'r> {
+    pub(crate) rows: &'r HashMap<String, crate::workflow::AncestorRow>,
+    pub(crate) answers: Option<&'r LastAnswers>,
+}
+
+/// The last answer of each wait, keyed by the run and the step it waits on (#4562).
+pub(crate) type LastAnswers = HashMap<(String, String), (String, String)>;
+
+impl RunWaitFacts for KnownFacts<'_> {
+    type Err = String;
+
+    fn pool_wait(&mut self, run_id: &str) -> std::result::Result<Option<PoolWait>, String> {
+        Ok(self.rows.get(run_id).and_then(|row| pool_wait_of(&row.run)))
+    }
+
+    fn is_own_merge_pool(
+        &mut self,
+        run_id: &str,
+        pool: &PoolKey,
+    ) -> std::result::Result<bool, String> {
+        Ok(self
+            .rows
+            .get(run_id)
+            .is_some_and(|row| is_own_merge_pool_of(&row.place, pool)))
+    }
+
+    fn last_answer(
+        &mut self,
+        wait: &PoolWait,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        let answers = self
+            .answers
+            .ok_or_else(|| "the last answers of the waits could not be read".to_string())?;
+        Ok(answers
+            .get(&(wait.run_id.clone(), wait.step.clone()))
+            .cloned())
+    }
+}
+
 /// The place that the run of a `running`, `gated`, `preparing` or `merging` `item` waits for. A
 /// merge that waits for its own place waits for another merge instead ([`held_merge`]).
 pub(crate) fn item_slot_wait(

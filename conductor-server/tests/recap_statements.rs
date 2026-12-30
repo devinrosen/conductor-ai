@@ -1,6 +1,6 @@
 //! `GET /api/queue/recap` runs a fixed number of statements (#4493): the same with 5 and with 50
-//! merged items in the window, and at most [`LIMIT`], apart from those that opening its
-//! connection runs.
+//! merged items in the window, and with 5 and with 50 unfinished items (#4562), and at most
+//! [`LIMIT`], apart from those that opening its connection runs.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -42,8 +42,8 @@ fn statements_to_open(db: &Path) -> u64 {
 /// `merged` items of `alpha` merged in the 12 hours before `now`, each with three ended runs that
 /// have current figures, a child run, an agent's cost and a failed start; and the same other items
 /// whatever `merged` is: one at a waiting person gate, one parked as failed, one added in the
-/// window, and a usage hold.
-fn seed(conn: &Connection, merged: usize, now: DateTime<Utc>) {
+/// window, and a usage hold. Then `unfinished` more items, at a gate, failed and running by turns.
+fn seed(conn: &Connection, merged: usize, unfinished: usize, now: DateTime<Utc>) {
     insert_test_repo(conn, "r1", "alpha", "/nonexistent/recap-statements");
     for i in 0..merged {
         let at = now - Duration::minutes(10 * (i as i64 + 1));
@@ -90,6 +90,7 @@ fn seed(conn: &Connection, merged: usize, now: DateTime<Utc>) {
 
     queue::insert_item_on_base(conn, "r1", "added", "main", hours_ago(1));
     queue::insert_hold_log(conn, hours_ago(4), hours_ago(3));
+    queue::insert_unfinished_items(conn, "r1", unfinished, now);
 }
 
 async fn timings(client: &reqwest::Client, base: &str) -> Value {
@@ -111,13 +112,14 @@ fn route_entry(report: &Value) -> Option<&Value> {
 }
 
 /// The statements one `GET /api/queue/recap` of the last day runs, less those of opening its
-/// connection, on a server over a database seeded with `merged` merged items.
-async fn statements_of_recap(merged: usize) -> u64 {
+/// connection, on a server over a database seeded with `merged` merged and `unfinished` more
+/// unfinished items.
+async fn statements_of_recap(merged: usize, unfinished: usize) -> u64 {
     let tmp = TestDb::new();
     let db_path = tmp.path().to_path_buf();
     let conn = conductor_core::db::open_database(&db_path).unwrap();
     let now = Utc::now();
-    seed(&conn, merged, now);
+    seed(&conn, merged, unfinished, now);
 
     let state = AppState::new(conn, Config::default(), db_path.clone(), 64);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -178,11 +180,24 @@ async fn statements_of_recap(merged: usize) -> u64 {
 
 #[tokio::test]
 async fn the_recap_runs_the_same_few_statements_for_any_number_of_merged_items() {
-    let few = statements_of_recap(5).await;
-    let many = statements_of_recap(50).await;
+    let few = statements_of_recap(5, 0).await;
+    let many = statements_of_recap(50, 0).await;
     assert!(
         few <= LIMIT,
         "{few} statements with 5 merged items, at most {LIMIT}"
     );
     assert_eq!(few, many, "5 merged items: {few} statements, 50: {many}");
+}
+
+/// A third of the unfinished items wait at a person gate, a third are parked as failed and a
+/// third are running: the recap reads their facts for all of them at once (#4562).
+#[tokio::test]
+async fn the_recap_runs_the_same_few_statements_for_any_number_of_unfinished_items() {
+    let few = statements_of_recap(0, 5).await;
+    let many = statements_of_recap(0, 50).await;
+    assert!(
+        few <= LIMIT,
+        "{few} statements with 5 unfinished items, at most {LIMIT}"
+    );
+    assert_eq!(few, many, "5 unfinished: {few} statements, 50: {many}");
 }

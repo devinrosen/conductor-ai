@@ -1,14 +1,18 @@
 //! The per-item reading of the merged items and of the gate answers' roots from before #4493,
-//! kept so that tests can show the batched reading gives the same recap.
+//! and of the items that wait for a person from before #4562, kept so that tests can show the
+//! batched reading gives the same recap.
 
 use super::*;
 use rusqlite::OptionalExtension;
 
+use crate::queue::readiness::item_facts_one_by_one;
+use crate::queue::wait::item_run_is_paused;
 use crate::workflow::{run_figures::current_figures_sql, run_stats};
 
 /// [`queue_recap`] with the per-item reading from before #4493: one query for each merged item's
-/// merge run end and each of its runs' costs, and one for each old gate answer's root. Kept so
-/// that tests can show the answer is unchanged.
+/// merge run end and each of its runs' costs, one for each old gate answer's root (#4493), and
+/// several for each open item's facts and paused run (#4562). Kept so that tests can show the
+/// answer is unchanged.
 pub fn queue_recap_before(
     conn: &Connection,
     config: &Config,
@@ -19,6 +23,7 @@ pub fn queue_recap_before(
     let reading = Reading {
         merged: merged_items,
         roots: roots_one_by_one,
+        waiting: waiting_one_by_one,
     };
     recap_with(conn, config, since, repo_slug, now, reading)
 }
@@ -30,6 +35,26 @@ fn roots_one_by_one(conn: &Connection, run_ids: &[String]) -> Result<HashMap<Str
         roots.insert(run_id.clone(), crate::waits::root_run_id(conn, run_id)?);
     }
     Ok(roots)
+}
+
+/// The open items of `rows` that need a person at `now`, oldest request first, with each item's
+/// paused run and facts read on their own.
+fn waiting_one_by_one(
+    conn: &Connection,
+    rows: &[Row],
+    now: DateTime<Utc>,
+) -> Result<Vec<RecapWaiting>> {
+    let mut waiting = Vec::new();
+    for row in rows {
+        let item = &row.view;
+        if item.state.is_finished() || item_run_is_paused(conn, item)? {
+            continue;
+        }
+        let facts = item_facts_one_by_one(conn, item, GateLookup::Lenient, now)?;
+        waiting.extend(recap_waiting(item, facts, now));
+    }
+    sort_waiting(&mut waiting);
+    Ok(waiting)
 }
 
 /// The items of `rows` whose merge ended in the window, oldest first.

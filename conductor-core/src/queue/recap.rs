@@ -21,11 +21,11 @@ use super::actor::{
     StoredAction,
 };
 use super::cost::run_costs;
-use super::readiness::{item_facts, GateLookup, ItemFacts};
+use super::readiness::{items_facts, GateLookup, ItemFacts};
 use super::report::history;
 use super::runkon::item::AGENT_POOL;
 use super::store::{Row, Stores};
-use super::wait::{item_run_is_paused, QueueWaitCause};
+use super::wait::QueueWaitCause;
 use super::{find_repo, park_kind_at, ParkKind, QueueItem, QueueState};
 use crate::config::Config;
 use crate::db::query_collect;
@@ -249,6 +249,7 @@ pub fn queue_recap(
     let reading = Reading {
         merged: merged_items,
         roots: crate::waits::root_run_ids,
+        waiting: waiting_items,
     };
     recap_with(conn, config, since, repo_slug, now, reading)
 }
@@ -261,10 +262,15 @@ type ReadMerged =
 /// The root run of each run ID, by run ID.
 type ReadRoots = fn(&Connection, &[String]) -> Result<HashMap<String, String>>;
 
-/// How [`recap_with`] reads the merged items and the roots of the gate answers' runs.
+/// The open items of the rows that need a person at the time given, oldest request first.
+type ReadWaiting = fn(&Connection, &[Row], DateTime<Utc>) -> Result<Vec<RecapWaiting>>;
+
+/// How [`recap_with`] reads the merged items, the roots of the gate answers' runs and the items
+/// that wait for a person.
 struct Reading {
     merged: ReadMerged,
     roots: ReadRoots,
+    waiting: ReadWaiting,
 }
 
 /// [`queue_recap`], with the merged items and the gate answers' roots read as `reading` says.
@@ -294,7 +300,7 @@ fn recap_with(
         .collect();
 
     let merged = (reading.merged)(conn, &rows, &in_window)?;
-    let waiting = waiting_items(conn, &rows, now)?;
+    let waiting = (reading.waiting)(conn, &rows, now)?;
     let (agent_actions, recorded) = agent_actions(conn, since, now, repo_id, &slugs)?;
     let not_recorded = not_recorded(
         conn,
@@ -473,49 +479,68 @@ fn parse_time_or_warn(value: &str, what: &str, id: &str) -> Option<DateTime<Utc>
 /// The open items of `rows` that need a person at `now`, oldest request first. The rule is the
 /// one `queue wait` uses for its gate and parked events: an item whose run is paused, one being
 /// fixed and a cost or usage outcome aren't listed.
+///
+/// The facts of all the items, and which of their runs are paused, are read once, in a fixed
+/// number of queries however many items there are (#4562).
 fn waiting_items(conn: &Connection, rows: &[Row], now: DateTime<Utc>) -> Result<Vec<RecapWaiting>> {
-    let mut waiting = Vec::new();
-    for row in rows {
-        let item = &row.view;
-        if item.state.is_finished() || item_run_is_paused(conn, item)? {
-            continue;
-        }
-        let ItemFacts {
-            waiting_gate,
-            person_request,
-            ..
-        } = item_facts(conn, item, GateLookup::Lenient, now)?;
-        let cause = QueueWaitCause::of(person_request.as_ref(), waiting_gate.is_some(), item, now);
-        let kind = match cause {
-            Some(QueueWaitCause::Gate) => WaitingKind::Gate,
-            Some(QueueWaitCause::NotReady) => WaitingKind::NotReady,
-            Some(QueueWaitCause::Parked) => match park_kind_at(item, now) {
-                Some(ParkKind::SignOff) => WaitingKind::SignOff,
-                Some(ParkKind::AlreadyFixed) => WaitingKind::AlreadyFixed,
-                _ => WaitingKind::Failed,
-            },
-            _ => continue,
-        };
-        let Some(request) = person_request else {
-            continue;
-        };
-        let detail = match (&waiting_gate, kind) {
-            (Some(gate), WaitingKind::Gate) => Some(gate.step_name.clone()),
-            _ => item.parked_reason.clone(),
-        };
-        waiting.push(RecapWaiting {
-            item_id: item.id.clone(),
-            repo: item.repo_slug.clone(),
-            ticket: item.ticket_source_id.clone(),
-            title: item.ticket_title.clone(),
-            kind,
-            reason: request.asks.clone(),
-            detail,
-            since: request.since.clone(),
-        });
-    }
-    waiting.sort_by_key(|w| (parse_time(&w.since), w.item_id.clone()));
+    let items: Vec<&QueueItem> = rows
+        .iter()
+        .map(|row| &row.view)
+        .filter(|item| !item.state.is_finished())
+        .collect();
+    let (mut facts, runs) =
+        items_facts(conn, &items, GateLookup::Lenient, GateLookup::Strict, now)?;
+    let mut waiting: Vec<RecapWaiting> = items
+        .into_iter()
+        .filter(|item| !runs.is_paused(item))
+        .filter_map(|item| {
+            let item_facts = facts.remove(&item.id).unwrap_or_default();
+            recap_waiting(item, item_facts, now)
+        })
+        .collect();
+    sort_waiting(&mut waiting);
     Ok(waiting)
+}
+
+/// What the open, unpaused `item` waits for a person for at `now`, given its `facts`; `None`
+/// when it doesn't wait for one.
+fn recap_waiting(item: &QueueItem, facts: ItemFacts, now: DateTime<Utc>) -> Option<RecapWaiting> {
+    let ItemFacts {
+        waiting_gate,
+        person_request,
+        ..
+    } = facts;
+    let cause = QueueWaitCause::of(person_request.as_ref(), waiting_gate.is_some(), item, now);
+    let kind = match cause {
+        Some(QueueWaitCause::Gate) => WaitingKind::Gate,
+        Some(QueueWaitCause::NotReady) => WaitingKind::NotReady,
+        Some(QueueWaitCause::Parked) => match park_kind_at(item, now) {
+            Some(ParkKind::SignOff) => WaitingKind::SignOff,
+            Some(ParkKind::AlreadyFixed) => WaitingKind::AlreadyFixed,
+            _ => WaitingKind::Failed,
+        },
+        _ => return None,
+    };
+    let request = person_request?;
+    let detail = match (&waiting_gate, kind) {
+        (Some(gate), WaitingKind::Gate) => Some(gate.step_name.clone()),
+        _ => item.parked_reason.clone(),
+    };
+    Some(RecapWaiting {
+        item_id: item.id.clone(),
+        repo: item.repo_slug.clone(),
+        ticket: item.ticket_source_id.clone(),
+        title: item.ticket_title.clone(),
+        kind,
+        reason: request.asks.clone(),
+        detail,
+        since: request.since.clone(),
+    })
+}
+
+/// `waiting` in the recap's order: oldest request first.
+fn sort_waiting(waiting: &mut [RecapWaiting]) {
+    waiting.sort_by_key(|w| (parse_time(&w.since), w.item_id.clone()));
 }
 
 /// `stored` as a listed action of `actor`.
