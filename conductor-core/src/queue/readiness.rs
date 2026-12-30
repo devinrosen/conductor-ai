@@ -1369,8 +1369,15 @@ fn request_facts_with(
     let trees = match waiting_gates_in_trees(conn, &runs) {
         Ok(trees) => trees,
         Err(e) if policy == GateLookup::Strict => {
+            let named: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    gate_tree_run(item).map(|run| format!("{} (run {run})", item.label()))
+                })
+                .collect();
             return Err(ConductorError::Workflow(format!(
-                "waiting gate lookup failed for the queue's items: {e}"
+                "waiting gate lookup failed for queue items {}: {e}",
+                named.join(", ")
             )));
         }
         Err(e) => {
