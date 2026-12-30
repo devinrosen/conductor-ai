@@ -65,15 +65,8 @@ emit() { # JSON
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$1"
 }
 
-# unfilled NAME — empty the variable when it is an unfilled `{{...}}` placeholder.
-unfilled() {
-  case "${!1:-}" in *"{{"*) printf -v "$1" '%s' "" ;; *) printf -v "$1" '%s' "${!1:-}" ;; esac
-}
-
 PRIOR_OUTPUT=$(env_value PRIOR_OUTPUT) || fail "PRIOR_OUTPUT_FILE names ${PRIOR_OUTPUT_FILE:-}, which can't be read"
-# Not PRIOR_OUTPUT: a real report may well quote double braces, and an unfilled placeholder isn't
-# JSON, so it is unreadable below anyway.
-for v in HEAD_SHA PR_NUMBER BASE_BRANCH DRY_RUN CRITERION_CHECK_WAIT; do unfilled "$v"; done
+for v in HEAD_SHA PR_NUMBER BASE_BRANCH DRY_RUN CRITERION_CHECK_WAIT; do printf -v "$v" '%s' "${!v:-}"; done
 
 # The report, with its marker set from `verified`.
 REPORT=$(jq -ce '

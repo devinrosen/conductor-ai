@@ -599,8 +599,8 @@ assert_context_contains '`quick-fix-pr` pass 01RUNQFP'
 assert_context_contains "Ticket smokes used #7, the oldest open synced issue."
 assert_context_contains '`resolve-base-conflict` skip (no value for required input head_sha, pr_number, base_branch, conflict_files)'
 
-case_begin "release-test-smokes: an unrendered REPO_ID falls back to the repo's slug"
-smokes CONDUCTOR_DB_PATH="$DB" TICKET_ID='{{ticket_id}}' REPO_ID='{{repo_id}}'
+case_begin "release-test-smokes: an empty REPO_ID falls back to the repo's slug"
+smokes CONDUCTOR_DB_PATH="$DB" TICKET_ID= REPO_ID=
 assert_exit 0
 assert_eq "ticket_id=$T7" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
 

@@ -9,8 +9,8 @@
 #   ASKED_SIGN_OFF       merge-gate's asked_sign_off: "true" when the gate asked about a withheld
 #                        review (#3846). Unset (an older workflow definition) is false
 #   ACCEPTED_UNVERIFIED  merge-gate's accepted_unverified: a JSON array of the criteria the fixing
-#                        agent couldn't show either way (#4171). Unset, empty or an unfilled
-#                        `{{...}}` placeholder is []; any other value that isn't an array of
+#                        agent couldn't show either way (#4171). Unset or empty is []; any
+#                        other value that isn't an array of
 #                        strings fails an approval and is ignored on a rejection
 #   ASKED_FINDINGS       merge-gate's asked_findings: a JSON array of the sign-off findings (removed
 #                        or flipped tests) the gate asked about (#4301), read as
@@ -82,7 +82,7 @@ esac
 
 # The same: a rejection ignores an unreadable list.
 ACCEPTED="[]"
-if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]]; then
+if [ -n "${ACCEPTED_UNVERIFIED:-}" ]; then
   if ! ACCEPTED=$(jq -ce 'select(type == "array" and all(.[]; type == "string"))' <<< "${ACCEPTED_UNVERIFIED}" 2>/dev/null); then
     ACCEPTED="[]"
     [ "${DECISION}" = "rejected" ] \
@@ -91,7 +91,7 @@ if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]];
 fi
 
 FINDINGS="[]"
-if [ -n "${ASKED_FINDINGS:-}" ] && [[ "${ASKED_FINDINGS}" != "{{"* ]]; then
+if [ -n "${ASKED_FINDINGS:-}" ]; then
   if ! FINDINGS=$(jq -ce "${FINDINGS_JQ_DEFS}"'select(type == "array" and all(.[]; type == "object")) | map(finding_key)' <<< "${ASKED_FINDINGS}" 2>/dev/null); then
     FINDINGS="[]"
     [ "${DECISION}" = "rejected" ] \
@@ -100,8 +100,6 @@ if [ -n "${ASKED_FINDINGS:-}" ] && [[ "${ASKED_FINDINGS}" != "{{"* ]]; then
 fi
 
 NOTE="${NOTE:-}"
-# The engine leaves the placeholder literal when the gate never ran.
-[ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
 [[ "${NOTE}" =~ [^[:space:]] ]] || NOTE=""
 
 # The tests an approval accepts for the rest of the PR, and the PR body's section (#4381).

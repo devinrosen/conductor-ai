@@ -47,8 +47,8 @@ assert_exit 0; assert_marker has_workflow_changes
 assert_context_contains "the PR diff against origin/main"
 assert_stderr_contains "not an ancestor"
 
-case_begin "incremental with an unsubstituted {{since}} falls back to the full diff"
-run_script detect-workflow-changes.sh BASE_BRANCH=main SCOPE=incremental 'SINCE={{since}}'
+case_begin "incremental with an empty SINCE falls back to the full diff (workflow changes)"
+run_script detect-workflow-changes.sh BASE_BRANCH=main SCOPE=incremental SINCE=
 assert_exit 0; assert_marker has_workflow_changes
 assert_context_contains "the PR diff against origin/main"
 
@@ -68,8 +68,8 @@ run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$ORIGI
 assert_exit 0; assert_marker has_code_changes
 assert_context_contains "src/lib.rs"
 
-case_begin "SCOPE_PATHS empty, [], a placeholder or unreadable: no limit"
-for p in '' '[]' '{{scope_paths}}' 'not json'; do
+case_begin "SCOPE_PATHS empty, [] or unreadable: no limit"
+for p in '' '[]' 'not json'; do
   run_script detect-workflow-changes.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$ORIGIN" "SCOPE_PATHS=$p"
   assert_exit 0; assert_marker has_workflow_changes
 done

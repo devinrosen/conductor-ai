@@ -54,10 +54,10 @@ assert_jq '.decisions_source == "input" and .decision_count == 2'
 assert_jq '.user_decisions | contains("1. Take the breaking change?")'
 [ ! -e "$stub/calls" ] || fail "gh was called: $(cat "$stub/calls")"
 
-case_begin "a literal template input reads the PR body's section, up to the next heading"
+case_begin "an empty input reads the PR body's section, up to the next heading"
 BODY=$(printf '## Summary\n\nS.\n\n## Decisions\n\n%s\n\n## Verification\n\n1. not a decision\n' "$SECTION")
 new_case "$(pr_json MEMBER "$BODY")"
-run_fetch PR_NUMBER=7 PLAN_DECISIONS='{{plan_decisions}}'
+run_fetch PR_NUMBER=7 PLAN_DECISIONS=
 assert_exit 0
 assert_jq '.decisions_source == "pr_body" and .decision_count == 2'
 assert_jq '.user_decisions | contains("2. Rename the flag?") and (contains("not a decision") | not) and (contains("## ") | not)'

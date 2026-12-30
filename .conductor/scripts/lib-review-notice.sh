@@ -28,7 +28,7 @@ review_notice() {
   REVIEW_NOTICE_WITHHOLD="false"
 
   err="${TMPDIR:-/tmp}/conductor_self_review_diff.$$.err"
-  if [ -z "${base}" ] || [[ "${base}" == *"{{"* ]]; then
+  if [ -z "${base}" ]; then
     unchecked="the PR base branch could not be resolved"
   # --no-renames: a pipeline file moved out of the watched paths must show its old path too.
   elif ! pr_files=$(git diff --no-renames --name-only "origin/${base}...HEAD" 2>"${err}"); then

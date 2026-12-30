@@ -19,8 +19,7 @@ source "$(lib_path lib-env-value.sh)"
 # A file that can't be read gives the general reason below; the helper says why on stderr.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) || PRIOR_CONTEXTS=""
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-RUN_ID=$(clean WORKFLOW_RUN_ID)
+RUN_ID=${WORKFLOW_RUN_ID:-}
 WHY=$(jq -r '[(if type == "array" then .[] else empty end) | objects
     | select(.step == "wait-for-release-checks")] | last | .context // "" | tostring' \
   <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || WHY=""

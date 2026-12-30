@@ -9,7 +9,7 @@
 # output, not the report. When PRIOR_CONTEXTS is a JSON array with a report entry (lib-criteria.sh's
 # crit_report_entry: verify-acceptance, or the criterion checks wait after it, which rewrote its
 # needs_check criteria, #4521), the last such entry's structured_output is the report, used
-# instead of PRIOR_OUTPUT. Unset, an unfilled `{{...}}` placeholder, not an array, or no such entry (the
+# instead of PRIOR_OUTPUT. Unset, empty, not an array, or no such entry (the
 # child workflows' post steps, an older workflow copy) keeps PRIOR_OUTPUT. SUITE_REPORT still wins.
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
@@ -18,8 +18,8 @@
 # shown_criteria. A criterion that needs a person and isn't in it (every one, when nobody was
 # asked) stops the run after the report is posted, so it is never merged unasked (#3855).
 # ACCEPTED_UNVERIFIED: merge-gate.sh's accepted_unverified, a JSON array of the criteria a person
-# accepted unverified at human_review (#4171). Unset, empty or an unfilled `{{...}}` placeholder
-# is []; anything else that isn't an array of strings fails. It counts only with SHOWN_CRITERIA:
+# accepted unverified at human_review (#4171). Unset or empty is []; anything
+# else that isn't an array of strings fails. It counts only with SHOWN_CRITERIA:
 # a failed verdict whose failed criteria are all in it (compared as lib-criteria.sh's crit_key),
 # with no check `fail` or `incomplete` and no suite failure, carries over instead of refusing.
 # The report says so, the UNASKED check below still applies, and the run emits verified. Any
@@ -41,7 +41,7 @@
 # non-blank `reason`, or comes with `verified: true` exits 1 without posting.
 #
 # One fix after a failed verification (#3876):
-# AUTO_FIX: true, false or empty (an unfilled placeholder counts as empty, which is off). With
+# AUTO_FIX: true, false or empty (empty is off). With
 # true, a failed verification (verdict fail, with a failed criterion or check) that is not a dry
 # run and not the check after a conflicting base merge (no SHOWN_CRITERIA) posts the report with
 # a line saying a fix follows, then emits try_fix and first_verification (a compact JSON string
@@ -58,9 +58,8 @@
 # the evidence cell) (#4365).
 #
 # A path-triggered suite that failed after a base merge (#3980):
-# SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty and not an unfilled
-# `{{...}}` placeholder (a workflow copy without the step; only a value that starts with `{{`,
-# since a real report holds raw test output that may contain it), it is the report, used instead of
+# SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty (a workflow copy
+# without the step leaves it empty), it is the report, used instead of
 # PRIOR_OUTPUT: verified false, no criteria, a failed check per failing suite and
 # suite_failure true (verify-acceptance was skipped). The comment says the criteria weren't
 # checked because the suite failed first, and the stop reason and the try_fix context name the
@@ -72,12 +71,12 @@
 # path-triggered suite after the base merge.
 #
 # CHECKS_REPORT, DEVICE_REPORT: acceptance-checks.sh's tables of the checks that ran or were
-# skipped, with why (#4364), shown under "Checks before the verification". Unset, empty or an
-# unfilled `{{...}}` placeholder shows nothing.
+# skipped, with why (#4364), shown under "Checks before the verification". Unset or empty shows
+# nothing.
 # DEVICE_ON_BASE_NOTE: device-on-base.sh's device_on_base_note (#4492). When the device suites
 # were left to the base branch it is shown there too, as a "Device suites:" line naming how often
 # the base branch runs them and the commit they last passed on for the PR, so the report never
-# reads as if they passed on this head. Unset, empty or an unfilled `{{...}}` shows nothing.
+# reads as if they passed on this head. Unset or empty shows nothing.
 #
 # A full disk (#4449): when a failed criterion's evidence, or a failed or incomplete check's
 # command or excerpt (of the report, which a SUITE_REPORT is), or CHECKS_REPORT, says `No space
@@ -124,22 +123,21 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 # dry_run is an engine built-in, always set.
 DRY_RUN="${DRY_RUN:-}"
-# flag NAME: a true/false/empty input; an unfilled `{{...}}` placeholder (a workflow copy older
-# than the input) counts as empty, so the behaviour stays as before.
+# flag NAME: a true/false/empty input; empty (a workflow copy older than the input) keeps the
+# behaviour as before.
 flag() {
   local v="${!1:-}"
-  [[ "${v}" == *"{{"* ]] && v=""
   case "${v}" in true | false | "") printf '%s' "${v}" ;; *) fail "$1 must be true, false or empty, got '${v}'" ;; esac
 }
 AUTO_FIX=$(flag AUTO_FIX)
 AFTER_FIX=$(flag AFTER_FIX)
-# Fails closed: a merge-gate.sh that doesn't emit it leaves the placeholder here.
+# Fails closed: a merge-gate.sh that doesn't emit it leaves it empty here.
 if [ -n "${SHOWN_CRITERIA+set}" ]; then
   echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
     || fail "could not read the criteria shown at human_review; nothing was merged"
 fi
 ACCEPTED="[]"
-if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]]; then
+if [ -n "${ACCEPTED_UNVERIFIED:-}" ]; then
   ACCEPTED=$(jq -ce 'select(type == "array" and all(.[]; type == "string"))' <<< "${ACCEPTED_UNVERIFIED}" 2>/dev/null) \
     || fail "could not read the criteria accepted unverified at human_review; nothing was merged"
 fi
@@ -149,7 +147,7 @@ fi
 # arrives as PRIOR_CONTEXTS_FILE (#4413); a file that can't be read is an error.
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read; nothing was merged"
-if [ -n "${PRIOR_CONTEXTS:-}" ] && [[ "${PRIOR_CONTEXTS}" != "{{"* ]] \
+if [ -n "${PRIOR_CONTEXTS:-}" ] \
   && jq -e "${CRITERIA_JQ_DEFS}"'type == "array" and any(.[]; crit_report_entry)' \
     <<< "${PRIOR_CONTEXTS}" >/dev/null 2>&1; then
   PRIOR_OUTPUT=$(jq -c "${CRITERIA_JQ_DEFS}"'
@@ -161,7 +159,7 @@ fi
 
 SUITE_FAILED=""
 CHECKS_SOURCE="" # the suite report is acceptance-checks.sh's
-if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
+if [ -n "${SUITE_REPORT:-}" ]; then
   echo "${SUITE_REPORT}" | jq -e '.suite_failure == true and .verified == false' >/dev/null 2>&1 \
     || fail "the path-triggered suite report is unreadable; nothing was merged"
   PRIOR_OUTPUT="${SUITE_REPORT}"
@@ -170,10 +168,7 @@ if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
     CHECKS_SOURCE=1
   fi
 fi
-[[ "${CHECKS_REPORT:-}" != "{{"* ]] || CHECKS_REPORT=""
-[[ "${DEVICE_REPORT:-}" != "{{"* ]] || DEVICE_REPORT=""
 DEVICE_ON_BASE_NOTE="${DEVICE_ON_BASE_NOTE:-}"
-case "${DEVICE_ON_BASE_NOTE}" in *"{{"*) DEVICE_ON_BASE_NOTE="" ;; esac
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
   || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"

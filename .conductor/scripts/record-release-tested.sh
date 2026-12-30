@@ -25,9 +25,8 @@ source "$(lib_path lib-release-config.sh)"
 refuse() { printf 'FLOW_STOP: release not pushed: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-RELEASE=$(clean RELEASE_BRANCH)
-START_SHA=$(clean START_SHA)
+RELEASE=${RELEASE_BRANCH:-}
+START_SHA=${START_SHA:-}
 [[ "${RELEASE}" == release/* ]] || fail "no valid release branch (got '${RELEASE}')"
 
 git fetch --quiet origin "${RELEASE}" || fail "could not fetch ${RELEASE} from origin"

@@ -92,19 +92,40 @@ fn validate_child_ticket_exists(
     }
 }
 
-/// Fail clearly when a child's `ticket_id` input is an unfilled `{{...}}`
-/// placeholder, e.g. `{{item.ticket_id}}` for a worktree with no linked ticket.
+/// The input `name` the parent named but left out because its variable has no value.
+fn unset_input<'a>(
+    unset: &'a [runkon_flow::engine::UnsetInput],
+    name: &str,
+) -> Option<&'a runkon_flow::engine::UnsetInput> {
+    unset.iter().find(|u| u.input == name)
+}
+
+/// Why a parent variable has no value: a `foreach` item without the key, or a parent run
+/// without the variable.
+fn unset_variable_reason(variable: &str) -> &'static str {
+    if variable.starts_with("item.") {
+        "the foreach item has no such key"
+    } else {
+        "the parent run has no such variable"
+    }
+}
+
+/// Fail clearly when the parent left a child's `ticket_id` input out because its variable
+/// has no value, e.g. `{{item.ticket_id}}` for a worktree with no linked ticket. Without
+/// this the child would fall back to the parent run's ticket.
 fn validate_child_ticket_input(
     workflow_name: &str,
-    inputs: &std::collections::HashMap<String, String>,
+    unset: &[runkon_flow::engine::UnsetInput],
 ) -> Result<(), String> {
-    match inputs.get("ticket_id") {
-        Some(v) if v.contains("{{") => Err(format!(
-            "child workflow '{workflow_name}': input ticket_id is the unresolved placeholder '{v}'; \
-             the foreach item has no such key (a worktree with no linked ticket? \
-             use scope = {{ has_ticket = true }})"
+    match unset_input(unset, "ticket_id") {
+        Some(u) => Err(format!(
+            "child workflow '{workflow_name}': input ticket_id has no value: {{{{{var}}}}} is not set; \
+             {reason} (a worktree with no linked ticket? \
+             use scope = {{ has_ticket = true }})",
+            var = u.variable,
+            reason = unset_variable_reason(&u.variable),
         )),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -128,18 +149,37 @@ fn non_empty_worktree_input(inputs: &std::collections::HashMap<String, String>) 
         .filter(|t| !t.is_empty())
 }
 
-/// Fail clearly when a child's `worktree_id` input is an unfilled `{{...}}` placeholder.
+/// Fail clearly when the parent left a child's `worktree_id` input out because its variable
+/// has no value. Without this the child would run in the parent's worktree.
 fn validate_child_worktree_input(
     workflow_name: &str,
-    inputs: &std::collections::HashMap<String, String>,
+    unset: &[runkon_flow::engine::UnsetInput],
 ) -> Result<(), String> {
-    match inputs.get("worktree_id") {
-        Some(v) if v.contains("{{") => Err(format!(
-            "child workflow '{workflow_name}': input worktree_id is the unresolved placeholder '{v}'; \
-             the foreach item has no such key"
+    match unset_input(unset, "worktree_id") {
+        Some(u) => Err(format!(
+            "child workflow '{workflow_name}': input worktree_id has no value: {{{{{var}}}}} is not set; \
+             {reason}",
+            var = u.variable,
+            reason = unset_variable_reason(&u.variable),
         )),
-        _ => Ok(()),
+        None => Ok(()),
     }
+}
+
+/// Make a child's inputs ready to run it: refuse a child whose `ticket_id` or `worktree_id`
+/// the parent left out (so it never falls back to the parent's ticket or worktree), then
+/// apply the child's input declarations (a `default`, `false` for a boolean, or the engine's
+/// required-input error that names the parent variable).
+fn prepare_child_inputs(
+    workflow_name: &str,
+    params: &mut runkon_flow::engine::ChildWorkflowInput,
+    child: &runkon_flow::dsl::WorkflowDef,
+) -> Result<(), EngineError> {
+    validate_child_ticket_input(workflow_name, &params.unset_inputs)
+        .map_err(EngineError::Workflow)?;
+    validate_child_worktree_input(workflow_name, &params.unset_inputs)
+        .map_err(EngineError::Workflow)?;
+    params.fill_declared_inputs(child)
 }
 
 /// A child normally shares the parent's worktree, so the active-run guard
@@ -485,7 +525,7 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
         &self,
         workflow_name: &str,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
-        params: runkon_flow::engine::ChildWorkflowInput,
+        mut params: runkon_flow::engine::ChildWorkflowInput,
     ) -> runkon_flow::engine_error::Result<runkon_flow::types::WorkflowResult> {
         // The child resolves through the parent's layers: worktree, repo, then the pinned
         // base the parent run resolved at start.
@@ -500,11 +540,7 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             )))
         })?;
 
-        validate_child_ticket_input(workflow_name, &params.inputs)
-            .map_err(EngineError::Workflow)?;
-
-        validate_child_worktree_input(workflow_name, &params.inputs)
-            .map_err(EngineError::Workflow)?;
+        prepare_child_inputs(workflow_name, &mut params, &core_def)?;
 
         let target = {
             let conn = self.conn.lock().map_err(bridge_lock_err)?;
@@ -743,17 +779,124 @@ mod tests {
         assert_eq!(child_ticket_id(&inputs, &ctx), Some("t-parent".to_string()));
     }
 
+    fn unset(input: &str, variable: &str) -> runkon_flow::engine::UnsetInput {
+        runkon_flow::engine::UnsetInput {
+            input: input.to_string(),
+            variable: variable.to_string(),
+        }
+    }
+
     #[test]
-    fn unresolved_ticket_placeholder_is_rejected() {
-        let mut inputs = HashMap::new();
-        inputs.insert("ticket_id".to_string(), "{{item.ticket_id}}".to_string());
-        let err = validate_child_ticket_input("ticket-to-pr", &inputs).unwrap_err();
+    fn unset_ticket_input_is_rejected() {
+        let err =
+            validate_child_ticket_input("ticket-to-pr", &[unset("ticket_id", "item.ticket_id")])
+                .unwrap_err();
         assert!(err.contains("{{item.ticket_id}}"), "{err}");
         assert!(err.contains("ticket-to-pr"), "{err}");
+        assert!(err.contains("the foreach item has no such key"), "{err}");
+        assert!(err.contains("has_ticket = true"), "{err}");
 
-        inputs.insert("ticket_id".to_string(), "01ABC".to_string());
-        assert!(validate_child_ticket_input("ticket-to-pr", &inputs).is_ok());
-        assert!(validate_child_ticket_input("ticket-to-pr", &HashMap::new()).is_ok());
+        let err =
+            validate_child_ticket_input("ticket-to-pr", &[unset("ticket_id", "child_ticket")])
+                .unwrap_err();
+        assert!(err.contains("{{child_ticket}}"), "{err}");
+        assert!(err.contains("the parent run has no such variable"), "{err}");
+
+        // Another unset input, or none, is not about the ticket.
+        assert!(
+            validate_child_ticket_input("ticket-to-pr", &[unset("scope", "review_scope")]).is_ok()
+        );
+        assert!(validate_child_ticket_input("ticket-to-pr", &[]).is_ok());
+    }
+
+    fn child_params(
+        inputs: &[(&str, &str)],
+        unset_inputs: Vec<runkon_flow::engine::UnsetInput>,
+    ) -> runkon_flow::engine::ChildWorkflowInput {
+        runkon_flow::engine::ChildWorkflowInput {
+            inputs: inputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            unset_inputs,
+            iteration: 0,
+            as_identity: None,
+            depth: 1,
+            parent_step_id: None,
+            cancellation: runkon_flow::CancellationToken::new(),
+        }
+    }
+
+    /// The inputs a `foreach` over worktrees gives a child whose item has no `ticket_id`
+    /// key: the substituted inputs without it, plus the raw `item.*` entries.
+    fn foreach_params(input: &str) -> runkon_flow::engine::ChildWorkflowInput {
+        let variable = format!("item.{input}");
+        child_params(
+            &[("item.id", "w-item"), ("item.slug", "item-wt")],
+            vec![unset(input, &variable)],
+        )
+    }
+
+    /// A child whose `worktree_id` or `ticket_id` the parent left out is refused before its
+    /// target is resolved, for the inputs either executor builds, so it can never fall back
+    /// to the parent's worktree or ticket.
+    #[test]
+    fn a_child_with_an_unset_target_input_is_refused_before_its_target_is_resolved() {
+        let def = runkon_flow::test_helpers::make_def("child", vec![]);
+        let cases = [
+            ("foreach", "worktree_id", foreach_params("worktree_id")),
+            ("foreach", "ticket_id", foreach_params("ticket_id")),
+            (
+                "call workflow",
+                "worktree_id",
+                child_params(&[], vec![unset("worktree_id", "item_worktree")]),
+            ),
+            (
+                "call workflow",
+                "ticket_id",
+                child_params(&[], vec![unset("ticket_id", "child_ticket")]),
+            ),
+        ];
+        for (executor, input, mut params) in cases {
+            let Err(EngineError::Workflow(msg)) = prepare_child_inputs("child", &mut params, &def)
+            else {
+                panic!("{executor}: a child with {input} unset must be refused");
+            };
+            assert!(
+                msg.contains(&format!("input {input} has no value")),
+                "{executor}: {msg}"
+            );
+            assert!(
+                !params.inputs.contains_key(input),
+                "{executor}: {input} must not get a value"
+            );
+        }
+
+        // Without an unset target input the child goes on, and inherits the parent's target.
+        let mut params = child_params(&[], vec![unset("scope", "review_scope")]);
+        prepare_child_inputs("child", &mut params, &def).unwrap();
+    }
+
+    /// `review-pr` called by `iterate-pr` without a review scope gets its declared default.
+    #[test]
+    fn review_pr_with_an_unset_scope_gets_its_default_auto() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.conductor/workflows/review-pr.wf");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let def = runkon_flow::dsl::parse_workflow_str(&src, &path.display().to_string()).unwrap();
+        let iterate = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../.conductor/workflows/iterate-pr.wf"),
+        )
+        .unwrap();
+        assert!(
+            iterate.contains(r#"scope = "{{review_scope}}""#),
+            "iterate-pr passes review-pr's scope as one whole placeholder"
+        );
+
+        let mut params = child_params(&[], vec![unset("scope", "review_scope")]);
+        prepare_child_inputs("review-pr", &mut params, &def).unwrap();
+        assert_eq!(params.inputs.get("scope").map(String::as_str), Some("auto"));
     }
 
     #[test]
@@ -884,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn child_worktree_input_rejects_unknown_and_inactive_and_placeholder() {
+    fn child_worktree_input_rejects_unknown_and_inactive_and_unset() {
         let conn = crate::test_helpers::setup_db();
         crate::test_helpers::insert_test_repo(&conn, "r-item", "item-repo", "/item/repo");
         crate::test_helpers::insert_test_worktree(&conn, "w-done", "r-item", "done-wt", "/done");
@@ -910,10 +1053,12 @@ mod tests {
             "{err}"
         );
 
-        let err = validate_child_worktree_input("wf", &wt_inputs("{{item.id}}")).unwrap_err();
+        let err =
+            validate_child_worktree_input("wf", &[unset("worktree_id", "item.id")]).unwrap_err();
         assert!(err.contains("{{item.id}}"), "{err}");
-        assert!(validate_child_worktree_input("wf", &wt_inputs("w1")).is_ok());
-        assert!(validate_child_worktree_input("wf", &HashMap::new()).is_ok());
+        assert!(err.contains("the foreach item has no such key"), "{err}");
+        assert!(validate_child_worktree_input("wf", &[unset("scope", "review_scope")]).is_ok());
+        assert!(validate_child_worktree_input("wf", &[]).is_ok());
     }
 
     #[test]

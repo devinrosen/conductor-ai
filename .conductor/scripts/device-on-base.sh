@@ -47,7 +47,6 @@ source "$(lib_path lib-criteria-proof.sh)" || exit 1
 source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
-unfilled() { case "${1:-}" in "" | *"{{"*) return 0 ;; esac; return 1; }
 
 # emit ON(true|false) NOTE PASSED_ON N CONTEXT
 emit() {
@@ -65,7 +64,7 @@ runs_here() { emit false "" "${2:-}" "${3:-}" "The device suites run at the merg
 
 [ "${DRY_RUN:-}" != "true" ] || runs_here "dry run, nothing was decided"
 BASE="${BASE_BRANCH:-}"
-! unfilled "${BASE}" || runs_here "no base branch"
+[ -n "${BASE}" ] || runs_here "no base branch"
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || runs_here "no PR number, so its proof tests can't be read"
 
 if ! view=$(gh_retry gh pr view "${PR_NUMBER}" --json body,isCrossRepository); then

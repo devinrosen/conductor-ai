@@ -104,17 +104,17 @@ assert_context_contains "Review pipeline changed: 1 file(s)"
 
 case_begin "unresolvable base: couldn't-check notice, approval withheld"
 new_case .conductor/agents/review-correctness.md
-run_notice BASE_BRANCH='{{base_branch}}'
+run_notice BASE_BRANCH=
 assert_exit 0
 both_fields
 assert_jq '.pipeline_notice_withhold == "true"'
 case "$(notice)" in *"Couldn't check whether this PR changes the review pipeline"*) ;; *) fail "no unchecked notice: $(notice)" ;; esac
 assert_context_contains "Couldn't check the review pipeline"
 
-case_begin "placeholder base falls back to gh pr view"
+case_begin "an empty base falls back to gh pr view"
 new_case .conductor/agents/review-correctness.md
 echo main > "$stub/base"
-run_notice BASE_BRANCH='{{base_branch}}'
+run_notice BASE_BRANCH=
 assert_exit 0
 assert_jq '.pipeline_notice_withhold == "true"'
 case "$(notice)" in *"changes the review pipeline that reviewed it"*) ;; *) fail "fallback base not used: $(notice)" ;; esac

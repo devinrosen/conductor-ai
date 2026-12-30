@@ -480,17 +480,16 @@ assert_exit 0
 assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved with the given flag"
 case "$(last_body)" in *"[!WARNING]"*) fail "notice added despite the given values: $(last_body)" ;; esac
 
-case_begin "placeholder withhold flag (an older review-pr.wf): submit-review computes the notice itself (#3641)"
+case_begin "empty withhold flag (an older review-pr.wf): submit-review computes the notice itself (#3641)"
 new_case
 commit_file "$repo" .conductor/agents/review-correctness.md change "review agent"
 OLD_PRIOR="$PRIOR"
 PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
-run_submit REVIEW_NOTICE='{{pipeline_notice}}' REVIEW_NOTICE_WITHHOLD='{{pipeline_notice_withhold}}'
+run_submit REVIEW_NOTICE='' REVIEW_NOTICE_WITHHOLD=''
 PRIOR="$OLD_PRIOR"
 assert_exit 0
 assert_eq "--comment" "$(tail -1 "$stub/posted")" "posted as a comment, not an approval"
 case "$(last_body)" in *"changes the review pipeline that reviewed it"*) ;; *) fail "fallback notice missing: $(last_body)" ;; esac
-case "$(last_body)" in *"{{pipeline_notice}}"*) fail "placeholder leaked into the body" ;; esac
 
 case_begin "off-diff labels are allowlisted: an injected label is never created or applied (#3539)"
 new_case
@@ -781,9 +780,9 @@ case_begin "no SCOPE_PATHS, or a full scope: the payload's paths are []"
 new_case
 since=$(git rev-parse HEAD)
 commit_file "$repo" src/b.txt one "b"
-run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since" 'SCOPE_PATHS={{scope_paths}}'
+run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since" 'SCOPE_PATHS='
 assert_exit 0
-assert_eq '[]' "$(payload_of "$(last_body)" | jq -c '.paths')" "placeholder"
+assert_eq '[]' "$(payload_of "$(last_body)" | jq -c '.paths')" "empty"
 new_case
 run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=full 'SCOPE_PATHS=["src/b.txt"]'
 assert_exit 0
@@ -844,7 +843,15 @@ BIG_RESET='stub=$(scratch_dir); write_stub "$stub"; echo bob > "$stub/author"' B
 assert_exit 0
 case "$(last_body)" in *"- **Fixed:** \`src/d.txt:2\` (Performance) — in ${fix}"*) ;; *) fail "no since section: $(last_body)" ;; esac
 
-case_begin "since the last review: off, a placeholder or no previous round leaves the section out"
+case_begin "since the last review: shown when an earlier step's output quotes a placeholder (#4630)"
+# The same repo as above, posting to a fresh stub.
+stub=$(scratch_dir); write_stub "$stub"; echo bob > "$stub/author"
+QUOTED=$(jq -c '[{step: "plan", iteration: 0, context: "the brief now reads {{ticket_id}} and {{prior_output}}", structured_output: null}] + .' <<< "$CTX")
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS="$QUOTED"
+assert_exit 0
+case "$(last_body)" in *"### Since the last review"*"- **Fixed:** \`src/d.txt:2\` (Performance) — in ${fix}"*) ;; *) fail "no since section: $(last_body)" ;; esac
+
+case_begin "since the last review: off, empty or no previous round leaves the section out"
 no_since_section() { # WHAT
   assert_exit 0
   case "$(last_body)" in *"Since the last review"*) fail "since section with $1" ;; esac
@@ -853,8 +860,8 @@ new_case
 run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS="$CTX" REVIEW_SINCE_LAST_REVIEW=false
 no_since_section "since_last_review off"
 new_case
-run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS='{{prior_contexts}}'
-no_since_section "a placeholder"
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS=''
+no_since_section "an empty history"
 new_case
 run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS='[]'
 no_since_section "no previous round"
@@ -1144,8 +1151,8 @@ assert_eq "$(git rev-parse HEAD)" "$(tail -1 "$stub/commit_ids")" "anchored to t
 assert_jq '.stale == true'
 case "$(last_body)" in *"could not confirm the PR head"*"$STALE_TEXT"*) ;; *) fail "no could-not-confirm reason: $(last_body)" ;; esac
 
-case_begin "REVIEW_HEAD unset or a placeholder: the PR head read at submit time, with a warning (#3860)"
-for given in "" "{{review_head}}"; do
+case_begin "REVIEW_HEAD unset or empty: the PR head read at submit time, with a warning (#3860)"
+for given in ""; do
   new_case
   older=$(git rev-parse HEAD~1)
   echo "$older" > "$stub/head"

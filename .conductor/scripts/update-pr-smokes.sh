@@ -133,7 +133,7 @@ only_pr_head() {
     emit "The tree has changes ($(dirty_files --untracked-files=no)); PR body unchanged."
     exit 0
   fi
-  if [ -z "${pr}" ] || [ "${pr#\{\{}" != "${pr}" ]; then
+  if [ -z "${pr}" ]; then
     echo "WARNING: no PR_NUMBER; not updating the PR body" >&2
     emit "No PR number; PR body not updated."
     exit 0
@@ -168,7 +168,7 @@ if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ]; then
   exit 0
 fi
 
-if [ -z "${pr}" ] || [ "${pr#\{\{}" != "${pr}" ]; then
+if [ -z "${pr}" ]; then
   echo "WARNING: no PR_NUMBER; not updating the PR body" >&2
   emit "No PR number; PR body not updated."
   exit 0

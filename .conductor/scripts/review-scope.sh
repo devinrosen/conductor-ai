@@ -6,7 +6,7 @@
 #   FORCE_REVIEW (only the exact string "true" forces a re-review of an unchanged HEAD),
 #   TRUSTED_REVIEW_BOTS (comma-separated bot logins whose reviews are trusted, e.g. the
 #   reviewer GitHub App, which GitHub reports as author_association NONE).
-# - review-pr mode (SCOPE set and not an unfilled {{…}}): review-pr's own resolve-scope
+# - review-pr mode (SCOPE set): review-pr's own resolve-scope
 #   step, with SCOPE and SINCE being review-pr's scope/since inputs (#3627).
 #   `full`, and `incremental` with a commit SHA in SINCE, pass through before any gh
 #   call. `auto` (review-pr's default, so a review started by hand), or `incremental`
@@ -81,17 +81,17 @@ source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
 
-# review-pr mode: SCOPE is review-pr's scope input. An unfilled placeholder counts as unset.
+# review-pr mode: SCOPE is review-pr's scope input. Empty counts as unset.
 REVIEW_PR_MODE=false
 REQUESTED_SINCE=""
 REQUESTED_PATHS="[]"
-if [ -n "${SCOPE:-}" ] && [[ "${SCOPE}" != *"{{"* ]]; then
+if [ -n "${SCOPE:-}" ]; then
   REVIEW_PR_MODE=true
-  if [ -n "${SINCE:-}" ] && [[ "${SINCE}" != *"{{"* ]]; then
+  if [ -n "${SINCE:-}" ]; then
     REQUESTED_SINCE="${SINCE}"
   fi
   # PATHS: a JSON array of strings, else no limit.
-  if [ -n "${PATHS:-}" ] && [[ "${PATHS}" != *"{{"* ]] \
+  if [ -n "${PATHS:-}" ] \
     && printf '%s' "${PATHS}" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
     REQUESTED_PATHS=$(printf '%s' "${PATHS}" | jq -c '[.[] | select(. != "")]')
   fi
@@ -177,7 +177,6 @@ if [ "${REVIEW_PR_MODE}" = "true" ]; then
       # The re-review after a base conflict was resolved (#4211). Any doubt reviews the
       # whole PR: that is the safe direction.
       BASE="${BASE_BRANCH:-}"
-      [[ "${BASE}" != *"{{"* ]] || BASE=""
       if ! [[ "${REQUESTED_SINCE}" =~ ^[0-9a-f]{7,40}$ ]] \
         || ! git merge-base --is-ancestor "${REQUESTED_SINCE}" HEAD 2>/dev/null; then
         emit full "" "Scope resolution requested, but '${REQUESTED_SINCE}' is not a commit in HEAD's history; reviewing the full PR."
@@ -207,7 +206,7 @@ if [ "${REVIEW_PR_MODE}" = "true" ]; then
 fi
 
 # pr_number is injected only when the branch has a PR; not a declared input (#3454).
-if [ -z "${PR_NUMBER:-}" ] || [[ "${PR_NUMBER}" == *"{{"* ]]; then
+if [ -z "${PR_NUMBER:-}" ]; then
   PR_NUMBER=$(gh pr view --json number -q .number 2>/dev/null || true)
 fi
 if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then

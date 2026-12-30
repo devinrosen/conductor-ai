@@ -27,13 +27,12 @@ source "$(lib_path lib-release-config.sh)"
 refuse() { printf 'FLOW_STOP: release not merged: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-PR_NUMBER=$(clean PR_NUMBER)
-REPO=$(clean REPO)
-APPROVED_HEAD=$(clean APPROVED_HEAD)
-RELEASE=$(clean RELEASE_BRANCH)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-DRY_RUN=$(clean DRY_RUN)
+PR_NUMBER=${PR_NUMBER:-}
+REPO=${REPO:-}
+APPROVED_HEAD=${APPROVED_HEAD:-}
+RELEASE=${RELEASE_BRANCH:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+DRY_RUN=${DRY_RUN:-}
 
 emit() { # MARKERS CONTEXT
   jq -n --argjson m "$1" --arg c "$2" '{markers: $m, context: $c}' \

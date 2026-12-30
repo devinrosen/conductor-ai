@@ -32,11 +32,10 @@ fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 PRIOR_CONTEXTS=$(env_value PRIOR_CONTEXTS) \
   || fail "PRIOR_CONTEXTS_FILE names ${PRIOR_CONTEXTS_FILE:-}, which can't be read"
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-RELEASE=$(clean RELEASE_BRANCH)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-VERSION=$(clean VERSION)
-REPO=$(clean REPO)
+RELEASE=${RELEASE_BRANCH:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+VERSION=${VERSION:-}
+REPO=${REPO:-}
 [[ "${RELEASE}" == release/* ]] || fail "no valid release branch (got '${RELEASE}')"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"
 [ -n "${VERSION}" ] || fail "no version"

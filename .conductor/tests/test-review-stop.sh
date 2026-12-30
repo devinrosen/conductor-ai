@@ -186,11 +186,11 @@ run_stop "$( { agg_entry "[$(bf Performance src/a.rs 10 'allocates')]"
 assert_no_markers
 assert_jq '.review_rounds == "1"'
 
-case_begin "MAX_REVIEW_ROUNDS falls back to 3 when empty, not a number, 0 or a literal placeholder"
+case_begin "MAX_REVIEW_ROUNDS falls back to 3 when empty, not a number or 0"
 THREE="$( { agg_entry "[$(bf Security src/a.rs 1 'a')]"; agg_entry "[$(bf Performance src/b.rs 1 'b')]"
   agg_entry "[$(bf Architecture src/c.rs 1 'c')]"; } | arr)"
 TWO="$( { agg_entry "[$(bf Security src/a.rs 1 'a')]"; agg_entry "[$(bf Performance src/b.rs 1 'b')]"; } | arr)"
-for bad in "" abc 0 -1 '{{max_review_rounds}}'; do
+for bad in "" abc 0 -1; do
   run_stop "$TWO" "$bad"
   assert_no_markers
   assert_counts 1 0 3
@@ -289,7 +289,7 @@ assert_jq '.review_stop_incomplete == "true"'
 assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("the review is incomplete") and contains("In the queue the item then fails.")'
 run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7
 assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("reviewed commit is not known")'
-for pr in "" '{{pr_number}}'; do
+for pr in ""; do
   run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" false)" "PR_NUMBER=$pr"
   assert_jq '.review_stop_pr == ""'
   assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("PR number is not known")'

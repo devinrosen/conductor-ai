@@ -78,8 +78,8 @@ run_needs "$( { stop_entry true; fcr_entry 0; agg_entry true; stop_entry false; 
 assert_marker needs_triage
 assert_jq '.review_gate_feedback == ""'
 
-case_begin "a literal placeholder counts as no feedback"
-run_needs "$( { fcr_entry 0; agg_entry true; stop_entry true; rejected_entry; } | arr)" '{{human_approval.feedback}}'
+case_begin "an empty feedback counts as no feedback"
+run_needs "$( { fcr_entry 0; agg_entry true; stop_entry true; rejected_entry; } | arr)" ''
 assert_marker needs_triage
 assert_jq '.review_gate_feedback == ""'
 

@@ -13,10 +13,10 @@
 #   BASE_BRANCH, SCOPE, SINCE  the reviewed range (lib-diff-range.sh): the commits since the last
 #                              review in an incremental review, else the whole PR.
 #   SCOPE_PATHS                optional: the files an incremental review is limited to, a JSON
-#                              array (lib-diff-range.sh, #4211). Empty or unfilled: no limit.
+#                              array (lib-diff-range.sh, #4211). Empty: no limit.
 #   ONLY_REVIEWERS             hook-reviewers' only_reviewers input: the reviewer steps selected in
 #                              a disputed-only re-review (#3720), comma- or space-separated.
-#                              Empty, or an unfilled {{…}}: decide from the changed files.
+#                              Empty: decide from the changed files.
 #
 # Emits one marker, run_<agent> (each "-" as "_"), for each reviewer to run:
 #   - with ONLY_REVIEWERS: the declared reviewers it names, whether or not their paths match, as
@@ -89,7 +89,7 @@ if [ "${DECLARED}" = "[]" ]; then
 fi
 
 ONLY="${ONLY_REVIEWERS:-}"
-if [ -n "${ONLY//[[:space:],]/}" ] && [[ "${ONLY}" != *"{{"* ]]; then
+if [ -n "${ONLY//[[:space:],]/}" ]; then
   REQUESTED=$(printf '%s' "${ONLY}" | jq -R -s -c "$(reviewers_jq)"'
     [ splits("[,\\s]+") | select(. != "") ]
     | {steps: ., bad: [ .[] | select(is_reviewer_step | not) ]}')

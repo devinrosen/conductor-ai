@@ -23,12 +23,11 @@ source "$(lib_path lib-release-config.sh)"
 refuse() { printf 'FLOW_STOP: release not merged: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
-PR_NUMBER=$(clean PR_NUMBER)
-REPO=$(clean REPO)
-APPROVED_HEAD=$(clean APPROVED_HEAD)
-MERGE_METHOD=$(clean MERGE_METHOD)
-DRY_RUN=$(clean DRY_RUN)
+PR_NUMBER=${PR_NUMBER:-}
+REPO=${REPO:-}
+APPROVED_HEAD=${APPROVED_HEAD:-}
+MERGE_METHOD=${MERGE_METHOD:-}
+DRY_RUN=${DRY_RUN:-}
 [ -n "${MERGE_METHOD}" ] || MERGE_METHOD=rebase
 case "${MERGE_METHOD}" in
   rebase|squash|merge) ;;

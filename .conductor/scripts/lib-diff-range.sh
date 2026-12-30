@@ -10,13 +10,13 @@
 #
 # An incremental review with a usable `since` decides from the commits since
 # the last review, the same `git diff <since> HEAD` the reviewers run (#3252).
-# Otherwise, including when `since` is missing, unresolved or no longer an
+# Otherwise, including when `since` is missing or no longer an
 # ancestor of HEAD (rebase, force-push), it falls back to the whole PR.
 #
 # SCOPE_PATHS is a JSON array of paths that limits an incremental diff, as a re-review
 # after a base conflict sets it (scope `resolution`, #4211): only those files are
-# reviewed, so the files the base brought in are not. Empty, `[]`, an unfilled {{…}}
-# or an unreadable value means no limit. A full diff is never limited.
+# reviewed, so the files the base brought in are not. Empty, `[]` or an unreadable
+# value means no limit. A full diff is never limited.
 resolve_diff_range() {
   if [ -z "${BASE_BRANCH:-}" ]; then
     echo "ERROR: BASE_BRANCH env var not set — workflow must run resolve-pr-base first." >&2
@@ -25,7 +25,7 @@ resolve_diff_range() {
 
   DIFF_PATHS=()
   local scope="${SCOPE:-full}" since="${SINCE:-}"
-  if [ "$scope" = "incremental" ] && [ -n "$since" ] && [[ "$since" != *"{{"* ]]; then
+  if [ "$scope" = "incremental" ] && [ -n "$since" ]; then
     if git merge-base --is-ancestor "$since" HEAD 2>/dev/null; then
       DIFF_ARGS=("$since" HEAD)
       DIFF_DESC="commits since ${since:0:8}"
@@ -46,7 +46,7 @@ resolve_diff_range() {
 _diff_range_paths() {
   DIFF_PATHS=()
   local raw="${SCOPE_PATHS:-}" path
-  [ -n "$raw" ] && [[ "$raw" != *"{{"* ]] || return 0
+  [ -n "$raw" ] || return 0
   if ! printf '%s' "$raw" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
     echo "SCOPE_PATHS is not a JSON array of paths; not limiting the diff." >&2
     return 0

@@ -94,8 +94,8 @@ run_script "$SCRIPT" BASE_BRANCH=no-such-branch "ONLY_REVIEWERS=review-ui"
 assert_exit 0
 assert_jq '.markers == ["run_review_ui"]'
 
-case_begin "an empty, unfilled or unknown ONLY_REVIEWERS decides from the changed files"
-for only in "" " , " '{{only_reviewers}}' "review-ui,not-a-reviewer"; do
+case_begin "an empty, blank or unknown ONLY_REVIEWERS decides from the changed files"
+for only in "" " , " "review-ui,not-a-reviewer"; do
   run_script "$SCRIPT" BASE_BRANCH=main SCOPE=incremental "SINCE=$DB_SHA" "ONLY_REVIEWERS=$only"
   assert_exit 0
   assert_jq '.markers == ["run_review_ui"]'

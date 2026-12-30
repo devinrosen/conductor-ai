@@ -143,7 +143,7 @@ assert_jq '.pushback_gate_prompt | contains("**Approve** only ends the loop") an
 
 case_begin "the PR number falls back to the branch's PR; without one nothing can be accepted"
 echo 7 > "$stub/pr_number"
-for pr in "" '{{pr_number}}'; do
+for pr in ""; do
   run_pushback PRIOR_CONTEXTS="$(contexts "$HEAD_SHA" false)" PR_NUMBER="$pr"
   assert_gate_fields
   assert_jq '.review_stop_pr == "7"'
@@ -170,7 +170,7 @@ assert_empty_record
 assert_eq "" "$STDERR" "stderr without contexts"
 assert_context_contains "Re-review after pushback still requests changes on PR #7"
 assert_context_contains "Disputed: Performance src/a.rs:10."
-for bad in "" "not json" '{"a": 1}' '{{prior_contexts}}'; do
+for bad in "" "not json" '{"a": 1}'; do
   run_pushback PRIOR_CONTEXTS="$bad"
   assert_gate_fields
   assert_empty_record

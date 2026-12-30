@@ -40,7 +40,7 @@ skip() {
 }
 
 BASE="${FEATURE_BASE_BRANCH:-}"
-case "${BASE}" in "" | *"{{"*) skip "no base branch given" ;; esac
+case "${BASE}" in "") skip "no base branch given" ;; esac
 
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   skip "uncommitted changes to tracked files: $(dirty_files --untracked-files=no)"

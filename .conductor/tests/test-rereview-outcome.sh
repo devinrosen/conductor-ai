@@ -37,7 +37,7 @@ outcome ASK_SIGN_OFF=true "PRIOR_CONTEXTS=$(review_ctx "[$SO]")"
 assert_exit 0
 assert_no_markers
 assert_context_contains "the merge gate asks a person"
-for ask in ASK_SIGN_OFF=false "ASK_SIGN_OFF={{ask_sign_off}}" OTHER_VAR=1; do
+for ask in ASK_SIGN_OFF=false ASK_SIGN_OFF= OTHER_VAR=1; do
   outcome "$ask" "PRIOR_CONTEXTS=$(review_ctx "[$SO]")"
   assert_exit 0
   assert_marker rereview_blocking
@@ -56,10 +56,7 @@ assert_exit 0
 assert_no_markers
 assert_context_contains "No re-review result"
 
-case_begin "rereview-outcome: an unsubstituted or empty PRIOR_CONTEXTS emits nothing"
-outcome 'PRIOR_CONTEXTS={{prior_contexts}}'
-assert_exit 0
-assert_no_markers
+case_begin "rereview-outcome: an empty PRIOR_CONTEXTS emits nothing"
 outcome 'PRIOR_CONTEXTS='
 assert_exit 0
 assert_no_markers

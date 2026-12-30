@@ -30,7 +30,6 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 DRY_RUN="${DRY_RUN:-}"
-case "${DRY_RUN}" in *"{{"*) DRY_RUN='' ;; esac
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.changed | type) == "boolean"' >/dev/null 2>&1 \
   || fail "refresh-summary output unreadable (no boolean changed)"

@@ -51,24 +51,23 @@ SECTION_END="<!-- /release-ci-checks -->"
 stop() { printf 'FLOW_STOP: release not merged: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 
-clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 emit() { # TEXT
   jq -n --arg c "$1" '{markers: [], context: $c, release_gate_note: $c}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-if [ "$(clean DRY_RUN)" = "true" ]; then
+if [ "${DRY_RUN:-}" = "true" ]; then
   emit "[dry run] CI's result for the release commit was not read, and no check ran."
   exit 0
 fi
 
-VERSION=$(clean VERSION)
-RELEASE=$(clean RELEASE_BRANCH)
-DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
-REPO=$(clean REPO)
-PR_NUMBER=$(clean PR_NUMBER)
-SHA=$(clean HEAD_SHA)
-LOCAL_SUITE=$(clean LOCAL_SUITE)
+VERSION=${VERSION:-}
+RELEASE=${RELEASE_BRANCH:-}
+DEFAULT_BRANCH=${DEFAULT_BRANCH:-}
+REPO=${REPO:-}
+PR_NUMBER=${PR_NUMBER:-}
+SHA=${HEAD_SHA:-}
+LOCAL_SUITE=${LOCAL_SUITE:-}
 [ -n "${VERSION}" ] || fail "no version"
 RELEASE="${RELEASE:-release/${VERSION}}"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"

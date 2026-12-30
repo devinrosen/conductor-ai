@@ -239,14 +239,6 @@ assert_context_contains "PR created at"
 assert_context_contains "warning: no ticket linked: the PR has no Closes line"
 has_call "pr edit" && fail "gh pr edit was called"
 
-case_begin "an unsubstituted TICKET_SOURCE_ID placeholder warns too"
-new_case
-run_pap "PRIOR_CONTEXTS=$CTX" 'TICKET_SOURCE_ID={{ticket_source_id}}'
-assert_exit 0
-assert_stderr_contains "no ticket linked: the PR has no Closes line"
-assert_context_contains "warning: no ticket linked: the PR has no Closes line"
-has_call "pr edit" && fail "gh pr edit was called"
-
 case_begin "an unset TICKET_SOURCE_ID (a workflow with no ticket) gives no warning"
 new_case
 unset TICKET_SOURCE_ID

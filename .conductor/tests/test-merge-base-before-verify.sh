@@ -104,11 +104,4 @@ assert_exit 0
 assert_marker base_merge_skipped
 assert_context_contains "no base branch"
 
-case_begin "an unfilled template base skips the merge"
-new_case
-run_merge 'FEATURE_BASE_BRANCH={{feature_base_branch}}'
-assert_exit 0
-assert_marker base_merge_skipped
-assert_context_contains "no base branch"
-
 finish

@@ -38,6 +38,8 @@ mod stop;
 #[cfg(unix)]
 mod turn_limit;
 mod types;
+#[cfg(unix)]
+mod unset_child_inputs;
 
 pub(super) fn completed_keys_from_steps(
     steps: &[WorkflowRunStep],
