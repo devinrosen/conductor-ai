@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use utoipa::openapi::extensions::ExtensionsBuilder;
 use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::schema::{
-    AdditionalProperties, ArrayBuilder, ArrayItems, ObjectBuilder, OneOfBuilder, Schema, Type,
+    AdditionalProperties, AnyOfBuilder, ArrayBuilder, ArrayItems, ObjectBuilder, Schema, Type,
 };
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{Ref, RefOr};
@@ -24,6 +24,7 @@ use conductor_core::workflow::{
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
 use crate::api_docs::{LOCALHOST_ONLY, ROLE};
+use crate::openapi_shapes::OwnShapes;
 
 /// The introduction of the document: who may call the API, and what errors look like.
 const DESCRIPTION: &str = "\
@@ -69,7 +70,13 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
 `error`. Nine queue routes are conductor's own and have an `ErrorResponse`: \
 `/api/queue/milestone-report`, its old path `/api/queue/report` (deprecated), \
 `/api/queue/trends`, `/api/queue/recap`, `/api/queue/watch-mode`, and `close-as-fixed`, \
-`fix-from-note`, `use-finished-run` and `recheck` of an item.";
+`fix-from-note`, `use-finished-run` and `recheck` of an item.
+
+**Values that may grow.** Every enum, text values included, may get more values in a later \
+release: a client must accept a value, a `type` or `kind`, or a variant it doesn't know, and \
+must not fail the whole answer for one. Each enum's description says so too. A tagged enum has \
+a `discriminator` and a named schema for each variant. An optional field that is `null` when \
+empty is an `anyOf` with `null`; one that is left out when empty is not in `required`.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -81,8 +88,10 @@ queue (`/api/queue`), has an empty body. runkon's routes answer an `ErrorBody`, 
         title = "Conductor API",
         description = DESCRIPTION
     ),
-    // `Roles` last: it marks every operation, also those the others add.
-    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes, &OldRoutes, &Roles),
+    // `OwnShapes` before runkon's routes are merged in: it shapes conductor's own schemas, and
+    // runkon's are shaped already. `Roles` last: it marks every operation, also those the
+    // others add.
+    modifiers(&BearerAuth, &OwnShapes, &PoolRoutes, &QueueRoutes, &OldRoutes, &Roles),
     paths(
         // Health
         crate::routes::health::health,
@@ -599,7 +608,8 @@ fn each_reference_of(operation: &mut Operation, visit: &mut dyn FnMut(&mut Strin
     }
 }
 
-/// Call `visit` with the name of each schema that `schema` refers to, which it may change.
+/// Call `visit` with the name of each schema that `schema` refers to, which it may change: those
+/// of its `$ref`s, and those a `discriminator`'s mapping leads to.
 fn each_reference(schema: &mut RefOr<Schema>, visit: &mut dyn FnMut(&mut String)) {
     match schema {
         RefOr::Ref(reference) => {
@@ -624,8 +634,20 @@ fn each_reference(schema: &mut RefOr<Schema>, visit: &mut dyn FnMut(&mut String)
                 each_reference(values, visit);
             }
         }
-        RefOr::T(Schema::OneOf(any)) => {
-            any.items.iter_mut().for_each(|s| each_reference(s, visit));
+        RefOr::T(Schema::OneOf(one)) => {
+            one.items.iter_mut().for_each(|s| each_reference(s, visit));
+            // The mapping names the variants too, which a rename must reach.
+            let mapping = one
+                .discriminator
+                .iter_mut()
+                .flat_map(|d| d.mapping.values_mut());
+            for target in mapping {
+                if let Some(name) = target.strip_prefix(SCHEMAS) {
+                    let mut name = name.to_string();
+                    visit(&mut name);
+                    *target = format!("{SCHEMAS}{name}");
+                }
+            }
         }
         RefOr::T(Schema::AllOf(all)) => {
             all.items.iter_mut().for_each(|s| each_reference(s, visit));
@@ -691,16 +713,16 @@ fn add_queue_fields(openapi: &mut utoipa::openapi::OpenApi) {
         }
     }
     if let Some(RefOr::T(Schema::Object(item))) = components.schemas.get_mut("ItemView") {
-        let detail = OneOfBuilder::new()
-            .item(ObjectBuilder::new().schema_type(Type::Null))
+        let detail = AnyOfBuilder::new()
             .item(Ref::from_schema_name(ItemDetail::name()))
+            .item(ObjectBuilder::new().schema_type(Type::Null))
             .description(Some(
                 "Conductor's fields of the item, as `conductor queue status --json` has them. \
                  Null for an item whose stored data can't be read.",
             ))
             .build();
         item.properties
-            .insert("detail".to_string(), RefOr::T(Schema::OneOf(detail)));
+            .insert("detail".to_string(), RefOr::T(Schema::AnyOf(detail)));
     }
 }
 

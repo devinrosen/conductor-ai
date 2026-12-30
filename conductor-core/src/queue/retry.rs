@@ -137,10 +137,11 @@ pub struct RetryOption {
 /// this module's has the plain name.
 #[cfg(feature = "openapi")]
 fn sent_option_schema() -> utoipa::openapi::schema::Schema {
-    use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Type};
-    let option = OneOfBuilder::new()
-        .item(ObjectBuilder::new().schema_type(Type::Null))
+    use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, Type};
+    // `anyOf` with `null`, not `oneOf`: the shape of an optional field a client generator reads.
+    let option = AnyOfBuilder::new()
         .item(utoipa::openapi::Ref::from_schema_name("RunkonRetryOption"))
+        .item(ObjectBuilder::new().schema_type(Type::Null))
         .description(Some(
             "The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for \
              `close_as_fixed`, `fix_from_note` and `use_finished_run`, which have a route each.",
