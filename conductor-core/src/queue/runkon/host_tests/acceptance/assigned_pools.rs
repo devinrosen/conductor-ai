@@ -460,7 +460,7 @@ fn after_a_stop_only_runs_outside_the_queue_go_on() {
     let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
         panic!("the first runner stopped");
     };
-    *w.driver.borrow_mut() = *next;
+    w.replace_driver(*next);
     assert_eq!(runner_status(&w.conn).unwrap().queue_stopped_at, None);
     w.settle();
     assert_eq!(w.engines.holders(&agent_pool()), [w.run_of(&queued)]);
