@@ -2956,6 +2956,30 @@
         ],
         "type": "object"
       },
+      "LiveCapacity": {
+        "description": "A size set live with [`set_capacity`](crate::PoolStore::set_capacity), while it counts.",
+        "properties": {
+          "places": {
+            "description": "The places it sets.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "until": {
+            "description": "When it stops counting, or `None` when it stays until it is reset.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "places",
+          "until"
+        ],
+        "type": "object"
+      },
       "LiveEvents": {
         "description": "The live-event stream, `/api/events`.",
         "properties": {
@@ -4495,6 +4519,100 @@
         ],
         "type": "object"
       },
+      "PoolCapacity": {
+        "description": "How big a pool is: so many places, no limit, external, or not configured.\n\nIts JSON is an object tagged by `kind`. A limited pool always has `default` and `live`,\neither of which may be `null`; the other kinds have no other fields:\n\n```json\n{ \"kind\": \"limited\", \"places\": 1, \"default\": 2, \"live\": { \"places\": 1, \"until\": null } }\n{ \"kind\": \"unlimited\" }\n{ \"kind\": \"external\" }\n{ \"kind\": \"not_configured\" }\n```\n\nA later release may add a kind. A client must accept a `kind` it doesn't know and show\nsuch a pool without a size (not as 0 places, and not as unlimited) rather than fail to\nread the list; in Rust, a `match` needs a wildcard arm.",
+        "oneOf": [
+          {
+            "description": "The pool has so many places.",
+            "properties": {
+              "default": {
+                "description": "The default the configuration gives (the specs of the latest open that listed\nthe key or pattern), or `None` when it gives none and only a live size sizes\nthe pool.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "limited"
+                ],
+                "type": "string"
+              },
+              "live": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LiveCapacity",
+                    "description": "The size set live with [`set_capacity`](crate::PoolStore::set_capacity), or\n`None` when none is set. One whose time limit has passed isn't reported."
+                  }
+                ]
+              },
+              "places": {
+                "description": "The places in force: the live size's while one counts, else the default.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "places",
+              "default",
+              "live",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The pool has no limit: every holder gets a place at once, and nobody waits.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "unlimited"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The pool has no limit, and holding a place is a wait for an outside source (CI\nchecks, a network service).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "external"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No key or pattern sizes the pool, so it has no places: it is listed because it has\nplaces or waiters left.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "not_configured"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PoolHold": {
         "description": "An admission hold the runner keeps on a pool that runs agents: no starts or resumes\nin the pool until it lifts.",
         "properties": {
@@ -4603,7 +4721,8 @@
         "description": "A pool, or a pattern that sizes pools, as a person sees it.",
         "properties": {
           "capacity": {
-            "description": "The number of places: the override if there is one, else the default. 0 when nothing\nsizes the pool any more, and `None` (`null`) when the pool is unlimited. There may be\nmore holders than this.",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: `size`'s places, 0 when not configured, and `null`\nwhen unlimited or external. A later release removes it.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -4612,7 +4731,8 @@
             ]
           },
           "default_capacity": {
-            "description": "The configured size of the key or pattern in `sized_by`.",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: `size.default` of a limited pool. A later release\nremoves it.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -4621,7 +4741,8 @@
             ]
           },
           "external": {
-            "description": "The pool is external (and so unlimited): its holders wait on an outside source, such\nas a pull request's checks. A host may label it \"Waiting on outside sources\".",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: whether `size` is external. A later release removes\nit.",
             "type": "boolean"
           },
           "holders": {
@@ -4636,7 +4757,7 @@
             "description": "The id to pass back to an operation. It fits in a URL path."
           },
           "is_pattern": {
-            "description": "Whether this is a pattern such as `merge:*`. Its capacity is what each pool it sizes\ngets, and it never has holders or waiters itself.",
+            "description": "Whether this is a pattern such as `merge:*`. Its size is what each pool it sizes\ngets, and it never has holders or waiters itself.",
             "type": "boolean"
           },
           "key": {
@@ -4644,7 +4765,8 @@
             "description": "The key the host chose, such as `merge:shop/main`."
           },
           "override_capacity": {
-            "description": "The size set live on the key or pattern in `sized_by`, while it counts.",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: `size.live.places` of a limited pool. A later release\nremoves it.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -4653,12 +4775,17 @@
             ]
           },
           "override_until": {
-            "description": "When the override ends, or `None` when it doesn't or there is none.",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: `size.live.until` of a limited pool. A later release\nremoves it.",
             "format": "date-time",
             "type": [
               "string",
               "null"
             ]
+          },
+          "size": {
+            "$ref": "#/components/schemas/PoolCapacity",
+            "description": "The pool's size, from the key or pattern in `sized_by`:\n\n- [`Limited`](PoolCapacity::Limited): its places (the size set live while one\n  counts, else the default), its default, and the size set live with its end. There\n  may be more holders than places.\n- [`Unlimited`](PoolCapacity::Unlimited): every holder gets a place at once, and\n  nobody waits. Its size can't be set.\n- [`External`](PoolCapacity::External): unlimited, and its holders wait on an outside\n  source, such as a pull request's checks. A host may label it \"Waiting on outside\n  sources\".\n- [`NotConfigured`](PoolCapacity::NotConfigured): nothing sizes the pool any more, so\n  it has no places.\n\nA client must accept a `kind` it doesn't know and show such a pool without a size."
           },
           "sized_by": {
             "oneOf": [
@@ -4672,7 +4799,8 @@
             ]
           },
           "unlimited": {
-            "description": "The pool has no limit: every holder gets a place at once, and nobody waits. Its size\ncan't be set.",
+            "deprecated": true,
+            "description": "Deprecated, in the JSON only: whether `size` is unlimited or external. A later\nrelease removes it.",
             "type": "boolean"
           },
           "waiters": {
@@ -4687,6 +4815,7 @@
           "id",
           "key",
           "is_pattern",
+          "size",
           "holders",
           "waiters"
         ],
