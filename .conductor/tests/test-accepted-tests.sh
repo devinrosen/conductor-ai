@@ -429,7 +429,7 @@ withheld_lookup() {
   EXIT=$?
   STDERR=$(cat "$TEST_TMP/lookup.err")
 }
-if "$VERIFY_CONFIG_CONDUCTOR" pipeline review-acceptance --help 2>/dev/null | grep -q -- --withheld-review; then
+if grep -q -- --withheld-review <<< "$("$VERIFY_CONFIG_CONDUCTOR" pipeline review-acceptance --help 2>/dev/null)"; then
   new_pr
   answer_merge_gate approved .
   assert_jq ".signed_off_sha == \"$reviewed\""
