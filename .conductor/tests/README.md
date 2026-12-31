@@ -139,6 +139,27 @@ drive it: `user` (without it `gh api user` fails like a GitHub App token), `auth
 It strips `--repo`/`-R` and logs every call that came without it (but `repo view`) to `norepo`, so a case asserts the file is empty; a call without `--repo` fails when the cwd is gone, like real `gh`. `views` logs the number of each `gh issue view`, and an `rm_on_merge` file holding a directory makes `gh pr merge` remove it, to simulate a worktree cleaned up under the run. A call
 the stub doesn't know fails, so a test can't reach the network. `test-reuse-review.sh` has a smaller stub (`review.json` for one review, `reviews.json` for the list). `test-merge-and-close.sh`, `test-check-mergeability.sh` and `test-comment-ticket-assessment.sh` each have a small stub of their own: a `*.fail` file (`pr_view.fail`, `merge.fail`, `close.fail`, `comment.fail`, `fail.all`) makes that call print a recognisable `gh stub: HTTP …` error and exit 1, and `calls` logs every call. For the idempotent comments (#3538), those stubs also keep the issue's comments in `comments.json` (`comments.fail` makes the listing fail), `issue close` sets `issue_state`, and `test-comment-ticket-assessment.sh` logs `gh api -X PATCH` to `patched` (`patch.fail` fails it). `test-sync-with-base.sh` needs no stub: it uses real git with a local bare origin. `test-push.sh` does too, with a second clone that pushes to the feature branch for the stale-lease cases. `test-push-and-pr.sh` does the same and stubs only `gh`: `pr create` writes its arguments one per line to `create_args` and its body to `created_body`/`body`, `pr edit` saves the body it received to `edited`, and `create.exists`, `create.fail` and `edit.fail` make those calls fail. Copy one for another script that calls `gh`.
 
+### Adding a stub without a new script per case
+
+Write a stub once per test file and give each case a symbolic link to it (#4739). macOS checks a newly
+written script at its first start, which takes about 60 ms, and 53 ms for a copy of a script that has run;
+a link to one that has run starts in 3 ms. A stub written anew in each case pays that in each case.
+
+In `lib-verify-and-merge.sh`:
+
+1. Write the stub in `write_shared_stubs`, to `$SHARED_STUBS/<name>`. It must have the same text for every
+   case: what differs goes in files of the case's stub folder, which the stub reads through `$GH_STUB_DIR`.
+2. Link it into the case's `bin/` with `ln -sf "$SHARED_STUBS/<name>" "$stub/bin/<name>"`: in `write_stub` when
+   every case needs it, or in a helper of its own, like `so_conductor`.
+
+A case that wants another stub replaces its link (`rm "$stub/bin/gh"`, then write the new file, or `ln -sf`).
+It never writes through the link, which would change the stub of every later case; the shared stubs are
+read-only, so such a write fails.
+
+The repository and its bare origin are made once per file too (`make_template`). `new_case` copies both and
+sets the copy's own `origin` URL, so a case can commit and push without another case seeing it.
+`test-lib-verify-and-merge.sh` tests this.
+
 ## Stubbing cargo
 
 The stub `cargo` in `test-verify.sh`, `test-analyze-lint.sh` and `test-verify-config.sh` also answers `cargo metadata`
