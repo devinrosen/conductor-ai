@@ -408,7 +408,10 @@ mod tests {
         let fd = std::os::fd::IntoRawFd::into_raw_fd(write_handoff(&other).unwrap());
         let err = read_handoff(&OsString::from(fd.to_string())).unwrap_err();
         assert!(err.contains("format"), "{err}");
-        assert!(read_handoff(&OsString::from("1")).is_err(), "stdio is no handoff");
+        assert!(
+            read_handoff(&OsString::from("1")).is_err(),
+            "stdio is no handoff"
+        );
         assert!(read_handoff(&OsString::from("x")).is_err());
     }
 

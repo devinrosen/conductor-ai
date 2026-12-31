@@ -92,7 +92,10 @@ impl SwapTransport {
                          newly installed build"
                     );
                 }
-                (Reader::Plain(tokio::fs::File::from_std(File::from(fd))), None)
+                (
+                    Reader::Plain(tokio::fs::File::from_std(File::from(fd))),
+                    None,
+                )
             }
         };
         // `AsyncFd` took a duplicate, which shares the description; keep its fd for the switch.
@@ -183,7 +186,10 @@ impl SwapTransport {
                 lock(&self.in_flight).insert(request.id.clone());
             }
             JsonRpcMessage::Notification(n)
-                if matches!(n.notification, ClientNotification::InitializedNotification(_)) =>
+                if matches!(
+                    n.notification,
+                    ClientNotification::InitializedNotification(_)
+                ) =>
             {
                 self.initialized = true;
             }
@@ -477,7 +483,8 @@ mod tests {
             "capabilities": {},
             "clientInfo": {"name": "test-client", "version": "9"},
         });
-        let init = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":params});
+        let init =
+            serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":params});
         writeln!(client, "{init}").unwrap();
         t.receive().await.unwrap();
         let kept = t.peer_info.clone().unwrap();

@@ -323,9 +323,15 @@ fn a_new_file_that_does_not_start_changes_nothing() {
     let Some(t) = Install::new() else { return };
     let mut mcp = t.start();
     let pid = mcp.pid();
-    let fake = "f00dfeed".get(..t.sha.len()).unwrap_or("f00dfeed").to_string();
+    let fake = "f00dfeed"
+        .get(..t.sha.len())
+        .unwrap_or("f00dfeed")
+        .to_string();
     let variants = [
-        ("a file that exits at once", "#!/bin/sh\nexit 1\n".to_string()),
+        (
+            "a file that exits at once",
+            "#!/bin/sh\nexit 1\n".to_string(),
+        ),
         (
             "a build without the handoff",
             format!(
