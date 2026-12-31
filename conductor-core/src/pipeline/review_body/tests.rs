@@ -603,9 +603,7 @@ fn an_accepted_finding_is_shown_and_kept_for_the_next_round() {
         "file": "tests/a.txt", "line": 1, "severity": "critical", "reviewer": "Test Coverage",
         "message": "Removed test `gone`", "accepted_by": "devin", "accepted_commit": "ddddddd",
     }]);
-    let previous = |message: &str| {
-        json!({"file": "src/a.txt", "line": 40, "reviewer": "Correctness", "message": message})
-    };
+    let previous = |message: &str| json!({"file": "src/a.txt", "line": 40, "reviewer": "Correctness", "message": message});
     let answer = answer(
         aggregate,
         json!({"previous_round": {

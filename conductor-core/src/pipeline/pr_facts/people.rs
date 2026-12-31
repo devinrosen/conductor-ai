@@ -162,9 +162,7 @@ impl Asked<'_> {
         notes: &mut Vec<String>,
     ) -> Vec<Option<EarlierAcceptance>> {
         let none = || vec![None; review.blocking_findings.len()];
-        if !gate_can_ask(review, request)
-            || sign_off_files(&review.blocking_findings).is_none()
-        {
+        if !gate_can_ask(review, request) || sign_off_files(&review.blocking_findings).is_none() {
             return none();
         }
         let accepted = match self.earlier_reviews_accepted(standing, history.head()) {
