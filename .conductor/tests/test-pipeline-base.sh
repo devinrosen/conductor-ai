@@ -274,7 +274,7 @@ else
   fi
 fi
 ctx="$REPO_ROOT/.conductor/prompts/repo-context.md"
-if ! grep -q '^### Database migrations' "$ctx" || ! grep -q 'conductor-core/src/db/migrations/' "$ctx" \
+if ! grep -q '^### Database migrations' "$ctx" || ! grep -q 'conductor-core/src/db_base/migrations/' "$ctx" \
     || ! grep -q 'Rust struct' "$ctx" || ! grep -q 'agent_runs.conversation_id' "$ctx"; then
   fail "conductor-ai's repo-context.md lost its Database migrations rules"
 fi

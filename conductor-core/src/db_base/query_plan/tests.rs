@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use runkon_sql_check::{Exceptions, Origins, Report};
 
-use super::*;
+use crate::db::query_plan::config;
 
 /// The query of #4339 before and after its fix, for `ids` runs.
 fn completed_steps(ids: usize, plus: &str) -> String {
@@ -218,7 +218,7 @@ fn the_scan_reads_this_workspace() {
     let origins = Origins::scan(&config(&workspace_root())).unwrap();
     let report = check(
         &[
-            // The migration probes have it (`db/migrations.rs`).
+            // The migration probes have it (`db_base/migrations.rs`).
             "SELECT id FROM workflow_runs LIMIT 0",
             "SELECT metadata FROM agent_run_events",
         ],

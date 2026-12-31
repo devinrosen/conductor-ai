@@ -22,6 +22,7 @@ pub mod probe;
 pub mod rate;
 pub mod waiter;
 
+pub(crate) use crate::refusals::parse_time;
 pub use estimate::{
     current_usage, usage_report_with_estimate, ProbeMode, UsageEstimate, WindowEstimate,
 };
@@ -36,13 +37,6 @@ pub use rate::{RateEstimate, RateSource};
 /// that sums `agent_runs.cost_usd` as spend uses this one rule.
 pub(crate) fn counted_agent_run(alias: &str) -> String {
     format!("NOT EXISTS (SELECT 1 FROM workflow_runs wr_x WHERE wr_x.parent_run_id = {alias}.id)")
-}
-
-/// Parse an RFC 3339 timestamp; `None` when it doesn't parse.
-pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
 }
 
 /// The shared median ([`runkon_stats::median`], which takes whole numbers) of decimal values.

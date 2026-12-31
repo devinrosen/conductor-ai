@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -453,7 +454,7 @@ fn record_no_queue_to_move(conn: &Connection) -> Result<()> {
 ///
 /// An in-memory database never holds the queue of an earlier release.
 fn check_queue_was_moved(conn: &Connection) -> Result<()> {
-    if crate::db::connection_db_path(conn).is_none() {
+    if crate::db_base::connection_db_path(conn).is_none() {
         return Ok(());
     }
     let moved: bool = conn.query_row(
@@ -477,16 +478,26 @@ fn check_queue_was_moved(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The two steps of the migrations that are domain code, which this module doesn't use:
+/// [`crate::db`] passes them in.
+#[derive(Clone, Copy)]
+pub struct MigrationSteps {
+    /// Brings the tables of runkon's queue and pool up to date, after conductor's migrations.
+    pub prepare_queue: fn(&Connection) -> Result<()>,
+    /// Fills in the figures of the finished runs, as of the given time, in migration 104.
+    pub backfill_run_figures: fn(&Connection, DateTime<Utc>) -> Result<()>,
+}
+
 /// Run all schema migrations. Uses a simple version counter in a meta table.
 ///
 /// The order is fixed (#4418): conductor's migrations up to and including 117, then runkon-flow's
 /// own migration of the workflow tables, then conductor's later migrations (see [`run_own`]).
 /// Then those of runkon's other stores, the queue and the pool. A database file that still has the queue of 0.34, which 0.35
 /// moves to runkon-queue's tables, is refused before anything is migrated.
-pub fn run(conn: &Connection) -> Result<()> {
+pub fn run(conn: &Connection, steps: MigrationSteps) -> Result<()> {
     check_runkon_not_newer(conn)?;
-    run_own(conn)?;
-    crate::queue::store::prepare(conn)?;
+    run_own(conn, steps)?;
+    (steps.prepare_queue)(conn)?;
     #[cfg(test)]
     record_synchronous(conn);
     Ok(())
@@ -510,8 +521,8 @@ fn record_synchronous(conn: &Connection) {
 
 /// [`run`] without the runkon queue's and pool's schemas, whose newer versions [`run_compat`]
 /// only warns about.
-fn run_own(conn: &Connection) -> Result<()> {
-    run_own_with(conn, &RUNKON_FLOW, LATER_MIGRATIONS)
+fn run_own(conn: &Connection, steps: MigrationSteps) -> Result<()> {
+    run_own_with(conn, &RUNKON_FLOW, LATER_MIGRATIONS, steps)
 }
 
 /// runkon-flow's migration of the workflow tables, as [`run_own_with`] runs it: the version it
@@ -535,7 +546,7 @@ pub(crate) type LaterMigration = (u32, fn(&Connection) -> Result<()>);
 
 /// Conductor's migrations after 117, in order. **Each runs after runkon-flow's migration** of the
 /// workflow tables, so it may use what that adds. A new conductor column in those tables starts
-/// with `conductor_` (`db::workflow_table_rules`).
+/// with `conductor_` (`db_base::workflow_table_rules`).
 pub(crate) const LATER_MIGRATIONS: &[LaterMigration] = &[
     (118, add_milestone_trends),
     (119, add_queue_watches),
@@ -633,10 +644,11 @@ pub(crate) fn run_own_with(
     conn: &Connection,
     flow: &FlowStep,
     later: &[LaterMigration],
+    steps: MigrationSteps,
 ) -> Result<()> {
     #[cfg(test)]
     record_synchronous(conn);
-    run_to_106(conn)?;
+    run_to_106(conn, steps)?;
     drop_old_queue_tables(conn)?;
     add_runkon_flow_schema_7(conn)?;
     add_runkon_flow_schema_8(conn)?;
@@ -691,7 +703,7 @@ fn apply_migration(
     if read_schema_version(conn)? >= i64::from(version) {
         return Ok(());
     }
-    let tx = crate::db::immediate(conn)?;
+    let tx = crate::db_base::immediate(conn)?;
     if read_schema_version(&tx)? < i64::from(version) {
         body(&tx)?;
         bump_version(&tx, version)?;
@@ -800,7 +812,7 @@ fn rebuild_workflow_tables_to(conn: &Connection, sql: &str) -> Result<()> {
             }
             reject_new_fk_violations(tx, before, "migration 117")?;
             #[cfg(test)]
-            if let Some(path) = crate::db::connection_db_path(tx) {
+            if let Some(path) = crate::db_base::connection_db_path(tx) {
                 *WORKFLOW_TABLE_REBUILDS
                     .lock()
                     .unwrap()
@@ -1161,7 +1173,7 @@ fn drop_old_queue_tables(conn: &Connection) -> Result<()> {
     if read_schema_version(conn)? >= 107 {
         return Ok(());
     }
-    let tx = crate::db::immediate(conn)?;
+    let tx = crate::db_base::immediate(conn)?;
     if read_schema_version(&tx)? < 107 {
         check_queue_was_moved(&tx)?;
         tx.execute_batch(include_str!("migrations/107_drop_old_queue_tables.sql"))?;
@@ -1173,7 +1185,7 @@ fn drop_old_queue_tables(conn: &Connection) -> Result<()> {
 
 /// The migrations up to 106, the last version with the queue tables of 0.34. Apart from 107 so
 /// that the tests of the migrations that made those tables can stop before it.
-fn run_to_106(conn: &Connection) -> Result<()> {
+pub(crate) fn run_to_106(conn: &Connection, steps: MigrationSteps) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _conductor_meta (
             key TEXT PRIMARY KEY,
@@ -2662,7 +2674,7 @@ fn run_to_106(conn: &Connection) -> Result<()> {
     // opens the database meanwhile doesn't repeat the work. The table, the indexes and the
     // backfill need columns that only a partial schema (in a test) lacks.
     if version < 104 {
-        let tx = crate::db::immediate(conn)?;
+        let tx = crate::db_base::immediate(conn)?;
         if read_schema_version(&tx)? < 104 {
             if table_exists(&tx, "workflow_runs")? {
                 let sql = include_str!("migrations/104_workflow_run_figures.sql");
@@ -2689,7 +2701,7 @@ fn run_to_106(conn: &Connection) -> Result<()> {
                         creates = without_old_shape_parts(&creates);
                     }
                     tx.execute_batch(&creates)?;
-                    crate::workflow::run_figures::backfill(&tx, chrono::Utc::now())?;
+                    (steps.backfill_run_figures)(&tx, Utc::now())?;
                 }
             }
             bump_version(&tx, 104)?;
@@ -2709,7 +2721,7 @@ fn run_to_106(conn: &Connection) -> Result<()> {
     // 106: which workflow runs use which pool, the sizes of the pools made for that, and the
     // pool each run keeps (#4086). One transaction that checks the version again, as 104.
     if version < 106 {
-        let tx = crate::db::immediate(conn)?;
+        let tx = crate::db_base::immediate(conn)?;
         if read_schema_version(&tx)? < 106 {
             let sql = include_str!("migrations/106_pool_assignments.sql");
             let creates: Vec<&str> = sql
@@ -2879,7 +2891,7 @@ fn widen_check_in(
 ///
 /// Migration 107 drops tables (#4033) and is safe for 0.35 in this mode: 0.35 reads them only to
 /// move the queue, which it doesn't do on a newer schema.
-pub fn run_compat(conn: &Connection) -> Result<()> {
+pub fn run_compat(conn: &Connection, steps: MigrationSteps) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _conductor_meta (
             key TEXT PRIMARY KEY,
@@ -2905,16 +2917,17 @@ pub fn run_compat(conn: &Connection) -> Result<()> {
         // Its queue can't be opened; everything else can. A newer runkon-flow schema is left as
         // it is: the flow step skips it.
         tracing::warn!("{message}; running in compatibility mode");
-        return run_own(conn);
+        return run_own(conn, steps);
     }
 
     // The normal migration path.
-    run(conn)
+    run(conn, steps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::migrations::{run, run_compat, run_own_with, run_to_106};
     use rusqlite::Connection;
 
     /// Verifies that migration 027 preserves existing rows in `workflow_runs` and

@@ -89,11 +89,10 @@ fn register_repo_with(
     ) {
         Ok(repo) => {
             // Best effort: an unread visibility is fetched again at the next check (#4176).
-            let note = conductor_core::private_names::register_visibility_note(
-                conn, config, &repo.slug, source,
-            )
-            .map(|n| format!("{n}\n"))
-            .unwrap_or_default();
+            let note =
+                conductor_core::repo::register_visibility_note(conn, config, &repo.slug, source)
+                    .map(|n| format!("{n}\n"))
+                    .unwrap_or_default();
             tool_ok(format!(
                 "{note}Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
                 slug = repo.slug,

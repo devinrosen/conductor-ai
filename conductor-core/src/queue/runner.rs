@@ -38,7 +38,9 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
 use crate::waits::PersonRequestKind;
-use crate::worktree::{Worktree, WorktreeCreateOptions, WorktreeManager, WorktreeStatus};
+use crate::worktree::{
+    worktree_name_for_ticket, Worktree, WorktreeCreateOptions, WorktreeManager, WorktreeStatus,
+};
 
 /// The shortest lease the runner takes, in seconds.
 const MIN_LEASE_SECS: u64 = 60;
@@ -122,8 +124,7 @@ pub struct QueueEmptySummary {
 /// stale or checked out in another worktree. A failed fetch is an error. An active
 /// worktree with the ticket's name (from an earlier attempt) is reused.
 pub fn ensure_worktree(conn: &Connection, config: &Config, item: &QueueItem) -> Result<Worktree> {
-    let name =
-        crate::text_util::worktree_name_for_ticket(&item.ticket_source_id, &item.ticket_title);
+    let name = worktree_name_for_ticket(&item.ticket_source_id, &item.ticket_title);
     let manager = WorktreeManager::new(conn, config);
     if let Ok(wt) = manager.get_by_slug(&item.repo_id, &name) {
         if matches!(wt.status, WorktreeStatus::Active) {

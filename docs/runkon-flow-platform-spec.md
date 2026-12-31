@@ -1149,7 +1149,7 @@ fn create_run(&self, ...) -> Result<String, EngineError> {
 
 **Step 4.4 — Schema migration ownership (deferred to post-Phase 5)**
 
-The ~10 workflow migration files in `conductor-core/src/db/migrations/` (
+The ~10 workflow migration files in `conductor-core/src/db_base/migrations/` (
 `020_workflow_runs.sql`, `021_workflow_redesign.sql`, etc.) define the schema that
 `SqliteWorkflowPersistence` expects. `runkon-flow` can document the required schema
 without owning the migration files — conductor continues to manage migrations for its

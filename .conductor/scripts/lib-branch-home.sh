@@ -57,7 +57,7 @@
 # from the checkout. The conductor asked is the one the caller runs: $SMOKE_CONDUCTOR when
 # set, else VC_CONDUCTOR (lib-verify-config.sh) when set, else `cargo run`. One without the
 # command (older) gives `unknown`, never "not ahead". A checkout without
-# conductor-core/src/db/migrations.rs (not conductor) can't migrate anything, so it counts
+# conductor-core/src/db_base/migrations.rs, or db/migrations.rs before 0.52.2 (not conductor) can't migrate anything, so it counts
 # as not ahead and no conductor is run.
 
 # Results for the scripts that source this file.
@@ -168,7 +168,7 @@ schema_changes() {
 # "none" when the checkout isn't conductor. On failure it prints the reason and returns 1.
 branch_schema_versions() {
   local cmd errf out rc err
-  if [ ! -f conductor-core/src/db/migrations.rs ]; then
+  if [ ! -f conductor-core/src/db_base/migrations.rs ] && [ ! -f conductor-core/src/db/migrations.rs ]; then
     echo none
     return 0
   fi

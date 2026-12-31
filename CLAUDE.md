@@ -53,7 +53,7 @@ The `runkon-*` workflow engine crates come from crates.io and live in [runkon/ru
 
 **External tools.** Git operations and GitHub sync are synchronous `std::process::Command` calls: `git branch` and `git worktree add/remove` for worktrees, `gh issue list` for tickets. `gh` must be installed and authenticated.
 
-**Data.** `~/.conductor/` holds `conductor.db`, `config.toml` and `workspaces/<repo-slug>/<worktree-slug>/`. Versioned migrations are in `conductor-core/src/db/migrations/`.
+**Data.** `~/.conductor/` holds `conductor.db`, `config.toml` and `workspaces/<repo-slug>/<worktree-slug>/`. Versioned migrations are in `conductor-core/src/db_base/migrations/`.
 
 ## Rules that cause damage when broken
 

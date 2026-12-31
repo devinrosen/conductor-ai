@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::QueueConfig;
 use crate::error::Result;
-use crate::queue::assignments::NO_POOL;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 use crate::queue::{AlreadyFixed, FixFromNote, ItemHold, SignOff, DEFAULT_WORKFLOW};
+pub(crate) use crate::queue_settings::{is_reserved_pool, pool_name_problem, MERGE_POOL};
+pub use crate::queue_settings::{AGENT_POOL, CHECK_POOL, COMPUTE_POOL, EXTERNAL_POOL};
 use crate::repo::slug_by_id;
 
 /// The phase that checks the ticket is ready. Its answers are remembered by ticket.
@@ -30,45 +31,8 @@ pub const PREPARE_PHASE: &str = "prepare";
 /// has no [`PREPARE_PHASE`].
 pub const MERGE_PHASE: &str = "merge";
 
-/// The pool of the ready checks.
-pub const CHECK_POOL: &str = "check";
-/// The pool of the ticket runs' agent steps. Its size is `[queue] max_concurrent`.
-pub const AGENT_POOL: &str = "agent";
-/// The pools of the merges, one per repo and base branch ([`merge_pool`]).
-pub(crate) const MERGE_POOL: &str = "merge";
-/// The pool of the CPU-heavy script steps: builds and test suites (#4189). Its size is
-/// `[queue.pools] compute`, else [`DEFAULT_COMPUTE_PLACES`]. Unlike the queue's own pools it isn't
-/// reserved: `[queue.pools]` sizes it and `[step_pools]` may name it.
-pub const COMPUTE_POOL: &str = "compute";
 /// The places of the [`COMPUTE_POOL`] when `[queue.pools]` doesn't size it.
 pub const DEFAULT_COMPUTE_PLACES: u32 = 2;
-/// The pool of the script steps that wait on something outside, such as GitHub's CI (#4274). It
-/// has no limit, so nobody waits for a place: it shows who waits on what. It is reserved, as
-/// nothing sizes it, but `[step_pools]` may name it.
-pub const EXTERNAL_POOL: &str = "external";
-
-/// Whether `pool` is one of the queue's own pools, which `[queue.pools]` can't size.
-pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
-    matches!(
-        pool.name(),
-        AGENT_POOL | CHECK_POOL | MERGE_POOL | EXTERNAL_POOL
-    )
-}
-
-/// Why a setting can't name a pool `name`, if it can't.
-pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        Some("is empty")
-    } else if name.chars().any(char::is_whitespace) {
-        Some("has whitespace")
-    } else if name.contains('*') {
-        Some("has a `*`: name one pool, not a pattern")
-    } else if name == NO_POOL {
-        Some("stands for no pool")
-    } else {
-        None
-    }
-}
 
 /// Why a step or a command can't take its place in the pool `name`, if it can't. `agent` is one of
 /// the queue's own pools, which only a step may name (`agent_too`).

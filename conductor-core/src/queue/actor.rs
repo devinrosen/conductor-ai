@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::QueueItem;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
+pub use crate::refusals::answerer_with_key;
 
 /// The environment variable that Claude Code sets to `1` in the shells it starts.
 pub const AGENT_ENV: &str = "CLAUDECODE";
@@ -204,15 +205,6 @@ impl From<&crate::server_keys::KeyHolder> for RecordedKey {
 impl From<&Caller> for Caller {
     fn from(caller: &Caller) -> Self {
         caller.clone()
-    }
-}
-
-/// Who answered, with the name of the key they answered with when there was one: `sam (iPhone)`,
-/// as text for a person shows it (#4536).
-pub fn answerer_with_key(by: &str, key_name: Option<&str>) -> String {
-    match key_name {
-        Some(key) => format!("{by} ({key})"),
-        None => by.to_string(),
     }
 }
 

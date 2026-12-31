@@ -1,4 +1,10 @@
-mod dev_guard;
+//! The base of conductor's database: the connections, the migrations and the shared query helpers.
+//!
+//! A basic module, so it uses none of conductor's domain code. The migrations need two functions
+//! of it, which come in as [`migrations::MigrationSteps`]. The rest of conductor uses
+//! [`crate::db`], which passes them and re-exports everything here.
+
+pub(crate) mod dev_guard;
 pub mod file_look;
 pub mod migrations;
 #[cfg(feature = "test-helpers")]
@@ -25,6 +31,7 @@ use std::time::Duration;
 
 use crate::error::{ConductorError, Result};
 use dev_guard::{DevGuard, GuardSettings};
+use migrations::MigrationSteps;
 
 /// How long a connection waits for a conflicting lock before returning `SQLITE_BUSY`.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -137,18 +144,17 @@ pub(crate) fn install_profilers(conn: &mut Connection) {
     record::install(conn);
 }
 
-/// Open (or create) the SQLite database with WAL mode enabled and a 5 s busy
-/// timeout. Migrations run at `synchronous = FULL` and the connection is at `NORMAL` afterward.
-///
-/// A debug build refuses, before migrating anything, the default database of the user's home
-/// when a schema in it is older than the build's, unless `CONDUCTOR_ALLOW_DEV_MIGRATION=1` is set
-/// (#4601, [`dev_guard`]).
-pub fn open_database(path: &Path) -> Result<Connection> {
-    open_database_with(path, &GuardSettings::from_env())
+/// [`crate::db::open_database`], with the migration steps that `db` passes in.
+pub fn open_database(path: &Path, steps: MigrationSteps) -> Result<Connection> {
+    open_database_with(path, &GuardSettings::from_env(), steps)
 }
 
 /// [`open_database`] with the given settings of the debug build's guard.
-fn open_database_with(path: &Path, guard: &GuardSettings) -> Result<Connection> {
+pub(crate) fn open_database_with(
+    path: &Path,
+    guard: &GuardSettings,
+    steps: MigrationSteps,
+) -> Result<Connection> {
     file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
@@ -158,7 +164,7 @@ fn open_database_with(path: &Path, guard: &GuardSettings) -> Result<Connection> 
     // synchronous=FULL: the migrations, runkon's store migrations in `migrations::run` included,
     // commit at FULL so that a power cut can't lose a schema change.
     set_synchronous(&conn, Synchronous::Full)?;
-    migrations::run(&conn)?;
+    migrations::run(&conn, steps)?;
     set_synchronous(&conn, Synchronous::Normal)?;
     record::install(&mut conn);
     Ok(conn)
@@ -219,37 +225,19 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
     Ok((conn, version))
 }
 
-/// Open (or create) the SQLite database in compatibility mode.
-///
-/// Same as [`open_database`] but uses [`migrations::run_compat`], which treats
-/// a DB schema version ahead of this binary as a warning rather than a fatal
-/// error.  Use this in headless subprocesses and drain threads that must keep
-/// running after an `implement` agent step has applied a newer migration.
-///
-/// A debug build refuses the default database of the user's home with an older schema, as
-/// [`open_database`] does.
-pub fn open_database_compat(path: &Path) -> Result<Connection> {
-    open_compat(path, BUSY_TIMEOUT, false)
+/// [`crate::db::open_database_compat`], with the migration steps that `db` passes in.
+pub fn open_database_compat(path: &Path, steps: MigrationSteps) -> Result<Connection> {
+    open_compat(path, BUSY_TIMEOUT, false, steps)
 }
 
-/// Like [`open_database_compat`] but with a caller-chosen busy timeout.
-///
-/// Used by `conductor session hook`, which must never stall the developer's
-/// Claude Code session: it waits a fraction of a second for a lock, then gives up.
-///
-/// Also disables the checkpoint SQLite runs when the last connection closes
-/// (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`). A hook that is the only open connection
-/// would otherwise checkpoint the whole WAL under an exclusive lock on close, making
-/// a concurrent hook get busy and spool. The WAL is still checkpointed by the
-/// auto-checkpoint after a later commit in any process, so it stays bounded.
-///
-/// A debug build refuses the default database of the user's home with an older schema, as
-/// [`open_database`] does.
+/// [`crate::db::open_database_compat_with_busy_timeout`], with the migration steps that `db`
+/// passes in.
 pub fn open_database_compat_with_busy_timeout(
     path: &Path,
     busy_timeout: Duration,
+    steps: MigrationSteps,
 ) -> Result<Connection> {
-    open_compat(path, busy_timeout, true)
+    open_compat(path, busy_timeout, true, steps)
 }
 
 /// Shared compat opener. `skip_close_checkpoint` is set only for the hook path,
@@ -258,22 +246,25 @@ fn open_compat(
     path: &Path,
     busy_timeout: Duration,
     skip_close_checkpoint: bool,
+    steps: MigrationSteps,
 ) -> Result<Connection> {
     open_compat_with(
         path,
         busy_timeout,
         skip_close_checkpoint,
         &GuardSettings::from_env(),
+        steps,
     )
 }
 
 /// [`open_compat`] with the given settings of the debug build's guard. The guard is checked
 /// before [`migrations::run_compat`], which would create `_conductor_meta`.
-fn open_compat_with(
+pub(crate) fn open_compat_with(
     path: &Path,
     busy_timeout: Duration,
     skip_close_checkpoint: bool,
     guard: &GuardSettings,
+    steps: MigrationSteps,
 ) -> Result<Connection> {
     file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
@@ -286,7 +277,7 @@ fn open_compat_with(
     guard.check(&conn)?;
     // synchronous=FULL for the migrations, as in `open_database`.
     set_synchronous(&conn, Synchronous::Full)?;
-    migrations::run_compat(&conn)?;
+    migrations::run_compat(&conn, steps)?;
     set_synchronous(&conn, Synchronous::Normal)?;
     record::install(&mut conn);
     Ok(conn)
@@ -461,6 +452,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{open_database, open_database_compat, open_database_compat_with_busy_timeout};
     use crate::test_helpers::{create_test_conn, TestDb};
 
     #[test]
@@ -815,6 +807,7 @@ mod runkon_schema_tests {
     use runkon_queue::{SchemaStore as _, SqliteQueueStore};
 
     use super::*;
+    use crate::db::{open_database, open_database_compat};
 
     /// Each runkon store's crate and version table.
     const STORES: [(&str, &str); 3] = [

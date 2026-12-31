@@ -102,8 +102,8 @@ run = "scripts/check-script-size.sh"
 # runs it only when the check itself or its exceptions change. CI runs it for every PR.
 [[test_when]]
 paths = [
-  "conductor-core/src/db/record.rs",
-  "conductor-core/src/db/query_plan/**",
+  "conductor-core/src/db_base/record.rs",
+  "conductor-core/src/db_base/query_plan/**",
   "conductor-core/src/bin/check_query_plans.rs",
   "conductor-core/query-plan-exceptions.toml",
   "scripts/check-query-plans.sh",

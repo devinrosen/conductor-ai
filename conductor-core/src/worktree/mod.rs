@@ -18,9 +18,9 @@ pub use git_helpers::{list_remote_branches, remote_branch_exists, MainHealthStat
 pub use leftovers::{Leftover, LeftoverReason, Leftovers, RepoError, UnpushedCommit};
 pub use manager::{
     ensure_safe_worktree_name, get_ticket_id_by_branch, label_to_branch_prefix,
-    source_id_for_worktree_name, ActiveRunBaseNotice, KeptWorktree, MergedCleanup,
-    SetBaseBranchOptions, SetBaseBranchOutcome, WorktreeAdoptOptions, WorktreeCreateOptions,
-    WorktreeManager,
+    source_id_for_worktree_name, worktree_name_for_ticket, ActiveRunBaseNotice, KeptWorktree,
+    MergedCleanup, SetBaseBranchOptions, SetBaseBranchOutcome, WorktreeAdoptOptions,
+    WorktreeCreateOptions, WorktreeManager,
 };
 pub(crate) use types::{map_worktree_with_repo_row, worktree_with_repo_select, WorktreeWithRepo};
 pub use types::{Worktree, WorktreeStatus, WorktreeWithStatus};

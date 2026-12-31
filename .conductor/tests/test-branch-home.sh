@@ -34,8 +34,8 @@ make_checkout() {
   local d
   d=$(scratch_dir)
   if [ -n "$1" ]; then
-    mkdir -p "$d/conductor-core/src/db"
-    printf 'use x;\n\npub const LATEST_SCHEMA_VERSION: u32 = %s;\n' "$1" > "$d/conductor-core/src/db/migrations.rs"
+    mkdir -p "$d/conductor-core/src/db_base"
+    printf 'use x;\n\npub const LATEST_SCHEMA_VERSION: u32 = %s;\n' "$1" > "$d/conductor-core/src/db_base/migrations.rs"
   fi
   echo "$d"
 }
@@ -115,7 +115,7 @@ case "$(note)" in *"not a database"*) ;; *) fail "note lacks sqlite3's error: $(
 case_begin "an unparseable migrations.rs is unknown"
 home=$(make_home 89)
 d=$(make_checkout "")
-mkdir -p "$d/conductor-core/src/db" && echo "// nothing" > "$d/conductor-core/src/db/migrations.rs"
+mkdir -p "$d/conductor-core/src/db_base" && echo "// nothing" > "$d/conductor-core/src/db_base/migrations.rs"
 setup "$home" "$d"
 assert_eq "1|unknown" "$(field 1)|$(field 2)" "rc|mode"
 

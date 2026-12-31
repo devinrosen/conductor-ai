@@ -91,7 +91,8 @@ pub use queue_config::{
 pub use removed_tests::{removed_tests, RemovedTestsReport};
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
-    worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
+    resolve_conductor_subdir, resolve_conductor_subdir_for_file, worktree_layers, FetchPolicy,
+    PinFollower, ResolvedBase, RunPipeline,
 };
 pub use resources::{
     apply_step_resources, effective_step_resources, resource_call_errors, resource_warnings,
