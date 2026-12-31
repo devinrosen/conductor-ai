@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use super::accepted_tests::is_ancestor;
 use super::posted_review::{
-    is_sha, limited_paths, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData, ReviewScope,
+    is_sha, limited_paths, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData,
+    ReviewScope,
 };
 use super::review_state::model::{prefix_chars, to_jq_json};
 use super::verify_plan::git;
