@@ -571,7 +571,7 @@ async fn a_pause_over_the_api_is_recorded_with_its_reason_and_end() {
         .unwrap();
     assert_eq!(note.as_deref(), Some("release"));
     let detail = detail.expect("an end time");
-    assert!(detail.starts_with("until "), "{detail}");
+    assert!(detail.starts_with("{\"until\":"), "{detail}");
 }
 
 /// A call the route itself refuses, with the person key, adds no row.

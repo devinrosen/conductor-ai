@@ -4,22 +4,26 @@
 //! The queue keeps only the pause in force ([`super::pause`]). So that the milestone report can
 //! say when the queue was paused, each `queue pause` and `queue resume` (the CLI, MCP and the API)
 //! adds a row: a `pause` row has the reason as its note and the end time and the except list as
-//! its detail, `until <time>; except <ticket> <ticket>`. A pause from before #4700 has no row.
+//! its detail, JSON like `{"until": "<time>", "except": ["<ticket>"]}`. A pause from before #4700 has no row.
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 
 use super::actor::{pause_actions_until, record_action, ActionRecord, Caller, QueueActionKind};
 use super::pause::{read_pause_at, QueuePause};
 use crate::error::Result;
 use crate::usage::parse_time;
 
-/// What comes before the end time in a pause row's detail.
-const UNTIL: &str = "until ";
-/// What comes before the tickets a pause leaves out.
-const EXCEPT: &str = "except ";
-/// What parts of the detail are joined with.
-const PARTS: &str = "; ";
+/// What a `pause` row's detail holds, as JSON: `{"until": "<time>", "except": ["<ticket>"]}`.
+/// Each key is left out when it is empty.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PauseDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    except: Vec<String>,
+}
 
 /// Record that `by` paused the queue at `now`, with the reason, the end time and the except list
 /// of the pause in force then. When no pause can be read it is logged and nothing is recorded.
@@ -62,34 +66,46 @@ pub fn record_resume(conn: &Connection, by: impl Into<Caller>, now: DateTime<Utc
 /// The detail of a pause row: its end time and the tickets it leaves out, `None` for a plain
 /// pause with no end. [`parse_detail`] reads it back.
 fn pause_detail(pause: &QueuePause) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(until) = &pause.until {
-        parts.push(format!("{UNTIL}{until}"));
+    let detail = PauseDetail {
+        until: pause.until.clone(),
+        except: pause.except.clone(),
+    };
+    if detail == PauseDetail::default() {
+        return None;
     }
-    if !pause.except.is_empty() {
-        parts.push(format!("{EXCEPT}{}", pause.except.join(" ")));
+    match serde_json::to_string(&detail) {
+        Ok(json) => Some(json),
+        Err(e) => {
+            tracing::warn!("queue: a pause row's detail can't be written: {e}");
+            None
+        }
     }
-    (!parts.is_empty()).then(|| parts.join(PARTS))
 }
 
 /// The end time and the except list in a pause row's `detail`, as [`pause_detail`] writes them.
-/// A part that can't be read is logged and left out.
+/// A detail or an end time that can't be read is logged and left out.
 fn parse_detail(detail: Option<&str>) -> (Option<DateTime<Utc>>, Vec<String>) {
-    let (mut until, mut except) = (None, Vec::new());
-    for part in detail.unwrap_or_default().split(PARTS) {
-        let part = part.trim();
-        if let Some(time) = part.strip_prefix(UNTIL) {
-            until = parse_time(time.trim());
-            if until.is_none() {
-                tracing::warn!(time, "queue: a pause row's end time that can't be read");
-            }
-        } else if let Some(tickets) = part.strip_prefix(EXCEPT) {
-            except = tickets.split_whitespace().map(str::to_string).collect();
-        } else if !part.is_empty() {
-            tracing::warn!(part, "queue: a part of a pause row that can't be read");
+    let Some(text) = detail else {
+        return (None, Vec::new());
+    };
+    let parsed: PauseDetail = match serde_json::from_str(text) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!(
+                detail = text,
+                "queue: a pause row's detail can't be read: {e}"
+            );
+            return (None, Vec::new());
         }
-    }
-    (until, except)
+    };
+    let until = parsed.until.as_deref().and_then(|time| {
+        let until = parse_time(time);
+        if until.is_none() {
+            tracing::warn!(time, "queue: a pause row's end time that can't be read");
+        }
+        until
+    });
+    (until, parsed.except)
 }
 
 /// A time the queue was paused, from the `pause` and `resume` rows.
@@ -197,7 +213,9 @@ mod tests {
                     QueueActionKind::Pause,
                     Actor::Person,
                     None,
-                    Some(format!("until {until}; except 12 alpha#3"))
+                    Some(format!(
+                        r#"{{"until":"{until}","except":["12","alpha#3"]}}"#
+                    ))
                 ),
                 (QueueActionKind::Pause, Actor::Person, None, None),
                 (QueueActionKind::Resume, Actor::Person, None, None),
@@ -230,6 +248,23 @@ mod tests {
         );
         assert_eq!(parse_detail(None), (None, Vec::new()));
         assert_eq!(parse_detail(Some("nonsense")), (None, Vec::new()));
+    }
+
+    #[test]
+    fn a_spec_with_spaces_or_separators_reads_back_whole() {
+        let pause = QueuePause {
+            reason: None,
+            since: t(0).to_rfc3339(),
+            until: None,
+            let_merges_finish: false,
+            except: vec!["a b".into(), "x; except y".into()],
+            paused_runs: Vec::new(),
+        };
+        let detail = pause_detail(&pause);
+        assert_eq!(
+            parse_detail(detail.as_deref()),
+            (None, vec!["a b".into(), "x; except y".into()])
+        );
     }
 
     #[test]
