@@ -739,3 +739,13 @@ fn an_uppercase_commit_marker_names_no_commit() {
     assert_eq!(answer.reviews[0].commit, None);
     assert!(is_sha(&upper.to_lowercase()) && !is_sha(upper));
 }
+
+#[test]
+fn limited_paths_drops_empty_strings_and_no_path_means_no_limit() {
+    assert_eq!(limited_paths(Vec::<String>::new()), None);
+    assert_eq!(limited_paths(vec![String::new()]), None);
+    assert_eq!(
+        limited_paths(vec!["a.rs".into(), String::new(), "b.rs".into()]),
+        Some(vec!["a.rs".to_string(), "b.rs".to_string()])
+    );
+}

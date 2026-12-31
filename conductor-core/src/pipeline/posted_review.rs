@@ -387,19 +387,23 @@ fn read_scope(data: &Object) -> ReviewScope {
     if text(data, "scope") != "incremental" || since.is_empty() {
         return ReviewScope::Full;
     }
-    let paths: Vec<String> = data
+    let paths = data
         .get("paths")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect();
+        .map(str::to_string);
     ReviewScope::Incremental {
         since,
-        paths: (!paths.is_empty()).then_some(paths),
+        paths: limited_paths(paths),
     }
+}
+
+/// The one rule for a list of paths: empty strings are dropped, and no path left means no limit.
+pub(super) fn limited_paths(paths: impl IntoIterator<Item = String>) -> Option<Vec<String>> {
+    let paths: Vec<String> = paths.into_iter().filter(|p| !p.is_empty()).collect();
+    (!paths.is_empty()).then_some(paths)
 }
 
 // --- writing -----------------------------------------------------------------------------

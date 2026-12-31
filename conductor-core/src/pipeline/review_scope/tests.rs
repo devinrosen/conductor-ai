@@ -111,7 +111,7 @@ fn answer(request: &ScopeRequest, reviews: Option<&PostedReviews>) -> ScopeAnswe
 }
 
 fn assert_full(answer: &ScopeAnswer, code: ReasonCode, text: &str) {
-    assert_eq!(answer.next, NextReview::Full);
+    assert_eq!(answer.next, NextReview::full());
     assert_eq!(answer.reason.code, code);
     assert_eq!(answer.reason.text, text);
 }
@@ -135,10 +135,7 @@ fn a_requested_incremental_review_keeps_its_commit_and_paths() {
     let got = answer(&asked, None);
     assert_eq!(
         got.next,
-        NextReview::Incremental {
-            since: LAST.into(),
-            paths: None
-        }
+        NextReview::incremental(LAST.into(), None)
     );
     assert_eq!(got.reason.code, ReasonCode::Requested);
     assert_eq!(
@@ -150,10 +147,7 @@ fn a_requested_incremental_review_keeps_its_commit_and_paths() {
     let got = answer(&asked, None);
     assert_eq!(
         got.next,
-        NextReview::Incremental {
-            since: LAST.into(),
-            paths: Some(vec!["a.rs".into(), "b.rs".into()])
-        }
+        NextReview::incremental(LAST.into(), Some(vec!["a.rs".into(), "b.rs".into()]))
     );
     assert_eq!(
         got.reason.text,
@@ -195,10 +189,7 @@ fn a_resolution_covers_the_files_git_lists() {
     let got = answer(&asked, None);
     assert_eq!(
         got.next,
-        NextReview::Incremental {
-            since: LAST.into(),
-            paths: Some(vec!["src/a.rs".into(), "src/b.rs".into()])
-        }
+        NextReview::incremental(LAST.into(), Some(vec!["src/a.rs".into(), "src/b.rs".into()]))
     );
     assert_eq!(got.reason.code, ReasonCode::Resolution);
     assert_eq!(
@@ -400,10 +391,7 @@ fn a_review_of_head_is_reused_with_its_own_scope() {
         let got = answer(&request(RequestedScope::Auto), Some(&reviews));
         assert_eq!(
             got.next,
-            NextReview::Reuse {
-                review_id: 4011,
-                scope: reused
-            }
+            NextReview::reuse(4011, reused)
         );
         assert_eq!(got.reason.code, ReasonCode::HeadAlreadyReviewed);
         assert_eq!(

@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::accepted_tests::is_ancestor;
 use super::posted_review::{
-    is_sha, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData, ReviewScope,
+    is_sha, limited_paths, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData, ReviewScope,
 };
 use super::review_state::model::{prefix_chars, to_jq_json};
 use super::verify_plan::git;
@@ -94,21 +94,43 @@ pub struct ScopeAnswer {
     pub note: Option<String>,
 }
 
-/// What the next review covers.
+/// What the next review covers. Serializes as `{"kind": "full" | "incremental" | "reuse", …}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum NextReview {
-    Full,
-    Incremental {
-        since: String,
-        /// The only files to review; `None` for no limit.
-        paths: Option<Vec<String>>,
-    },
+    /// A new review, with the scope [`ReviewScope`] gives.
+    Review(ReviewScope),
     /// No new review: hand on this one, which covered `scope`.
     Reuse {
+        kind: ReuseKind,
         review_id: u64,
         scope: ReviewScope,
     },
+}
+
+/// The `kind` of a reuse answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReuseKind {
+    Reuse,
+}
+
+impl NextReview {
+    pub fn full() -> Self {
+        Self::Review(ReviewScope::Full)
+    }
+
+    pub fn incremental(since: String, paths: Option<Vec<String>>) -> Self {
+        Self::Review(ReviewScope::Incremental { since, paths })
+    }
+
+    pub fn reuse(review_id: u64, scope: ReviewScope) -> Self {
+        Self::Reuse {
+            kind: ReuseKind::Reuse,
+            review_id,
+            scope,
+        }
+    }
 }
 
 /// Why, for a program and for a person.
@@ -145,7 +167,7 @@ impl ScopeAnswer {
     }
 
     fn full(code: ReasonCode, text: String) -> Self {
-        Self::new(NextReview::Full, code, text)
+        Self::new(NextReview::full(), code, text)
     }
 
     /// One line of JSON, as `jq -c` prints it.
@@ -188,23 +210,12 @@ pub fn decide(
 }
 
 fn requested_since(since: &str, request: &ScopeRequest) -> ScopeAnswer {
-    let paths = request
-        .paths
-        .iter()
-        .flat_map(|p| &p.0)
-        .filter(|p| !p.is_empty())
-        .cloned()
-        .collect::<Vec<_>>();
-    let limit = if paths.is_empty() {
-        String::new()
-    } else {
-        format!(" in {} file(s)", paths.len())
-    };
+    let paths = limited_paths(request.paths.iter().flat_map(|p| p.0.iter().cloned()));
+    let limit = paths
+        .as_ref()
+        .map_or(String::new(), |p| format!(" in {} file(s)", p.len()));
     ScopeAnswer::new(
-        NextReview::Incremental {
-            since: since.to_string(),
-            paths: (!paths.is_empty()).then_some(paths),
-        },
+        NextReview::incremental(since.to_string(), paths),
         ReasonCode::Requested,
         format!(
             "Scope incremental requested; reviewing the commits since {}{limit}.",
@@ -242,10 +253,7 @@ fn resolution(request: &ScopeRequest, history: &impl History) -> Result<ScopeAns
             short(since)
         )),
         Ok(paths) => ScopeAnswer::new(
-            NextReview::Incremental {
-                since: since.to_string(),
-                paths: Some(paths.clone()),
-            },
+            NextReview::incremental(since.to_string(), Some(paths.clone())),
             ReasonCode::Resolution,
             format!(
                 "Scope resolution: reviewing the base merge and its resolution since {} in {} PR file(s): {}.",
@@ -293,10 +301,7 @@ fn since_last_review(
     }
     let count = history.count_since(commit)?;
     Ok(ScopeAnswer::new(
-        NextReview::Incremental {
-            since: commit.to_string(),
-            paths: None,
-        },
+        NextReview::incremental(commit.to_string(), None),
         ReasonCode::NewCommits,
         format!(
             "Reviewing {count} commit(s) since the last review ({}).",
@@ -352,10 +357,7 @@ fn head_reviewed(
         _ => ReviewScope::Full,
     };
     Ok(ScopeAnswer::new(
-        NextReview::Reuse {
-            review_id: review.id,
-            scope,
-        },
+        NextReview::reuse(review.id, scope),
         ReasonCode::HeadAlreadyReviewed,
         format!(
             "HEAD is the commit the last conductor review covered ({at}); reusing review {} instead of re-reviewing (#3307).",
