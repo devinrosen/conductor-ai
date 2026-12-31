@@ -22,6 +22,8 @@ pub mod queue_config;
 pub mod removed_tests;
 pub mod resolve;
 pub mod resources;
+pub mod review_body;
+pub mod review_result;
 pub mod review_reviewers;
 pub mod review_scope;
 pub mod review_state;
@@ -101,6 +103,8 @@ pub use resources::{
     step_resources, BASE_COMPUTE_STEPS, BASE_EXTERNAL_STEPS, BASE_SPLIT_COMPUTE_STEPS,
 };
 pub(crate) use resources::{clear_agent_step_resources, clear_step_resources};
+pub use review_body::{build as build_review, GitPrHistory, ReviewAnswer, ReviewBodyInput};
+pub use review_result::check_review_result;
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
 pub use review_scope::{
     decide as decide_review_scope, Acceptance, GitHistory, History, NextReview, ReasonCode,

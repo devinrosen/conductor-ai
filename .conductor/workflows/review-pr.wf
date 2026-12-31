@@ -296,9 +296,12 @@ workflow review-pr {
   }
   // REVIEW_NOTICE / REVIEW_NOTICE_WITHHOLD come from pipeline-notice. A repo's own
   // submit-review.sh must put REVIEW_NOTICE in the review body and must not approve while
-  // REVIEW_NOTICE_WITHHOLD is "true" (#3641). PRIOR_CONTEXTS gives submit-review
+  // REVIEW_NOTICE_WITHHOLD is "true" (#3641). `conductor pipeline review-body` builds the text and
+  // picks the event for the base script, and an override in any language can call it too. What the
+  // step prints must fit pipeline/review-result.schema.json, which iterate-pr's review-stop
+  // checks (#4729). PRIOR_CONTEXTS gives submit-review
   // fetch-previous-round's entry for the "Since the last review" section (#3665). The
-  // skipped-reviewer, scope and since-last-review sections are the base script's, switched by
+  // skipped-reviewer, scope and since-last-review sections are the command's, switched by
   // [review] in pipeline.toml; a repo adds its own sections with a review-body-sections.sh
   // script instead of overriding submit-review.sh. With comment delivery, TRUSTED_REVIEW_BOTS
   // lets it fold the reviewer app's earlier review comments (#3779).

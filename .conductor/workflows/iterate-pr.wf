@@ -196,6 +196,8 @@ workflow iterate-pr {
     // counts every review-* step as a reviewer. The gate is human_approval (the same resolver
     // as human_review) so its name, and its {{human_approval.feedback}}, never collide with
     // the pushback gate's human_review below, which accepts findings the same way (#3865).
+    // The step also checks submit-review's result with `conductor pipeline review-result`, and
+    // fails, naming the script and the field, when an override's result doesn't fit (#4729).
     script review-stop {
       run = ".conductor/scripts/review-stop"
       env = {

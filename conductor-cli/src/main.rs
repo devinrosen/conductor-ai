@@ -144,8 +144,9 @@ fn main() -> Result<()> {
 
     // `pipeline drift` needs no database unless `--repo` names a slug, and `pipeline
     // verify-config`, `verify-plan`, `changed`, `review-state`, `posted-reviews`, `review-scope`,
-    // `hook-context`, `commit-message` and `pr-body` never do (the pipeline scripts call them on
-    // every vc_load, every verify, review and hook call, every PR body and squash merge). Nor does
+    // `review-body`, `review-result`, `hook-context`, `commit-message` and `pr-body` never do (the
+    // pipeline scripts call them on every vc_load, every verify, review and hook call, every PR
+    // body and squash merge). Nor does
     // `pipeline schema-versions`, which tells them whether this build may open it, or `pipeline
     // schema`, which prints a settings file's JSON Schema and reads no file. `pipeline review-acceptance`
     // and `pipeline accepted-tests` read it, opened read-only. Dispatch them all

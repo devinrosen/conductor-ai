@@ -4681,6 +4681,105 @@ fn pipeline_review_scope_decides_from_the_posted_reviews() {
 }
 
 #[test]
+fn pipeline_review_body_builds_what_submit_review_posts() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q"]);
+    write_fixture(repo.path(), "a.txt", "one\n");
+    git_fixture(repo.path(), &["add", "."]);
+    git_fixture(repo.path(), &["commit", "-q", "-m", "one"]);
+    git_fixture(
+        repo.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    write_fixture(repo.path(), "a.txt", "one\ntwo\n");
+    git_fixture(repo.path(), &["commit", "-q", "-am", "two"]);
+    let head = conductor_core::test_helpers::git_rev(repo.path(), "HEAD");
+    let run = |args: &[&str], input: &str| {
+        conductor_cmd(home.path())
+            .current_dir(repo.path())
+            .args(["pipeline", "review-body"])
+            .args(args)
+            .spawn_with_stdin(input)
+    };
+    let input = serde_json::json!({
+        "aggregate": {
+            "overall_approved": false, "reviewed_by": "Correctness",
+            "blocking_findings": [
+                {"file": "a.txt", "line": 2, "severity": "warning", "reviewer": "Correctness", "message": "m"},
+                {"file": "b.txt", "line": 1, "severity": "warning", "reviewer": "Correctness", "message": "n"},
+            ],
+        },
+        "delivery": "review", "own_pr": false, "base": "main", "reviewed_commit": head,
+        "pr_head": null, "scope": {"kind": "full"}, "previous_round": null,
+        "detected": {"code": false, "security": false, "workflow": null},
+        "sections": {"skipped_reviewers": true, "coverage": true, "since_last_review": true},
+        "pipeline_notice": null, "repo_sections": null, "file_issues": true,
+    });
+    let out = run(&[], &input.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let body = answer["body"].as_str().unwrap();
+    assert!(body.contains("**Scope:** the full PR (1 file)"), "{body}");
+    assert!(body.contains(&format!("<!-- conductor-review-commit: {head} -->")));
+    assert_eq!(answer["event"], "request_changes");
+    assert_eq!(answer["dropped"][0]["file"], "b.txt");
+    assert_eq!(answer["dropped"][0]["why"], "outside_diff");
+    for (field, value) in [
+        ("overall_approved", serde_json::json!(false)),
+        ("comment_reasons", serde_json::json!([])),
+        ("issues", serde_json::json!([])),
+        ("has_data", serde_json::json!(true)),
+        ("incomplete", serde_json::json!(true)),
+        ("stale", serde_json::json!(true)),
+    ] {
+        assert_eq!(answer[field], value, "{field}");
+    }
+    assert!(answer.get("notes").is_none());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Stale review:"));
+
+    for unreadable in ["", "not json", "{}"] {
+        let out = run(&[], unreadable);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("the input can't be read"));
+    }
+    assert_eq!(run(&["--delivery", "review"], "").status.code(), Some(2));
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_review_result_names_the_script_and_what_does_not_fit() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    write_fixture(repo.path(), ".conductor/scripts/submit-review.py", "");
+    let run = |args: &[&str], input: &str| {
+        conductor_cmd(home.path())
+            .current_dir(repo.path())
+            .args(["pipeline", "review-result"])
+            .args(args)
+            .spawn_with_stdin(input)
+    };
+    let result = |sha: &str| {
+        format!("<<<FLOW_OUTPUT>>>\n{{\"review_id\":5,\"reviewed_sha\":\"{sha}\",\"incomplete\":false}}\n<<<END_FLOW_OUTPUT>>>")
+    };
+    let fits = run(&[], &result(&"a".repeat(40)));
+    assert_eq!(fits.status.code(), Some(0), "{fits:?}");
+    assert!(fits.stdout.is_empty() && fits.stderr.is_empty(), "{fits:?}");
+    let misfit = run(&[], &result(""));
+    assert_eq!(misfit.status.code(), Some(1), "{misfit:?}");
+    assert!(misfit.stdout.is_empty(), "{misfit:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&misfit.stderr),
+        "submit-review.py (repo): `reviewed_sha`: expected a 40-character commit, got \"\"\n"
+    );
+    assert_eq!(run(&["extra"], "").status.code(), Some(2));
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
 fn pipeline_changed_matches_globs() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();

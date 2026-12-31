@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/devinrosen/conductor-ai/blob/main/pipeline/review-result.schema.json",
+  "title": "review result",
+  "description": "The FLOW_OUTPUT object of the pipeline's submit-review script (#4729): what a repo's override of the script must print after it posted a review. Extra properties are allowed. `conductor pipeline review-result` checks it, and review-stop.sh calls that; conductor-core's pipeline::review_result holds the check, and a unit test keeps the two in step.",
+  "type": "object",
+  "required": ["review_id", "reviewed_sha", "incomplete"],
+  "properties": {
+    "review_id": {
+      "description": "The id of the review or, with comment delivery, of the comment; null when it could not be looked up.",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "review_url": {
+      "description": "Its URL; null when it could not be looked up.",
+      "type": ["string", "null"]
+    },
+    "event": {
+      "description": "How it was posted. A comment with comment delivery is COMMENT.",
+      "enum": ["APPROVE", "REQUEST_CHANGES", "COMMENT"]
+    },
+    "reviewed_sha": {
+      "description": "The commit the reviewers read.",
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{40}$"
+    },
+    "incomplete": {
+      "description": "true when a reviewer that should have run didn't.",
+      "type": "boolean"
+    },
+    "stale": {
+      "description": "true when the PR has commits the reviewers didn't read.",
+      "type": "boolean"
+    },
+    "overall_approved": {
+      "description": "The verdict, whatever the event.",
+      "type": "boolean"
+    }
+  }
+}
