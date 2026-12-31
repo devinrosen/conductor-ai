@@ -306,6 +306,19 @@ cargo run --bin gen-config-schemas
 - **What the reader refuses, the schema refuses.** The tests check a misspelled key, a wrong type and a free-name table against the readers, and the whole-file examples in `pipeline/README.md` (a ```` ```toml ```` block whose first line is `# .conductor/pipeline.toml` or `# .conductor/verify.toml`) against both.
 - **A release doesn't change them:** they hold no version. The `#:schema` URL gives one, and `conductor pipeline bump` moves it.
 
+## Generated types of the merge check
+
+`pipeline/pr-facts.schema.json`, `pipeline/pr-ready-decision.schema.json` and `.conductor/scripts/pr_ready_types.py` describe the facts that the merge check's rules read and the decision they print (#4126). They are generated in `conductor-core/src/pipeline/pipeline_types.rs` from `pipeline::pr_facts`'s `PrFacts` and `pipeline::pr_ready`'s `Decision`. A field's doc comment is its description. Never edit the files by hand.
+
+Regenerate and commit them after changing one of those types or its doc comments:
+
+```bash
+cargo run --bin gen-pipeline-types
+```
+
+- **When they are out of date,** `pipeline::pipeline_types::tests::the_committed_files_are_up_to_date` fails and names the command.
+- **The rules are type-checked against them:** the Pipeline Scripts job runs `mypy --strict --python-version 3.9` over `pr-ready-rules.py`, the generated module and the rules' tests.
+
 ## Generated workflow diagrams
 
 `pipeline/README.md` has Mermaid diagrams of `ticket-to-pr` and `review-pr`, between `<!-- generated: workflow-diagram <name> -->` and `<!-- end generated -->` lines. Regenerate and commit them after changing either workflow with `cargo run --bin gen-workflow-diagrams`; conductor-core's `committed_readme_diagrams_are_current` test fails when they are stale.

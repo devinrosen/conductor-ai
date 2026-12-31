@@ -10,7 +10,6 @@
 # The rule: pipeline/README.md, "Which language a piece belongs in".
 #
 # <file name> <limit>
-check-pr-ready.sh 724
 lib-ci-rerun.sh 434
 acceptance-checks.sh 427
 paired-integration.sh 384

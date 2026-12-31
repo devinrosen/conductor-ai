@@ -64,6 +64,10 @@ jobs:
               - '.claude-plugin/**'
               - 'docs/api/**'
               - 'docs/schemas/**'
+              - 'pipeline/pr-facts.schema.json'
+              - 'pipeline/pr-ready-decision.schema.json'
+              - '.conductor/scripts/pr_ready_types.py'
+              - '.conductor/scripts/pr-ready-rules.py'
               - '.conductor/scripts/check-release-ready.sh'
               - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
@@ -75,7 +79,9 @@ jobs:
             # their versions with this file (#4370), so `core` has ci.yml too.
             # conductor-verify's pipeline::ci_steps tests read ci.yml too (#4364), and one of its
             # pipeline::verify_run reads merged-suites.sh (#4403). conductor-core's settings_schema
-            # test fails when the committed docs/schemas/ are out of date (#4425).
+            # test fails when the committed docs/schemas/ are out of date (#4425), and its
+            # pipeline::pipeline_types test when the merge check's schemas or Python types are; a
+            # pipeline::pr_facts test reads the merge check's rules (#4126).
             base:
               - '.config/**'
               - 'rust-toolchain.toml'
@@ -91,6 +97,10 @@ jobs:
               - 'Cargo.lock'
             core:
               - 'docs/schemas/**'
+              - 'pipeline/pr-facts.schema.json'
+              - 'pipeline/pr-ready-decision.schema.json'
+              - '.conductor/scripts/pr_ready_types.py'
+              - '.conductor/scripts/pr-ready-rules.py'
               - '.github/workflows/ci.yml'
               - '.config/**'
               - 'rust-toolchain.toml'
@@ -523,6 +533,14 @@ jobs:
       - name: Ensure sqlite3
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
+      # Python 3.9 is the oldest the merge check's rules run on (#4126).
+      - name: Check the types of the merge check's rules
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mypy"
+          "$RUNNER_TEMP/mypy/bin/pip" install --quiet mypy==1.19.1
+          "$RUNNER_TEMP/mypy/bin/mypy" --strict --python-version 3.9 \
+            .conductor/scripts/pr-ready-rules.py .conductor/scripts/pr_ready_types.py .conductor/tests/pr_ready_rules_test.py
       # PIPELINE_BASE_FULL stays unset here: test-pipeline-base.sh runs its fast cases and skips
       # the nested standalone run of the packaged base's tests, which Pipeline Base runs (#4234).
       - name: Run pipeline script tests (parallel, -j = nproc)

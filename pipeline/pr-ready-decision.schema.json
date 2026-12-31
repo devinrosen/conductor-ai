@@ -1,0 +1,270 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Ask": {
+      "description": "A question for the person at the merge gate.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The PR changes these files of the review pipeline. Empty when the review couldn't check.",
+          "properties": {
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "pipeline_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The review blocks because the PR removes or flips a test.",
+          "properties": {
+            "earlier": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EarlierAcceptance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The acceptance of a finding about the same test at an earlier commit, only to show."
+            },
+            "finding": {
+              "$ref": "#/definitions/AskedFinding"
+            },
+            "kind": {
+              "const": "removed_test",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "finding",
+            "earlier"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AskedFinding": {
+      "additionalProperties": false,
+      "description": "A finding as the merge gate shows and records it.",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "description": "Null when the finding names no line.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "reviewer": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reviewer",
+        "file",
+        "line",
+        "severity",
+        "message"
+      ],
+      "type": "object"
+    },
+    "DecisionKind": {
+      "description": "When rules disagree, the first of these wins.",
+      "oneOf": [
+        {
+          "const": "refuse",
+          "description": "The PR isn't merged.",
+          "type": "string"
+        },
+        {
+          "const": "bring_in_base",
+          "description": "The base is merged into the branch first.",
+          "type": "string"
+        },
+        {
+          "const": "review_again",
+          "description": "The PR is reviewed again first.",
+          "type": "string"
+        },
+        {
+          "const": "wait_for_checks",
+          "description": "Required checks still run.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "The check passes.",
+          "type": "string"
+        }
+      ]
+    },
+    "EarlierAcceptance": {
+      "additionalProperties": false,
+      "description": "An acceptance that is only shown to the person who is asked again.",
+      "properties": {
+        "accepted_at": {
+          "type": "string"
+        },
+        "accepted_by": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "file_changed": {
+          "description": "Whether the finding's file changed since; null when git can't tell.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "accepted_by",
+        "accepted_at",
+        "file_changed"
+      ],
+      "type": "object"
+    },
+    "NextReview": {
+      "description": "The review that follows a decision.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The whole PR.",
+          "properties": {
+            "kind": {
+              "const": "full",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The commits since the last review.",
+          "properties": {
+            "kind": {
+              "const": "incremental",
+              "type": "string"
+            },
+            "since": {
+              "description": "The commit it starts after.",
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "since"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What was changed by hand in merges of the base, and the PR's own files.",
+          "properties": {
+            "kind": {
+              "const": "resolution",
+              "type": "string"
+            },
+            "since": {
+              "description": "The commit it starts after.",
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "since"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Reason": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "description": "The name of the rule that gives it.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "What the merge check's rules print: one decision with every reason for it.",
+  "properties": {
+    "ask": {
+      "description": "What the merge gate asks a person.",
+      "items": {
+        "$ref": "#/definitions/Ask"
+      },
+      "type": "array"
+    },
+    "decision": {
+      "$ref": "#/definitions/DecisionKind"
+    },
+    "reasons": {
+      "description": "The first one is what a person reads as the reason; the others are notes.",
+      "items": {
+        "$ref": "#/definitions/Reason"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/NextReview"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The review that follows. `review_again` needs one. With `bring_in_base`, null means that\naccepted findings still cover the merged head."
+    }
+  },
+  "required": [
+    "decision",
+    "reasons"
+  ],
+  "title": "Decision",
+  "type": "object"
+}

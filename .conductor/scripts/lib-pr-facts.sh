@@ -18,15 +18,19 @@
 # show_held NAME    Copies its stderr to stderr.
 #
 # gather_facts PR
-#   Reads what the document needs from GitHub, beside `hold pr gh pr view ...`, which the caller has
-#   done: default_branch, repository, reviews (sets POSTED and POSTED_RAW, posted_reviews) and
-#   checks (sets CHECKS and CHECKS_ERROR, read_required_checks).
+#   Reads what the document needs from GitHub: what gather_pr reads, and checks (sets CHECKS and
+#   CHECKS_ERROR, read_required_checks). An answer about the checks that is empty or cut off reaches
+#   the document as it is, so it counts as unreadable and not as none.
+# gather_pr PR
+#   Reads pr, default_branch, repository and reviews (sets POSTED and POSTED_RAW, posted_reviews).
+# checks_listed     Does GitHub list a required check?
 #
 # read_facts
 #   Fetches the PR's base branch (held as base_fetch), and sets FACTS to the document and BASE_BRANCH
 #   to the branch. Call it again after CHECKS changed or gather_replies ran. Returns 1 with the
 #   reason in FACTS_ERROR when the command fails. A fact that can't be read is no failure: it is
-#   null, and `unread` says why. Reads the step's inputs from the variables check-pr-ready.sh checked.
+#   null, and `unread` says why. FACTS_NOTES is what the command said on stderr about how it read
+#   them. Reads the step's inputs from the variables check-pr-ready.sh checked.
 #
 # fact JQ           Prints what the filter JQ gives for FACTS, as `jq -r` does.
 # unread FACT       Prints why FACT, a path such as review.covers_head, is null; nothing when it isn't
@@ -40,6 +44,8 @@
 
 FACTS=""
 FACTS_ERROR=""
+# shellcheck disable=SC2034 # read by lib-pr-ready.sh
+FACTS_NOTES=""
 
 facts_start() {
   FACTS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pr_facts.XXXXXX") || return 1
@@ -58,6 +64,13 @@ held_error() { tr '\r\n' '  ' <"${FACTS_DIR}/$1.err"; }
 show_held() { cat "${FACTS_DIR}/$1.err" >&2; }
 
 gather_facts() {
+  gather_pr "$1"
+  hold checks read_required_checks "$1"
+}
+
+gather_pr() {
+  hold pr gh_retry gh pr view "$1" \
+    --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,latestReviews,url
   hold default_branch gh_retry gh repo view --json defaultBranchRef -q .defaultBranchRef.name
   hold repository gh_retry gh repo view --json nameWithOwner -q .nameWithOwner
   if held_ok repository; then
@@ -69,22 +82,35 @@ gather_facts() {
     echo 1 >"${FACTS_DIR}/reviews.rc"
     : >"${FACTS_DIR}/reviews.out"
   fi
-  hold checks read_required_checks "$1"
+}
+
+checks_listed() { [ "$(jq 'length' <<<"${CHECKS}")" -gt 0 ]; }
+
+# _checks_input — what the document reads the checks from: gh's own answer, or CHECKS when it lists
+# some, since the caller may have added to it.
+_checks_input() {
+  local text="${CHECKS_RAW}"
+  if checks_listed; then text="${CHECKS}"; fi
+  printf '%s\n' "${text}" >"${FACTS_DIR}/gh_checks.out"
+  printf '%s\n' "${CHECKS_RAW_ERROR}" >"${FACTS_DIR}/gh_checks.err"
+  echo "${CHECKS_RAW_EXIT}" >"${FACTS_DIR}/gh_checks.rc"
 }
 
 # _facts_input — the input of `pipeline pr-facts`, as its --help describes it. Everything of any
 # length goes through files: a PR can have more file names than an argument list holds.
 _facts_input() {
-  local name run="" args=()
-  for name in pr default_branch reviews checks base_fetch replies; do
+  local name run="" shown="" args=()
+  for name in pr default_branch reviews gh_checks base_fetch replies; do
     [ -f "${FACTS_DIR}/${name}.rc" ] || continue
     args+=(--rawfile "${name}_out" "${FACTS_DIR}/${name}.out" --rawfile "${name}_err" "${FACTS_DIR}/${name}.err"
       --argjson "${name}_rc" "$(cat "${FACTS_DIR}/${name}.rc")")
   done
   if [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then run="${WORKFLOW_RUN_ID}"; fi
+  if [[ "${SHOWN_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]]; then shown="${SHOWN_RUN_ID}"; fi
   jq -n "${args[@]}" --arg delivery "$(review_delivery 2>/dev/null || echo review)" \
     --arg bots "${TRUSTED_REVIEW_BOTS:-}" --arg recipe "${RECIPE_PATH}" --arg pattern "${REVIEW_PIPELINE_RE}" \
     --arg ticket "${TICKET_SOURCE_ID:-}" --arg run "${run}" \
+    --arg shown_run "${shown}" --arg signed_off_sha "${SIGNED_OFF_SHA}" --arg signed_off "${SIGNED_OFF}" \
     --arg confirm "${CONFIRM}" --arg ask_sign_off "${ASK_SIGN_OFF}" --arg after_gate "${AFTER_GATE}" \
     --arg auto_rereview "${AUTO_REREVIEW}" --arg wait_for_checks "${WAIT_FOR_CHECKS}" \
     --arg defer_base "${DEFER_BASE}" --arg after_conflict "${POST_CONFLICT}" --arg dry_run "${DRY_RUN}" '
@@ -92,11 +118,12 @@ _facts_input() {
     | def held($n): if $v[$n + "_rc"] == null then null
         else {exit: $v[$n + "_rc"], stdout: $v[$n + "_out"], stderr: $v[$n + "_err"]} end;
       def set: if . == "" then null else . end;
-      {pr: held("pr"), default_branch: held("default_branch"), reviews: held("reviews"), checks: held("checks"),
+      {pr: held("pr"), default_branch: held("default_branch"), reviews: held("reviews"), checks: held("gh_checks"),
        base_fetch: held("base_fetch"), replies: held("replies"),
        delivery: $delivery, trusted_bots: $bots, recipe_path: $recipe, pipeline_file_pattern: $pattern,
        ticket: ($ticket | set), run_id: ($run | set),
-       request: (["confirm", "ask_sign_off", "after_gate", "auto_rereview", "wait_for_checks", "defer_base",
+       shown_run_id: ($shown_run | set), signed_off_sha: ($signed_off_sha | set),
+       request: (["confirm", "ask_sign_off", "after_gate", "signed_off", "auto_rereview", "wait_for_checks", "defer_base",
                   "after_conflict", "dry_run"] | map({key: ., value: ($v[.] == "true")}) | from_entries)}'
 }
 
@@ -105,14 +132,14 @@ read_facts() {
   FACTS_ERROR=""
   BASE_BRANCH=$(jq -r '.baseRefName // ""' "${FACTS_DIR}/pr.out" 2>/dev/null) || BASE_BRANCH=""
   hold base_fetch git fetch --quiet origin "${BASE_BRANCH}"
-  # What read_required_checks made of gh's answer, and what the caller added to it.
-  if held_ok checks; then printf '%s\n' "${CHECKS}" >"${FACTS_DIR}/checks.out"; fi
+  _checks_input
   if ! _facts_input >"${FACTS_DIR}/input.json"; then
     FACTS_ERROR="could not write the input of pipeline pr-facts"
     return 1
   fi
   if pipeline_conductor pipeline pr-facts --input "${FACTS_DIR}/input.json"; then
     FACTS="${PC_OUT}"
+    FACTS_NOTES="${PC_ERR}"
     return 0
   fi
   if pipeline_conductor_unavailable; then

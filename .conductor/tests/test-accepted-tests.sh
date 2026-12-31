@@ -46,20 +46,6 @@ step() {
   run_script "$name" "PATH=$GH_DIR/bin:$PATH" "GH_STUB_DIR=$GH_DIR" GH_RETRY_DELAYS=0 "CONDUCTOR_HOME=$DB_HOME" \
     BASE_BRANCH=main PR_NUMBER=7 WORKFLOW_RUN_ID=rev TICKET_SOURCE_ID=42 REVIEW_DELIVERY=review "$@"
 }
-sql() { sqlite3 "$DB_HOME/conductor.db" "$1" || die "sqlite3 failed"; }
-# quoted TEXT — TEXT as an SQL string.
-quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
-# db_run ID WORKFLOW — a run of repo r1.
-db_run() {
-  sql "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, iteration, repo_id)
-    VALUES ('$1', '$2', 'agent', 'running', 0, 'manual', '2026-01-01T00:00:00Z', 0, 'r1');"
-}
-# db_step ID RUN NAME POSITION MARKERS_JSON OUTPUT_JSON [ROLE]
-db_step() {
-  sql "INSERT INTO workflow_run_steps
-      (id, workflow_run_id, step_name, role, position, status, started_at, markers_out, structured_output)
-    VALUES ('$1', '$2', '$3', '${7:-script}', $4, 'completed', '2026-01-01T00:0$4:00Z', $(quoted "$5"), $(quoted "$6"));"
-}
 
 # tests NAME... — a Rust file with these tests; the name of the n-th is on line 3n - 1.
 tests() {
@@ -107,11 +93,7 @@ new_pr() {
   commit_file "$REPO" notes.txt "the PR's" notes
   commit_file "$REPO" src/gates.rs "$(tests groups_owners stays)" "remove two"
   reviewed=$(git rev-parse HEAD)
-  DB_HOME=$(scratch_dir)
-  env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME="$DB_HOME" "$VERIFY_CONFIG_CONDUCTOR" repo list >/dev/null 2>&1
-  [ -f "$DB_HOME/conductor.db" ] || die "no scratch database"
-  sql "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at)
-    VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/ws', '2026-01-01T00:00:00Z');"
+  conductor_home
   db_run i1 iterate-pr
   db_run p1 prepare-merge
   db_run rev review-pr
