@@ -270,8 +270,7 @@ impl Post {
         Self {
             id,
             url: non_empty(comment, "url"),
-            commit: last_marker(&body, COMMIT_PREFIX, is_sha)
-            .map(str::to_string),
+            commit: last_marker(&body, COMMIT_PREFIX, is_sha).map(str::to_string),
             state: if comment.get("isMinimized") == Some(&Value::Bool(true)) {
                 PostedState::Dismissed
             } else {

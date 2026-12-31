@@ -78,8 +78,8 @@ pub use pin::{
     ReleaseMergeMethod, ReviewConfig, ReviewDelivery,
 };
 pub use posted_review::{
-    read_posted_reviews, ConductorReview, PostedReviews, PostedState, ReviewContent,
-    ReviewData, ReviewScope,
+    read_posted_reviews, ConductorReview, PostedReviews, PostedState, ReviewContent, ReviewData,
+    ReviewScope,
 };
 pub use pr_body::{
     pr_body, pr_body_at, replace_section, replace_smokes_section, replace_verification_section,

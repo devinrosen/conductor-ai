@@ -698,10 +698,18 @@ fn input_that_is_not_the_posts_is_an_error() {
     for (delivery, input, reason) in [
         (ReviewDelivery::Review, "gh: HTTP 502", "not JSON"),
         (ReviewDelivery::Review, r#"[{"id":1}"#, "not JSON"),
-        (ReviewDelivery::Review, r#"{"message":"Not Found"}"#, "numeric id"),
+        (
+            ReviewDelivery::Review,
+            r#"{"message":"Not Found"}"#,
+            "numeric id",
+        ),
         (ReviewDelivery::Review, r#"[{"id":"1"}]"#, "numeric id"),
         (ReviewDelivery::Review, "[1]", "not an object"),
-        (ReviewDelivery::Comment, r#"[{"id":1}]"#, "numeric databaseId"),
+        (
+            ReviewDelivery::Comment,
+            r#"[{"id":1}]"#,
+            "numeric databaseId",
+        ),
     ] {
         let error = read_posted_reviews(delivery, &bots(), input).unwrap_err();
         assert!(error.contains(reason), "{input}: {error}");
@@ -711,7 +719,10 @@ fn input_that_is_not_the_posts_is_an_error() {
 #[test]
 fn missing_fields_are_tolerated() {
     let post = json!({"id": 7, "author_association": "OWNER", "body": REVIEW_MARKER});
-    let answer = read(ReviewDelivery::Review, &[post, json!({"id": 8, "body": null})]);
+    let answer = read(
+        ReviewDelivery::Review,
+        &[post, json!({"id": 8, "body": null})],
+    );
     let only = &answer.reviews[0];
     assert_eq!((only.id, only.state), (7, PostedState::Commented));
     assert_eq!((&only.commit, &only.author), (&None, &None));
