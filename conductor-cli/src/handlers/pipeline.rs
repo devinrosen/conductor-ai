@@ -7,8 +7,8 @@ use rusqlite::Connection;
 
 use crate::commands::{
     ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
-    RemovedTestsFormat, ReviewDeliveryArg, ReviewStateFormat, SchemaFileArg,
-    VerifyConfigFormat, VerifyPlanFormat, VerifyResultAction, VerifyStageArg,
+    RemovedTestsFormat, ReviewDeliveryArg, ReviewStateFormat, SchemaFileArg, VerifyConfigFormat,
+    VerifyPlanFormat, VerifyResultAction, VerifyStageArg,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.
