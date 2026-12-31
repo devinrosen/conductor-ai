@@ -707,7 +707,7 @@ esac
 EOF
 chmod +x "$d/bin/cargo"
 wt=$(scratch_dir)
-mkdir -p "$wt/conductor-core/src/db" "$wt/scripts/release"
+mkdir -p "$wt/conductor-core/src/db_base" "$wt/scripts/release"
 echo 'pub const LATEST_SCHEMA_VERSION: u32 = 89;' > "$wt/conductor-core/src/db_base/migrations.rs"
 cat > "$wt/scripts/release/smoke-downstream.sh" <<'EOF'
 #!/usr/bin/env bash
