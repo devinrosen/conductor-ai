@@ -174,6 +174,10 @@ pub fn head(path: &Path, n: usize) -> Vec<String> {
 /// A condition a line must meet for a regex to match it.
 type Pre = fn(&str) -> bool;
 
+/// The shortest line, in bytes, any regex of [`read_failure`] can match: `-->`. A shorter one
+/// (an empty line, a lone `y`) only counts for line numbers, `-A` context and `tail`.
+const MIN_MATCH_BYTES: usize = 3;
+
 fn any_line(_: &str) -> bool {
     true
 }
@@ -725,15 +729,20 @@ fn read_failure_from<R: BufRead>(
         )
     });
     for (i, l) in lines_from(open()).enumerate() {
-        runner.feed(&l);
-        nextest.feed(&l);
-        errs.feed(&l);
-        if let Some(p) = panic_lines.as_mut() {
-            p.feed(&l);
+        if l.len() >= MIN_MATCH_BYTES {
+            runner.feed(&l);
+            nextest.feed(&l);
+            errs.feed(&l);
+            if let Some(p) = panic_lines.as_mut() {
+                p.feed(&l);
+            }
+            if let Some((_, sig)) = cargo.as_mut() {
+                sig.feed(&l);
+            }
         }
-        if let Some((hits, sig)) = cargo.as_mut() {
+        // Still fed a short line: it can be another's `-A` context.
+        if let Some((hits, _)) = cargo.as_mut() {
             hits.feed(i, &l);
-            sig.feed(&l);
         }
         last.feed(l);
     }
