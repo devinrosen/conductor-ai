@@ -886,7 +886,7 @@ mod tests {
             Some("cutting 0.34.2".to_string()),
             true,
         );
-        assert_eq!(pause_rows(&c), [paused.clone()]);
+        assert_eq!(pause_rows(&c), std::slice::from_ref(&paused));
 
         text(&tool_queue_resume(&c));
         let resumed = ("resume".to_string(), "agent".to_string(), None, false);
