@@ -357,13 +357,10 @@ fn blocking(findings: &[Value]) -> Option<String> {
             count(group.len(), "issue")
         );
         for f in group {
-            let place = match text(f, "file").is_empty() {
-                true => String::new(),
-                false => format!("{} — ", location(f)),
-            };
             out += &format!(
-                "- **{}** {place}{}{}\n",
+                "- **{}** {}{}{}\n",
                 shown(f, "severity"),
+                place_prefix(f, " — "),
                 shown(f, "message"),
                 also_raised_by(f)
             );
@@ -377,14 +374,14 @@ fn blocking(findings: &[Value]) -> Option<String> {
 fn answered(findings: &[Value]) -> Option<String> {
     let title = "Previously answered";
     titled(title, findings, |f| {
-        format!(
-            "- **{}** {} ({}) — {}\n  - Answered by {}: {}",
-            shown(f, "severity"),
-            location(f),
-            shown(f, "reviewer"),
-            shown(f, "message"),
-            shown(f, "answered_by"),
-            shown(f, "reply")
+        finding_line(
+            f,
+            &format!(
+                "{}\n  - Answered by {}: {}",
+                shown(f, "message"),
+                shown(f, "answered_by"),
+                shown(f, "reply")
+            ),
         )
     })
 }
@@ -409,13 +406,13 @@ fn unverified(findings: &[Value]) -> Option<String> {
     let title = "Possibly fixed, not re-raised";
     titled(title, findings, |f| {
         let reason = Some(text(f, "reason")).filter(|r| !r.is_empty());
-        format!(
-            "- **{}** {} ({}) — {}{}",
-            shown(f, "severity"),
-            location(f),
-            shown(f, "reviewer"),
-            shown(f, "message"),
-            reason.map_or(String::new(), |r| format!("\n  - Reply check: {r}"))
+        finding_line(
+            f,
+            &format!(
+                "{}{}",
+                shown(f, "message"),
+                reason.map_or(String::new(), |r| format!("\n  - Reply check: {r}"))
+            ),
         )
     })
 }
@@ -458,12 +455,9 @@ fn warnings(review: &Review) -> Option<String> {
     let lines: Vec<String> = warnings
         .iter()
         .map(|f| {
-            let place = match text(f, "file").is_empty() {
-                true => String::new(),
-                false => format!("{} ", location(f)),
-            };
             format!(
-                "- **warning** {place}({}) — {}{}",
+                "- **warning** {}({}) — {}{}",
+                place_prefix(f, " "),
                 shown(f, "reviewer"),
                 shown(f, "message"),
                 also_raised_by(f)
@@ -507,18 +501,7 @@ fn filed_lines(review: &Review, warnings: bool) -> String {
 }
 
 fn off_diff_lines(findings: &[Value], said: impl Fn(&Value) -> String) -> String {
-    let lines: Vec<String> = findings
-        .iter()
-        .map(|f| {
-            format!(
-                "- **{}** {} ({}) — {}",
-                shown(f, "severity"),
-                location(f),
-                shown(f, "reviewer"),
-                said(f)
-            )
-        })
-        .collect();
+    let lines: Vec<String> = findings.iter().map(|f| finding_line(f, &said(f))).collect();
     lines.join("\n").trim_end_matches('\n').to_string()
 }
 
@@ -544,6 +527,25 @@ pub(super) fn shown(finding: &Value, key: &str) -> String {
 /// `` `file:line` ``, as the finding gives them.
 fn location(finding: &Value) -> String {
     format!("`{}`", key(finding))
+}
+
+/// `` - **severity** `file:line` (reviewer) — {tail} ``, the line of a finding in a list.
+fn finding_line(finding: &Value, tail: &str) -> String {
+    format!(
+        "- **{}** {} ({}) — {tail}",
+        shown(finding, "severity"),
+        location(finding),
+        shown(finding, "reviewer"),
+    )
+}
+
+/// The location followed by `sep`, or nothing for a finding without a file.
+fn place_prefix(finding: &Value, sep: &str) -> String {
+    if text(finding, "file").is_empty() {
+        String::new()
+    } else {
+        format!("{}{sep}", location(finding))
+    }
 }
 
 /// `file:line`, what an issue's title ends with and is found by.

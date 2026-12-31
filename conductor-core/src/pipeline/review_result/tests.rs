@@ -127,3 +127,24 @@ fn the_schema_file_and_the_check_agree() {
         assert_eq!(property[key], value, "{name}");
     }
 }
+
+#[test]
+fn the_review_stop_recognises_a_result_by_the_same_fields() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/review-stop.sh");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let line = text
+        .lines()
+        .find(|l| l.contains("has(\"review_id\", "))
+        .expect("review-stop.sh lists the result fields in a has(...) call");
+    let inner = line
+        .split("has(")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .unwrap();
+    let listed: Vec<&str> = inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .collect();
+    let fields: Vec<&str> = FIELDS.iter().map(|(name, ..)| *name).collect();
+    assert_eq!(listed, fields);
+}
