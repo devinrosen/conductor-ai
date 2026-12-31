@@ -26,7 +26,7 @@ cargo fmt --all --check        # Check formatting (CI gate)
 git config core.hooksPath .githooks
 ```
 
-There is no Makefile or justfile. Each worktree has its own `target/`. Sharing compiled crates with `sccache`, and the pruning of the root scripts' shared target dir, are in [docs/development.md](docs/development.md#cargo-target-directories).
+There is no Makefile or justfile. Each worktree has its own `target/`. Why not to share compiled crates with `sccache` (it slows rebuilds), and the pruning of the root scripts' shared target dir, are in [docs/development.md](docs/development.md#cargo-target-directories).
 
 ## Architecture
 
