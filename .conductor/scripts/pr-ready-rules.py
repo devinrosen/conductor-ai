@@ -211,16 +211,20 @@ def review_covers_head(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
             "re-reviewing with iterate-pr",
             review=FULL_REVIEW,
         )
+    reviewed = review["commit"]
+    if reviewed is None:
+        # Not reached: such a review can't be compared with the head, which is answered above.
+        return unreadable("the last conductor review has no commit id")
     blocking = not review["overall_approved"]
     had = ", which had blocking findings" if blocking else ""
     if covers is not None and covers["kind"] == "new_commits":
-        since: NextReview = {"kind": "incremental", "since": review["commit"]}
+        since: NextReview = {"kind": "incremental", "since": reviewed}
         text = f"head {head} has {covers['count']} commit(s) since the last review ({commit}){had}"
         if not blocking:
             text += "; running an incremental review-pr"
     else:
         # The review leaves out the base's own files (#4487).
-        since = {"kind": "resolution", "since": review["commit"]}
+        since = {"kind": "resolution", "since": reviewed}
         text = (
             f"head {head} has merges of {base} since the last review ({commit}){had}, and one was "
             "changed by hand"
@@ -529,7 +533,9 @@ def review_after_merge(facts: PrFacts, pr: Pr) -> NextReview:
     in_branch = next_step(facts, review) is not None or (
         covers is not None and covers["kind"] != "not_an_ancestor"
     )
-    return {"kind": "resolution", "since": review["commit"] if in_branch else pr["head"]}
+    reviewed = review["commit"]
+    since = reviewed if in_branch and reviewed is not None else pr["head"]
+    return {"kind": "resolution", "since": since}
 
 
 def answered_by(facts: PrFacts, pr: Pr, review: Review) -> List[str]:
