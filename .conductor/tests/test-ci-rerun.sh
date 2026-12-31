@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lib-ci-rerun.sh through wait-for-pr-checks.sh (#4304): a required check that failed on an
 # infrastructure error is rerun once, and nothing else is. check-pr-ready.sh's side of it is in
-# test-verify-and-merge.sh. The logs in fixtures/ci-rerun/ are trimmed from real runs: test-build.log,
+# test-verify-and-merge-wait.sh. The logs in fixtures/ci-rerun/ are trimmed from real runs: test-build.log,
 # test.log and jobs.json from the run of the ticket (51228874522), compile-error.log and
 # nextest-failure.log from two failed ones.
 set -uo pipefail
