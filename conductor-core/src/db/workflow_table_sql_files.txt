@@ -15,8 +15,8 @@ conductor-cli/src/mcp/tools/issues.rs
 conductor-cli/src/mcp/tools/queue.rs
 conductor-cli/src/mcp/tools/runs.rs
 conductor-cli/src/mcp/tools/tickets.rs
-conductor-cli/tests/cli_tests.rs
-conductor-cli/tests/statusline.rs
+conductor-cli/tests/all/cli_tests.rs
+conductor-cli/tests/all/statusline.rs
 conductor-core/src/agent/manager/aggregation.rs
 conductor-core/src/agent/manager/orphans.rs
 conductor-core/src/agent/manager/queries.rs
@@ -205,7 +205,7 @@ conductor-core/tests/check_query_plans.rs
 conductor-server/src/db_events.rs
 conductor-server/src/routes/workflows.rs
 conductor-server/src/step_progress.rs
-conductor-server/tests/api_tests.rs
-conductor-server/tests/recap_statements.rs
+conductor-server/tests/all/api_tests.rs
+conductor-server/tests/all/recap_statements.rs
 conductor-tui/src/app/workflow_management.rs
 conductor-tui/src/background.rs

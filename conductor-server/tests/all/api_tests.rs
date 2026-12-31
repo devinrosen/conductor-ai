@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
-mod common;
+use crate::common;
 use common::{get_raw, gunzip, key_check, raw_client};
 
 use conductor_server::api_docs::LOCALHOST_ONLY;
@@ -5111,8 +5111,6 @@ async fn a_cors_preflight_from_localhost_needs_no_token() {
         Some(origin.as_str())
     );
 }
-
-conductor_core::isolate_test_home!();
 
 // ---------------------------------------------------------------------------------------
 // Apple push devices (#4045)

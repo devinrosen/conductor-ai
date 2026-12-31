@@ -1,5 +1,6 @@
 //! Golden files for outward JSON shapes (#4017): what a surface returns, stored pretty-printed
-//! in `<crate>/tests/snapshots/<test binary>__<name>.snap`.
+//! in `<crate>/tests/snapshots/<test file>__<name>.snap`. The test file is a test binary of its
+//! own or a module of the crate's `tests/all/main.rs` (#4707).
 //!
 //! The layout and the `.snap.new` file of a mismatch are insta's, so the pipeline's
 //! `precheck-tests.sh` picks them up. The comparison is our own: it walks both trees and names
@@ -41,42 +42,42 @@ impl Mode {
 pub struct Goldens {
     dir: PathBuf,
     krate: String,
-    binary: String,
+    test_file: String,
     names: IdNames,
     mode: Mode,
-    /// Another test binary owns the files: see [`Goldens::compare_only`].
+    /// Another test file owns the files: see [`Goldens::compare_only`].
     borrowed: bool,
     problems: Vec<String>,
     finished: bool,
 }
 
 impl Goldens {
-    /// The goldens of test binary `binary` of the crate at `manifest_dir`
+    /// The goldens of test file `test_file` (without `.rs`) of the crate at `manifest_dir`
     /// (`env!("CARGO_MANIFEST_DIR")`).
-    pub fn new(manifest_dir: impl AsRef<Path>, binary: &str) -> Self {
-        Self::with_mode(manifest_dir.as_ref(), binary, Mode::from_env())
+    pub fn new(manifest_dir: impl AsRef<Path>, test_file: &str) -> Self {
+        Self::with_mode(manifest_dir.as_ref(), test_file, Mode::from_env())
     }
 
-    /// The goldens that test binary `binary` of the crate at `manifest_dir` owns, for another
+    /// The goldens that test file `test_file` of the crate at `manifest_dir` owns, for another
     /// test to compare with. Nothing is written there, whatever `UPDATE_GOLDEN` says.
-    pub fn compare_only(manifest_dir: impl AsRef<Path>, binary: &str) -> Self {
+    pub fn compare_only(manifest_dir: impl AsRef<Path>, test_file: &str) -> Self {
         let mode = Mode {
             update: false,
             write_new: false,
         };
-        let mut goldens = Self::with_mode(manifest_dir.as_ref(), binary, mode);
+        let mut goldens = Self::with_mode(manifest_dir.as_ref(), test_file, mode);
         goldens.borrowed = true;
         goldens
     }
 
-    fn with_mode(manifest_dir: &Path, binary: &str, mode: Mode) -> Self {
+    fn with_mode(manifest_dir: &Path, test_file: &str, mode: Mode) -> Self {
         Goldens {
             dir: manifest_dir.join("tests").join("snapshots"),
             krate: manifest_dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            binary: binary.to_string(),
+            test_file: test_file.to_string(),
             names: IdNames::new(),
             mode,
             borrowed: false,
@@ -96,8 +97,10 @@ impl Goldens {
         // `precheck-tests.sh` splits the file name at its last `__`.
         assert!(!name.contains("__"), "golden name {name:?} contains '__'");
         let actual = normalise(actual, &self.names);
-        let path = self.dir.join(format!("{}__{name}.snap", self.binary));
-        let pending = self.dir.join(format!("{}__{name}.snap.new", self.binary));
+        let path = self.dir.join(format!("{}__{name}.snap", self.test_file));
+        let pending = self
+            .dir
+            .join(format!("{}__{name}.snap.new", self.test_file));
         if self.mode.update {
             write(&path, &actual);
             let _ = std::fs::remove_file(&pending);
@@ -136,10 +139,7 @@ impl Goldens {
         } else {
             String::new()
         };
-        let update = format!(
-            "UPDATE_GOLDEN=1 cargo test -p {} --test {}",
-            self.krate, self.binary
-        );
+        let update = self.update_command();
         let advice = if self.borrowed {
             format!(
                 "{} owns these files and this test only compares with them: its output must \
@@ -158,6 +158,25 @@ impl Goldens {
             problems.len(),
             problems[..problems.len() - cut].join("\n"),
         );
+    }
+
+    /// The command that rewrites these files: their test binary, or their module of a program
+    /// that holds several files. The test file is resolved as the verify run resolves it.
+    fn update_command(&self) -> String {
+        use crate::pipeline::verify_run::{snapshot_tests, SnapshotTests};
+        let krate_dir = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&self.dir);
+        let tests = match snapshot_tests(krate_dir, &self.test_file) {
+            SnapshotTests::Program(name) => name,
+            SnapshotTests::Module { program, module } => format!("{program} {module}::"),
+        };
+        format!(
+            "UPDATE_GOLDEN=1 cargo test -p {} --test {tests}",
+            self.krate
+        )
     }
 
     fn take_problems(&mut self) -> Vec<String> {
@@ -438,6 +457,34 @@ mod tests {
         let mut goldens = Goldens::with_mode(dir.path(), "bin", COMPARE);
         goldens.check("status", "queue status --json", &golden());
         goldens.finish();
+    }
+
+    #[test]
+    fn the_update_command_names_the_binary_or_the_module_of_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let krate = dir.path().join("some-crate");
+        let command = || {
+            let mut goldens = Goldens::compare_only(&krate, "bin");
+            goldens.take_problems();
+            goldens.update_command()
+        };
+        assert_eq!(
+            command(),
+            "UPDATE_GOLDEN=1 cargo test -p some-crate --test bin"
+        );
+        std::fs::create_dir_all(krate.join("tests/all")).unwrap();
+        std::fs::write(krate.join("tests/all/main.rs"), "").unwrap();
+        std::fs::write(krate.join("tests/all/bin.rs"), "").unwrap();
+        assert_eq!(
+            command(),
+            "UPDATE_GOLDEN=1 cargo test -p some-crate --test all bin::"
+        );
+        // A program of its own with the same name wins over the module, as in the verify run.
+        std::fs::write(krate.join("tests/bin.rs"), "").unwrap();
+        assert_eq!(
+            command(),
+            "UPDATE_GOLDEN=1 cargo test -p some-crate --test bin"
+        );
     }
 
     #[test]

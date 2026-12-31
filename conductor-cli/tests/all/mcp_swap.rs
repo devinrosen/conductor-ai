@@ -16,12 +16,10 @@ use std::time::{Duration, Instant};
 use conductor_core::test_helpers::{insert_test_wf_run, open_test_db_file};
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 use common::apply_fixed_env;
 use common::mcp::Mcp;
-
-conductor_core::isolate_test_home!();
 
 /// How long a switch, or a notification after it, may take.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(60);

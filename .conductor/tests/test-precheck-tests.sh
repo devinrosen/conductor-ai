@@ -65,4 +65,19 @@ assert_exit 0
 assert_stdout_not_contains "command-mode"
 case "$(cargo_calls)" in *"test --workspace --no-run"*) ;; *) fail "cargo test --no-run didn't run: $(cargo_calls)" ;; esac
 
+case_begin "snapshots of a module of tests/all run --test all; a program of its own runs by name"
+new_repo '[verify]
+crates = ["scratch"]'
+mkdir -p cli/tests/all cli/tests/snapshots
+touch cli/tests/all/main.rs cli/tests/all/queue_contract.rs cli/tests/own.rs
+touch cli/tests/snapshots/queue_contract__a.snap cli/tests/snapshots/own__b.snap
+git add -A
+git commit -q -m snapshots
+precheck
+assert_exit 0
+calls=$(cargo_calls)
+case "$calls" in *"test -p cli --test all"*) ;; *) fail "no --test all run: $calls" ;; esac
+case "$calls" in *"test -p cli --test own"*) ;; *) fail "no --test own run: $calls" ;; esac
+case "$calls" in *"--test queue_contract"*) fail "ran the merged module as a program: $calls" ;; esac
+
 finish

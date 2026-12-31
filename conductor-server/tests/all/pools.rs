@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod common;
+use crate::common;
 use common::{get_raw, gunzip, key_check, raw_client};
 
 use axum::body::Body;
@@ -31,8 +31,6 @@ use reqwest::{Method, StatusCode};
 use runkon_http::LiveUpdates;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-
-conductor_core::isolate_test_home!();
 
 const TOKEN: &str = "test-token-4038";
 const AGENT: &str = "/api/pools/agent/capacity";

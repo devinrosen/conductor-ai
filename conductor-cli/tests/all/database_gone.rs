@@ -16,11 +16,9 @@ use conductor_core::queue::runner::runner_status;
 use conductor_core::queue::seed_outside_run_waiting_in_process;
 use conductor_core::test_helpers::{insert_test_repo, insert_test_worktree, open_test_db_file};
 
-mod common;
+use crate::common;
 
 use common::conductor_cmd;
-
-conductor_core::isolate_test_home!();
 
 /// How long a process may take to start, and to hold its claim.
 const START: Duration = Duration::from_secs(60);

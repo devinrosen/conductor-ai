@@ -78,7 +78,7 @@ jobs:
               - 'rust-toolchain.toml'
               - 'conductor-core/**'
               - 'Cargo.lock'
-            # The CLI links conductor-server, and its tests/server.rs starts the server.
+            # The CLI links conductor-server, and its tests/all/server.rs starts the server.
             cli:
               - '.config/**'
               - 'rust-toolchain.toml'

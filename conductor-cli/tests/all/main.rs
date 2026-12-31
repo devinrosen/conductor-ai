@@ -1,0 +1,21 @@
+//! The integration tests of `conductor-cli`, one program so that an edit in conductor-core links
+//! it once (#4707). A new test file is a module here. A file whose tests need a process of their
+//! own under plain `cargo test` goes in `tests/` instead, with the reason in its header comment.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod cancel_script_step;
+mod cli_tests;
+mod database_gone;
+mod mcp_swap;
+mod pause_run;
+mod plugin_tests;
+mod pool_run;
+mod queue_contract;
+mod script_progress;
+mod server;
+mod setup_tests;
+mod statusline;
+
+conductor_core::isolate_test_home!();

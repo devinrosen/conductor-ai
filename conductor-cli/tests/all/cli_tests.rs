@@ -2,7 +2,7 @@ use assert_cmd::prelude::*;
 use predicates::prelude::*;
 use std::process::Command;
 
-mod common;
+use crate::common;
 use common::conductor_cmd;
 #[cfg(unix)]
 use common::output_and_wait_for_all;
@@ -2406,8 +2406,6 @@ fn session_hook_spools_when_database_is_locked_then_drains_on_next_hook() {
     assert_eq!(fb, vec!["responded".to_string()]);
     assert!(!spool.exists());
 }
-
-conductor_core::isolate_test_home!();
 
 #[test]
 fn session_hook_ignores_main_checkout_and_inactive_worktree() {

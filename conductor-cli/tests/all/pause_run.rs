@@ -17,12 +17,10 @@ use conductor_core::workflow::{
 };
 use rusqlite::Connection;
 
-mod common;
+use crate::common;
 
 use common::conductor_cmd;
 use common::engine::{put_script, put_workflow, wait_for, Engine, START_TIMEOUT};
-
-conductor_core::isolate_test_home!();
 
 /// How long the engine may take to see the pause and end, once the step ended.
 const PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
