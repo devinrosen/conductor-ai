@@ -121,6 +121,15 @@ impl Install {
         let tmp = self.bin.path().join(".conductor.new");
         std::fs::write(&tmp, bytes).unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process's start time comes in whole seconds of the boot time, so a file written
+        // within a second of the start may look older than it. An install is always newer.
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         std::fs::rename(&tmp, self.exe()).unwrap();
     }
 
@@ -150,13 +159,12 @@ impl Install {
         }
     }
 
-    fn set_run_status(&self, status: &str) {
-        let conn = open_test_db_file(&self.home.path().join("conductor.db"));
-        conn.execute(
-            "UPDATE workflow_runs SET status = ?1 WHERE id = ?2",
-            rusqlite::params![status, RUN_ID],
-        )
-        .unwrap();
+    fn complete_run(&self) {
+        let conn =
+            conductor_core::db::open_database(&self.home.path().join("conductor.db")).unwrap();
+        let status = conductor_core::workflow::WorkflowRunStatus::Completed;
+        conductor_core::workflow::update_workflow_status(&conn, RUN_ID, status, None, None)
+            .unwrap();
     }
 }
 
@@ -254,7 +262,7 @@ fn a_request_being_answered_during_the_install_gets_its_answer() {
     assert_eq!(t.recorded_sha(pid), t.sha);
     assert!(list_changed(&mcp).is_empty());
 
-    t.set_run_status("completed");
+    t.complete_run();
     let answer = mcp.reply(wait);
     assert!(answer.get("error").is_none(), "{answer}");
     let text = Mcp::content(&answer["result"]);
@@ -392,7 +400,7 @@ fn a_run_subscription_from_before_the_switch_reports_the_runs_end() {
         "the run hasn't ended yet"
     );
 
-    t.set_run_status("completed");
+    t.complete_run();
     let updated = mcp
         .notification("notifications/resources/updated", SWITCH_TIMEOUT)
         .unwrap_or_else(|| panic!("no resources/updated; stderr: {}", t.stderr()));

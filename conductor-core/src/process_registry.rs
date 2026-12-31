@@ -131,6 +131,11 @@ fn started_at_for(pid: u32) -> String {
 fn current_record(kind: ProcessKind) -> Result<ProcessRecord> {
     let pid = std::process::id();
     let exe = std::env::current_exe()?;
+    // Linux names a replaced file `… (deleted)`; the path itself is where the new build is.
+    let exe = match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    };
     let exe = exe.canonicalize().unwrap_or(exe);
     let build_info = crate::build_info::get();
     Ok(ProcessRecord {
