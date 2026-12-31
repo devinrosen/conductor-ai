@@ -185,9 +185,8 @@ pub(super) fn answered_by(
         .filter_map(Value::as_object)
         .filter(|reply| text(reply, "at").as_str() > since && is_persons_own(reply))
         .collect();
-    let names = |reply: &Object, file: &str| {
-        names_file(&text(reply, "path"), &text(reply, "body"), file)
-    };
+    let names =
+        |reply: &Object, file: &str| names_file(&text(reply, "path"), &text(reply, "body"), file);
     if !files.iter().all(|f| counted.iter().any(|r| names(r, f))) {
         return Ok(Vec::new());
     }

@@ -159,7 +159,10 @@ fn pipeline_file_pattern() -> String {
         .join("../.conductor/scripts/lib-review-pipeline.sh");
     let lib = std::fs::read_to_string(lib).unwrap();
     lib.lines()
-        .find_map(|line| line.strip_prefix("REVIEW_PIPELINE_RE='")?.strip_suffix('\''))
+        .find_map(|line| {
+            line.strip_prefix("REVIEW_PIPELINE_RE='")?
+                .strip_suffix('\'')
+        })
         .expect("the script has the pattern on one line")
         .to_string()
 }
@@ -436,9 +439,7 @@ fn githubs_approval_names_the_newest_approver() {
     let repo = Checkout::new();
     let mut input = repo.input();
     let mut pr = repo.pr();
-    let by = |login: &str, state: &str, at: &str| {
-        json!({"author": {"login": login}, "state": state, "submittedAt": at})
-    };
+    let by = |login: &str, state: &str, at: &str| json!({"author": {"login": login}, "state": state, "submittedAt": at});
     pr["latestReviews"] = json!([
         by("second", "APPROVED", "2026-01-02T00:00:00Z"),
         by("first", "APPROVED", "2026-01-01T00:00:00Z"),
@@ -1236,7 +1237,11 @@ fn only_a_trusted_persons_own_later_reply_counts() {
         changed("body", &format!("[Clarify on x] {names_both}")),
         changed("body", &format!("{names_both} <!-- conductor-reply -->")),
     ] {
-        assert_eq!(answered(vec![reply.clone()]), Vec::<String>::new(), "{reply}");
+        assert_eq!(
+            answered(vec![reply.clone()]),
+            Vec::<String>::new(),
+            "{reply}"
+        );
     }
 }
 
@@ -1306,10 +1311,14 @@ fn everything(repo: &Checkout, db: &Path) -> (Vec<String>, Vec<Vec<u8>>, Files) 
     };
     let said = vec![git(&["for-each-ref"]), git(&["status", "--porcelain"])];
     let git_dir = repo.path().join(".git");
-    let kept = [git_dir.join("HEAD"), git_dir.join("index"), db.to_path_buf()]
-        .iter()
-        .map(|file| std::fs::read(file).unwrap())
-        .collect();
+    let kept = [
+        git_dir.join("HEAD"),
+        git_dir.join("index"),
+        db.to_path_buf(),
+    ]
+    .iter()
+    .map(|file| std::fs::read(file).unwrap())
+    .collect();
     (said, kept, files_under(repo.path()))
 }
 
