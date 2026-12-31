@@ -1710,6 +1710,7 @@ workflow wt-only-wf {
             children: vec![],
             parent: None,
             github_deps: None,
+            issue_dates: None,
         };
         let syncer = TicketSyncer::new(&conn);
         syncer.sync_and_close_tickets(&repo.id, "github", &[ticket]);

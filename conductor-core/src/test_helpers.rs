@@ -1190,6 +1190,7 @@ pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
         children: vec![],
         parent: None,
         github_deps: None,
+        issue_dates: None,
     }
 }
 
@@ -1199,13 +1200,52 @@ pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
 /// with the source's `owner/name`, so a test can hold a fetch open or probe the database then.
 ///
 /// `Send + Sync`, so a server test can hand it to the API's ticket syncs.
+///
+/// The read of a GitHub source's closed issues goes through the real pager
+/// ([`read_closed_issues`](crate::github::read_closed_issues)) with the pages given by
+/// [`with_closed_page`](Self::with_closed_page) and [`failing_closed_page`](Self::failing_closed_page),
+/// or one empty page when none is given.
 #[derive(Default)]
 pub struct StubTicketFetch {
     tickets: std::collections::HashMap<String, Vec<String>>,
+    filed: std::collections::HashMap<(String, String), String>,
     failing: std::collections::HashMap<String, String>,
+    closed_pages: std::collections::HashMap<String, Vec<ClosedPage>>,
+    closed_since: std::sync::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
+    closed_pages_read: std::sync::atomic::AtomicUsize,
     fetches: std::sync::atomic::AtomicUsize,
     #[allow(clippy::type_complexity)]
     during_fetch: Option<Box<dyn Fn(&str) + Send + Sync>>,
+}
+
+/// A page of [`StubTicketFetch`]'s closed issues: their nodes, or the error the page fails with.
+type ClosedPage = std::result::Result<Vec<serde_json::Value>, String>;
+
+/// The node of one closed issue as GitHub's GraphQL answers it in a page of
+/// [`StubTicketFetch::with_closed_page`]: filed at `created_at`, closed at `closed_at` with the
+/// `stateReason` `reason` (`None` for an old issue without one), labelled `labels`.
+pub fn closed_issue_node(
+    number: u64,
+    created_at: &str,
+    closed_at: &str,
+    reason: Option<&str>,
+    labels: &[&str],
+) -> serde_json::Value {
+    let labels: Vec<serde_json::Value> = labels
+        .iter()
+        .map(|l| serde_json::json!({ "name": l, "color": "ededed" }))
+        .collect();
+    serde_json::json!({
+        "number": number,
+        "title": format!("ticket {number}"),
+        "body": "",
+        "url": format!("https://github.com/o/r/issues/{number}"),
+        "createdAt": created_at,
+        "closedAt": closed_at,
+        "stateReason": reason,
+        "labels": { "nodes": labels },
+        "assignees": { "nodes": [] },
+    })
 }
 
 impl StubTicketFetch {
@@ -1217,6 +1257,44 @@ impl StubTicketFetch {
             .or_default()
             .extend(numbers);
         self
+    }
+
+    /// The open ticket `number` of `repo` (`owner/name`) was filed at `filed_at` (RFC 3339).
+    pub fn filed(mut self, repo: &str, number: &str, filed_at: &str) -> Self {
+        self.filed
+            .insert((repo.to_string(), number.to_string()), filed_at.to_string());
+        self
+    }
+
+    /// The read of the closed issues of `repo` (`owner/name`) has one page more, with `nodes`
+    /// (see [`closed_issue_node`]).
+    pub fn with_closed_page(mut self, repo: &str, nodes: Vec<serde_json::Value>) -> Self {
+        self.closed_pages
+            .entry(repo.to_string())
+            .or_default()
+            .push(Ok(nodes));
+        self
+    }
+
+    /// The read of the closed issues of `repo` (`owner/name`) has one page more, which fails with
+    /// `message`.
+    pub fn failing_closed_page(mut self, repo: &str, message: &str) -> Self {
+        self.closed_pages
+            .entry(repo.to_string())
+            .or_default()
+            .push(Err(message.to_string()));
+        self
+    }
+
+    /// The `since` of each read of closed issues, in order.
+    pub fn closed_since(&self) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.closed_since.lock().unwrap().clone()
+    }
+
+    /// How many pages of closed issues were asked for.
+    pub fn closed_pages_read(&self) -> usize {
+        self.closed_pages_read
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The fetch of `repo` (`owner/name`) fails with `message`.
@@ -1275,8 +1353,50 @@ impl crate::tickets::TicketFetch for StubTicketFetch {
             .unwrap_or_default();
         Ok(numbers
             .iter()
-            .map(|n| make_ticket(n, &format!("ticket {n}")))
+            .map(|n| TicketInput {
+                // As the open sync does: an open issue has no closing date.
+                issue_dates: Some(crate::tickets::IssueDates {
+                    filed_at: self.filed.get(&(name.clone(), n.clone())).cloned(),
+                    closed_at: None,
+                    closed_as: None,
+                }),
+                ..make_ticket(n, &format!("ticket {n}"))
+            })
             .collect())
+    }
+
+    fn fetch_closed(
+        &self,
+        source: &crate::ticket_source::TicketSource,
+        since: chrono::DateTime<chrono::Utc>,
+        _token: Option<&str>,
+    ) -> crate::error::Result<Vec<TicketInput>> {
+        let crate::ticket_source::TicketSource::GitHub(cfg) = source else {
+            return Ok(Vec::new());
+        };
+        self.closed_since.lock().unwrap().push(since);
+        let name = format!("{}/{}", cfg.owner, cfg.repo);
+        let empty = vec![Ok(Vec::new())];
+        let pages = match self.closed_pages.get(&name) {
+            Some(pages) if !pages.is_empty() => pages,
+            _ => &empty,
+        };
+        crate::github::read_closed_issues(|after| {
+            self.closed_pages_read
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let index: usize = after.map_or(0, |c| c.parse().unwrap());
+            let nodes = pages[index]
+                .clone()
+                .map_err(crate::error::ConductorError::TicketSync)?;
+            let more = index + 1 < pages.len();
+            Ok(serde_json::json!({ "data": { "repository": { "issues": {
+                "pageInfo": {
+                    "hasNextPage": more,
+                    "endCursor": more.then(|| (index + 1).to_string()),
+                },
+                "nodes": nodes,
+            } } } }))
+        })
     }
 }
 

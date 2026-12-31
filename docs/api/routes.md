@@ -57,6 +57,7 @@ The routes of `conductor server run`. Parameters, bodies and errors are in [open
 | POST | `/api/queue/{item_id}/use-finished-run` | Take a parked item on from its own ticket run, which completed after the item was parked. | **changes** | `person` | **localhost only** |
 | GET | `/api/repos` | List the registered repos. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | `machine` or `person` | anyone who can reach the server |
+| GET | `/api/tickets/flow` | How fast GitHub tickets are filed and closed, and how many days of work are open. | reads | `machine` or `person` | anyone who can reach the server |
 | POST | `/api/tickets/sync` | Sync the tickets of every repo, or of one, now. | **changes** | `person` | **localhost only** |
 | GET | `/api/workflows/runs` | List workflow runs, newest first, with their active steps and time estimates. | reads | `machine` or `person` | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}` | Get one workflow run, with the gates waiting in it. | reads | `machine` or `person` | anyone who can reach the server |

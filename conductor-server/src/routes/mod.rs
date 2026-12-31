@@ -79,6 +79,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/queue/report", get(queue::get_queue_report))
         .route("/api/queue/trends", get(queue::get_queue_trends))
         .route("/api/queue/recap", get(queue::get_queue_recap))
+        // GitHub tickets filed and closed per week, from the database
+        .route("/api/tickets/flow", get(tickets::get_ticket_flow))
         // Open milestones, from the database
         .route("/api/milestones", get(milestones::list_milestones))
         .route(

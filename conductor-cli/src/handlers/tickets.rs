@@ -296,6 +296,7 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 children: vec![],
                 parent,
                 github_deps: None,
+                issue_dates: None,
             };
 
             let syncer = TicketSyncer::new(conn);

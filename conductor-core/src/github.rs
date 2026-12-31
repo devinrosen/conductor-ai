@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::process_utils::output_within;
-use crate::tickets::{TicketInput, TicketLabelInput};
+use crate::tickets::{ClosedAs, IssueDates, TicketInput, TicketLabelInput};
 
 /// Build an `"owner/repo"` slug from its two components.
 fn repo_slug(owner: &str, repo: &str) -> String {
@@ -341,6 +341,7 @@ fn build_ticket_input(issue: &serde_json::Value, url: &str) -> Result<TicketInpu
         children: vec![],
         parent: None,
         github_deps: None,
+        issue_dates: None,
     })
 }
 
@@ -367,7 +368,7 @@ pub fn sync_github_issues(
             "--limit",
             "200",
             "--json",
-            "number,title,body,labels,assignees,state,url,milestone",
+            "number,title,body,labels,assignees,state,url,milestone,createdAt",
         ],
         token,
     )?;
@@ -381,12 +382,125 @@ pub fn sync_github_issues(
         .map(|issue| {
             // `gh issue list --json url` returns the HTML URL directly.
             let url = issue["url"].as_str().unwrap_or("").to_string();
-            build_ticket_input(&issue, &url)
+            let mut ticket = build_ticket_input(&issue, &url)?;
+            // Open now: an issue that was closed before loses its closing date and reason.
+            ticket.issue_dates = Some(IssueDates {
+                filed_at: issue["createdAt"].as_str().map(str::to_string),
+                closed_at: None,
+                closed_as: None,
+            });
+            Ok(ticket)
         })
         .collect::<Result<Vec<_>>>()?;
 
     crate::github_deps::attach_github_deps(owner, repo, &mut tickets, token);
     Ok(tickets)
+}
+
+/// The issues a page of [`read_closed_issues`] asks for.
+const CLOSED_ISSUES_PAGE: u32 = 100;
+
+/// The GraphQL query of one page of the closed issues of `owner/repo` updated since `since`
+/// (RFC 3339), after the cursor `after` (`None` for the first page). GitHub's `filterBy.since`
+/// filters on `updatedAt`, and closing an issue updates it, so every issue closed since `since`
+/// is in the answer, with its last `closedAt`.
+pub(crate) fn closed_issues_query(
+    owner: &str,
+    repo: &str,
+    since: &str,
+    after: Option<&str>,
+) -> String {
+    let quote = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+    let after = after.map_or_else(|| "null".to_string(), quote);
+    format!(
+        "query {{ repository(owner: {owner}, name: {repo}) {{ issues(first: {CLOSED_ISSUES_PAGE}, \
+         after: {after}, states: CLOSED, filterBy: {{ since: {since} }}, \
+         orderBy: {{ field: UPDATED_AT, direction: ASC }}) {{ \
+         pageInfo {{ hasNextPage endCursor }} \
+         nodes {{ number title body url createdAt closedAt stateReason \
+         labels(first: 50) {{ nodes {{ name color }} }} \
+         assignees(first: 1) {{ nodes {{ login }} }} }} }} }} }}",
+        owner = quote(owner),
+        repo = quote(repo),
+        since = quote(since),
+    )
+}
+
+/// The closed issues of a GitHub repo updated since `since`, read page by page through
+/// `page(after)` until GitHub says there are no more, with no limit. `page` returns the GraphQL
+/// response of the page after the cursor it is given (`None` for the first). Any page that fails
+/// or doesn't hold the issues makes the whole read fail, so nothing of it is kept.
+///
+/// Each issue comes back closed, with its filed date, closing date and closing reason:
+/// `NOT_PLANNED` and `DUPLICATE` are not planned, anything else, no reason included, is done.
+pub fn read_closed_issues(
+    mut page: impl FnMut(Option<&str>) -> Result<serde_json::Value>,
+) -> Result<Vec<TicketInput>> {
+    let mut tickets = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let response = page(after.as_deref())?;
+        if let Some(errors) = response.get("errors") {
+            return Err(ConductorError::TicketSync(format!(
+                "reading the closed issues: GraphQL errors: {errors}"
+            )));
+        }
+        let issues = &response["data"]["repository"]["issues"];
+        let nodes = issues["nodes"].as_array().ok_or_else(|| {
+            ConductorError::TicketSync(
+                "reading the closed issues: the answer has no issues".to_string(),
+            )
+        })?;
+        for node in nodes {
+            tickets.push(closed_issue_input(node)?);
+        }
+        let info = &issues["pageInfo"];
+        if !info["hasNextPage"].as_bool().unwrap_or(false) {
+            return Ok(tickets);
+        }
+        let cursor = info["endCursor"].as_str().ok_or_else(|| {
+            ConductorError::TicketSync(
+                "reading the closed issues: a page says there is more, without a cursor"
+                    .to_string(),
+            )
+        })?;
+        after = Some(cursor.to_string());
+    }
+}
+
+/// [`read_closed_issues`] of `owner/repo` through `gh api graphql`.
+pub fn read_closed_issues_live(
+    owner: &str,
+    repo: &str,
+    since: &str,
+    token: Option<&str>,
+) -> Result<Vec<TicketInput>> {
+    read_closed_issues(|after| {
+        run_gh_graphql(&closed_issues_query(owner, repo, since, after), token)
+    })
+}
+
+/// A [`TicketInput`] of one closed issue of a [`closed_issues_query`] page. The node is put in
+/// the shape of `gh issue list --json` (`labels` and `assignees` as lists) before it is read and
+/// stored as the ticket's `raw_json`.
+fn closed_issue_input(node: &serde_json::Value) -> Result<TicketInput> {
+    let mut issue = node.clone();
+    if let Some(obj) = issue.as_object_mut() {
+        for key in ["labels", "assignees"] {
+            let list = node[key]["nodes"].as_array().cloned().unwrap_or_default();
+            obj.insert(key.to_string(), serde_json::Value::Array(list));
+        }
+        obj.insert("state".to_string(), serde_json::json!("CLOSED"));
+    }
+    let url = issue["url"].as_str().unwrap_or("").to_string();
+    let mut ticket = build_ticket_input(&issue, &url)?;
+    ticket.state = "closed".to_string();
+    ticket.issue_dates = Some(IssueDates {
+        filed_at: issue["createdAt"].as_str().map(str::to_string),
+        closed_at: issue["closedAt"].as_str().map(str::to_string),
+        closed_as: Some(ClosedAs::from_state_reason(issue["stateReason"].as_str())),
+    });
+    Ok(ticket)
 }
 
 /// Fetch open issues for a GitHub milestone via `gh api` (REST endpoint).
@@ -507,6 +621,7 @@ pub fn fetch_github_issue(
         children: vec![],
         parent: None,
         github_deps: None,
+        issue_dates: None,
     }];
     crate::github_deps::attach_github_deps(owner, repo, &mut tickets, token);
     Ok(tickets.remove(0))

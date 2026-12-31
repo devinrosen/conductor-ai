@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use rusqlite::{named_params, Connection};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::{TicketInput, TicketSyncer};
@@ -32,8 +33,8 @@ pub struct SourceCounts {
     /// Worktrees of closed tickets marked merged and removed.
     pub merged: usize,
     /// Non-fatal failures of the cleanup after the upsert (closing missing tickets, marking
-    /// worktrees merged), each a line the caller can show. The counts above are 0 for a step
-    /// that failed.
+    /// worktrees merged) and of a GitHub source's read of its closed issues, each a line the
+    /// caller can show. The counts above are 0 for a step that failed.
     pub warnings: Vec<String>,
 }
 
@@ -106,6 +107,15 @@ pub trait TicketFetch {
     ) -> String;
     /// All the tickets of `source`.
     fn fetch(&self, source: &TicketSource, token: Option<&str>) -> Result<Vec<TicketInput>>;
+    /// The issues of the GitHub source `source` closed since `since`, every page of them, each
+    /// with its dates (#4632). Any failed page fails the whole read. Only called for a GitHub
+    /// source.
+    fn fetch_closed(
+        &self,
+        source: &TicketSource,
+        since: DateTime<Utc>,
+        token: Option<&str>,
+    ) -> Result<Vec<TicketInput>>;
 }
 
 /// The real [`TicketFetch`]: the GitHub App token, the rename check and the source's own sync.
@@ -129,6 +139,20 @@ impl TicketFetch for LiveFetch {
 
     fn fetch(&self, source: &TicketSource, token: Option<&str>) -> Result<Vec<TicketInput>> {
         source.sync(token)
+    }
+
+    fn fetch_closed(
+        &self,
+        source: &TicketSource,
+        since: DateTime<Utc>,
+        token: Option<&str>,
+    ) -> Result<Vec<TicketInput>> {
+        match source {
+            TicketSource::GitHub(cfg) => {
+                github::read_closed_issues_live(&cfg.owner, &cfg.repo, &rfc3339(since), token)
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 }
 
@@ -248,17 +272,27 @@ pub fn sync_repo_sources(
     let syncer = TicketSyncer::new(conn).with_hooks(config.notify_hooks());
     for (source_type, source) in sources {
         let (step, result) = match source {
-            Ok(ts) => (
-                SourceStep::Sync,
-                apply_source(
+            Ok(ts) => {
+                let mut result = apply_source(
                     conn,
                     &syncer,
                     repo.id,
                     repo.slug,
                     ts.source_type_str(),
                     || fetch.fetch(&ts, token),
-                ),
-            ),
+                );
+                if let (Ok(counts), TicketSource::GitHub(_)) = (&mut result, &ts) {
+                    if let Err(e) = read_closed(conn, &syncer, repo.id, |since| {
+                        fetch.fetch_closed(&ts, since, token)
+                    }) {
+                        tracing::warn!("reading the closed issues of {} failed: {e}", repo.slug);
+                        counts
+                            .warnings
+                            .push(format!("reading the closed issues failed: {e}"));
+                    }
+                }
+                (SourceStep::Sync, result)
+            }
             Err(e) => (SourceStep::BuildSource, Err(e)),
         };
         let sync = SourceSync {
@@ -394,6 +428,56 @@ pub(crate) fn apply_source(
     write().map_err(|e| e.to_string())
 }
 
+/// How far back the first read of a repo's closed issues goes, and so where its counting starts.
+pub(crate) const FIRST_CLOSED_READ_WEEKS: i64 = 26;
+
+/// `at` as the RFC 3339 that `ticket_closed_reads` keeps.
+fn rfc3339(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Read the repo's closed GitHub issues with `fetch_closed`, since the last read that succeeded
+/// or, the first time, since [`FIRST_CLOSED_READ_WEEKS`] weeks ago, and upsert them. Only when the
+/// whole read succeeded is it recorded in `ticket_closed_reads`: the first one sets where counting
+/// starts, which never moves, and each one sets `read_at` to the time it started, so an issue
+/// closed during a read is in the next one. A failed read writes nothing.
+///
+/// The closed issues aren't the open set, so nothing is closed for missing from them.
+pub(crate) fn read_closed(
+    conn: &Connection,
+    syncer: &TicketSyncer<'_>,
+    repo_id: &str,
+    fetch_closed: impl FnOnce(DateTime<Utc>) -> Result<Vec<TicketInput>>,
+) -> Result<()> {
+    let started = Utc::now();
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT read_at FROM ticket_closed_reads WHERE repo_id = :repo_id",
+            named_params! { ":repo_id": repo_id },
+            |row| row.get(0),
+        )
+        .optional()?;
+    let first = started - chrono::Duration::weeks(FIRST_CLOSED_READ_WEEKS);
+    let since = last
+        .as_deref()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map_or(first, |at| at.with_timezone(&Utc));
+    // Nothing is written before every page has been read.
+    let closed = fetch_closed(since)?;
+    syncer.upsert_tickets(repo_id, &closed)?;
+    conn.execute(
+        "INSERT INTO ticket_closed_reads (repo_id, counting_from, read_at)
+         VALUES (:repo_id, :counting_from, :read_at)
+         ON CONFLICT(repo_id) DO UPDATE SET read_at = excluded.read_at",
+        named_params! {
+            ":repo_id": repo_id,
+            ":counting_from": rfc3339(first),
+            ":read_at": rfc3339(started),
+        },
+    )?;
+    Ok(())
+}
+
 fn count_tickets(conn: &Connection, repo_id: &str) -> Result<usize> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tickets WHERE repo_id = :repo_id",
@@ -506,6 +590,15 @@ mod tests {
             let mut ticket = make_ticket("1", &format!("{} ticket", source.source_type_str()));
             ticket.source_type = source.source_type_str().to_string();
             Ok(vec![ticket])
+        }
+
+        fn fetch_closed(
+            &self,
+            _source: &TicketSource,
+            _since: DateTime<Utc>,
+            _token: Option<&str>,
+        ) -> Result<Vec<TicketInput>> {
+            Ok(Vec::new())
         }
     }
 

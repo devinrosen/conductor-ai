@@ -32,6 +32,7 @@ use super::QueueState;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
+use crate::tickets::{kinds_of, TicketKind};
 use crate::workflow::manager::failure_chain::run_failure_leaves;
 use crate::workflow::run_stats::round_cost;
 use crate::workflow::{failed_root_runs_since, WorkflowRun, WorkflowStepStatus};
@@ -132,6 +133,10 @@ pub struct TicketTrends {
     pub run_ids: Vec<String>,
     /// Its time by part.
     pub parts_ms: TimeParts,
+    /// Its kind by its labels or Jira issue type, as they are now (docs/queue.md, "The kind of a
+    /// ticket"); `null` when it has none or the ticket is no longer known.
+    #[serde(default)]
+    pub kind: Option<TicketKind>,
 }
 
 /// A ticket's time by part. Each moment counts once, for the first of these that applies, in this
@@ -366,18 +371,37 @@ fn milestone_trends(
 ) -> Result<MilestoneTrends> {
     let milestone = milestone_of(base).unwrap_or(base);
     let fingerprint = cache::fingerprint(&group.items, &found.root_runs);
-    if let Some(kept) = cache::read(conn, &repo.id, milestone, &fingerprint)? {
-        return Ok(kept);
-    }
-    let figures = compute(conn, stores, repo, milestone, group, found, now)?;
-    if let Err(e) = cache::write(conn, &repo.id, milestone, &fingerprint, &figures, now) {
-        tracing::warn!(
-            repo = %repo.slug,
-            milestone,
-            "the trends of the milestone weren't kept, so they are worked out again next time: {e}"
-        );
-    }
+    let mut figures = match cache::read(conn, &repo.id, milestone, &fingerprint)? {
+        Some(kept) => kept,
+        None => {
+            let figures = compute(conn, stores, repo, milestone, group, found, now)?;
+            if let Err(e) = cache::write(conn, &repo.id, milestone, &fingerprint, &figures, now) {
+                tracing::warn!(
+                    repo = %repo.slug,
+                    milestone,
+                    "the trends of the milestone weren't kept, so they are worked out again next \
+                     time: {e}"
+                );
+            }
+            figures
+        }
+    };
+    fill_kinds(conn, group, &mut figures)?;
     Ok(figures)
+}
+
+/// Give each ticket of `figures` its kind from its ticket as it is now, so a label changed later
+/// changes it, also in figures from the cache. One query over the group's tickets.
+fn fill_kinds(conn: &Connection, group: &Group, figures: &mut MilestoneTrends) -> Result<()> {
+    if figures.tickets.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = group.tickets.keys().map(String::as_str).collect();
+    let kinds = kinds_of(conn, &ids)?;
+    for ticket in &mut figures.tickets {
+        ticket.kind = kinds.get(&ticket.ticket).copied().flatten();
+    }
+    Ok(())
 }
 
 /// Work out the figures of a finished milestone.
@@ -433,6 +457,7 @@ fn compute(
             cost_usd: cost,
             run_ids: ticket.runs.clone(),
             parts_ms: times.parts,
+            kind: None,
         });
     }
     totals.cost_usd = round_cost(totals.cost_usd);
