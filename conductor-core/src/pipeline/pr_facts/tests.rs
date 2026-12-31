@@ -1230,6 +1230,8 @@ fn only_a_trusted_persons_own_later_reply_counts() {
         changed("at", REVIEWED_AT),
         changed("body", &format!("[Pushback on x] {names_both}")),
         changed("body", &format!("[Clarify on x] {names_both}")),
+        changed("body", &format!("[Checked for x] {names_both}")),
+        changed("body", &format!("  [Pushback on x] {names_both}")),
         changed("body", &format!("{names_both} <!-- conductor-reply -->")),
     ] {
         assert_eq!(

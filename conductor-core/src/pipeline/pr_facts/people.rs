@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::super::review_state::model::{alt, num, number, text, tostring, Object};
-use super::super::review_state::names_file;
+use super::super::review_state::{names_file, written_by_person};
 use super::{
     one_line, Acceptance, DataState, GithubApproval, Pr, RawPr, Read, Review, Standing,
     PR_UNREADABLE,
@@ -18,10 +18,6 @@ use crate::workflow::review_acceptance::{
 
 /// The first line of a review that asks for changes.
 const CHANGES_REQUESTED: &str = "## Conductor Review Swarm — Changes Requested";
-/// What an agent's comment starts with: agents can post under the developer's own login.
-const AGENT_PREFIXES: [&str; 2] = ["[Pushback on", "[Clarify on"];
-/// The start of every marker conductor puts in what it posts.
-const CONDUCTOR_MARKER: &str = "<!-- conductor-";
 
 /// Conductor's database, for the acceptances and sign-offs it holds.
 pub enum Database<'a> {
@@ -216,10 +212,10 @@ fn sign_off_files(blocking: &[Value]) -> Option<Vec<String>> {
 
 /// Written by a person the repo trusts: not an app's, an agent's or conductor's own post.
 fn is_persons_own(reply: &Object) -> bool {
-    let body = text(reply, "body");
     TRUSTED_ASSOCIATIONS.contains(&text(reply, "author_association").as_str())
-        && text(reply, "author_type") != "Bot"
-        && !text(reply, "author").ends_with("[bot]")
-        && !body.contains(CONDUCTOR_MARKER)
-        && !AGENT_PREFIXES.iter().any(|prefix| body.starts_with(prefix))
+        && written_by_person(
+            &text(reply, "author"),
+            &text(reply, "author_type"),
+            &text(reply, "body"),
+        )
 }

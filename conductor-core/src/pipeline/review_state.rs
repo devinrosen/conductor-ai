@@ -408,16 +408,20 @@ const AGENT_PREFIXES: [&str; 3] = ["[Pushback on", "[Clarify on", "[Checked for"
 /// The start of every marker conductor puts in what it posts.
 const CONDUCTOR_MARKER: &str = "<!-- conductor-";
 
+/// Written by a person: not an app's, an agent's or conductor's own post. The one rule for
+/// `TrustedReply` and for the merge check's `answered_by` (`pr_facts`), so they can't drift.
+pub(super) fn written_by_person(author: &str, author_type: &str, body: &str) -> bool {
+    author_type != "Bot"
+        && !author.ends_with("[bot]")
+        && !body.contains(CONDUCTOR_MARKER)
+        && !AGENT_PREFIXES
+            .iter()
+            .any(|p| body.trim_start().starts_with(p))
+}
+
 impl TrustedReply {
-    /// Written by a person: not an app's, an agent's or conductor's own post. The merge check's
-    /// `answered_by` (`pr_facts`) has its own list.
     fn is_persons_own(&self) -> bool {
-        self.author_type != "Bot"
-            && !self.author.ends_with("[bot]")
-            && !self.body.contains(CONDUCTOR_MARKER)
-            && !AGENT_PREFIXES
-                .iter()
-                .any(|p| self.body.trim_start().starts_with(p))
+        written_by_person(&self.author, &self.author_type, &self.body)
     }
 }
 
