@@ -1112,8 +1112,9 @@ ws_case
 ws_clean_merge
 sql "UPDATE workflow_run_steps SET structured_output = json_set(structured_output, '$.sign_off_head', '2684e75') WHERE id = 'ws-1';"
 run_ws
-ws_asks "looking it up failed: "
+# ws_asks runs the gate too, which replaces STDERR: look at the check's note first.
 assert_stderr_contains "the gate's row has no commit"
+ws_asks "looking it up failed: "
 # An approval that never got onto the PR, and one that a gate resolver gave.
 for change in "DELETE FROM workflow_run_steps WHERE id = 'ws-3';" \
   "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_review' WHERE id = 'ws-2';"; do
