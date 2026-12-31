@@ -545,7 +545,7 @@ fn check_sha(commit: &str) -> Result<(), String> {
 }
 
 /// `git merge-base --is-ancestor`, whose exit status 1 means no.
-fn is_ancestor(repo: &Path, commit: &str, of: &str) -> Result<bool, String> {
+pub(super) fn is_ancestor(repo: &Path, commit: &str, of: &str) -> Result<bool, String> {
     let out = Command::new("git")
         .args(["merge-base", "--is-ancestor", commit, of])
         .current_dir(repo)

@@ -4,6 +4,8 @@
 #
 # Env:
 #   PR_NUMBER       the PR under review; the branch's PR when empty
+#   TRUSTED_REVIEW_BOTS  comma-separated bot logins whose reviews are trusted. Without it the
+#                   reviews of the reviewer app are not seen.
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array. quick-fix-pr doesn't pass it: its
 #                   gate has its own prompt, and approving it accepts nothing.
 #
@@ -97,23 +99,20 @@ if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
 fi
 
 OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
-REVIEWS='[]'
 COMMENTS='[]'
 if [ -n "${OWNER_REPO}" ]; then
   # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
   # Folded review comments stay in the list, so the one before the re-review is still there.
-  REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}") || REVIEWS='[]'
+  posted_reviews "${OWNER_REPO}" "${PR_NUMBER}" || POSTED=""
   COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.' 2>/dev/null) || COMMENTS='[]'
 fi
 
-# Conductor reviews, oldest first. The re-review is the last; pushback was
+# The conductor reviews by trusted authors, newest first. The re-review is the first; pushback was
 # posted after the one before it.
-CONDUCTOR=$(echo "${REVIEWS}" | jq -c '
-  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))]
-  | sort_by(.submitted_at)' 2>/dev/null) || CONDUCTOR='[]'
-REVIEW_URL=$(echo "${CONDUCTOR}" | jq -r 'last | .html_url // empty' 2>/dev/null || true)
-REVIEW_URLS=$(echo "${CONDUCTOR}" | jq -c 'map({key: (.id | tostring), value: (.html_url // "")}) | from_entries' 2>/dev/null) || REVIEW_URLS='{}'
-PREV_AT=$(echo "${CONDUCTOR}" | jq -r 'if length > 1 then .[-2].submitted_at else "" end' 2>/dev/null || true)
+[ -n "${POSTED:-}" ] || POSTED='{"reviews": []}'
+REVIEW_URL=$(jq -r '.reviews[0].url // empty' <<< "${POSTED}" 2>/dev/null || true)
+REVIEW_URLS=$(jq -c '.reviews | map({key: (.id | tostring), value: (.url // "")}) | from_entries' <<< "${POSTED}" 2>/dev/null) || REVIEW_URLS='{}'
+PREV_AT=$(jq -r '.reviews[1].posted_at // ""' <<< "${POSTED}" 2>/dev/null || true)
 
 DISPUTED=$(echo "${COMMENTS}" | jq -r --arg since "${PREV_AT}" '
   [.[] | select((.body // "") | startswith("[Pushback on "))

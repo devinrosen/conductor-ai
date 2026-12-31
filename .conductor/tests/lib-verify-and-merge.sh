@@ -69,6 +69,8 @@
 # They are read-only, so a case that writes through its link fails instead of changing the stub of
 # the cases after it.
 SHARED_STUBS=$(scratch_dir)
+# The conductor the stub conductors pass the reading of the posted reviews to.
+export REAL_CONDUCTOR="${VERIFY_CONFIG_CONDUCTOR:-}"
 write_shared_stubs() {
   cat > "$SHARED_STUBS/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -236,6 +238,8 @@ STUB
   cat > "$SHARED_STUBS/so-conductor" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
+# The posted reviews are read by the real conductor (#4125).
+case "$1 $2" in "pipeline posted-reviews" | "pipeline review-scope") exec ${REAL_CONDUCTOR:?} "$@" ;; esac
 echo "$*" >> "$d/conductor.calls"
 case "$1 $2" in
   "pipeline review-acceptance")

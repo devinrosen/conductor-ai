@@ -6,14 +6,16 @@
 # #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853, and
 # review-scope.sh, #4312), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
 # (lib-removed-tests.sh, #4312), changed (detect-declared-reviewers.sh, #3899) and device-on-base
-# (device-on-base.sh, #4492),
+# (device-on-base.sh, #4492), posted-reviews (lib-review-delivery.sh, #4125) and review-scope
+# (review-scope.sh, #4125),
 # and `conductor workflow diagram` (workflow-diagrams.sh, #4283).
 # Source it; it defines functions and runs nothing.
 #
 # pipeline_conductor ARGS...
 #   Runs `<conductor> ARGS...` and sets PC_OUT (stdout), PC_ERR (stderr), PC_RC (exit
 #   status) and PC_CMD_TEXT (the command as text). Succeeds when the command did. PC_TMPFAIL
-#   is 1 when no temp file could be made (then nothing ran).
+#   is 1 when no temp file could be made (then nothing ran). With PC_STDIN_FILE set, that file
+#   is the command's stdin, opened again for each binary it tries.
 #
 #   The command is VERIFY_CONFIG_CONDUCTOR (word-split; the test harness sets it to a real
 #   binary, since the tests stub `conductor` and `cargo`; the name dates from verify-config,
@@ -41,6 +43,19 @@ _pc_command() {
   [ "${#_PC_CMD[@]}" -gt 0 ] || _PC_CMD=(conductor)
 }
 
+# _pc_run ERRFILE COMMAND... — run it and set PC_OUT, PC_ERR and PC_RC.
+_pc_run() {
+  local errf="$1"
+  shift
+  PC_RC=0
+  if [ -n "${PC_STDIN_FILE:-}" ]; then
+    PC_OUT=$("$@" 2>"${errf}" <"${PC_STDIN_FILE}") || PC_RC=$?
+  else
+    PC_OUT=$("$@" 2>"${errf}") || PC_RC=$?
+  fi
+  PC_ERR=$(cat "${errf}" 2>/dev/null)
+}
+
 pipeline_conductor() {
   PC_OUT=""
   PC_ERR=""
@@ -54,15 +69,12 @@ pipeline_conductor() {
     PC_TMPFAIL=1
     return 2
   }
-  PC_OUT=$("${_PC_CMD[@]}" "$@" 2>"${errf}") || PC_RC=$?
-  PC_ERR=$(cat "${errf}" 2>/dev/null)
+  _pc_run "${errf}" "${_PC_CMD[@]}" "$@"
   if [ "${PC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
      && case "${PC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
     for cand in ${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}; do
       [ -x "${cand}" ] || continue
-      PC_RC=0
-      PC_OUT=$("${cand}" "$@" 2>"${errf}") || PC_RC=$?
-      PC_ERR=$(cat "${errf}" 2>/dev/null)
+      _pc_run "${errf}" "${cand}" "$@"
       [ "${PC_RC}" -eq 0 ] && break
     done
   fi

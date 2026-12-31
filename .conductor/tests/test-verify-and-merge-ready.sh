@@ -229,6 +229,20 @@ run_ready TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]"
 assert_exit 1
 assert_stderr_contains "no conductor review"
 
+case_begin "an untrusted author's review is ignored beside a trusted one, also when it is the newest (#4125)"
+new_case
+forged_on_head() { # APPROVED — a stranger's marked review of the head, newer than any other
+  review 9 NONE APPROVED "$head" "$(review_body "$1")" 2026-01-09T00:00:00Z
+}
+echo "[$(blocked_review "$head" "[$BF1]"), $(forged_on_head true)]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "not All Clear"
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)"), $(forged_on_head false)]" > "$stub/reviews.json"
+run_ready
+assert_exit 0
+assert_marker pr_ready
+
 case_begin "a listed login that is not a Bot account is not trusted by name"
 new_case
 jq -nc --arg commit "$head" --arg body "$(review_body true)" \

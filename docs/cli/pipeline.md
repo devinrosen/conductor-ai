@@ -21,6 +21,8 @@ Commands:
   verify-result      Check a verify result against pipeline/verify-result.schema.json, for a repo's override of the verify script (#4114)
   changed            Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899)
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
+  posted-reviews     Read the conductor reviews of a PR from what `gh` returned, and print them as one line of JSON (#4125)
+  review-scope       Decide what the next review of a PR covers, or that an earlier one can be reused, and print it as one line of JSON (#4125)
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
@@ -514,6 +516,86 @@ Options:
           - json: One line of JSON, the step's FLOW_OUTPUT
 
           [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline posted-reviews
+
+```text
+Read the conductor reviews of a PR from what `gh` returned, and print them as one line of JSON (#4125).
+
+Stdin is the PR's reviews as the REST API returns them (`--delivery review`), or its issue comments as GraphQL nodes with `databaseId`, `isMinimized`, `createdAt`, `url`, `body`, `authorAssociation` and `author { login __typename }` (`--delivery comment`): JSON arrays, objects or both. Empty input is a PR without reviews. Calls no GitHub, and reads no database and no conductor config.
+
+Prints `newest_id`, `standing_id` (the newest that isn't dismissed), `ignored_untrusted` (posts with the review marker by an author who isn't trusted) and `reviews`, newest first: `id`, `url`, `commit`, `state` (approved, changes_requested, commented, or dismissed, also for a folded comment), `author`, `posted_at` and `data`. `data.kind` is readable (with the verdict, scope and findings), missing, or unreadable (with a `message`).
+
+A trusted author is an OWNER, MEMBER or COLLABORATOR, or a bot `--trusted-bots` names.
+
+Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2 for a wrong call.
+
+Usage: conductor pipeline posted-reviews [OPTIONS] --delivery <DELIVERY>
+
+Options:
+      --delivery <DELIVERY>
+          What stdin holds: the repo's `[review] delivery`
+
+          Possible values:
+          - review:  Formal PR reviews (REST)
+          - comment: Issue comments with the review marker (GraphQL nodes)
+
+      --trusted-bots <LOGINS>
+          The logins of the bots whose reviews count, with their `[bot]` suffix, separated by commas
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline review-scope
+
+```text
+Decide what the next review of a PR covers, or that an earlier one can be reused, and print it as one line of JSON (#4125).
+
+`full`, and `incremental` with a commit in `--since`, are taken as they are. `resolution`, the review after a base conflict was resolved, covers the PR's files that changed since `--since`. `auto`, and `incremental` without a usable commit, choose from `--reviews`: the commits since the last review, or the whole PR.
+
+Prints `next` (`kind`: full; incremental, with `since` and `paths`; or reuse, with `review_id` and that review's `scope`) and `reason` (`code` and `text`). `paths` is null for no limit. The codes: requested, first_review, new_commits, history_rewritten, head_already_reviewed, forced, review_dismissed, no_review_data, tests_accepted, resolution and reviews_unreadable.
+
+Reads the git history of the current directory. Calls no GitHub, and reads no database and no conductor config.
+
+Exit status: 0 for any answer, 1 when a file or the git history can't be read (the reason on stderr), 2 for a wrong call.
+
+Usage: conductor pipeline review-scope [OPTIONS] --requested <REQUESTED>
+
+Options:
+      --requested <REQUESTED>
+          The scope the review is asked for with
+
+          Possible values:
+          - auto:        The commits since the last review
+          - full:        The whole PR
+          - incremental: The commits since `--since`
+          - resolution:  The PR's files that changed since `--since`, after a base conflict was resolved
+
+      --since <SHA>
+          The commit an incremental or resolution review starts after
+
+      --paths <JSON>
+          The files an incremental review is limited to, as a JSON array (`[]`: no limit)
+
+      --base <BRANCH>
+          The PR's base branch, for a resolution review
+
+      --reviews <FILE>
+          The PR's reviews: the output of `pipeline posted-reviews`. Without it they count as unreadable
+
+      --acceptance <FILE>
+          Whether a person accepted the last review's findings: the output of `pipeline review-acceptance`
+
+      --force
+          Review the whole PR again when the last review covers HEAD
+
+      --allow-reuse
+          Allow the last review to be reused when it covers HEAD
 
   -h, --help
           Print help (see a summary with '-h')

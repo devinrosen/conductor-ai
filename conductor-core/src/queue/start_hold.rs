@@ -22,14 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use super::check::NOT_READY_PREFIX;
 use crate::error::{ConductorError, Result};
-use crate::github::IssueStartFacts;
+use crate::github::{IssueStartFacts, TRUSTED_ASSOCIATIONS};
 use crate::repo::Repo;
 
 /// The label of a ticket nobody has read yet. Made by hand in each repo that uses it.
 pub const NEEDS_TRIAGE_LABEL: &str = "needs-triage";
-
-/// GitHub's `author_association`s whose issues start without a person's approval.
-pub const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 
 /// What an agent is told when it may not start a ticket held for its label.
 pub const AGENT_REFUSAL_TRIAGE: &str = "the label needs-triage has to be taken off first";

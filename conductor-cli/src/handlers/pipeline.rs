@@ -7,8 +7,8 @@ use rusqlite::Connection;
 
 use crate::commands::{
     ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
-    RemovedTestsFormat, ReviewStateFormat, SchemaFileArg, VerifyConfigFormat, VerifyPlanFormat,
-    VerifyResultAction, VerifyStageArg,
+    RemovedTestsFormat, ReviewDeliveryArg, ReviewStateFormat, SchemaFileArg, VerifyConfigFormat,
+    VerifyPlanFormat, VerifyResultAction, VerifyStageArg,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.
@@ -143,6 +143,31 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             warnings_block,
             format,
         } => handle_review_state(input.as_deref(), warnings_block, format),
+        PipelineCommands::PostedReviews {
+            delivery,
+            trusted_bots,
+        } => handle_posted_reviews(delivery, &trusted_bots),
+        PipelineCommands::ReviewScope {
+            requested,
+            since,
+            paths,
+            base,
+            reviews,
+            acceptance,
+            force,
+            allow_reuse,
+        } => handle_review_scope(
+            &pipeline::ScopeRequest {
+                requested: requested.into(),
+                since,
+                paths,
+                base,
+                force,
+                allow_reuse,
+            },
+            reviews.as_deref(),
+            acceptance.as_deref(),
+        ),
         PipelineCommands::HookContext {
             input,
             pr_number,
@@ -1441,6 +1466,64 @@ pub fn handle_review_state(
             Ok(1)
         }
     }
+}
+
+/// Print the PR's conductor reviews, read from what `gh` returned on stdin (#4125). Exit 1, with
+/// the reason on stderr, when that can't be read.
+pub fn handle_posted_reviews(delivery: ReviewDeliveryArg, trusted_bots: &str) -> Result<i32> {
+    let bots: Vec<String> = trusted_bots
+        .split(',')
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut input = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)
+        .context("could not read stdin")?;
+    match pipeline::read_posted_reviews(delivery.into(), &bots, &String::from_utf8_lossy(&input)) {
+        Ok(reviews) => {
+            println!("{}", reviews.to_json());
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(1)
+        }
+    }
+}
+
+/// Print what the next review covers (#4125), with git's history in the current directory. Exit
+/// 1, with the reason on stderr, when a file or the history can't be read.
+pub fn handle_review_scope(
+    request: &pipeline::ScopeRequest,
+    reviews: Option<&Path>,
+    acceptance: Option<&Path>,
+) -> Result<i32> {
+    let reviews: Option<pipeline::PostedReviews> = reviews.map(read_json_file).transpose()?;
+    let acceptance: Option<pipeline::Acceptance> = acceptance.map(read_json_file).transpose()?;
+    let history = pipeline::GitHistory {
+        repo: Path::new("."),
+    };
+    match pipeline::decide_review_scope(request, reviews.as_ref(), acceptance.as_ref(), &history) {
+        Ok(answer) => {
+            if let Some(note) = &answer.note {
+                eprintln!("{note}");
+            }
+            println!("{}", answer.to_json());
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(1)
+        }
+    }
+}
+
+/// The JSON value in `file`.
+fn read_json_file<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("could not read {}", file.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("could not read {}", file.display()))
 }
 
 /// Print the hook caller values (#3707). Always exit 0: a value that can't be read empties
