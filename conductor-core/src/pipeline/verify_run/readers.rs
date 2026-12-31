@@ -710,10 +710,7 @@ pub fn read_failure(kind: ReaderKind, path: &Path) -> Reading {
 
 /// [`read_failure`] on the log `open` gives, which it calls once (#4695): one pass feeds every
 /// reader `kind` can reach, its fallbacks included, and then the reading is picked from them.
-fn read_failure_from<R: BufRead>(
-    kind: ReaderKind,
-    mut open: impl FnMut() -> Option<R>,
-) -> Reading {
+fn read_failure_from<R: BufRead>(kind: ReaderKind, mut open: impl FnMut() -> Option<R>) -> Reading {
     // exit-code's readers, which every kind can fall back to.
     let mut runner = RunnerTests::default();
     let mut nextest = NextestFailing::default();
