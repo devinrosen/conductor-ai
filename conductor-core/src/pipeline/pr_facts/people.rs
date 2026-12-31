@@ -192,7 +192,8 @@ impl Asked<'_> {
         }
         // The removed and flipped tests' names tell two tests in one file apart.
         let tests = history.gone_tests().unwrap_or_else(|_| {
-            let note = "could not list the PR's removed tests; an earlier acceptance is named only \
+            let note =
+                "could not list the PR's removed tests; an earlier acceptance is named only \
                         for an identical finding.";
             notes.push(note.to_string());
             Vec::new()

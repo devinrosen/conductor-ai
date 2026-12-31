@@ -508,7 +508,9 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         });
     let signed_off_sha = input.signed_off_sha.as_deref().filter(|c| !c.is_empty());
     let gate_sign_off = signed_off_sha.map(|commit| {
-        let covers = history.clone().and_then(|h| h.since(SIGN_OFF, Some(commit)));
+        let covers = history
+            .clone()
+            .and_then(|h| h.since(SIGN_OFF, Some(commit)));
         GateSignOff {
             commit: commit.to_string(),
             covers_head: gaps.known("gate_sign_off.covers_head", covers.map(CoversHead::from)),
@@ -554,13 +556,19 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
     let withheld = review
         .as_ref()
         .is_some_and(|r| r.approval_withheld.is_some())
-        || pipeline_files.as_ref().is_some_and(|files| !files.is_empty());
+        || pipeline_files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty());
     let request = &input.request;
     // Only a gate that is still to come asks again.
     let gate_asks = request.ask_sign_off && !request.after_gate && !request.dry_run;
     let approved = request.signed_off || github_approval.is_some();
     if let (true, Some(pr), Some(_)) = (withheld && gate_asks && !approved, &pr, asked.run_id) {
-        notes.push(sign_off_note(pr, sign_off.as_ref(), sign_off_gap.as_deref()));
+        notes.push(sign_off_note(
+            pr,
+            sign_off.as_ref(),
+            sign_off_gap.as_deref(),
+        ));
     }
     Collected {
         facts: PrFacts {

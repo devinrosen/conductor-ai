@@ -1597,8 +1597,8 @@ fn handle_pr_ready_check(
     rules_exit: i32,
 ) -> Result<i32> {
     let facts: pipeline::PrFacts = read_json_file(facts)?;
-    let stdout =
-        std::fs::read(decision).with_context(|| format!("could not read {}", decision.display()))?;
+    let stdout = std::fs::read(decision)
+        .with_context(|| format!("could not read {}", decision.display()))?;
     // The same folder can have two names, as /tmp does on macOS.
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let base_scripts = std::env::var_os("CONDUCTOR_PIPELINE_BASE")

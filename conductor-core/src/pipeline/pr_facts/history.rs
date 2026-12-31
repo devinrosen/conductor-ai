@@ -438,8 +438,7 @@ impl<'a> History<'a> {
                 CoversHead::Exact | CoversHead::PlainBaseMerges => None,
                 CoversHead::HandChangedBaseMerges { .. } => {
                     let merge = since.pipeline_merge.as_ref()?;
-                    let files: Vec<&str> =
-                        merge.files.iter().take(5).map(String::as_str).collect();
+                    let files: Vec<&str> = merge.files.iter().take(5).map(String::as_str).collect();
                     Some(format!(
                         "the merge of {base} ({}) changed review-pipeline files by hand ({}), \
                          which the sign-off for {signed} doesn't cover",

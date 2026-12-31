@@ -148,9 +148,7 @@ fn a_head_without_a_trusted_review_is_never_ready() {
 #[test]
 fn a_persons_recorded_answer_for_the_head_stands_in_for_the_review() {
     let new = json!({"kind": "new_commits", "count": 1, "pipeline_files": []});
-    let answer = |covers: &Value| {
-        json!({"by": "devin", "at": "", "commit": HEAD, "covers_head": covers, "run_id": "r"})
-    };
+    let answer = |covers: &Value| json!({"by": "devin", "at": "", "commit": HEAD, "covers_head": covers, "run_id": "r"});
     for field in ["/acceptance", "/sign_off", "/gate_sign_off"] {
         let with = |covers: Value| {
             codes(&[
@@ -199,12 +197,8 @@ fn a_change_of_the_review_pipeline_nobody_approved_is_never_ready() {
         assert_eq!(codes(&[review]), refused);
     }
 
-    let signed = |covers: Value| {
-        json!({"by": "devin", "at": "", "commit": OTHER, "covers_head": covers, "run_id": "r"})
-    };
-    let by_hand = |pipeline: Value| {
-        json!({"kind": "hand_changed_base_merges", "files": ["a"], "pipeline_files": pipeline})
-    };
+    let signed = |covers: Value| json!({"by": "devin", "at": "", "commit": OTHER, "covers_head": covers, "run_id": "r"});
+    let by_hand = |pipeline: Value| json!({"kind": "hand_changed_base_merges", "files": ["a"], "pipeline_files": pipeline});
     let mut approvals = vec![
         ("/github_approval", json!({"by": null})),
         ("/request/signed_off", json!(true)),
@@ -325,7 +319,8 @@ fn any_other_decision_passes_unchanged() {
         assert_eq!(serde_json::to_value(&checked.decision).unwrap(), decision);
     }
     // null is the same as a field that is left out.
-    let covered = r#"{"decision":"bring_in_base","reasons":[{"rule":"a","text":"b"}],"review":null}"#;
+    let covered =
+        r#"{"decision":"bring_in_base","reasons":[{"rule":"a","text":"b"}],"review":null}"#;
     assert_eq!(check(&draft, &run(covered)).floor, []);
 }
 
@@ -388,21 +383,69 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
         ("/decision", json!("merge"), "`decision` must be one of"),
         ("/decision", json!(null), "`decision` must be one of"),
         ("/reasons", json!("b"), "`reasons` must be a list"),
-        ("/reasons", json!([]), "`reasons` must be a list with at least one"),
+        (
+            "/reasons",
+            json!([]),
+            "`reasons` must be a list with at least one",
+        ),
         ("/reasons/0", json!("b"), "`reasons[0]` must be an object"),
-        ("/reasons/0", json!({"text": "b"}), "`reasons[0].rule` is missing"),
-        ("/reasons/0/rule", json!(1), "`reasons[0].rule` must be a string"),
-        ("/reasons/0/text", json!(" "), "`reasons[0].text` must be a string"),
+        (
+            "/reasons/0",
+            json!({"text": "b"}),
+            "`reasons[0].rule` is missing",
+        ),
+        (
+            "/reasons/0/rule",
+            json!(1),
+            "`reasons[0].rule` must be a string",
+        ),
+        (
+            "/reasons/0/text",
+            json!(" "),
+            "`reasons[0].text` must be a string",
+        ),
         ("/ask", json!({}), "`ask` must be a list"),
         ("/ask/0/kind", json!("x"), "`ask[0].kind` must be one of"),
-        ("/ask/0/files", json!([1]), "`ask[0].files[0]` must be a string"),
-        ("/ask/1/finding/line", json!("1"), "`ask[1].finding.line` must be a whole number"),
-        ("/ask/1/finding/file", json!(""), "`ask[1].finding.file` must be a string"),
-        ("/ask/1/earlier/file_changed", json!("true"), "`ask[1].earlier.file_changed` must be"),
-        ("/review", json!(null), "`review` is missing, which `review_again` needs"),
-        ("/review/kind", json!("quick"), "`review.kind` must be one of"),
-        ("/review/since", json!("2222222"), "`review.since` must be a commit"),
-        ("/review/since", json!(null), "`review.since` must be a commit"),
+        (
+            "/ask/0/files",
+            json!([1]),
+            "`ask[0].files[0]` must be a string",
+        ),
+        (
+            "/ask/1/finding/line",
+            json!("1"),
+            "`ask[1].finding.line` must be a whole number",
+        ),
+        (
+            "/ask/1/finding/file",
+            json!(""),
+            "`ask[1].finding.file` must be a string",
+        ),
+        (
+            "/ask/1/earlier/file_changed",
+            json!("true"),
+            "`ask[1].earlier.file_changed` must be",
+        ),
+        (
+            "/review",
+            json!(null),
+            "`review` is missing, which `review_again` needs",
+        ),
+        (
+            "/review/kind",
+            json!("quick"),
+            "`review.kind` must be one of",
+        ),
+        (
+            "/review/since",
+            json!("2222222"),
+            "`review.since` must be a commit",
+        ),
+        (
+            "/review/since",
+            json!(null),
+            "`review.since` must be a commit",
+        ),
         ("/review/kind", json!("full"), "`review.since` must be null"),
     ] {
         let mut answer = whole.clone();
@@ -415,7 +458,10 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
     let mut extra = whole.clone();
     extra["reasons"][0]["because"] = json!("c");
     let (_, message) = refusal(&run(&extra.to_string()));
-    assert!(message.contains("`reasons[0].because` is no field"), "{message}");
+    assert!(
+        message.contains("`reasons[0].because` is no field"),
+        "{message}"
+    );
 }
 
 #[test]

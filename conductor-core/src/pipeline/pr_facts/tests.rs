@@ -823,7 +823,8 @@ fn a_pattern_that_is_no_regex_names_the_facts_that_need_it() {
 /// The rules tell these messages apart by how they start, so both must have the same words.
 #[test]
 fn the_rules_know_how_each_message_starts() {
-    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/pr-ready-rules.py");
+    let rules =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/pr-ready-rules.py");
     let rules = std::fs::read_to_string(rules).unwrap();
     let not_checkable = format!("the {LAST_REVIEW}");
     for start in [
@@ -1148,7 +1149,8 @@ fn an_acceptance_counts_once_posted_with_what_it_covers() {
     let blocked = content(false, vec![shown_finding()]);
     let facts = repo.asked(&Database::Open(&conn), &reviewed, &blocked);
     assert_eq!((facts.acceptance, facts.unreadable), (None, vec![]));
-    let gap = "the acceptance at the review stop is not posted on the PR; resume its iterate-pr run";
+    let gap =
+        "the acceptance at the review stop is not posted on the PR; resume its iterate-pr run";
     assert_eq!(facts.acceptance_gap.as_deref(), Some(gap));
 
     post_acceptance(&conn);
@@ -1245,8 +1247,10 @@ fn a_gap_says_why_nobody_can_have_accepted() {
         gap(&|_| {}, &open),
         "no review stop was approved for PR #7 at this commit"
     );
-    assert!(gap(&|input| input.run_id = Some("other".to_string()), &open)
-        .starts_with("the run that asks is not in the database"));
+    assert!(
+        gap(&|input| input.run_id = Some("other".to_string()), &open)
+            .starts_with("the run that asks is not in the database")
+    );
     assert_eq!(
         gap(&|_| {}, &Database::Missing),
         "there is no conductor database"
@@ -1316,7 +1320,10 @@ fn a_note_says_whether_the_gate_asks_about_the_pipeline_again() {
     let asks = |why: &str| {
         let head = repo.head();
         let start = "no earlier sign-off of the review-pipeline changes covers head";
-        format!("{start} {} ({why}); the gate asks about them.", short(&head))
+        format!(
+            "{start} {} ({why}); the gate asks about them.",
+            short(&head)
+        )
     };
     let not_asked = "no earlier prepare-merge run asked about the withheld review of this PR";
     assert_eq!(sign_off_notes(&repo, &db, &|_| {}), [asks(not_asked)]);
@@ -1379,10 +1386,7 @@ fn a_sign_off_at_this_runs_gate_has_what_it_covers() {
         })
     );
     input.signed_off_sha = Some("a".repeat(40));
-    assert_eq!(
-        names_of(&repo.facts(&input)),
-        ["gate_sign_off.covers_head"]
-    );
+    assert_eq!(names_of(&repo.facts(&input)), ["gate_sign_off.covers_head"]);
 }
 
 #[test]
