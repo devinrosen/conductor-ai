@@ -45,7 +45,7 @@ pub use runkon_notify::HookRunner;
 pub use runs::*;
 pub use server_key::fire_server_key_created;
 pub use session_idle::*;
-pub use sources::{EffectiveHook, HookSource, NotifyHooks};
+pub use sources::{EffectiveHook, HookSource, NotifyHooks, NotifyHooksExt};
 pub use transitions::*;
 pub use worktree::*;
 

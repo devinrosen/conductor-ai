@@ -26,7 +26,7 @@ const MIGRATION_STEPS: MigrationSteps = MigrationSteps {
 ///
 /// A debug build refuses, before migrating anything, the default database of the user's home
 /// when a schema in it is older than the build's, unless `CONDUCTOR_ALLOW_DEV_MIGRATION=1` is set
-/// (#4601, [`dev_guard`]).
+/// (#4601, `dev_guard` in conductor-base).
 pub fn open_database(path: &Path) -> Result<Connection> {
     db_base::open_database(path, MIGRATION_STEPS)
 }
@@ -64,32 +64,6 @@ pub fn open_database_compat_with_busy_timeout(
     db_base::open_database_compat_with_busy_timeout(path, busy_timeout, MIGRATION_STEPS)
 }
 
-/// [`open_database`] with the given settings of the debug build's guard.
-#[cfg(test)]
-pub(crate) fn open_database_with(
-    path: &Path,
-    guard: &dev_guard::GuardSettings,
-) -> Result<Connection> {
-    db_base::open_database_with(path, guard, MIGRATION_STEPS)
-}
-
-/// [`open_database_compat`] with the given settings, those of the debug build's guard included.
-#[cfg(test)]
-pub(crate) fn open_compat_with(
-    path: &Path,
-    busy_timeout: Duration,
-    skip_close_checkpoint: bool,
-    guard: &dev_guard::GuardSettings,
-) -> Result<Connection> {
-    db_base::open_compat_with(
-        path,
-        busy_timeout,
-        skip_close_checkpoint,
-        guard,
-        MIGRATION_STEPS,
-    )
-}
-
 /// [`crate::db_base::migrations`], run with the two functions.
 pub mod migrations {
     use rusqlite::Connection;
@@ -109,22 +83,6 @@ pub mod migrations {
     /// [`crate::db_base::migrations::run_compat`].
     pub fn run_compat(conn: &Connection) -> Result<()> {
         base::run_compat(conn, MIGRATION_STEPS)
-    }
-
-    /// Conductor's own migrations with the given runkon-flow step and later migrations.
-    #[cfg(test)]
-    pub(crate) fn run_own_with(
-        conn: &Connection,
-        flow: &FlowStep,
-        later: &[LaterMigration],
-    ) -> Result<()> {
-        base::run_own_with(conn, flow, later, MIGRATION_STEPS)
-    }
-
-    /// The migrations up to 106.
-    #[cfg(test)]
-    pub(crate) fn run_to_106(conn: &Connection) -> Result<()> {
-        base::run_to_106(conn, MIGRATION_STEPS)
     }
 }
 

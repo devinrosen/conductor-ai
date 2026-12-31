@@ -54,6 +54,7 @@ STUB
 chmod +x "$BIN/gh" "$BIN/cargo"
 
 NAMES='cargo build --workspace
+cargo clippy -p conductor-base
 cargo clippy -p conductor-core
 cargo clippy -p conductor-cli
 cargo clippy -p conductor-tui
@@ -150,7 +151,7 @@ assert_exit 0
 assert_eq "$LIST" "$(cat "$STUB_DIR/local")" "local commands"
 assert_context_contains "build: CI (Job cargo build --workspace: https://ci/job/cargo-build---workspace)"
 assert_context_contains "workspace tests: all 3 in CI (CI: https://ci/run/5)"
-assert_context_contains "clippy: CI (Job cargo clippy -p conductor-core: "
+assert_context_contains "clippy: CI (Job cargo clippy -p conductor-base: "
 assert_context_contains "format: CI (Job cargo fmt: "
 assert_context_contains "Pipeline Scripts: CI (Job pipeline script tests: "
 assert_context_contains "Pipeline Base: CI (Job pipeline base tests: "
@@ -193,7 +194,7 @@ while :; do
     NAMES="$NAMES$name"$'\n'
   done <<< "$missing"
 done
-assert_eq 8 "$asked" "names asked for"
+assert_eq 9 "$asked" "names asked for"
 NAMES="$saved"
 
 # ---------------------------------------------------------------- the tests

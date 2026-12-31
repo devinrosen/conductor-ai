@@ -1,5 +1,5 @@
-//! A registered repo as conductor reads it (#4708). A plain type: [`crate::repo::RepoManager`]
-//! reads and writes it, and [`crate::repo`] re-exports it.
+//! A registered repo as conductor reads it (#4708). A plain type: `conductor_core::repo::RepoManager`
+//! reads and writes it, and `conductor_core::repo` re-exports it.
 
 use serde::{Deserialize, Serialize};
 

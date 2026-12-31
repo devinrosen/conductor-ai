@@ -24,24 +24,6 @@ pub(super) use item_providers::{
 };
 pub(super) use script_env::ConductorScriptEnvProvider;
 
-/// Convert `ConductorError` to `EngineError`, preserving the cancellation
-/// signal: `WorkflowCancelled` maps to `Cancelled`, all other errors to
-/// `Workflow`.  Centralising this avoids the special-case match being
-/// copy-pasted at every `map_err` site.
-impl From<ConductorError> for EngineError {
-    fn from(e: ConductorError) -> Self {
-        match e {
-            ConductorError::WorkflowCancelled => EngineError::Cancelled(
-                runkon_flow::cancellation_reason::CancellationReason::UserRequested(None),
-            ),
-            ConductorError::WorkflowLeaseLost => EngineError::Cancelled(
-                runkon_flow::cancellation_reason::CancellationReason::LeaseLost,
-            ),
-            other => EngineError::Workflow(other.to_string()),
-        }
-    }
-}
-
 /// Wraps conductor-core's `ClaudeAgentExecutor` behind the runkon-flow
 /// `ActionExecutor` trait.
 pub(super) fn bridge_lock_err(e: impl std::fmt::Display) -> EngineError {

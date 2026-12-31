@@ -2863,7 +2863,7 @@ The crate directories always come from `cargo metadata`, so a crate whose direct
 name still maps its changed files; `crates` only picks which members are checked (a name that
 isn't a member is an error). If `cargo metadata` fails, a configured `crates` list falls back
 to directory = name with a warning, and with no list verify fails closed. conductor-ai's
-`verify.toml` reproduces its own behaviour: its four crates,
+`verify.toml` reproduces its own behaviour: its five crates,
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
 and the `.conductor/`, `pipeline/` and `.config/` path mappings.
 
@@ -2880,7 +2880,7 @@ workspace. Every crate listed must be a checked crate: a non-member, or a member
 leaves out, is an error naming the file and the crate. The cost is those crates' tests on every
 matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-core` and
 `conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR, and `.config/`, whose
-`nextest.toml` limits every test's time, to all four crates. Without the table,
+`nextest.toml` limits every test's time, to all five crates. Without the table,
 crate selection is unchanged.
 
 `[path_tests]` (#4204, conductor 0.39.0 or later) is the narrower form: a path maps to a
@@ -4156,7 +4156,7 @@ in [docs/releasing.md](../docs/releasing.md).
 ## Known gaps
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` looks for
-`conductor-core/src/db_base/migrations.rs` and, when it is there, compares the schema versions of the
+`conductor-base/src/db_base/migrations.rs` (or its place in an older checkout, in `conductor-core`) and, when it is there, compares the schema versions of the
 branch's build with the database's (elsewhere it runs no conductor and uses the real home). A repo without a `Cargo.toml` sets
 `[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
 `fmt-fix.sh` (#3625).

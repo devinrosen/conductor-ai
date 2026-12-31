@@ -1,5 +1,5 @@
 //! What a ticket source hands to the ticket sync (#4708): plain types, which `github` and
-//! `github_deps` fill and [`crate::tickets::TicketSyncer`] stores. [`crate::tickets`] re-exports
+//! `github_deps` fill and `conductor_core::tickets::TicketSyncer` stores. `conductor_core::tickets` re-exports
 //! them.
 
 use crate::error::{ConductorError, Result};
@@ -85,7 +85,7 @@ impl ClosedAs {
     }
 }
 
-pub(crate) const VALID_TICKET_STATES: &[&str] = &["open", "in_progress", "closed"];
+pub const VALID_TICKET_STATES: &[&str] = &["open", "in_progress", "closed"];
 
 impl TicketInput {
     /// Validate this ticket input, returning an error if any field is invalid.
@@ -99,7 +99,7 @@ impl TicketInput {
         Ok(())
     }
 
-    pub(crate) fn labels_json(&self) -> String {
+    pub fn labels_json(&self) -> String {
         serde_json::to_string(&self.labels).unwrap_or_else(|_| "[]".to_string())
     }
 }

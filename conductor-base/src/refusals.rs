@@ -1,6 +1,6 @@
 //! The refusals a [`ConductorError`](crate::error::ConductorError) holds (#4708): plain types that
 //! say why something was refused, and what a person reads then. The modules that refuse make them
-//! and re-export them: [`crate::queue`], [`crate::workflow`] and [`crate::usage`].
+//! and re-export them: `conductor_core::queue`, `conductor_core::workflow` and `conductor_core::usage`.
 
 use std::fmt;
 
@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Parse an RFC 3339 timestamp; `None` when it doesn't parse.
-pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))

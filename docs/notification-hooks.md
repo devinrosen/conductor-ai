@@ -1,6 +1,6 @@
 # Notification Hooks — Architecture Reference
 
-> Source files: `conductor-core/src/notify_catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`, `conductor-core/src/notify/pending.rs`, `conductor-core/src/notify/server_key.rs`
+> Source files: `conductor-base/src/notify_catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`, `conductor-core/src/notify/pending.rs`, `conductor-core/src/notify/server_key.rs`
 
 This document covers the full conductor notification system: every event type and what fires it, which binaries participate, the dispatch pipeline from event construction to hook execution, filter resolution logic, and the DB table involved.
 
@@ -69,7 +69,7 @@ flowchart TD
     end
 ```
 
-The `EVENTS` registry in `conductor-core/src/notify_catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. `workflow_run.cost_spike`, `workflow_run.duration_spike` and `gate.pending_too_long` need a threshold field on the hook.
+The `EVENTS` registry in `conductor-base/src/notify_catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. `workflow_run.cost_spike`, `workflow_run.duration_spike` and `gate.pending_too_long` need a threshold field on the hook.
 
 A run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.failed`. That is a run with status `stopped` (#3747): a script that exited non-zero with a final `FLOW_STOP: <reason>` stderr line, a workflow's `stop "reason"` statement, or a `call workflow` child that stopped; the reason is the run's error. A `failed` run that stopped the older way still maps to it too (#3611): a script of a pipeline base older than 0.28.0 that wrote a final `conductor-stop: <reason>` line, or a gate a person rejected. It is gated by the same failure setting, but a hook that lists only `workflow_run.failed` doesn't see it; list `workflow_run.stopped` too, or use `workflow_run.*`.
 

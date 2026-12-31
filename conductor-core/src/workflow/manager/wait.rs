@@ -40,6 +40,7 @@ use rusqlite::{named_params, Connection};
 use serde::Serialize;
 
 use crate::error::{ConductorError, Result};
+use crate::workflow::gate_refusal::open_gate_of_step;
 use crate::workflow::{ConductorWorkflowRun, OpenGate, WorkflowRunStatus, WorkflowStepStatus};
 
 use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
@@ -1097,7 +1098,7 @@ pub fn open_gates(conn: &Connection, run_id: &str) -> Result<Vec<OpenGate>> {
         return Ok(waiting.into_iter().map(OpenGate::from).collect());
     }
     Ok(find_waiting_gate(conn, run_id)?
-        .map(OpenGate::from)
+        .map(open_gate_of_step)
         .into_iter()
         .collect())
 }

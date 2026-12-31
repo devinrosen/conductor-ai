@@ -7,6 +7,8 @@
 //! [`RELEASE_ONLY`] names are read by conductor-ai's release alone (`release-ci-checks.sh`,
 //! #4368). verify must not know them, or the merge workflow would skip a check on their word.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_yml::Value;
 
 use super::verify_config::{load_verify_config, VerifyConfig};
@@ -333,4 +335,90 @@ fn the_test_partitions_agree_on_their_count_and_test_waits_for_them() {
     ] {
         assert!(run.contains(check), "{check} in {run}");
     }
+}
+
+/// Each workspace crate with every workspace crate it depends on, directly or through another,
+/// from the `Cargo.toml` files. A crate's folder has its name.
+pub(super) fn workspace_dependencies() -> BTreeMap<String, BTreeSet<String>> {
+    let manifest = |dir: &str| -> toml::Table {
+        let path = format!("{ROOT}/{dir}/Cargo.toml");
+        std::fs::read_to_string(path).unwrap().parse().unwrap()
+    };
+    let members: Vec<String> = manifest(".")["workspace"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap().to_string())
+        .collect();
+    let direct = |krate: &String| -> BTreeSet<String> {
+        let manifest = manifest(krate);
+        ["dependencies", "dev-dependencies", "build-dependencies"]
+            .iter()
+            .filter_map(|table| manifest.get(*table)?.as_table())
+            .flat_map(|table| table.keys())
+            .filter(|name| members.contains(name) && *name != krate)
+            .cloned()
+            .collect()
+    };
+    let mut all: BTreeMap<String, BTreeSet<String>> =
+        members.iter().map(|m| (m.clone(), direct(m))).collect();
+    // As many rounds as crates reach the end of every chain.
+    for _ in &members {
+        let before = all.clone();
+        for dependencies in all.values_mut() {
+            for name in dependencies.clone() {
+                dependencies.extend(before[&name].iter().cloned());
+            }
+        }
+    }
+    all
+}
+
+/// A crate's tests run in CI when its own files change and when those of a workspace crate it
+/// depends on do (#4709): its paths filter and `rust`, which the setup steps wait for, have the
+/// folders of all of them. And the job that builds the tests knows every crate.
+#[test]
+fn a_change_in_a_crate_runs_the_tests_of_the_crates_that_depend_on_it() {
+    let ci: Value = serde_yml::from_str(&ci_yml()).unwrap();
+    let job = |name: &str| ci.get("jobs").and_then(|j| j.get(name)).unwrap().clone();
+    let step = |name: &str, id: &str| {
+        let job = job(name);
+        let steps = job.get("steps").and_then(Value::as_sequence).unwrap();
+        steps.iter().find(|s| text(s, "id") == id).unwrap().clone()
+    };
+    let filter_step = step("changes", "filter");
+    let filters: Value =
+        serde_yml::from_str(text(filter_step.get("with").unwrap(), "filters")).unwrap();
+    let has = |filter: &str, krate: &str| {
+        let paths = filters.get(filter).and_then(Value::as_sequence);
+        let want = format!("{krate}/**");
+        paths.is_some_and(|paths| paths.iter().any(|p| p.as_str() == Some(want.as_str())))
+    };
+    let select = step("test-build", "select");
+    let run = text(&select, "run");
+    let outputs = job("changes").get("outputs").unwrap().clone();
+
+    let crates = workspace_dependencies();
+    assert!(crates["conductor-cli"].contains("conductor-base"));
+    for (krate, dependencies) in &crates {
+        let filter = krate.strip_prefix("conductor-").unwrap();
+        for changed in dependencies.iter().chain([krate]) {
+            assert!(has(filter, changed), "`{filter}` lacks {changed}/**");
+            assert!(has("rust", changed), "`rust` lacks {changed}/**");
+        }
+        assert_eq!(
+            text(&outputs, filter),
+            format!("${{{{ steps.filter.outputs.{filter} }}}}")
+        );
+        let variable = filter.to_uppercase();
+        assert_eq!(
+            text(select.get("env").unwrap(), &variable),
+            format!("${{{{ needs.changes.outputs.{filter} }}}}")
+        );
+        let adds = format!("if [ \"${variable}\" = true ]; then pkgs+=(-p {krate}); fi");
+        assert!(run.contains(&adds), "{adds} in {run}");
+    }
+    // `-p <crate>` is two words.
+    let full = format!("if [ ${{#pkgs[@]}} -eq {} ]", 2 * crates.len());
+    assert!(run.contains(&full), "{full} in {run}");
 }

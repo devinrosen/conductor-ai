@@ -1,3 +1,6 @@
+use runkon_flow::engine_error::EngineError;
+use runkon_ops::OpError;
+use runkon_pool::PoolError;
 use thiserror::Error;
 
 /// Structured data from a failed subprocess invocation.
@@ -216,9 +219,41 @@ macro_rules! from_runkon_store_error {
 from_runkon_store_error!(runkon_queue, QueueError);
 from_runkon_store_error!(runkon_pool, PoolError);
 
+/// A refusal is the caller's to fix, and a failure keeps the store's own error.
+impl From<OpError> for ConductorError {
+    fn from(error: OpError) -> Self {
+        match error {
+            OpError::Refused(refusal) => Self::InvalidInput(refusal.message),
+            OpError::Failed(source) => match source.downcast::<PoolError>() {
+                Ok(source) => (*source).into(),
+                Err(source) => Self::Workflow(source.to_string()),
+            },
+            other => Self::Workflow(other.to_string()),
+        }
+    }
+}
+
 impl From<runkon_stats::StatsError> for ConductorError {
     fn from(err: runkon_stats::StatsError) -> Self {
         Self::Workflow(err.to_string())
+    }
+}
+
+/// Convert `ConductorError` to `EngineError`, preserving the cancellation
+/// signal: `WorkflowCancelled` maps to `Cancelled`, all other errors to
+/// `Workflow`.  Centralising this avoids the special-case match being
+/// copy-pasted at every `map_err` site.
+impl From<ConductorError> for EngineError {
+    fn from(e: ConductorError) -> Self {
+        match e {
+            ConductorError::WorkflowCancelled => EngineError::Cancelled(
+                runkon_flow::cancellation_reason::CancellationReason::UserRequested(None),
+            ),
+            ConductorError::WorkflowLeaseLost => EngineError::Cancelled(
+                runkon_flow::cancellation_reason::CancellationReason::LeaseLost,
+            ),
+            other => EngineError::Workflow(other.to_string()),
+        }
     }
 }
 
@@ -320,12 +355,12 @@ mod tests {
             ConductorError::TicketAlreadyLinked,
             ConductorError::InvalidInput("bad".into()),
             ConductorError::RunNotDismissable("live".into()),
-            ConductorError::QueueRetryRefused(Box::new(crate::queue::RetryRefusal {
-                reason: crate::queue::RetryRefusalReason::NotFailed,
+            ConductorError::QueueRetryRefused(Box::new(crate::refusals::RetryRefusal {
+                reason: crate::refusals::RetryRefusalReason::NotFailed,
                 message: "refused".into(),
             })),
-            ConductorError::QueueRecheckRefused(Box::new(crate::queue::RecheckRefusal {
-                reason: crate::queue::RecheckRefusalReason::Started,
+            ConductorError::QueueRecheckRefused(Box::new(crate::refusals::RecheckRefusal {
+                reason: crate::refusals::RecheckRefusalReason::Started,
                 message: "refused".into(),
             })),
             ConductorError::Git(SubprocessFailure::from_message("git", "err".into())),
@@ -349,27 +384,27 @@ mod tests {
             ConductorError::WorkflowRunAlreadyActive { name: "wf".into() },
             ConductorError::WorkflowRunNotFound { id: "id".into() },
             ConductorError::PathNotAllowed { path: "p".into() },
-            ConductorError::GateAnswerRefused(Box::new(crate::workflow::GateRefusal {
-                reason: crate::workflow::GateRefusalReason::StepIdMissing,
+            ConductorError::GateAnswerRefused(Box::new(crate::refusals::GateRefusal {
+                reason: crate::refusals::GateRefusalReason::StepIdMissing,
                 waiting_gates: vec![],
             })),
             ConductorError::UnknownSourceType("jira".into()),
             ConductorError::Notification("notif".into()),
-            ConductorError::QueueAgentRefused(Box::new(crate::queue::watch::AgentRefusal {
+            ConductorError::QueueAgentRefused(Box::new(crate::refusals::AgentRefusal {
                 action: "queue retry".into(),
                 key: "retry".into(),
                 mode: "off".into(),
-                by: crate::queue::watch::RefusedBy::Mode,
+                by: crate::refusals::RefusedBy::Mode,
                 repo: None,
                 message: "refused".into(),
             })),
-            ConductorError::QueueAnswerRefused(Box::new(crate::queue::AnswerRefusal {
-                reason: crate::queue::AnswerRefusalReason::NotHeld,
+            ConductorError::QueueAnswerRefused(Box::new(crate::refusals::AnswerRefusal {
+                reason: crate::refusals::AnswerRefusalReason::NotHeld,
                 message: "refused".into(),
             })),
-            ConductorError::QueueAnswerUnfinished(Box::new(crate::queue::AnswerUnfinished {
+            ConductorError::QueueAnswerUnfinished(Box::new(crate::refusals::AnswerUnfinished {
                 comment_url: None,
-                failed: crate::queue::AnswerStep::Sync,
+                failed: crate::refusals::AnswerStep::Sync,
                 next: "conductor queue recheck alpha#1".into(),
                 message: "posted".into(),
             })),

@@ -35,7 +35,7 @@ pub(crate) fn build_gh_cmd(args: &[&str], token: Option<&str>) -> Command {
 /// Run `gh` with the given arguments and an optional explicit token.
 /// When `token` is `Some`, the `GH_TOKEN` env var is set so that
 /// `gh` authenticates as that identity (e.g. a GitHub App installation).
-pub(crate) fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Output> {
+pub fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Output> {
     let output = build_gh_cmd(args, token)
         .output()
         .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
@@ -60,7 +60,7 @@ pub(crate) fn run_gh_graphql(query: &str, token: Option<&str>) -> Result<serde_j
 }
 
 /// [`run_gh_graphql`] for at most `limit`: a `gh` that still runs then is killed.
-pub(crate) fn run_gh_graphql_within(
+pub fn run_gh_graphql_within(
     query: &str,
     token: Option<&str>,
     limit: Duration,

@@ -20,6 +20,8 @@ path = "src/bin/gen_config_schemas.rs"
 test = false
 
 [dependencies]
+# The basic modules, which this crate re-exports.
+conductor-base = { path = "../conductor-base" }
 runkon-flow = { version = "0.29.0-alpha", features = ["sqlite", "diagnostics"] }
 runkon-flow-executors = "0.29.0-alpha"
 runkon-runtimes = "0.29.0-alpha"
@@ -37,7 +39,6 @@ runkon-stats = "0.29.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 ulid = "1"
 toml = "0.8"
@@ -62,13 +63,12 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 # The JSON Schemas of pipeline.toml, verify.toml and config.toml (`settings_schema`).
 schemars = "1"
 utoipa = { version = "5", optional = true }
-ctor = { version = "0.8", optional = true }
 # The query plan check (`db::query_plan`) and the recording of the SQL the tests run (`db::record`).
 runkon-sql-check = { version = "0.29.0-alpha", optional = true }
 
 [features]
-test-helpers = ["dep:ctor", "dep:runkon-sql-check", "rusqlite/backup"]
-openapi = ["dep:utoipa", "runkon-flow/utoipa", "runkon-runtimes/utoipa"]
+test-helpers = ["conductor-base/test-helpers", "dep:runkon-sql-check"]
+openapi = ["conductor-base/openapi", "dep:utoipa", "runkon-flow/utoipa", "runkon-runtimes/utoipa"]
 
 [dev-dependencies]
 conductor-core = { path = ".", features = ["test-helpers"] }

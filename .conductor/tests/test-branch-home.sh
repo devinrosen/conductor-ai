@@ -28,14 +28,14 @@ STUB
 chmod +x "$STUB_DIR/conductor"
 export SMOKE_CONDUCTOR="$STUB_DIR/conductor"
 
-# make_checkout VERSION — a scratch checkout whose migrations.rs declares VERSION
-# (no file when VERSION is empty); print its path.
+# make_checkout VERSION [CRATE] — a scratch checkout whose migrations.rs, in CRATE (conductor-base
+# by default), declares VERSION (no file when VERSION is empty); print its path.
 make_checkout() {
-  local d
+  local d crate="${2:-conductor-base}"
   d=$(scratch_dir)
   if [ -n "$1" ]; then
-    mkdir -p "$d/conductor-core/src/db_base"
-    printf 'use x;\n\npub const LATEST_SCHEMA_VERSION: u32 = %s;\n' "$1" > "$d/conductor-core/src/db_base/migrations.rs"
+    mkdir -p "$d/$crate/src/db_base"
+    printf 'use x;\n\npub const LATEST_SCHEMA_VERSION: u32 = %s;\n' "$1" > "$d/$crate/src/db_base/migrations.rs"
   fi
   echo "$d"
 }
@@ -115,9 +115,14 @@ case "$(note)" in *"not a database"*) ;; *) fail "note lacks sqlite3's error: $(
 case_begin "an unparseable migrations.rs is unknown"
 home=$(make_home 89)
 d=$(make_checkout "")
-mkdir -p "$d/conductor-core/src/db_base" && echo "// nothing" > "$d/conductor-core/src/db_base/migrations.rs"
+mkdir -p "$d/conductor-base/src/db_base" && echo "// nothing" > "$d/conductor-base/src/db_base/migrations.rs"
 setup "$home" "$d"
 assert_eq "1|unknown" "$(field 1)|$(field 2)" "rc|mode"
+
+case_begin "a checkout from before conductor-base, with migrations.rs in conductor-core, still gets a copy (#4709)"
+home=$(make_home 89)
+setup "$home" "$(make_checkout 90 conductor-core)"
+assert_eq "0|copy" "$(field 1)|$(field 2)" "rc|mode"
 
 # --- runkon's schemas (#4110) ---------------------------------------------------------
 
