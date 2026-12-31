@@ -278,14 +278,16 @@ impl ConductorError {
     ///   1      = unspecified / anyhow fallthrough
     ///   10-19  = infrastructure (DB, I/O)
     ///   20-29  = user input / entity-not-found errors
-    ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error)
+    ///   30-39  = subprocess / external tool failures (33 = entity state / precondition error,
+    ///            35 = an agent's issue in a repo that doesn't allow them; the command exits 1, so
+    ///            no process returns it)
     ///   40-49  = configuration errors (43 = unknown/invalid config value type)
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
     ///   70-79  = notifications, refusals and partial outcomes of their own (75 = `queue answer`
     ///            refused, 76 = `queue answer` posted its comment but didn't finish, 77 = a
     ///            long-running process's database is gone, [`crate::db_base::DATABASE_GONE_EXIT_CODE`],
-    ///            which no error returns, 78 = an agent's issue in a repo that doesn't allow them)
+    ///            which no error returns)
     ///
     /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
     /// Don't reuse them.
@@ -310,6 +312,7 @@ impl ConductorError {
             Self::TicketSync(_) => 32,
             Self::QueueRecheckRefused(_) => 33,
             Self::Service(_) => 34,
+            Self::AgentIssuesNotAllowed { .. } => 35,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -333,7 +336,6 @@ impl ConductorError {
             Self::QueueAgentRefused(_) => 74,
             Self::QueueAnswerRefused(_) => 75,
             Self::QueueAnswerUnfinished(_) => 76,
-            Self::AgentIssuesNotAllowed { .. } => 78,
         }
     }
 }
