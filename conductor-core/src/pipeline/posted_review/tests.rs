@@ -60,6 +60,7 @@ fn content(approved: bool) -> ReviewContent {
         decided_findings: vec![],
         nonblocking_warnings: vec![],
         unverified_findings: vec![],
+        accepted_findings: vec![],
     }
 }
 
@@ -305,6 +306,7 @@ impl Random {
             decided_findings: self.findings(),
             nonblocking_warnings: self.findings(),
             unverified_findings: self.findings(),
+            accepted_findings: self.findings(),
         }
     }
 }

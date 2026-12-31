@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::accepted_tests::short;
-use super::pr_facts::{Checks, CoversHead, EarlierAcceptance, PrFacts, PrState};
+use super::pr_facts::{Checks, CoversHead, EarlierAcceptance, EndedAcceptance, PrFacts, PrState};
 use super::review_state::model::{prefix_chars, to_jq_json};
 
 /// The rule that a refusal of the floor names.
@@ -101,6 +101,12 @@ pub enum Ask {
         finding: AskedFinding,
         /// The acceptance of a finding about the same test at an earlier commit, only to show.
         earlier: Option<EarlierAcceptance>,
+    },
+    /// The review blocks on a finding a person accepted, and a file it is about changed since.
+    AcceptedFinding {
+        finding: AskedFinding,
+        /// That acceptance, and what changed.
+        earlier: EndedAcceptance,
     },
 }
 
@@ -572,17 +578,23 @@ fn read_reason(at: &At) -> Result<Reason, String> {
 
 fn read_ask(at: &At) -> Result<Ask, String> {
     let object = at.object(&["kind", "files", "finding", "earlier"])?;
-    let kinds = ["pipeline_change", "removed_test"];
-    if object.key("kind").one_of(&kinds, |kind| kind)? == "pipeline_change" {
+    let kinds = ["pipeline_change", "removed_test", "accepted_finding"];
+    let kind = object.key("kind").one_of(&kinds, |kind| kind)?;
+    if kind == "pipeline_change" {
         let object = at.object(&["kind", "files"])?;
         let files = object.key("files").list()?;
         let files: Result<Vec<String>, String> = files.iter().map(At::text).collect();
         return Ok(Ask::PipelineChange { files: files? });
     }
     let object = at.object(&["kind", "finding", "earlier"])?;
+    let finding = read_finding(&object.key("finding"))?;
     let earlier = object.key("earlier");
+    if kind == "accepted_finding" {
+        let earlier = read_ended(&earlier)?;
+        return Ok(Ask::AcceptedFinding { finding, earlier });
+    }
     Ok(Ask::RemovedTest {
-        finding: read_finding(&object.key("finding"))?,
+        finding,
         earlier: if earlier.is_null() {
             None
         } else {
@@ -622,6 +634,30 @@ fn read_earlier(at: &At) -> Result<EarlierAcceptance, String> {
             Some(Value::Bool(changed)) => Some(*changed),
             _ => return changed.wrong("true, false or null"),
         },
+    })
+}
+
+fn read_ended(at: &At) -> Result<EndedAcceptance, String> {
+    let keys = [
+        "commit",
+        "accepted_by",
+        "accepted_at",
+        "changed_files",
+        "diff",
+    ];
+    let object = at.object(&keys)?;
+    let changed = object.key("changed_files");
+    let files = changed.list()?;
+    if files.is_empty() {
+        return changed.wrong("a list with at least one file");
+    }
+    let files: Result<Vec<String>, String> = files.iter().map(At::words).collect();
+    Ok(EndedAcceptance {
+        commit: object.key("commit").words()?,
+        accepted_by: object.key("accepted_by").text()?,
+        accepted_at: object.key("accepted_at").text()?,
+        changed_files: files?,
+        diff: object.key("diff").text()?,
     })
 }
 

@@ -24,6 +24,11 @@
 #                          aggregator treats no test as accepted
 #   accepted_tests_pr      the PR number
 #   reply_acceptances      what this round's replies accept: the record that later reviews read
+#   accepted_findings      the other findings a person accepted at a gate of this PR that still hold
+#                          (#4520): the finding's file, and every file its text names, is the same
+#                          as at the accepted commit. The aggregator lists them and doesn't block on
+#                          them. [] when none holds, when the lists couldn't be made and with a
+#                          conductor before 0.53.0
 # When a reply accepted something, the PR body's `## Removed or changed tests` section is
 # refreshed. Without that, detect-removed-tests already wrote it.
 #
@@ -47,7 +52,8 @@ source "$(lib_path lib-env-value.sh)" || exit 1
 emit() { # CONTEXT PR LISTED STATE_JSON
   jq -c --arg context "$1" --arg pr "$2" --arg listed "$3" \
     '{markers: [], context: $context, accepted_tests: (.accepted_tests // []), open_tests: (.open_tests // []),
-      accepted_tests_listed: $listed, accepted_tests_pr: $pr, reply_acceptances: (.new_acceptances // [])}' <<< "$4" \
+      accepted_tests_listed: $listed, accepted_tests_pr: $pr, reply_acceptances: (.new_acceptances // []),
+      accepted_findings: (.accepted_findings // [])}' <<< "$4" \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -75,7 +81,8 @@ load_accepted_tests --for-run "${WORKFLOW_RUN_ID}" --pr "${PR}" --base "origin/$
 STATE="${ACCEPTED_STATE}"
 
 CONTEXT=$(jq -r '"\(.accepted_tests | length) removed or flipped test(s) accepted by a person, \(.open_tests | length) still need a decision; "
-  + "\(.new_acceptances | length) accepted by a reply since the last review."' <<< "${STATE}")
+  + "\(.new_acceptances | length) accepted by a reply since the last review."
+  + ((.accepted_findings // []) | length | if . == 0 then "" else " \(.) other accepted finding(s) still hold." end)' <<< "${STATE}")
 if [ "$(jq '.new_acceptances | length' <<< "${STATE}")" -gt 0 ]; then
   if [ "${DRY_RUN:-false}" = "true" ]; then
     CONTEXT="${CONTEXT} Dry run: PR body not updated."

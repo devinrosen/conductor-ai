@@ -101,7 +101,9 @@ FINDINGS_JQ_DEFS='
     "**Approve** to accept these findings at commit `\(.review_stop_head[0:7])` and stop iterating. Your answer and note are "
     + "posted on the PR, not sent to the developer. In the queue the PR then goes on to `verify-and-merge`, which "
     + "still checks CI and the acceptance criteria; outside the queue, run `verify-and-merge` yourself. "
-    + "New commits need a review as usual, and a change to the review pipeline still needs its sign-off."
+    + "New commits need a review as usual. It does not block again on a finding you accept here while the finding\u0027s file, "
+    + "and every file it names, stay the same; a finding without a file is accepted at this commit only. "
+    + "A change to the review pipeline still needs its sign-off."
     + (if (.review_stop_sign_offs | length) == 0 then ""
        else " A removed or flipped test you accept here is not asked about again on this PR while it stays removed or flipped." end);
 '

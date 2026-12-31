@@ -5,9 +5,10 @@
 //! `review-stop` stopped the loop, and `human_review`, where a re-review after a triage
 //! pushback still blocked and `pushback-disputed` recorded it (#3865).
 //!
-//! A third one counts only in [`acceptance_for_pr`], [`gate_acceptance_in_run`] and
-//! [`accepted_tests_for_pr`]: `prepare-merge`'s merge gate, also named `human_review`, when
-//! `merge-gate` asked about removed or flipped tests (#4301).
+//! A third one counts only in [`acceptance_for_pr`], [`gate_acceptance_in_run`],
+//! [`accepted_tests_for_pr`] and [`accepted_findings_for_pr`]: `prepare-merge`'s merge gate, also
+//! named `human_review`, when `merge-gate` asked about removed or flipped tests (#4301) or about
+//! findings accepted before (#4520).
 //!
 //! The proof is the gate's own step row, which only conductor writes. Reviews, PR comments and
 //! agent output are text anyone or any agent can write, so nothing here reads them. The queue
@@ -33,7 +34,11 @@
 //! and was posted, and review-pr's `accepted-tests` step, for a person's reply. Whether a record
 //! still holds is `pipeline::accepted_tests`' question.
 //!
-//! The merge gate has a fourth use, in [`withheld_sign_off_for_pr`] (#4649): its answer about a
+//! Any other accepted finding holds while its file, and every file its text names, stays the same
+//! (#4520). [`accepted_findings_for_pr`] reads those records, and for each finding the newest gate
+//! that showed it decides. `pipeline::accepted_findings` compares the files.
+//!
+//! The merge gate has another use, in [`withheld_sign_off_for_pr`] (#4649): its answer about a
 //! withheld review, when `merge-gate` asked a person to sign off a PR that changes the review
 //! pipeline. A later `prepare-merge` run of the same PR reads it, so that a sign-off holds for its
 //! head and the clean base merges after it (the merge check's rules decide that) and isn't asked
@@ -47,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use super::RUN_TREE_CTE;
 use crate::error::{ConductorError, Result};
-use crate::pipeline::{AcceptedTest, AcceptedVia};
+use crate::pipeline::{same_finding, AcceptedTest, AcceptedVia};
 use crate::usage::parse_time;
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
 
@@ -144,6 +149,18 @@ pub struct ReviewAcceptance {
     pub via: AcceptedVia,
     /// Whether the acceptance was posted on the PR. Nothing may act on one that wasn't.
     pub recorded: bool,
+}
+
+/// A person's acceptance of one finding that isn't about a removed or flipped test (#4520).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingAcceptance {
+    #[serde(flatten)]
+    pub finding: AcceptedFinding,
+    pub accepted_by: String,
+    pub accepted_at: String,
+    /// The reviewed commit it was accepted at, the full SHA.
+    pub commit: String,
+    pub via: AcceptedVia,
 }
 
 /// What a lookup found.
@@ -369,6 +386,45 @@ pub fn accepted_tests_for_pr(
     })?;
     tests.extend(reply_acceptances(conn, repo_id, pr_number)?);
     Ok(tests)
+}
+
+/// Every finding of this PR that a person accepted (#4520), at any commit, other than those about a
+/// removed or flipped test, which [`accepted_tests_for_pr`] reads. For each finding the newest gate
+/// that showed it decides: one that was rejected, not answered or not posted voids an older
+/// acceptance of it.
+pub fn accepted_findings_for_pr(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+) -> Result<Vec<FindingAcceptance>> {
+    let mut accepted = Vec::new();
+    let mut decided: Vec<AcceptedFinding> = Vec::new();
+    scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
+        let mut shown = Vec::new();
+        for finding in out.review_stop_findings {
+            if !decided.iter().any(|d| same_finding(d, &finding)) {
+                decided.push(finding.clone());
+                shown.push(finding);
+            }
+        }
+        if shown.is_empty() {
+            return Ok(None::<()>);
+        }
+        if let AcceptanceLookup::Accepted(a) = judge(conn, &gate)? {
+            if a.recorded {
+                let ordinary = shown.into_iter().filter(|f| !a.sign_offs.contains(f));
+                accepted.extend(ordinary.map(|finding| FindingAcceptance {
+                    finding,
+                    accepted_by: a.accepted_by.clone(),
+                    accepted_at: a.accepted_at.clone(),
+                    commit: a.head_sha.clone(),
+                    via: a.via,
+                }));
+            }
+        }
+        Ok(None)
+    })?;
+    Ok(accepted)
 }
 
 /// The tests accepted by replies on this PR, from the `accepted-tests` rows of its reviews.
@@ -2020,5 +2076,83 @@ mod tests {
     #[test]
     fn the_record_step_is_looked_up_by_run() {
         crate::test_helpers::assert_steps_looked_up_by_run(&setup_db(), RECORDED_SQL);
+    }
+
+    /// The findings accepted on PR #7 of `r1`: message, commit and who.
+    fn findings_on_pr(conn: &Connection) -> Vec<(String, String, String)> {
+        accepted_findings_for_pr(conn, "r1", 7)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.finding.message, a.commit, a.accepted_by))
+            .collect()
+    }
+
+    fn by_devin(message: &str, commit: &str) -> (String, String, String) {
+        (message.to_string(), commit.to_string(), "devin".to_string())
+    }
+
+    #[test]
+    fn an_accepted_finding_is_read_from_a_gate_of_any_kind() {
+        for (conn, via) in [
+            (accepted(), AcceptedVia::ReviewStop),
+            (pushback_accepted(), AcceptedVia::Pushback),
+            (merge_accepted(), AcceptedVia::MergeGate),
+        ] {
+            assert_eq!(findings_on_pr(&conn), [by_devin("allocates", HEAD)]);
+            let found = accepted_findings_for_pr(&conn, "r1", 7).unwrap();
+            assert_eq!(found[0].via, via);
+            assert!(accepted_findings_for_pr(&conn, "r1", 8).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn the_newest_gate_that_showed_a_finding_decides_at_whatever_commit() {
+        // Shown again at a later commit, as a carried finding, and rejected there.
+        let conn = accepted();
+        iterate_run(&conn, "i2");
+        let carried = stop_json(OTHER_HEAD, "false").replace(
+            "allocates",
+            "Still open from the previous review (aaaaaaaa): neither fixed nor answered. allocates",
+        );
+        let (id, started) = at("i2", 14);
+        insert_test_review_stop(&conn, &id, "i2", 14, &started, &carried);
+        gate(&conn, "i2", 15, "completed", Some("devin"), false, None);
+        assert!(findings_on_pr(&conn).is_empty());
+
+        // A gate that showed another finding doesn't touch this one.
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = ?1 WHERE id = 'i2-14'",
+            [stop_json(OTHER_HEAD, "false").replace("allocates", "leaks")],
+        )
+        .unwrap();
+        assert_eq!(findings_on_pr(&conn), [by_devin("allocates", HEAD)]);
+    }
+
+    #[test]
+    fn a_finding_accepted_again_has_the_newest_commit() {
+        let conn = accepted();
+        iterate_run(&conn, "i2");
+        stop(&conn, "i2", 14, OTHER_HEAD, "false");
+        gate(&conn, "i2", 15, "completed", Some("devin"), true, None);
+        record(&conn, "i2", 16);
+        assert_eq!(findings_on_pr(&conn), [by_devin("allocates", OTHER_HEAD)]);
+    }
+
+    #[test]
+    fn an_acceptance_that_was_not_posted_or_is_about_a_test_is_no_accepted_finding() {
+        let conn = accepted();
+        conn.execute("DELETE FROM workflow_run_steps WHERE id = 'i1-6'", [])
+            .unwrap();
+        assert!(findings_on_pr(&conn).is_empty(), "not posted");
+
+        let conn = accepted();
+        conn.execute(
+            "UPDATE workflow_run_steps SET structured_output = json_set(structured_output, \
+             '$.review_stop_sign_offs', json_extract(structured_output, '$.review_stop_findings')) \
+             WHERE id = 'i1-4'",
+            [],
+        )
+        .unwrap();
+        assert!(findings_on_pr(&conn).is_empty(), "a removed test");
     }
 }

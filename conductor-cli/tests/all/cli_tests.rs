@@ -5816,6 +5816,66 @@ fn pipeline_review_acceptance_reads_a_withheld_reviews_sign_off_from_the_merge_g
     }
 }
 
+#[test]
+fn pipeline_accepted_tests_prints_the_accepted_findings_that_hold() {
+    use conductor_core::test_helpers::{
+        git_fixture, git_rev, insert_test_acceptance_record, insert_test_approval_gate,
+        insert_test_repo, insert_test_review_stop, insert_test_wf_run, open_test_db_file,
+        test_review_stop_output, write_fixture,
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path();
+    let commit = |file: &str, text: &str| {
+        write_fixture(dir, file, text);
+        git_fixture(dir, &["add", "-A"]);
+        git_fixture(dir, &["commit", "-q", "-m", "c"]);
+        git_rev(dir, "HEAD")
+    };
+    git_fixture(dir, &["init", "-q"]);
+    commit("notes.txt", "one\n");
+    git_fixture(dir, &["checkout", "-q", "-b", "pr"]);
+    let head = commit("src/a.rs", "one\n");
+
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "i1", "iterate-pr", "running", None);
+    insert_test_wf_run(&conn, "rev", "review-pr", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let shown = test_review_stop_output(7, &head, "false");
+    insert_test_review_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown);
+    insert_test_approval_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        None,
+    );
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+
+    let findings = |pr: &str| {
+        let args = ["--for-run", "rev", "--pr", pr];
+        accepted_tests(home.path(), dir, &args)["accepted_findings"].clone()
+    };
+    commit("notes.txt", "two\n");
+    assert_eq!(
+        findings("7"),
+        serde_json::json!([{
+            "reviewer": "Performance", "file": "src/a.rs", "line": 10, "severity": "warning",
+            "message": "allocates", "accepted_by": "devin",
+            "accepted_at": "2026-01-01T00:02:30Z", "commit": head, "via": "review_stop",
+        }])
+    );
+    assert_eq!(findings("8"), serde_json::json!([]));
+    commit("src/a.rs", "two\n");
+    assert_eq!(findings("7"), serde_json::json!([]));
+}
+
 /// The JSON `pipeline accepted-tests` prints with `args` in `repo`.
 fn accepted_tests(
     home: &std::path::Path,

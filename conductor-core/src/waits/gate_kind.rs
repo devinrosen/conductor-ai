@@ -52,6 +52,8 @@ pub struct GateFacts<'a> {
     pub shown_criteria: Option<usize>,
     /// How many removed or flipped test findings merge-gate's prompt lists (#4301).
     pub asked_findings: Option<usize>,
+    /// How many findings it lists that a person accepted before their code changed (#4520).
+    pub asked_accepted: Option<usize>,
 }
 
 /// What a waiting gate waits on.
@@ -89,7 +91,7 @@ pub fn classify_gate(f: &GateFacts) -> GateWait {
 }
 
 /// verify-and-merge's gate (in prepare-merge since 2.0.0), from merge-gate's output. Unclear facts
-/// give `Gate`, and so does a gate that asks only about removed or flipped tests (#4301):
+/// give `Gate`, and so does a gate that asks only about findings (#4301, #4520):
 /// `MergeConfirm` would say that the run was started to ask first.
 fn merge_kind(f: &GateFacts) -> PersonRequestKind {
     if f.preceding_step != Some(MERGE_GATE_STEP) {
@@ -100,7 +102,11 @@ fn merge_kind(f: &GateFacts) -> PersonRequestKind {
         (Some(true), n) => PersonRequestKind::MergeSignOff {
             criteria_count: count(n.unwrap_or(0)),
         },
-        (Some(false), Some(0)) if f.asked_findings.unwrap_or(0) > 0 => PersonRequestKind::Gate,
+        (Some(false), Some(0))
+            if f.asked_findings.unwrap_or(0) > 0 || f.asked_accepted.unwrap_or(0) > 0 =>
+        {
+            PersonRequestKind::Gate
+        }
         (Some(false), Some(0)) => PersonRequestKind::MergeConfirm,
         (Some(false), Some(n)) => PersonRequestKind::MergeCheck {
             criteria_count: count(n),
@@ -153,6 +159,7 @@ pub(crate) fn classify_with_preceding(
         asked_sign_off: preceding.asked_sign_off,
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
+        asked_accepted: preceding.asked_accepted,
     })
 }
 
@@ -248,6 +255,7 @@ pub(crate) fn ask_with_preceding(
         asked_sign_off: preceding.asked_sign_off,
         shown_criteria: preceding.shown_criteria,
         asked_findings: preceding.asked_findings,
+        asked_accepted: preceding.asked_accepted,
     };
     ask_of(&facts, preceding.review_stop_reason.as_deref())
 }
@@ -293,6 +301,9 @@ pub fn ask_of(f: &GateFacts, review_stop_reason: Option<&str>) -> GateAsk {
             }
             if f.asked_findings.unwrap_or(0) > 0 {
                 kinds.insert(GateKind::RemovedTests);
+            }
+            if f.asked_accepted.unwrap_or(0) > 0 {
+                kinds.insert(GateKind::ReviewStop);
             }
             let persons = match (f.shown_criteria.unwrap_or(0), f.asked_sign_off) {
                 (n, _) if n > 0 => Some(PersonGate::Criteria(n)),
@@ -352,6 +363,17 @@ mod tests {
             ..merge(Some(true), Some(0))
         };
         assert_eq!(reasons(&both, None), Some(vec![Pipeline, RemovedTests]));
+        let accepted = GateFacts {
+            asked_findings: Some(0),
+            asked_accepted: Some(1),
+            ..merge(Some(false), Some(0))
+        };
+        assert_eq!(
+            reasons(&accepted, None),
+            Some(vec![ReviewStop]),
+            "accepting a review finding is no answer about tests"
+        );
+        assert_eq!(merge_kind(&accepted), PersonRequestKind::Gate);
     }
 
     #[test]

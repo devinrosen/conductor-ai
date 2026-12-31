@@ -248,10 +248,11 @@ def review_complete(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
 def review_all_clear(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
     """The review is All Clear, or a person accepted its findings at the review stop (#3853).
 
-    Two kinds of finding wait for something else. New commits can answer a finding, so the review
+    Some findings wait for something else. New commits can answer a finding, so the review
     that follows decides, when it can check each one (#3870). And a removed or flipped test needs a
     person: a reply on the PR gets the whole PR reviewed again (#4141), and without one the merge
-    gate asks (#4301).
+    gate asks (#4301). The gate also asks about a finding a person accepted before a file it is
+    about changed (#4520). While no such file changes, the review doesn't block on it at all.
     """
     review = facts["review"]
     if review is None or review["incomplete"] or review["overall_approved"]:
@@ -292,7 +293,7 @@ def review_all_clear(facts: PrFacts, pr: Pr) -> Optional[Outcome]:
             "running a full review-pr",
             review=FULL_REVIEW,
         )
-    if gate_asks_about_tests(facts, pr, review):
+    if gate_asks_about_findings(facts, pr, review):
         return None
     return refuse(f"{not_clear}{listed}")
 
@@ -557,13 +558,13 @@ def findings_block(facts: PrFacts, pr: Pr, review: Review) -> bool:
     )
 
 
-def gate_asks_about_tests(facts: PrFacts, pr: Pr, review: Review) -> bool:
+def gate_asks_about_findings(facts: PrFacts, pr: Pr, review: Review) -> bool:
     request = facts["request"]
     return (
         request["ask_sign_off"]
         and not request["after_gate"]
         and findings_block(facts, pr, review)
-        and only_tests(review)
+        and bool(finding_questions(facts, review))
         and not answered_by(facts, pr, review)
     )
 
@@ -588,9 +589,20 @@ def questions(facts: PrFacts, pr: Pr) -> List[Ask]:
     """What the merge gate asks a person. After the gate it says what was asked about."""
     question, review = pipeline_question(facts), facts["review"]
     asked: List[Ask] = [question] if question else []
-    if review is not None and gate_asks_about_tests(facts, pr, review):
-        earlier = facts["earlier_acceptances"]
-        for number, finding in enumerate(review["blocking_findings"]):
+    if review is not None and gate_asks_about_findings(facts, pr, review):
+        asked += finding_questions(facts, review)
+    return asked
+
+
+def finding_questions(facts: PrFacts, review: Review) -> List[Ask]:
+    """A question about each blocking finding: a removed or flipped test (#4301), or a finding whose
+    acceptance ended because a file it is about changed (#4520). None at all when a finding is
+    neither, since that one has to be fixed or accepted first."""
+    earlier, ended = facts["earlier_acceptances"], facts["ended_acceptances"]
+    asked: List[Ask] = []
+    for number, finding in enumerate(review["blocking_findings"]):
+        accepted = ended[number] if number < len(ended) else None
+        if is_test(finding):
             asked.append(
                 {
                     "kind": "removed_test",
@@ -598,6 +610,16 @@ def questions(facts: PrFacts, pr: Pr) -> List[Ask]:
                     "earlier": earlier[number] if number < len(earlier) else None,
                 }
             )
+        elif accepted is not None:
+            asked.append(
+                {
+                    "kind": "accepted_finding",
+                    "finding": asked_finding(finding),
+                    "earlier": accepted,
+                }
+            )
+        else:
+            return []
     return asked
 
 
@@ -637,8 +659,14 @@ def asked_finding(finding: Dict[str, Any]) -> AskedFinding:
 def only_tests(review: Review) -> bool:
     """Every blocking finding is about a removed or flipped test, and names its file (#3986)."""
     findings = review["blocking_findings"]
-    return bool(findings) and all(
-        isinstance(f, dict) and f.get("sign_off") is True and text_of(f, "file") for f in findings
+    return bool(findings) and all(is_test(finding) for finding in findings)
+
+
+def is_test(finding: Any) -> bool:
+    return (
+        isinstance(finding, dict)
+        and finding.get("sign_off") is True
+        and bool(text_of(finding, "file"))
     )
 
 
@@ -708,11 +736,13 @@ def reviewed_how(facts: PrFacts, pr: Pr, review: Review) -> str:
     if acceptance is not None:
         by = acceptance["by"]
         how = f"reviewed on {short(review['commit'])}, its findings accepted by {by}"
-    if gate_asks_about_tests(facts, pr, review):
-        count = len(review["blocking_findings"])
-        how += (
-            f", a person is asked about {count} removed or flipped test finding(s) before the merge"
-        )
+    if gate_asks_about_findings(facts, pr, review):
+        kinds = [question["kind"] for question in finding_questions(facts, review)]
+        tests, accepted = kinds.count("removed_test"), kinds.count("accepted_finding")
+        parts = [f"{tests} removed or flipped test finding(s)"] if tests else []
+        if accepted:
+            parts.append(f"{accepted} finding(s) accepted before the code changed")
+        how += f", a person is asked about {' and '.join(parts)} before the merge"
     return how
 
 

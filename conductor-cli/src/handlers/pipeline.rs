@@ -257,7 +257,8 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 (Some(run_id), _, _) => gate_accepted_tests(&history, &run_id)?,
                 (None, Some(run_id), Some(pr)) => {
                     let head = head.as_deref().unwrap_or("HEAD");
-                    pr_accepted_tests(&history, &run_id, pr, head)?
+                    let repo = repo.as_deref().unwrap_or(Path::new("."));
+                    pr_accepted_tests(&history, repo, &run_id, pr, head)?
                 }
                 _ => bail!("pass --gate-run, or --for-run with --pr"),
             };
@@ -847,19 +848,25 @@ fn gate_accepted_tests(history: &pipeline::TestHistory, run_id: &str) -> Result<
         .gate_covers(&acceptance.head_sha, &shown, &by)
         .map_err(anyhow::Error::msg)?;
     let recorded = recorded_tests(&conn, run_id, acceptance.pr_number)?;
-    accepted_tests_json(history, &acceptance.head_sha, recorded, new, Vec::new())
+    let state = accepted_tests_json(history, &acceptance.head_sha, recorded, new, Vec::new())?;
+    Ok(state.to_string())
 }
 
-/// `pipeline accepted-tests --for-run`: the state at `head`, with this round's replies.
+/// `pipeline accepted-tests --for-run`: the state at `head`, with this round's replies and the
+/// accepted findings that hold there (#4520).
 fn pr_accepted_tests(
     history: &pipeline::TestHistory,
+    repo: &Path,
     run_id: &str,
     pr: u64,
     head: &str,
 ) -> Result<String> {
-    let recorded = match open_db_read_only()? {
-        Some(conn) => recorded_tests(&conn, run_id, pr)?,
-        None => Vec::new(),
+    let (recorded, findings) = match open_db_read_only()? {
+        Some(conn) => (
+            recorded_tests(&conn, run_id, pr)?,
+            recorded_findings(&conn, run_id, pr)?,
+        ),
+        None => (Vec::new(), Vec::new()),
     };
     // $PRIOR_CONTEXTS, or the file $PRIOR_CONTEXTS_FILE names when it is too large (#4413).
     let prior = pipeline::env_value("PRIOR_CONTEXTS").map_err(anyhow::Error::msg)?;
@@ -872,7 +879,11 @@ fn pr_accepted_tests(
             Err(e) => warnings.push(format!("the replies on the PR accept no test: {e}")),
         }
     }
-    accepted_tests_json(history, head, recorded, new, warnings)
+    let findings = pipeline::accepted_findings_at(repo, head, &findings);
+    warnings.extend(findings.warnings);
+    let mut state = accepted_tests_json(history, head, recorded, new, warnings)?;
+    state["accepted_findings"] = serde_json::to_value(&findings.held)?;
+    Ok(state.to_string())
 }
 
 /// The acceptances recorded for a PR of the run's repo.
@@ -885,14 +896,28 @@ fn recorded_tests(conn: &Connection, run_id: &str, pr: u64) -> Result<Vec<pipeli
     }
 }
 
-/// One line of JSON: the state at `head`, plus `new_acceptances`.
+/// The findings accepted on a PR of the run's repo, whether or not they still hold.
+fn recorded_findings(
+    conn: &Connection,
+    run_id: &str,
+    pr: u64,
+) -> Result<Vec<review_acceptance::FindingAcceptance>> {
+    match review_acceptance::repo_of_run(conn, run_id)? {
+        Some(repo_id) => Ok(review_acceptance::accepted_findings_for_pr(
+            conn, &repo_id, pr,
+        )?),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The state at `head`, plus `new_acceptances`.
 fn accepted_tests_json(
     history: &pipeline::TestHistory,
     head: &str,
     mut records: Vec<pipeline::AcceptedTest>,
     new: Vec<pipeline::AcceptedTest>,
     warnings: Vec<String>,
-) -> Result<String> {
+) -> Result<serde_json::Value> {
     records.extend(new.iter().cloned());
     let mut state = history
         .state_at(head, &records)
@@ -900,7 +925,7 @@ fn accepted_tests_json(
     state.warnings.extend(warnings);
     let mut value = serde_json::to_value(&state)?;
     value["new_acceptances"] = serde_json::to_value(&new)?;
-    Ok(value.to_string())
+    Ok(value)
 }
 
 fn not_accepted(reason: &str) -> AcceptanceLookup {

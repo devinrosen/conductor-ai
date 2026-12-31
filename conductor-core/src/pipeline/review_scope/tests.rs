@@ -76,6 +76,7 @@ fn content(scope: ReviewScope) -> ReviewData {
         decided_findings: vec![],
         nonblocking_warnings: vec![],
         unverified_findings: vec![],
+        accepted_findings: vec![],
     })
 }
 

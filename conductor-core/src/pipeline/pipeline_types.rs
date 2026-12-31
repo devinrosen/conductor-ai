@@ -234,6 +234,7 @@ mod tests {
             "    kind: Literal[\"new_commits\"]\n",
             "    checks: Optional[Checks]\n",
             "    earlier_acceptances: List[Optional[EarlierAcceptance]]\n",
+            "    ended_acceptances: List[Optional[EndedAcceptance]]\n",
             "PrState = Literal[\"open\", \"closed\", \"merged\"]\n",
         ] {
             assert!(module.contains(part), "no {part:?} in:\n{module}");

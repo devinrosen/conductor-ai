@@ -133,6 +133,10 @@ pub struct ReviewContent {
     pub decided_findings: Vec<Value>,
     pub nonblocking_warnings: Vec<Value>,
     pub unverified_findings: Vec<Value>,
+    /// Findings a person accepted that held at the reviewed commit (#4520). The next round gets
+    /// them too, so that a later change to their files raises them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_findings: Vec<Value>,
 }
 
 /// What a review covers.
@@ -386,6 +390,7 @@ fn decode_content(payload: &str) -> Result<ReviewContent, String> {
         decided_findings: findings(data, "decided_findings")?,
         nonblocking_warnings: findings(data, "nonblocking_warnings")?,
         unverified_findings: findings(data, "unverified_findings")?,
+        accepted_findings: findings(data, "accepted_findings")?,
     })
 }
 
@@ -440,6 +445,8 @@ struct Payload<'a> {
     decided_findings: &'a [Value],
     nonblocking_warnings: &'a [Value],
     unverified_findings: &'a [Value],
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    accepted_findings: &'a [Value],
 }
 
 /// The marker that names the reviewed commit, which is where a review comment's commit is read
@@ -472,6 +479,7 @@ pub fn data_marker(content: &ReviewContent) -> String {
         decided_findings: &content.decided_findings,
         nonblocking_warnings: &content.nonblocking_warnings,
         unverified_findings: &content.unverified_findings,
+        accepted_findings: &content.accepted_findings,
     });
     format!("{DATA_PREFIX}{}{MARKER_END}", STANDARD.encode(payload))
 }

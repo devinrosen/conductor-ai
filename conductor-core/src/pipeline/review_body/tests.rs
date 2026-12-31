@@ -170,6 +170,7 @@ fn a_review_of_any_findings_is_read_back_with_its_verdict_findings_and_scope() {
             "decided_findings": content.decided_findings,
             "nonblocking_warnings": content.nonblocking_warnings,
             "unverified_findings": content.unverified_findings,
+            "accepted_findings": content.accepted_findings,
         });
         for key in [
             "accepted_sign_offs",
@@ -585,6 +586,48 @@ fn a_ruled_resolved_finding_shows_the_reviewers_reason() {
         - **Resolved:** `src/a.txt:40` (Correctness) — the reviewer: one per enum stays\n\
         - **Resolved:** `src/a.txt:90` (Correctness) — the reviewer says so\n";
     assert!(answer.body.contains(expected), "{}", answer.body);
+}
+
+#[test]
+fn an_accepted_finding_is_shown_and_kept_for_the_next_round() {
+    let carry = "Still open from the previous review (abcdef01): neither fixed nor answered. ";
+    let accepted = json!({
+        "file": "src/a.txt", "line": 40, "severity": "warning", "reviewer": "Correctness",
+        "message": "loads every row", "carried_from": "abcdef01", "accepted_by": "devin",
+        "accepted_commit": "ccccccc",
+    });
+    // A new finding at the same line is another one.
+    let mut aggregate = blocked(json!([finding(40, "another one")]));
+    aggregate["accepted_findings"] = json!([accepted]);
+    aggregate["accepted_sign_offs"] = json!([{
+        "file": "tests/a.txt", "line": 1, "severity": "critical", "reviewer": "Test Coverage",
+        "message": "Removed test `gone`", "accepted_by": "devin", "accepted_commit": "ddddddd",
+    }]);
+    let previous = |message: &str| {
+        json!({"file": "src/a.txt", "line": 40, "reviewer": "Correctness", "message": message})
+    };
+    let answer = answer(
+        aggregate,
+        json!({"previous_round": {
+            "previous_available": "true", "previous_head": SHA,
+            "previous_blocking": [
+                previous(&format!("{carry}loads every row")), previous("another one"),
+            ],
+        }}),
+    );
+    let expected = "### Since the last review\n\
+        - **Accepted by a person:** `src/a.txt:40` (Correctness) — by devin at ccccccc\n\
+        - **Still open:** `src/a.txt:40` (Correctness)\n";
+    assert!(answer.body.contains(expected), "{}", answer.body);
+    assert!(
+        answer
+            .body
+            .contains("### Accepted by a person (2, not blocking)"),
+        "{}",
+        answer.body
+    );
+    let data = split(&answer.body).1.unwrap();
+    assert_eq!(data["accepted_findings"], json!([accepted]));
 }
 
 #[test]

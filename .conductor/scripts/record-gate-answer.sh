@@ -12,8 +12,9 @@
 #                        agent couldn't show either way (#4171). Unset or empty is []; any
 #                        other value that isn't an array of
 #                        strings fails an approval and is ignored on a rejection
-#   ASKED_FINDINGS       merge-gate's asked_findings: a JSON array of the sign-off findings (removed
-#                        or flipped tests) the gate asked about (#4301), read as
+#   ASKED_FINDINGS       merge-gate's asked_findings: a JSON array of the findings the gate asked about:
+#                        removed or flipped tests (#4301), and with `kind: "accepted_finding"`
+#                        those accepted before their code changed (#4520). Read as
 #                        ACCEPTED_UNVERIFIED is
 #   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
 #   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
@@ -26,7 +27,7 @@
 # empty otherwise, since a person who only checked a criterion didn't sign off the pipeline change.
 # check-pr-ready.sh and squash-merge.sh need it to let such a PR through. An approval's comment
 # lists each criterion accepted unverified, with the head it was accepted for, so the PR records
-# it before the merge. It lists the accepted sign-off findings in the same way (#4301), and emits
+# it before the merge. It lists the accepted findings in the same way (#4301), the tests apart from the others, and emits
 # accepted_findings_sha: HEAD_SHA when the gate asked about them, else empty. record-prepared.sh
 # needs it. Once the comment is on the PR it also emits the acceptance_recorded marker, without
 # which `conductor pipeline review-acceptance` doesn't count the approval as recorded.
@@ -38,6 +39,8 @@
 # When the tests can't be listed, the approval counts all the same, with a warning, and the next
 # review asks about them again. A rejection, and an approval that asked about no such finding,
 # record none.
+# A finding accepted again holds for later commits while the files it is about stay the same
+# (#4520). conductor reads that from the gate's own rows, so it needs no record here.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
 # decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
 set -euo pipefail
@@ -92,10 +95,10 @@ fi
 
 FINDINGS="[]"
 if [ -n "${ASKED_FINDINGS:-}" ]; then
-  if ! FINDINGS=$(jq -ce "${FINDINGS_JQ_DEFS}"'select(type == "array" and all(.[]; type == "object")) | map(finding_key)' <<< "${ASKED_FINDINGS}" 2>/dev/null); then
+  if ! FINDINGS=$(jq -ce "${FINDINGS_JQ_DEFS}"'select(type == "array" and all(.[]; type == "object")) | map(finding_key + (if .kind == "accepted_finding" then {kind} else {} end))' <<< "${ASKED_FINDINGS}" 2>/dev/null); then
     FINDINGS="[]"
     [ "${DECISION}" = "rejected" ] \
-      || fail "could not read the removed or flipped tests accepted at human_review; nothing was merged"
+      || fail "could not read the findings accepted at human_review; nothing was merged"
   fi
 fi
 
@@ -139,15 +142,20 @@ post_answer() {
        ($accepted[] | "- " + crit_line(300)),
        ""
      else empty end),
-    (if $decision == "approved" and ($findings | length) > 0 then
-       "Accepted at `\($sha[0:7])`: "
-         + (if ($findings | length) == 1 then "this removed or flipped test" else "these removed or flipped tests" end)
-         + ", for which nothing cited a decision:",
-       "",
-       ([ $findings[] | "- `" + (.file | crit_line(300) | gsub("`"; "")) + (if .line > 0 then ":\(.line)" else "" end) + "`: "
-            + (.message | crit_line(1000)) ] | join("\n")
-        | if length > 30000 then .[0:30000] + "…" else . end),
-       "",
+    ([ $findings[] | select(.kind == "accepted_finding") ] as $again | ($findings - $again) as $gone
+     | def listed: [ .[] | "- `" + (.file | crit_line(300) | gsub("`"; "")) + (if .line > 0 then ":\(.line)" else "" end) + "`: "
+         + (.message | crit_line(1000)) ] | join("\n") | if length > 15000 then .[0:15000] + "…" else . end;
+     if $decision == "approved" and ($findings | length) > 0 then
+       (if $gone == [] then empty else
+         "Accepted at `\($sha[0:7])`: "
+           + (if ($gone | length) == 1 then "this removed or flipped test" else "these removed or flipped tests" end)
+           + ", for which nothing cited a decision:",
+         "", ($gone | listed), "" end),
+       (if $again == [] then empty else
+         "Accepted again at `\($sha[0:7])`: "
+           + (if ($again | length) == 1 then "this review finding, whose code" else "these review findings, whose code" end)
+           + " changed since a person accepted it before. It is not asked about again while its file, and every file it names, stay the same:",
+         "", ($again | listed), "" end),
        "This covers the findings above at this commit, and a plain merge of the base into it.",
        "",
        ($tests | accepted_tests_text)
@@ -220,7 +228,7 @@ load_tests() {
     echo "WARNING: the accepted tests are not recorded, and the next review asks about them again: ${ACCEPTED_ERROR}" >&2
   fi
 }
-[ "${FINDINGS}" = "[]" ] || load_tests
+! jq -e 'any(.[]; .kind != "accepted_finding")' >/dev/null <<< "${FINDINGS}" || load_tests
 
 post_answer || fail "${POST_ERROR}; nothing was merged, resume the run to try again"
 

@@ -26,6 +26,7 @@ fn facts(changes: &[(&str, Value)]) -> PrFacts {
         },
         "acceptance": null, "acceptance_gap": null, "sign_off": null, "gate_sign_off": null,
         "github_approval": null, "answered_by": [], "earlier_acceptances": [],
+        "ended_acceptances": [],
         "checks": {"kind": "reported", "passed": ["Test"], "running": [], "failed": []},
         "pipeline_files": [],
         "base": {"kind": "contained"},
@@ -375,6 +376,9 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
             {"kind": "pipeline_change", "files": ["f"]},
             {"kind": "removed_test", "finding": finding, "earlier": {
                 "commit": OTHER, "accepted_by": "devin", "accepted_at": "", "file_changed": null}},
+            {"kind": "accepted_finding", "finding": finding, "earlier": {
+                "commit": OTHER, "accepted_by": "devin", "accepted_at": "",
+                "changed_files": ["f"], "diff": ""}},
         ],
         "review": {"kind": "incremental", "since": OTHER},
     });
@@ -425,6 +429,21 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
             "/ask/1/earlier/file_changed",
             json!("true"),
             "`ask[1].earlier.file_changed` must be",
+        ),
+        (
+            "/ask/2/earlier",
+            json!(null),
+            "`ask[2].earlier` must be an object",
+        ),
+        (
+            "/ask/2/earlier/changed_files",
+            json!([]),
+            "`ask[2].earlier.changed_files` must be a list with at least one",
+        ),
+        (
+            "/ask/2/earlier/diff",
+            json!(1),
+            "`ask[2].earlier.diff` must be a string",
         ),
         (
             "/review",

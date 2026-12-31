@@ -86,7 +86,9 @@ emit() {
        then [$ask[] | select(.kind == "removed_test")
              | .finding + {line: (.finding.line // 0), earlier: (.earlier | if . == null then null
                  else .file_changed |= (if . == null then "unknown" else tostring end) end)}]
-       else [] end) as $tests
+         + [$ask[] | select(.kind == "accepted_finding")
+             | .finding + {line: (.finding.line // 0), kind, earlier}]
+       else [] end) as $findings
     # A sign-off from an earlier run that still covers the head: the gate does not ask again (#4649).
     | ($f.sign_off.covers_head // {}) as $covers
     | (if $change != null and $f.request.ask_sign_off and ($f.request.after_gate or $f.request.dry_run | not)
@@ -100,8 +102,8 @@ emit() {
        earlier_signed_off_sha: ($earlier.commit // ""), earlier_signed_off_run: ($earlier.run_id // ""),
        rereview_since: $since, rereview_scope: $scope,
        linked_issues: ($f.pr.linked_issues | map(tostring) | join(" ")), required_checks: $required,
-       conflict_files: $conflicts, sign_off_findings: ($tests | tojson),
-       sign_off_review_id: (if $tests == [] then "" else $f.review.id | tostring end)}
+       conflict_files: $conflicts, sign_off_findings: ($findings | tojson),
+       sign_off_review_id: (if $findings == [] then "" else $f.review.id | tostring end)}
       + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }

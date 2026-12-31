@@ -32,8 +32,16 @@ class AskRemovedTest(TypedDict):
     kind: Literal["removed_test"]
 
 
+# The review blocks on a finding a person accepted, and a file it is about changed since.
+class AskAcceptedFinding(TypedDict):
+    # That acceptance, and what changed.
+    earlier: EndedAcceptance
+    finding: AskedFinding
+    kind: Literal["accepted_finding"]
+
+
 # A question for the person at the merge gate.
-Ask = Union[AskPipelineChange, AskRemovedTest]
+Ask = Union[AskPipelineChange, AskRemovedTest, AskAcceptedFinding]
 
 
 # A finding as the merge gate shows and records it.
@@ -144,6 +152,17 @@ class EarlierAcceptance(TypedDict):
     file_changed: Optional[bool]
 
 
+# An acceptance of a finding that no longer holds, and what ended it.
+class EndedAcceptance(TypedDict):
+    accepted_at: str
+    accepted_by: str
+    # The finding's file and those its text names, as far as they changed since.
+    changed_files: List[str]
+    commit: str
+    # Their diff since the accepted commit. A long one is cut, and its last line says so.
+    diff: str
+
+
 class FailedCheck(TypedDict):
     # Its failed jobs all hit one, by the rules of `lib-ci-rerun.sh`; `None` when nobody could
     # tell yet.
@@ -220,6 +239,10 @@ class PrFacts(TypedDict):
     # about the same test at an earlier commit, to show at the merge gate. Nothing is accepted by
     # it. Null without one, and for a finding that the gate can't ask about.
     earlier_acceptances: List[Optional[EarlierAcceptance]]
+    # For each blocking finding of the review, in its order, a person's acceptance of that same
+    # finding which ended because a file it is about changed (#4520). The merge gate can ask about
+    # it again. Null without one, for a finding about a removed test, and when the gate can't ask.
+    ended_acceptances: List[Optional[EndedAcceptance]]
     # A person's sign-off at this run's own merge gate.
     gate_sign_off: Optional[GateSignOff]
     github_approval: Optional[GithubApproval]

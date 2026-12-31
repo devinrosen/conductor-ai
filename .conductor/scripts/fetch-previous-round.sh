@@ -54,6 +54,11 @@
 # within the same budget. That evidence is the same for every unchanged cited file with the same
 # base commit and order, so a repeat's `related_diff` points at the first.
 #
+# The findings a person accepted that held in that round (`accepted_findings` in its data, #4520)
+# come after the blocking ones in `previous_blocking`, with the same evidence and without
+# gate_feedback, so a change to their file raises them again; in `previous_round` they are under
+# "Accepted by a person in an earlier round:".
+#
 # GATE_FEEDBACK is shown with the findings (#4689): a line under each in `previous_round`, for the
 # reviewers, and `gate_feedback` in `previous_blocking`, for reply-check. It is free text about the
 # whole gate, so every finding gets it: the first the text, up to MAX_GATE_FEEDBACK_CHARS, the
@@ -151,13 +156,15 @@ if ! TEXT=$(jq -rn --argjson review "${LAST}" --argjson p "${PAYLOAD}" \
     else "- \(tostring | trim)" end;
   $p.blocking_findings as $b
   | $p.answered_findings as $a
+  | ($p.accepted_findings // []) as $h
   | "Conductor review on \(($review.commit // "")[0:8]) (scope \($p.scope.kind)): "
     + (if ($b | length) == 0 then "All Clear, no blocking findings." else "\($b | length) blocking finding(s)." end)
     + (if ($b | length) > 0 then "\n" + ([$b[:$max] | to_entries[] | (.value | line)
         + (gate_for(.key; $b) | if . == "" then "" else "\n  - A person\u0027s answer at the review gate: " + gsub("\\s+"; " ") end)]
         | join("\n")) else "" end)
     + (if ($b | length) > $max then "\n- … \(($b | length) - $max) more not shown" else "" end)
-    + (if ($a | length) > 0 then "\nAnswered by a reply in that round:\n" + ([$a[:$max][] | line] | join("\n")) else "" end)' 2>&1); then
+    + (if ($a | length) > 0 then "\nAnswered by a reply in that round:\n" + ([$a[:$max][] | line] | join("\n")) else "" end)
+    + (if ($h | length) > 0 then "\nAccepted by a person in an earlier round:\n" + ([$h[:$max][] | line] | join("\n")) else "" end)' 2>&1); then
   emit "Could not format the previous review's findings: ${TEXT}" "Unavailable: the latest conductor review's data could not be formatted."
   exit 0
 fi
@@ -171,15 +178,17 @@ HAVE_PREV=false
 if [ -n "${PREV_HEAD}" ] && git cat-file -e "${PREV_HEAD}^{commit}" 2>/dev/null; then HAVE_PREV=true; fi
 
 ITEMS=$(echo "${PAYLOAD}" | jq -c "${GATE_ARGS[@]}" "${GATE_JQ}"'
-  [.blocking_findings[]? | objects | select(((.file // "") | tostring) != "")
+  def item: objects | select(((.file // "") | tostring) != "")
    | {reviewer: ((.reviewer // "") | tostring), file: (.file | tostring), line: ((.line // 0) | tonumber? // 0),
       severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
       message: ((.message // "") | tostring)}
      + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)
      + (if .sign_off == true then {sign_off: true} else {} end)
-     + (also | if length > 0 then {also_raised_by: .} else {} end)]
-  | . as $all | to_entries
-  | map(gate_for(.key; $all) as $g | .value + (if $g != "" then {gate_feedback: $g} else {} end))' 2>/dev/null || echo "[]")
+     + (also | if length > 0 then {also_raised_by: .} else {} end);
+  [.blocking_findings[]? | item] as $all
+  | ($all | to_entries
+     | map(gate_for(.key; $all) as $g | .value + (if $g != "" then {gate_feedback: $g} else {} end)))
+    + [.accepted_findings[]? | item]' 2>/dev/null || echo "[]")
 # Scratch files for capping git output by bytes without holding a whole diff in a variable.
 EVID_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prev-round.XXXXXX" 2>/dev/null || true)
 if [ -n "${EVID_DIR}" ]; then

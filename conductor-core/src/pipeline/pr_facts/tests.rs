@@ -209,6 +209,7 @@ fn content(approved: bool, blocking: Vec<serde_json::Value>) -> ReviewContent {
         decided_findings: vec![],
         nonblocking_warnings: vec![],
         unverified_findings: vec![],
+        accepted_findings: vec![],
     }
 }
 
@@ -281,6 +282,7 @@ fn the_document_has_the_documented_shape() {
             "github_approval": null,
             "answered_by": [],
             "earlier_acceptances": [],
+            "ended_acceptances": [],
             "checks": {"kind": "reported", "passed": ["Test"], "running": [], "failed": []},
             "pipeline_files": [],
             "base": {"kind": "contained"},
@@ -1502,6 +1504,78 @@ fn a_failed_lookup_of_earlier_acceptances_is_only_a_note() {
     let note = "could not look up earlier acceptances of the sign-off findings (conductor's \
                 database can't be read: broken); the gate won't name one.";
     assert_eq!(collected.notes, [note]);
+}
+
+/// The facts and notes for the run `now` about a review of the head, blocked by `findings`.
+fn blocked_at_head(repo: &Checkout, db: &Database, findings: Vec<serde_json::Value>) -> Collected {
+    let mut input = repo.input_with(&review(&repo.head(), &content(false, findings)));
+    input.shown_run_id = Some("now".to_string());
+    collect(repo.path(), &input, db)
+}
+
+#[test]
+fn an_acceptance_that_ended_is_given_with_what_changed() {
+    let repo = Checkout::new();
+    let file = "src/a.rs";
+    repo.commit(file, "one\n");
+    let accepted = repo.head();
+    let conn = with_run(setup_db());
+    accept(&conn, &accepted);
+    post_acceptance(&conn);
+    let db = Database::Open(&conn);
+    let mut other = shown_finding();
+    other["title"] = json!("another problem");
+
+    // A commit elsewhere ends nothing.
+    repo.commit("feature.txt", "more\n");
+    let facts = blocked_at_head(&repo, &db, vec![shown_finding()]).facts;
+    assert_eq!(facts.ended_acceptances, [None]);
+
+    repo.commit(file, "two\n");
+    let mut carried = shown_finding();
+    carried["title"] = json!(
+        "Still open from the previous review (aaaaaaaa): neither fixed nor answered. allocates"
+    );
+    let findings = vec![other, carried, removed_test(file), json!("text")];
+    let collected = blocked_at_head(&repo, &db, findings);
+    let ended = &collected.facts.ended_acceptances;
+    assert_eq!(ended.len(), 4);
+    assert_eq!((&ended[0], &ended[2], &ended[3]), (&None, &None, &None));
+    let ended = ended[1].as_ref().unwrap();
+    assert_eq!(ended.commit, accepted);
+    assert_eq!(ended.accepted_by, "devin");
+    assert_eq!(ended.changed_files, [file]);
+    assert!(ended.diff.contains("-one\n+two"), "{}", ended.diff);
+    assert_eq!(collected.facts.acceptance, None);
+
+    repo.commit(file, &"a long line\n".repeat(1000));
+    let facts = blocked_at_head(&repo, &db, vec![shown_finding()]).facts;
+    let diff = &facts.ended_acceptances[0].as_ref().unwrap().diff;
+    assert!(diff.chars().count() < 3100);
+    assert!(diff.lines().last().unwrap().starts_with("[cut: "));
+
+    // Nobody can be asked after the gate, or without ask_sign_off.
+    for (ask, after) in [(false, false), (true, true)] {
+        let blocked = content(false, vec![shown_finding()]);
+        let mut input = repo.input_with(&review(&repo.head(), &blocked));
+        input.shown_run_id = Some("now".to_string());
+        input.request.ask_sign_off = ask;
+        input.request.after_gate = after;
+        let facts = collect(repo.path(), &input, &db).facts;
+        assert_eq!(facts.ended_acceptances, [None]);
+    }
+}
+
+#[test]
+fn a_failed_lookup_of_an_ended_acceptance_is_only_a_note() {
+    let repo = Checkout::new();
+    let broken = Database::Unreadable("broken".to_string());
+    let collected = blocked_at_head(&repo, &broken, vec![shown_finding()]);
+    assert_eq!(collected.facts.ended_acceptances, [None]);
+    assert_eq!(collected.facts.unreadable, []);
+    let note = "could not look up earlier acceptances of the findings (conductor's database can't \
+                be read: broken); the gate won't ask about them.";
+    assert!(collected.notes.contains(&note.to_string()));
 }
 
 /// Who answered a review whose findings are about removed tests in `src/a.rs` and `src/b.rs`.

@@ -8,6 +8,7 @@ test-verify-and-merge-ready.sh and test-verify-and-merge-ready-gate.sh.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import sys
 import unittest
@@ -66,6 +67,7 @@ def facts(**changes: Any) -> Json:
         "github_approval": None,
         "answered_by": [],
         "earlier_acceptances": [],
+        "ended_acceptances": [],
         "checks": {"kind": "reported", "passed": ["Test"], "running": [], "failed": []},
         "pipeline_files": [],
         "base": {"kind": "contained"},
@@ -480,6 +482,42 @@ class TheFindings(RulesTest):
         )
         document["request"]["after_gate"] = True
         self.refuses(document, "review_all_clear", "not All Clear")
+
+    def test_the_gate_asks_about_a_finding_whose_acceptance_ended(self) -> None:
+        ended = {
+            "commit": OLD,
+            "accepted_by": "devin",
+            "accepted_at": "2026-01-01T00:00:00Z",
+            "changed_files": ["src/a.rs"],
+            "diff": "-a\n+b",
+        }
+        document = blocked([finding()], ended_acceptances=[ended], request__ask_sign_off=True)
+        got = self.ready(
+            document, "a person is asked about 1 finding(s) accepted before the code changed"
+        )
+        self.assertEqual([a["kind"] for a in got["ask"]], ["accepted_finding"])
+        self.assertEqual(got["ask"][0]["earlier"], ended)
+        self.assertEqual(got["ask"][0]["finding"]["file"], "src/a.rs")
+
+        both = blocked(
+            [removed_test(), finding()],
+            earlier_acceptances=[None, None],
+            ended_acceptances=[None, ended],
+            request__ask_sign_off=True,
+        )
+        got = self.ready(both, "1 removed or flipped test finding(s) and 1 finding(s) accepted")
+        self.assertEqual([a["kind"] for a in got["ask"]], ["removed_test", "accepted_finding"])
+
+        for change in ("after_gate", "ask_sign_off"):
+            closed = copy.deepcopy(document)
+            closed["request"][change] = change == "after_gate"
+            self.refuses(closed, "review_all_clear", "not All Clear")
+        beside = blocked(
+            [finding(), finding("src/b.rs")],
+            ended_acceptances=[ended, None],
+            request__ask_sign_off=True,
+        )
+        self.refuses(beside, "review_all_clear", "not All Clear")
 
     def test_a_finding_without_a_line_is_asked_with_a_null_line(self) -> None:
         lines = [None, 0, -3, "?", True, 2**40, "7", 7.9]

@@ -1389,7 +1389,8 @@ again:
 
 - **At a gate** (iterate-pr's review stop, its [pushback gate](#pushback-gate), or `prepare-merge`'s
   merge gate, #4381), approving accepts the tests that the sign-off findings the gate showed are
-  about. The gate's other findings are accepted at that commit only. A rejection accepts nothing, and
+  about. The gate's other findings are accepted too, and hold while the files they are about stay the
+  same ([below](#other-accepted-findings)). A rejection accepts nothing, and
   neither does approving a merge gate that asked about something else, such as a pipeline sign-off.
 - **With a reply** that `review-reply-check` judges to answer a sign-off finding, by a person with
   write access, naming the test file: it accepts every test of that file that was listed at the last
@@ -1439,6 +1440,22 @@ files don't count as code (Swift without `code_extensions = ["swift"]`, say) get
 section but no judgement. The step never fails the review: with a conductor older than 0.34.0, or
 a git error, the reviewer is told no list could be made and applies its weakened-test rule by
 hand.
+
+#### Other accepted findings
+
+A finding that isn't about a removed or flipped test, accepted at one of those gates, holds for later
+commits while its file, and every file its text names, stay the same (#4520, conductor 0.53.0 or
+later). The `accepted-tests` step lists the ones that hold in `accepted_findings`. The aggregator
+sets a finding of the previous round, or a new one with the same reviewer, file, line, severity and
+message, aside in its own `accepted_findings`: the review shows it under "Accepted by a person" and
+it doesn't block, whatever the reviewer's ruling says. The posted review carries the list, so the
+next round judges the finding again once its file changed. A finding without a file is accepted at
+its commit only. Full rule and the merge gate's part:
+[Accepted findings](../docs/workflow/verify-and-merge.md#accepted-findings).
+
+A repo with its own `review-pr` needs no change beyond the `accepted-tests` step. One with its own
+`merge-gate.sh` should take `lib-gate-findings.sh` and the new version, or its prompt shows such a
+finding as a removed test.
 
 ### The self-review notice in an overriding `submit-review.sh`
 
@@ -1503,7 +1520,8 @@ coverage          = true   # the **Scope:** line
   (fetch-previous-round's `previous_blocking`, which review-pr passes to `submit-review` in
   `PRIOR_CONTEXTS`). Each line says **Still open**, **Answered** (the aggregator's
   `answered_findings`, under its trusted-author rules), **Decided at the plan gate**
-  (`decided_findings`), **Possibly fixed, not re-raised** (`unverified_findings`, see below),
+  (`decided_findings`), **Accepted by a person** (`accepted_findings`,
+  [above](#other-accepted-findings)), **Possibly fixed, not re-raised** (`unverified_findings`, see below),
   **Fixed** in another file (`fixed_elsewhere_findings`, see below) or in the commit that
   changed the finding's line (`git blame --reverse`), or
   **Resolved**, with the reviewer's reason when it ruled so (`resolved_findings`, see below).
@@ -2214,6 +2232,7 @@ fact that isn't named there means that there is none: no review, no acceptance.
 | `github_approval` | a person's approval on GitHub |
 | `answered_by` | who replied to every removed-test finding since the review |
 | `earlier_acceptances` | for each blocking finding, an acceptance of the same test at an earlier commit, only to show |
+| `ended_acceptances` | for each blocking finding, a person's acceptance that ended because the finding's files changed since: `commit`, `accepted_by`, `accepted_at`, `changed_files` and `diff` (at most 3,000 characters). Null for any other finding, and when the gate can't ask |
 | `checks` | `none_expected`, or the required checks as `passed`, `running` and `failed` |
 | `pipeline_files` | the review-pipeline files the PR changes |
 | `base` | `contained`, `behind` or `conflicts` |
@@ -2229,7 +2248,7 @@ fact that isn't named there means that there is none: no review, no acceptance.
 |---|---|
 | `decision` | one of the five below. When rules disagree, the first in this order wins |
 | `reasons` | at least one, each with `rule` and `text`. The first is what a person reads, and the others are notes |
-| `ask` | what the merge gate asks a person: `pipeline_change` with its `files`, or `removed_test` with its `finding` and `earlier` |
+| `ask` | what the merge gate asks a person: `pipeline_change` with its `files`, `removed_test` with its `finding` and `earlier`, or `accepted_finding` with its `finding` and `earlier`, the entry of `ended_acceptances` |
 | `review` | the review that follows, `kind` (`full`, `incremental` or `resolution`) and `since`. `review_again` needs one |
 
 | Decision | What the script does |

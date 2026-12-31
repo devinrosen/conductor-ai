@@ -107,6 +107,11 @@ agg='{"blocking_findings":[{"file":"b.txt","line":12,"reviewer":"Security"},{"fi
                          {"file":"c.txt","line":70,"reviewer":"Architecture","carried_from":"abcdef01","in_other_file":true}],
   "fixed_elsewhere_findings":[{"file":"c.txt","line":90,"reviewer":"Test Coverage","carried_from":"abcdef01","reason":"c_test.sh covers it"},
                               {"file":"c.txt","line":110,"reviewer":"Test Coverage","carried_from":"abcdef01","reason":""}]}'
+held='{"accepted_findings":[{"file":"b.txt","line":7,"reviewer":"Security","message":"m","accepted_by":"devin","accepted_commit":"abcdef0"}],"blocking_findings":[{"file":"b.txt","line":7,"reviewer":"Security","message":"another"}]}'
+said() { jq -c --arg m "$1" '.message = $m' <<< "$(f b.txt 7 Security)"; }
+assert_eq "- **Accepted by a person:** \`b.txt:7\` (Security) — by devin at abcdef0" \
+  "$(since_review_entry "$(said "Still open from the previous review (1234567): x. m")" "$held" "$prev")" "an accepted finding (#4520)"
+assert_eq "- **Still open:** \`b.txt:7\` (Security)" "$(since_review_entry "$(said another)" "$held" "$prev")" "a new one at its line"
 assert_eq "- **Still open:** \`b.txt:5\` (Security)" "$(since_review_entry "$(f b.txt 5 Security)" "$agg" "$prev")" "same reviewer within 10 lines"
 assert_eq "- **Still open:** \`a.txt:1\` (DRY Abstraction)" "$(since_review_entry "$(f a.txt 1 'DRY Abstraction')" "$agg" "$prev")" "merged into another reviewer's finding"
 assert_eq "- **Answered:** \`b.txt:1\` (performance) — by alice" "$(since_review_entry "$(f b.txt 1 performance)" "$agg" "$prev")" "answered"

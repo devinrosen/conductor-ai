@@ -194,6 +194,10 @@ pub struct PrFacts {
     /// about the same test at an earlier commit, to show at the merge gate. Nothing is accepted by
     /// it. Null without one, and for a finding that the gate can't ask about.
     pub earlier_acceptances: Vec<Option<EarlierAcceptance>>,
+    /// For each blocking finding of the review, in its order, a person's acceptance of that same
+    /// finding which ended because a file it is about changed (#4520). The merge gate can ask about
+    /// it again. Null without one, for a finding about a removed test, and when the gate can't ask.
+    pub ended_acceptances: Vec<Option<EndedAcceptance>>,
     /// The required checks.
     pub checks: Option<Checks>,
     /// The review-pipeline files the whole PR changes.
@@ -362,6 +366,20 @@ pub struct EarlierAcceptance {
     pub file_changed: Option<bool>,
 }
 
+/// An acceptance of a finding that no longer holds, and what ended it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EndedAcceptance {
+    pub commit: String,
+    pub accepted_by: String,
+    pub accepted_at: String,
+    /// The finding's file and those its text names, as far as they changed since.
+    #[schemars(length(min = 1))]
+    pub changed_files: Vec<String>,
+    /// Their diff since the accepted commit. A long one is cut, and its last line says so.
+    pub diff: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GithubApproval {
     /// The newest approver; `None` when GitHub names nobody.
@@ -527,7 +545,7 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         None => Ok(Vec::new()),
     });
     let answered_by = gaps.known("answered_by", answered);
-    let earlier_acceptances = match (standing, &history) {
+    let (earlier_acceptances, ended_acceptances) = match (standing, &history) {
         (Ok(Some((standing, review))), Ok(history)) if acceptance.is_none() => {
             let shown = people::Asked {
                 run_id: input
@@ -537,10 +555,17 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
                     .or(asked.run_id),
                 ..asked
             };
-            shown.earlier_acceptances(&standing, &review, &input.request, history, &mut notes)
+            let request = &input.request;
+            (
+                shown.earlier_acceptances(&standing, &review, request, history, &mut notes),
+                shown.ended_acceptances(&review, request, history, &mut notes),
+            )
         }
-        (Ok(Some((_, review))), _) => vec![None; review.blocking_findings.len()],
-        _ => Vec::new(),
+        (Ok(Some((_, review))), _) => {
+            let count = review.blocking_findings.len();
+            (vec![None; count], vec![None; count])
+        }
+        _ => (Vec::new(), Vec::new()),
     };
 
     let checks = gaps
@@ -582,6 +607,7 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
             github_approval,
             answered_by,
             earlier_acceptances,
+            ended_acceptances,
             checks,
             pipeline_files,
             base,

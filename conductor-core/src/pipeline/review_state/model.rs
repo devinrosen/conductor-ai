@@ -107,6 +107,14 @@ impl Severity {
         self == Severity::Critical
     }
 
+    /// As it is written in JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::Warning => "warning",
+        }
+    }
+
     /// Critical is the higher one.
     pub fn rank(self) -> u8 {
         match self {
@@ -415,6 +423,24 @@ pub struct AcceptedSignOff {
     pub accepted_commit: String,
 }
 
+/// Any other finding a person accepted, which still holds (#4520): listed, not blocking.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AcceptedReviewFinding {
+    pub reviewer: String,
+    pub file: String,
+    pub line: Number,
+    pub severity: Severity,
+    pub message: String,
+    /// The review a previous-round finding came from, which the next round compares its file with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also_raised_by: Option<Vec<String>>,
+    pub accepted_by: String,
+    /// The short SHA of the commit it was accepted at.
+    pub accepted_commit: String,
+}
+
 /// A finding about code outside the diff, deduplicated by (file, line).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OffDiffFinding {
@@ -456,6 +482,9 @@ pub struct Aggregate {
     /// Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accepted_sign_offs: Vec<AcceptedSignOff>,
+    /// Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_findings: Vec<AcceptedReviewFinding>,
     pub overall_approved: bool,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]

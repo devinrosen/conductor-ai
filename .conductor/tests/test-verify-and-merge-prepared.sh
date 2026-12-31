@@ -131,7 +131,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.16.0 since #4649, a sign-off that holds when a PR is prepared again (1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
+# prepare-merge is 1.17.0 since #4520, the gate for a finding accepted before its code changed (1.16.0 was #4649, a sign-off that holds when a PR is prepared again; 1.15.0 was #4628, the end of a preparation whose PR starts to conflict; 1.14.0 was #4521, the wait for a check a criterion depends on; 1.13.0 was #4492, the device suites left to the base branch; 1.12.0 was #4400, the wait for CI apart from the checks; 1.11.0 was #4407, the lines lost outside a base conflict; 1.10.0 was #4412, a verify that passed with nothing to push; 1.9.0 was #4351, why a PR is prepared again (1.8.0 was #4381, the merge gate's acceptance of a removed test; 1.7.0 #4365, the proof of each
 # criterion; 1.6.0 #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.7.0 since #4617, the wait for CI apart from the checks (1.6.0 was #4594, the
@@ -139,7 +139,7 @@ done
 # #4269, the retry after a refused merge; 1.2.0 #4367, the branch where CI tests the merged head;
 # 1.3.0 #4410, each suite once, and nothing after a failed one; 1.4.0 #4492, the device suites
 # left to the base branch; 1.5.0 #4595, the build before the suites).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.16.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.17.0 merge-prepared:1.7.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -394,7 +394,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$uw")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.16.0 merge-prepared:1.7.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.17.0 merge-prepared:1.7.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -533,6 +533,44 @@ run_record PRIOR_CONTEXTS="$SO_CTX" ACCEPTED_FINDINGS_SHA="$head"
 assert_exit 0
 assert_marker prepared
 assert_comment_has "1 removed or flipped test finding(s) accepted"
+
+case_begin "a finding accepted at one commit, then a commit in its file, in a queue run: asked with the earlier acceptance and the change, approved, prepared, and not asked again (#4520)"
+sync_case
+case_database
+commit_file "$repo" src/slow.rs "slow" "feature: slow.rs"
+review_head
+SLOW='{"reviewer":"Performance","file":"src/slow.rs","line":1,"severity":"warning","message":"allocates per call"}'
+so_accept "$head" "[$SLOW]"
+accepted=$head
+commit_file "$repo" src/slow.rs "slower" "fix: something"
+review_head
+echo "[$(blocked_review "$head" "[$SLOW]")]" > "$stub/reviews.json"
+# What the queue passes: ASK_SIGN_OFF=true, in run_so.
+run_so AUTO_REREVIEW=true
+assert_marker pr_ready
+assert_asks 1
+ctx=$(jq -c --argjson c "$(flow_output | jq -c '{step: "check-pr-ready", markers: .markers, context: .context, structured_output: tojson}')" '. + [$c]' \
+  <<< "$(contexts "$OK_REPORT")")
+run_gate "$ctx" HEAD_SHA="$head"
+assert_marker ask_person
+prompt=$(flow_output | jq -r '.merge_gate_prompt')
+for text in 'src/slow.rs:1' 'allocates per call' "by devin at \`${accepted:0:7}\`" '    -slow' '    +slower'; do
+  case "$prompt" in *"$text"*) ;; *) fail "the prompt lacks '$text': $prompt" ;; esac
+done
+asked=$(flow_output | jq -r '.asked_findings')
+shown=$(flow_output | jq -c '.review_stop_findings')
+run_record PRIOR_CONTEXTS="$ctx" ACCEPTED_FINDINGS_SHA=
+assert_refused
+assert_stderr_contains "blocked by 1 finding(s) that nobody was asked about"
+run_answer approved "fine for now" ASKED_FINDINGS="$asked"
+assert_marker acceptance_recorded
+run_record PRIOR_CONTEXTS="$ctx" ACCEPTED_FINDINGS_SHA="$(flow_output | jq -r '.accepted_findings_sha')"
+assert_marker prepared
+assert_comment_has "1 finding(s) accepted"
+so_accept "$head" "$shown"
+run_so AUTO_REREVIEW=true
+assert_marker pr_ready
+assert_jq '.sign_off_findings == "[]"'
 
 case_begin "removed tests end to end: asked, approved, prepared; merge-prepared takes a plain base merge and no other commit (#4301)"
 sync_case
