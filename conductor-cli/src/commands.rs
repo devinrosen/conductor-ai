@@ -2392,7 +2392,13 @@ pub enum PipelineCommands {
     /// changed since `--since`. A check is not run when `--evidence` says that verify passed it,
     /// or CI ran it, on exactly HEAD; a crate's tests are compared one by one with the tests CI
     /// passed, and only the others run. Files that are unchanged since a pass on another commit
-    /// don't count, and no result is kept.
+    /// don't count.
+    ///
+    /// Nor is a check run that an earlier step ran and passed on exactly HEAD in this worktree,
+    /// with the same scope, conductor version, verify.toml and pipeline scripts (#4706). In a
+    /// workflow step ($CONDUCTOR_STEP and $CONDUCTOR_WORKFLOW_RUN_ID), a check that ran and passed
+    /// is kept for that in `<git dir>/conductor-verify/<sha>/checks.json`. Both need a tree without
+    /// changed or untracked files.
     ///
     /// `--part checks` runs every stage but device, in verify.toml's `[stages] order`, and names
     /// the checks the device part would run in `device_left`; `--part device` runs the device
@@ -2400,8 +2406,9 @@ pub enum PipelineCommands {
     /// `--list` runs nothing and names the checks that would run in `left`.
     ///
     /// Each entry of `checks` has its name, stage, status, summary, the commit it is for, where
-    /// the result comes from (`ran`, `verify` or `ci`), why it ran or was skipped and, for a
-    /// failure, the failing tests and the start of the output.
+    /// the result comes from (`ran`, `verify`, `earlier_step` with its `step` and `run_id`, or
+    /// `ci`), why it ran or was skipped and, for a failure, the failing tests and the start of the
+    /// output.
     ///
     /// With `--proof-tests`, `proof_tests` has each test of that list with its state on HEAD and
     /// why: `missing`, `failed`, `passed`, `not_run` (it exists, but no check of this part ran

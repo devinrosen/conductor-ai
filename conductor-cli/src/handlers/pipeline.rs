@@ -114,6 +114,8 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 proof_tests,
                 list,
                 compute_places: compute_places(),
+                step: env_non_empty(conductor_core::workflow::step_env::STEP_ENV),
+                run_id: env_non_empty(conductor_core::workflow::step_env::RUN_ID_ENV),
                 repo: root,
             })
         }

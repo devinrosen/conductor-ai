@@ -8,7 +8,9 @@
 //! base merge. What differs from verify:
 //!
 //! - A check runs only when the evidence doesn't cover it ([`gate`](super::gate)). "The files
-//!   are unchanged since it passed" (#4116) doesn't count here, and nothing is remembered.
+//!   are unchanged since it passed" (#4116) doesn't count here.
+//! - A check that ran and passed on a clean tree is kept for the later steps on exactly this
+//!   commit, with the step and the run it ran in ([`kept_checks`](super::kept_checks), #4706).
 //! - The stages run in `[stages] order` in two parts, `checks` (all but `device`) and `device`,
 //!   so a workflow can hold a device pool for the second alone. The first part says which
 //!   checks the second would run (`device_left`).
@@ -27,10 +29,13 @@ use serde::Serialize;
 
 use super::evidence::Evidence;
 use super::gate::{Gate, Source};
+use super::kept_checks::{Keeper, RanIn};
+use super::memo::{deciders, DeciderInputs};
 use super::progress::Reporter;
 use super::proof_tests::{self, ProofTestState};
 use super::result::Recorder;
-use super::{exec, head_sha, Run, VerifyOptions};
+use super::store::Store;
+use super::{clean_at, exec, head_sha, Run, VerifyOptions};
 use crate::pipeline::verify_config::{load_verify_config, Stage, VerifyConfig};
 use crate::pipeline::verify_plan::{
     changed_paths, decide, git, normalize_paths, resolve_crates, run_cargo_metadata,
@@ -71,6 +76,11 @@ pub struct AcceptanceOptions {
     pub list: bool,
     /// The `compute` pool's size, as in [`VerifyOptions::compute_places`].
     pub compute_places: Option<u32>,
+    /// The step this runs in (`CONDUCTOR_STEP`) and its workflow run
+    /// (`CONDUCTOR_WORKFLOW_RUN_ID`), which a kept pass names (#4706). Without both, passes of
+    /// earlier steps count and none is kept.
+    pub step: Option<String>,
+    pub run_id: Option<String>,
 }
 
 /// One check of the result.
@@ -86,8 +96,12 @@ pub struct AcceptanceCheck {
     pub reason: String,
     /// The commit a pass or a failure is for, else "".
     pub commit: String,
-    /// `ran`, `verify` or `ci`; "" without a result.
+    /// `ran`, `verify`, `earlier_step` (#4706) or `ci`; "" without a result.
     pub source: String,
+    /// The step and the workflow run it passed in, for the source `earlier_step`; else "".
+    pub step: String,
+    pub run_id: String,
+    /// CI's job and its link, for the source `ci`; else "".
     pub job: String,
     pub url: String,
     /// The failing tests its reader found.
@@ -208,6 +222,8 @@ fn collect(
         reason: String::new(),
         commit: String::new(),
         source: String::new(),
+        step: String::new(),
+        run_id: String::new(),
         job: String::new(),
         url: String::new(),
         tests: Vec::new(),
@@ -230,6 +246,11 @@ fn collect(
         match note.source {
             Source::Ran => check.source = "ran".to_string(),
             Source::Verify => check.source = "verify".to_string(),
+            Source::EarlierStep { step, run_id } => {
+                check.source = "earlier_step".to_string();
+                check.step = step;
+                check.run_id = run_id;
+            }
             Source::Ci { job, url } => {
                 check.source = "ci".to_string();
                 check.job = job;
@@ -257,6 +278,22 @@ fn collect(
         out.push(check);
     }
     out
+}
+
+/// The checks earlier steps passed on `head` (#4706); `None` when the tree isn't clean or there is
+/// no git dir.
+fn keeper(opts: &AcceptanceOptions, head: &str) -> Option<Keeper> {
+    if !clean_at(&opts.repo, head) {
+        return None;
+    }
+    let store = Store::open(&opts.repo)?;
+    let ran_in = opts
+        .step
+        .clone()
+        .zip(opts.run_id.clone())
+        .map(|(step, run_id)| RanIn { step, run_id });
+    let deciders = deciders(&DeciderInputs::from_env(&opts.repo, &opts.config));
+    Some(Keeper::open(store, head, deciders, ran_in))
 }
 
 /// [`run_acceptance`], with its progress lines going to `progress`.
@@ -319,7 +356,12 @@ pub(super) fn run_acceptance_with(
         validate_status: None,
         cancelled: false,
         disk_full: None,
-        gate: Some(Gate::new(evidence, narrow, opts.list)),
+        gate: Some(Gate::new(
+            evidence,
+            narrow,
+            opts.list,
+            keeper(opts, &head),
+        )),
         near: None,
         passed: Default::default(),
         ran_early: Vec::new(),
@@ -344,6 +386,8 @@ pub(super) fn run_acceptance_with(
             run.stage(stage, &mut rec);
         } else {
             run.guarded_stage(stage, &mut rec);
+            // Before the returns below: what passed before a full disk or a cancel still holds.
+            run.settle(&rec);
         }
         if let Some(command) = run.disk_full.take() {
             return AcceptanceOutcome::DiskFull { command };
