@@ -485,7 +485,10 @@ def decide(facts: PrFacts) -> Decision:
 
 # --- what follows, and what the gate asks ------------------------------------------------
 
-FULL_REVIEW: NextReview = {"kind": "full", "since": None}
+# The largest line the decision's types hold (a u32 in Rust).
+MAX_LINE = 2**32 - 1
+
+FULL_REVIEW: NextReview = {"kind": "full"}
 
 
 def next_step(facts: PrFacts, review: Review) -> Optional[str]:
@@ -602,14 +605,16 @@ def text_of(finding: Dict[str, Any], key: str, default: str = "") -> str:
     return (value if isinstance(value, str) else json.dumps(value)).strip()
 
 
-def line_of(finding: Dict[str, Any]) -> int:
+def line_of(finding: Dict[str, Any]) -> Optional[int]:
+    """The line the finding names; None when it names none."""
     value = finding.get("line")
     if isinstance(value, bool):
-        return 0
+        return None
     try:
-        return math.floor(float(value or 0))
+        line = math.floor(float(value or 0))
     except (TypeError, ValueError, OverflowError):
-        return 0
+        return None
+    return line if 0 < line <= MAX_LINE else None
 
 
 def asked_finding(finding: Dict[str, Any]) -> AskedFinding:
@@ -667,7 +672,7 @@ def blocking_list(review: Review) -> str:
     for finding in findings[:MOST_NAMED_FINDINGS]:
         place = part(finding, "file", "") or "(no file)"
         line = line_of(finding)
-        if line > 0 and place != "(no file)":
+        if line is not None and place != "(no file)":
             place += f":{line}"
         named.append(f"{part(finding, 'reviewer', 'reviewer')} {place}")
     more = len(findings) - len(named)

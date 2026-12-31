@@ -434,8 +434,8 @@ impl<'a> History<'a> {
         let (signed, head) = (short(commit), short(self.head));
         let base = self.base_ref.trim_start_matches("origin/");
         match since {
+            Ok(since) if since.covers.covers_head() => None,
             Ok(since) => match &since.covers {
-                CoversHead::Exact | CoversHead::PlainBaseMerges => None,
                 CoversHead::HandChangedBaseMerges { .. } => {
                     let merge = since.pipeline_merge.as_ref()?;
                     let files: Vec<&str> = merge.files.iter().take(5).map(String::as_str).collect();
@@ -446,7 +446,7 @@ impl<'a> History<'a> {
                         files.join(", ")
                     ))
                 }
-                CoversHead::NewCommits { .. } | CoversHead::NotAnAncestor => Some(format!(
+                _ => Some(format!(
                     "the sign-off was given for {signed}, and head {head} has more than merges of \
                      {base} since then"
                 )),

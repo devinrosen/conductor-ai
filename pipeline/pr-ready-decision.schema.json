@@ -66,9 +66,13 @@
           "type": "string"
         },
         "line": {
-          "description": "0 when the finding names no line.",
-          "format": "int64",
-          "type": "integer"
+          "description": "Null when the finding names no line.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "message": {
           "type": "string"
@@ -149,25 +153,63 @@
       "type": "object"
     },
     "NextReview": {
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "$ref": "#/definitions/ReviewKind"
+      "description": "The review that follows a decision.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The whole PR.",
+          "properties": {
+            "kind": {
+              "const": "full",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         },
-        "since": {
-          "description": "The commit it starts after; null for a full review.",
-          "pattern": "^[0-9a-f]{40}$",
-          "type": [
-            "string",
-            "null"
-          ]
+        {
+          "additionalProperties": false,
+          "description": "The commits since the last review.",
+          "properties": {
+            "kind": {
+              "const": "incremental",
+              "type": "string"
+            },
+            "since": {
+              "description": "The commit it starts after.",
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "since"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What was changed by hand in merges of the base, and the PR's own files.",
+          "properties": {
+            "kind": {
+              "const": "resolution",
+              "type": "string"
+            },
+            "since": {
+              "description": "The commit it starts after.",
+              "pattern": "^[0-9a-f]{40}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "since"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "kind",
-        "since"
-      ],
-      "type": "object"
+      ]
     },
     "Reason": {
       "additionalProperties": false,
@@ -185,25 +227,6 @@
         "text"
       ],
       "type": "object"
-    },
-    "ReviewKind": {
-      "oneOf": [
-        {
-          "const": "full",
-          "description": "The whole PR.",
-          "type": "string"
-        },
-        {
-          "const": "incremental",
-          "description": "The commits since the last review.",
-          "type": "string"
-        },
-        {
-          "const": "resolution",
-          "description": "What was changed by hand in merges of the base, and the PR's own files.",
-          "type": "string"
-        }
-      ]
     }
   },
   "description": "What the merge check's rules print: one decision with every reason for it.",

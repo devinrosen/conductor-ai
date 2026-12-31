@@ -319,6 +319,14 @@ pub enum CoversHead {
     NotAnAncestor,
 }
 
+impl CoversHead {
+    /// Whether a review or an answer given at the earlier commit still stands for the head: nothing
+    /// came after it, or only merges of the base that nobody changed.
+    pub fn covers_head(&self) -> bool {
+        matches!(self, Self::Exact | Self::PlainBaseMerges)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Acceptance {
     pub by: String,
@@ -463,16 +471,10 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
         Some((standing, review)) => asked.acceptance(&standing, &review, after_conflict),
         None => Ok(people::Answer::NotAsked),
     });
-    let mut acceptance_gap = match &accepted {
-        Ok(people::Answer::No(reason)) => Some(reason.clone()),
-        _ => None,
-    };
-    if let Err(why) = &accepted {
-        // Without a review there is nothing to accept.
-        acceptance_gap = review
-            .is_some()
-            .then(|| format!("looking up an acceptance failed: {why}"));
-    }
+    // Without a review there is nothing to accept, so a failed lookup is no gap.
+    let acceptance_gap = (review.is_some() || accepted.is_ok())
+        .then(|| gap_of(&accepted, "looking up an acceptance failed"))
+        .flatten();
     let acceptance = gaps
         .known("acceptance", accepted)
         .and_then(people::Answer::yes);
@@ -482,11 +484,7 @@ pub fn collect(repo: &Path, input: &Input, db: &Database) -> Collected {
     }
 
     let signed = asked.sign_off();
-    let mut sign_off_gap = match &signed {
-        Ok(people::Answer::No(reason)) => Some(reason.clone()),
-        Err(why) => Some(format!("looking it up failed: {why}")),
-        Ok(_) => None,
-    };
+    let mut sign_off_gap = gap_of(&signed, "looking it up failed");
     let sign_off = gaps
         .known("sign_off", signed)
         .and_then(people::Answer::yes)
@@ -855,6 +853,16 @@ fn check_facts(
 fn one_line(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     prefix_chars(&words.join(" "), MAX_TEXT)
+}
+
+/// Why a person's answer doesn't count: the reason the lookup gave, or that it failed. Null when
+/// it counts or nothing asked.
+fn gap_of<T>(answer: &Result<people::Answer<T>, String>, failed: &str) -> Option<String> {
+    match answer {
+        Ok(people::Answer::No(reason)) => Some(reason.clone()),
+        Err(why) => Some(format!("{failed}: {why}")),
+        Ok(_) => None,
+    }
 }
 
 #[cfg(test)]

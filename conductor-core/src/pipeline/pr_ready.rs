@@ -110,42 +110,34 @@ pub enum Ask {
 pub struct AskedFinding {
     pub reviewer: String,
     pub file: String,
-    /// 0 when the finding names no line.
-    pub line: i64,
+    /// Null when the finding names no line.
+    pub line: Option<u32>,
     pub severity: String,
     pub message: String,
 }
 
+/// The review that follows a decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NextReview {
-    pub kind: ReviewKind,
-    /// The commit it starts after; null for a full review.
-    #[schemars(regex(pattern = r"^[0-9a-f]{40}$"))]
-    pub since: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewKind {
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NextReview {
     /// The whole PR.
     Full,
     /// The commits since the last review.
-    Incremental,
+    Incremental {
+        /// The commit it starts after.
+        #[schemars(regex(pattern = r"^[0-9a-f]{40}$"))]
+        since: String,
+    },
     /// What was changed by hand in merges of the base, and the PR's own files.
-    Resolution,
+    Resolution {
+        /// The commit it starts after.
+        #[schemars(regex(pattern = r"^[0-9a-f]{40}$"))]
+        since: String,
+    },
 }
 
-impl ReviewKind {
-    const ALL: [Self; 3] = [Self::Full, Self::Incremental, Self::Resolution];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Incremental => "incremental",
-            Self::Resolution => "resolution",
-        }
-    }
+impl NextReview {
+    const KINDS: [&'static str; 3] = ["full", "incremental", "resolution"];
 }
 
 // --- the answer --------------------------------------------------------------------------
@@ -303,12 +295,8 @@ impl Floor<'_> {
             facts.sign_off.as_ref().map(|s| &s.covers_head),
             facts.gate_sign_off.as_ref().map(|s| &s.covers_head),
         ];
-        let covers = |covers: &Option<CoversHead>| {
-            matches!(
-                covers,
-                Some(CoversHead::Exact | CoversHead::PlainBaseMerges)
-            )
-        };
+        let covers =
+            |covers: &Option<CoversHead>| covers.as_ref().is_some_and(CoversHead::covers_head);
         if answers.into_iter().flatten().any(covers) {
             return;
         }
@@ -353,7 +341,7 @@ impl Floor<'_> {
     fn pipeline_change_approved(&mut self, ask: &[Ask]) {
         let facts = self.facts;
         let signed_off = |covers: &Option<CoversHead>| match covers {
-            Some(CoversHead::Exact | CoversHead::PlainBaseMerges) => true,
+            Some(covers) if covers.covers_head() => true,
             Some(CoversHead::HandChangedBaseMerges { pipeline_files, .. }) => {
                 pipeline_files.is_empty()
             }
@@ -609,9 +597,13 @@ fn read_finding(at: &At) -> Result<AskedFinding, String> {
     Ok(AskedFinding {
         reviewer: object.key("reviewer").text()?,
         file: object.key("file").words()?,
-        line: match line.value.and_then(Value::as_i64) {
-            Some(number) => number,
-            None => return line.wrong("a whole number"),
+        line: match line.value {
+            Some(Value::Null) => None,
+            Some(number) => match number.as_u64().map(u32::try_from) {
+                Some(Ok(number)) => Some(number),
+                _ => return line.wrong("a whole number or null"),
+            },
+            None => return line.wrong("a whole number or null"),
         },
         severity: object.key("severity").text()?,
         message: object.key("message").text()?,
@@ -635,21 +627,27 @@ fn read_earlier(at: &At) -> Result<EarlierAcceptance, String> {
 
 fn read_review(at: &At) -> Result<NextReview, String> {
     let object = at.object(&["kind", "since"])?;
-    let kind = object
-        .key("kind")
-        .one_of(&ReviewKind::ALL, ReviewKind::name)?;
+    let kind = object.key("kind").one_of(&NextReview::KINDS, |kind| kind)?;
     let since = object.key("since");
+    if kind == "full" {
+        return if since.value.is_none() || since.is_null() {
+            Ok(NextReview::Full)
+        } else {
+            since.wrong("left out or null with a full review")
+        };
+    }
     let is_commit = |text: &&str| {
         text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    let commit = since.value.and_then(Value::as_str).filter(is_commit);
-    let since = match (kind, commit) {
-        (ReviewKind::Full, _) if since.is_null() => None,
-        (ReviewKind::Full, _) => return since.wrong("null with a full review"),
-        (_, Some(commit)) => Some(commit.to_string()),
-        (_, None) => return since.wrong("a commit of 40 characters"),
+    let Some(since) = since.value.and_then(Value::as_str).filter(is_commit) else {
+        return since.wrong("a commit of 40 characters");
     };
-    Ok(NextReview { kind, since })
+    let since = since.to_string();
+    Ok(if kind == "incremental" {
+        NextReview::Incremental { since }
+    } else {
+        NextReview::Resolution { since }
+    })
 }
 
 #[cfg(test)]

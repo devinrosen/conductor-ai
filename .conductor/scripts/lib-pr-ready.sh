@@ -84,7 +84,7 @@ emit() {
     # Only these two results are about the head the review is on.
     | (if $marker == "pr_ready" or $marker == "checks_pending"
        then [$ask[] | select(.kind == "removed_test")
-             | .finding + {earlier: (.earlier | if . == null then null
+             | .finding + {line: (.finding.line // 0), earlier: (.earlier | if . == null then null
                  else .file_changed |= (if . == null then "unknown" else tostring end) end)}]
        else [] end) as $tests
     # A sign-off from an earlier run that still covers the head: the gate does not ask again (#4649).

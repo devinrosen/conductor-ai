@@ -13,7 +13,7 @@ use super::{
 };
 use crate::github::TRUSTED_ASSOCIATIONS;
 use crate::workflow::review_acceptance::{
-    acceptance_for_pr, repo_of_run, withheld_sign_off_for_pr, AcceptanceLookup, AcceptedFinding,
+    acceptances_for_pr, repo_of_run, withheld_sign_off_for_pr, AcceptanceLookup, AcceptedFinding,
     ReviewAcceptance, WithheldLookup, WithheldSignOff,
 };
 
@@ -55,6 +55,7 @@ impl<T> Answer<T> {
 }
 
 const NO_DATABASE: &str = "there is no conductor database";
+const UNKNOWN_RUN: &str = "the run that asks is not in the database or has no registered repo";
 const AFTER_CONFLICT: &str = "after a conflict an agent resolved, the review on the resolved head \
     must be All Clear; earlier acceptances don't count. Run iterate-pr to fix or answer the findings";
 const NOTHING_TO_ASK_WITH: &str =
@@ -67,12 +68,10 @@ const NO_DATA: &str = "the review has no readable data and is not the one the ga
 /// How many earlier reviewed commits are searched for an acceptance to show.
 const EARLIER_COMMITS: usize = 10;
 
-/// The repo of the run that asks.
+/// The repo of the run that asks, or why there is none.
 enum RepoOfRun<'a> {
-    NoDatabase,
-    /// The run isn't in the database, or has no repo there.
-    Unknown,
     Known(&'a Connection, String),
+    Missing(&'static str),
 }
 
 impl Asked<'_> {
@@ -97,18 +96,15 @@ impl Asked<'_> {
             return no(NOTHING_TO_ASK_WITH);
         };
         let (conn, repo_id) = match self.repo(run_id)? {
-            RepoOfRun::NoDatabase => return no(NO_DATABASE),
-            RepoOfRun::Unknown => {
-                return no("the run that asks is not in the database or has no registered repo")
-            }
             RepoOfRun::Known(conn, repo_id) => (conn, repo_id),
+            RepoOfRun::Missing(why) => return no(why),
         };
         let pr = self.pr.ok_or(PR_UNREADABLE)?;
-        let lookup = acceptance_for_pr(conn, &repo_id, pr.number, commit)
-            .map_err(|e| unreadable(&e.to_string()))?;
-        let accepted = match lookup {
-            AcceptanceLookup::Accepted(accepted) => accepted,
-            AcceptanceLookup::NotAccepted { reason, .. } => return Ok(Answer::No(reason)),
+        let lookups = accepted_at(conn, &repo_id, pr.number, &[commit])?;
+        let accepted = match lookups.into_iter().next() {
+            Some(AcceptanceLookup::Accepted(accepted)) => accepted,
+            Some(AcceptanceLookup::NotAccepted { reason, .. }) => return Ok(Answer::No(reason)),
+            None => return no(NOTHING_TO_ASK_WITH),
         };
         if !accepted.recorded {
             return no(NOT_POSTED);
@@ -139,16 +135,12 @@ impl Asked<'_> {
             return Ok(Answer::NotAsked);
         };
         let (conn, repo_id) = match self.repo(run_id)? {
-            RepoOfRun::NoDatabase => return Ok(Answer::No(NO_DATABASE.to_string())),
-            RepoOfRun::Unknown => {
-                let reason = "the run that asks is not in the database or has no repo";
-                return Ok(Answer::No(reason.to_string()));
-            }
             RepoOfRun::Known(conn, repo_id) => (conn, repo_id),
+            RepoOfRun::Missing(why) => return Ok(Answer::No(why.to_string())),
         };
         let pr = self.pr.ok_or(PR_UNREADABLE)?;
-        let lookup = withheld_sign_off_for_pr(conn, &repo_id, run_id, pr.number)
-            .map_err(|e| unreadable(&e.to_string()))?;
+        let lookup =
+            withheld_sign_off_for_pr(conn, &repo_id, run_id, pr.number).map_err(unreadable)?;
         Ok(match lookup {
             WithheldLookup::SignedOff(sign_off) => Answer::Yes(*sign_off),
             WithheldLookup::NotSignedOff { reason } => Answer::No(reason),
@@ -228,28 +220,39 @@ impl Asked<'_> {
         let RepoOfRun::Known(conn, repo_id) = self.repo(run_id)? else {
             return Ok(Vec::new());
         };
-        let mut accepted = Vec::new();
-        for commit in earlier.take(EARLIER_COMMITS) {
-            let lookup = acceptance_for_pr(conn, &repo_id, pr.number, commit)
-                .map_err(|e| unreadable(&e.to_string()))?;
-            if let AcceptanceLookup::Accepted(acceptance) = lookup {
-                if acceptance.recorded {
-                    accepted.push(*acceptance);
-                }
-            }
-        }
-        Ok(accepted)
+        let earlier: Vec<&str> = earlier.take(EARLIER_COMMITS).map(String::as_str).collect();
+        let lookups = accepted_at(conn, &repo_id, pr.number, &earlier)?;
+        Ok(lookups
+            .into_iter()
+            .filter_map(|lookup| match lookup {
+                AcceptanceLookup::Accepted(acceptance) if acceptance.recorded => Some(*acceptance),
+                _ => None,
+            })
+            .collect())
     }
 
     fn repo(&self, run_id: &str) -> Result<RepoOfRun<'_>, String> {
         let conn = match self.db {
-            Database::Missing => return Ok(RepoOfRun::NoDatabase),
+            Database::Missing => return Ok(RepoOfRun::Missing(NO_DATABASE)),
             Database::Unreadable(why) => return Err(unreadable(why)),
             Database::Open(conn) => *conn,
         };
-        let repo_id = repo_of_run(conn, run_id).map_err(|e| unreadable(&e.to_string()))?;
-        Ok(repo_id.map_or(RepoOfRun::Unknown, |id| RepoOfRun::Known(conn, id)))
+        let repo_id = repo_of_run(conn, run_id).map_err(unreadable)?;
+        Ok(repo_id.map_or(RepoOfRun::Missing(UNKNOWN_RUN), |id| {
+            RepoOfRun::Known(conn, id)
+        }))
     }
+}
+
+/// What the database says about the review stop of each of these commits of the PR, in one walk of
+/// the repo's gates, in the commits' order.
+fn accepted_at(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+    commits: &[&str],
+) -> Result<Vec<AcceptanceLookup>, String> {
+    acceptances_for_pr(conn, repo_id, pr_number, commits).map_err(unreadable)
 }
 
 /// Whether `accepted` is about the test that `finding` is about: the same reviewer and file, and
@@ -275,8 +278,11 @@ fn names_test(message: &str, name: &str) -> bool {
         })
 }
 
-fn unreadable(why: &str) -> String {
-    format!("conductor's database can't be read: {}", one_line(why))
+fn unreadable(why: impl std::fmt::Display) -> String {
+    format!(
+        "conductor's database can't be read: {}",
+        one_line(&why.to_string())
+    )
 }
 
 /// Whether there are `blocking` findings and the gate showed each one.

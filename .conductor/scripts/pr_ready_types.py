@@ -39,8 +39,8 @@ Ask = Union[AskPipelineChange, AskRemovedTest]
 # A finding as the merge gate shows and records it.
 class AskedFinding(TypedDict):
     file: str
-    # 0 when the finding names no line.
-    line: int
+    # Null when the finding names no line.
+    line: Optional[int]
     message: str
     reviewer: str
     severity: str
@@ -164,10 +164,27 @@ class GithubApproval(TypedDict):
 Mergeable = Literal["mergeable", "conflicting", "unknown"]
 
 
-class NextReview(TypedDict):
-    kind: ReviewKind
-    # The commit it starts after; null for a full review.
-    since: Optional[str]
+# The whole PR.
+class NextReviewFull(TypedDict):
+    kind: Literal["full"]
+
+
+# The commits since the last review.
+class NextReviewIncremental(TypedDict):
+    kind: Literal["incremental"]
+    # The commit it starts after.
+    since: str
+
+
+# What was changed by hand in merges of the base, and the PR's own files.
+class NextReviewResolution(TypedDict):
+    kind: Literal["resolution"]
+    # The commit it starts after.
+    since: str
+
+
+# The review that follows a decision.
+NextReview = Union[NextReviewFull, NextReviewIncremental, NextReviewResolution]
 
 
 class Pr(TypedDict):
@@ -262,9 +279,6 @@ class Review(TypedDict):
     incomplete: bool
     # The verdict of its data, else of its heading.
     overall_approved: bool
-
-
-ReviewKind = Literal["full", "incremental", "resolution"]
 
 
 class SignOff(TypedDict):

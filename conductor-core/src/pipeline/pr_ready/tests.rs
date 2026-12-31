@@ -302,7 +302,7 @@ fn any_other_decision_passes_unchanged() {
         json!({
             "decision": "wait_for_checks", "reasons": [{"rule": "a", "text": "b"}],
             "ask": [{"kind": "removed_test", "earlier": null, "finding": {
-                "reviewer": "Test Coverage", "file": "a.rs", "line": 0, "severity": "warning",
+                "reviewer": "Test Coverage", "file": "a.rs", "line": null, "severity": "warning",
                 "message": "m"}}],
         }),
         json!({
@@ -311,7 +311,7 @@ fn any_other_decision_passes_unchanged() {
         }),
         json!({
             "decision": "bring_in_base", "reasons": [{"rule": "a", "text": "b"}, {"rule": "c", "text": "d"}],
-            "review": {"kind": "full", "since": null},
+            "review": {"kind": "full"},
         }),
     ] {
         let checked = check(&draft, &run(&decision.to_string()));
@@ -414,7 +414,7 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
         (
             "/ask/1/finding/line",
             json!("1"),
-            "`ask[1].finding.line` must be a whole number",
+            "`ask[1].finding.line` must be a whole number or null",
         ),
         (
             "/ask/1/finding/file",
@@ -446,7 +446,16 @@ fn an_answer_that_is_no_decision_refuses_and_names_the_field() {
             json!(null),
             "`review.since` must be a commit",
         ),
-        ("/review/kind", json!("full"), "`review.since` must be null"),
+        (
+            "/review/kind",
+            json!("full"),
+            "`review.since` must be left out or null",
+        ),
+        (
+            "/ask/1/finding/line",
+            json!(-1),
+            "`ask[1].finding.line` must be a whole number or null",
+        ),
     ] {
         let mut answer = whole.clone();
         *answer.pointer_mut(pointer).unwrap() = value;
@@ -484,7 +493,22 @@ fn every_kind_has_the_name_that_the_types_have() {
     for kind in DecisionKind::ALL {
         assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
     }
-    for kind in ReviewKind::ALL {
-        assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
+    for (review, name) in [
+        (NextReview::Full, "full"),
+        (
+            NextReview::Incremental {
+                since: OTHER.into(),
+            },
+            "incremental",
+        ),
+        (
+            NextReview::Resolution {
+                since: OTHER.into(),
+            },
+            "resolution",
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&review).unwrap()["kind"], name);
+        assert!(NextReview::KINDS.contains(&name));
     }
 }

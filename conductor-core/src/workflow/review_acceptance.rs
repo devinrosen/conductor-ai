@@ -258,15 +258,38 @@ pub fn acceptance_for_pr(
     pr_number: u64,
     head_sha: &str,
 ) -> Result<AcceptanceLookup> {
-    let found = scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
-        if out.review_stop_head.eq_ignore_ascii_case(head_sha) {
-            return judge(conn, &gate).map(Some);
+    let mut lookups = acceptances_for_pr(conn, repo_id, pr_number, &[head_sha])?;
+    Ok(lookups.remove(0))
+}
+
+/// [`acceptance_for_pr`] for several commits, in one walk of the repo's gates: one lookup for each
+/// commit of `head_shas`, in its order.
+pub fn acceptances_for_pr(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+    head_shas: &[&str],
+) -> Result<Vec<AcceptanceLookup>> {
+    let mut found: Vec<Option<AcceptanceLookup>> = head_shas.iter().map(|_| None).collect();
+    scan_pr_gates(conn, repo_id, pr_number, |gate, out| {
+        // The newest gate of a commit decides it; the ones after it are about the same commit.
+        let at = head_shas
+            .iter()
+            .zip(&found)
+            .position(|(sha, got)| got.is_none() && out.review_stop_head.eq_ignore_ascii_case(sha));
+        if let Some(at) = at {
+            found[at] = Some(judge(conn, &gate)?);
         }
-        Ok(None)
+        Ok(found.iter().all(Option::is_some).then_some(()))
     })?;
-    Ok(found.unwrap_or_else(|| {
-        AcceptanceLookup::no(format!("{NO_GATE} for PR #{pr_number} at this commit"))
-    }))
+    Ok(found
+        .into_iter()
+        .map(|got| {
+            got.unwrap_or_else(|| {
+                AcceptanceLookup::no(format!("{NO_GATE} for PR #{pr_number} at this commit"))
+            })
+        })
+        .collect())
 }
 
 /// Walks the repo's review-stop gates that were about this PR, newest first, with the output of
@@ -1154,6 +1177,27 @@ mod tests {
             acceptance_for_pr(&conn, "r1", 7, OTHER_HEAD).unwrap(),
             false,
         );
+    }
+
+    #[test]
+    fn one_walk_answers_for_each_commit_as_a_walk_of_its_own_does() {
+        let conn = setup_db();
+        iterate_run(&conn, "i1");
+        stop(&conn, "i1", 4, OTHER_HEAD, "false");
+        gate(&conn, "i1", 5, "completed", Some("mcp"), false, None);
+        stop(&conn, "i1", 14, HEAD, "false");
+        gate(&conn, "i1", 15, "completed", Some("mcp"), true, None);
+        let never = "c".repeat(40);
+        let commits = [HEAD, never.as_str(), OTHER_HEAD];
+        let together = acceptances_for_pr(&conn, "r1", 7, &commits).unwrap();
+        let apart: Vec<AcceptanceLookup> = commits
+            .iter()
+            .map(|commit| acceptance_for_pr(&conn, "r1", 7, commit).unwrap())
+            .collect();
+        assert_eq!(together, apart);
+        assert!(matches!(together[0], AcceptanceLookup::Accepted(_)));
+        is_refused(together[1].clone(), false);
+        is_refused(together[2].clone(), false);
     }
 
     #[test]

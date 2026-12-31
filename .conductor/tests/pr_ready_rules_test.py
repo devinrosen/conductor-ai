@@ -447,7 +447,7 @@ class TheFindings(RulesTest):
             "review_all_clear",
             "blocked only by sign-off findings (removed or flipped tests), and ana, bo replied",
         )
-        self.assertEqual(got["review"], {"kind": "full", "since": None})
+        self.assertEqual(got["review"], {"kind": "full"})
         for setting in ("dry_run", "auto_rereview"):
             document = blocked([removed_test()], answered_by=["ana"])
             document["request"][setting] = setting == "dry_run"
@@ -480,6 +480,18 @@ class TheFindings(RulesTest):
         )
         document["request"]["after_gate"] = True
         self.refuses(document, "review_all_clear", "not All Clear")
+
+    def test_a_finding_without_a_line_is_asked_with_a_null_line(self) -> None:
+        lines = [None, 0, -3, "?", True, 2**40, "7", 7.9]
+        document = blocked(
+            [removed_test(f"tests/{n}.rs") | {"line": line} for n, line in enumerate(lines)],
+            earlier_acceptances=[None] * len(lines),
+            request__ask_sign_off=True,
+        )
+        got = self.ready(document, "a person is asked about 8 removed or flipped test finding(s)")
+        self.assertEqual(
+            [a["finding"]["line"] for a in got["ask"]], [None] * 6 + [7, 7]
+        )
 
     def test_the_gate_does_not_ask_about_other_findings(self) -> None:
         cases: List[List[Json]] = [[removed_test(), finding()], [removed_test("")], []]
@@ -672,7 +684,7 @@ class TheBase(RulesTest):
     def test_after_a_reply_the_whole_pr_is_reviewed(self) -> None:
         document = blocked([removed_test()], answered_by=["ana"], base=self.CONFLICTS)
         got = self.check(document, "bring_in_base", "base_contained")
-        self.assertEqual(got["review"], {"kind": "full", "since": None})
+        self.assertEqual(got["review"], {"kind": "full"})
 
     def test_a_conflict_nobody_resolves_refuses(self) -> None:
         self.refuses(
