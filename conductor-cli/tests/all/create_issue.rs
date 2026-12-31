@@ -89,8 +89,14 @@ impl Fixture {
         cmd.output().unwrap()
     }
 
+    /// The calls the stub logged, without the `gh --version` probe the binary makes at start.
     fn gh_calls(&self) -> String {
-        std::fs::read_to_string(self.stub.path().join("gh.log")).unwrap_or_default()
+        std::fs::read_to_string(self.stub.path().join("gh.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l != "--version")
+            .map(|l| format!("{l}\n"))
+            .collect()
     }
 
     fn assert_nothing_created(&self) {
