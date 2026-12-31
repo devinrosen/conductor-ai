@@ -86,6 +86,63 @@ sccache could still pay on a machine that does many builds from nothing and few 
 
 Existing `target/` directories can stay. The first build in each recompiles once, because the settings changed, and later builds are incremental.
 
+### What a change compiles
+
+`scripts/measure-rebuild.py COMMIT` clones a commit, builds the tests once, then appends one line to a file and builds again (`cargo test --workspace --no-run --features conductor-core/test-helpers`), twice per edit. Measured on an M4 Pro, 12 cores, before the split of conductor-verify (`337dc3b8`) and after it (`baa42423`). Seconds, with the 1-minute load average just before each build:
+
+| edit in | before: s (load) | after: s (load) |
+|---|---|---|
+| `conductor-base/src/text_util.rs` | 16.5 (17.2), 14.3 (15.5) | 13.5 (8.0), 12.7 (8.1) |
+| conductor-verify (`verify_run/mod.rs`; in conductor-core before) | 12.5 (13.9), 12.1 (14.2) | 11.9 (8.5), 11.7 (7.8) |
+| `conductor-core/src/queue/mod.rs` | 18.7 (12.6), 18.2 (9.7) | 17.9 (9.6), 17.9 (8.8) |
+
+The first build from nothing took 88 s before and 70 s after. The "before" run had other builds going (load 10 to 17), so its times are higher than the "after" run's (load 8 to 10); read differences of 1 s or less as noise.
+
+What cargo compiles, from the `Compiling` lines of the second build of each edit:
+
+- Edit in conductor-base: before conductor-base, conductor-core, conductor-server, conductor-tui, conductor-cli; after the same with conductor-verify added.
+- Edit in conductor-verify: conductor-verify, conductor-core, conductor-server, conductor-tui, conductor-cli. **conductor-base isn't compiled again.** Before the split the same edit compiled conductor-core, conductor-server, conductor-tui and conductor-cli.
+- Edit in `queue`: conductor-core, conductor-server, conductor-tui, conductor-cli, before and after.
+
+The ten slowest pieces of `--timings` (seconds each; pieces run side by side, so they don't add up to the total). Edit in conductor-verify, after the split:
+
+| s | piece |
+|---|---|
+| 8.0 | conductor-core unit tests |
+| 3.6 | conductor-server unit tests |
+| 3.2 | conductor-core library |
+| 2.9 | conductor-cli tests of bin `conductor` |
+| 2.6 | conductor-cli bin `conductor` |
+| 2.4 | conductor-server test program `all` |
+| 2.2 | conductor-tui tests of bin `conductor-tui` |
+| 2.1 | conductor-server library |
+| 1.8 | conductor-cli test program `all` |
+| 1.6 | conductor-tui bin `conductor-tui` |
+
+Edit in `queue` (after; before is within 0.5 s of it for every piece except conductor-core's library at 5.7 and its unit tests at 12.0):
+
+| s | piece |
+|---|---|
+| 11.9 | conductor-core unit tests |
+| 5.8 | conductor-server unit tests |
+| 5.4 | conductor-core library |
+| 4.5 | conductor-cli tests of bin `conductor` |
+| 3.9 | conductor-cli bin `conductor` |
+| 3.5 | conductor-server library |
+| 3.3 | conductor-server test program `all` |
+| 2.3 | conductor-tui tests of bin `conductor-tui` |
+| 2.1 | conductor-tui bin `conductor-tui` |
+| 2.0 | conductor-cli test program `all` |
+
+Edit in conductor-base, after: conductor-core unit tests 8.3, conductor-server unit tests 3.6, conductor-core library 3.4, conductor-cli tests of bin `conductor` 3.1, conductor-server test program `all` 2.6, conductor-tui tests 2.5, conductor-cli bin 2.5, conductor-tui bin 2.2, conductor-server library 1.9, conductor-tui unit tests 1.7.
+
+**What the table says:**
+
+- Moving verify out of conductor-core saved little: about 0.5 s on an edit in verify's own code. Only about 21,000 of conductor-core's 306,000 lines left, and what is slow is not conductor-core's library (3 s) but its unit tests (8 s) and what links on top of it: conductor-server, conductor-cli and conductor-tui, which are compiled again after every change in conductor-core. Together those pieces take more than the crate itself.
+- An edit in `queue` is the slowest of the three (about 18 s) and didn't change, because queue stays in conductor-core.
+- Splitting off the queue and the workflow code, about half of what is left, would make an edit in either compile a smaller crate, but the crates above still link again, and conductor-core's unit tests would still be the largest piece for whatever stays. Expect a saving of a few seconds per edit, not a halving. It pays only if the new crates also stop conductor-cli, conductor-server and conductor-tui from being compiled again, which they won't while those depend on conductor-core, which re-exports everything.
+- The first build from nothing got 18 s shorter, because the crates compile side by side.
+
 ### The scripts' shared target directory
 
 `build.sh`, `restart.sh`, `install-cli.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
