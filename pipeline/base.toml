@@ -47,6 +47,7 @@ version = "0.52.3"
 # Set to "0.49.0" since the 0.49.0 release: a repo on this base may write [flaky] budget and a duration string for timeout in verify.toml (#4606), which an older conductor's verify.toml parser refuses.
 # Set to "0.51.0" since the 0.51.0 release: base scripts no longer treat a {{name}} value as unset, so they need a conductor whose engine leaves an unset child-workflow input out instead of passing the text {{name}} (runkon#508, #4630; with an older conductor a child's script reads that text as a value).
 # Raise it to "0.53.0" with the 0.53.0 release: the scripts that read a posted review call conductor pipeline posted-reviews and review-scope (#4125; with an older conductor the reviews can't be read: every review is a full one and check-pr-ready.sh fails).
+# Raise it to "0.53.0" with the 0.53.0 release: submit-review.sh builds the review with conductor pipeline review-body, and review-stop.sh checks its result with review-result (#4729; with an older conductor submit-review fails before it posts, and review-stop only warns).
 # Raise it to "0.53.0" with the 0.53.0 release: aggregate-reviews.sh relies on conductor pipeline review-state reading the reviewers' `previous` rulings (#4689; an older conductor ignores them, so a finding its reviewer ruled resolved can still block, and one ruled open blocks as "did not approve but listed no finding").
 min_conductor = "0.51.0"
 

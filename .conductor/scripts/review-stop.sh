@@ -3,7 +3,7 @@
 # round cap (#3721).
 #
 # Runs as iterate-pr's `review-stop` step, after each cycle's review (a reused review or
-# `call workflow review-pr`) and before needs-triage. Pure: reads only the variables below,
+# `call workflow review-pr`) and before needs-triage. It reads only the variables below, and calls
 # no gh or git. Never name this step review-*: aggregate-reviews.sh counts
 # every review-* step as a reviewer.
 #
@@ -46,7 +46,8 @@
 # and review_max_rounds (the cap in effect). Those three are set whenever a review was read,
 # "0" for no findings, and all "" when none was: no aggregator entry yet, or unreadable
 # contexts. Every field is always emitted, since exported variables persist across loop
-# iterations. Never fails: bad input means no stop.
+# iterations. Bad input means no stop. It fails for two reasons: PRIOR_CONTEXTS_FILE can't be read,
+# or submit-review's result doesn't fit (below).
 #
 # What the gate shows (#3853): approving the gate accepts the open blocking findings at the
 # reviewed commit, so on a stop the step also records them: review_stop_pr, review_stop_head
@@ -60,6 +61,14 @@
 # workflow::review_acceptance reads this step's row together with the gate's answer. When the
 # PR, the commit or a complete review is missing, approving can't accept anything, and the
 # prompt says so.
+#
+# submit-review's result (#4729): a repo can replace that script, and an approval at the gate counts
+# by what it printed. So `conductor pipeline review-result` checks the latest review's entry
+# against pipeline/review-result.schema.json, and the step fails, naming the script and the field,
+# when it doesn't fit. A reused review has no such entry, and an entry with none of the
+# schema's fields (a dry run, no PR) posted no review, so neither is checked. A conductor older
+# than the command only warns.
+#
 # The matching helpers (trim, near, names, ...) live in lib-findings.sh, shared with
 # triage-coverage.sh (#3737), and so does the record, shared with pushback-disputed.sh (#3865).
 set -uo pipefail
@@ -71,6 +80,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-env-value.sh
 source "$(lib_path lib-env-value.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
 
 DEFAULT_MAX_REVIEW_ROUNDS=3
 
@@ -87,6 +98,34 @@ emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT [BLOCKING REPEATED MAX_ROUND
       review_blocking: $blocking, review_repeated: $repeated, review_max_rounds: $max_rounds,
       review_stop_prompt: $prompt} + $shown[0]' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+}
+
+# check_result CONTEXTS — fail when the result of the submit-review after the latest
+# review-aggregator doesn't fit. Contexts that jq can't read are only a warning: the step never
+# fails for them (header).
+check_result() {
+  local file err rc=0
+  file=$(mktemp "${TMPDIR:-/tmp}/review-stop.XXXXXX") || return 1
+  if ! err=$(jq -c "${FINDINGS_JQ_DEFS}"'
+    run_entries as $entries
+    | ([ $entries[] | select(.step == "review-aggregator") ] | last) as $latest
+    | select($latest != null and ($latest.o | has("review_id") | not))
+    | [ $entries[] | select(.step == "submit-review" and .idx > $latest.idx) ] | last // empty | .o
+    | select([ has("review_id", "review_url", "event", "reviewed_sha", "incomplete", "stale", "overall_approved") ] | any)
+  ' 2>&1 > "${file}" <<< "$1"); then
+    echo "Warning: the result of submit-review is not checked: the run's step outputs can't be read (${err})." >&2
+    : > "${file}"
+  fi
+  if [ -s "${file}" ] && ! PC_STDIN_FILE="${file}" pipeline_conductor pipeline review-result; then
+    if pipeline_conductor_unavailable; then
+      echo "Warning: the result of submit-review is not checked: this conductor has no \`pipeline review-result\` (0.53.0 or later)." >&2
+    else
+      echo "${PC_ERR:-\`${PC_CMD_TEXT} pipeline review-result\` failed (exit ${PC_RC})}" >&2
+      rc=1
+    fi
+  fi
+  rm -f "${file}"
+  return "${rc}"
 }
 
 MAX="${MAX_REVIEW_ROUNDS:-}"
@@ -111,6 +150,8 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
   emit '[]' "No prior contexts to check for a repeated finding or the round cap; no stop." "" "" ""
   exit 0
 fi
+
+check_result "${PRIOR_CONTEXTS}" || exit 1
 
 if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}"'
   def join_rounds: map(tostring) | join(", ");

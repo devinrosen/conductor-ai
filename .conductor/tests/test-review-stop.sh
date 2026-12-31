@@ -4,6 +4,9 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.53.0 or later"
+
 run_stop() { # PRIOR_CONTEXTS [MAX_REVIEW_ROUNDS]
   if [ "$#" -ge 2 ]; then
     run_script review-stop.sh "PRIOR_CONTEXTS=$1" "MAX_REVIEW_ROUNDS=$2"
@@ -282,18 +285,32 @@ run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry '[]'; submitted "$OLD_S
 assert_marker stop_for_review
 assert_jq '.review_stop_head == "" and .review_stop_review_id == "" and .review_stop_incomplete == ""'
 
-case_begin "an incomplete review, an unknown commit or an unknown PR: approving only stops iterating"
+case_begin "an incomplete review or an unknown PR: approving only stops iterating"
 run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" true)" PR_NUMBER=7
 assert_marker stop_for_review
 assert_jq '.review_stop_incomplete == "true"'
 assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("the review is incomplete") and contains("In the queue the item then fails.")'
-run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7
-assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("reviewed commit is not known")'
 for pr in ""; do
   run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" false)" "PR_NUMBER=$pr"
   assert_jq '.review_stop_pr == ""'
   assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("PR number is not known")'
 done
+
+case_begin "a result without its commit fails the step and names the field (#4729)"
+run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7
+assert_exit 1
+assert_stderr_contains '`reviewed_sha`: expected a 40-character commit, got ""'
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
+
+case_begin "a conductor without review-result only warns (#4729)"
+OLD_CONDUCTOR="$(scratch_dir)/conductor"
+printf '%s\n' '#!/bin/sh' "echo \"error: unrecognized subcommand 'review-result'\" >&2" 'exit 2' > "$OLD_CONDUCTOR"
+chmod +x "$OLD_CONDUCTOR"
+run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7 VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR"
+assert_exit 0
+assert_marker stop_for_review
+assert_stderr_contains "the result of submit-review is not checked"
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("reviewed commit is not known")'
 
 case_begin "a Security finding only a bot answered is shown and recorded, as the review posts it"
 ANSWERED=$(agg_entry "[$(bf Performance src/a.rs 1 'a')]" | jq -c '
