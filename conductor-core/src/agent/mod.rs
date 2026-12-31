@@ -1,4 +1,5 @@
 pub(crate) mod context;
+pub(crate) mod create_issue;
 pub(crate) mod db;
 pub(crate) mod log_parsing;
 pub(crate) mod manager;
@@ -9,6 +10,8 @@ pub(crate) mod types;
 // Re-export everything that was public in the old agent.rs
 
 pub use context::{build_startup_context, PR_REVIEW_SWARM_PROMPT_PREFIX};
+
+pub use create_issue::{create_issue, CreatedIssue, NewIssue};
 
 pub use log_parsing::{
     count_turns_in_log, count_turns_incremental, final_result_text, parse_agent_log,
