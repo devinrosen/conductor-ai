@@ -6,8 +6,9 @@
 # #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853, and
 # review-scope.sh, #4312), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
 # (lib-removed-tests.sh, #4312), changed (detect-declared-reviewers.sh, #3899) and device-on-base
-# (device-on-base.sh, #4492), posted-reviews (lib-review-delivery.sh, #4125) and review-scope
-# (review-scope.sh, #4125),
+# (device-on-base.sh, #4492), posted-reviews (lib-review-delivery.sh, #4125), review-scope
+# (review-scope.sh, #4125), review-body (submit-review.sh, #4729) and review-result
+# (review-stop.sh, #4729),
 # and `conductor workflow diagram` (workflow-diagrams.sh, #4283).
 # Source it; it defines functions and runs nothing.
 #

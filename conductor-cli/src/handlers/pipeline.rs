@@ -148,6 +148,8 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             trusted_bots,
         } => handle_posted_reviews(delivery, &trusted_bots),
         PipelineCommands::PrFacts { input } => handle_pr_facts(&input),
+        PipelineCommands::ReviewBody => handle_review_body(),
+        PipelineCommands::ReviewResult => handle_review_result(),
         PipelineCommands::ReviewScope {
             requested,
             since,
@@ -1478,14 +1480,53 @@ pub fn handle_posted_reviews(delivery: ReviewDeliveryArg, trusted_bots: &str) ->
         .filter(|login| !login.is_empty())
         .map(str::to_string)
         .collect();
-    let mut input = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)
-        .context("could not read stdin")?;
-    match pipeline::read_posted_reviews(delivery.into(), &bots, &String::from_utf8_lossy(&input)) {
+    match pipeline::read_posted_reviews(delivery.into(), &bots, &read_stdin()?) {
         Ok(reviews) => {
             println!("{}", reviews.to_json());
             Ok(0)
         }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(1)
+        }
+    }
+}
+
+/// Everything on stdin, with invalid UTF-8 replaced.
+fn read_stdin() -> Result<String> {
+    let mut input = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)
+        .context("could not read stdin")?;
+    Ok(String::from_utf8_lossy(&input).into_owned())
+}
+
+/// Print what `submit-review` posts (#4729), built from the JSON on stdin and git's history in the
+/// current directory. Exit 1, with the reason on stderr, when the input can't be read.
+fn handle_review_body() -> Result<i32> {
+    let history = pipeline::GitPrHistory {
+        repo: Path::new("."),
+    };
+    let answer = pipeline::ReviewBodyInput::parse(&read_stdin()?)
+        .and_then(|input| pipeline::build_review(&input, &history));
+    match answer {
+        Ok(answer) => {
+            for note in &answer.notes {
+                eprintln!("{note}");
+            }
+            println!("{}", answer.to_json());
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(1)
+        }
+    }
+}
+
+/// Check `submit-review`'s output on stdin (#4729). Exit 1, with what doesn't fit on stderr.
+fn handle_review_result() -> Result<i32> {
+    match pipeline::check_review_result(&read_stdin()?, Path::new(".")) {
+        Ok(()) => Ok(0),
         Err(e) => {
             eprintln!("{e}");
             Ok(1)

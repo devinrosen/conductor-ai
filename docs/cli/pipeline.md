@@ -22,6 +22,8 @@ Commands:
   changed            Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899)
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
   posted-reviews     Read the conductor reviews of a PR from what `gh` returned, and print them as one line of JSON (#4125)
+  review-body        Build what `submit-review` posts on a PR, and print it as one line of JSON (#4729)
+  review-result      Check what `submit-review` printed against pipeline/review-result.schema.json, for a repo's override of the script (#4729)
   review-scope       Decide what the next review of a PR covers, or that an earlier one can be reused, and print it as one line of JSON (#4125)
   pr-facts           Collect the facts about the PR checked out here that decide whether it can merge, and print them as one line of JSON (#4730)
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
@@ -548,6 +550,42 @@ Options:
       --trusted-bots <LOGINS>
           The logins of the bots whose reviews count, with their `[bot]` suffix, separated by commas
 
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline review-body
+
+```text
+Build what `submit-review` posts on a PR, and print it as one line of JSON (#4729).
+
+Stdin is one JSON object: `aggregate` (review-aggregator's output), `delivery` (review or comment), `own_pr`, `base`, `reviewed_commit`, `pr_head`, `scope` (`kind`: full, or incremental with `since` and `paths`), `previous_round` (fetch-previous-round's output), `detected` (`code`, `security`, `workflow`: null when the detector failed; `context`), `sections` (`skipped_reviewers`, `coverage`, `since_last_review`), `pipeline_notice` (`text`, `withhold_approval`), `repo_sections`, `file_issues` and `filed` (`key`, `number` and `url` of each issue filed so far). A value that isn't known is null, not left out.
+
+Prints `body`, `event` (approve, request_changes or comment), `overall_approved`, `comment_reasons` (pipeline_changed, stale, incomplete, needs_sign_off, own_pr, delivery), `issues` to file (`key`, `title`, `body`, `labels`), `dropped` findings (with `why`: outside_diff or already_blocking), `has_data`, the filtered `aggregate`, `incomplete` and `stale`. Call it again with `filed` to get the body that links the issues. Messages for the log go to stderr.
+
+Reads the git history of the current directory. Calls no GitHub, and reads no database and no conductor config.
+
+Exit status: 0 for any answer, 1 when the input can't be read (the reason on stderr), 2 for a wrong call.
+
+Usage: conductor pipeline review-body
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline review-result
+
+```text
+Check what `submit-review` printed against pipeline/review-result.schema.json, for a repo's override of the script (#4729).
+
+Reads the step's output from stdin: a FLOW_OUTPUT block, or its JSON. Prints nothing when it fits. Reads no database.
+
+Exit status: 0 when it fits, 1 when it doesn't (one line on stderr names the script, the field, and what it expected and got), 2 for a wrong call.
+
+Usage: conductor pipeline review-result
+
+Options:
   -h, --help
           Print help (see a summary with '-h')
 ```

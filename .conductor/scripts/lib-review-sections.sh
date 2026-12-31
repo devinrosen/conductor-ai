@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# lib-review-sections.sh — the review body sections submit-review.sh builds (#3665).
+# lib-review-sections.sh — some of a review body's sections, in bash (#3665).
+#
+# The base no longer calls it: `conductor pipeline review-body` (#4729) builds the whole body. It
+# stays for a repo's own submit-review.sh that loads it. Such a script should call the command
+# instead (pipeline/README.md, "Review delivery").
+#
 # Source this file: source "$(lib_path lib-review-sections.sh)"
 # Ported from a downstream iOS repo's override (ios-app#452, #519, #581, #640, #641), so a repo
 # no longer overrides submit-review.sh for them. Pure functions apart from git reads;

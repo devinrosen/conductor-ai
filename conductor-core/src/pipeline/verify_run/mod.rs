@@ -45,6 +45,12 @@ fn left_to_base(repo: &Path, config: &Path, base: &str) -> OnBase {
     }
 }
 
+/// The script `name` a step runs in `repo`: see
+/// `conductor_verify::pipeline::verify_run::schema::find_script`.
+pub fn find_script(name: &str, repo: &Path) -> Result<schema::ScriptSource, String> {
+    schema::find_script(&HOST, name, repo)
+}
+
 /// Run verify as `opts` asks.
 pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
     base::run_verify(&HOST, opts)
