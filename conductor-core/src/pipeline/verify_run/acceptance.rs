@@ -356,12 +356,7 @@ pub(super) fn run_acceptance_with(
         validate_status: None,
         cancelled: false,
         disk_full: None,
-        gate: Some(Gate::new(
-            evidence,
-            narrow,
-            opts.list,
-            keeper(opts, &head),
-        )),
+        gate: Some(Gate::new(evidence, narrow, opts.list, keeper(opts, &head))),
         near: None,
         passed: Default::default(),
         ran_early: Vec::new(),

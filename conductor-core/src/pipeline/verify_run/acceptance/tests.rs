@@ -483,10 +483,9 @@ fn a_dirty_tree_neither_uses_nor_keeps_a_pass() {
 #[test]
 fn a_check_that_leaves_a_file_behind_is_not_kept() {
     let sc = Scratch::new();
-    let config = sc.config_text("").replace(
-        "lint = [\"",
-        "lint = [\"echo x > left-behind.txt; ",
-    );
+    let config = sc
+        .config_text("")
+        .replace("lint = [\"", "lint = [\"echo x > left-behind.txt; ");
     sc.write(
         ".conductor/verify.toml",
         &format!("conductor = \"true\"\n{config}"),
@@ -592,13 +591,7 @@ fn a_pass_in_another_worktree_isnt_found() {
     let c = Case::new();
     step(&c, Part::Checks, "approval-checks");
     let other = c.sc.repo.parent().unwrap().join("other");
-    c.sc.git(&[
-        "worktree",
-        "add",
-        "-q",
-        "--detach",
-        other.to_str().unwrap(),
-    ]);
+    c.sc.git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
     let opts = AcceptanceOptions {
         repo: other.clone(),
         config: other.join(".conductor/verify.toml"),
