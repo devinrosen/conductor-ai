@@ -248,3 +248,82 @@ fn a_reader_that_cant_read_the_output_falls_back_to_exit_code_with_a_note() {
     let r = read_failure(ReaderKind::ExitCode, f.path());
     assert_eq!(r.note, None);
 }
+
+/// One log with failures of every runner: nextest FAIL and TIMEOUT, a panic, libtest, pytest
+/// (once in ANSI colour), jest's ✕ and ●, and an `Error:` line, but no `error:` header.
+const EVERY_RUNNER: &[u8] = "   Compiling core v0.1.0
+        PASS [   0.100s] core tests::e
+        FAIL [   0.010s] core tests::a
+     TIMEOUT [  60.000s] core tests::b
+thread 'tests::a' panicked at src/lib.rs:1:1:
+  left: 1
+test a::b ... FAILED
+FAILED tests/t.py::test_x - assert 1 == 2
+\u{1b}[31mFAILED\u{1b}[0m tests/t.py::test_y - boom
+  ✕ adds numbers (5 ms)
+  ● suite › case
+Error: no such file
+"
+.as_bytes();
+
+#[test]
+fn read_failure_opens_the_log_once() {
+    let logs: [&[u8]; 4] = [
+        EVERY_RUNNER,
+        NEXTEST,
+        b"error[E0425]: cannot find value `x`\n --> src/a.rs:2:3\n",
+        // nextest and cargo can't read this one and fall back to exit-code.
+        b"Segmentation fault\nsomething failed: badly\n",
+    ];
+    for content in logs {
+        for kind in [ReaderKind::ExitCode, ReaderKind::Nextest, ReaderKind::Cargo] {
+            let opens = std::cell::Cell::new(0usize);
+            read_failure_from(kind, || {
+                opens.set(opens.get() + 1);
+                Some(std::io::Cursor::new(content))
+            });
+            assert_eq!(opens.get(), 1, "{} opened the log once", kind.as_str());
+        }
+    }
+}
+
+#[test]
+fn read_failure_reads_a_log_of_every_runner() {
+    let f = log(EVERY_RUNNER);
+    let by_exit_code = Reading {
+        tests: s(&[
+            "a::b",
+            "adds numbers",
+            "core tests::a",
+            "core tests::b (timed out)",
+            "suite › case",
+            "tests/t.py::test_x",
+            "tests/t.py::test_y",
+        ]),
+        errors: "        FAIL [   0.010s] core tests::a
+FAILED tests/t.py::test_x - assert 1 == 2
+FAILED tests/t.py::test_y - boom
+Error: no such file"
+            .to_string(),
+        items: Vec::new(),
+        note: None,
+    };
+    assert_eq!(read_failure(ReaderKind::ExitCode, f.path()), by_exit_code);
+    assert_eq!(
+        read_failure(ReaderKind::Nextest, f.path()),
+        Reading {
+            tests: s(&["core tests::b (timed out)", "core tests::a"]),
+            errors: "thread 'tests::a' panicked at src/lib.rs:1:1:\n  left: 1".to_string(),
+            items: s(&["core tests::a", "core tests::b (timed out)"]),
+            note: None,
+        }
+    );
+    // No `error:` header: cargo reads it by exit code.
+    assert_eq!(
+        read_failure(ReaderKind::Cargo, f.path()),
+        Reading {
+            note: Some("reader cargo could not read the output; read by exit code".to_string()),
+            ..by_exit_code
+        }
+    );
+}
