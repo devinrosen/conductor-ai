@@ -11,9 +11,11 @@ fn echo() -> (Echo, SharedSink) {
     (Echo::new(Box::new(sink.clone())), sink)
 }
 
-/// A sink whose writes wait until it is released, and that counts its writes.
+/// A sink whose writes wait until it is released, and that records that a write has begun and the
+/// size of each finished one.
 #[derive(Clone, Default)]
 struct StuckSink {
+    begun: Arc<(Mutex<bool>, Condvar)>,
     released: Arc<(Mutex<bool>, Condvar)>,
     writes: Arc<Mutex<Vec<usize>>>,
 }
@@ -23,10 +25,21 @@ impl StuckSink {
         *lock(&self.released.0) = true;
         self.released.1.notify_all();
     }
+
+    /// Wait until a write has begun.
+    fn wait_for_write(&self) {
+        let (m, cv) = &*self.begun;
+        let mut begun = lock(m);
+        while !*begun {
+            begun = cv.wait(begun).unwrap();
+        }
+    }
 }
 
 impl Write for StuckSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        *lock(&self.begun.0) = true;
+        self.begun.1.notify_all();
         let (m, cv) = &*self.released;
         let mut go = lock(m);
         while !*go {
@@ -256,16 +269,20 @@ fn dropped_output_is_reported_with_its_count() {
     let shared_writes = Arc::clone(&sink.writes);
     let mut echo = Echo::new(Box::new(sink.clone()));
     let mut feed = echo.feed();
+    // Once the printer is stuck in the write of this line, nothing takes lines from the queue, so
+    // no notice is queued and the count can't start over.
+    feed.push(b"first\n");
+    sink.wait_for_write();
     let line = format!("{}\n", "q".repeat(1023));
-    // 3 MiB into a queue of 1 MiB: about 2 MiB dropped.
     for _ in 0..3072 {
         feed.push(line.as_bytes());
     }
     {
         let q = lock(&echo.shared.queue);
-        assert!(q.dropped_lines >= 2000, "{}", q.dropped_lines);
+        // A copied line has 2 + 1023 + 1 = 1026 bytes, so 1022 of them (1,048,572 bytes) fit into
+        // `ECHO_QUEUE_MAX` (1,048,576), and 3072 - 1022 = 2050 are dropped.
+        assert_eq!(q.dropped_lines, 2050);
     }
-    // The printer may hold one batch it took before the sink stuck.
     sink.release();
     echo.finish();
     assert!(!lock(&shared_writes).is_empty());
