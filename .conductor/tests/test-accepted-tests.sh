@@ -524,7 +524,8 @@ step accepted-tests.sh
 listed=$STDOUT
 for line in 3 40; do
   STDOUT=$listed
-  aggregate "$(previous "$SLOW")" "$(performance "[{\"file\":\"src/a.rs\",\"line\":$line,\"severity\":\"warning\",\"message\":\"leaks the handle\"}]")"
+  fresh=$(jq -nc --argjson l "$line" '[{file: "src/a.rs", line: $l, severity: "warning", message: "leaks the handle"}]')
+  aggregate "$(previous "$SLOW")" "$(performance "$fresh")"
   assert_no_marker approved
   assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].message == "leaks the handle"'
   assert_jq '(.accepted_findings | length) == 1'
