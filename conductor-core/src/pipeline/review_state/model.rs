@@ -172,6 +172,8 @@ pub struct ReviewerOutput {
     pub approved: bool,
     pub findings: Value,
     pub off_diff_findings: Value,
+    /// Its rulings on its own findings of the previous round (#4689); null when it gave none.
+    pub previous: Value,
     pub summary: Value,
 }
 
@@ -190,6 +192,7 @@ impl ReviewerOutput {
             approved,
             findings: o.get("findings").cloned().unwrap_or(Value::Null),
             off_diff_findings: o.get("off_diff_findings").cloned().unwrap_or(Value::Null),
+            previous: o.get("previous").cloned().unwrap_or(Value::Null),
             summary: o.get("summary").cloned().unwrap_or(Value::Null),
         })
     }
@@ -200,6 +203,7 @@ impl ReviewerOutput {
             approved: true,
             findings: Value::Array(Vec::new()),
             off_diff_findings: Value::Array(Vec::new()),
+            previous: Value::Array(Vec::new()),
             summary: Value::Null,
         }
     }
@@ -384,10 +388,10 @@ pub struct UnverifiedFinding {
     pub message: String,
 }
 
-/// A previous-round finding fixed in another file than the one it cites (#3783): settled,
-/// listed as fixed.
+/// A settled previous-round finding, listed with the reason: fixed in another file than the one
+/// it cites (#3783), or ruled resolved by the reviewer that raised it (#4689).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FixedElsewhereFinding {
+pub struct SettledFinding {
     pub reviewer: String,
     pub file: String,
     pub line: Number,
@@ -444,7 +448,11 @@ pub struct Aggregate {
     pub nonblocking_warnings: Vec<Finding>,
     pub unverified_findings: Vec<UnverifiedFinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub fixed_elsewhere_findings: Vec<FixedElsewhereFinding>,
+    pub fixed_elsewhere_findings: Vec<SettledFinding>,
+    /// Ruled resolved by the reviewer that raised them, with its reason (#4689). Absent when
+    /// empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved_findings: Vec<SettledFinding>,
     /// Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accepted_sign_offs: Vec<AcceptedSignOff>,

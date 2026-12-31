@@ -353,4 +353,15 @@ fi
 grep -iE 'conductor|runkon' <<< "$reuse$use_reuse" >/dev/null \
   && fail "the reuse text of plan.md or implement.md names a conductor-ai crate or path"
 
+# The reviewer that raised a finding rules on it (#4689).
+case_begin "the reviewers rule on their own previous findings in previous, and reply-check judges on its own (#4689)"
+check_phrases "$AGENTS/../prompts/review-diff-scope.md" '**Rule on each of your own blocking findings.**' '"previous": [' \
+  '"status": "resolved"' '"status": "open"' 'copied exactly as listed above' 'is not settled by your silence' 'Also raised by' \
+  "a person's answer at the review gate" 'or rule a previous finding `open`'
+check_phrases "$AGENTS/review-reply-check.md" '`gate_feedback`' "Don't copy it: judge from the evidence" 'never say `answered` because of it'
+check_phrases "$AGENTS/review-test-coverage.md" 'a ruling never settles one'
+grep -l 're-raise of your' "$AGENTS"/review-*.md "$AGENTS/../prompts/review-diff-scope.md" \
+  && fail "the briefs above still ask for a re-raise instead of a ruling"
+grep -E '^  previous\?:' "$AGENTS/../schemas/review-findings.yaml" >/dev/null || fail "review-findings.yaml has no optional previous list"
+
 finish

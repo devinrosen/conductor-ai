@@ -689,6 +689,8 @@ pub fn format_review_report(r: &ReviewReport) -> String {
             ("answered_findings", "Answered findings", false),
             // Previous-round findings reply-check couldn't confirm fixed (#3749).
             ("unverified_findings", "Possibly fixed, not re-raised", true),
+            // Previous-round findings their reviewer ruled resolved (#4689).
+            ("resolved_findings", "Resolved, says the reviewer", true),
             ("off_diff_findings", "Off-diff findings", false),
         ] {
             let items = finding_list(review, key);
@@ -1275,6 +1277,24 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("b.rs:9 (Test Coverage)"), "{text}");
+    }
+
+    #[test]
+    fn format_lists_resolved_findings_when_present() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7","scope":"full","since":""}"#);
+        let mut r = load_review_report(&conn, "R").unwrap();
+        assert!(!format_review_report(&r).contains("Resolved, says the reviewer"));
+        r.review.as_mut().unwrap()["resolved_findings"] = serde_json::json!([{
+            "severity": "warning", "file": "b.rs", "line": 9, "reviewer": "DRY Abstraction",
+            "carried_from": "abcdef01", "reason": "one per enum stays", "message": "two copies"
+        }]);
+        let text = format_review_report(&r);
+        assert!(text.contains("Resolved, says the reviewer (1):"), "{text}");
+        assert!(
+            text.contains("b.rs:9 (DRY Abstraction) — two copies"),
+            "{text}"
+        );
     }
 
     #[test]

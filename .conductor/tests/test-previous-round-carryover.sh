@@ -505,4 +505,76 @@ for f in src/runner.rs src/api.rs scripts/verify.sh; do
   is_blocking "$f" 10 || fail "$f:10 should block when Test Coverage didn't run"
 done
 
+# --- the reviewer that raised a finding rules on it (#4689) ---
+# The downstream round 3: the gate answer asked for one isRefused per enum behind the protocol, the
+# fix did that, and reply-check still called the finding open, quoting a line that is at HEAD.
+repo6=$(scratch_repo)
+enum_file="Sources/Kit/RecheckOutcome.swift"
+commit_file "$repo6" "$enum_file" $'enum RecheckOutcome {\n  public var isRefused: Bool { true }\n}' "A"
+a6=$(git -C "$repo6" rev-parse HEAD)
+commit_file "$repo6" "$enum_file" $'enum RecheckOutcome: Refusable {\n  public var isRefused: Bool { true }\n}' "B: a shared protocol"
+cd "$repo6" || die "cd failed"
+bd6=$(printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$(jq -nc --arg f "$enum_file" '{v: 1,
+  overall_approved: false, summary: "1", scope: "full", since: "", reviewed_by: "DRY Abstraction", answered_findings: [],
+  blocking_findings: [{reviewer: "DRY Abstraction", file: $f, line: 2, severity: "warning", message: "drop the two per-enum copies"}]}')")")
+jq -nc --arg c "$a6" --arg b "$bd6" --arg bot "$BOT" \
+  '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE", state: "CHANGES_REQUESTED",
+     commit_id: $c, body: $b, submitted_at: "2026-01-02T00:00:00Z", html_url: "https://example/r/55"}]' > "$stub/reviews.json"
+
+case_begin "feedback given at a rejected review gate is next to the finding in the reviewers' and reply-check's input (#4689)"
+answer="One isRefused per enum behind the protocol; the enums' cases differ."
+gate_contexts=$(jq -cn '[
+  {step: "review-aggregator", iteration: 0, context: "", markers: ["has_blocking_findings"], structured_output: null},
+  {step: "review-stop", iteration: 0, context: "", markers: ["stop_for_review"], structured_output: null},
+  {step: "stop-gate-rejected", iteration: 0, context: "", markers: ["stop_gate_rejected"], structured_output: null}]')
+run_script needs-triage.sh PRIOR_CONTEXTS="$gate_contexts" GATE_FEEDBACK="$answer"
+assert_exit 0
+assert_marker needs_triage
+feedback=$(flow_output | jq -r '.review_gate_feedback')
+run_script fetch-previous-round.sh "${ENVV[@]}" GATE_FEEDBACK="$feedback"
+assert_exit 0
+prev6=$(flow_output | jq -c .)
+assert_eq "$answer" "$(jq -r '.previous_blocking[0].gate_feedback' <<< "$prev6")" "reply-check's input"
+assert_eq "  - A person's answer at the review gate: $answer" \
+  "$(jq -r '.previous_round' <<< "$prev6" | grep -A1 -F "${enum_file}:2 — " | sed -n 2p)" "the reviewers' input, under the finding"
+# The workflows hand it on: iterate-pr to both review-pr calls, review-pr to the step.
+wf="$SCRIPTS/../workflows"
+assert_eq 2 "$(grep -cE '^ *review_gate_feedback = "\{\{review_gate_feedback\}\}"$' "$wf/iterate-pr.wf")" "review-pr calls in iterate-pr that pass the feedback"
+assert_eq 2 "$(grep -cE '^ *call workflow review-pr ' "$wf/iterate-pr.wf")" "review-pr calls in iterate-pr"
+grep -E '^ *review_gate_feedback default = ""$' "$wf/review-pr.wf" >/dev/null || fail "review-pr.wf doesn't declare review_gate_feedback"
+awk '/script fetch-previous-round \{/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf/review-pr.wf" \
+  | grep -E 'GATE_FEEDBACK += "\{\{review_gate_feedback\}\}"' >/dev/null \
+  || fail "review-pr.wf doesn't pass GATE_FEEDBACK to fetch-previous-round"
+
+# ruled_round REVIEWER_OUTPUT — the aggregate with DRY Abstraction's output and reply-check's open.
+check6=$(jq -cn --arg f "$enum_file" '{answered: [], summary: "s", previous: [{reviewer: "review-dry-abstraction", file: $f, line: 2,
+  status: "open", reason: "the per-enum copies are still there", quote: "public var isRefused: Bool {"}]}')
+ruled_round() {
+  PC=$(printf '%s\n' "$(ctx fetch-previous-round "$prev6")" "$(ctx fetch-pr-replies "$none_replies")" "$(ctx review-reply-check "$check6")" \
+    "$(ctx review-architecture "$approve")" "$(ctx review-dry-abstraction "$1")" | jq -cs '.')
+  run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+  assert_exit 0
+}
+ruling6() { # APPROVED STATUS REASON
+  jq -cn --argjson ap "$1" --arg st "$2" --arg why "$3" --arg f "$enum_file" \
+    '{approved: $ap, findings: [], previous: [{file: $f, line: 2, status: $st, reason: $why}], summary: "s"}'
+}
+
+case_begin "the reviewer rules resolved, reply-check open with a quote at HEAD: settled with the reviewer's reason (#4689)"
+ruled_round "$(ruling6 true resolved "the enums' cases differ, so one per enum stays")"
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.resolved_findings | length) == 1'
+assert_eq "- **Resolved:** \`${enum_file}:2\` (DRY Abstraction) — the reviewer: the enums' cases differ, so one per enum stays" \
+  "$(since_review_entry "$(jq -c '.previous_blocking[0]' <<< "$prev6")" "$(flow_output)" "$a6")" "listed as resolved"
+
+case_begin "the reviewer rules open and lists no finding: one blocking finding with its reason (#4689)"
+ruled_round "$(ruling6 false open "the third copy is left")"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (.blocking_findings[0].message | contains("the reviewer says it is still there: the third copy is left. "))'
+
+case_begin "the reviewer gives no ruling: reply-check's open with a quote at HEAD blocks (#4689)"
+ruled_round "$approve"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and (has("resolved_findings") | not)'
+
 finish
