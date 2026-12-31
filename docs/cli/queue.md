@@ -547,6 +547,8 @@ Options:
 ```text
 Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs side by side with prepare-merge, merges prepared PRs one at a time per repo and base with merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also resumes workflow runs whose process died, queued or not. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
 
+Before each poll the runner looks whether its database file is still the one it opened. When the file is deleted, or another file replaced it, at two looks in a row, it polls no more, logs why and exits with code 77. Start it again with `conductor queue run`.
+
 Usage: conductor queue run [OPTIONS]
 
 Options:
@@ -554,7 +556,7 @@ Options:
           Run the loop in this process instead of starting a detached one
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## conductor queue stop

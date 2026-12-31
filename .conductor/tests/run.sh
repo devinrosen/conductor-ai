@@ -271,8 +271,9 @@ run_one() {
 
 # The slowest files start first, so they don't trail at the end of a parallel run. Add a file
 # here when it takes much longer than the rest; a name the run doesn't include is skipped.
-SLOW_FIRST="test-pipeline-base.sh test-verify-and-merge.sh test-verify.sh test-submit-review.sh
-  test-smoke-workflows.sh test-release-finish.sh"
+SLOW_FIRST="test-pipeline-base.sh test-verify.sh test-verify-and-merge-post-verification.sh
+  test-verify-and-merge-ready.sh test-verify-and-merge-merge-gate.sh test-verify-and-merge-prepared.sh
+  test-submit-review.sh test-smoke-workflows.sh test-release-finish.sh"
 
 # The pool, for -j > 1: a background scheduler starts files in start order while fewer than
 # $jobs run, polling with kill -0 (bash 3.2 has no wait -n). On TERM it stops the files it is
