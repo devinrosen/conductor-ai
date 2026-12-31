@@ -52,7 +52,10 @@
 #      backup's database in a scratch CONDUCTOR_HOME under <root> (CONDUCTOR_DB_PATH unset), and
 #      `PRAGMA quick_check` runs on it; a failure stops before the install, and the scratch
 #      folder is always removed. The installed version is read before the pause: one that can't
-#      be read stops there. Then `./install-cli.sh`, which
+#      be read stops there. Then the running MCP servers are read (`conductor dev processes --json`, kind mcp),
+#      each with the version its own file reports (`<exe> --version`): one from before 0.52.1
+#      (mcp_swap_since), or whose version can't be read, won't switch to the new build by
+#      itself, and step 5 names it (#4699). Then `./install-cli.sh`, which
 #      installs the CLI with the MCP and API servers and uninstalls conductor-web, the separate
 #      server of 0.42 and older. Right after it, `conductor queue status --json` opens the
 #      database with the new build, which migrates it. When that fails with a migration or
@@ -100,10 +103,13 @@
 #      queue resume` resumes exactly the runs that pause paused, on the new conductor, and its
 #      output, which lists them, is printed. A queue paused before finish.sh keeps its pause, and
 #      --in-flight changes nothing then.
-#   5. Print what is left by hand: restart Claude Code or run `/mcp`, and restart each stale
-#      server step 4 reported (a manual step, not a leftover), plus anything steps 1-4 could not
+#   5. Print what is left by hand: restart Claude Code, which loads the updated plugin; for each
+#      MCP server step 4 found that won't switch to the new build by itself, `/mcp reconnect
+#      conductor` in its Claude Code session, with its PID and folder; and restart each stale
+#      server step 4 reported (manual steps, not leftovers), plus anything steps 1-4 could not
 #      do (a missing `claude`, a failed plugin update, or a launchd agent or systemd user unit
-#      not on the new build after its restart included).
+#      not on the new build after its restart included). When `conductor dev processes --json`
+#      couldn't be read before the install, it prints the reconnect step for every session.
 #
 # --in-flight: see step 4.
 #
@@ -113,6 +119,7 @@
 # prints each action it would take instead of taking it, the plugin commands included,
 # what the backup would copy (and its sizes and the free space) and whether there would be a
 # migration trial; it creates no backup folder and builds nothing.
+# It reads the running MCP servers as step 4 does, and step 5 names the ones to reconnect.
 # It lists the running servers it would report as needing a restart (when
 # the installed conductor predates `dev processes --json`, it says so), and the systemd user
 # unit restart it would run (it calls only `systemctl --user show`), and reads the queue
@@ -337,6 +344,47 @@ restart_user_unit() {
   fi
   echo "warning: the server unit isn't on the new build: $why"
   leftover "update the server unit ($why): systemctl --user restart $u; then check: conductor dev processes"
+}
+
+# --- The MCP servers (steps 4 and 5) ----------------------------------------
+# An MCP server from this version on goes on as the newly installed build by itself (#4699); an
+# older one needs `/mcp reconnect conductor` once. Follows the version of the milestone that ships
+# #4699: when that milestone is renumbered, this changes with it.
+mcp_swap_since=0.52.1
+
+# read_mcp_servers — before the install: sets mcp_steps to the reconnect step of each running MCP
+# server that won't switch to the new build by itself, one per line: one whose own file reports a
+# version before $mcp_swap_since, or none that can be read. mcp_listed is 1 once `conductor dev
+# processes --json` was read, so step 5 knows that an empty mcp_steps means none.
+mcp_steps=
+mcp_listed=0
+read_mcp_servers() {
+  local json records pid exe cwd ver why
+  command -v conductor >/dev/null || return 0
+  json=$(conductor dev processes --json 2>/dev/null) || return 0
+  records=$(jq -r --arg fs "$fs" \
+    '.[] | select(.kind == "mcp") | [(.pid | tostring), (.exe // ""), (.cwd // "")] | join($fs)' \
+    <<<"$json" 2>/dev/null) || return 0
+  mcp_listed=1
+  while IFS=$fs read -r -u 3 pid exe cwd; do
+    [[ -n $pid ]] || continue
+    ver=
+    if [[ -n $exe ]]; then
+      ver=$("$exe" --version 2>/dev/null </dev/null | awk 'NR == 1 {print $2}') || ver=
+    fi
+    if release_version_valid "$ver"; then
+      version_lt "$ver" "$mcp_swap_since" || continue
+      why="its MCP server is from before $mcp_swap_since ($ver)"
+    else
+      why="the version of its MCP server can't be read"
+    fi
+    mcp_steps="${mcp_steps}run /mcp reconnect conductor in the Claude Code session of MCP server pid $pid (${cwd:-folder unknown}): $why"$'\n'
+  done 3<<<"$records"
+  if [[ -n $mcp_steps ]]; then
+    printf '%s' "$mcp_steps" | sed 's/^/MCP server to reconnect after the install: /'
+  else
+    echo "every running MCP server switches to the new build by itself"
+  fi
 }
 
 # server_records FILTER — the servers in `conductor dev processes --json` that the jq FILTER
@@ -829,6 +877,7 @@ if [[ $dry == 1 ]]; then
     [[ $prev_version =~ $installed_version_re ]] || prev_version=
     dry_run_backup "$prev_version"
   fi
+  read_mcp_servers
   echo "[dry-run] would run: ./install-cli.sh"
   echo "[dry-run] would open the database with the new build (conductor queue status --json)"
   dry_run_agent
@@ -928,6 +977,7 @@ else
     [[ $bk_kept == 1 ]] || make_backup
     [[ $trial == 0 ]] || run_trial "$prebuild_root/bin/conductor"
   fi
+  read_mcp_servers
   ./install-cli.sh
   check_migration "$prev_version"
   [[ $no_backup == 1 || $db_checked == 0 ]] || prune_backups
@@ -997,7 +1047,12 @@ fi
 
 # --- 5. What's left --------------------------------------------------------
 say "Remaining manual steps"
-echo "  restart Claude Code (loads the updated plugin), or run /mcp to reconnect the conductor MCP server"
+if [[ $mcp_listed == 0 ]]; then
+  echo "  restart Claude Code (loads the updated plugin), or run /mcp reconnect conductor in each session whose MCP server is from before $mcp_swap_since"
+else
+  echo "  restart Claude Code (loads the updated plugin)"
+  [[ -z $mcp_steps ]] || printf '%s' "$mcp_steps" | sed 's/^/  /'
+fi
 if [[ -n $manual ]]; then
   printf '%s' "$manual" | sed 's/^/  /'
 fi

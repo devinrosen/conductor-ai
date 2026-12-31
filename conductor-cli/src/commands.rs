@@ -468,6 +468,11 @@ pub enum DevCommands {
 pub enum McpCommands {
     /// Start the conductor MCP server on stdio
     Serve,
+    /// Internal: print the handoff format this build resumes an MCP server from.
+    /// A running `mcp serve` asks this of a newly installed build before it switches to it;
+    /// the name and output are a contract between builds.
+    #[command(name = "handoff-check", hide = true)]
+    HandoffCheck,
 }
 
 #[derive(Subcommand)]

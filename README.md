@@ -57,7 +57,7 @@ cargo install --path conductor-cli
 cargo install --path conductor-tui
 ```
 
-The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`) and the API server (`conductor server run`), so after pulling, reinstall it and reconnect the MCP server (`/mcp` in Claude Code). `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.
+The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`) and the API server (`conductor server run`), so after pulling, reinstall it. An MCP server from 0.52.1 on switches to the new build by itself, on the same connection; an older one needs `/mcp reconnect conductor` in Claude Code once. `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.
 
 To rebuild and reinstall the CLI and TUI from your checkout in one step, run `conductor dev reinstall` (add `--check` to only report, `--force` to proceed while workflow runs are active). It then lists the running conductor processes (TUI, MCP servers, API server) that still run the old build and need a restart. `conductor dev processes` shows the same list at any time, and `conductor --version` / `conductor-tui --version` print the embedded git commit.
 

@@ -368,6 +368,21 @@ pub fn disk_build_sha_for(record: &ProcessRecord) -> Option<String> {
     }
 }
 
+/// The commit of the binary at `exe` when it is another build than `running_sha`, by the rule
+/// [`judge`] applies: both commits known and neither a prefix of the other. `None` when it is
+/// the same build, when `running_sha` is `unknown`, or when the file's commit can't be read.
+/// The MCP server asks this to know when to switch to the installed build (#4699).
+pub fn other_build_on_disk(exe: &Path, running_sha: &str) -> Option<String> {
+    if running_sha == "unknown" {
+        return None;
+    }
+    let disk = disk_build_sha(exe)?;
+    match judge(running_sha, Some(&disk), None, None) {
+        Verdict::Stale(StaleReason::DifferentBuild { disk, .. }) => Some(disk),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StaleReason {
     UnparseableStart,
@@ -483,7 +498,10 @@ pub fn format_stale_warning(stale: &[StaleInfo]) -> Option<String> {
         .map(|s| {
             let r = &s.record;
             let hint = match r.kind {
-                ProcessKind::Mcp => "; reconnect with /mcp in its Claude Code session",
+                ProcessKind::Mcp => {
+                    "; one from 0.52.1 on switches to the new build by itself, an older one needs \
+                     /mcp reconnect conductor in its Claude Code session"
+                }
                 ProcessKind::Web => "; stop it and start `conductor server run`",
                 _ => "; restart it",
             };
@@ -690,6 +708,26 @@ mod tests {
         write_script(&dir, "conductor", &format!("{body}\n# changed"));
         assert_eq!(disk_build_sha(&exe).as_deref(), Some("abc1234"));
         assert_eq!(runs(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_build_on_disk_names_only_a_different_commit() {
+        let dir = script_dir();
+        let exe = write_script(
+            &dir,
+            "conductor",
+            "echo 'conductor 0.0.0 (abc1234 2026-01-01T00:00:00Z)'",
+        );
+        assert_eq!(other_build_on_disk(&exe, "abc1234"), None);
+        assert_eq!(other_build_on_disk(&exe, "abc12"), None);
+        assert_eq!(other_build_on_disk(&exe, "unknown"), None);
+        assert_eq!(
+            other_build_on_disk(&exe, "def5678").as_deref(),
+            Some("abc1234")
+        );
+        assert_eq!(other_build_on_disk(&dir.join("missing"), "def5678"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

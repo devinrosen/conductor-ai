@@ -11,6 +11,10 @@
 //! `isolate_stdio` moves the protocol onto private close-on-exec fds and points
 //! fd 0 at `/dev/null` and fd 1 at stderr, so everything spawned afterwards
 //! inherits harmless stdio.
+//!
+//! A switch to a newly installed build (#4699) puts the protocol back on fd 0/1
+//! just before the `exec` ([`put_protocol_on_stdio`]), and isolates it again if
+//! the `exec` fails ([`point_stdio_away`]).
 
 use std::fs::File;
 use std::io;
@@ -56,7 +60,12 @@ pub fn isolate_stdio() -> io::Result<(File, File)> {
     let out_fd = dup_cloexec(1)?;
     // SAFETY: out_fd was just created by us and is exclusively owned here.
     let writer = unsafe { File::from_raw_fd(out_fd) };
+    point_stdio_away()?;
+    Ok((reader, writer))
+}
 
+/// Point fd 0 at `/dev/null` and fd 1 at stderr.
+pub fn point_stdio_away() -> io::Result<()> {
     let devnull =
         File::open("/dev/null").map_err(|e| with_context(e, "failed to open /dev/null"))?;
     {
@@ -64,9 +73,54 @@ pub fn isolate_stdio() -> io::Result<(File, File)> {
         dup2_checked(devnull.as_raw_fd(), 0)?;
     }
     drop(devnull);
-    dup2_checked(2, 1)?;
+    dup2_checked(2, 1)
+}
 
-    Ok((reader, writer))
+/// Put the protocol streams back on fd 0 and 1, for the build this process `exec`s.
+pub fn put_protocol_on_stdio(reader: RawFd, writer: RawFd) -> io::Result<()> {
+    dup2_checked(reader, 0)?;
+    dup2_checked(writer, 1)
+}
+
+/// Set or clear `O_NONBLOCK` on `fd`'s open file description.
+pub fn set_nonblocking(fd: RawFd, on: bool) -> io::Result<()> {
+    // SAFETY: fcntl with F_GETFL/F_SETFL has no memory-safety requirements; the return
+    // values are checked.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(with_context(
+            io::Error::last_os_error(),
+            format!("failed to read the flags of fd {fd}"),
+        ));
+    }
+    let new = if on {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    // SAFETY: as above.
+    if new != flags && unsafe { libc::fcntl(fd, libc::F_SETFL, new) } < 0 {
+        return Err(with_context(
+            io::Error::last_os_error(),
+            format!("failed to set the flags of fd {fd}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Let `fd` be inherited across `exec`, or not.
+pub fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
+    let flags = if on { libc::FD_CLOEXEC } else { 0 };
+    // SAFETY: fcntl with F_SETFD has no memory-safety requirements; the return value is
+    // checked.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {
+        Err(with_context(
+            io::Error::last_os_error(),
+            format!("failed to set close-on-exec of fd {fd}"),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

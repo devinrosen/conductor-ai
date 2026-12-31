@@ -132,7 +132,7 @@ The next milestone can be queued before the current release ships: `conductor qu
 4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. It refuses a `[patch]` or a git dependency without a `tag` or `rev`. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. When `pipeline/base.toml` asks for a `min_conductor` raise, `bump.sh` makes it in the release commit; don't raise it by hand before the bump.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.
-7. **On another machine or checkout,** run `./install-cli.sh` after pulling, then reconnect the MCP server (`/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote. `./restart.sh` only rebuilds the TUI.
+7. **On another machine or checkout,** run `./install-cli.sh` after pulling (an MCP server from 0.52.1 on switches to the new build by itself; reconnect an older one with `/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote. `./restart.sh` only rebuilds the TUI.
 
 ### Pipeline base
 

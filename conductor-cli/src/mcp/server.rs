@@ -90,6 +90,12 @@ impl ConductorMcpServer {
             poller_handle: handle,
         }
     }
+
+    /// The hub of run subscriptions, which a switch to a new build hands over.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn hub(&self) -> SubscriptionHub {
+        self.hub.clone()
+    }
 }
 
 impl Drop for ConductorMcpServer {
@@ -103,10 +109,11 @@ impl ServerHandler for ConductorMcpServer {
         let mut caps = ServerCapabilities::default();
         caps.resources = Some(ResourcesCapability {
             subscribe: Some(true),
-            list_changed: Some(false),
+            // Sent when this server goes on as a newly installed build (#4699).
+            list_changed: Some(true),
         });
         caps.tools = Some(ToolsCapability {
-            list_changed: Some(false),
+            list_changed: Some(true),
         });
         ServerInfo::new(caps)
             .with_server_info(Implementation::new(

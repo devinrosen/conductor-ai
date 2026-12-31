@@ -98,6 +98,18 @@ fn main() -> Result<()> {
         handlers::statusline::run_and_exit(no_color, max_width);
     }
 
+    // `mcp handoff-check` is how a running MCP server asks a newly installed build whether it can
+    // take the connection over (#4699): it must not open, let alone migrate, the database.
+    if matches!(
+        cli.command,
+        Commands::Mcp {
+            command: commands::McpCommands::HandoffCheck
+        }
+    ) {
+        mcp::print_handoff_format();
+        return Ok(());
+    }
+
     // A static `workflow validate` needs no database state: dispatch before
     // `Conductor::open()` so a branch build never migrates the real database
     // or runs workflow maintenance (#3470). It opens the database read-only.
