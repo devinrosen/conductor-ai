@@ -101,7 +101,7 @@ pub fn key(inputs: &KeyInputs) -> Option<String> {
         "binary",
         masked_hash(bytes, &[sha.as_str(), time.as_str()]).as_bytes(),
     );
-    Some(hex(h.finalize().as_slice()))
+    Some(hex(&h.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -253,7 +253,7 @@ pub fn masked_hash(mut bytes: Vec<u8>, needles: &[&str]) -> String {
     }
     mask_elf_build_id(&mut bytes);
     mask_macho_uuid(&mut bytes);
-    hex(Sha256::digest(&bytes).as_slice())
+    hex(&Sha256::digest(&bytes))
 }
 
 fn mask_all(bytes: &mut [u8], needle: &[u8]) {
