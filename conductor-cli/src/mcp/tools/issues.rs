@@ -1,8 +1,11 @@
+use conductor_core::agent::{create_issue, CreatedIssue, NewIssue};
+use conductor_core::error::ConductorError;
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, get_list_arg, tool_err, tool_ok};
+use crate::commands::CONDUCTOR_RUN_ID_ENV;
+use crate::mcp::helpers::{core_err, get_arg, get_list_arg, tool_err, tool_ok};
 
 /// The `\nMilestone: <m>` output suffix, empty when no milestone was requested.
 fn milestone_line(milestone: Option<&str>) -> String {
@@ -62,30 +65,30 @@ pub(super) fn tool_create_gh_issue(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let source = conductor_core::private_names::GhVisibility::default_cache();
-    create_gh_issue_with(conductor, args, &source)
+    let calling_run = std::env::var(CONDUCTOR_RUN_ID_ENV)
+        .ok()
+        .filter(|id| !id.is_empty());
+    create_gh_issue_with(conductor, args, &source, calling_run.as_deref())
 }
 
-/// [`tool_create_gh_issue`] with the repo visibilities from `source`: the issue is refused
-/// before any `gh` call when it is for a public repo and names a private registered one (#4176).
+/// [`tool_create_gh_issue`] with the repo visibilities from `source`, for the agent run
+/// `calling_run`, or a person's session when there is none. The calling run is never the `run_id`
+/// argument, which only links the issue to a run (#4735).
 fn create_gh_issue_with(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
     source: &dyn conductor_core::private_names::VisibilitySource,
+    calling_run: Option<&str>,
 ) -> CallToolResult {
-    use conductor_core::agent::AgentManager;
-    use conductor_core::github;
-    use conductor_core::repo::RepoManager;
-
-    let repo_slug = require_arg!(args, "repo");
+    let repo = require_arg!(args, "repo");
     let title = require_arg!(args, "title");
     let body = require_arg!(args, "body");
     let label_list = list_arg!(args, "labels");
     let labels: Vec<&str> = label_list.iter().map(String::as_str).collect();
     let run_id = get_arg(args, "run_id");
-    let milestone = github::normalize_milestone(get_arg(args, "milestone"));
+    let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
 
     let conn = &conductor.conn;
-    let config = &conductor.config;
 
     let link = match run_id {
         Some(rid) => match resolve_link_run_id(conn, rid) {
@@ -95,55 +98,40 @@ fn create_gh_issue_with(
         None => None,
     };
 
-    let repo = match RepoManager::new(conn, config).get_by_slug(repo_slug) {
-        Ok(r) => r,
-        Err(e) => return tool_err(e),
+    let issue = NewIssue {
+        repo,
+        title,
+        body,
+        labels: &labels,
+        milestone,
+        link_run: link.as_ref().map(|(agent_run_id, _)| agent_run_id.as_str()),
+        calling_run,
+    };
+    let CreatedIssue {
+        number,
+        url,
+        link_error,
+    } = match create_issue(conn, &conductor.config, source, &issue) {
+        Ok(created) => created,
+        Err(
+            e @ (ConductorError::AgentIssuesNotAllowed { .. }
+            | ConductorError::RepoNotFound { .. }
+            | ConductorError::InvalidInput(_)),
+        ) => return core_err(&e),
+        Err(e) => return tool_err(format!("Failed to create issue: {e}")),
     };
 
-    let (owner, gh_repo) = match github::parse_github_remote(&repo.remote_url) {
-        Some(pair) => pair,
-        None => {
-            return tool_err(format!(
-                "Could not parse GitHub owner/repo from remote URL: {}",
-                repo.remote_url
-            ))
+    let link_line = match (link, link_error) {
+        // Non-fatal: the issue was created, but tracking failed
+        (Some((agent_run_id, _)), Some(e)) => {
+            format!("\nWarning: failed to record issue link for agent run {agent_run_id}: {e}")
         }
-    };
-
-    let repos = match RepoManager::new(conn, config).list() {
-        Ok(repos) => repos,
-        Err(e) => return tool_err(format!("Failed to create issue: {e}")),
-    };
-    let guard = conductor_core::private_names::PrivateNamesGuard::new(&repos, config, source);
-    let (number, url) = match github::create_github_issue(
-        &guard, &owner, &gh_repo, title, body, &labels, milestone, None,
-    ) {
-        Ok(v) => v,
-        Err(e) => return tool_err(format!("Failed to create issue: {e}")),
+        (Some((agent_run_id, Some(wf))), None) => {
+            format!("\nLinked to agent run {agent_run_id} (driver of workflow run {wf})")
+        }
+        _ => String::new(),
     };
     let milestone_line = milestone_line(milestone);
-
-    // If a run was given, record the created issue for tracking
-    let mut link_line = String::new();
-    if let Some((agent_run_id, workflow_run_id)) = link {
-        if let Err(e) = AgentManager::new(conn).record_created_issue(
-            &agent_run_id,
-            &repo.id,
-            "github",
-            &number,
-            title,
-            &url,
-        ) {
-            // Non-fatal: issue was created, but tracking failed
-            return tool_ok(format!(
-                "Created issue #{number}: {title}\nURL: {url}{milestone_line}\nWarning: failed to record issue link for agent run {agent_run_id}: {e}"
-            ));
-        }
-        if let Some(wf) = workflow_run_id {
-            link_line =
-                format!("\nLinked to agent run {agent_run_id} (driver of workflow run {wf})");
-        }
-    }
 
     tool_ok(format!(
         "Created issue #{number}: {title}\nURL: {url}{milestone_line}{link_line}"
@@ -386,9 +374,12 @@ mod tests {
             .register("gitlab-repo", "/tmp/gitlab", "https://gitlab.com/x/y", None)
             .expect("register repo");
 
-        let result = tool_create_gh_issue(
+        // The calling run is given, not read: an agent's shell has the variable.
+        let result = create_gh_issue_with(
             &conductor,
             &args_with(&[("repo", "gitlab-repo"), ("title", "Test"), ("body", "Body")]),
+            &conductor_core::private_names::FixedVisibility::default(),
+            None,
         );
         assert_eq!(result.is_error, Some(true));
         let text = result.content[0]
@@ -428,6 +419,7 @@ mod tests {
                 ),
             ]),
             &source,
+            None,
         );
         assert_eq!(result.is_error, Some(true));
         let text = result.content[0]

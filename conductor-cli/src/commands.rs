@@ -1770,6 +1770,13 @@ pub enum RepoCommands {
         command: SourceCommands,
     },
     /// Allow or disallow agents to create issues for a repository
+    ///
+    /// Off by default. It applies to both ways an agent of a run creates an issue: the command
+    /// `conductor agent create-issue` and the MCP tool `conductor_create_gh_issue`. The MCP tool
+    /// in a person's own session isn't affected.
+    ///
+    /// This isn't a security boundary: an agent can still run `gh issue create`. The setting tells
+    /// a cooperating agent what the owner wants.
     AllowAgentIssues {
         /// Repo slug
         slug: String,

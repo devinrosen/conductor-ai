@@ -51,7 +51,8 @@ unknown visibility).
 The check runs before a post to a repo that is **public**, or whose visibility can't be read:
 
 - `conductor_create_gh_issue` (MCP) and `conductor agent create-issue` (CLI). Both go through
-  `github::create_github_issue`, which checks the title and body before any `gh` call.
+  `conductor_core::agent::create_issue`, which calls `github::create_github_issue`. That checks
+  the title and body before it creates anything.
 - `conductor github check-text`, for any other text ([reference](cli/github.md)).
 - Every base pipeline script that posts an issue, a PR title or description, a comment, a review
   or a squash commit message. They call `check-text` through `lib-check-text.sh`. With an older

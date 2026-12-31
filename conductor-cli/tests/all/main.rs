@@ -7,6 +7,7 @@ mod common;
 
 mod cancel_script_step;
 mod cli_tests;
+mod create_issue;
 mod database_gone;
 mod mcp_swap;
 mod pause_run;

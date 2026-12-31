@@ -4,7 +4,9 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 use rusqlite::Connection;
 
-use conductor_core::agent::{build_startup_context, parse_events_from_line, AgentManager};
+use conductor_core::agent::{
+    build_startup_context, create_issue, parse_events_from_line, AgentManager, NewIssue,
+};
 use conductor_core::config::{load_config, Config};
 use conductor_core::github;
 use conductor_core::github_app;
@@ -115,43 +117,27 @@ pub fn handle_agent(command: AgentCommands, conn: &Connection, config: &Config) 
                 anyhow::anyhow!("Could not find repo for worktree {worktree_id}: {e}")
             })?;
 
-            let repo_id = &repo_obj.id;
-            let remote_url = &repo_obj.remote_url;
-            let allow = repo_obj.allow_agent_issue_creation;
-
-            if !allow {
-                anyhow::bail!(
-                    "Agent issue creation is disabled for this repo. \
-                 Enable it via `conductor repo allow-agent-issues <repo-slug>`."
-                );
+            // The run is also the calling run, so the repo's `allow-agent-issues` always applies.
+            let source = conductor_core::private_names::GhVisibility::default_cache();
+            let created = create_issue(
+                conn,
+                config,
+                &source,
+                &NewIssue {
+                    repo: &repo_obj.slug,
+                    title: &title,
+                    body: &body,
+                    labels: &[],
+                    milestone: milestone.as_deref(),
+                    link_run: Some(&run_id),
+                    calling_run: Some(&run_id),
+                },
+            )?;
+            if let Some(e) = created.link_error {
+                return Err(e.into());
             }
 
-            // Determine GitHub owner/repo from remote URL
-            let (owner, repo_name) = github::parse_github_remote(remote_url).ok_or_else(|| {
-                anyhow::anyhow!("Cannot determine GitHub repo from remote URL: {remote_url}")
-            })?;
-
-            // Create the GitHub issue, refused when it names a private registered repo and
-            // this one isn't private (#4176).
-            let source = conductor_core::private_names::GhVisibility::default_cache();
-            let repos = repo_mgr.list()?;
-            let guard =
-                conductor_core::private_names::PrivateNamesGuard::new(&repos, config, &source);
-            let (source_id, url) = github::create_github_issue(
-                &guard,
-                &owner,
-                &repo_name,
-                &title,
-                &body,
-                &[],
-                milestone.as_deref(),
-                None,
-            )?;
-
-            // Record in DB
-            agent_mgr.record_created_issue(&run_id, repo_id, "github", &source_id, &title, &url)?;
-
-            println!("Created issue #{source_id}: {url}");
+            println!("Created issue #{}: {}", created.number, created.url);
         }
     }
     Ok(())

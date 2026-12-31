@@ -12,11 +12,19 @@ pub(crate) fn tool_err(msg: impl std::fmt::Display) -> CallToolResult {
 /// that only a person takes the action refused an agent's call (#3999).
 pub(crate) const AGENT_NOT_ALLOWED: &str = "agent_not_allowed";
 
-/// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] code.
+/// The error code an MCP reply starts with when an agent of a run asked for an issue in a repo that
+/// doesn't allow agent issues (#4735).
+pub(crate) const AGENT_ISSUES_NOT_ALLOWED: &str = "agent_issues_not_allowed";
+
+/// A tool error for a core error: an agent's refusal gets the [`AGENT_NOT_ALLOWED`] or the
+/// [`AGENT_ISSUES_NOT_ALLOWED`] code.
 pub(crate) fn core_err(e: &conductor_core::error::ConductorError) -> CallToolResult {
     match e {
         conductor_core::error::ConductorError::QueueAgentRefused(_) => {
             tool_err(format!("{AGENT_NOT_ALLOWED}: {e}"))
+        }
+        conductor_core::error::ConductorError::AgentIssuesNotAllowed { .. } => {
+            tool_err(format!("{AGENT_ISSUES_NOT_ALLOWED}: {e}"))
         }
         _ => tool_err(e),
     }
