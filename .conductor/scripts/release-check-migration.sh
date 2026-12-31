@@ -6,9 +6,11 @@
 # Not in the pipeline base: it knows conductor-ai's migrations directory.
 #
 # Two kinds of migration count (#4120):
-#   - conductor's own: the files added since origin/DEFAULT_BRANCH directly in
-#     conductor-core/src/db_base/migrations/ and named <number>_<name>.sql. Files under fixtures/ or
-#     another subfolder, and files of another form, aren't migrations (#4158).
+#   - conductor's own: the files directly in conductor-core/src/db_base/migrations/, named
+#     <number>_<name>.sql, whose name no `migrations` folder had at the fork from
+#     origin/DEFAULT_BRANCH. By name, so moving the folder adds none (#4708). Files under fixtures/
+#     or another subfolder, and files of another form, aren't migrations (#4158). No migration at
+#     all in the folder is an error: it has moved, and the check would say "no" forever.
 #   - a runkon store's (runkon-queue, runkon-pool, any later runkon_*_schema_versions table):
 #     the schema versions the release's build supports, compared with those of the previous
 #     release (the build of origin/DEFAULT_BRANCH). Each changed schema is named with both
@@ -25,7 +27,7 @@
 # It opens no database: the only conductor commands it runs are `--version` and
 # `pipeline schema-versions`, which open none.
 #
-# Env: VERSION, DEFAULT_BRANCH (the migrations are the files added since it), DRY_RUN ("true"
+# Env: VERSION, DEFAULT_BRANCH (the migrations are the ones added since it), DRY_RUN ("true"
 # builds nothing), PREVIOUS_CONDUCTOR (a command for the previous release's conductor,
 # word-split), SMOKE_CONDUCTOR (the release's conductor, word-split).
 set -euo pipefail
@@ -47,13 +49,19 @@ fail() { printf 'release: %s\n' "$*" >&2; exit 1; }
 MIGRATIONS_DIR="conductor-core/src/db_base/migrations"
 git fetch --quiet origin "${DEFAULT_BRANCH}" || fail "could not fetch ${DEFAULT_BRANCH} from origin"
 PREV_REF="origin/${DEFAULT_BRANCH}"
-ADDED=$(git diff --name-only --diff-filter=A "${PREV_REF}...HEAD" -- "${MIGRATIONS_DIR}/") \
-  || fail "could not diff HEAD against ${PREV_REF}"
-# Only migration files: directly in the directory and named <number>_<name>.sql (#4158). awk, not
-# grep: a grep that matches nothing exits 1 and would end the script under pipefail.
-ADDED=$(printf '%s\n' "${ADDED}" | awk -v dir="${MIGRATIONS_DIR}/" '
-  index($0, dir) == 1 && substr($0, length(dir) + 1) ~ /^[0-9]+_[^\/]+\.sql$/')
-NAMES=$(printf '%s\n' "${ADDED}" | sed '/^$/d' | sed 's|.*/||' | paste -sd ',' - | sed 's/,/, /g')
+FORK=$(git merge-base "${PREV_REF}" HEAD) || fail "no common commit of HEAD and ${PREV_REF}"
+# migration_names REF [DIR] — the names of REF's migrations, in DIR or in any `migrations` folder.
+# awk, not grep: a grep that matches nothing exits 1 and would end the script under pipefail.
+migration_names() {
+  git ls-tree -r --name-only "$1" | awk -v dir="${2:-}" '
+    { name = $0; sub(/.*\//, "", name); folder = substr($0, 1, length($0) - length(name) - 1) }
+    name ~ /^[0-9]+_.*\.sql$/ && (dir == "" ? folder ~ /(^|\/)migrations$/ : folder == dir) { print name }' | sort -u
+}
+BEFORE=$(migration_names "${FORK}") || fail "could not list the migrations of ${PREV_REF}"
+NOW=$(migration_names HEAD "${MIGRATIONS_DIR}") || fail "could not list the migrations of HEAD"
+[ -n "${NOW}" ] || fail "no migrations in ${MIGRATIONS_DIR}: when they moved, change MIGRATIONS_DIR in $(basename "$0")"
+ADDED=$(comm -13 <(printf '%s\n' "${BEFORE}") <(printf '%s\n' "${NOW}"))
+NAMES=$(printf '%s\n' "${ADDED}" | sed '/^$/d' | paste -sd ',' - | sed 's/,/, /g')
 
 # ---------------------------------------------------------------- runkon schemas
 

@@ -138,6 +138,35 @@ run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'
 
+case_begin "release-check-migration: moving the migrations folder adds no migration (#4708)"
+new_repo
+git -C "$WT" checkout -q main
+mkdir -p "$WT/conductor-core/src/db"
+git -C "$WT" mv conductor-core/src/db_base/migrations conductor-core/src/db/migrations
+git -C "$WT" commit -q -m "refactor: the old folder" && git -C "$WT" push -q origin main 2>/dev/null
+git -C "$WT" checkout -q -B release/0.32.0 main
+mkdir -p "$WT/conductor-core/src/db_base"
+git -C "$WT" mv conductor-core/src/db/migrations conductor-core/src/db_base/migrations
+git -C "$WT" commit -q -m "refactor: move the migrations"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 0
+assert_jq '.release_gate_note == "Migration: no."'
+
+case_begin "release-check-migration: a migration added with the move is named alone (#4708)"
+commit_file "$WT" conductor-core/src/db_base/migrations/099_new.sql "-- new" "feat: a migration"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 1
+assert_stderr_contains "adds a migration (099_new.sql); move the ticket"
+
+case_begin "release-check-migration: an empty migrations folder stops the release (#4708)"
+new_repo
+mkdir -p "$WT/elsewhere"
+git -C "$WT" mv conductor-core/src/db_base/migrations elsewhere/migrations
+git -C "$WT" commit -q -m "refactor: move the migrations again"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 1
+assert_stderr_contains "no migrations in conductor-core/src/db_base/migrations: when they moved, change MIGRATIONS_DIR"
+
 case_begin "release-check-migration: a fixture alone isn't a migration (#4158)"
 new_repo
 commit_file "$WT" conductor-core/src/db_base/migrations/fixtures/v0_31_0.sql "-- 0.31.0 db" "test: a fixture"
