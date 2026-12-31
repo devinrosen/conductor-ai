@@ -257,11 +257,11 @@ fn every_ticket_that_hadnt_ended_has_to_wait_for_the_release() {
 #[test]
 fn a_pause_that_left_out_a_ticket_of_the_milestone_doesnt_count() {
     let (conn, _) = queued();
-    pause_row(&conn, 0, Some("release"), Some("except 1".into()));
+    pause_row(&conn, 0, Some("release"), Some(r#"{"except":["1"]}"#.into()));
     assert_eq!(labels_at_60(&conn), [stretch(0, 60, "unknown")]);
 
     let (conn, _) = queued();
-    pause_row(&conn, 0, Some("release"), Some("except beta#1 7".into()));
+    pause_row(&conn, 0, Some("release"), Some(r#"{"except":["beta#1","7"]}"#.into()));
     assert_eq!(labels_at_60(&conn), [stretch(0, 60, "paused: release")]);
 }
 
