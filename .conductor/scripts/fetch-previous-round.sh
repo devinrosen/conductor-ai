@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # fetch-previous-round.sh — the previous conductor review's blocking findings, for the reviewers (#3465)
 # Runs in review-pr before the reviewer swarm. Env vars: PR_NUMBER, TRUSTED_REVIEW_BOTS
-# (comma-separated bot logins whose reviews are trusted).
+# (comma-separated bot logins whose reviews are trusted), GATE_FEEDBACK (what a person answered
+# when they rejected the last review gate; empty for none).
 #
 # Emits a FLOW_OUTPUT block with a `previous_round` string field, which becomes
 # {{previous_round}} in the shared review-diff-scope prompt: the blocking and answered
@@ -53,6 +54,12 @@
 # within the same budget. That evidence is the same for every unchanged cited file with the same
 # base commit and order, so a repeat's `related_diff` points at the first.
 #
+# GATE_FEEDBACK is shown with the findings (#4689): a line under each in `previous_round`, for the
+# reviewers, and `gate_feedback` in `previous_blocking`, for reply-check. It is free text about the
+# whole gate, so every finding gets it: the first the text, up to MAX_GATE_FEEDBACK_CHARS, the
+# others a "(same as the finding at <file>:<line> above)". `also_raised_by`, the other reviewers of
+# a merged finding, is kept in both, since each of them rules on it.
+#
 # Always emits every field, since exported variables persist across loop iterations
 # (iterate-pr calls review-pr in a loop). Never fails the review: on any error the field
 # says the previous round is unavailable.
@@ -66,6 +73,7 @@ source "$(lib_path lib-review-delivery.sh)"
 
 MAX_FINDINGS=30
 MAX_MESSAGE_CHARS=600
+MAX_GATE_FEEDBACK_CHARS=4000
 # Byte caps (head -c), overridable for the fixture tests.
 MAX_DIFF_CHARS="${PREV_ROUND_MAX_DIFF_CHARS:-16000}"
 MAX_OTHER_FILES_CHARS="${PREV_ROUND_MAX_OTHER_FILES_CHARS:-3000}"
@@ -87,6 +95,15 @@ emit() {
       previous_needs_check: $needs, previous_available: $avail, previous_blocking: $blocking}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
+# jq: the gate feedback for finding number $i of the list $all, "" when there is none.
+GATE_JQ='def gate_for($i; $all): ($gate | gsub("^\\s+|\\s+$"; "")) as $g
+  | if $g == "" then ""
+    elif $i > 0 then ($all[0] | if type == "object" and (.file // "") != ""
+      then "(same as the finding at \(.file):\(.line // "?") above)" else "(same as the first finding above)" end)
+    elif ($g | length) > $maxgate then $g[0:$maxgate] + " [truncated]"
+    else $g end;
+  def also: [(.also_raised_by // [])[]? | strings | select(. != "")];'
+GATE_ARGS=(--arg gate "${GATE_FEEDBACK:-}" --argjson maxgate "${MAX_GATE_FEEDBACK_CHARS}")
 NONE="None: this is the first conductor review of this PR."
 
 # pr_number is injected only when the branch has a PR; not a declared input.
@@ -125,17 +142,20 @@ if [ -z "${PAYLOAD}" ]; then
 fi
 
 if ! TEXT=$(jq -rn --argjson review "${LAST}" --argjson p "${PAYLOAD}" \
-  --argjson max "${MAX_FINDINGS}" --argjson maxchars "${MAX_MESSAGE_CHARS}" '
+  --argjson max "${MAX_FINDINGS}" --argjson maxchars "${MAX_MESSAGE_CHARS}" "${GATE_ARGS[@]}" "${GATE_JQ}"'
   def trim: if length > $maxchars then .[0:$maxchars] + " [truncated]" else . end;
   def str($d): if . == null then $d else tostring end;
   def line: if type == "object"
     then "- [\(.severity | str("warning"))] \(.reviewer | str("reviewer")) — \(.file | str("?")):\(.line | str("?")) — \(.message | str("") | gsub("\\s+"; " ") | trim)"
+      + (also | if length > 0 then " (Also raised by: \(join(", ")))" else "" end)
     else "- \(tostring | trim)" end;
   $p.blocking_findings as $b
   | $p.answered_findings as $a
   | "Conductor review on \(($review.commit // "")[0:8]) (scope \($p.scope.kind)): "
     + (if ($b | length) == 0 then "All Clear, no blocking findings." else "\($b | length) blocking finding(s)." end)
-    + (if ($b | length) > 0 then "\n" + ([$b[:$max][] | line] | join("\n")) else "" end)
+    + (if ($b | length) > 0 then "\n" + ([$b[:$max] | to_entries[] | (.value | line)
+        + (gate_for(.key; $b) | if . == "" then "" else "\n  - A person\u0027s answer at the review gate: " + gsub("\\s+"; " ") end)]
+        | join("\n")) else "" end)
     + (if ($b | length) > $max then "\n- … \(($b | length) - $max) more not shown" else "" end)
     + (if ($a | length) > 0 then "\nAnswered by a reply in that round:\n" + ([$a[:$max][] | line] | join("\n")) else "" end)' 2>&1); then
   emit "Could not format the previous review's findings: ${TEXT}" "Unavailable: the latest conductor review's data could not be formatted."
@@ -150,13 +170,16 @@ CUR_HEAD=$(git rev-parse HEAD 2>/dev/null || true)
 HAVE_PREV=false
 if [ -n "${PREV_HEAD}" ] && git cat-file -e "${PREV_HEAD}^{commit}" 2>/dev/null; then HAVE_PREV=true; fi
 
-ITEMS=$(echo "${PAYLOAD}" | jq -c '
+ITEMS=$(echo "${PAYLOAD}" | jq -c "${GATE_ARGS[@]}" "${GATE_JQ}"'
   [.blocking_findings[]? | objects | select(((.file // "") | tostring) != "")
    | {reviewer: ((.reviewer // "") | tostring), file: (.file | tostring), line: ((.line // 0) | tonumber? // 0),
       severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
       message: ((.message // "") | tostring)}
      + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)
-     + (if .sign_off == true then {sign_off: true} else {} end)]' 2>/dev/null || echo "[]")
+     + (if .sign_off == true then {sign_off: true} else {} end)
+     + (also | if length > 0 then {also_raised_by: .} else {} end)]
+  | . as $all | to_entries
+  | map(gate_for(.key; $all) as $g | .value + (if $g != "" then {gate_feedback: $g} else {} end))' 2>/dev/null || echo "[]")
 # Scratch files for capping git output by bytes without holding a whole diff in a variable.
 EVID_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prev-round.XXXXXX" 2>/dev/null || true)
 if [ -n "${EVID_DIR}" ]; then

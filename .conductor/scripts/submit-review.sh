@@ -338,6 +338,8 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "${PRIOR_OUTPUT}" | jq '.nonblocking_warnings // []'
   echo "unverified_findings:"
   echo "${PRIOR_OUTPUT}" | jq '.unverified_findings // []'
+  echo "resolved_findings:"
+  echo "${PRIOR_OUTPUT}" | jq '.resolved_findings // []'
   echo "skipped_reviewers: ${SHOW_SKIPPED_REVIEWERS} (${REVIEW_SKIPPED_COUNT} of ${REVIEW_REVIEWER_TOTAL} skipped, incomplete: ${REVIEW_INCOMPLETE})"
   printf '%s' "${REVIEW_SKIPPED_SECTION}"
   echo "since_last_review: ${SHOW_SINCE_LAST_REVIEW}"

@@ -44,6 +44,13 @@
 # - A sign-off finding (a removed or flipped test, #3986) whose tests a person accepted, as the
 #   accepted-tests step says from conductor's records, moves to accepted_sign_offs and doesn't
 #   block (#4312). A test that isn't accepted is asked about as before.
+# - The reviewer that raised a blocking finding of the previous review rules on it, in its output's
+#   optional `previous` list (#4689), and the ruling counts before anything review-reply-check says.
+#   `resolved` settles it (resolved_findings, with the reviewer's reason) when git shows a change
+#   since the review that raised it, and for a Security or critical finding only when reply-check
+#   says `fixed` too. `open` carries it as blocking with the reviewer's reason, once, unless a
+#   trusted reply answered it. The rules below decide only without a ruling that counts: the
+#   reviewer gave none, didn't run, was carried, or its output is unreadable.
 # - Every blocking finding of the previous review (fetch-previous-round's previous_blocking,
 #   #3587) is accounted for, so the aggregate can't approve while one is neither fixed nor
 #   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
@@ -62,8 +69,8 @@
 #   to unverified_findings ("May be fixed in <sha>; not re-raised by <reviewer>.") and doesn't
 #   block when all of these hold: git shows the file changed (file_changed == true), the reviewer
 #   that raised it ran fresh this round with readable output (a reviewer select-reviewers
-#   carried, or one that didn't run, never looked again) and didn't raise it again, and it is
-#   neither a Security nor a critical finding. Otherwise it is carried as blocking, worded "not
+#   carried, or one that didn't run, never looked again) and didn't raise it again, not even as an
+#   off-diff finding, and it is neither a Security nor a critical finding. Otherwise it is carried as blocking, worded "not
 #   confirmed fixed (<reason>)" instead of "neither fixed nor answered". Unverified findings
 #   aren't carried into the next round: only blocking_findings are. A carried message's earlier
 #   "Still open from the previous review" prefix is replaced, not stacked.
@@ -108,7 +115,7 @@
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
 # answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, unverified_findings,
-# fixed_elsewhere_findings and accepted_sign_offs (each when not empty),
+# fixed_elsewhere_findings, resolved_findings and accepted_sign_offs (each when not empty),
 # overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.

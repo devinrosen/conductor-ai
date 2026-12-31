@@ -122,6 +122,15 @@ assert_eq "- **Fixed:** \`c.txt:90\` (Test Coverage) — in another file: c_test
   "$(since_review_entry "$(f c.txt 90 'Test Coverage')" "$agg" "$prev")" "fixed in another file (#3783)"
 assert_eq "- **Fixed:** \`c.txt:110\` (Test Coverage) — in another file" \
   "$(since_review_entry "$(f c.txt 110 'Test Coverage')" "$agg" "$prev")" "fixed in another file, no reason"
+ruled='{"blocking_findings":[{"file":"c.txt","line":38,"reviewer":"DRY Abstraction"}],
+  "resolved_findings":[{"file":"c.txt","line":40,"reviewer":"DRY Abstraction","carried_from":"abcdef01","reason":"one per enum\nstays"},
+                       {"file":"b.txt","line":40,"reviewer":"Security","carried_from":"abcdef01","reason":""}]}'
+assert_eq "- **Resolved:** \`c.txt:40\` (DRY Abstraction) — the reviewer: one per enum stays" \
+  "$(since_review_entry "$(f c.txt 40 'DRY Abstraction')" "$ruled" "$prev")" "ruled resolved, with an open finding of the same reviewer nearby (#4689)"
+assert_eq "- **Resolved:** \`b.txt:40\` (Security) — the reviewer says so" \
+  "$(since_review_entry "$(f b.txt 40 Security)" "$ruled" "$prev")" "ruled resolved, no reason"
+assert_eq "- **Still open:** \`c.txt:38\` (DRY Abstraction)" \
+  "$(since_review_entry "$(f c.txt 38 'DRY Abstraction')" "$ruled" "$prev")" "the open finding beside it"
 assert_eq "- **Fixed:** \`a.txt:2\` (Error Handling) — in $edit" "$(since_review_entry "$(f a.txt 2 'Error Handling')" "$agg" "$prev")" "fixed"
 assert_eq "- **Resolved:** \`a.txt:3\` (Error Handling) — no longer reported; $edit changed the file, not that line" \
   "$(since_review_entry "$(f a.txt 3 'Error Handling')" "$agg" "$prev")" "file changed elsewhere"
