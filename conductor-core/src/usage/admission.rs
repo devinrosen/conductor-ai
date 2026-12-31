@@ -9,7 +9,6 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 
 use super::{
     current_usage, latest_reading, parse_time, ProbeMode, UsageEstimate, UsageProber,
@@ -17,6 +16,9 @@ use super::{
 };
 use crate::config::{Config, UsageConfig};
 use crate::error::{ConductorError, Result};
+pub use crate::refusals::{
+    AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
+};
 
 /// Fewer completed runs than this and the next fallback is used for the run size.
 pub const MIN_SIZE_SAMPLES: usize = 3;
@@ -31,83 +33,6 @@ pub struct AdmissionRequest<'a> {
     pub has_agent_steps: bool,
     /// Start even if the check refuses; recorded as `forced`.
     pub force: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum AdmissionReason {
-    /// The projection is within the thresholds.
-    Fits,
-    /// The 5-hour projection is over the threshold but the window resets before
-    /// the run would end.
-    ResetsBeforeEnd,
-    /// `[usage] enabled = false`.
-    Disabled,
-    NoAgentSteps,
-    /// Neither window has a reading and the probe gave none: admitted rather than
-    /// blocking all work.
-    UnknownUsage,
-    /// The 7-day estimate is within its threshold and there is no 5-hour figure to
-    /// project against.
-    NoFiveHourReading,
-    FiveHourOver,
-    SevenDayOver,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum RunSizeSource {
-    /// Median of the workflow's runs in this repo.
-    Repo,
-    /// Median of the workflow's runs in every repo.
-    AllRepos,
-    /// `[usage] default_run_cost_usd` / `default_run_minutes`.
-    Default,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct RunSize {
-    pub cost_usd: f64,
-    pub duration_secs: i64,
-    pub samples: usize,
-    pub source: RunSizeSource,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct WindowCheck {
-    pub estimated_pct: f64,
-    /// Points per dollar.
-    pub k: f64,
-    pub projected_points: f64,
-    pub projected_pct: f64,
-    pub threshold_pct: f64,
-    /// RFC 3339.
-    pub resets_at: Option<String>,
-    /// `resets_at` in local time, as shown to the user.
-    pub resets_at_local: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AdmissionDecision {
-    pub admitted: bool,
-    /// Admitted only because of `force`: the check would have refused.
-    pub forced: bool,
-    pub reason: AdmissionReason,
-    pub workflow: String,
-    pub repo_id: Option<String>,
-    pub size: RunSize,
-    pub five_hour: Option<WindowCheck>,
-    pub seven_day: Option<WindowCheck>,
-    pub checked_at: String,
-    pub probed: bool,
-    pub probe_error: Option<String>,
-    /// The human sentence; the text of the refusal error.
-    pub message: String,
 }
 
 /// Cost and duration of one completed run's whole tree: the agent runs of every

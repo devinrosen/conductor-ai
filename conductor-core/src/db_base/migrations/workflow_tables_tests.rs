@@ -7,6 +7,7 @@ use rusqlite::types::Value;
 use rusqlite::Connection;
 
 use super::*;
+use crate::db::migrations::{run, run_own_with};
 use crate::test_helpers::{database_of_0_46_1, TestDb};
 
 /// runkon-flow's indexes, which migration 117 creates.

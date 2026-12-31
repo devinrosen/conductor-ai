@@ -342,7 +342,7 @@ A change under `.config/` runs all four crates' tests in verify and CI. `.conduc
 
 ## Query plan check
 
-A query can look right and still read a whole table, and only `EXPLAIN QUERY PLAN` shows it ([#4339](https://github.com/devinrosen/conductor-ai/issues/4339)). So the check explains every SQL statement the tests run, on an empty database made by the migrations. The crate `runkon-sql-check` does it, and conductor gives it the tables, the columns and the database (`conductor-core/src/db/query_plan/mod.rs`). That database has no statistics, as real ones have none.
+A query can look right and still read a whole table, and only `EXPLAIN QUERY PLAN` shows it ([#4339](https://github.com/devinrosen/conductor-ai/issues/4339)). So the check explains every SQL statement the tests run, on an empty database made by the migrations. The crate `runkon-sql-check` does it, and conductor gives it the tables, the columns and the database (`conductor-core/src/db_base/query_plan/mod.rs`). That database has no statistics, as real ones have none.
 
 ```bash
 scripts/check-query-plans.sh                     # the whole suite, as CI does when every crate is tested
@@ -356,7 +356,7 @@ CI runs it for every PR that runs tests, in the Query Plans job. Verify runs it 
 - reads a big table or one of its indexes whole (`SCAN`, or an automatic index), or
 - searches one only by a column with few different values (`status`, `gate_type`, `runtime`, `workflow_name`), although the statement gives ids of that table or of its run. The check finds this out by explaining the statement again without the indexes on those columns.
 
-It also fails when a statement names a big table and SQLite can't explain it. The tables and the columns are lists in `conductor-core/src/db/query_plan/mod.rs`.
+It also fails when a statement names a big table and SQLite can't explain it. The tables and the columns are lists in `conductor-core/src/db_base/query_plan/mod.rs`.
 
 **Reading the report.** Each failure starts with `error: query plan:` and gives the table, the statement, the plan and what to do:
 

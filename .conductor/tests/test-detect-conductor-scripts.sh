@@ -17,7 +17,7 @@ cd "$repo" || die "cd failed"
 commit_file "$repo" README.md base base
 git update-ref refs/remotes/origin/main HEAD
 git checkout -q -b feature
-commit_file "$repo" conductor-core/src/db/migrations/001_x.sql "select 1;" "A1"
+commit_file "$repo" conductor-core/src/db_base/migrations/001_x.sql "select 1;" "A1"
 commit_file "$repo" src/lib.rs "fn x() {}" "A2"
 A=$(git rev-parse HEAD)
 commit_file "$repo" docs/x.md "docs" "B"
@@ -138,7 +138,8 @@ names_case() { # FILE...: a feature branch that commits only these files, review
 for f in \
   conductor-core/src/config.rs \
   conductor-core/src/pipeline/review_state/x.rs \
-  conductor-core/src/queue/watch/modes.rs \
+  conductor-core/src/queue_settings.rs \
+  conductor-core/src/watch_modes.rs \
   .conductor/scripts/lib-verify-config.sh; do
   case_begin "review-setting-names: a diff touching $f selects it"
   names_case "$f"

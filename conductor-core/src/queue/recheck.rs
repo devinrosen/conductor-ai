@@ -20,40 +20,13 @@ use serde::Serialize;
 use super::actor::{record_on_item, Caller, QueueActionKind};
 use super::check::{self, CheckState};
 use super::parking::{self, park_kind, ParkKind};
-use super::retry::{picked_up, refusal_reasons};
+use super::retry::picked_up;
 use super::store::{remap, Stores};
 use super::watch::{authorize, AgentAction};
 use super::{find_item, get_item, resolve_item, QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-
-refusal_reasons! {
-    /// Why a recheck was refused.
-    RecheckRefusalReason {
-        /// No queue item has the ID.
-        NotFound => "queue_item_not_found",
-        /// The item is merged, closed or cancelled.
-        Finished => "queue_item_finished",
-        /// Work on the item has started, or the runner is starting it now.
-        Started => "queue_item_started",
-        /// The item's repo has `queue_check = false`.
-        CheckOff => "queue_check_off",
-        /// The item was added without the check (`--no-check`).
-        NotChecked => "queue_item_not_checked",
-        /// The check was skipped: the ticket had a worktree or a PR already.
-        Skipped => "queue_check_skipped",
-        /// The item kept changing while it was written.
-        Changed => "queue_item_changed",
-    }
-}
-
-/// A refused recheck. Nothing was changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecheckRefusal {
-    pub reason: RecheckRefusalReason,
-    /// The sentence to show a person.
-    pub message: String,
-}
+pub use crate::refusals::{RecheckRefusal, RecheckRefusalReason};
 
 fn refusal(reason: RecheckRefusalReason, message: String) -> ConductorError {
     ConductorError::QueueRecheckRefused(Box::new(RecheckRefusal { reason, message }))

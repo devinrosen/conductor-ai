@@ -26,6 +26,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::error::Result;
+pub(crate) use crate::text_util::{parse_duration, DURATION_PATTERN};
 
 /// `[queue]` in `pipeline.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -373,24 +374,6 @@ impl QueueConfig {
             .as_deref()
             .and_then(parse_duration)
     }
-}
-
-/// The JSON Schema pattern of what [`parse_duration`] accepts. Change the two together.
-/// A number too large for `u64` fits the pattern but the parser refuses it for overflow, which a
-/// pattern can't say.
-pub(crate) const DURATION_PATTERN: &str = r"^[0-9]+[smh]$";
-
-/// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
-/// No space, no fraction, no other unit.
-pub(crate) fn parse_duration(value: &str) -> Option<Duration> {
-    let (digits, unit_secs) = [("s", 1), ("m", 60), ("h", 3600)]
-        .into_iter()
-        .find_map(|(unit, secs)| value.strip_suffix(unit).map(|digits| (digits, secs)))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: u64 = digits.parse().ok()?;
-    n.checked_mul(unit_secs).map(Duration::from_secs)
 }
 
 /// Whether the agent steps of a run in `working_dir` give their place back during long tool

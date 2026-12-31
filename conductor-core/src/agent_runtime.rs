@@ -8,21 +8,7 @@
 
 pub mod conductor_headless;
 
-/// Default stall-detection threshold for agent JSONL streams.
-///
-/// If no output is received for this duration, the drain loop returns
-/// `DrainOutcome::StalledOut` and the run is marked failed with reason
-/// `"stall_timeout"`. Conservative (5 min) to avoid false positives from
-/// legitimate long-running tool calls or prompt-cache writes.
-pub const DEFAULT_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// Default host-enforced turn cap for workflow-driven Claude steps.
-///
-/// Applied to all workflow-driven Claude steps. Covers complex coding steps
-/// (30–55 turns typical upper bound) with a 2× safety margin. Per-step
-/// `max_turns:` override in the `.wf` file can raise or lower this.
-pub const DEFAULT_MAX_TURNS: u32 = 100;
-
+pub use crate::config::{DEFAULT_MAX_TURNS, DEFAULT_STALL_THRESHOLD};
 // Re-export conductor-CLI-specific argv builder from the local submodule.
 pub use conductor_headless::{build_headless_agent_args, SpawnHeadlessParams};
 pub use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent, RuntimeEventSink};

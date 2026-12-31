@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use crate::agent_config::{default_role, AgentRole};
 use crate::error::{ConductorError, Result};
-use crate::text_util::{parse_frontmatter, resolve_conductor_subdir_for_file};
+use crate::pipeline::resolve_conductor_subdir_for_file;
+use crate::text_util::parse_frontmatter;
 use runkon_flow::dsl::WorkflowTrigger;
 
 /// YAML frontmatter for a workflow `.md` file.

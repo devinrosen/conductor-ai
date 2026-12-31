@@ -30,81 +30,15 @@ use super::runkon::mapping::RunkonItem;
 use crate::config::{Config, PriorityConfig};
 use crate::error::Result;
 use crate::pipeline::hook_context::PUSH_AND_PR_STEP;
+pub use crate::queue_settings::{
+    parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY, MAX_WAIT_PATTERN,
+};
 
 /// The workflow of a `run` phase that works on a PR that is open already.
 pub const ITERATE_WORKFLOW: &str = "iterate-pr";
 
-/// The `[queue.priority]` key of the move-up setting, beside the [`RankKey`] names.
-pub const MAX_WAIT_KEY: &str = "max_wait";
-
-/// The highest rank a setting may give.
-pub const MAX_RANK: u8 = 9;
-
 /// The default `max_wait`: a waiter older than this moves up one rank.
 pub const DEFAULT_MAX_WAIT: &str = "30m";
-
-/// How close an item is to merging, by its phase and its PR. Lower ranks go first by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RankKey {
-    /// The merge phase: `verify-and-merge`, or `merge-prepared`.
-    Merge,
-    /// `prepare-merge`.
-    Prepare,
-    /// A ticket run whose PR is open, and `iterate-pr`.
-    Review,
-    /// A ticket run before its PR, and ready checks.
-    Implement,
-}
-
-impl RankKey {
-    pub const ALL: [RankKey; 4] = [
-        RankKey::Merge,
-        RankKey::Prepare,
-        RankKey::Review,
-        RankKey::Implement,
-    ];
-
-    /// The key as `[queue.priority]` and `queue pool list` name it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RankKey::Merge => "merge",
-            RankKey::Prepare => "prepare",
-            RankKey::Review => "review",
-            RankKey::Implement => "implement",
-        }
-    }
-
-    /// The key `name` names in `[queue.priority]`, if it names one.
-    pub fn parse(name: &str) -> Option<RankKey> {
-        Self::ALL.into_iter().find(|key| key.as_str() == name)
-    }
-
-    /// The rank when no setting gives one.
-    pub fn default_rank(self) -> u8 {
-        match self {
-            RankKey::Merge => 0,
-            RankKey::Prepare => 1,
-            RankKey::Review => 2,
-            RankKey::Implement => 3,
-        }
-    }
-
-    /// The rank `config` sets for this key, if it sets one.
-    fn of(self, config: &PriorityConfig) -> Option<u8> {
-        match self {
-            RankKey::Merge => config.merge,
-            RankKey::Prepare => config.prepare,
-            RankKey::Review => config.review,
-            RankKey::Implement => config.implement,
-        }
-    }
-}
-
-impl fmt::Display for RankKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Why a pool waiter stands where it does, as `queue pool list` shows it: the stage of its item,
 /// or one of the two kinds of waiter that go ahead of every stage.
@@ -226,21 +160,6 @@ impl PoolRanking for TableRanking {
     fn max_wait(&self, waiting: &Waiting<'_>) -> Option<Duration> {
         self.max_wait_of(waiting.repo_slug)
     }
-}
-
-/// The JSON Schema pattern of what [`parse_max_wait`] accepts. Change the two together.
-pub const MAX_WAIT_PATTERN: &str = r"^(0|[0-9]+[smh])$";
-
-/// A `max_wait` setting: `"0"` (no move-up, `None`) or a whole number with `s`, `m` or `h`.
-/// `Err` with the setting when it is neither.
-pub fn parse_max_wait(value: &str) -> std::result::Result<Option<Duration>, String> {
-    if value == "0" {
-        return Ok(None);
-    }
-    let wait = crate::pipeline::queue_config::parse_duration(value)
-        .and_then(|wait| Duration::from_std(wait).ok())
-        .ok_or_else(|| value.to_string())?;
-    Ok((wait > Duration::zero()).then_some(wait))
 }
 
 /// Whether `item`'s PR is open by what the item itself says: it has a PR number (a retry after
@@ -434,33 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn a_max_wait_is_zero_or_a_whole_number_with_a_unit() {
-        assert_eq!(parse_max_wait("0"), Ok(None));
-        assert_eq!(parse_max_wait("30m"), Ok(Some(Duration::minutes(30))));
-        assert_eq!(parse_max_wait("90s"), Ok(Some(Duration::seconds(90))));
-        assert_eq!(parse_max_wait("1h"), Ok(Some(Duration::hours(1))));
-        assert_eq!(parse_max_wait("0m"), Ok(None));
-        for bad in ["", "30", "1.5h", "30 m", "2d", "-1m"] {
-            assert_eq!(parse_max_wait(bad), Err(bad.to_string()));
-        }
-    }
-
-    /// `MAX_WAIT_PATTERN` (the schema) and `parse_max_wait` (the reader) accept the same strings.
-    #[test]
-    fn the_max_wait_pattern_matches_what_parse_max_wait_accepts() {
-        let pattern = regex_lite::Regex::new(MAX_WAIT_PATTERN).unwrap();
-        for s in [
-            "0", "0m", "30m", "90s", "1h", "", "30", "1.5h", "30 m", "2d", "-1m",
-        ] {
-            assert_eq!(
-                pattern.is_match(s),
-                parse_max_wait(s).is_ok(),
-                "{s:?}: pattern and parser differ"
-            );
-        }
-    }
-
-    #[test]
     fn a_repo_table_overrides_only_the_keys_it_sets() {
         let mut config = Config::default();
         config.queue.priority = PriorityConfig {
@@ -521,19 +413,6 @@ mod tests {
         .unwrap();
         assert!(pr_opened(&conn, "run1").unwrap());
         assert!(!pr_opened(&conn, "run2").unwrap());
-    }
-
-    #[test]
-    fn the_keys_of_a_priority_table_come_from_the_rank_keys() {
-        let keys = PriorityConfig::keys();
-        assert_eq!(keys.len(), RankKey::ALL.len() + 1);
-        assert!(keys.contains(&MAX_WAIT_KEY));
-        for key in RankKey::ALL {
-            assert!(keys.contains(&key.as_str()));
-            assert_eq!(RankKey::parse(key.as_str()), Some(key));
-        }
-        assert_eq!(RankKey::parse("max_wait"), None);
-        assert_eq!(RankKey::parse("nope"), None);
     }
 
     #[test]

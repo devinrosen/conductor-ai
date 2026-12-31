@@ -32,9 +32,9 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             // Cache the repo's visibility for the private-names check (#4176). Best effort:
             // an unread visibility is fetched again at the next check.
             let source = conductor_core::private_names::GhVisibility::default_cache();
-            if let Some(note) = conductor_core::private_names::register_visibility_note(
-                conn, config, &repo.slug, &source,
-            ) {
+            if let Some(note) =
+                conductor_core::repo::register_visibility_note(conn, config, &repo.slug, &source)
+            {
                 eprintln!("{note}");
             }
         }

@@ -166,7 +166,7 @@ scratch_conductor_home() {
 write_schema_versions_stub() {
   cat > "$1" <<'STUB'
 #!/usr/bin/env bash
-v=$(sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p' conductor-core/src/db/migrations.rs)
+v=$(sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p' conductor-core/src/db_base/migrations.rs)
 [ -n "$v" ] || { echo "error: no LATEST_SCHEMA_VERSION" >&2; exit 101; }
 printf 'conductor\t_conductor_meta\t%s\n' "$v"
 [ -z "${STUB_QUEUE_SCHEMA:-}" ] || printf 'runkon-queue\trunkon_queue_schema_versions\t%s\n' "$STUB_QUEUE_SCHEMA"

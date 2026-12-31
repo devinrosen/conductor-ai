@@ -10,21 +10,10 @@ use std::sync::Arc;
 
 use runkon_notify::{Event, HookFilter, HookRunner};
 
-use crate::config::{HookConfig, RepoUserSettings};
+pub use crate::config::NotifyHooks;
 
 use super::catalog::opts_in;
 use super::repo_hooks::trusted_repo_hooks;
-
-/// The user's hooks and the per-repo trust settings, as `Config::notify_hooks` builds them.
-#[derive(Clone, Copy)]
-pub struct NotifyHooks<'a> {
-    /// `[[notify.hooks]]` in `~/.conductor/config.toml`.
-    pub user: &'a [HookConfig],
-    /// `[repos.<slug>]`. `None` means no repo is trusted.
-    pub repos: Option<&'a HashMap<String, RepoUserSettings>>,
-    /// `[defaults] default_branch`, the fallback when a repo names none.
-    pub global_default_branch: &'a str,
-}
 
 /// Where an effective hook came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,43 +44,7 @@ pub struct EffectiveHook {
     pub hook: runkon_notify::HookConfig,
 }
 
-impl<'a> NotifyHooks<'a> {
-    /// The user's hooks only: no repo is trusted, so no repo hook is ever read and the
-    /// default branch is never consulted.
-    pub const fn user_only(user: &'a [HookConfig]) -> Self {
-        Self {
-            user,
-            repos: None,
-            global_default_branch: "",
-        }
-    }
-}
-
-impl NotifyHooks<'static> {
-    /// No hooks at all: nothing configured, no repo trusted.
-    pub const fn none() -> Self {
-        Self::user_only(&[])
-    }
-}
-
 impl NotifyHooks<'_> {
-    fn trusts(&self, repo_slug: &str) -> bool {
-        self.repos
-            .and_then(|r| r.get(repo_slug))
-            .is_some_and(|s| s.trust_hooks)
-    }
-
-    /// True when nothing could fire: no user hooks and no repo with `trust_hooks = true`.
-    ///
-    /// A trusted repo counts even if it declares no hooks (that would need a git read), so
-    /// events are still built and claimed for it.
-    pub fn is_empty(&self) -> bool {
-        self.user.is_empty()
-            && !self
-                .repos
-                .is_some_and(|r| r.values().any(|s| s.trust_hooks))
-    }
-
     /// The hooks that apply to an event of repo `repo_slug`: the user's, then that repo's
     /// trusted hooks. An empty slug (an event with no repo) gets the user's hooks only, as
     /// does a repo that isn't trusted (no git is run for it).

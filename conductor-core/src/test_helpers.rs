@@ -305,7 +305,7 @@ fn remove_test_dir(dir: &Path) {
 /// the connection that made it. Nothing has migrated it yet.
 pub fn database_of_0_35(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_35_0.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_35_0.sql"))
         .unwrap();
     conn
 }
@@ -316,7 +316,7 @@ pub fn database_of_0_35(path: &Path) -> Connection {
 /// completed, failed, a parent and its child, a dry run, a dismissed one and one waiting at a gate.
 pub fn database_of_0_36(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_36_0.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_36_0.sql"))
         .unwrap();
     conn
 }
@@ -326,7 +326,7 @@ pub fn database_of_0_36(path: &Path) -> Connection {
 /// one script step.
 pub fn database_of_0_40_1(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_40_1.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_40_1.sql"))
         .unwrap();
     conn
 }
@@ -336,7 +336,7 @@ pub fn database_of_0_40_1(path: &Path) -> Connection {
 /// run with one script step each, and a closed and an open wait of each kind 0.41.0 recorded.
 pub fn database_of_0_41_0(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_41_0.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_41_0.sql"))
         .unwrap();
     conn
 }
@@ -347,7 +347,7 @@ pub fn database_of_0_41_0(path: &Path) -> Connection {
 /// session that took it over.
 pub fn database_of_0_42_0(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_42_0.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_42_0.sql"))
         .unwrap();
     conn
 }
@@ -358,7 +358,7 @@ pub fn database_of_0_42_0(path: &Path) -> Connection {
 /// step, a usage row and a wait row, with conductor's own columns filled in.
 pub fn database_of_0_46_1(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(include_str!("db/migrations/fixtures/v0_46_1.sql"))
+    conn.execute_batch(include_str!("db_base/migrations/fixtures/v0_46_1.sql"))
         .unwrap();
     conn
 }

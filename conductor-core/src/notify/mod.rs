@@ -1,7 +1,6 @@
 use crate::config::NotificationConfig;
 
 pub mod anomalies;
-pub mod catalog;
 pub mod conductor_idle;
 pub mod dedup;
 pub mod event;
@@ -20,6 +19,8 @@ pub mod transitions;
 mod wait;
 pub mod worktree;
 
+pub use crate::config::notification_sink_configured;
+pub use crate::notify_catalog as catalog;
 pub use anomalies::*;
 pub use catalog::{event_spec, EventField, EventSpec, EVENTS};
 pub use conductor_idle::{
@@ -64,15 +65,6 @@ pub fn is_recent(
         Ok(t) => now.signed_duration_since(t.with_timezone(&chrono::Utc)) <= max_age,
         Err(_) => true,
     }
-}
-
-/// Returns `true` when at least one notification sink is configured: the
-/// desktop/Slack sink (`[notifications] enabled`) or any `[[notify.hooks]]` entry (the user's, or those of a repo with `trust_hooks`).
-///
-/// Single source of truth for the `fire_*` early-return guards and for callers
-/// that decide whether to load notification data at all.
-pub fn notification_sink_configured(config: &NotificationConfig, hooks: NotifyHooks<'_>) -> bool {
-    config.enabled || !hooks.is_empty()
 }
 
 /// Returns `true` if a notification should fire given the config and run outcome.

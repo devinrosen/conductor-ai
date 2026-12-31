@@ -4156,7 +4156,7 @@ in [docs/releasing.md](../docs/releasing.md).
 ## Known gaps
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` looks for
-`conductor-core/src/db/migrations.rs` and, when it is there, compares the schema versions of the
+`conductor-core/src/db_base/migrations.rs` and, when it is there, compares the schema versions of the
 branch's build with the database's (elsewhere it runs no conductor and uses the real home). A repo without a `Cargo.toml` sets
 `[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
 `fmt-fix.sh` (#3625).

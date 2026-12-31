@@ -1,32 +1,12 @@
 use crate::config::{Config, RepoConfig};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
+use crate::private_names::{RegisterRefresh, VisibilitySource};
+pub use crate::registered_repo::Repo;
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Repo {
-    pub id: String,
-    pub slug: String,
-    pub local_path: String,
-    pub remote_url: String,
-    /// Effective default branch, resolved from per-repo `.conductor/config.toml`
-    /// then global config. Not stored in DB — computed on load.
-    pub default_branch: String,
-    pub workspace_dir: String,
-    pub created_at: String,
-    /// Per-repo model from `.conductor/config.toml`. Not stored in DB — computed on load.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Whether agents are allowed to create issues in the issue tracker for this repo.
-    pub allow_agent_issue_creation: bool,
-    /// JSON-serialized per-repo runtime overrides (RFC 007). None means use global config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_overrides: Option<String>,
-}
 
 const REPO_SELECT: &str = "SELECT id, slug, local_path, remote_url, workspace_dir, created_at, \
      COALESCE(allow_agent_issue_creation, 0) as allow_agent_issue_creation, \
@@ -86,18 +66,15 @@ pub struct RepoManager<'a> {
     config: &'a Config,
 }
 
-impl Repo {
-    /// Populate the computed `default_branch` and `model` fields from
-    /// the per-repo `.conductor/config.toml`, falling back to global config.
-    ///
-    /// Loads `RepoConfig` once to resolve both fields, avoiding redundant disk reads.
-    fn enrich(mut self, global_config: &Config) -> Self {
-        let repo_config = load_repo_config_or_default(&self.slug, &self.local_path);
-        self.default_branch =
-            pick_default_branch(&repo_config, &global_config.defaults.default_branch);
-        self.model = repo_config.defaults.model;
-        self
-    }
+/// Populate the computed `default_branch` and `model` fields from
+/// the per-repo `.conductor/config.toml`, falling back to global config.
+///
+/// Loads `RepoConfig` once to resolve both fields, avoiding redundant disk reads.
+fn enrich(mut repo: Repo, global_config: &Config) -> Repo {
+    let repo_config = load_repo_config_or_default(&repo.slug, &repo.local_path);
+    repo.default_branch = pick_default_branch(&repo_config, &global_config.defaults.default_branch);
+    repo.model = repo_config.defaults.model;
+    repo
 }
 
 /// The checkout's `.conductor/config.toml`, or the defaults (with a warning) when it can't
@@ -264,7 +241,7 @@ impl<'a> RepoManager<'a> {
             },
         )?;
 
-        Ok(repo.enrich(self.config))
+        Ok(enrich(repo, self.config))
     }
 
     pub fn list(&self) -> Result<Vec<Repo>> {
@@ -274,7 +251,7 @@ impl<'a> RepoManager<'a> {
             [],
             row_to_repo,
         )?;
-        Ok(repos.into_iter().map(|r| r.enrich(self.config)).collect())
+        Ok(repos.into_iter().map(|r| enrich(r, self.config)).collect())
     }
 
     /// Find the registered repo whose `local_path` contains `dir` (the repo's
@@ -306,7 +283,7 @@ impl<'a> RepoManager<'a> {
                 named_params! { ":id": id },
                 row_to_repo,
             )
-            .map(|r| r.enrich(self.config))
+            .map(|r| enrich(r, self.config))
             .map_err(repo_not_found(id))
     }
 
@@ -325,7 +302,7 @@ impl<'a> RepoManager<'a> {
         Ok(repos
             .into_iter()
             .map(|r| {
-                let r = r.enrich(self.config);
+                let r = enrich(r, self.config);
                 (r.id.clone(), r)
             })
             .collect())
@@ -338,7 +315,7 @@ impl<'a> RepoManager<'a> {
                 named_params! { ":slug": slug },
                 row_to_repo,
             )
-            .map(|r| r.enrich(self.config))
+            .map(|r| enrich(r, self.config))
             .map_err(repo_not_found(slug))
     }
 
@@ -1014,9 +991,44 @@ pub fn derive_local_path(config: &Config, slug: &str) -> String {
         .to_string()
 }
 
+/// Read the newly registered repo `slug`'s visibility through `source` and cache it (`repo
+/// register`, CLI and MCP alike). Production passes
+/// [`GhVisibility::default_cache`](crate::private_names::GhVisibility::default_cache); tests pass
+/// [`FixedVisibility`](crate::private_names::FixedVisibility). Best effort for the caller: an
+/// unread visibility is fetched at the next check.
+pub fn refresh_on_register(
+    conn: &Connection,
+    config: &Config,
+    slug: &str,
+    source: &dyn VisibilitySource,
+) -> Result<RegisterRefresh> {
+    let repo = RepoManager::new(conn, config).get_by_slug(slug)?;
+    let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
+        return Ok(RegisterRefresh::NoGithubRemote);
+    };
+    Ok(RegisterRefresh::Refreshed(source.refresh(&owner, &name)))
+}
+
+/// The line to show a person after `repo register` (CLI and MCP alike), or `None` when the
+/// visibility was read. A failed refresh is reported too, with the `note: ` prefix included, so
+/// the two callers print the same text.
+pub fn register_visibility_note(
+    conn: &Connection,
+    config: &Config,
+    slug: &str,
+    source: &dyn VisibilitySource,
+) -> Option<String> {
+    let note = match refresh_on_register(conn, config, slug, source) {
+        Ok(r) => r.note(slug)?,
+        Err(e) => format!("could not read {slug}'s visibility: {e}"),
+    };
+    Some(format!("note: {note}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_names::{FixedVisibility, RepoVisibility};
     use rusqlite::Connection;
 
     fn setup_db() -> Connection {
@@ -2292,5 +2304,57 @@ mod tests {
             "{lines}"
         );
         assert!(!lines.contains("secret"), "{lines}");
+    }
+
+    #[test]
+    fn refresh_on_register_reads_through_the_source() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
+            .unwrap();
+        let src = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
+        let got = refresh_on_register(&conn, &config, "sec", &src).unwrap();
+        assert_eq!(got, RegisterRefresh::Refreshed(RepoVisibility::Private));
+        assert_eq!(got.note("sec"), None);
+        let unknown = refresh_on_register(&conn, &config, "sec", &FixedVisibility::default());
+        let note = unknown.unwrap().note("sec").unwrap();
+        assert!(note.contains("sec"), "{note}");
+    }
+
+    #[test]
+    fn register_visibility_note_reports_unknown_and_errors() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
+            .unwrap();
+        let known = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
+        assert_eq!(
+            register_visibility_note(&conn, &config, "sec", &known),
+            None
+        );
+        let note =
+            register_visibility_note(&conn, &config, "sec", &FixedVisibility::default()).unwrap();
+        assert!(note.starts_with("note: ") && note.contains("sec"), "{note}");
+        let err =
+            register_visibility_note(&conn, &config, "nope", &FixedVisibility::default()).unwrap();
+        assert!(
+            err.starts_with("note: could not read nope's visibility"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refresh_on_register_non_github_remote() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register("local", "/tmp/l", "https://example.com/x/y.git", None)
+            .unwrap();
+        assert_eq!(
+            refresh_on_register(&conn, &config, "local", &FixedVisibility::default()).unwrap(),
+            RegisterRefresh::NoGithubRemote
+        );
     }
 }

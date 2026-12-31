@@ -1,5 +1,6 @@
 use super::*;
 use crate::queue::pools;
+use crate::queue_settings::validate_config;
 use crate::test_helpers::{create_test_conn, insert_test_repo, t0};
 
 /// The repos `alpha` (`r1`) and `beta` (`r2`).

@@ -25,7 +25,7 @@ set -uo pipefail
 # FEATURE_BASE_BRANCH: the branch the PR targets (default main).
 
 base="${FEATURE_BASE_BRANCH:-main}"
-MIGRATIONS=conductor-core/src/db/migrations/
+MIGRATIONS=conductor-core/src/db_base/migrations/
 DIAGRAM=docs/diagrams/database-schema.mmd
 
 # Keep the engine's variables away from the build, as verify.sh does.

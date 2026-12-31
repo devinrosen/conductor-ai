@@ -110,7 +110,11 @@ fn create_gh_issue_with(
         }
     };
 
-    let guard = conductor_core::private_names::PrivateNamesGuard::new(conn, config, source);
+    let repos = match RepoManager::new(conn, config).list() {
+        Ok(repos) => repos,
+        Err(e) => return tool_err(format!("Failed to create issue: {e}")),
+    };
+    let guard = conductor_core::private_names::PrivateNamesGuard::new(&repos, config, source);
     let (number, url) = match github::create_github_issue(
         &guard, &owner, &gh_repo, title, body, &labels, milestone, None,
     ) {
@@ -437,10 +441,15 @@ mod tests {
 
     #[test]
     fn test_create_gh_issue_same_body_to_private_repo_passes_the_check() {
+        use conductor_core::repo::RepoManager;
+
         // The real `gh issue create` isn't reached in a test: the check itself is asserted.
         let (_f, conductor, source) = private_and_public();
+        let repos = RepoManager::new(&conductor.conn, &conductor.config)
+            .list()
+            .unwrap();
         let outcome = conductor_core::private_names::PrivateNamesGuard::new(
-            &conductor.conn,
+            &repos,
             &conductor.config,
             &source,
         )

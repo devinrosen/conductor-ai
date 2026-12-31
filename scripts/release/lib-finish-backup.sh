@@ -287,7 +287,8 @@ dry_trial_note() {
     return 0
   fi
   have=$(real_schema_version) || have=
-  latest=$(git show origin/main:conductor-core/src/db/migrations.rs 2>/dev/null \
+  latest=$({ git show origin/main:conductor-core/src/db_base/migrations.rs 2>/dev/null \
+      || git show origin/main:conductor-core/src/db/migrations.rs 2>/dev/null; } \
     | sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p') || latest=
   if [[ -z $have || -z $latest ]]; then
     trial=1 newer=1

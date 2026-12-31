@@ -118,7 +118,7 @@ pub enum ConductorError {
     /// A gate answer that named no gate, or one that takes no answer any more (#3822).
     /// Nothing was written.
     #[error("{0}")]
-    GateAnswerRefused(Box<crate::workflow::GateRefusal>),
+    GateAnswerRefused(Box<crate::refusals::GateRefusal>),
 
     #[error("plan_path is outside the run's worktree and git dir: {path}")]
     PathNotAllowed { path: String },
@@ -145,30 +145,30 @@ pub enum ConductorError {
     /// The usage admission check refused to start a run (#3491). The message is
     /// the full refusal sentence, naming the numbers and `--force`.
     #[error("{}", .0.message)]
-    UsageAdmissionRefused(Box<crate::usage::admission::AdmissionDecision>),
+    UsageAdmissionRefused(Box<crate::refusals::AdmissionDecision>),
 
     /// A queue item can't be retried, or not in the way asked (#3848). Nothing was changed.
     #[error("{}", .0.message)]
-    QueueRetryRefused(Box<crate::queue::RetryRefusal>),
+    QueueRetryRefused(Box<crate::refusals::RetryRefusal>),
 
     /// A queue item's ticket can't be checked again (#4303). Nothing was changed.
     #[error("{}", .0.message)]
-    QueueRecheckRefused(Box<crate::queue::RecheckRefusal>),
+    QueueRecheckRefused(Box<crate::refusals::RecheckRefusal>),
 
     /// An agent's queue action that the watch mode, the repo's `[queue.agent]` or the rule that
     /// only a person takes it refused (#3999). Nothing was changed.
     #[error("{}", .0.message)]
-    QueueAgentRefused(Box<crate::queue::watch::AgentRefusal>),
+    QueueAgentRefused(Box<crate::refusals::AgentRefusal>),
 
     /// `queue answer` refused the answer before posting it (#4519): the item isn't held as not
     /// ready, its ticket isn't a GitHub issue, or the text is empty. Nothing was posted or changed.
     #[error("{}", .0.message)]
-    QueueAnswerRefused(Box<crate::queue::AnswerRefusal>),
+    QueueAnswerRefused(Box<crate::refusals::AnswerRefusal>),
 
     /// `queue answer` posted the comment, then the sync or the recheck failed (#4519). The comment
     /// stays; the message says so and names the command to run next.
     #[error("{}", .0.message)]
-    QueueAnswerUnfinished(Box<crate::queue::AnswerUnfinished>),
+    QueueAnswerUnfinished(Box<crate::refusals::AnswerUnfinished>),
 
     /// The server's service couldn't be installed, restarted or read (#4325).
     #[error("{0}")]
@@ -244,7 +244,7 @@ impl ConductorError {
     ///   60-69  = workflow subsystem
     ///   70-79  = notifications, refusals and partial outcomes of their own (75 = `queue answer`
     ///            refused, 76 = `queue answer` posted its comment but didn't finish, 77 = a
-    ///            long-running process's database is gone, [`crate::db::DATABASE_GONE_EXIT_CODE`],
+    ///            long-running process's database is gone, [`crate::db_base::DATABASE_GONE_EXIT_CODE`],
     ///            which no error returns)
     ///
     /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
