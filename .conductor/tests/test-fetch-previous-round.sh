@@ -389,14 +389,14 @@ assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith
 
 case_begin "no scratch dir: a warning on stderr, and the cited file's capped diff is still sent"
 at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"helper_two belongs elsewhere"}]'
-printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+printf '#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec /usr/bin/mktemp "$@"\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
 run_prev3
 rm -f "$stub/bin/mktemp"
 assert_exit 0
 assert_stderr_contains "could not create a scratch dir"
 assert_jq '.previous_blocking[0] | .file_changed == true and .diff_truncated == false and (.diff | contains("-fn helper_two()"))'
 at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]'
-printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+printf '#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec /usr/bin/mktemp "$@"\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
 run_prev3 PREV_ROUND_MAX_DIFF_CHARS=500
 rm -f "$stub/bin/mktemp"
 assert_exit 0
@@ -457,7 +457,7 @@ assert_jq '.previous_blocking | all(.evidence_complete == false and (.files_not_
 
 case_begin "no scratch dir: evidence incomplete"
 at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"}]'
-printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+printf '#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec /usr/bin/mktemp "$@"\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
 run_prev3
 rm -f "$stub/bin/mktemp"
 assert_exit 0
