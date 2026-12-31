@@ -79,10 +79,17 @@ impl SwapTransport {
         initialized: bool,
     ) -> Self {
         let reader_fd = reader.as_raw_fd();
+        let regular_file = reader.metadata().is_ok_and(|meta| meta.is_file());
         let fd = OwnedFd::from(reader);
-        let (reader, swapper) = match crate::mcp::stdio::set_nonblocking(reader_fd, true)
-            .and_then(|()| AsyncFd::new(fd.try_clone()?))
-        {
+        // Linux refuses to poll a regular file. macOS does it, but says nothing for one that has
+        // nothing left to read, so the server would wait forever on an empty file: don't ask.
+        let polled = if regular_file {
+            Err(std::io::Error::other("it is a regular file"))
+        } else {
+            crate::mcp::stdio::set_nonblocking(reader_fd, true)
+                .and_then(|()| AsyncFd::new(fd.try_clone()?))
+        };
+        let (reader, swapper) = match polled {
             Ok(polled) => (Reader::Poll(polled), swapper),
             Err(e) => {
                 let _ = crate::mcp::stdio::set_nonblocking(reader_fd, false);
@@ -534,5 +541,15 @@ mod tests {
             Some(RequestId::Number(3))
         );
         assert!(t.receive().await.is_none());
+    }
+
+    /// An empty file ends at once; macOS would never report it as readable.
+    #[tokio::test]
+    async fn an_empty_file_is_the_end_of_input() {
+        let (_in, writer) = pipe();
+        let file = tempfile::tempfile().unwrap();
+        let mut t = SwapTransport::new(file, writer, None, Vec::new(), None, true);
+        let received = tokio::time::timeout(Duration::from_secs(5), t.receive()).await;
+        assert!(received.expect("it waits for more input").is_none());
     }
 }
