@@ -152,6 +152,10 @@ jobs:
               - 'scripts/check-script-size.sh'
               - 'scripts/script-size-limits.txt'
               - 'scripts/passed-tests.py'
+              # test-action-rule.sh reads these three: the rule's section and the prompts naming it (#4736).
+              - 'docs/interfaces.md'
+              - '.conductor/prompts/developer-context.md'
+              - '.conductor/prompts/repo-context.md'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - 'conductor-verify/src/pipeline/verify_config.rs'
