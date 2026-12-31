@@ -8,7 +8,9 @@
 fn backtrace_names_file_and_line_of_own_code() {
     #[rustfmt::skip]
     let (bt, line) = (std::backtrace::Backtrace::force_capture().to_string(), line!());
-    let at = format!("{}:{}", file!(), line);
+    // `file!()` is relative to the workspace root, the backtrace's path to the crate root.
+    let (_, in_crate) = file!().split_once("src/").expect("file!() is under src/");
+    let at = format!("src/{in_crate}:{line}");
     assert!(
         bt.contains(&at),
         "backtrace should name {at}; it was:\n{bt}"
