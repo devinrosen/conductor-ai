@@ -16,6 +16,8 @@ const PERIOD: Duration = Duration::from_secs(30);
 
 /// Start the task that looks at `file` every [`PERIOD`] and ends the server when it is gone.
 pub fn spawn(file: DatabaseFile) {
+    // Between two looks the other tasks open the path too: none may write into a new file there.
+    file.arm_open_guard();
     tokio::spawn(watch(PERIOD, file, end_server));
 }
 

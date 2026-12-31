@@ -149,6 +149,7 @@ pub fn open_database(path: &Path) -> Result<Connection> {
 
 /// [`open_database`] with the given settings of the debug build's guard.
 fn open_database_with(path: &Path, guard: &GuardSettings) -> Result<Connection> {
+    file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);
@@ -274,6 +275,7 @@ fn open_compat_with(
     skip_close_checkpoint: bool,
     guard: &GuardSettings,
 ) -> Result<Connection> {
+    file_look::open_guard(path)?;
     let guard = DevGuard::for_path(path, guard);
     let mut conn = Connection::open(path)?;
     trace::install(&mut conn);

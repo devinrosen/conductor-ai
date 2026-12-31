@@ -42,6 +42,29 @@ pub struct DatabaseFile {
     misses: u32,
 }
 
+/// The file the server armed [`open_guard`] with: the path and its identity.
+static ARMED: std::sync::Mutex<Option<(PathBuf, FileId)>> = std::sync::Mutex::new(None);
+
+/// Refuse to open (and so migrate or write) a path that no longer leads to the armed file. The
+/// server's periodic tasks open the path on their own, and in the 30 seconds between two looks
+/// they must not write into a database that is new there. A path nobody armed is always allowed.
+pub(crate) fn open_guard(path: &Path) -> crate::error::Result<()> {
+    let armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((armed_path, id)) = armed.as_ref() else {
+        return Ok(());
+    };
+    if armed_path != path {
+        return Ok(());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if file_id(&meta) == *id => Ok(()),
+        _ => Err(crate::error::ConductorError::Schema(format!(
+            "the database {} is gone or was replaced by another file; not opened",
+            path.display()
+        ))),
+    }
+}
+
 /// What a look found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
@@ -121,6 +144,12 @@ impl DatabaseFile {
             id: file_id(&meta),
             misses: 0,
         })
+    }
+
+    /// From now on this process opens no connection to the path when it leads to another file
+    /// than this one. For the server, whose tasks open the path between two looks.
+    pub fn arm_open_guard(&self) {
+        *ARMED.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.path.clone(), self.id));
     }
 
     /// The path it was opened at.
@@ -356,5 +385,20 @@ mod tests {
             "the database /home/me/.conductor/conductor.db is gone: server (pid 2) ends. Start \
              it again with `conductor server run`"
         );
+    }
+
+    #[test]
+    fn an_armed_guard_refuses_to_open_a_replaced_database_and_leaves_it_unchanged() {
+        let (db, conn) = TestDb::open();
+        let file = DatabaseFile::of(&conn).expect("a file");
+        file.arm_open_guard();
+        assert!(crate::db::open_database(db.path()).is_ok());
+        let bytes = replace(db.path());
+        assert!(crate::db::open_database(db.path()).is_err());
+        assert!(crate::db::open_database_compat(db.path()).is_err());
+        assert_eq!(std::fs::read(db.path()).unwrap(), bytes);
+        std::fs::remove_file(db.path()).unwrap();
+        assert!(crate::db::open_database(db.path()).is_err());
+        assert!(!db.path().exists());
     }
 }
