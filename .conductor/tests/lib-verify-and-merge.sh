@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # What the test-verify-and-merge-*.sh files share (#4696): the stub gh and its sleep and date,
 # the review bodies, new_case, the run_* helpers of the scripts more than one of them runs, and the
-# values they share. Sourced after lib.sh; it has no cases of its own.
+# values they share. Sourced after lib.sh; it has no cases of its own. Sourcing it writes the stubs and
+# makes the repository and its origin, once per test file; each case gets links to the stubs and a
+# copy of both repositories (#4739, tested in test-lib-verify-and-merge.sh).
 #
 # Those files test check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh,
 # update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh,
@@ -61,9 +63,14 @@
 #                 answers `date +%s` with it. Without FAKE_CLOCK both use the real commands.
 # Without --repo, a call from a deleted cwd fails like real gh does.
 # Any call it doesn't know fails loudly, so a test can't reach the network.
-write_stub() { # DIR
-  mkdir -p "$1/bin" "$1/issues"
-  cat > "$1/bin/gh" <<'STUB'
+#
+# write_shared_stubs — write every stub command once per test file, into SHARED_STUBS. The cases link
+# to them, because macOS checks a newly written script at its first start, which is slow (#4739).
+# They are read-only, so a case that writes through its link fails instead of changing the stub of
+# the cases after it.
+SHARED_STUBS=$(scratch_dir)
+write_shared_stubs() {
+  cat > "$SHARED_STUBS/gh" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
 has_repo=""
@@ -204,7 +211,7 @@ esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
 STUB
-  cat > "$1/bin/sleep" <<'STUB'
+  cat > "$SHARED_STUBS/sleep" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${GH_STUB_DIR:?}/slept"
 if [ -n "${FAKE_CLOCK:-}" ]; then
@@ -217,7 +224,7 @@ if [ -n "${FAKE_CLOCK:-}" ]; then
 fi
 exec /bin/sleep "$@"
 STUB
-  cat > "$1/bin/date" <<'STUB'
+  cat > "$SHARED_STUBS/date" <<'STUB'
 #!/usr/bin/env bash
 if [ -n "${FAKE_CLOCK:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
   cat "${FAKE_CLOCK}"
@@ -225,7 +232,45 @@ if [ -n "${FAKE_CLOCK:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
 fi
 exec /bin/date "$@"
 STUB
-  chmod +x "$1/bin/gh" "$1/bin/sleep" "$1/bin/date"
+  # so_conductor and answer_conductor, below, say what these two answer.
+  cat > "$SHARED_STUBS/so-conductor" <<'STUB'
+#!/usr/bin/env bash
+d="${GH_STUB_DIR:?}"
+echo "$*" >> "$d/conductor.calls"
+case "$1 $2" in
+  "pipeline review-acceptance")
+    [ -f "$d/conductor_fail" ] && { cat "$d/conductor_fail" >&2; exit 1; }
+    for sha in "$@"; do :; done
+    if [ -f "$d/accept/$sha.json" ]; then cat "$d/accept/$sha.json"
+    else echo '{"accepted":false,"reason":"no review stop was approved"}'; fi ;;
+  "pipeline removed-tests")
+    [ -f "$d/removed.json" ] || { echo "removed-tests: no merge base" >&2; exit 1; }
+    cat "$d/removed.json" ;;
+  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
+esac
+STUB
+  cat > "$SHARED_STUBS/answer-conductor" <<'STUB'
+#!/usr/bin/env bash
+d="${GH_STUB_DIR:?}"
+echo "$*" >> "$d/answer.calls"
+case "$1 $2" in
+  "pipeline accepted-tests")
+    [ -f "$d/tests_fail" ] && { cat "$d/tests_fail" >&2; exit 1; }
+    if [ -f "$d/tests.json" ]; then cat "$d/tests.json"
+    else echo '{"accepted_tests":[],"open_tests":[],"new_acceptances":[],"section":"","warnings":[]}'; fi ;;
+  "pipeline pr-body") echo "new body" ;;
+  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
+esac
+STUB
+  chmod 555 "$SHARED_STUBS"/* || die "chmod of the shared stubs failed"
+}
+write_shared_stubs
+
+# write_stub DIR — a stub folder for one case: DIR/bin with links to the shared gh, sleep and date. A
+# case that wants another stub replaces the link (`rm` it first, or `ln -sf`), never writes onto it.
+write_stub() { # DIR
+  mkdir -p "$1/bin" "$1/issues"
+  ln -sf "$SHARED_STUBS/gh" "$SHARED_STUBS/sleep" "$SHARED_STUBS/date" "$1/bin/" || die "linking the stubs failed"
 }
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
@@ -268,19 +313,38 @@ review() {
     '{id: $id, user: {login: "bot"}, author_association: $assoc, state: $state, commit_id: $commit, body: $body, submitted_at: $at}'
 }
 
-# new_case — a scratch repo on branch feature (one commit ahead of origin/main) with the
-# recipe committed, an approved review on its head, passing checks and an open PR.
+# make_template — make the repository and the bare origin that new_case copies, once per test file:
+# branch feature, one commit ahead of origin/main, with the recipe committed. The base branch
+# release/0.22.2 exists on origin and is contained in feature. Git's sample hooks are removed: they
+# are about half of the files to copy.
+make_template() {
+  TEMPLATE_REPO=$(scratch_repo)
+  TEMPLATE_ORIGIN=$(scratch_dir)
+  git init -q --bare "$TEMPLATE_ORIGIN" >/dev/null 2>&1 \
+    && git -C "$TEMPLATE_REPO" remote add origin "$TEMPLATE_ORIGIN" \
+    && commit_file "$TEMPLATE_REPO" README.md base init \
+    && git -C "$TEMPLATE_REPO" push -q origin main \
+    && git -C "$TEMPLATE_REPO" checkout -q -b feature \
+    && commit_file "$TEMPLATE_REPO" .conductor/verify-recipe.md recipe "recipe" \
+    && git -C "$TEMPLATE_REPO" push -q origin main:release/0.22.2 \
+    && TEMPLATE_HEAD=$(git -C "$TEMPLATE_REPO" rev-parse HEAD) \
+    && rm -f "$TEMPLATE_REPO"/.git/hooks/*.sample "$TEMPLATE_ORIGIN"/hooks/*.sample \
+    || die "making the template repository failed"
+}
+# Called here and not by the first new_case, which could run in a subshell and lose the variables.
+make_template
+
+# new_case — a repo and an origin of its own, copied from the template (make_template), with an
+# approved review on its head, passing checks and an open PR. Its stubs are links (write_stub).
 new_case() {
-  repo=$(scratch_repo)
+  repo=$(scratch_dir)
   origin=$(scratch_dir)
-  git init -q --bare "$origin" >/dev/null 2>&1
+  cp -R "$TEMPLATE_REPO/." "$repo/" && cp -R "$TEMPLATE_ORIGIN/." "$origin/" || die "copying the template failed"
   cd "$repo" || die "cd failed"
-  git remote add origin "$origin"
-  commit_file "$repo" README.md base init
-  git push -q origin main
-  git checkout -q -b feature
-  commit_file "$repo" .conductor/verify-recipe.md recipe "recipe"
-  head=$(git rev-parse HEAD)
+  git remote set-url origin "$origin" || die "setting the origin URL failed"
+  # The copied files have other inodes and times than the index says.
+  git update-index -q --refresh || die "refreshing the index failed"
+  head=$TEMPLATE_HEAD
   stub=$(scratch_dir)
   write_stub "$stub"
   jq -nc --arg head "$head" '{number: 7, title: "fix: a thing", body: "## Summary\n\nDoes a thing.\n\nCloses #1\nfixes #2\nCloses other/repo#3\n\n## Test plan\n\nnone",
@@ -289,8 +353,6 @@ new_case() {
     commits: [{messageBody: "Co-Authored-By: Claude <c@x>\nco-authored-by: Claude <c@x>"}, {messageBody: "Co-Authored-By: Pat <p@x>"}]}' > "$stub/pr.json"
   echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)")]" > "$stub/reviews.json"
   echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"},{"name":"Docs","bucket":"skipping"}]' > "$stub/checks.json"
-  # The base branch exists on origin and is contained in feature.
-  git push -q origin main:release/0.22.2
 }
 
 # set_pr JQ — edit pr.json.
@@ -440,23 +502,7 @@ acceptance() {
 # removed-tests from $stub/removed.json (it fails without one).
 so_conductor() {
   mkdir -p "$stub/accept"
-  cat > "$stub/bin/so-conductor" <<'STUB'
-#!/usr/bin/env bash
-d="${GH_STUB_DIR:?}"
-echo "$*" >> "$d/conductor.calls"
-case "$1 $2" in
-  "pipeline review-acceptance")
-    [ -f "$d/conductor_fail" ] && { cat "$d/conductor_fail" >&2; exit 1; }
-    for sha in "$@"; do :; done
-    if [ -f "$d/accept/$sha.json" ]; then cat "$d/accept/$sha.json"
-    else echo '{"accepted":false,"reason":"no review stop was approved"}'; fi ;;
-  "pipeline removed-tests")
-    [ -f "$d/removed.json" ] || { echo "removed-tests: no merge base" >&2; exit 1; }
-    cat "$d/removed.json" ;;
-  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
-esac
-STUB
-  chmod +x "$stub/bin/so-conductor"
+  ln -sf "$SHARED_STUBS/so-conductor" "$stub/bin/so-conductor" || die "linking so-conductor failed"
 }
 
 # so_accept SHA FINDINGS_JSON [JQ] — a person accepted these findings at SHA.
@@ -567,20 +613,7 @@ GF1='{"reviewer":"Test Coverage","file":"Tests/UI/LoginUITests.swift","line":12,
 # developer's database: `pipeline accepted-tests` prints $stub/tests.json (default: no tests), or fails with
 # the text of $stub/tests_fail; `pipeline pr-body` prints "new body". Calls go to answer.calls.
 answer_conductor() {
-  cat > "$stub/bin/answer-conductor" <<'STUB'
-#!/usr/bin/env bash
-d="${GH_STUB_DIR:?}"
-echo "$*" >> "$d/answer.calls"
-case "$1 $2" in
-  "pipeline accepted-tests")
-    [ -f "$d/tests_fail" ] && { cat "$d/tests_fail" >&2; exit 1; }
-    if [ -f "$d/tests.json" ]; then cat "$d/tests.json"
-    else echo '{"accepted_tests":[],"open_tests":[],"new_acceptances":[],"section":"","warnings":[]}'; fi ;;
-  "pipeline pr-body") echo "new body" ;;
-  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
-esac
-STUB
-  chmod +x "$stub/bin/answer-conductor"
+  ln -sf "$SHARED_STUBS/answer-conductor" "$stub/bin/answer-conductor" || die "linking answer-conductor failed"
 }
 
 run_answer() { # DECISION NOTE [ENV=VAL...]
