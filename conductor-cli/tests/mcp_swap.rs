@@ -28,9 +28,17 @@ const SWITCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const RUN_ID: &str = "swap-test-run";
 
+/// The built `conductor`. Under a nextest archive (CI's split Test jobs) the compile-time path is
+/// the build job's and doesn't exist here: `NEXTEST_BIN_EXE_conductor` names the extracted copy.
+fn built_exe() -> std::path::PathBuf {
+    std::env::var_os("NEXTEST_BIN_EXE_conductor")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_BIN_EXE_conductor")))
+}
+
 /// The commit of the built binary, or `None` when it was built outside git.
 fn own_sha() -> Option<String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_conductor"))
+    let out = Command::new(built_exe())
         .arg("--version")
         .output()
         .unwrap();
@@ -51,7 +59,7 @@ fn other_sha(sha: &str) -> String {
 fn other_build(sha: &str) -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
-        let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_conductor")).unwrap();
+        let mut bytes = std::fs::read(built_exe()).unwrap();
         let (from, to) = (sha.as_bytes(), other_sha(sha));
         let mut at = 0;
         let mut found = 0;
@@ -83,8 +91,8 @@ impl Install {
         let home = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         let exe = bin.path().join("conductor");
-        if std::fs::hard_link(env!("CARGO_BIN_EXE_conductor"), &exe).is_err() {
-            std::fs::copy(env!("CARGO_BIN_EXE_conductor"), &exe).unwrap();
+        if std::fs::hard_link(built_exe(), &exe).is_err() {
+            std::fs::copy(built_exe(), &exe).unwrap();
         }
         // The database the server opens, with a run that is still going.
         let conn = open_test_db_file(&home.path().join("conductor.db"));
