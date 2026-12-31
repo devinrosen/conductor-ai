@@ -323,11 +323,12 @@ pub fn record_result(
     let step = step
         .map(str::to_string)
         .unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
-    let source = schema::find_script(host, "verify", root).unwrap_or_else(|_| schema::ScriptSource {
-        shown: ".conductor/scripts/verify".to_string(),
-        layer: "unknown".to_string(),
-        path: None,
-    });
+    let source =
+        schema::find_script(host, "verify", root).unwrap_or_else(|_| schema::ScriptSource {
+            shown: ".conductor/scripts/verify".to_string(),
+            layer: "unknown".to_string(),
+            path: None,
+        });
     let value: serde_json::Value =
         serde_json::from_str(result::flow_output_json(input)).map_err(|e| {
             format!(
