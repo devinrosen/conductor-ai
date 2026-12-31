@@ -331,7 +331,7 @@ impl<'a> History<'a> {
                 &merged.tree,
                 tree,
             ];
-            let changed = git(self.repo, &args).map_err(&untold)?;
+            let changed = git(self.repo, &args).map_err(untold)?;
             let mut of_merge = names(&changed);
             of_merge.extend(merged.conflicts.unwrap_or_default());
             of_merge.sort_unstable();
