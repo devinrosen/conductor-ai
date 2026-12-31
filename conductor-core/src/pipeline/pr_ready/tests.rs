@@ -239,9 +239,9 @@ fn a_change_of_the_review_pipeline_passes_when_the_gate_asks_about_it() {
     let refused = [FloorCode::PipelineChangeNotApproved];
     for gate in ["/request/ask_sign_off", "/request/confirm"] {
         let on = (gate, json!(true));
-        assert_eq!(codes(&asks, &[on.clone()]), []);
+        assert_eq!(codes(&asks, std::slice::from_ref(&on)), []);
         // The rules must ask, and the gate must be still to come.
-        assert_eq!(codes(READY, &[on.clone()]), refused);
+        assert_eq!(codes(READY, std::slice::from_ref(&on)), refused);
         let after = ("/request/after_gate", json!(true));
         assert_eq!(codes(&asks, &[on, after]), refused);
     }

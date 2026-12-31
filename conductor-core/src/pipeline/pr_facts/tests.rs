@@ -395,7 +395,8 @@ fn an_answer_that_is_empty_or_cut_off_is_never_ready() {
     let checked = |input: &Input| crate::pipeline::check_pr_ready(&repo.facts(input), &rules);
     let whole = repo.input();
     assert_eq!(checked(&whole).floor, []);
-    let reads: [(&str, fn(&mut Input) -> &mut Read); 3] = [
+    type ReadOf = fn(&mut Input) -> &mut Read;
+    let reads: [(&str, ReadOf); 3] = [
         ("pr", |input| &mut input.pr),
         ("reviews", |input| &mut input.reviews),
         ("checks", |input| &mut input.checks),
