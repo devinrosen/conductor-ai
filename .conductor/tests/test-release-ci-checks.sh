@@ -195,7 +195,7 @@ while :; do
     NAMES="$NAMES$name"$'\n'
   done <<< "$missing"
 done
-assert_eq 9 "$asked" "names asked for"
+assert_eq 10 "$asked" "names asked for"
 NAMES="$saved"
 
 # ---------------------------------------------------------------- the tests
