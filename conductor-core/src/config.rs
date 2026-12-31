@@ -8,10 +8,7 @@ mod tests {
     use super::*;
 
     fn load_text(text: &str) -> crate::error::Result<Config> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        load_config_from(&path)
+        parse_config_text(text, std::path::Path::new("config.toml"))
     }
 
     #[test]

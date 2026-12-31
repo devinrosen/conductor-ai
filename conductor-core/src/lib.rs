@@ -5,7 +5,7 @@ pub use conductor_base::{
     disk, error, github, github_deps, new_id, notify_catalog, process_group, process_utils,
     queue_settings, refusals, registered_repo, text_util, ticket_input, watch_modes,
 };
-pub(crate) use conductor_base::{git, impl_sql_enum, retry};
+pub(crate) use conductor_base::{git, impl_sql_enum};
 
 pub mod conductor;
 pub use conductor::Conductor;
