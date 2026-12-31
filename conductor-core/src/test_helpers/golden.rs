@@ -164,7 +164,11 @@ impl Goldens {
     /// that holds several files. The test file is resolved as the verify run resolves it.
     fn update_command(&self) -> String {
         use crate::pipeline::verify_run::{snapshot_tests, SnapshotTests};
-        let krate_dir = self.dir.parent().and_then(Path::parent).unwrap_or(&self.dir);
+        let krate_dir = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&self.dir);
         let tests = match snapshot_tests(krate_dir, &self.test_file) {
             SnapshotTests::Program(name) => name,
             SnapshotTests::Module { program, module } => format!("{program} {module}::"),
